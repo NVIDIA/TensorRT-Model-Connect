@@ -57,6 +57,7 @@ struct RuntimeConfig {
     int32_t tensor_parallel_size;
     // "chunked": the bundle ships only prefill_engine.plan, which also decodes one row per call.
     bool chunked;
+    bool prefill_dynamic;           // engine takes any token count in [1, prefill_chunk_len]
 };
 
 template <typename T>
@@ -80,8 +81,12 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     }
     if (!json.is_object())
         throw std::runtime_error("qwen3_8 runtime.json must be an object");
+    // prefill_dynamic is optional: present only for a dynamic-length prefill engine.
     const bool has_prefill_field = json.contains("prefill_chunk_len");
-    if (json.size() != 22U + (has_prefill_field ? 1U : 0U) +
+    const bool has_dynamic_field = json.contains("prefill_dynamic");
+    if (has_dynamic_field && !has_prefill_field)
+        throw std::runtime_error("qwen3_8 runtime.json has prefill_dynamic without prefill_chunk_len");
+    if (json.size() != 22U + (has_prefill_field ? 1U : 0U) + (has_dynamic_field ? 1U : 0U) +
                            (json.contains("kv_cache_quantization") ? 1U : 0U) +
                            (json.contains("tensor_parallel_size") ? 1U : 0U))
         throw std::runtime_error("qwen3_8 runtime.json has an unexpected field set");
@@ -117,6 +122,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         json.contains("tensor_parallel_size") ? require_value<int32_t>(json, "tensor_parallel_size")
                                               : 1,
         layout == "chunked",
+        has_dynamic_field ? require_value<bool>(json, "prefill_dynamic") : false,
     };
     const auto layer_types = require_value<std::vector<std::string>>(json, "layer_types");
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_attention_heads <= 0 ||
@@ -131,6 +137,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     }
     if (config.prefill_chunk_len < 0 || config.prefill_chunk_len == 1)
         throw std::runtime_error("qwen3_8 runtime.json has invalid prefill_chunk_len");
+    if (config.prefill_dynamic && config.prefill_chunk_len < 2)
+        throw std::runtime_error("qwen3_8 runtime.json has prefill_dynamic without a prefill engine");
     if (config.precision != "fp16" && config.precision != "fp32" && config.precision != "bf16")
         throw std::runtime_error("qwen3_8 runtime.json contains invalid precision");
     if (config.has_mtp && config.mtp_num_draft_tokens < 1)
@@ -276,7 +284,7 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
                             "qwen3_8 prefill");
         prefill_runner = std::make_unique<Qwen38PrefillRunner>(
             std::move(prefill_module), *state, config.prefill_chunk_len, config.hidden_size,
-            config.vocab_size, stream);
+            config.vocab_size, stream, config.prefill_dynamic);
     }
 
     std::unique_ptr<Qwen38ExternalDraft> external_draft;

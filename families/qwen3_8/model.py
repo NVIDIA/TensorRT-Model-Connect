@@ -26,6 +26,9 @@ _BUNDLE_FILES = (
 
 
 _DEFAULT_PREFILL_SEQ_LEN = 128
+# --prefill-dynamic: largest call and the token count the engine is tuned for.
+_DEFAULT_DYNAMIC_PREFILL_MAX_LEN = 1024
+_DEFAULT_DYNAMIC_PREFILL_OPT_LEN = 256
 
 
 def _positive_int(value: object, name: str) -> int:
@@ -118,6 +121,8 @@ def _runtime_config(model_dir: Path, config: ModelConfig, model: Qwen38Model, **
         fields.add("kv_cache_quantization")
     if "tensor_parallel_size" in runtime:
         fields.add("tensor_parallel_size")
+    if runtime.get("prefill_dynamic"):
+        fields.add("prefill_dynamic")
     missing = fields - runtime.keys()
     if missing:
         raise ValueError(f"Qwen3.8 runtime config is missing {sorted(missing)}")
@@ -175,7 +180,9 @@ def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft
                 "prefill_chunk_len is not supported with native media, external drafts, "
                 "TP2, FP8 KV storage, or prepared MTP projections")
         return 0
-    chunk = int(requested) if requested is not None else _DEFAULT_PREFILL_SEQ_LEN
+    dynamic = bool(getattr(request, "prefill_dynamic", False))
+    chunk = (int(requested) if requested is not None
+             else _DEFAULT_DYNAMIC_PREFILL_MAX_LEN if dynamic else _DEFAULT_PREFILL_SEQ_LEN)
     if chunk > capacity:
         chunk = ((capacity // 64) * 64 if capacity >= 64
                  else 1 << (capacity.bit_length() - 1))
@@ -345,6 +352,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
         fp8_cache=bool(weights.get("_fp8_kv_cache", False)),
         prepared_mtp=has_mtp and _owned(quant_ctx, "mtp_layer.fc"),
     )
+    prefill_dynamic = bool(request.prefill_dynamic) and prefill_chunk_len >= 2
     layout = "single"
     if request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
         layout = _decoder_engine_layout(
@@ -372,10 +380,15 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             )
 
     if prefill_chunk_len >= 2:
+        prefill_opt_len = 0
+        if prefill_dynamic:
+            prefill_opt_len = min(
+                int(request.prefill_opt_len or _DEFAULT_DYNAMIC_PREFILL_OPT_LEN), prefill_chunk_len)
         with writer.open_section("prefill_engine.plan") as section:
             model.build_engine_prefill(
                 config, weights, max_sequence_length, prefill_chunk_len,
                 precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
+                dynamic=prefill_dynamic, opt_len=prefill_opt_len,
                 plan_stream=section,
             )
     else:
@@ -428,6 +441,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             mtp_num_draft_tokens=(mtp_seq_len - 1) if has_mtp else 0,
             prefill_chunk_len=prefill_chunk_len,
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
+            prefill_dynamic=prefill_dynamic,
         ),
     )
     if draft_config is not None:
