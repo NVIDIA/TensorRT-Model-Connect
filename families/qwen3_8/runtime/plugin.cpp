@@ -180,6 +180,8 @@ std::string chat_template(const BundleReader& bundle) {
 ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, int rank,
                      const ModuleCreateOptions& options) {
     const bool parallel = config.tensor_parallel_size == 2;
+    // Engines built with the cuTile GDN plugins refer to them by name; register them first.
+    load_native_plugin_library();
     if (config.chunked && (context.reader.find_section("native_visual.json") ||
                            context.reader.find_section("native_dspark.json") ||
                            context.reader.find_section("native_dflash2.json") ||
