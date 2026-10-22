@@ -58,6 +58,7 @@ struct RuntimeConfig {
     // "chunked": the bundle ships only prefill_engine.plan, which also decodes one row per call.
     bool chunked;
     bool prefill_dynamic;           // engine takes any token count in [1, prefill_chunk_len]
+    bool kv_native;                 // engines update the KV cache in place (see Qwen38KvCacheLayout)
 };
 
 template <typename T>
@@ -84,11 +85,13 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     // prefill_dynamic is optional: present only for a dynamic-length prefill engine.
     const bool has_prefill_field = json.contains("prefill_chunk_len");
     const bool has_dynamic_field = json.contains("prefill_dynamic");
+    const bool has_native_field = json.contains("kv_native");
     if (has_dynamic_field && !has_prefill_field)
         throw std::runtime_error("qwen3_8 runtime.json has prefill_dynamic without prefill_chunk_len");
     if (json.size() != 22U + (has_prefill_field ? 1U : 0U) + (has_dynamic_field ? 1U : 0U) +
                            (json.contains("kv_cache_quantization") ? 1U : 0U) +
-                           (json.contains("tensor_parallel_size") ? 1U : 0U))
+                           (json.contains("tensor_parallel_size") ? 1U : 0U) +
+                           (has_native_field ? 1U : 0U))
         throw std::runtime_error("qwen3_8 runtime.json has an unexpected field set");
     const auto layout = require_value<std::string>(json, "decoder_engine_layout");
     if (layout != "single" && layout != "chunked")
@@ -123,6 +126,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
                                               : 1,
         layout == "chunked",
         has_dynamic_field ? require_value<bool>(json, "prefill_dynamic") : false,
+        has_native_field ? require_value<bool>(json, "kv_native") : false,
     };
     const auto layer_types = require_value<std::vector<std::string>>(json, "layer_types");
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_attention_heads <= 0 ||
@@ -139,6 +143,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("qwen3_8 runtime.json has invalid prefill_chunk_len");
     if (config.prefill_dynamic && config.prefill_chunk_len < 2)
         throw std::runtime_error("qwen3_8 runtime.json has prefill_dynamic without a prefill engine");
+    if (config.kv_native && config.has_mtp)
+        throw std::runtime_error("qwen3_8 runtime.json has kv_native with MTP engines");
     if (config.precision != "fp16" && config.precision != "fp32" && config.precision != "bf16")
         throw std::runtime_error("qwen3_8 runtime.json contains invalid precision");
     if (config.has_mtp && config.mtp_num_draft_tokens < 1)
@@ -217,15 +223,26 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
     const auto cache_dtype =
         config.kv_cache_quantization == "fp8" ? DType::kFloat8E4M3 : state_dtype(config.precision);
     // Validate the storage contract before binding one-byte buffers. A stale
-    // or malformed metadata entry must not allocate FP8 for an FP16 engine.
+    // or malformed metadata entry must not allocate FP8 for an FP16 engine. A native KV cache has
+    // no present_* tensors: the engine writes the cache in place.
+    std::vector<std::string> kv_tensor_names{"cache_k_", "cache_v_"};
+    if (!config.kv_native) {
+        kv_tensor_names.push_back("present_k_");
+        kv_tensor_names.push_back("present_v_");
+    }
     for (int32_t i = 0; i < config.num_attention_layers; ++i) {
-        for (const char* name : {"cache_k_", "cache_v_", "present_k_", "present_v_"}) {
-            if (state_engine.tensor_dtype(std::string(name) + std::to_string(i)) != cache_dtype)
+        for (const auto& name : kv_tensor_names) {
+            if (state_engine.tensor_dtype(name + std::to_string(i)) != cache_dtype)
                 throw std::runtime_error("qwen3_8 engine KV dtype disagrees with runtime.json");
         }
     }
+    Qwen38KvCacheLayout kv_layout;
+    kv_layout.native = config.kv_native;
+    kv_layout.num_kv_heads = config.num_key_value_heads;
+    kv_layout.pad_rows = config.prefill_chunk_len;
     auto kv = std::make_unique<Qwen38KvCache>(config.num_attention_layers, config.max_cache_length,
-                                              kv_dim, stream, cache_dtype);
+                                              kv_dim, stream, cache_dtype,
+                                              Qwen38KvCacheNames{}, kv_layout);
     if (!kv->ok())
         throw std::runtime_error("qwen3_8 failed to create KV cache");
 

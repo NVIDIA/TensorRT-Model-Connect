@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .config import ModelConfig
-from .engine_builder import Qwen38Model, _owned
+from .engine_builder import Qwen38Model, _owned, native_kv_available
 from .weight_spill import host_weight_bytes, spill_if_large
 
 
@@ -157,6 +157,8 @@ def _runtime_config(model_dir: Path, config: ModelConfig, model: Qwen38Model, **
         fields.add("tensor_parallel_size")
     if runtime.get("prefill_dynamic"):
         fields.add("prefill_dynamic")
+    if runtime.get("kv_native"):
+        fields.add("kv_native")
     missing = fields - runtime.keys()
     if missing:
         raise ValueError(f"Qwen3.8 runtime config is missing {sorted(missing)}")
@@ -389,6 +391,14 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     if request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
         layout = _decoder_engine_layout(
             prefill_chunk_len, host_weight_bytes(weights), _gpu_memory_bytes(), has_mtp=has_mtp)
+    # Native KV cache: the engines write the cache in place and attention reads only the filled
+    # rows. The MTP engines share the cache buffers with the old layout, and media, drafts, FP8 KV
+    # storage, TP2 and the prefill-only (chunked) layout keep the old one.
+    native_kv = (layout == "single" and not has_mtp and not visual and draft_dir is None
+                 and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1
+                 and native_kv_available())
+    if layout != "single":
+        prefill_dynamic = False
     if request.tensor_parallel_size == 2:
         _build_tensor_parallel(request, writer, model_dir, config, model, weights,
                                max_sequence_length, visual_config, visual_metadata, readers)
@@ -407,6 +417,8 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
                 verbose=bool(request.verbose),
                 debug_layer_outputs=False,
                 plan_stream=section,
+                native_kv=native_kv,
+                cache_pad_rows=prefill_chunk_len,
                 **({"target_feature_layers": draft_config.feature_layers} if draft_config else {}),
                 **({"media_inputs": True} if visual else {}),
             )
@@ -420,8 +432,8 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             model.build_engine_prefill(
                 config, weights, max_sequence_length, prefill_chunk_len,
                 precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
-                dynamic=prefill_dynamic, opt_len=prefill_opt_len,
-                plan_stream=section,
+                dynamic=prefill_dynamic, opt_len=prefill_opt_len, dynamic_cache=True,
+                native_kv=native_kv, plan_stream=section,
             )
     else:
         prefill_chunk_len = 0
@@ -474,6 +486,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             prefill_chunk_len=prefill_chunk_len,
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
             prefill_dynamic=prefill_dynamic,
+            kv_native=native_kv,
         ),
     )
     if draft_config is not None:
