@@ -195,13 +195,27 @@ std::vector<char> BundleReader::read_section(std::string_view name) const {
     const auto* section = find_section(name);
     if (section == nullptr)
         throw std::runtime_error("Bundle section not found: " + std::string(name));
+    return read_section_range(name, 0, section->length);
+}
+
+std::vector<char> BundleReader::read_section_range(std::string_view name, std::uint64_t offset,
+                                                   std::uint64_t length) const {
+    const auto* section = find_section(name);
+    if (section == nullptr)
+        throw std::runtime_error("Bundle section not found: " + std::string(name));
+    if (offset > section->length || length > section->length - offset)
+        throw std::runtime_error("Bundle section range out of bounds: " + std::string(name));
     const std::uint64_t file_offset =
-        checked_section_file_offset(*section, data_offset_, file_size_, path_);
+        checked_section_file_offset(*section, data_offset_, file_size_, path_) + offset;
     if (file_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw std::runtime_error("Bundle section '" + section->name +
                                  "' has an unsupported file offset: " + path_);
 
-    std::vector<char> data(static_cast<std::size_t>(section->length));
+    if (length > std::vector<char>().max_size() ||
+        length > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+        throw std::runtime_error("Bundle section range cannot be represented: " +
+                                 std::string(name));
+    std::vector<char> data(static_cast<std::size_t>(length));
     if (data.empty())
         return data;
     std::ifstream in(path_, std::ios::binary);

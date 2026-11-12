@@ -45,6 +45,11 @@ class BundleReader {
     const BundleSectionInfo* find_section(std::string_view name) const noexcept;
     std::vector<char> read_section(std::string_view name) const;
 
+    // Read a bounded range relative to one validated section. The range cannot
+    // cross into another section, including when offset + length overflows.
+    std::vector<char> read_section_range(std::string_view name, std::uint64_t offset,
+                                         std::uint64_t length) const;
+
     /// Copy a named section to an output stream using bounded working memory.
     /// @param name Validated bundle section name.
     /// @param output Caller-owned stream; may contain partial data on failure.

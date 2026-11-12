@@ -101,6 +101,33 @@ int main() {
     check(valid_reader.info().sections.size() == 1, "one section descriptor");
     check(valid_reader.info().sections.front().length == 4, "section length parsed");
     check(valid_reader.read_section("engine.plan").size() == 4, "section payload read");
+    const auto range = valid_reader.read_section_range("engine.plan", 1, 2);
+    check(std::string(range.begin(), range.end()) == "LA", "bounded section range read");
+    check(valid_reader.read_section_range("engine.plan", 4, 0).empty(),
+          "empty range at section endpoint is valid");
+    const auto adjacent = directory / "adjacent.bundle";
+    write_bundle(
+        adjacent,
+        R"({"format":1,"family":"fake","task":"time_series_forecast","backend":"fake","sections":{"first":{"offset":0,"length":4},"next":{"offset":4,"length":4}}})",
+        "PLANnext");
+    const trtmc::BundleReader adjacent_reader(adjacent.string());
+    bool crossed = false;
+    try {
+        (void)adjacent_reader.read_section_range("first", 3, 2);
+    } catch (const std::runtime_error&) {
+        crossed = true;
+    }
+    check(crossed, "range cannot expose a valid neighboring section");
+    for (const auto& bounds : std::vector<std::pair<uint64_t, uint64_t>>{
+             {5, 0}, {3, 2}, {1, UINT64_MAX}, {UINT64_MAX, 1}}) {
+        bool rejected = false;
+        try {
+            (void)valid_reader.read_section_range("engine.plan", bounds.first, bounds.second);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "range cannot cross section boundary or wrap around");
+    }
 
     const auto original_directory = std::filesystem::current_path();
     std::filesystem::current_path(directory);
