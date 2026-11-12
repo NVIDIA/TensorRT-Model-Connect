@@ -137,6 +137,8 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
     if not _selected(request.config, case_name):
         pytest.skip("direct E2E requires an explicit MiniMax-Music3 selector")
     manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest.get("hf_revision")})
     binary = _required_env("TRTMC_BINARY")
     runtime_root = _required_env("TRTMC_RUNTIME_ROOT")
     assert (runtime_root / "libtrtmc_model_minimax_music3.so").is_file()
@@ -182,8 +184,17 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
     )
     reference = thresholds.get("prompt_pass_reference")
     if reference is None:
+        record_evidence("reference", {
+            "mode": "contract_only",
+            "oracle": "Stereo audio sample rate, duration and RMS bounds",
+        })
         subprocess.run(command, check=True, env=environment, timeout=3600)
     else:
+        record_evidence("reference", {
+            "mode": "prompt_pass",
+            "oracle": "BF16 engine prompt statistics and token; audio validated by contract",
+            "prompt_pass": reference,
+        })
         environment["TRTMC_MM3_DEBUG"] = "1"
         completed = subprocess.run(
             command, check=False, env=environment, timeout=3600, capture_output=True, text=True
@@ -194,7 +205,7 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
     samples, sample_rate, channels = _read_float_wav(output)
     duration = samples.shape[0] / sample_rate
     rms = float(np.sqrt(np.mean(samples**2)))
-    record_evidence("native", {"duration_s": duration, "rms": rms, "sample_rate": sample_rate})
+    record_evidence("native", {"audio": output, "sample_rate": sample_rate, "channels": channels, "duration_s": duration, "rms": rms})
     assert channels == 2
     assert sample_rate == int(thresholds["sampling_rate"])
     assert float(thresholds["contract_min_duration_s"]) <= duration
