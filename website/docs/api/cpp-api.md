@@ -311,3 +311,12 @@ and static float features. Each feature matrix contains a row-major float span
 and explicit row and column counts. An empty observed mask means every past
 value is observed. The family validates feature meanings, shapes and category
 ranges. Borrowed spans remain valid until the synchronous call returns.
+
+### Keypoint detection bundles
+
+The release-coupled `IKeypointDetection` Task accepts `KeypointDetectionRequest`
+with an interleaved RGB float span, source dimensions and optional pixel-space
+regions. The caller retains image storage throughout `detect_keypoints()`.
+`KeypointDetectionResult` contains instances with source-space coordinates,
+scores, labels and corner-form regions. The family owns region defaults,
+preprocessing, point semantics and confidence calibration.

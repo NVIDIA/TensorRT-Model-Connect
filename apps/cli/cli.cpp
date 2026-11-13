@@ -103,6 +103,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
+        {"detect-keypoints", {CommandKind::kDetectKeypoints, {"--image", "--regions"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"layout", {CommandKind::kLayout, {"--image"}}},
         {"extract-audio-features", {CommandKind::kExtractAudioFeatures, {"--input"}}},
@@ -1022,6 +1023,32 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"hop_length", result.hop_length}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kDetectKeypoints: {
+        const auto image = read_image(require_option(command, "--image"));
+        KeypointDetectionRequest request;
+        request.pixels = {image.pixels.data(), image.pixels.size()};
+        request.height = image.height; request.width = image.width;
+        if (has_option(command, "--regions")) {
+            std::ifstream file(command.options.at("--regions"));
+            if (!file) throw std::invalid_argument("cannot read keypoint regions JSON");
+            request.regions = nlohmann::json::parse(file).get<std::vector<std::array<float, 4>>>();
+        }
+        const auto result = require_interface<IKeypointDetection>(task).detect_keypoints(request);
+        auto instances = nlohmann::json::array();
+        for (const auto& instance : result.instances) {
+            auto points = nlohmann::json::array();
+            for (const auto& point : instance.keypoints) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.score))
+                    throw std::runtime_error("keypoint detection returned nonfinite coordinates or scores");
+                points.push_back({{"x", point.x}, {"y", point.y}, {"score", point.score}, {"label", point.label}});
+            }
+            for (float coordinate : instance.box)
+                if (!std::isfinite(coordinate)) throw std::runtime_error("keypoint detection returned a nonfinite region");
+            instances.push_back({{"keypoints", std::move(points)}, {"box", instance.box}});
+        }
+        write_json(output, {{"instances", std::move(instances)}, {"height", result.height}, {"width", result.width}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kDetect: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IObjectDetection>(task).detect(
@@ -1918,7 +1945,7 @@ void print_usage(std::ostream& output) {
               "Execution commands:\n"
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
-              "  classify-video, extract-audio-features, retrieve-embeddings,\n"
+              "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
@@ -1950,6 +1977,7 @@ void print_usage(std::ostream& output) {
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
               "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
               "stride.\n"
+              "  detect-keypoints BUNDLE --image FILE [--regions JSON] returns source-image points and scores.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"
