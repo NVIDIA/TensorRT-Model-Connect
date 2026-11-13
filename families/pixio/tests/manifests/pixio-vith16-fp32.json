@@ -1,0 +1,21 @@
+{
+  "name": "pixio-vith16-fp32",
+  "family": "pixio",
+  "task": "image_to_token_and_pooled_features",
+  "hf_id": "LiheYoung/pixio-vith16",
+  "hf_revision": "70fdbfacd820136a27419653734ddc48550cfb66",
+  "bundle": "pixio-vith16-fp32.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "pixio-vith16-fp32-gradient",
+      "image_pattern": "gradient",
+      "premerge": true
+    },
+    {
+      "name": "pixio-vith16-fp32-mirrored",
+      "image_pattern": "mirrored",
+      "premerge": true
+    }
+  ]
+}
