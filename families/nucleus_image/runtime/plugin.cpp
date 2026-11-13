@@ -7,6 +7,7 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <NvInferPlugin.h>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
@@ -14,6 +15,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("nucleus_image does not support --kv-cache-size");
     if (context.reader.info().task != "text_to_image")
         throw std::invalid_argument("nucleus_image bundle task is unsupported");
+    if (!initLibNvInferPlugins(nullptr, ""))
+        throw std::runtime_error(
+            "nucleus_image cannot initialize TensorRT's standard scatter plugin");
     const auto raw = context.reader.read_section("runtime.json");
     const auto j = nlohmann::json::parse(raw.begin(), raw.end());
     trtmc::nucleus_image::RuntimeConfig config;

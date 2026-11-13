@@ -6,6 +6,47 @@
 import pytest
 
 
+@pytest.mark.parametrize("columns", [1, 3])
+def test_exported_scatter_preserves_score_sums_and_shared_base(tmp_path, columns):
+    import torch
+    import tensorrt as trt
+    from families.nucleus_image.graph import export_plan
+
+    if not torch.cuda.is_available():
+        pytest.skip("TensorRT scatter execution requires CUDA")
+
+    class Scatter(torch.nn.Module):
+        def forward(self, base, indices, updates):
+            index = indices if base.ndim == 1 else indices[:, None].expand(-1, base.shape[1])
+            return base.scatter_add(0, index, updates)
+
+    base = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    updates = torch.tensor([0.5, 2.0, 0.25, 1.0, -0.75])
+    if columns > 1:
+        base = base[:, None].repeat(1, columns)
+        updates = updates[:, None].repeat(1, columns)
+    indices = torch.tensor([1, 3, 1, 0, 1], dtype=torch.int64)
+    expected = Scatter()(base, indices, updates)
+    plan = export_plan(
+        Scatter(), (base, indices, updates), ("base", "indices", "updates"), "result", tmp_path
+    )
+    logger = trt.Logger(trt.Logger.WARNING)
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    inputs = {
+        name: value.cuda().contiguous()
+        for name, value in zip(("base", "indices", "updates"), (base, indices, updates))
+    }
+    for name, value in inputs.items():
+        context.set_tensor_address(name, value.data_ptr())
+    result = torch.empty_like(inputs["base"])
+    context.set_tensor_address("result", result.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_timestep_frequency_lattice_survives_moving_to_the_export_device(device):
     import torch

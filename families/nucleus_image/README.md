@@ -6,7 +6,7 @@ Builds export one checkpoint component at a time and release its PyTorch weights
 
 The transformer predicts the negative Euler derivative. Native sampling applies the source's patch-normalized guidance before negating that prediction for the scheduler update.
 
-The profile produces one 512×512 RGB image on one GPU. It accepts ASCII prompts without tokenizer control tokens and truncates the formatted input to 256 tokens. The text graph retains hidden state `-8`; padding is excluded from image attention. All 64 routed experts and the shared expert retain the published weights. Equal-capacity routing is expressed using ordinary batched matrix products; TensorRT owns GPU execution.
+The profile produces one 512×512 RGB image on one GPU. It accepts ASCII prompts without tokenizer control tokens and truncates the formatted input to 256 tokens. The text graph retains hidden state `-8`; padding is excluded from image attention. All 64 routed experts and the shared expert retain the published weights. Expert projections use ordinary batched matrix products. Routing scores and expert outputs use scatter-add, accumulating into the shared-expert result. TensorRT owns GPU execution; its standard plugin library (`libnvinfer_plugin`) is required for the scatter reductions.
 
 Configure `num_steps` from 1–1000 (default 50), finite nonnegative `guidance_scale` (default 4; at most one disables guidance), and a UInt32 `seed`. Empty negative text is fixed. Replay supplies 65536 finite NCHW values `[1,16,64,64]`; seeded initialization uses the family’s SplitMix64/Box-Muller stream. Quantization, dynamic KV caching and image conditioning are unsupported.
 
