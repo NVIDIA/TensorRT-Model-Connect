@@ -99,6 +99,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"embed",
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
+        {"retrieve-embeddings", {CommandKind::kRetrieveEmbeddings, {"--query", "--image"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
@@ -881,6 +882,23 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         const auto result =
             require_interface<IEmbedding>(task).embed(require_option(command, "--text"));
         write_json(output, embedding_json(result));
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kRetrieveEmbeddings: {
+        if (has_option(command, "--query") == has_option(command, "--image"))
+            throw std::invalid_argument("retrieve-embeddings requires exactly one of --query or --image");
+        auto& retrieval = require_interface<IMultiVectorRetrieval>(task);
+        MultiVectorEmbeddingResult result;
+        if (has_option(command, "--query")) result = retrieval.embed_query(require_option(command, "--query"));
+        else {
+            const auto image = read_image(require_option(command, "--image"));
+            result = retrieval.embed_document({image.pixels.data(), image.pixels.size()}, image.height, image.width);
+        }
+        require_finite(result.data, "retrieval embeddings");
+        if (result.num_vectors <= 0 || result.dim <= 0 ||
+            static_cast<std::uint64_t>(result.num_vectors) * result.dim != result.data.size())
+            throw std::runtime_error("retrieval returned invalid embedding geometry");
+        write_json(output, {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kRerank: {
@@ -1807,7 +1825,7 @@ void print_usage(std::ostream& output) {
               "Execution commands:\n"
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
-              "  classify-video, extract-audio-features,\n"
+              "  classify-video, extract-audio-features, retrieve-embeddings,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"

@@ -182,3 +182,10 @@ vocabulary, length and mask validation. The output contains token-major
 rate and channels for family validation and returns frame-major `features`,
 `frames`, feature width `dim`, `sample_rate`, and the frame stride `hop_length`
 in PCM samples. Each family owns supported audio formats and preprocessing.
+
+### Multi-vector retrieval
+
+`trtmc retrieve-embeddings BUNDLE --query TEXT` embeds a retrieval query.
+Use `--image FILE` instead to embed a document image. Supply exactly one input.
+The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
+each row represents one vector. Input limits and formatting belong to the family.

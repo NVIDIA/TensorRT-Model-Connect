@@ -34,6 +34,7 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
         ISpeechBatchSessionProvider::kTask,
         ISpeechToolSessionProvider::kTask,
         IEmbedding::kTask,
+        IMultiVectorRetrieval::kTask,
         IEncoding::kTask,
         IDocumentEncoding::kTask,
         IReranking::kTask,
