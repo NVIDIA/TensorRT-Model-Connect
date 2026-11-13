@@ -1,0 +1,23 @@
+{
+  "name": "fastspeech2-conformer-fp32",
+  "family": "fastspeech2_conformer",
+  "task": "text_to_speech",
+  "hf_id": "espnet/fastspeech2_conformer",
+  "hf_revision": "042ba6cbcd94061400d781881084a8b745cd81df",
+  "bundle": "fastspeech2-conformer.bundle",
+  "precision": "fp32",
+  "vocoder_hf_id": "espnet/fastspeech2_conformer_hifigan",
+  "vocoder_hf_revision": "70d3712097eca74aa6782a9f5d7e46203a0f7f04",
+  "testcases": [
+    {
+      "name": "fastspeech2-conformer-hello",
+      "text": "Hello, my dog is cute.",
+      "premerge": true
+    },
+    {
+      "name": "fastspeech2-conformer-sun",
+      "text": "The sun is warm today.",
+      "premerge": true
+    }
+  ]
+}
