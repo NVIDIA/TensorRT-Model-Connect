@@ -1,0 +1,48 @@
+{
+  "name": "anima-base-v1.0",
+  "hf_id": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+  "hf_revision": "073c3a9db359c31ad0e8aa268d15775473c2176c",
+  "family": "anima",
+  "task": "image_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "image_height": 64,
+  "image_width": 64,
+  "diffusers_version": "0.43.0",
+  "bundle": "anima-base-v1.bundle",
+  "testcases": [
+    {
+      "name": "anima-base-v1.0-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "a small red house in a green field",
+        "a blue bird on a branch",
+        "a colorful geometric painting",
+        "a small red house in a green field"
+      ],
+      "negative_prompts": [
+        "",
+        "blurry",
+        "monochrome",
+        ""
+      ],
+      "steps": [
+        2,
+        4,
+        2,
+        2
+      ],
+      "seeds": [
+        417,
+        418,
+        419,
+        417
+      ],
+      "guidance_scale": 4.0,
+      "pixel_atol": 0.002,
+      "pixel_rtol": 0.002
+    }
+  ]
+}
