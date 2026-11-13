@@ -144,49 +144,33 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
 def test_official_checkpoint_e2e(case_name, tmp_path):
     import gc
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-    from unittest.mock import patch
+    import sys
 
     _, manifest, case = CASES[case_name]
     directory = _model_dir(manifest)
     _, runtime_root = _runtime()
     runner = runtime_root / "test_kimi_linear_runtime"
     assert runner.is_file()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    tokenizer = AutoTokenizer.from_pretrained(directory, trust_remote_code=True)
-
-    def documentation(obj=None, **kwargs):
-        return obj if obj is not None else lambda value: value
-
-    # Transformers 4.57.1's documentation generator cannot format the pinned
-    # model's PEP 604 annotations. Skip documentation generation during import;
-    # every checkpoint forward, cache, and generation implementation is retained.
-    with patch("transformers.utils.auto_docstring", documentation):
-        reference = AutoModelForCausalLM.from_pretrained(
-            directory,
-            dtype=torch.float16,
-            device_map={"": "cuda:0"},
-            trust_remote_code=True,
-            attn_implementation="eager",
-        ).eval()
-    # The model constructor overrides its input backend. Its public setter
-    # selects the official eager implementation after construction.
-    reference.set_attn_implementation("eager")
-    assert reference.config._attn_implementation == "eager"
-    expected = []
-    for prompt in case["prompts"]:
-        inputs = tokenizer(prompt, return_tensors="pt", return_token_type_ids=False).to("cuda")
-        with torch.no_grad():
-            generated = reference.generate(
-                **inputs, do_sample=False, use_cache=False, max_new_tokens=case["max_new_tokens"]
-            )
-        ids = generated[0, inputs["input_ids"].shape[1] :].tolist()
-        expected.append({"token_ids": ids, "text": tokenizer.decode(ids, skip_special_tokens=True)})
-        print(f"Official KimiLinear: {expected[-1]!r}", flush=True)
-    del reference, generated, inputs
-    gc.collect()
-    torch.cuda.empty_cache()
+    case_path, expected_path = tmp_path / "reference-input.json", tmp_path / "reference-output.json"
+    case_path.write_text(json.dumps(case))
+    # A separate process releases all official-model CUDA allocations before
+    # compiling or loading the full native model, including library-held state.
+    oracle = subprocess.run(
+        [
+            sys.executable,
+            str(TEST_ROOT / "reference.py"),
+            str(directory),
+            str(case_path),
+            str(expected_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=case.get("runtime_timeout_s", 3600),
+    )
+    assert oracle.returncode == 0, oracle.stderr + oracle.stdout
+    print(oracle.stdout, end="", flush=True)
+    expected = json.loads(expected_path.read_text())
     bundle = tmp_path / manifest["bundle"]
     _build(directory, bundle, manifest)
     gc.collect()
