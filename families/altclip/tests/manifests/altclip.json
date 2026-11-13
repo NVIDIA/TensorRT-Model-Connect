@@ -1,0 +1,11 @@
+{
+  "name": "altclip",
+  "hf_id": "BAAI/AltCLIP",
+  "hf_revision": "17788d7d45af0e41d0f10682fe91d655ac96435c",
+  "family": "altclip",
+  "task": "image_to_embedding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "altclip.bundle",
+  "testcases": [{"name": "altclip", "premerge": true}]
+}
