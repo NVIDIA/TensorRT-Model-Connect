@@ -1,0 +1,2 @@
+# Pinned custom checkpoint reference, isolated from other family environments.
+transformers==5.16.1

@@ -1,0 +1,37 @@
+# Vela Ultrabert backbone token features
+
+This family implements the complete Ultrabert backbone of `vllm-sr/vela3-fast`
+at revision `fa60e3aa41132c60bf05a84cabfdced39cb6d4f7` as
+`text_to_token_features` in FP32 on one GPU. Supply pretokenized checkpoint
+IDs; the result contains all final 1024-dimensional token rows.
+All supplied IDs participate in bidirectional attention, including ID 0.
+
+The graph implements all 24 layers, the configured per-layer rotary bases,
+global and local attention, RMSNorm, SwiGLU, and final RMSNorm. Local windows
+include positions up to 128 tokens on either side. Position IDs start at zero.
+The default build profile is 1–192 tokens, bounded by the checkpoint's declared
+32768-token context when changed explicitly.
+
+The checkpoint stores the backbone under `encoder.*` alongside decision heads.
+The builder uses only that prefix. The independent reference instantiates the
+pinned custom `UltrabertModel` and loads those same backbone tensors with
+`strict=True`; no randomly initialized active parameters remain. Custom source
+is used only by the reference, with `transformers==5.16.1` in an isolated family
+environment. The production builder reads weights without executing it.
+
+The E2E manifest qualifies lengths 1, 5, 128, 129, and 192, repeated requests,
+ID 0, and invalid inputs against the independent FP32 eager reference at
+`atol=0.001`, `rtol=0.0001`. Vela's decision heads, adapters, document schema,
+and raw text tokenization are outside this backbone Task slice.
+
+```bash
+PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
+  families/ultrabert/tests --e2e-model ultrabert -q
+```
+
+Install `families/ultrabert/requirements.txt` in the family environment. Set
+`TRTMC_ULTRABERT_MODEL_DIR` to the pinned checkpoint, including its custom
+configuration and modeling Python files, `TRTMC_BINARY` to `trtmc`, and
+`TRTMC_RUNTIME_ROOT` to the directory containing the native backend and
+`libtrtmc_model_ultrabert.so`. Without a model directory, the pinned snapshot
+must be locally cached.
