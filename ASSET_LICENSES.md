@@ -48,6 +48,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/oneformer/tests/data/test_img.jpeg`
 - `families/paligemma/tests/data/test_img.jpeg`
 - `families/phi4_multimodal/tests/data/test_img.jpeg`
+- `families/owlvit/tests/data/test_img.jpeg`
 - `families/qwen_image/tests/data/test_img.jpeg`
 - `families/qwen_vl/tests/data/test_img.jpeg`
 - `families/qwen3_vl_moe/tests/data/test_img.jpeg`
