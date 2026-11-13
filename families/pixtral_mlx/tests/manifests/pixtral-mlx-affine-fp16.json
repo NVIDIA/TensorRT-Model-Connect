@@ -1,0 +1,29 @@
+{
+  "name": "pixtral-mlx-affine-fp16",
+  "family": "pixtral_mlx",
+  "task": "images_text_to_text",
+  "hf_id": "mlx-community/pixtral-12b-4bit",
+  "hf_revision": "710ad583fa02c1e57424a066abb5dee2ea5d1f7a",
+  "bundle": "pixtral-mlx.bundle",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "pixtral-mlx-cat",
+      "image": "fixtures/CAT.png",
+      "prompt": "Read the single word in the image.",
+      "image_first": true,
+      "max_new_tokens": 8,
+      "expected_text": "CAT",
+      "premerge": true
+    },
+    {
+      "name": "pixtral-mlx-dog-text-first",
+      "image": "fixtures/DOG.png",
+      "prompt": "Read the single word in the image.",
+      "image_first": false,
+      "max_new_tokens": 32,
+      "expected_text": "The image contains the word \"DOG\" written in uppercase letters.",
+      "premerge": true
+    }
+  ]
+}

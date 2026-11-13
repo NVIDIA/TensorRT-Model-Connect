@@ -1,0 +1,3 @@
+mlx[cuda13]==0.32.4
+mlx-vlm==0.7.12
+transformers==5.20.2
