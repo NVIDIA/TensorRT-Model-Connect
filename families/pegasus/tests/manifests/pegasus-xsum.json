@@ -1,0 +1,23 @@
+{
+  "name": "pegasus-xsum",
+  "hf_id": "google/pegasus-xsum",
+  "hf_revision": "8d8ffc158a3bee9fbb03afacdfc347c823c5ec8b",
+  "bundle": "pegasus-xsum.bundle",
+  "family": "pegasus",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "pegasus-xsum-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 32,
+      "prompts": [
+        "Scientists have discovered a new species of frog in the Amazon rainforest. The small green frog was found during a survey of remote rivers. Researchers say the discovery highlights the need to protect the region's forests.",
+        "A new public library opened in the city centre on Monday. The building contains more than 50000 books and offers free internet access. Local residents welcomed the new community space."
+      ]
+    }
+  ]
+}
