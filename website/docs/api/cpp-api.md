@@ -284,3 +284,11 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+### Audio, video, and text embedding Task
+
+`IAudioVideoTextEmbedding` exposes `embed_text(text)` and
+`embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
+The media method takes a mono PCM span and ordered `VideoFrameView` values.
+Synchronization, supported profiles, preprocessing, and model execution belong
+to the family.

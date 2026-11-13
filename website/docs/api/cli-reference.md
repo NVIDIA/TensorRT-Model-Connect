@@ -177,3 +177,10 @@ frames required by the family; each family owns its frame count and preprocessin
 `attention_mask` and `token_type_ids` integer arrays. The family owns token
 vocabulary, length and mask validation. The output contains token-major
 `token_features`, `pooled_features`, `tokens`, and feature width `dim`.
+
+### Audio, video, and text embeddings
+
+`trtmc embed-av BUNDLE --text TEXT` returns the text embedding. Use
+`--audio MONO_WAV --frame FIRST --frame NEXT` for a paired audio/video embedding.
+Frames retain command-line order, and JSON contains `values` and `dim`.
+Families define the supported audio and frame profiles.
