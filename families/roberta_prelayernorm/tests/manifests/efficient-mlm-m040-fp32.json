@@ -1,0 +1,23 @@
+{
+  "name": "efficient-mlm-m040-fp32",
+  "hf_id": "andreasmadsen/efficient_mlm_m0.40",
+  "hf_revision": "3924d3fe62a60eb393a809cec55355f2837de173",
+  "bundle": "efficient-mlm-m040-fp32.bundle",
+  "family": "roberta_prelayernorm",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "testcases": [
+    {
+      "name": "efficient-mlm-m040-fp32",
+      "premerge": true,
+      "prompt": "The capital of France is <mask>."
+    },
+    {
+      "name": "efficient-mlm-m040-fp32-multiple-masks",
+      "premerge": true,
+      "prompt": "A <mask> in Montr\u00e9al serves <mask>."
+    }
+  ]
+}
