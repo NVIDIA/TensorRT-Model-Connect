@@ -1,0 +1,9 @@
+# Motif-Video 2B
+
+`Motif-Technologies/Motif-Video-2B` implements `text_to_video` through complete FP32 TensorRT text-conditioning, video-denoising and causal Wan VAE engines. Native code owns tokenization, padding masks, the published APG recipe (scale 8, momentum 0.1, per-frame norm threshold 12, eta 1), Euler integration and portable Gaussian initialization. APG momentum is reset for each request; its projection uses host double arithmetic as in the publisher implementation.
+
+The initial profile returns nine ordered 256×256 RGB frames, with no declared presentation timestamps. It accepts one ASCII prompt, truncated to 512 tokens, on one GPU. Configure `num_steps` from 1–1000 (default 50) and a UInt32 `seed`. Replay contains 49152 finite NCTHW values `[1,16,3,32,32]`. Empty negative text and the checkpoint's APG settings are fixed in this profile. Image-conditioned generation, quantization and KV caching are unsupported.
+
+This profile reproduces the public `MotifVideoPipeline.from_pretrained` loading path: `model_index.json` selects FlowMatch Euler with unit shift. The scheduler file also retains older DPM++ settings, and the model card recommends that alternative; this profile makes no DPM++ claim. The text encoder's 1024-position local window covers every pair in the 512-token profile while preserving its distinct local/global rotary positions. Production inference uses only the family DSO and public Task SDK.
+
+Install `requirements.txt`, then build with `trtmc build --model-dir CHECKPOINT --family motif_video --task text_to_video --precision fp32 --output model.bundle`. Set `TRTMC_MOTIF_VIDEO_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT` and select `pytest families/motif_video/tests --e2e-model motif_video` for two full-video comparisons against the pinned, unmodified Diffusers pipeline, including all decoded frames and seeded/replayed initialization.

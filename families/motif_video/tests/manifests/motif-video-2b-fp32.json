@@ -1,0 +1,27 @@
+{
+  "name": "motif-video-2b-fp32",
+  "family": "motif_video",
+  "task": "text_to_video",
+  "hf_id": "Motif-Technologies/Motif-Video-2B",
+  "hf_revision": "6748a1f5861a859aca13b30a0c65dd6f9942ca35",
+  "bundle": "motif-video.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "motif-video-bird",
+      "prompt": "A small bird flies above a green meadow.",
+      "num_steps": 2,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "motif-video-boat-replay",
+      "prompt": "A wooden boat moves slowly across a quiet lake.",
+      "num_steps": 3,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}
