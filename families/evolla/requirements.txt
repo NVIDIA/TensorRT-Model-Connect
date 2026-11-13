@@ -1,0 +1,5 @@
+torch>=2.12
+transformers==5.2.0
+onnx>=1.17
+numpy>=1.26
+safetensors>=0.5
