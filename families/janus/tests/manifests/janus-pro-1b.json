@@ -1,0 +1,16 @@
+{
+  "name": "janus-pro-1b-image-features",
+  "hf_id": "deepseek-community/Janus-Pro-1B",
+  "hf_revision": "1655280bb75959cc1cb85529a2a8b26e7016072e",
+  "family": "janus",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "janus-pro-1b-image-features.bundle",
+  "testcases": [
+    {
+      "name": "janus-pro-1b-image-features",
+      "premerge": true
+    }
+  ]
+}
