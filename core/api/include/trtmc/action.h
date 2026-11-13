@@ -10,6 +10,38 @@
 extern "C" {
 #endif
 
+/* Aligned trajectory rows. Inputs borrow host storage through the synchronous call.
+ * All matrices are required; returns_to_go has one column. Timesteps has one
+ * element per row. An empty attention_mask means all rows valid; otherwise it
+ * contains one zero/one per row. Families define units, normalization and model
+ * context limits. No environment rollout, queue or reward computation is implied.
+ * Results preserve every input row, including masked rows, with the same state
+ * and action component widths. Result views own snapshots until result_release. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 states;
+    trtmc_f32_matrix_view_v1 actions;
+    trtmc_f32_matrix_view_v1 returns_to_go;
+    const int64_t* timesteps;
+    uint64_t timestep_count;
+    const uint8_t* attention_mask;
+    uint64_t attention_mask_count;
+} trtmc_trajectory_to_control_predictions_request_v1;
+typedef struct {
+    trtmc_f32_matrix_view_v1 states;
+    trtmc_f32_matrix_view_v1 actions;
+    trtmc_f32_matrix_view_v1 returns_to_go;
+} trtmc_trajectory_control_predictions_view_v1;
+#define TRTMC_TASK_TRAJECTORY_TO_CONTROL_PREDICTIONS "trajectory_to_control_predictions"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*,
+                                  const trtmc_trajectory_to_control_predictions_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
+                                          trtmc_trajectory_control_predictions_view_v1*,
+                                          trtmc_error**);
+} trtmc_trajectory_to_control_predictions_api_v1;
+
 typedef struct {
     trtmc_image_input_v1 image;
     const float* state;

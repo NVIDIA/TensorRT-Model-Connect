@@ -100,6 +100,41 @@ MultiImageObservation multi_image_observation(const trtmc_images_state_text_obse
                       string_view(input.text)};
     return converted;
 }
+internal::TrajectoryToControlPredictionsRequest
+trajectory(const trtmc_trajectory_to_control_predictions_request_v1& input) {
+    const auto states = matrix_input(input.states);
+    const auto actions = matrix_input(input.actions);
+    const auto returns = matrix_input(input.returns_to_go);
+    const auto timesteps = checked_span(input.timesteps, input.timestep_count);
+    const auto mask = checked_span(input.attention_mask, input.attention_mask_count);
+    require(actions.rows == states.rows && returns.rows == states.rows && returns.columns == 1,
+            "trajectory matrix time dimensions must match and returns must have one column");
+    require(timesteps.size() == states.rows, "trajectory timestep count must match time");
+    require(mask.empty() || mask.size() == states.rows, "trajectory mask count must match time");
+    for (const auto value : mask)
+        require(value <= 1, "trajectory mask must contain zero or one");
+    return {states, actions, returns, timesteps, mask};
+}
+struct TrajectoryStorage final : ResultStorage {
+    TrajectoryStorage(internal::TrajectoryControlPredictionsResult result,
+                      const internal::TrajectoryToControlPredictionsRequest& input)
+        : value(std::move(result)) {
+        view = {matrix_result_view(value.states), matrix_result_view(value.actions),
+                matrix_result_view(value.returns_to_go)};
+        output_check(view.states.rows == input.states.rows &&
+                         view.states.columns == input.states.columns &&
+                         view.actions.rows == input.actions.rows &&
+                         view.actions.columns == input.actions.columns &&
+                         view.returns_to_go.rows == input.returns_to_go.rows &&
+                         view.returns_to_go.columns == 1,
+                     "family trajectory prediction shapes do not match the request");
+        for (const auto* matrix : {&value.states, &value.actions, &value.returns_to_go})
+            for (const auto number : matrix->values)
+                output_check(std::isfinite(number), "family trajectory prediction is nonfinite");
+    }
+    internal::TrajectoryControlPredictionsResult value;
+    trtmc_trajectory_control_predictions_view_v1 view{};
+};
 struct ActionChunkStorage final : ResultStorage {
     explicit ActionChunkStorage(internal::ImageStateActionChunkResult result)
         : actions(std::move(result.actions)) {
@@ -162,6 +197,26 @@ void run_chunk(trtmc_model* model, const Request& request, const trtmc_config_vi
     auto& family = *static_cast<Interface*>(task_implementation(owner, key));
     validate_task_config(owner, key, options.view());
     *output = make_result<Storage>(family.run(request, options.view()));
+}
+trtmc_status TRTMC_CALL predict_trajectory(
+    trtmc_model* model, const trtmc_trajectory_to_control_predictions_request_v1* input,
+    const trtmc_config_view_v1* config, trtmc_result** output, trtmc_error** error) noexcept {
+    if (output)
+        *output = nullptr;
+    return guarded(error, [&] {
+        require(input && output, "trajectory request and output are required");
+        const auto request = trajectory(*input);
+        const ConvertedConfig options(config);
+        const auto owner = model_owner(model);
+        const ActionCall call(owner.get());
+        auto lock = lock_model(owner);
+        auto& family = require_interface<internal::ITrajectoryToControlPredictions>(
+            model, internal::ITrajectoryToControlPredictions::kTask);
+        validate_task_config(owner,
+                             internal::contract_key<internal::ITrajectoryToControlPredictions>(),
+                             options.view());
+        *output = make_result<TrajectoryStorage>(family.run(request, options.view()), request);
+    });
 }
 trtmc_status TRTMC_CALL predict(trtmc_model* model,
                                 const trtmc_image_state_to_action_chunk_request_v1* input,
@@ -256,6 +311,10 @@ const trtmc_image_state_to_action_chunk_api_v1 chunk_api = {
     {1, 0, sizeof(trtmc_image_state_to_action_chunk_api_v1)},
     predict,
     result_view<ActionChunkStorage, trtmc_image_state_action_chunk_view_v1>};
+const trtmc_trajectory_to_control_predictions_api_v1 trajectory_api = {
+    {1, 0, sizeof(trtmc_trajectory_to_control_predictions_api_v1)},
+    predict_trajectory,
+    result_view<TrajectoryStorage, trtmc_trajectory_control_predictions_view_v1>};
 const trtmc_images_state_text_to_action_chunk_api_v1 multi_image_chunk_api = {
     {1, 0, sizeof(trtmc_images_state_text_to_action_chunk_api_v1)},
     predict_multi_image,
@@ -264,9 +323,11 @@ const trtmc_image_state_action_queue_api_v1 queue_api = {
     {1, 0, sizeof(trtmc_image_state_action_queue_api_v1)},     create, act,
     result_view<ActionStepStorage, trtmc_action_step_view_v1>, reset,  release};
 static_assert(offsetof(trtmc_image_state_to_action_chunk_api_v1, header) == 0);
+static_assert(offsetof(trtmc_trajectory_to_control_predictions_api_v1, header) == 0);
 static_assert(offsetof(trtmc_image_state_action_queue_api_v1, header) == 0);
 static_assert(offsetof(trtmc_images_state_text_to_action_chunk_api_v1, header) == 0);
 const TaskBinding bindings[] = {
+    {internal::ITrajectoryToControlPredictions::kTask, 1, 0, &trajectory_api.header},
     {internal::IImageStateToActionChunk::kTask, 1, 0, &chunk_api.header},
     {internal::IImageStateActionQueue::kTask, 1, 0, &queue_api.header},
     {internal::IImagesStateTextToActionChunk::kTask, 1, 0, &multi_image_chunk_api.header}};
