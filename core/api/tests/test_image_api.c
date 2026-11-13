@@ -241,6 +241,66 @@ int main(int argc, char** argv) {
         core->result_release(result);
         core->model_release(model);
     }
+    {
+        trtmc_model* class_model = NULL;
+        const trtmc_class_id_to_image_api_v1* generate_class;
+        const float latents[] = {0, -0.25F, 0.5F};
+        trtmc_class_id_to_image_request_v1 request = {17, {latents, 3}};
+        result = NULL;
+        check(write_bundle(bundle, "class_image"), "class image fixture bundle");
+        check(success(core->model_load(string(bundle), &options, &class_model, &error), &error),
+              "class image fixture loads");
+        check(success(core->model_get_task_api(class_model, string(TRTMC_TASK_CLASS_ID_TO_IMAGE), 1,
+                                               0, &table, &error),
+                      &error),
+              "class image C table is discoverable");
+        generate_class = (const trtmc_class_id_to_image_api_v1*)table;
+        if (!generate_class)
+            return 2;
+        check(success(generate_class->run(class_model, &request, NULL, &result, &error), &error) &&
+                  success(generate_class->result_view(result, &view, &error), &error) &&
+                  view.pixel_count == 3 && view.pixels[0] == 0.25F &&
+                  view.pixels[1] == 17.F / 255 - 0.25F && view.pixels[2] == 0.625F,
+              "class ordinal and every replay value reach C image output");
+        core->result_release(result);
+        result = NULL;
+        request.class_id = UINT64_MAX;
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "large class ordinals are never truncated before family validation");
+        core->error_release(error);
+        error = NULL;
+        request.class_id = 17;
+        request.initial_latents.data = NULL;
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "class image replay rejects null positive-length storage");
+        core->error_release(error);
+        error = NULL;
+        request.initial_latents = (trtmc_f32_view){latents, UINT64_MAX};
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "class image replay count cannot overflow host storage");
+        core->error_release(error);
+        error = NULL;
+        request.initial_latents = (trtmc_f32_view){latents, 3};
+        check(generate_class->run(single, &request, NULL, &result, &error) == TRTMC_UNSUPPORTED &&
+                  !result,
+              "another provider's class image table cannot enable an undeclared contract");
+        core->error_release(error);
+        error = NULL;
+        check(success(generate_class->run(class_model, &request, NULL, &result, &error), &error),
+              "class image model recovers after rejected calls");
+        core->model_release(class_model);
+        check(success(generate_class->result_view(result, &view, &error), &error) &&
+                  view.pixels[2] == 0.625F,
+              "C class image result keeps its model and pixels alive");
+        core->result_release(result);
+        result = NULL;
+    }
     core->model_release(single);
     remove(bundle);
     remove(single_bundle);

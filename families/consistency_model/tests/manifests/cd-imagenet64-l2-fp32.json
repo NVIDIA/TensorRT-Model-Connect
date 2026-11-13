@@ -1,0 +1,25 @@
+{
+  "name": "cd-imagenet64-l2-fp32",
+  "family": "consistency_model",
+  "task": "class_id_to_image",
+  "hf_id": "openai/diffusers-cd_imagenet64_l2",
+  "hf_revision": "5f462e4403fc37b72ec6004e806c71805db22387",
+  "bundle": "consistency.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "consistency-seeded-class",
+      "class_id": 207,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "consistency-replayed-class",
+      "class_id": 88,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}

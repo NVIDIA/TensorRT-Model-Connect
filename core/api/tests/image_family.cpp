@@ -15,6 +15,7 @@ namespace {
 using namespace trtmc::internal;
 
 class ImageFixture final : public IModel,
+                           public IClassIdToImage,
                            public ITextToImage,
                            public IImagesTextToImageEdit,
                            public IMaskedImageTextToImage,
@@ -23,6 +24,8 @@ class ImageFixture final : public IModel,
     explicit ImageFixture(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_.find("class_image") == 0)
+            return {bind<IClassIdToImage>(*this, fields_for(IClassIdToImage::kTask))};
         if (mode_ == "single_only")
             return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask))};
         return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask)),
@@ -42,6 +45,18 @@ class ImageFixture final : public IModel,
         if (task_id == IBatchTextToImage::kTask)
             return batch;
         return single;
+    }
+    ImageResult run(const ClassIdToImageRequest& input, ConfigView config) override {
+        const auto level = parse(IClassIdToImage::kTask, config);
+        if (input.class_id > 255)
+            throw std::invalid_argument("fixture class vocabulary has 256 entries");
+        if (mode_ == "class_image_bad_empty")
+            return {};
+        auto result = replay(image(level, static_cast<float>(input.class_id) / 255.0F, 0.125F),
+                             input.initial_latents);
+        if (mode_ == "class_image_bad_shape")
+            result.pixels.pop_back();
+        return result;
     }
     ImageResult run(const TextToImageRequest& input, ConfigView config) override {
         const auto level = parse(ITextToImage::kTask, config);

@@ -46,6 +46,12 @@ inline bool is_worker_completion(const ImageResult& result) noexcept {
            result.channels == 3 && result.pixels.empty();
 }
 
+struct ClassIdToImageRequest {
+    // Ordinal in the loaded family's declared class vocabulary.
+    std::uint64_t class_id{0};
+    // Optional borrowed float32 in the family's documented latent layout.
+    Span<const float> initial_latents{};
+};
 struct TextToImageRequest {
     std::string_view prompt;
     // Borrowed float32 in the loaded family's latent layout. Empty selects
@@ -68,6 +74,14 @@ struct BatchTextToImageItem {
 };
 struct BatchTextToImageRequest {
     Span<const BatchTextToImageItem> items;
+};
+
+class IClassIdToImage {
+  public:
+    using TaskInterface = IClassIdToImage;
+    static constexpr std::string_view kTask = "class_id_to_image";
+    virtual ~IClassIdToImage() = default;
+    virtual ImageResult run(const ClassIdToImageRequest&, ConfigView) = 0;
 };
 
 class ITextToImage {
