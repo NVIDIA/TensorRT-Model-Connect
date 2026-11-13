@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned XLM-RoBERTa-XL checkpoint -> TensorRT bundle -> native Task -> exact greedy tokens."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
+from tools.e2e_evidence import evidence_stage, record_evidence
+
+ROOT = Path(__file__).parent
+MANIFEST = json.loads((ROOT / "manifests/xlm-roberta-xl.json").read_text())
+
+
+def pytest_generate_tests(metafunc):
+    if "case" not in metafunc.fixturenames:
+        return
+    model_filters = set()
+    for value in metafunc.config.getoption("--e2e-model"):
+        model_filters.update(value.split(","))
+    models_file = metafunc.config.getoption("--e2e-models-file")
+    if models_file:
+        model_filters.update(Path(models_file).read_text().splitlines())
+    case_filters = set()
+    for value in metafunc.config.getoption("--e2e-testcase"):
+        case_filters.update(value.split(","))
+    enabled = bool(model_filters or case_filters)
+    parameters = []
+    for case in MANIFEST["testcases"]:
+        if model_filters and not model_filters.intersection({"xlm_roberta_xl", MANIFEST["name"], case["name"]}):
+            continue
+        if case_filters and case["name"] not in case_filters:
+            continue
+        marks = [] if enabled else [pytest.mark.skip(reason="select XLM-RoBERTa-XL E2E explicitly")]
+        parameters.append(pytest.param(case, id=case["name"], marks=marks))
+    metafunc.parametrize("case", parameters)
+
+
+def _checkpoint():
+    path = os.environ.get("TRTMC_XLM_ROBERTA_XL_MODEL_DIR")
+    if path:
+        return Path(path)
+    from huggingface_hub import snapshot_download
+    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+                                  local_files_only=True))
+
+
+def _reference(model_dir, texts, capacity):
+    import torch
+    from transformers import AutoTokenizer, XLMRobertaXLModel
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+    model = XLMRobertaXLModel.from_pretrained(
+        model_dir, dtype=torch.float32, trust_remote_code=False, attn_implementation="eager",
+        add_pooling_layer=False,
+    ).cuda().eval()
+    results = []
+    for text in texts:
+        inputs = tokenizer(text, return_tensors="pt", padding="max_length", max_length=capacity).to("cuda")
+        with torch.inference_mode():
+            output = model(**inputs).last_hidden_state[0, 0].float().cpu().tolist()
+        results.append({"source_ids": tokenizer.encode(text), "data": output, "dim": model.config.hidden_size})
+    return results
+
+
+def test_official_checkpoint_e2e(case, tmp_path):
+    import numpy as np
+    from families.xlm_roberta_xl.tests.encoder_check import check_encoder
+
+    assert case["reference_precision"] == "fp32"
+    check_encoder()
+    model_dir = _checkpoint()
+    assert resolve_family(load_model_metadata(model_dir))[0] == "xlm_roberta_xl"
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    consumer = runtime / "xlm_roberta_xl_e2e"
+    assert consumer.is_file()
+    texts = [*case["texts"], case["texts"][0]]
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
+                                    "hf_revision": MANIFEST["hf_revision"]})
+    with evidence_stage("reference"):
+        expected = _reference(model_dir, texts, MANIFEST["max_sequence_length"])
+    assert expected[0]["data"] != expected[1]["data"], "reference must respond to its input"
+    record_evidence("reference", expected)
+    bundle = tmp_path / MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
+                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
+                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps(texts, ensure_ascii=False))
+    with evidence_stage("native"):
+        command = [str(consumer), str(bundle), str(runtime), str(requests)]
+        result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
+        record_evidence("commands", {"argv": command})
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
+    record_evidence("native", actual)
+    with evidence_stage("compare"):
+        assert len(actual) == len(expected)
+        for native, reference in zip(actual, expected):
+            assert native["source_ids"] == reference["source_ids"]
+            assert native["dim"] == reference["dim"]
+            assert len(native["data"]) == reference["dim"]
+            np.testing.assert_allclose(native["data"], reference["data"], rtol=0, atol=case["max_abs_error"])
+        assert actual[0] == actual[-1]
