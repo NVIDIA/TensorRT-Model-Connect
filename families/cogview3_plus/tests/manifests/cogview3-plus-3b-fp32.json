@@ -1,0 +1,29 @@
+{
+  "name": "cogview3-plus-3b-fp32",
+  "family": "cogview3_plus",
+  "task": "text_to_image",
+  "hf_id": "zai-org/CogView3-Plus-3B",
+  "hf_revision": "5d70e40732ac0efac98524c51a7fa9c82707f1e5",
+  "bundle": "cogview3-plus.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "cogview3-unguided",
+      "prompt": "A red ceramic bowl on a wooden table.",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "cogview3-guided-replay",
+      "prompt": "A quiet mountain lake at sunrise.",
+      "num_steps": 3,
+      "guidance_scale": 5.0,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}
