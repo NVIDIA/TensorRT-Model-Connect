@@ -67,7 +67,8 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     target = request.getfixturevalue("bundle")
     source = Path(os.environ["TRTMC_REFERENCE_SOURCE_DIR"])
     revision = subprocess.check_output(
-        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+        ["git", "-c", "safe.directory=" + str(source), "-C", str(source), "rev-parse", "HEAD"],
+        text=True,
     ).strip()
     assert revision == json.loads((ROOT / "reference-source.json").read_text())["revision"]
     inputs = tmp_path / "input.json"
