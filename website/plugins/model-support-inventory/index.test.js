@@ -204,6 +204,19 @@ test('keeps existing detector and structure-prediction manifests supported', (co
     .cliCommands, []);
 });
 
+test('audio codec recipes advertise both integer encode and decode commands', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_codec', 'beta');
+  const inventory = collectModelSupportInventory(root);
+  const profile = inventory.modelProfiles.find((item) => item.task === 'audio_codec');
+  assert.deepEqual(profile.cliCommands, ['decode-audio', 'encode-audio']);
+  const recipe = inventory.taskRecipes.find((item) => item.task === 'audio_codec');
+  assert.equal(recipe.category, 'Audio');
+  assert.equal(recipe.hfUrl, null);
+  assert.deepEqual(recipe.families[0].cliCommands, ['encode-audio', 'decode-audio']);
+});
+
 test('rejects unknown Tasks including inherited object property names', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));
