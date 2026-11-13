@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+add_library(trtmc_model_colmodernvbert SHARED pipeline.cpp plugin.cpp bpe_tokenizer.cpp image_preprocess.cpp)
+target_include_directories(trtmc_model_colmodernvbert PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+target_include_directories(trtmc_model_colmodernvbert SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+target_link_libraries(trtmc_model_colmodernvbert PRIVATE trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY})
+target_compile_options(trtmc_model_colmodernvbert PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(trtmc_model_colmodernvbert PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+install(TARGETS trtmc_model_colmodernvbert LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_colmodernvbert_sdk_cpp ${PROJECT_SOURCE_DIR}/families/colmodernvbert/tests/sdk_consumer.cpp)
+  target_link_libraries(test_colmodernvbert_sdk_cpp PRIVATE trtmc_model_colmodernvbert trtmc_c nlohmann_json::nlohmann_json)
+  target_include_directories(test_colmodernvbert_sdk_cpp PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_compile_options(test_colmodernvbert_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_colmodernvbert_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(test_colmodernvbert_math ${PROJECT_SOURCE_DIR}/families/colmodernvbert/tests/cpp/test_math.cpp)
+  target_link_libraries(test_colmodernvbert_math PRIVATE trtmc_model_colmodernvbert)
+  target_include_directories(test_colmodernvbert_math SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_include_directories(test_colmodernvbert_math PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_compile_options(test_colmodernvbert_math PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME colmodernvbert_math COMMAND test_colmodernvbert_math)
+  set_tests_properties(colmodernvbert_math PROPERTIES LABELS "cpu")
+endif()
