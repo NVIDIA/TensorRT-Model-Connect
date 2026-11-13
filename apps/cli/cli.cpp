@@ -104,6 +104,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"layout", {CommandKind::kLayout, {"--image"}}},
+        {"extract-audio-features", {CommandKind::kExtractAudioFeatures, {"--input"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -976,6 +977,15 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"top_score", result.top_score}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kExtractAudioFeatures: {
+        const auto audio = io::read_wav_interleaved(require_option(command, "--input"));
+        const auto result = require_interface<IAudioFeatureExtractor>(task).extract(
+            {{audio.samples.data(), audio.samples.size()}, audio.sample_rate, audio.channels});
+        require_finite(result.features, "audio features");
+        write_json(output, {{"features", result.features}, {"frames", result.frames}, {"dim", result.dim},
+                            {"sample_rate", result.sample_rate}, {"hop_length", result.hop_length}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kDetect: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IObjectDetection>(task).detect(
@@ -1787,7 +1797,7 @@ void print_usage(std::ostream& output) {
               "Execution commands:\n"
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
-              "  classify-video,\n"
+              "  classify-video, extract-audio-features,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
@@ -1817,6 +1827,7 @@ void print_usage(std::ostream& output) {
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
+              "  extract-audio-features BUNDLE --input WAV returns frame features and their sample stride.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"

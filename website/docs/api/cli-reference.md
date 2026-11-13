@@ -109,7 +109,7 @@ Common load options are:
 | Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
-| Audio | `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
+| Audio | `extract-audio-features --input WAV`, `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
 | Audio codecs | `encode-audio --input WAV --output CODES.json [--num-codebooks N]`, `decode-audio --input CODES.json --output WAV` |
 | Transcription | `transcribe --input WAV`, repeatable-input `transcribe-batch`, or `transcribe-streaming --input WAV` |
 | Image and video generation | `generate-image`, `generate-image-batch`, or `generate-video`, each with the command-specific prompt/output options |
@@ -177,3 +177,8 @@ frames required by the family; each family owns its frame count and preprocessin
 `attention_mask` and `token_type_ids` integer arrays. The family owns token
 vocabulary, length and mask validation. The output contains token-major
 `token_features`, `pooled_features`, `tokens`, and feature width `dim`.
+
+`extract-audio-features BUNDLE --input audio.wav` preserves the decoded sample
+rate and channels for family validation and returns frame-major `features`,
+`frames`, feature width `dim`, `sample_rate`, and the frame stride `hop_length`
+in PCM samples. Each family owns supported audio formats and preprocessing.

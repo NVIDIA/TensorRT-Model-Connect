@@ -284,3 +284,11 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+### Audio feature bundles
+
+The release-coupled `IAudioFeatureExtractor` Task accepts `AudioFeatureRequest`
+with an interleaved PCM span, sample rate and channel count. The caller retains
+sample storage throughout `extract()`. `AudioFeatureResult` returns frame-major
+features with frame count, feature width, sample rate and frame stride in PCM
+samples. The family owns supported formats, preprocessing and frame semantics.
