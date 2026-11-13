@@ -1,0 +1,25 @@
+{
+  "name": "deimv2-dinov3-x-coco-fp32",
+  "family": "deimv2",
+  "task": "image_to_boxes",
+  "hf_id": "alessioarcara/deimv2-deimv2_dinov3_x_coco",
+  "hf_revision": "e045db5ceced93eabce064f06a7dd0005393181e",
+  "bundle": "deimv2.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "deimv2-street",
+      "image": "fixtures/street.png",
+      "mirror": false,
+      "threshold": 0.7,
+      "premerge": true
+    },
+    {
+      "name": "deimv2-street-mirrored",
+      "image": "fixtures/street.png",
+      "mirror": true,
+      "threshold": 0.7,
+      "premerge": true
+    }
+  ]
+}
