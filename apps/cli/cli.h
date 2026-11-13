@@ -30,6 +30,7 @@ enum class CommandKind {
     kEmbed,
     kRerank,
     kClassify,
+    kClassifyVideo,
     kDetect,
     kExtractFeatures,
     kPredictStructure,

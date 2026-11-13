@@ -98,6 +98,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
+        {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
@@ -892,6 +893,25 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"top_score", result.top_score}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kClassifyVideo: {
+        if (command.frames.empty())
+            throw std::invalid_argument("classify-video requires at least one --frame");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        VideoClassificationRequest request;
+        for (const auto& image : images)
+            request.frames.push_back({image.pixels.data(), image.pixels.size(), image.height,
+                                      image.width, VideoFrameFormat::kRgbFloat32});
+        const auto result = require_interface<IVideoClassification>(task).classify(request);
+        require_finite(result.logits, "video classification logits");
+        if (!std::isfinite(result.top_score))
+            throw std::runtime_error("video classification returned a non-finite top score");
+        write_json(output, {{"logits", result.logits}, {"top_class", result.top_class},
+                            {"top_score", result.top_score}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kDetect: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IObjectDetection>(task).detect(
@@ -1614,7 +1634,7 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, detect, extract-features,\n"
+              "  run, encode, embed, rerank, classify, classify-video, detect, extract-features,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
@@ -1640,7 +1660,8 @@ void print_usage(std::ostream& output) {
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
-              "  classify BUNDLE --image FILE stays the image path.\n\n"
+              "  classify BUNDLE --image FILE stays the image path.\n"
+              "  classify-video BUNDLE --frame FILE [--frame FILE ...] scores ordered RGB frames.\n\n"
               "BYOK options:\n"
               "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
               "Runtime-sized KV cache:\n"

@@ -314,6 +314,12 @@ struct VideoFrameView {
     VideoFrameFormat format{VideoFrameFormat::kRgb8};
 };
 
+// Frames are ordered in time. RGB8 uses scalar byte count; RGB float uses
+// scalar float count and values in [0,1]. The caller retains storage during classify().
+struct VideoClassificationRequest {
+    std::vector<VideoFrameView> frames;
+};
+
 struct VideoSegmentationRequest {
     std::vector<VideoFrameView> frames;
     std::string text_prompt;
@@ -770,6 +776,13 @@ class IImageClassification : public virtual ITask {
     const char* task() const noexcept override { return kTask; }
     virtual ClassificationResult classify(const float* pixels, std::int32_t height,
                                           std::int32_t width) = 0;
+};
+
+class IVideoClassification : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "video_classification";
+    const char* task() const noexcept override { return kTask; }
+    virtual ClassificationResult classify(const VideoClassificationRequest& request) = 0;
 };
 
 class IObjectDetection : public virtual ITask {
