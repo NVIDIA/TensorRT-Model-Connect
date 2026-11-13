@@ -1,0 +1,19 @@
+{
+  "name": "timesfm-2.5-200m",
+  "hf_id": "google/timesfm-2.5-200m-transformers",
+  "hf_revision": "5a9806b9b291fad9233b5249d88263f1846304d3",
+  "bundle": "timesfm-2.5-200m.bundle",
+  "family": "timesfm2_5",
+  "task": "time_series_forecast",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "timesfm-2.5-200m-point-forecast",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_abs_error": 0.001
+    }
+  ]
+}
