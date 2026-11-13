@@ -83,7 +83,7 @@ std::vector<std::string> split_owlvit_phrases(std::string_view text) {
 }
 
 OwlViTPipeline::OwlViTPipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
-                             std::shared_ptr<ITokenizer> tokenizer, OwlViTRuntimeConfig config)
+                               std::shared_ptr<ITokenizer> tokenizer, OwlViTRuntimeConfig config)
     : vision_(std::move(vision)), text_(std::move(text)), tokenizer_(std::move(tokenizer)),
       config_(std::move(config)) {
     if (!vision_ || !text_)
@@ -128,7 +128,7 @@ std::vector<float> OwlViTPipeline::embed_query(const std::string& phrase) {
 }
 
 internal::GroundedBoxesResult OwlViTPipeline::run(const internal::ImageTextToBoxesRequest& request,
-                                                 internal::ConfigView config) {
+                                                  internal::ConfigView config) {
     const float threshold = threshold_from(config, "score_threshold", config_.score_threshold);
 
     const internal::ImageView& image = request.image;

@@ -24,10 +24,10 @@ struct OwlViTResizeShape {
 
 // Direct resize to the checkpoint dimensions, preserving the full source image.
 OwlViTResizeShape compute_owlvit_resize_shape(std::int32_t image_height, std::int32_t image_width,
-                                          const OwlViTPreprocessConfig& config);
+                                              const OwlViTPreprocessConfig& config);
 
 std::vector<float> preprocess_owlvit_image(const float* image_pixels, std::int32_t image_height,
-                                         std::int32_t image_width,
-                                         const OwlViTPreprocessConfig& config);
+                                           std::int32_t image_width,
+                                           const OwlViTPreprocessConfig& config);
 
 } // namespace trtmc

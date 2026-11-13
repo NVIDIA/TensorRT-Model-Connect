@@ -83,6 +83,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     auto vision = trtmc::owlvit::load_engine(context.backend, vision_plan, "vision");
     auto text = trtmc::owlvit::load_engine(context.backend, text_plan, "text");
     return new trtmc::OwlViTPipeline(std::move(vision), std::move(text),
-                                    std::shared_ptr<trtmc::ITokenizer>(std::move(tokenizer)),
-                                    std::move(config));
+                                     std::shared_ptr<trtmc::ITokenizer>(std::move(tokenizer)),
+                                     std::move(config));
 }

@@ -34,7 +34,7 @@ struct OwlViTRuntimeConfig {
 class OwlViTPipeline final : public internal::IModel, public internal::IImageTextToBoxes {
   public:
     OwlViTPipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
-                  std::shared_ptr<ITokenizer> tokenizer, OwlViTRuntimeConfig config);
+                   std::shared_ptr<ITokenizer> tokenizer, OwlViTRuntimeConfig config);
 
     const char* task() const noexcept override { return internal::IImageTextToBoxes::kTask.data(); }
     std::vector<internal::TaskInstance> task_bindings() override;
