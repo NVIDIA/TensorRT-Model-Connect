@@ -1,0 +1,29 @@
+{
+  "name": "chrono-sdnq-edit-fp32",
+  "family": "chrono_sdnq",
+  "task": "images_text_to_image_edit",
+  "hf_id": "Disty0/ChronoEdit-14B-SDNQ-uint4-svd-r32",
+  "hf_revision": "2edaa00fe74ea861ca1e272e921105a72afb00cd",
+  "bundle": "chrono_sdnq.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "red-square",
+      "prompt": "Change the gray square to red.",
+      "seed": 7,
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "blue-circle",
+      "prompt": "Change the gray circle to blue.",
+      "seed": 13,
+      "num_steps": 3,
+      "guidance_scale": 2.5,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}

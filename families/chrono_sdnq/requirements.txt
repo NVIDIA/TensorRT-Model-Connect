@@ -1,0 +1,8 @@
+torch>=2.12
+diffusers==0.39.0
+transformers==5.2.0
+accelerate>=1.12
+safetensors>=0.6
+onnx>=1.17
+numpy>=1.26
+sentencepiece>=0.2
