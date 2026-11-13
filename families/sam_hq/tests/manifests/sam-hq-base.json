@@ -1,0 +1,16 @@
+{
+  "name": "sam-hq-base-image-features",
+  "hf_id": "syscv-community/sam-hq-vit-base",
+  "hf_revision": "f906a2e3f60fda2f12eb717cef18614f66c43124",
+  "family": "sam_hq",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "sam-hq-base-image-features.bundle",
+  "testcases": [
+    {
+      "name": "sam-hq-base-image-features",
+      "premerge": true
+    }
+  ]
+}
