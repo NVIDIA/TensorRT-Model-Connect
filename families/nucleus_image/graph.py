@@ -49,7 +49,7 @@ class BatchedExperts(torch.nn.Module):
 
 
 class ExpertChoice(torch.nn.Module):
-    """Expert-choice scatter sums expressed as incidence-matrix products."""
+    """Published expert-choice routing and shared-base scatter accumulation."""
 
     def __init__(self, original):
         super().__init__()
@@ -77,14 +77,15 @@ class ExpertChoice(torch.nn.Module):
         indices = affinity.topk(capacity, dim=-1).indices
         gating = affinity.gather(-1, indices).reshape(-1, 1)
         indices = indices.reshape(-1)
-        incidence = (
-            indices[:, None] == torch.arange(sequence, device=indices.device)[None]
-        ).float()
-        score_sums = incidence.transpose(0, 1) @ gating
-        gating = gating / (score_sums[indices] + 1e-12) * self.route_scale
+        score_sums = torch.zeros(sequence, device=gating.device, dtype=gating.dtype).scatter_add(
+            0, indices, gating.reshape(-1)
+        )
+        gating = gating / (score_sums[indices, None] + 1e-12) * self.route_scale
         routed = self.experts(hidden_states.reshape(sequence, dim)[indices], None) * gating
-        combined = incidence.transpose(0, 1) @ routed
-        return self.shared_expert(hidden_states) + combined.reshape(batch, sequence, dim)
+        shared = self.shared_expert(hidden_states).reshape(sequence, dim)
+        return shared.scatter_add(0, indices[:, None].expand(-1, dim), routed).reshape(
+            batch, sequence, dim
+        )
 
 
 def rotate(hidden, cosine, sine):
@@ -311,6 +312,8 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
     del module
     gc.collect()
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    if not trt.init_libnvinfer_plugins(logger, ""):
+        raise RuntimeError("nucleus_image cannot initialize TensorRT's standard scatter plugin")
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     parser = trt.OnnxParser(network, logger)
