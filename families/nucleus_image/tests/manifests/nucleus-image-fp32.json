@@ -1,0 +1,29 @@
+{
+  "name": "nucleus-image-fp32",
+  "family": "nucleus_image",
+  "task": "text_to_image",
+  "hf_id": "NucleusAI/Nucleus-Image",
+  "hf_revision": "5e963db4fd0a65c7e4faf53ca2d4eca567c4dcfa",
+  "bundle": "nucleus_image.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "nucleus-image-lighthouse",
+      "prompt": "A small lighthouse on a rocky coastline at sunset.",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "nucleus-image-cup-replay",
+      "prompt": "A red ceramic cup on the left of two blue books.",
+      "num_steps": 3,
+      "guidance_scale": 4.0,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}
