@@ -1,0 +1,53 @@
+{
+  "name": "audioldm2",
+  "hf_id": "cvssp/audioldm2",
+  "hf_revision": "c8e7e189d324425c05c4c2f81214041ef4107983",
+  "bundle": "audioldm2.bundle",
+  "family": "audioldm2",
+  "task": "audio_diffusion_generation",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "diffusers_version": "0.43.0",
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "audioldm2",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "A dog is barking.",
+        "Rain.",
+        "A soft piano plays in a caf\u00e9.",
+        "A dog is barking."
+      ],
+      "negative_prompts": [
+        "",
+        "speech and traffic",
+        "noise",
+        ""
+      ],
+      "steps": [
+        2,
+        1,
+        2,
+        2
+      ],
+      "guidance_scales": [
+        3.5,
+        4.0,
+        3.5,
+        3.5
+      ],
+      "seeds": [
+        437,
+        438,
+        439,
+        437
+      ],
+      "waveform_atol": 0.0002,
+      "waveform_rtol": 0.0002
+    }
+  ]
+}

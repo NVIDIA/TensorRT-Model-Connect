@@ -1,0 +1,43 @@
+# AudioLDM2
+
+Builds `cvssp/audioldm2` as a family-owned FP32 TensorRT text-to-audio pipeline.
+The family owns CLAP and T5 text encoding, dual projection, continuous GPT-2
+conditioning, the three-context diffusion UNet, deterministic DDIM updates,
+spectrogram VAE decoding, HiFi-GAN synthesis, and native tokenization.
+
+The profile produces one 2.56-second mono waveform at 16 kHz (40960 samples).
+Both tokenizers accept at most 64 tokens. The negative T5 prompt is truncated to
+the positive prompt's length, following the published pipeline. Eight continuous
+GPT-2 vectors condition the UNet. Generation supports 1–8 DDIM steps and guidance
+from one through twenty; defaults are two steps and guidance 3.5. The native
+pipeline preserves the scheduler's offset, final alpha, absolute GPT-2 positions,
+and the published crop of the vocoder's 40992-sample output.
+
+```bash
+python -m tensorrt_model_connect build CHECKPOINT -o audioldm2.bundle \
+  --family audioldm2 --task audio_diffusion_generation --precision fp32 \
+  --max-sequence-length 64
+trtmc generate-audio-diffusion audioldm2.bundle --prompt 'A dog is barking.' \
+  --num-steps 2 --guidance-scale 3.5 --duration-seconds 2.56 \
+  --seed 437 --output audio.wav
+pytest families/audioldm2/tests --e2e-model audioldm2
+```
+
+A nonnegative seed reproduces native Gaussian latent generation. Seed minus one
+uses fresh entropy. To replay identical inputs across implementations, supply
+8192 finite float32 values in `[1,8,64,16]` layout with `--initial-latents-raw`.
+The public `IAudioDiffusionGeneration` Task accepts the same controls.
+
+The manifest pins the checkpoint and reference package versions. Small-model
+comparisons cover text embeddings and layers, projection, continuous decoding,
+UNet blocks, VAE blocks, vocoder output, and DDIM updates at 5e-5 absolute and
+relative tolerance. Full-checkpoint validation compares every waveform sample
+at 0.0002 absolute and relative tolerance and checks exact native repeats,
+negative prompts, UTF-8 input, invalid request recovery, seeded generation,
+and float32 WAV output. The Transformers v5 reference adapter restores only
+GPT2Model's generic generation bookkeeping callback; upstream numerical modules
+and AudioLDM2Pipeline orchestration remain unchanged.
+
+Native compilation requires ICU and SentencePiece. Quantization, sharding,
+variable audio duration, transcription conditioning, waveform ranking, and KV
+caching are outside this profile.

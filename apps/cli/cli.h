@@ -44,6 +44,7 @@ enum class CommandKind {
     kVideoSegment,
     kDescribeVideo,
     kGenerateAudio,
+    kGenerateAudioDiffusion,
     kTranscribe,
     kTranscribeBatch,
     kTranscribeStreaming,

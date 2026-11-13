@@ -515,6 +515,17 @@ struct AudioGenerationConfig {
     std::string description;
 };
 
+struct AudioDiffusionConfig {
+    // Zero steps or duration and guidance -1 select the bundle defaults.
+    std::int32_t num_steps{0};
+    float duration_seconds{0.0F};
+    float guidance_scale{-1.0F};
+    std::int32_t seed{-1};
+    std::string negative_prompt;
+    // Optional float32 latent replay in the family profile's declared layout.
+    std::vector<float> initial_latents;
+};
+
 // Legacy mono streaming callback; multichannel streaming uses AudioChunkView.
 using AudioChunkCallback =
     std::function<void(const float* samples, std::int32_t num_samples, std::int32_t sample_rate)>;
@@ -770,6 +781,14 @@ class IAudioGeneration : public virtual ITask {
     const char* task() const noexcept override { return kTask; }
     virtual AudioResult generate_audio(const std::string& prompt,
                                        const AudioGenerationConfig& config = {}) = 0;
+};
+
+class IAudioDiffusionGeneration : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_diffusion_generation";
+    const char* task() const noexcept override { return kTask; }
+    virtual AudioResult generate_audio(const std::string& prompt,
+                                       const AudioDiffusionConfig& config = {}) = 0;
 };
 
 // Optional task capability for families that produce audio before an utterance

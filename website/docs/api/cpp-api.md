@@ -334,3 +334,14 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+## Audio diffusion generation
+
+`IAudioDiffusionGeneration::generate_audio(prompt, config)` returns `AudioResult`
+with interleaved floating-point PCM samples, sample rate, channel count, and total
+scalar sample count. `AudioDiffusionConfig` carries `num_steps`,
+`duration_seconds`, `guidance_scale`, `seed`, `negative_prompt`, and optional
+`initial_latents`. Zero steps or duration and guidance minus one select family
+defaults. Seed minus one uses fresh entropy; nonnegative values request native
+reproducibility. Families validate duration, sampling, and latent tensor profiles.
+Supplying initial latents allows identical diffusion inputs across implementations.

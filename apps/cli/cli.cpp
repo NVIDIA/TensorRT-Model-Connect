@@ -130,6 +130,10 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
            "--seed", "--stream", "--chunk-frames", "--language"}}},
+        {"generate-audio-diffusion",
+         {CommandKind::kGenerateAudioDiffusion,
+          {"--prompt", "--negative-prompt", "--output", "--num-steps", "--guidance-scale",
+           "--duration-seconds", "--seed", "--initial-latents-raw"}}},
         {"transcribe",
          {CommandKind::kTranscribe,
           {"--input", "--max-output-tokens", "--source-language", "--target-language",
@@ -1529,6 +1533,25 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"num_samples", result.samples.size()}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kGenerateAudioDiffusion: {
+        AudioDiffusionConfig config;
+        config.num_steps = int_option(command, "--num-steps", config.num_steps, 0);
+        config.duration_seconds = float_option(command, "--duration-seconds", config.duration_seconds);
+        config.guidance_scale = float_option(command, "--guidance-scale", config.guidance_scale);
+        config.seed = int_option(command, "--seed", config.seed, -1);
+        if (has_option(command, "--negative-prompt"))
+            config.negative_prompt = command.options.at("--negative-prompt");
+        if (has_option(command, "--initial-latents-raw"))
+            config.initial_latents = read_float32_file(command.options.at("--initial-latents-raw"));
+        const auto path = require_option(command, "--output");
+        const auto result = require_interface<IAudioDiffusionGeneration>(task).generate_audio(
+            require_option(command, "--prompt"), config);
+        require_finite(result.samples, "generated audio");
+        io::write_wav(result, path);
+        write_json(output, {{"output", path}, {"sample_rate", result.sample_rate},
+                            {"num_channels", result.num_channels}, {"num_samples", result.samples.size()}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
         auto& transcription = require_interface<ITranscription>(task);
@@ -2018,7 +2041,8 @@ void print_usage(std::ostream& output) {
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
-              "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
+              "  segment-prompted, describe-video, video-segment, generate-audio,\n"
+              "  generate-audio-diffusion, transcribe,\n"
               "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"
