@@ -1,0 +1,24 @@
+{
+  "name": "hrm-text-1b",
+  "hf_id": "sapientinc/HRM-Text-1B",
+  "hf_revision": "22097cbcecdd1301afe30a19a3ee61b96a9863e5",
+  "bundle": "hrm-text-1b.bundle",
+  "family": "hrm_text",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "hrm-text-1b-prefix-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": [
+        "<|im_start|><|object_ref_start|>Color of grass: green\nColor of sky: blue\nColor of snow:<|im_end|>",
+        "<|im_start|><|quad_end|><|object_ref_end|>What is 2 + 3?<|im_end|>",
+        "<|im_start|><|object_ref_start|>The capital of France is<|im_end|>"
+      ]
+    }
+  ]
+}
