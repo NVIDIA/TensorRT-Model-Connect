@@ -1,0 +1,228 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pinned MMS-TTS checkpoint -> TensorRT bundle -> public speech Task -> PCM."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
+from tools.e2e_evidence import evidence_stage, record_evidence
+
+MANIFEST = json.loads((Path(__file__).parent / "manifests/mms-tts-eng.json").read_text())
+
+
+def pytest_generate_tests(metafunc):
+    if "case_name" not in metafunc.fixturenames:
+        return
+    models, cases = set(), set()
+    for value in metafunc.config.getoption("--e2e-model"):
+        models.update(value.split(","))
+    models_file = metafunc.config.getoption("--e2e-models-file")
+    if models_file:
+        models.update(Path(models_file).read_text().splitlines())
+    for value in metafunc.config.getoption("--e2e-testcase"):
+        cases.update(value.split(","))
+    selected = bool(models or cases)
+    parameters = []
+    for case in MANIFEST["testcases"]:
+        if models and not models.intersection({"vits", MANIFEST["name"], case["name"]}):
+            continue
+        if cases and case["name"] not in cases:
+            continue
+        marks = [] if selected else [pytest.mark.skip(reason="select VITS E2E explicitly")]
+        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
+
+
+def _checkpoint():
+    if value := os.environ.get("TRTMC_VITS_MODEL_DIR"):
+        return Path(value)
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
+
+
+def _native_helpers(root, runtime, tmp_path):
+    import torch
+    from transformers import VitsTokenizer
+
+    texts = [
+        "Hello, my dog is cute.",
+        "  A  B  ",
+        "Café and Café",
+        "K İ – 0123456789",
+        "hello\nworld\t!",
+        "A_B's - test",
+        "中文 한국어",
+        "<unk> k",
+        "kk k ak ka",
+        "",
+        " " * 300 + "hello" + " " * 300,
+    ]
+    path = tmp_path / "tokenizer-inputs.json"
+    path.write_text(json.dumps(texts, ensure_ascii=False))
+    result = subprocess.run(
+        [str(runtime / "vits_tokenizer"), str(root / "vocab.json"), str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    tokenizer = VitsTokenizer.from_pretrained(root, trust_remote_code=False)
+    assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
+    counts = [1, 2, 9, 16, 17, 31, 32, 33, 148, 383, 10000, 2, 192 * 157]
+    for seed in (0, 555, 2027, 2**32 + 555):
+        result = subprocess.run(
+            [str(runtime / "vits_noise"), str(seed), *map(str, counts)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        actual = json.loads(result.stdout)
+        generator = torch.Generator().manual_seed(seed)
+        assert len(actual) == len(counts)
+        for values, count in zip(actual, counts):
+            expected = torch.randn(count, generator=generator)
+            torch.testing.assert_close(torch.tensor(values), expected, atol=2e-6, rtol=2e-6)
+        for tokens, frames in ((3, 1), (7, 13), (41, 157)):
+            result = subprocess.run(
+                [
+                    str(runtime / "vits_noise"),
+                    str(seed),
+                    "--audio",
+                    str(tokens),
+                    "192",
+                    str(frames),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            actual = json.loads(result.stdout)
+            torch.manual_seed(seed)
+            expected_duration = torch.randn(1, 2, tokens)
+            template = torch.empty(1, frames, 192).transpose(1, 2)
+            expected_acoustic = torch.randn_like(template)
+            torch.testing.assert_close(
+                torch.tensor(actual["duration"]),
+                expected_duration.reshape(-1),
+                atol=2e-6,
+                rtol=2e-6,
+            )
+            torch.testing.assert_close(
+                torch.tensor(actual["acoustic"]),
+                expected_acoustic.reshape(-1),
+                atol=2e-6,
+                rtol=2e-6,
+            )
+
+
+def _reference(root, requests):
+    import torch
+    from transformers import VitsModel, VitsTokenizer
+
+    torch.set_num_threads(8)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    tokenizer = VitsTokenizer.from_pretrained(root, trust_remote_code=False)
+    model = (
+        VitsModel.from_pretrained(
+            root, dtype=torch.float32, use_safetensors=True, trust_remote_code=False
+        )
+        .cpu()
+        .eval()
+    )
+    waveforms = []
+    for request in requests:
+        torch.manual_seed(request["seed"])
+        inputs = tokenizer(request["text"], return_tensors="pt")
+        with torch.inference_mode():
+            result = model(**inputs)
+        waveform = result.waveform[0].numpy()
+        assert waveform.size == int(result.sequence_lengths[0])
+        assert np.isfinite(waveform).all() and np.max(np.abs(waveform)) > 0.01
+        waveforms.append(waveform.copy())
+    return waveforms
+
+
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    from families.vits.tests.math_check import check_vits_stages
+
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    assert case["reference_precision"] == "fp32"
+    check_vits_stages(tmp_path)
+    root = _checkpoint()
+    assert resolve_family(load_model_metadata(root))[0] == "vits"
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_vits.so").is_file()
+    assert (runtime / "libtrtmc_backend_trt.so").is_file()
+    _native_helpers(root, runtime, tmp_path)
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "model_dir": str(root),
+            "hf_id": MANIFEST["hf_id"],
+            "hf_revision": MANIFEST["hf_revision"],
+        },
+    )
+    with evidence_stage("reference"):
+        expected = _reference(root, case["requests"])
+    np.testing.assert_array_equal(expected[0], expected[-1])
+    assert expected[0].shape != expected[1].shape or not np.array_equal(expected[0], expected[1])
+    assert expected[0].shape != expected[2].shape or not np.array_equal(expected[0], expected[2])
+    for index, waveform in enumerate(expected):
+        waveform.tofile(tmp_path / f"reference-{index}.f32")
+    record_evidence(
+        "reference",
+        [
+            {"file": str(tmp_path / f"reference-{i}.f32"), "samples": len(wave)}
+            for i, wave in enumerate(expected)
+        ],
+    )
+    bundle = tmp_path / MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                root,
+                bundle,
+                MANIFEST["family"],
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            )
+        )
+    inputs = tmp_path / "requests.json"
+    inputs.write_text(json.dumps(case["requests"]))
+    with evidence_stage("native"):
+        command = [str(runtime / "vits_e2e"), str(bundle), str(runtime), str(inputs), str(tmp_path)]
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
+        record_evidence("commands", {"argv": command})
+    assert len(actual) == len(expected)
+    observed = []
+    with evidence_stage("compare"):
+        for item, reference in zip(actual, expected):
+            assert item["sample_rate"] == 16000 and item["channels"] == 1
+            waveform = np.fromfile(tmp_path / item["file"], dtype=np.float32)
+            assert item["samples"] == len(reference) == len(waveform)
+            assert np.isfinite(waveform).all()
+            np.testing.assert_allclose(
+                waveform, reference, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
+            )
+            observed.append(waveform)
+        np.testing.assert_array_equal(observed[0], observed[-1])
+    record_evidence("native", actual)
