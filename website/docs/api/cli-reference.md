@@ -177,3 +177,10 @@ frames required by the family; each family owns its frame count and preprocessin
 `attention_mask` and `token_type_ids` integer arrays. The family owns token
 vocabulary, length and mask validation. The output contains token-major
 `token_features`, `pooled_features`, `tokens`, and feature width `dim`.
+
+### Video-language generation
+
+`trtmc describe-video BUNDLE --frame FIRST --frame NEXT --prompt TEXT`
+passes frames in command-line order and returns generated text and token IDs.
+Use `--max-new-tokens` to bound generation. The command accepts the common
+sampling and chat options; families declare the supported subset and frame profile.
