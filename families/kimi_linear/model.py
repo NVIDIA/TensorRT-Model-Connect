@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP16 Kimi Linear with FP32 recurrent state, statistics, and routing."""
 
+import gc
 import json
 from contextlib import ExitStack
 from pathlib import Path
@@ -408,6 +409,7 @@ def build(request, writer):
         with writer.open_section("embedding.plan") as section:
             graph.save(section)
         del graph
+        gc.collect()
         for layer, kind in enumerate(kinds):
             graph = Graph(weights, cfg, logger)
             prefix = f"model.layers.{layer}"
@@ -429,6 +431,7 @@ def build(request, writer):
             with writer.open_section(f"layer.{layer}.plan") as section:
                 graph.save(section)
             del graph
+            gc.collect()
         graph = Graph(weights, cfg, logger)
         hidden = graph.net.add_input("hidden", trt.float16, (1, cfg["hidden_size"]))
         graph.output(
