@@ -3,15 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/kimi_linear/runtime/tokenizer.h"
+
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    if (argc != 2)
+        return 2;
     std::ifstream file(argv[1]);
     const std::string data((std::istreambuf_iterator<char>(file)), {});
     const auto tokenizer = trtmc::CreateBpeTokenizer(data.data(), data.size(), false);
-    nlohmann::json request; std::cin >> request;
+    nlohmann::json request;
+    std::cin >> request;
     auto results = nlohmann::json::array();
     for (const auto& text : request.at("texts")) {
         const auto ids = tokenizer->encode(text.get<std::string>());
