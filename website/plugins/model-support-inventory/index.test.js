@@ -391,3 +391,12 @@ test('maps video-language generation to its ordered-frame command', () => {
   const [profile] = collectModelSupportInventory(root).modelProfiles;
   assert.deepEqual(profile.cliCommands, ['describe-video']);
 });
+
+test('audio-video text embeddings expose their paired-media command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_video_text_embedding');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'audio_video_text_embedding');
+  assert.equal(recipe.label, 'Audio, video, and text embeddings');
+  assert.deepEqual(recipe.families[0].cliCommands, ['embed-av']);
+});

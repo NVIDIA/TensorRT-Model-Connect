@@ -100,6 +100,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
         {"retrieve-embeddings", {CommandKind::kRetrieveEmbeddings, {"--query", "--image"}}},
+        {"embed-av", {CommandKind::kEmbedAudioVideo, {"--text", "--audio", "--frame"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
@@ -916,6 +917,37 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(
             output,
             {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kEmbedAudioVideo: {
+        auto& embedding = require_interface<IAudioVideoTextEmbedding>(task);
+        const bool text_mode = has_option(command, "--text");
+        const bool media_mode = has_option(command, "--audio") || !command.frames.empty();
+        if (text_mode == media_mode)
+            throw std::invalid_argument(
+                "embed-av requires --text or paired --audio and --frame inputs");
+        if (text_mode) {
+            write_json(output,
+                       embedding_json(embedding.embed_text(require_option(command, "--text"))));
+            return EXIT_SUCCESS;
+        }
+        if (command.frames.empty())
+            throw std::invalid_argument("embed-av requires ordered --frame inputs with --audio");
+        const auto audio = read_audio(require_option(command, "--audio"));
+        if (audio.num_channels != 1)
+            throw std::invalid_argument("embed-av requires mono audio");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        std::vector<VideoFrameView> frames;
+        frames.reserve(images.size());
+        for (const auto& image : images)
+            frames.push_back({image.pixels.data(), image.pixels.size(), image.height, image.width,
+                              VideoFrameFormat::kRgbFloat32});
+        write_json(output, embedding_json(embedding.embed_audio_video(
+                               {audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                               {frames.data(), frames.size()})));
         return EXIT_SUCCESS;
     }
     case CommandKind::kRerank: {
@@ -2013,7 +2045,7 @@ void print_usage(std::ostream& output) {
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
-              "  predict-structure, disparity, depth, geometry,\n"
+              "  embed-av, predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
               "  encode-audio, decode-audio,\n"

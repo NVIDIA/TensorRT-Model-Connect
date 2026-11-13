@@ -1,0 +1,32 @@
+{
+  "name": "pe-av-large",
+  "hf_id": "facebook/pe-av-large",
+  "hf_revision": "0d24878d4107d64bef49e53602fc34ce6f94f6d8",
+  "family": "pe_audio_video",
+  "task": "audio_video_text_embedding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "image_height": 336,
+  "image_width": 336,
+  "video_num_frames": 2,
+  "sample_rate": 48000,
+  "audio_samples": 96000,
+  "trust_remote_code": false,
+  "bundle": "pe-av-large.bundle",
+  "testcases": [
+    {
+      "name": "pe-av-large-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "texts": [
+        "The sound and view of a car.",
+        "An outdoor vehicle.",
+        "An abstract pattern in silence.",
+        "The sound and view of a car."
+      ],
+      "embedding_atol": 0.0002,
+      "embedding_rtol": 0.0002
+    }
+  ]
+}

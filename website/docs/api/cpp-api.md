@@ -328,3 +328,11 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+### Audio, video, and text embedding Task
+
+`IAudioVideoTextEmbedding` exposes `embed_text(text)` and
+`embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
+The media method takes a mono PCM span and ordered `VideoFrameView` values.
+Synchronization, supported profiles, preprocessing, and model execution belong
+to the family.

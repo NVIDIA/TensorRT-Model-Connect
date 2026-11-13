@@ -730,6 +730,16 @@ class IVideoLanguageGeneration : public virtual ITask {
                                       const TextGenerationConfig& config = {}) = 0;
 };
 
+class IAudioVideoTextEmbedding : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_video_text_embedding";
+    const char* task() const noexcept override { return kTask; }
+    virtual EmbeddingResult embed_text(const std::string& text) = 0;
+    virtual EmbeddingResult embed_audio_video(Span<const float> mono_samples,
+                                              std::int32_t sample_rate,
+                                              Span<const VideoFrameView> frames) = 0;
+};
+
 class IImageGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "image_generation";
