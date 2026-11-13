@@ -1,0 +1,16 @@
+{
+  "name": "imagegpt-small",
+  "hf_id": "openai/imagegpt-small",
+  "hf_revision": "10c8a8402cf80c0eaaf31fb5bc86012b34169481",
+  "family": "imagegpt",
+  "task": "image_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "imagegpt-small.bundle",
+  "testcases": [
+    {
+      "name": "imagegpt-small",
+      "premerge": true
+    }
+  ]
+}
