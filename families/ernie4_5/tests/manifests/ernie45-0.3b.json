@@ -1,0 +1,23 @@
+{
+  "name": "ernie45-0.3b",
+  "hf_id": "baidu/ERNIE-4.5-0.3B-PT",
+  "hf_revision": "b565cf6caebdb7a1eadf00100857b1ed5e044f12",
+  "bundle": "ernie45-0.3b.bundle",
+  "family": "ernie4_5",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "ernie45-0.3b-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of France is",
+        "The sum of two and three is"
+      ]
+    }
+  ]
+}
