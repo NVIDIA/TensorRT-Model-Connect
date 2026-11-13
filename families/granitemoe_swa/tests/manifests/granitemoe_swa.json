@@ -1,0 +1,17 @@
+{
+  "name": "granite-swash-moe-3b-features",
+  "hf_id": "ibm-granite/granite-swash-3b-a600m",
+  "hf_revision": "568a94fcfeff42a8cab9ee2ffea89fde12071282",
+  "family": "granitemoe_swa",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 192,
+  "bundle": "granite-swash-moe-3b-features.bundle",
+  "testcases": [
+    {
+      "name": "granite-swash-moe-3b-features",
+      "premerge": true
+    }
+  ]
+}
