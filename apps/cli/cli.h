@@ -28,6 +28,7 @@ enum class CommandKind {
     kRun,
     kEncode,
     kEmbed,
+    kRetrieveEmbeddings,
     kRerank,
     kClassify,
     kDetect,

@@ -757,6 +757,21 @@ class ISpeechToolSessionProvider : public virtual ITask {
                                const SpeechToolSessionConfig& tool_config) = 0;
 };
 
+struct MultiVectorEmbeddingResult {
+    std::vector<float> data;
+    std::int32_t num_vectors{0};
+    std::int32_t dim{0};
+};
+
+class IMultiVectorRetrieval : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "multi_vector_retrieval";
+    const char* task() const noexcept override { return kTask; }
+    virtual MultiVectorEmbeddingResult embed_query(const std::string& query) = 0;
+    virtual MultiVectorEmbeddingResult embed_document(Span<const float> rgb_pixels,
+                                                       std::int32_t height, std::int32_t width) = 0;
+};
+
 class IEmbedding : public virtual ITask {
   public:
     static constexpr const char* kTask = "embedding";

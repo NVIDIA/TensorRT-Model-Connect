@@ -1,0 +1,22 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+#include "families/colqwen2/runtime/tokenizer.h"
+#include "trtmc/runtime/trt_module.h"
+#include "trtmc/task.h"
+namespace trtmc::colqwen2 {
+struct Config {int hidden_size{1536};std::vector<float> mean,standard_deviation;};
+class Pipeline final : public IMultiVectorRetrieval {
+  public:
+    Pipeline(std::unique_ptr<ITrtModule>,std::unique_ptr<ITrtModule>,Tokenizer,Config);
+    MultiVectorEmbeddingResult embed_query(const std::string&) override;
+    MultiVectorEmbeddingResult embed_document(Span<const float>,int,int) override;
+  private:
+    MultiVectorEmbeddingResult encode(const std::vector<std::int32_t>&,std::vector<float>,bool);
+    std::unique_ptr<ITrtModule> vision_,text_;
+    Tokenizer tokenizer_;
+    Config config_;
+};
+}
