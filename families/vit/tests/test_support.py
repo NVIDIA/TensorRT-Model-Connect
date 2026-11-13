@@ -47,3 +47,12 @@ def test_the_headless_and_masked_models_are_not_claimed_as_classifiers():
         support = describe(
             ModelMetadata(config={"architectures": [architecture]}, model_index={}))
         assert support is None or support.tasks == ("image_to_class_scores",)
+
+
+def test_msn_classifier_resolves_without_claiming_the_headless_msn():
+    support = describe(ModelMetadata(config={"model_type": "vit_msn",
+                       "architectures": ["ViTMSNForImageClassification"]}, model_index={}))
+    assert support is not None
+    assert support.tasks == ("image_to_class_scores",)
+    assert describe(ModelMetadata(config={"model_type": "vit_msn",
+                    "architectures": ["ViTMSNModel"]}, model_index={})) is None

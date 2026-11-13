@@ -62,11 +62,12 @@ def resolve(model_dir: Path, weights: dict) -> dict:
     config = json.loads((model_dir / "config.json").read_text())
 
     architectures = config.get("architectures")
-    if architectures is not None and "ViTForImageClassification" not in architectures:
+    supported = {"ViTForImageClassification", "ViTMSNForImageClassification"}
+    if architectures is not None and not supported.intersection(architectures):
         # ViTModel has no classifier and ViTForMaskedImageModeling has a
         # decoder instead; neither produces class scores.
         raise NotImplementedError(
-            f"vit builds ViTForImageClassification, not {architectures}")
+            f"vit builds ViTForImageClassification or ViTMSNForImageClassification, not {architectures}")
 
     activation = config.get("hidden_act", _EXPECTED_ACTIVATION)
     if activation != _EXPECTED_ACTIVATION:

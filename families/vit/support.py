@@ -8,7 +8,7 @@ from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
     model_types=("vit",),
-    architectures=("ViTForImageClassification",),
+    architectures=("ViTForImageClassification", "ViTMSNForImageClassification"),
     tasks=("image_to_class_scores",),
     default_task="image_to_class_scores",
     # fp16 is faster than fp32 on every GPU measured and passes its own E2E
