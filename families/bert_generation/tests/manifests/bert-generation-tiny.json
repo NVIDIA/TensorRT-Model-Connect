@@ -1,0 +1,17 @@
+{
+  "name": "bert-generation-tiny",
+  "hf_id": "ybelkada/random-tiny-BertGenerationModel",
+  "hf_revision": "00adf5448bbb3d7e8d849284d49363a220541039",
+  "family": "bert_generation",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "bert-generation-tiny.bundle",
+  "testcases": [
+    {
+      "name": "bert-generation-tiny",
+      "premerge": true
+    }
+  ]
+}
