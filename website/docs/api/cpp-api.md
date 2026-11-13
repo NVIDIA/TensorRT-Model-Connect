@@ -284,3 +284,12 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+### Keypoint detection bundles
+
+The release-coupled `IKeypointDetection` Task accepts `KeypointDetectionRequest`
+with an interleaved RGB float span, source dimensions and optional pixel-space
+regions. The caller retains image storage throughout `detect_keypoints()`.
+`KeypointDetectionResult` contains instances with source-space coordinates,
+scores, labels and corner-form regions. The family owns region defaults,
+preprocessing, point semantics and confidence calibration.

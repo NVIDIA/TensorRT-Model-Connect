@@ -32,6 +32,7 @@ enum class CommandKind {
     kClassify,
     kDetect,
     kLayout,
+    kDetectKeypoints,
     kExtractFeatures,
     kPredictStructure,
     kDisparity,

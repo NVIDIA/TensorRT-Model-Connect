@@ -1,0 +1,20 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+#include "trtmc/task.h"
+#include "families/sapiens2/runtime/image_preprocess.h"
+#include "trtmc/runtime/trt_module.h"
+#include <memory>
+namespace trtmc::sapiens2 {
+class Pipeline final : public IKeypointDetection {
+ public:
+    Pipeline(std::unique_ptr<ITrtModule> pose,std::unique_ptr<ITrtModule> postprocess,
+             std::array<float,3> mean,std::array<float,3> std);
+    KeypointDetectionResult detect_keypoints(const KeypointDetectionRequest& request) override;
+ private:
+    std::unique_ptr<ITrtModule> pose_,post_;
+    std::array<float,3> mean_,std_;
+};
+}
