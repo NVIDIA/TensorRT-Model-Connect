@@ -731,7 +731,9 @@ typedef struct {
 
 /* End-exclusive UTF-8 byte offsets into the supplied text. Entity spans are
  * nonempty, disjoint and retain subject/object roles regardless of text order. */
-typedef struct { uint64_t begin, end; } trtmc_entity_byte_span_v1;
+typedef struct {
+    uint64_t begin, end;
+} trtmc_entity_byte_span_v1;
 typedef struct {
     trtmc_string_view text;
     trtmc_entity_byte_span_v1 subject, object;
@@ -739,9 +741,11 @@ typedef struct {
 #define TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES "text_entity_pair_to_relation_scores"
 typedef struct {
     trtmc_api_header header;
-    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_text_entity_pair_to_relation_scores_request_v1*,
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*,
+                                  const trtmc_text_entity_pair_to_relation_scores_request_v1*,
                                   const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
-    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_label_scores_view_v1*, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_label_scores_view_v1*,
+                                          trtmc_error**);
 } trtmc_text_entity_pair_to_relation_scores_api_v1;
 
 #ifdef __cplusplus

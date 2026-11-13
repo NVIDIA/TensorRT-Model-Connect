@@ -252,30 +252,45 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
 
 void entity_relations(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
     using namespace trtmc;
-    const auto path = root / "entity_relations.bundle"; bundle(path, "entity_relations");
+    const auto path = root / "entity_relations.bundle";
+    bundle(path, "entity_relations");
     const TextEntityPairToRelationScoresRequest input{"Éva met Zoë.", {0, 4}, {9, 13}};
     const auto model = Model::load(path.string(), options);
     const auto task = model.task<TextEntityPairToRelationScores>();
-    auto result = Model::load(path.string(), options).task<TextEntityPairToRelationScores>().run(input);
-    check(result.labels()[1] == "knows" && result.scores()[0] == -1 && result.scores()[3] == 9 && result.kind() == TRTMC_SCORE_LOGIT,
+    auto result =
+        Model::load(path.string(), options).task<TextEntityPairToRelationScores>().run(input);
+    check(result.labels()[1] == "knows" && result.scores()[0] == -1 && result.scores()[3] == 9 &&
+              result.kind() == TRTMC_SCORE_LOGIT,
           "entity relation scores retain named classes, raw logits and UTF-8 byte roles");
-    auto swapped = input; std::swap(swapped.subject, swapped.object);
-    check(task.run(swapped).scores()[2] == 9, "subject and object roles survive reversed text order");
+    auto swapped = input;
+    std::swap(swapped.subject, swapped.object);
+    check(task.run(swapped).scores()[2] == 9,
+          "subject and object roles survive reversed text order");
     check(model.tasks().size() == 1 && !model.supports<TextPairToPretrainingRelationScores>(),
           "entity relations are independent of document pair pretraining scores");
-    auto bad = input; bad.subject.begin = 1;
+    auto bad = input;
+    bad.subject.begin = 1;
     rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "entity span splitting UTF-8 rejected");
-    bad = input; bad.object.end = 100;
+    bad = input;
+    bad.object.end = 100;
     rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "out-of-range entity span rejected");
-    bad = input; bad.object = {3, 7};
+    bad = input;
+    bad.object = {3, 7};
     rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "overlapping entity spans rejected");
-    rejects([&] { task.run(input, {{"threshold", 0.5}}); }, TRTMC_INVALID_CONFIG, "undeclared relation control rejected");
-    const auto broken = root / "entity_bad_labels.bundle"; bundle(broken, "entity_bad_labels");
-    rejects([&] { Model::load(broken.string(), options).task<TextEntityPairToRelationScores>().run(input); }, TRTMC_INTERNAL_ERROR,
-            "entity relation output requires complete label identity");
+    rejects([&] { task.run(input, {{"threshold", 0.5}}); }, TRTMC_INVALID_CONFIG,
+            "undeclared relation control rejected");
+    const auto broken = root / "entity_bad_labels.bundle";
+    bundle(broken, "entity_bad_labels");
+    rejects(
+        [&] {
+            Model::load(broken.string(), options).task<TextEntityPairToRelationScores>().run(input);
+        },
+        TRTMC_INTERNAL_ERROR, "entity relation output requires complete label identity");
     auto moved = std::move(result);
-    check(moved.labels()[1] == "knows" && moved.scores()[3] == 9, "entity relation result retains owned labels and scores");
-    std::filesystem::remove(path); std::filesystem::remove(broken);
+    check(moved.labels()[1] == "knows" && moved.scores()[3] == 9,
+          "entity relation result retains owned labels and scores");
+    std::filesystem::remove(path);
+    std::filesystem::remove(broken);
 }
 
 template <class Function>

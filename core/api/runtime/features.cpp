@@ -549,15 +549,19 @@ internal::TextEntityPairToRelationScoresRequest
 convert(const trtmc_text_entity_pair_to_relation_scores_request_v1& input) {
     const auto text = string_view(input.text);
     const auto span = [&](const trtmc_entity_byte_span_v1& value) {
-        require(value.begin < value.end && value.end <= text.size(), "entity byte span is empty or out of range");
+        require(value.begin < value.end && value.end <= text.size(),
+                "entity byte span is empty or out of range");
         const auto boundary = [&](uint64_t offset) {
-            return offset == text.size() || (static_cast<unsigned char>(text[offset]) & 0xC0) != 0x80;
+            return offset == text.size() ||
+                   (static_cast<unsigned char>(text[offset]) & 0xC0) != 0x80;
         };
-        require(boundary(value.begin) && boundary(value.end), "entity byte span splits a UTF-8 code point");
+        require(boundary(value.begin) && boundary(value.end),
+                "entity byte span splits a UTF-8 code point");
         return internal::EntityByteSpan{value.begin, value.end};
     };
     const auto subject = span(input.subject), object = span(input.object);
-    require(subject.end <= object.begin || object.end <= subject.begin, "entity spans must be disjoint");
+    require(subject.end <= object.begin || object.end <= subject.begin,
+            "entity spans must be disjoint");
     return {text, subject, object};
 }
 
@@ -585,7 +589,8 @@ trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
         if constexpr (std::is_same_v<Interface, internal::ITextEntityPairToRelationScores>) {
             result_require(!result.scores.empty() && result.labels.size() == result.scores.size(),
                            "entity relation scores require one explicit label per score");
-            for (const auto& label : result.labels) result_require(!label.empty(), "entity relation labels must be nonempty");
+            for (const auto& label : result.labels)
+                result_require(!label.empty(), "entity relation labels must be nonempty");
         }
         *out = make_result<Storage>(std::move(result));
     });
@@ -1075,7 +1080,8 @@ static_assert(offsetof(trtmc_spatial_features_to_class_scores_api_v1, header) ==
 
 const trtmc_text_entity_pair_to_relation_scores_api_v1 entity_relation_api{
     {1, 0, sizeof(entity_relation_api)},
-    run<internal::ITextEntityPairToRelationScores, trtmc_text_entity_pair_to_relation_scores_request_v1, LabelScoresStorage>,
+    run<internal::ITextEntityPairToRelationScores,
+        trtmc_text_entity_pair_to_relation_scores_request_v1, LabelScoresStorage>,
     label_scores_result_view};
 
 const TaskBinding bindings[] = {

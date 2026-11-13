@@ -711,16 +711,22 @@ class EntityRelationFixture final : public IModel, public ITextEntityPairToRelat
   public:
     explicit EntityRelationFixture(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
-    std::vector<TaskInstance> task_bindings() override { return {bind<ITextEntityPairToRelationScores>(*this)}; }
-    LabelScoresResult run(const TextEntityPairToRelationScoresRequest& input, ConfigView config) override {
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextEntityPairToRelationScores>(*this)};
+    }
+    LabelScoresResult run(const TextEntityPairToRelationScoresRequest& input,
+                          ConfigView config) override {
         validate_config({}, config);
         LabelScoresResult result;
-        result.scores = {-1, 2, static_cast<float>(input.subject.begin), static_cast<float>(input.object.begin)};
+        result.scores = {-1, 2, static_cast<float>(input.subject.begin),
+                         static_cast<float>(input.object.begin)};
         result.labels = {"unrelated", "knows", "subject_marker", "object_marker"};
         result.kind = ScoreKind::Logit;
-        if (mode_ == "entity_bad_labels") result.labels.pop_back();
+        if (mode_ == "entity_bad_labels")
+            result.labels.pop_back();
         return result;
     }
+
   private:
     std::string mode_;
 };

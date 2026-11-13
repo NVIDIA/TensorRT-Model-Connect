@@ -594,7 +594,8 @@ feature_request(const ImageToClassScoresRequest& input) {
 // The template only repeats ownership and C-table invocation. Each trait below
 // fixes a distinct request, result, interface ID and table; no runtime type guessing.
 inline auto feature_request(const TextEntityPairToRelationScoresRequest& input) {
-    return trtmc_text_entity_pair_to_relation_scores_request_v1{c_string(input.text), input.subject, input.object};
+    return trtmc_text_entity_pair_to_relation_scores_request_v1{c_string(input.text), input.subject,
+                                                                input.object};
 }
 template <class Traits>
 class FeatureTask {
@@ -778,7 +779,8 @@ using TitleBodyToEmbedding = detail::FeatureTask<detail::TitleBodyToEmbeddingTra
 using MaskedTextToTokenScores = detail::FeatureTask<detail::MaskedTextToTokenScoresTraits>;
 using TextPairToPretrainingRelationScores =
     detail::FeatureTask<detail::TextPairToPretrainingRelationScoresTraits>;
-using TextEntityPairToRelationScores = detail::FeatureTask<detail::TextEntityPairToRelationScoresTraits>;
+using TextEntityPairToRelationScores =
+    detail::FeatureTask<detail::TextEntityPairToRelationScoresTraits>;
 using TextToReplacedTokenScores = detail::FeatureTask<detail::TextToReplacedTokenScoresTraits>;
 using TextPredictionPositionsToTokenScores =
     detail::FeatureTask<detail::TextPredictionPositionsToTokenScoresTraits>;
