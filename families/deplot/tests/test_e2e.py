@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned Deplot checkpoint -> TensorRT bundle -> native Task -> exact image-conditioned text."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
+from tools.e2e_evidence import evidence_stage, record_evidence
+
+ROOT = Path(__file__).parent
+MANIFEST = json.loads((ROOT / "manifests/deplot.json").read_text())
+
+
+def pytest_generate_tests(metafunc):
+    if "case" not in metafunc.fixturenames:
+        return
+    model_filters = set()
+    for value in metafunc.config.getoption("--e2e-model"):
+        model_filters.update(value.split(","))
+    models_file = metafunc.config.getoption("--e2e-models-file")
+    if models_file:
+        model_filters.update(Path(models_file).read_text().splitlines())
+    case_filters = set()
+    for value in metafunc.config.getoption("--e2e-testcase"):
+        case_filters.update(value.split(","))
+    enabled = bool(model_filters or case_filters)
+    parameters = []
+    for case in MANIFEST["testcases"]:
+        if model_filters and not model_filters.intersection(
+            {"deplot", MANIFEST["name"], case["name"]}
+        ):
+            continue
+        if case_filters and case["name"] not in case_filters:
+            continue
+        marks = [] if enabled else [pytest.mark.skip(reason="select Deplot E2E explicitly")]
+        parameters.append(pytest.param(case, id=case["name"], marks=marks))
+    metafunc.parametrize("case", parameters)
+
+
+def _checkpoint():
+    path = os.environ.get("TRTMC_DEPLOT_MODEL_DIR")
+    if path:
+        return Path(path)
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
+
+
+def _charts(case):
+    from PIL import Image, ImageDraw, ImageFont
+
+    from families.deplot.model import font_path
+
+    font = ImageFont.truetype(font_path(), 20)
+    images = []
+    for (height, width), values in zip(case["image_sizes"], case["values"]):
+        image = Image.new("RGB", (width, height), "white")
+        draw = ImageDraw.Draw(image)
+        left, right, top, bottom = 80, width - 30, 70, height - 60
+        draw.line([(left, top), (left, bottom), (right, bottom)], fill="black", width=3)
+        for tick in [0, 10, 20, 30]:
+            y = bottom - int((bottom - top) * tick / 30)
+            draw.text((left - 35, y - 10), str(tick), font=font, fill="black")
+            draw.line([(left - 4, y), (left, y)], fill="black", width=2)
+        centers = [left + (right - left) // 3, left + 2 * (right - left) // 3]
+        for label, value, center in zip(["A", "B"], values, centers):
+            y = bottom - int((bottom - top) * value / 30)
+            draw.rectangle((center - 40, y, center + 40, bottom - 2), fill=(45, 105, 180))
+            draw.text((center - 8, bottom + 10), label, font=font, fill="black")
+        draw.text((width // 2 - 30, 20), "Sales", font=font, fill="black")
+        images.append(image)
+    return [*images, images[0]]
+
+
+def _preprocessing(root, images, runtime, tmp_path, tolerance):
+    import numpy as np
+    from transformers import AutoProcessor
+
+    from families.deplot.model import DEFAULT_PROMPT, FONT_REVISION, font_path, header_image
+
+    assert FONT_REVISION == MANIFEST["font_revision"]
+    processor = AutoProcessor.from_pretrained(root, trust_remote_code=False)
+    header = header_image()
+    header_path = tmp_path / "header.rgb"
+    header.tofile(header_path)
+    inputs, requests = [], []
+    for index, image in enumerate(images):
+        path = tmp_path / f"image{index}.f32"
+        (np.asarray(image).astype(np.float32) / 255).tofile(path)
+        expected = processor.image_processor(
+            images=image, header_text=DEFAULT_PROMPT, font_path=font_path(), return_tensors="pt"
+        )
+        prefix = tmp_path / f"preprocessing{index}"
+        command = [
+            str(runtime / "deplot_preprocess"),
+            str(header_path),
+            str(header.shape[0]),
+            str(header.shape[1]),
+            str(path),
+            str(image.height),
+            str(image.width),
+            str(prefix),
+            str(processor.image_processor.max_patches),
+        ]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+        native = np.fromfile(str(prefix) + ".patches", dtype=np.float32).reshape(
+            expected.flattened_patches.shape
+        )
+        native_mask = np.fromfile(str(prefix) + ".mask", dtype=np.float32).reshape(
+            expected.attention_mask.shape
+        )
+        np.testing.assert_allclose(
+            native, expected.flattened_patches.numpy(), atol=tolerance, rtol=0
+        )
+        np.testing.assert_array_equal(native_mask, expected.attention_mask.numpy())
+        inputs.append(expected)
+        requests.append(
+            {
+                "pixels": str(path),
+                "height": image.height,
+                "width": image.width,
+                "prompt": DEFAULT_PROMPT if index < len(images) - 1 else "",
+            }
+        )
+    return processor, inputs, requests
+
+
+def _reference(root, processor, inputs, limit):
+    import torch
+    from transformers import Pix2StructForConditionalGeneration
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = (
+        Pix2StructForConditionalGeneration.from_pretrained(
+            root, dtype=torch.float32, trust_remote_code=False
+        )
+        .cuda()
+        .eval()
+    )
+    results = []
+    for values in inputs:
+        with torch.inference_mode():
+            output = model.generate(
+                **values.to("cuda"), max_new_tokens=limit, do_sample=False, num_beams=1
+            )
+        assert output[0, 0].item() == model.config.decoder_start_token_id
+        tokens = output[0].tolist()[1:]
+        results.append(
+            {
+                "token_ids": tokens,
+                "text": processor.tokenizer.decode(
+                    tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False
+                ),
+            }
+        )
+    del model, output
+    torch.cuda.empty_cache()
+    return results
+
+
+def test_official_checkpoint_e2e(case, tmp_path):
+    from families.deplot.tests.graph_check import check_graph
+
+    assert case["reference_precision"] == "fp32"
+    check_graph()
+    root = _checkpoint()
+    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    consumer = runtime / "deplot_e2e"
+    assert consumer.is_file() and (runtime / "deplot_preprocess").is_file()
+    images = _charts(case)
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "hf_id": MANIFEST["hf_id"],
+            "hf_revision": MANIFEST["hf_revision"],
+            "model_dir": str(root),
+        },
+    )
+    with evidence_stage("preprocessing"):
+        processor, inputs, requests = _preprocessing(
+            root, images, runtime, tmp_path, case["patch_atol"]
+        )
+    with evidence_stage("reference"):
+        expected = _reference(root, processor, inputs, case["max_new_tokens"])
+    for reference, rows in zip(expected[:2], case["expected_rows"]):
+        assert all(row in reference["text"] for row in rows)
+    assert expected[0]["token_ids"] != expected[1]["token_ids"], (
+        "reference must respond to the chart values"
+    )
+    record_evidence("reference", expected)
+    bundle = tmp_path / MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                root,
+                bundle,
+                MANIFEST["family"],
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            )
+        )
+    for request in requests:
+        request["max_new_tokens"] = case["max_new_tokens"]
+    path = tmp_path / "requests.json"
+    path.write_text(json.dumps(requests))
+    command = [str(consumer), str(bundle), str(runtime), str(path)]
+    record_evidence("commands", {"argv": command})
+    with evidence_stage("native"):
+        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
+        actual = json.loads(completed.stdout.strip().splitlines()[-1])
+    record_evidence("native", actual)
+    with evidence_stage("compare"):
+        assert actual == expected
+        assert actual[0] == actual[-1]
