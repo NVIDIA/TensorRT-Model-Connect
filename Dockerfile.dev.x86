@@ -23,6 +23,7 @@ RUN apt-get update && \
       libopencv-core-dev \
       libopencv-imgproc-dev \
       libsentencepiece-dev \
+      libzstd-dev \
       patchelf \
       pkg-config \
       python3.12-dev \
