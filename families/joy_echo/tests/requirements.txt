@@ -1,0 +1,4 @@
+torchaudio>=2.8
+scipy>=1.13,<2
+av>=14
+einops>=0.8,<1

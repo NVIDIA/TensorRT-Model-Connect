@@ -1,0 +1,34 @@
+{
+  "name": "joy-echo15-dmd-fp32",
+  "family": "joy_echo",
+  "task": "text_to_audio_video",
+  "hf_id": "jdopensource/JoyAI-Echo",
+  "hf_revision": "d5a781ef08adb1f84748431ff5366de6e320d62d",
+  "companion_hf_id": "google/gemma-3-12b-it",
+  "companion_hf_revision": "96b6f1eccf38110c56df3a15bffe176da04bfd80",
+  "precision": "fp32",
+  "bundle": "joy_echo.bundle",
+  "video_thresholds": {
+    "max_absolute_error": 0.002,
+    "mean_absolute_error": 0.001,
+    "minimum_psnr_db": 45.0
+  },
+  "audio_thresholds": {
+    "max_absolute_error": 0.002,
+    "minimum_snr_db": 45.0
+  },
+  "testcases": [
+    {
+      "name": "joy-echo15-bell",
+      "prompt": "A small bell rings gently beside a red wooden door.",
+      "seed": 7,
+      "premerge": true
+    },
+    {
+      "name": "joy-echo15-bird",
+      "prompt": "A blue bird sings on a leafy branch in soft daylight.",
+      "seed": 13,
+      "premerge": true
+    }
+  ]
+}
