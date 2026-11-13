@@ -1,0 +1,17 @@
+{
+  "name": "blenderbot-400m-distill",
+  "hf_id": "facebook/blenderbot-400M-distill",
+  "hf_revision": "eaaf64e3be20ad1f1fb0bdf689565ba52c97eafe",
+  "family": "blenderbot",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "blenderbot-400m.bundle",
+  "testcases": [
+    {
+      "name": "blenderbot-400m-distill",
+      "premerge": true
+    }
+  ]
+}
