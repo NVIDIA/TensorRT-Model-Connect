@@ -1,0 +1,5 @@
+# Independent CPU reference environment; install torch before building NATTEN.
+torch==2.5.1
+torchvision==0.20.1
+transformers==4.45.2
+natten==0.15.1

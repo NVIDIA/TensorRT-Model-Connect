@@ -1,0 +1,21 @@
+{
+  "name": "dinat-tiny-in1k-fp32",
+  "family": "dinat",
+  "task": "image_to_class_scores",
+  "hf_id": "shi-labs/dinat-tiny-in1k-224",
+  "hf_revision": "6fb168cec048ca7882d74571313f2ad27584dd24",
+  "bundle": "dinat.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "dinat-street",
+      "mirror": false,
+      "premerge": true
+    },
+    {
+      "name": "dinat-mirrored-street",
+      "mirror": true,
+      "premerge": true
+    }
+  ]
+}
