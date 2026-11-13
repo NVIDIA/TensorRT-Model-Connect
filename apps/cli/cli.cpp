@@ -111,6 +111,8 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kSegmentPrompted,
           {"--image", "--prompt", "--point-x", "--point-y", "--foreground"}}},
         {"video-segment", {CommandKind::kVideoSegment, {"--frame", "--prompt"}}},
+        {"encode-audio", {CommandKind::kEncodeAudio, {"--input", "--output", "--num-codebooks"}}},
+        {"decode-audio", {CommandKind::kDecodeAudio, {"--input", "--output"}}},
         {"generate-audio",
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
@@ -1137,6 +1139,52 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"frames", std::move(output_frames)}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kEncodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        const auto audio = io::read_wav_interleaved(require_option(command, "--input"));
+        const auto tokens = codec.encode({{audio.samples.data(), audio.samples.size()},
+            audio.sample_rate, audio.channels, int_option(command, "--num-codebooks", 0, 0)});
+        nlohmann::json encoded{{"codes", tokens.codes}, {"codebooks", tokens.codebooks},
+            {"frames", tokens.frames}, {"audio_frames", tokens.audio_frames},
+            {"sample_rate", tokens.sample_rate}, {"channels", tokens.channels}, {"codec_id", tokens.codec_id}};
+        const auto path = require_option(command, "--output");
+        std::ofstream file(path);
+        if (!file) throw std::runtime_error("unable to open codec output: " + path);
+        file << encoded.dump() << '\n';
+        if (!file) throw std::runtime_error("unable to write codec output: " + path);
+        write_json(output, {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kDecodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        std::ifstream file(require_option(command, "--input"));
+        if (!file) throw std::runtime_error("unable to open codec input");
+        const auto json = nlohmann::json::parse(file);
+        auto integer = [](const nlohmann::json& value) -> std::int64_t {
+            if (!value.is_number_integer() || (value.is_number_unsigned() &&
+                value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+                throw std::invalid_argument("codec metadata requires signed-range integers");
+            return value.get<std::int64_t>();
+        };
+        auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
+            const auto number = integer(value);
+            if (number < std::numeric_limits<std::int32_t>::min() || number > std::numeric_limits<std::int32_t>::max())
+                throw std::invalid_argument("codec integer exceeds int32 range");
+            return static_cast<std::int32_t>(number);
+        };
+        AudioCodecTokens tokens;
+        tokens.codebooks = integer32(json.at("codebooks")); tokens.frames = integer(json.at("frames"));
+        tokens.audio_frames = integer(json.at("audio_frames")); tokens.sample_rate = integer32(json.at("sample_rate"));
+        tokens.channels = integer32(json.at("channels")); tokens.codec_id = json.at("codec_id").get<std::string>();
+        if (!json.at("codes").is_array()) throw std::invalid_argument("codec codes must be an integer array");
+        for (const auto& code : json.at("codes")) tokens.codes.push_back(integer32(code));
+        const auto audio = codec.decode(tokens);
+        const auto path = require_option(command, "--output");
+        io::write_wav(audio, path);
+        write_json(output, {{"output", path}, {"sample_rate", audio.sample_rate},
+                            {"channels", audio.num_channels}, {"num_samples", audio.num_samples}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kGenerateAudio: {
         AudioGenerationConfig config;
         config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
@@ -1618,6 +1666,7 @@ void print_usage(std::ostream& output) {
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
+              "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"
               "  solve, forecast, control, generate-world\n\n"
@@ -1629,6 +1678,9 @@ void print_usage(std::ostream& output) {
               "  [--cfg-scale S] [--sde-gamma S]\n\n"
               "Text generation options:\n"
               "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
+              "Audio codec input and output:\n"
+              "  encode-audio --input WAV --output CODES.json [--num-codebooks N]\n"
+              "  decode-audio --input CODES.json --output WAV\n\n"
               "Offline transcription options:\n"
               "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
               "  [--max-input-seconds F] [--segment-length-seconds F]\n"
