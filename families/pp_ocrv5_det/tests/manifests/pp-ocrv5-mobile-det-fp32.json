@@ -1,0 +1,23 @@
+{
+  "name": "pp-ocrv5-mobile-det-fp32",
+  "family": "pp_ocrv5_det",
+  "hf_id": "PaddlePaddle/PP-OCRv5_mobile_det_safetensors",
+  "hf_revision": "c5041d225cf951ff06900ab81a3c7d543c45e2ad",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp32",
+  "bundle": "pp-ocrv5-det.bundle",
+  "testcases": [
+    {
+      "name": "pp-ocrv5-det-hello",
+      "image": "fixtures/hello.png",
+      "threshold": 0.3,
+      "premerge": true
+    },
+    {
+      "name": "pp-ocrv5-det-connect",
+      "image": "fixtures/connect.png",
+      "threshold": 0.5,
+      "premerge": true
+    }
+  ]
+}
