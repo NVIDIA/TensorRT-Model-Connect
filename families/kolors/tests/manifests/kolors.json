@@ -1,0 +1,17 @@
+{
+  "name": "kolors-chatglm-token-features",
+  "hf_id": "Kwai-Kolors/Kolors-diffusers",
+  "hf_revision": "7e091c75199e910a26cd1b51ed52c28de5db3711",
+  "family": "kolors",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "kolors-chatglm-token-features.bundle",
+  "testcases": [
+    {
+      "name": "kolors-chatglm-token-features",
+      "premerge": true
+    }
+  ]
+}
