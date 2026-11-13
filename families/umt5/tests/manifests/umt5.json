@@ -1,0 +1,17 @@
+{
+  "name": "umt5-small-mic",
+  "hf_id": "huggingface-mic/umt5-small-mic",
+  "hf_revision": "f9c27bb237c5dd19b004e20d8ecbc9b140f991e8",
+  "family": "umt5",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "umt5-small-mic.bundle",
+  "testcases": [
+    {
+      "name": "umt5-small-mic",
+      "premerge": true
+    }
+  ]
+}
