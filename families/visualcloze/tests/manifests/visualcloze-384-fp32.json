@@ -1,0 +1,29 @@
+{
+  "name": "visualcloze-384-fp32",
+  "family": "visualcloze",
+  "task": "images_text_to_image_edit",
+  "hf_id": "VisualCloze/VisualClozePipeline-384",
+  "hf_revision": "59c469d2772d927ffe55f3543c4d3bd556fd46a4",
+  "bundle": "visualcloze.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "red-square",
+      "task_prompt": "Each row transforms [IMAGE1], a gray shape, into [IMAGE2], the same shape colored red.",
+      "prompt": "A red square on a white background.",
+      "seed": 7,
+      "num_steps": 2,
+      "guidance_scale": 30.0,
+      "premerge": true
+    },
+    {
+      "name": "blue-triangle",
+      "task_prompt": "Each row transforms [IMAGE1], a gray shape, into [IMAGE2], the same shape colored blue.",
+      "prompt": "A blue triangle on a white background.",
+      "seed": 13,
+      "num_steps": 3,
+      "guidance_scale": 7.0,
+      "premerge": true
+    }
+  ]
+}
