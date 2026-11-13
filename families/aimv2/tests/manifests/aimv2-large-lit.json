@@ -1,0 +1,16 @@
+{
+  "name": "aimv2-large-lit",
+  "hf_id": "apple/aimv2-large-patch14-224-lit",
+  "hf_revision": "b17c109df4f9dbb941074073ad3771c28df5c826",
+  "family": "aimv2",
+  "task": "image_to_embedding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "aimv2-large-lit.bundle",
+  "testcases": [
+    {
+      "name": "aimv2-large-lit",
+      "premerge": true
+    }
+  ]
+}
