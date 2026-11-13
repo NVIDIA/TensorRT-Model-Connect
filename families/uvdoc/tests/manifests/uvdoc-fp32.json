@@ -1,0 +1,25 @@
+{
+  "name": "uvdoc-fp32",
+  "family": "uvdoc",
+  "task": "images_text_to_image_edit",
+  "hf_id": "PaddlePaddle/UVDoc_safetensors",
+  "hf_revision": "bfa6aad03b549c7e2cf89cefd2fb02ba3bef2ae4",
+  "bundle": "uvdoc.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "uvdoc-portrait",
+      "image": "fixtures/document.png",
+      "height": 650,
+      "width": 420,
+      "premerge": true
+    },
+    {
+      "name": "uvdoc-landscape",
+      "image": "fixtures/document.png",
+      "height": 480,
+      "width": 640,
+      "premerge": true
+    }
+  ]
+}
