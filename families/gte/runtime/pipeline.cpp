@@ -98,17 +98,23 @@ internal::SemanticEmbeddingResult GtePipeline::run(const internal::TextToEmbeddi
 
     internal::SemanticEmbeddingResult result;
     result.values = embed(request.text);
+    if (config_.normalize) {
+        double squared = 0.0;
+        for (const auto value : result.values)
+            squared += static_cast<double>(value) * value;
+        const auto norm = std::sqrt(squared);
+        if (!std::isfinite(norm) || norm <= 0)
+            throw std::runtime_error("gte cannot normalize a zero or non-finite embedding");
+        for (auto& value : result.values)
+            value = static_cast<float>(value / norm);
+    }
     // Left empty on purpose. The base, large and small GTE-v1.5 checkpoints
     // share this family and do not share a space, and nothing in any of
     // them names the one it belongs to.
     result.embedding_space = "";
     result.pooling = "cls";
-    // modules.json lists Transformer then Pooling and no Normalize step, so
-    // the vector is returned with its length intact. The README's own
-    // snippet calls F.normalize afterwards; that is the caller's step, and
-    // doing it here would make this report a contract the checkpoint does
-    // not publish.
-    result.normalization = "none";
+    // The bundle retains the checkpoint's optional Normalize module.
+    result.normalization = config_.normalize ? "l2" : "none";
     return result;
 }
 

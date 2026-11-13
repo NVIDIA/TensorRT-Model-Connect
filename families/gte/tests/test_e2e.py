@@ -83,9 +83,12 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
         assert declared == {"Alibaba-NLP/new-impl"}, (
             f"{path.name} must declare the repository its auto_map names"
         )
-        assert all("revision" not in entry for entry in manifest["hf_dependencies"]), (
-            f"{path.name} must declare its auto_map dependency without a revision"
-        )
+        if "reference_config" in manifest:
+            assert all(len(entry.get("revision", "")) == 40 for entry in manifest["hf_dependencies"])
+        else:
+            assert all("revision" not in entry for entry in manifest["hf_dependencies"]), (
+                f"{path.name} must declare its auto_map dependency without a revision"
+            )
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
@@ -274,7 +277,7 @@ def _gate(manifest: dict) -> str:
     return "fp8" if manifest.get("quantization") == "fp8" else str(manifest["precision"])
 
 
-def _reference(model_dir: Path, text: str):
+def _reference(model_dir: Path, text: str, manifest=None):
     """The reference's own pooled vector, pooled the way its module list says."""
     import torch
     from transformers import AutoModel, AutoTokenizer
@@ -283,8 +286,22 @@ def _reference(model_dir: Path, text: str):
     # config carries an auto_map, so the tokenizer loader resolves it too and
     # would otherwise stop to ask on a terminal that is not there.
     tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
-    model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True,
-                                      dtype=torch.float32).eval()
+    if manifest and "reference_config" in manifest:
+        # The community checkpoint converts the publisher's static NTK cache
+        # into an equivalent linear rotary declaration. Use the publisher's
+        # original config and pinned code as an independent reference.
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        source = manifest["hf_dependencies"][0]
+        model_class = get_class_from_dynamic_module("modeling.NewModel", source["repo_id"],
+            revision=source["revision"], local_files_only=True)
+        original = json.loads((TEST_ROOT / manifest["reference_config"]).read_text())
+        config = model_class.config_class.from_dict(original)
+        model = model_class.from_pretrained(str(model_dir), config=config, local_files_only=True,
+                                           dtype=torch.float32).eval()
+    else:
+        model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True,
+                                          dtype=torch.float32).eval()
     # The remote code registers its rotary tables with persistent=False, so
     # they are not in model.safetensors and the loader has nothing to put in
     # them. Under the pinned transformers they come back as uninitialised
@@ -306,7 +323,10 @@ def _reference(model_dir: Path, text: str):
     # 1_Pooling/config.json sets pooling_mode_cls_token and clears every
     # other mode, and modules.json lists no Normalize step, so the published
     # vector is row 0 with its length intact.
-    return hidden[0].tolist()
+    pooled = hidden[0]
+    if manifest and manifest.get("normalization") == "l2":
+        pooled = torch.nn.functional.normalize(pooled, dim=-1)
+    return pooled.tolist()
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
@@ -351,7 +371,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     worst_cosine = 1.0
     for text in (case["query"], case["document"], case["negative_document"]):
         payload = _native(binary, runtime_root, bundle, case, str(text))
-        reference = _reference(model_dir, str(text))
+        reference = _reference(model_dir, str(text), manifest)
         values = [float(value) for value in payload["values"]]
         assert len(values) == len(reference), (
             f"{FAMILY} returned {len(values)} values, reference {len(reference)}"
@@ -366,14 +386,17 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         # 0.043 of cosine against this reference, so these two strings are
         # the difference between two plausible vectors.
         assert payload["pooling"] == "cls"
-        assert payload["normalization"] == "none"
+        assert payload["normalization"] == manifest.get("normalization", "none")
         # Three GTE-v1.5 checkpoints share this family and do not share a
         # space, and none of them names the one it is in.
         assert payload["embedding_space"] == ""
         norm = math.sqrt(sum(value * value for value in values))
-        assert abs(norm - 1.0) > 1e-3, (
-            f"{FAMILY} reports normalization=none but returned a unit vector: {norm}"
-        )
+        if manifest.get("normalization") == "l2":
+            assert abs(norm - 1.0) < 1e-5, f"{FAMILY} L2 embedding norm is {norm}"
+        else:
+            assert abs(norm - 1.0) > 1e-3, (
+                f"{FAMILY} reports normalization=none but returned a unit vector: {norm}"
+            )
         vectors.append(values)
 
     # This checkpoint ships no role prompt - no prompt template, no Prompt

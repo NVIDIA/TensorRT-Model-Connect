@@ -29,6 +29,7 @@ GteRuntimeConfig parse_config(const std::vector<char>& data) {
     config.max_sequence_length = json.at("max_sequence_length").get<std::int32_t>();
     config.hidden_size = json.at("hidden_size").get<std::int32_t>();
     config.pad_token_id = json.at("pad_token_id").get<std::int32_t>();
+    config.normalize = json.value("normalize", false);
     if (config.max_sequence_length < 2 || config.hidden_size <= 0 || config.pad_token_id < 0)
         throw std::runtime_error("gte runtime.json does not match its runtime contract");
     return config;
@@ -53,8 +54,14 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
 
     auto config = trtmc::gte::parse_config(config_data);
     auto primary_task = trtmc::gte::require_task(context.reader);
-    auto tokenizer = trtmc::CreateWordPieceTokenizer(tokenizer_data.data(), tokenizer_data.size(),
-                                                     /*add_special_tokens=*/true);
+    const auto tokenizer_json = nlohmann::json::parse(tokenizer_data.begin(), tokenizer_data.end());
+    const auto type = tokenizer_json.at("model").at("type").get<std::string>();
+    if (type != "WordPiece" && type != "Unigram")
+        throw std::runtime_error("gte tokenizer must be WordPiece or Unigram");
+    auto tokenizer =
+        type == "WordPiece"
+            ? trtmc::CreateWordPieceTokenizer(tokenizer_data.data(), tokenizer_data.size(), true)
+            : trtmc::CreateUnigramTokenizer(tokenizer_data.data(), tokenizer_data.size(), true);
     if (!tokenizer)
         throw std::runtime_error("gte tokenizer failed to load");
     trtmc::ModuleCreateOptions options{};
