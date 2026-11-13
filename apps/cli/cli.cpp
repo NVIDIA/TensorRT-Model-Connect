@@ -93,6 +93,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kEncode,
           {"--text", "--text-pair", "--token-ids", "--segment-ids", "--attention-mask",
            "--blocked-attention", "--prediction-positions"}}},
+        {"encode-document", {CommandKind::kEncodeDocument, {"--input"}}},
         {"embed",
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
@@ -880,6 +881,36 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"score", score}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kEncodeDocument: {
+        std::ifstream file(require_option(command, "--input"));
+        if (!file) throw std::invalid_argument("cannot read document JSON");
+        const auto input = nlohmann::json::parse(file);
+        auto integers = [&](const char* name, bool required) {
+            std::vector<std::int32_t> values;
+            if (!input.contains(name) && !required) return values;
+            const auto& array = input.at(name);
+            if (!array.is_array()) throw std::invalid_argument(std::string(name) + " must be an integer array");
+            for (const auto& value : array) {
+                if (!value.is_number_integer() ||
+                    (value.is_number_unsigned() && value.get<std::uint64_t>() > 2147483647ULL) ||
+                    (!value.is_number_unsigned() && (value.get<std::int64_t>() < -2147483648LL || value.get<std::int64_t>() > 2147483647LL)))
+                    throw std::invalid_argument(std::string(name) + " requires signed 32-bit integers");
+                values.push_back(value.get<std::int32_t>());
+            }
+            return values;
+        };
+        DocumentEncodingRequest request;
+        request.token_ids = integers("token_ids", true);
+        request.attention_mask = integers("attention_mask", false);
+        request.token_type_ids = integers("token_type_ids", false);
+        request.boxes = input.at("boxes").get<std::vector<std::array<float, 4>>>();
+        const auto result = require_interface<IDocumentEncoding>(task).encode(request);
+        require_finite(result.token_features, "document token features");
+        require_finite(result.pooled_features, "document pooled features");
+        write_json(output, {{"token_features", result.token_features}, {"pooled_features", result.pooled_features},
+                            {"tokens", result.tokens}, {"dim", result.dim}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kClassify: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IImageClassification>(task).classify(
@@ -1614,7 +1645,7 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, detect, extract-features,\n"
+              "  run, encode, encode-document, embed, rerank, classify, detect, extract-features,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
@@ -1639,6 +1670,7 @@ void print_usage(std::ostream& output) {
               "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
+              "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "BYOK options:\n"

@@ -1,0 +1,19 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+#include "trtmc/task.h"
+#include "trtmc/runtime/trt_module.h"
+#include <memory>
+namespace trtmc::bros {
+struct Config { int capacity{128}; int hidden{768}; int vocab{30522}; int types{2}; int pad{0}; };
+class Pipeline final : public IDocumentEncoding {
+ public:
+    Pipeline(std::unique_ptr<ITrtModule> engine,Config config);
+    DocumentEncodingResult encode(const DocumentEncodingRequest& request) override;
+ private:
+    std::unique_ptr<ITrtModule> engine_;
+    Config c_;
+};
+}

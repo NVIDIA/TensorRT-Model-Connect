@@ -228,3 +228,12 @@ primitives live in `libtrtmc_core.so`. A family factory receives a
 The reader exposes immutable metadata and on-demand section reads only. The
 factory must copy the lightweight reader into its pipeline if it will read a
 section after the factory returns; it must never retain the context reference.
+
+### Document encoding bundles
+
+The release-coupled `IDocumentEncoding` Task accepts a `DocumentEncodingRequest`
+with token IDs, normalized page rectangles, and optional attention and segment
+IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
+and explicit token and feature dimensions. The family owns vocabulary,
+geometry and supported-length validation. Keep a loaded Task alive while using
+it, as with the other `load_task()` interfaces.

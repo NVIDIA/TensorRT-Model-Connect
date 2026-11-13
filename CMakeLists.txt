@@ -515,6 +515,14 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_cli PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME cli COMMAND test_cli)
 
+  add_executable(test_document_encoding_cli apps/cli/tests/test_document_encoding_cli.cpp)
+  target_include_directories(test_document_encoding_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_document_encoding_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_document_encoding_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME document_encoding_cli COMMAND test_document_encoding_cli
+    ${CMAKE_BINARY_DIR}/document-encoding-cli-test)
+
+
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)
     target_include_directories(test_server_worker PRIVATE

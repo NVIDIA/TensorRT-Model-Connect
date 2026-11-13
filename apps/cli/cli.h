@@ -27,6 +27,7 @@ enum class CommandKind {
     kInspect,
     kRun,
     kEncode,
+    kEncodeDocument,
     kEmbed,
     kRerank,
     kClassify,
