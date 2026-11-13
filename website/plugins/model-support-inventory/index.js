@@ -36,6 +36,7 @@ const TASKS = {
   text_generation: ['Text generation', 'Natural Language Processing', 'text-generation', 'run'],
   text_prompted_segmentation: ['Text-prompted segmentation', 'Computer Vision', 'mask-generation', 'segment'],
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
+  conditional_time_series_forecast: ['Conditioned time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast-conditioned'],
   transcription: ['Speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   transcription_streaming: ['Streaming speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   video_classification: ['Video classification', 'Computer Vision', 'video-classification', 'classify-video'],

@@ -342,3 +342,13 @@ test('maps document encoding to its structured-input CLI', () => {
   const [profile] = collectModelSupportInventory(root).modelProfiles;
   assert.deepEqual(profile.cliCommands, ['encode-document']);
 });
+
+
+test('conditioned forecast recipes expose the structured forecast command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'conditional_time_series_forecast');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'conditional_time_series_forecast');
+  assert.equal(recipe.label, 'Conditioned time-series forecasting');
+  assert.deepEqual(recipe.families[0].cliCommands, ['forecast-conditioned']);
+});
