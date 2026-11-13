@@ -430,3 +430,12 @@ test('audio-video text embeddings expose their paired-media command', (context) 
   assert.equal(recipe.label, 'Audio, video, and text embeddings');
   assert.deepEqual(recipe.families[0].cliCommands, ['embed-av']);
 });
+
+test('audio diffusion recipes expose the diffusion audio command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_diffusion_generation');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'audio_diffusion_generation');
+  assert.equal(recipe.label, 'Audio diffusion generation');
+  assert.deepEqual(recipe.families[0].cliCommands, ['generate-audio-diffusion']);
+});

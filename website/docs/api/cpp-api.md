@@ -362,3 +362,14 @@ execution belong to the family.
 The media method takes a mono PCM span and ordered `VideoFrameView` values.
 Callers synchronize the inputs and select the frames. The family defines its
 supported profiles and handles preprocessing, hidden-state alignment, and model execution.
+
+## Audio diffusion generation
+
+`IAudioDiffusionGeneration::generate_audio(prompt, config)` returns `AudioResult`
+with interleaved floating-point PCM samples, sample rate, channel count, and total
+scalar sample count. `AudioDiffusionConfig` carries `num_steps`,
+`duration_seconds`, `guidance_scale`, `seed`, `negative_prompt`, and optional
+`initial_latents`. Zero steps or duration and guidance minus one select family
+defaults. Seed minus one uses fresh entropy; nonnegative values request native
+reproducibility. Families validate duration, sampling, and latent tensor profiles.
+Supplying initial latents allows identical diffusion inputs across implementations.
