@@ -137,4 +137,26 @@ class IBatchTextContinuation {
     virtual BatchTextResult run_batch(const BatchTextContinuationRequest&) = 0;
 };
 
+struct ProteinStructureView {
+    std::string_view encoding;
+    std::string_view tokens;
+};
+struct ProteinSequenceView {
+    std::string_view amino_acids;
+    // Symbols, alignment and accepted encodings belong to the loaded family.
+    // Absent structure preserves absence; shared code never invents tokens.
+    std::optional<ProteinStructureView> structure{};
+};
+struct ProteinTextToTextRequest {
+    ProteinSequenceView protein;
+    std::string_view prompt;
+};
+class IProteinTextToText {
+  public:
+    using TaskInterface = IProteinTextToText;
+    static constexpr std::string_view kTask = "protein_text_to_text";
+    virtual ~IProteinTextToText() = default;
+    virtual TextResult run(const ProteinTextToTextRequest&, ConfigView) = 0;
+};
+
 } // namespace trtmc::internal

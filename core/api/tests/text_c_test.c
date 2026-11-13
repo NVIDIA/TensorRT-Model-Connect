@@ -65,6 +65,69 @@ static const trtmc_api_header* task_table(trtmc_model* model, const char* task) 
     return header;
 }
 
+static void test_protein(const char* path, const trtmc_load_options_v1* options,
+                         trtmc_model* restricted) {
+    trtmc_model* model = NULL;
+    trtmc_error* error = NULL;
+    trtmc_result* result = NULL;
+    trtmc_text_result_view_v1 view;
+    check(write_bundle(path, "protein_only"), "C protein fixture bundle");
+    trtmc_status status = core->model_load(string_view(path), options, &model, &error);
+    status_is(status, TRTMC_OK, error, "C protein provider loads");
+    if (!model)
+        return;
+    const trtmc_protein_text_to_text_api_v1* api =
+        (const trtmc_protein_text_to_text_api_v1*)task_table(model,
+                                                             TRTMC_TASK_PROTEIN_TEXT_TO_TEXT);
+    if (!api) {
+        core->model_release(model);
+        return;
+    }
+    trtmc_protein_text_to_text_request_v1 input = {
+        {string_view("MaX"), 1, string_view("test"), string_view("p#Y")}, string_view("What?")};
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_OK, error, "C protein request runs");
+    status = api->result_view(result, &view, &error);
+    status_is(status, TRTMC_OK, error, "C protein result has a typed view");
+    check(view.text.size == strlen("MaX|test:p#Y|What?!") &&
+              memcmp(view.text.data, "MaX|test:p#Y|What?!", view.text.size) == 0 &&
+              view.token_ids.size == 1 && view.token_ids.data[0] == 18,
+          "C protein sequence, structural tokens and question retain exact bytes");
+    core->result_release(result);
+    result = NULL;
+    input.protein.has_structure = 2;
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_INVALID_ARGUMENT, error, "invalid protein presence flag rejected");
+    check(!result, "failed protein calls clear output ownership");
+    input.protein.has_structure = 1;
+    input.protein.structure_encoding = string_view("");
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_INVALID_ARGUMENT, error, "present protein encoding must be nonempty");
+    input.protein.structure_encoding = string_view("test");
+    input.protein.structure_tokens = (trtmc_string_view){NULL, 3};
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_INVALID_ARGUMENT, error,
+              "present protein tokens reject invalid storage");
+    input.protein.structure_tokens = string_view("p");
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_INVALID_ARGUMENT, error, "provider validates structural alignment");
+    input.protein.has_structure = 0;
+    input.protein.structure_encoding = (trtmc_string_view){NULL, UINT64_MAX};
+    input.protein.structure_tokens = (trtmc_string_view){NULL, UINT64_MAX};
+    status = api->run(restricted, &input, NULL, &result, &error);
+    status_is(status, TRTMC_UNSUPPORTED, error,
+              "protein table cannot enable an undeclared interface");
+    status = api->run(model, &input, NULL, &result, &error);
+    status_is(status, TRTMC_OK, error, "absent structure ignores unused wire storage");
+    core->model_release(model);
+    status = api->result_view(result, &view, &error);
+    status_is(status, TRTMC_OK, error, "protein result survives model release");
+    check(view.text.size == strlen("MaX|absent|What?!") &&
+              memcmp(view.text.data, "MaX|absent|What?!", view.text.size) == 0,
+          "absent structure is preserved through the C ABI");
+    core->result_release(result);
+}
+
 static void test_tables(trtmc_model* model, trtmc_model* restricted) {
     const trtmc_conditional_text_generation_api_v1* conditional =
         (const trtmc_conditional_text_generation_api_v1*)task_table(
@@ -176,6 +239,7 @@ int main(int argc, char** argv) {
     if (model && restricted)
         test_tables(model, restricted);
     core->model_release(model);
+    test_protein(full_path, &options, restricted);
     core->model_release(restricted);
     remove(full_path);
     remove(restricted_path);
