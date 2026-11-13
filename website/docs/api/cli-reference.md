@@ -213,3 +213,10 @@ The family owns feature meanings, category ranges and the forecast horizon.
 
 The response has `values` and `shape` fields. Consult the selected family's
 profile for its required history, feature dimensions and output interpretation.
+
+### Video-language generation
+
+`trtmc describe-video BUNDLE --frame FIRST --frame NEXT --prompt TEXT`
+passes frames in command-line order and returns generated text and token IDs.
+Use `--max-new-tokens` to bound generation. The command accepts the common
+sampling and chat options; families declare the supported subset and frame profile.

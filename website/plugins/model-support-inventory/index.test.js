@@ -371,3 +371,13 @@ test('conditioned forecast recipes expose the structured forecast command', (con
   assert.equal(recipe.label, 'Conditioned time-series forecasting');
   assert.deepEqual(recipe.families[0].cliCommands, ['forecast-conditioned']);
 });
+
+test('maps video-language generation to its ordered-frame command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'video_language_generation';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['describe-video']);
+});

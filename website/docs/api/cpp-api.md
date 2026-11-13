@@ -311,3 +311,11 @@ and static float features. Each feature matrix contains a row-major float span
 and explicit row and column counts. An empty observed mask means every past
 value is observed. The family validates feature meanings, shapes and category
 ranges. Borrowed spans remain valid until the synchronous call returns.
+
+### Video-language generation Task
+
+`IVideoLanguageGeneration::generate_video(prompt, frames, config)` takes an
+ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
+`TextResult`. Each frame carries RGB byte or float storage, an element count,
+height, width, and format. Frame limits, preprocessing, prompting, and model
+execution belong to the family.
