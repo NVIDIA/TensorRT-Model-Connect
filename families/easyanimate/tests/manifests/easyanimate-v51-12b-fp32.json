@@ -1,0 +1,29 @@
+{
+  "name": "easyanimate-v51-12b-fp32",
+  "family": "easyanimate",
+  "task": "text_to_video",
+  "hf_id": "alibaba-pai/EasyAnimateV5.1-12b-zh",
+  "hf_revision": "024eaaeba65e24f4223f60c11558227545f3f9b6",
+  "bundle": "easyanimate.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "easyanimate-chinese-kite",
+      "prompt": "一只红色风筝在蓝天中缓缓飞翔。",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "easyanimate-lake-replay",
+      "prompt": "A wooden boat moves slowly across a quiet lake.",
+      "num_steps": 3,
+      "guidance_scale": 5.0,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}
