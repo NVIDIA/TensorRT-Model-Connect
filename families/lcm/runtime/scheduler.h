@@ -27,7 +27,8 @@ class Scheduler {
         const int32_t interval = static_cast<int32_t>(alphas_.size()) / original_steps_;
         std::vector<int32_t> schedule;
         for (int32_t i = 0; i < steps; ++i) {
-            const auto selected = static_cast<int32_t>(static_cast<int64_t>(i) * original_steps_ / steps);
+            const auto selected =
+                static_cast<int32_t>(static_cast<int64_t>(i) * original_steps_ / steps);
             schedule.push_back((original_steps_ - selected) * interval - 1);
         }
         return schedule;
@@ -41,13 +42,15 @@ class Scheduler {
         const float current_alpha = std::sqrt(alpha), current_beta = std::sqrt(1 - alpha);
         const float next_alpha = previous >= 0 ? std::sqrt(alphas_.at(previous)) : 1;
         const float next_beta = previous >= 0 ? std::sqrt(1 - alphas_.at(previous)) : 0;
-        if (previous >= 0 && !noise) throw std::invalid_argument("LCM intermediate step needs noise");
+        if (previous >= 0 && !noise)
+            throw std::invalid_argument("LCM intermediate step needs noise");
         for (std::size_t i = 0; i < count; ++i) {
             const float original = (sample[i] - current_beta * epsilon[i]) / current_alpha;
             const float denoised = c_out * original + c_skip * sample[i];
             sample[i] = previous >= 0 ? next_alpha * denoised + next_beta * noise[i] : denoised;
         }
     }
+
   private:
     std::vector<float> alphas_;
     int32_t original_steps_;
