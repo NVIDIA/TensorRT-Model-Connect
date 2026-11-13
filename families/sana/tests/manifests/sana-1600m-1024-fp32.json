@@ -1,0 +1,27 @@
+{
+  "name": "sana-1600m-1024-fp32",
+  "family": "sana",
+  "task": "text_to_image",
+  "hf_id": "Lawrence-cj/Sana_1600M_1024px_BF16_diffusers_ch5632",
+  "hf_revision": "ac84fc8e1cabb9802e3f4763ca4e5c6a287693ab",
+  "bundle": "sana-1024-fp32.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "sana-1024-unguided",
+      "prompt": "  A SMALL RED BOAT on a blue lake  ",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "premerge": true
+    },
+    {
+      "name": "sana-1024-guided",
+      "prompt": "A painting of a squirrel eating a burger",
+      "num_steps": 3,
+      "guidance_scale": 4.5,
+      "seed": 13,
+      "premerge": true
+    }
+  ]
+}
