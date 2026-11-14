@@ -1,0 +1,51 @@
+{
+  "name": "fast-hunyuan",
+  "hf_id": "FastVideo/FastHunyuan-diffusers",
+  "hf_revision": "7e948fca38562e218ae34485e005956592d36d9b",
+  "bundle": "fast-hunyuan.bundle",
+  "family": "hunyuan_video",
+  "task": "image_generation",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 16,
+  "image_height": 64,
+  "image_width": 64,
+  "video_num_frames": 5,
+  "diffusers_version": "0.32.0",
+  "transformers_version": "4.46.1",
+  "ftfy_version": "6.3.1",
+  "testcases": [
+    {
+      "name": "fast-hunyuan",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "A red ball bounces on a wooden floor.",
+        "Ocean waves roll onto a sandy beach.",
+        "A red ball &amp; a blue cube.",
+        "A red ball bounces on a wooden floor."
+      ],
+      "steps": [
+        2,
+        1,
+        2,
+        2
+      ],
+      "guidance_scales": [
+        6.0,
+        5.0,
+        6.0,
+        6.0
+      ],
+      "seeds": [
+        337,
+        338,
+        339,
+        337
+      ],
+      "pixel_atol": 0.0005,
+      "pixel_rtol": 0.0005
+    }
+  ]
+}
