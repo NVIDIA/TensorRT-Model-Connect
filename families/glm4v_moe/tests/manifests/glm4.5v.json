@@ -1,0 +1,54 @@
+{
+  "name": "glm4.5v",
+  "hf_id": "zai-org/GLM-4.5V",
+  "hf_revision": "ed47433b37111465ec527affaaddceff371bca04",
+  "family": "glm4v_moe",
+  "task": "vision_language_generation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "image_height": 224,
+  "image_width": 224,
+  "trust_remote_code": false,
+  "bundle": "glm4.5v.bundle",
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "glm4.5v-bf16",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "max_new_tokens": [
+        2,
+        8,
+        2,
+        2
+      ],
+      "use_chat_template": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "enable_thinking": [
+        false,
+        false,
+        true,
+        false
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "vision_atol": 0.03125,
+      "vision_rtol": 0.015625,
+      "prompts": [
+        "Describe this image.",
+        "Name the visible colors.",
+        "The image contains",
+        "Describe this image."
+      ]
+    }
+  ]
+}
