@@ -1,0 +1,21 @@
+Audio Flamingo 3 / Music Flamingo model and processor:
+https://huggingface.co/nvidia/music-flamingo-hf
+Revision e560c33247f20e2f735c87ce9adebb8e53befe69
+The CHAT_TEMPLATE constant in checkpoint_contract.py reproduces the checkpoint's chat_template.jinja at that
+revision, so that the builder can refuse any other template.
+
+The audio windowing, placeholder expansion and chat template in runtime/model.cpp,
+runtime/audio_frontend.cpp and runtime/prompt.cpp, the log-mel front end in
+runtime/audio_frontend.cpp, the audio encoder and projector graph in encoder.py, the
+Qwen2 decoder graph in decoder.py, and the Slaney mel filter bank computed by
+tests/cpp/test_audioflamingo3_host.cpp follow the AudioFlamingo3, Qwen2 and Whisper
+feature-extraction implementations in Hugging Face Transformers 5.2.0
+(src/transformers/models/audioflamingo3, src/transformers/models/qwen2,
+src/transformers/models/whisper/feature_extraction_whisper.py,
+src/transformers/audio_utils.py):
+https://github.com/huggingface/transformers/tree/v5.2.0
+Copyright 2025 NVIDIA CORPORATION and the HuggingFace Inc. team.
+Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+Copyright 2022 The HuggingFace Inc. team.
+Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+Licensed under Apache License 2.0.

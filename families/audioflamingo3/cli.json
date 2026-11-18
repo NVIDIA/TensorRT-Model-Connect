@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "run",
+      "help": "Answer a text prompt about a 16 kHz mono WAV clip with an Audio Flamingo 3 bundle",
+      "executor": "native",
+      "handler": "run",
+      "arguments": [
+        {
+          "name": "bundle",
+          "type": "path",
+          "help": "Audio Flamingo 3 bundle"
+        },
+        {
+          "name": "audio",
+          "flags": [
+            "--audio"
+          ],
+          "type": "path",
+          "required": true,
+          "help": "16 kHz mono WAV file (16-bit or 32-bit PCM, or 32-bit float)"
+        },
+        {
+          "name": "prompt",
+          "flags": [
+            "--prompt"
+          ],
+          "type": "string",
+          "required": true,
+          "help": "User text sent with the audio"
+        },
+        {
+          "name": "system",
+          "flags": [
+            "--system"
+          ],
+          "type": "string",
+          "help": "System message; default: the checkpoint chat template's"
+        },
+        {
+          "name": "max_new_tokens",
+          "flags": [
+            "--max-new-tokens"
+          ],
+          "type": "int"
+        },
+        {
+          "name": "temperature",
+          "flags": [
+            "--temperature"
+          ],
+          "type": "float"
+        },
+        {
+          "name": "top_k",
+          "flags": [
+            "--top-k"
+          ],
+          "type": "int",
+          "help": "1 (the default) selects greedy decoding"
+        },
+        {
+          "name": "top_p",
+          "flags": [
+            "--top-p"
+          ],
+          "type": "float"
+        },
+        {
+          "name": "seed",
+          "flags": [
+            "--seed"
+          ],
+          "type": "int"
+        },
+        {
+          "name": "runtime_root",
+          "flags": [
+            "--runtime-root"
+          ],
+          "type": "path"
+        }
+      ]
+    }
+  ]
+}
