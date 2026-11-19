@@ -3,3 +3,6 @@ torch
 transformers>=5.20
 safetensors
 Pillow
+
+# The official LayoutLMv2 reference uses the checkpoint's visual backbone.
+detectron2 @ git+https://github.com/facebookresearch/detectron2.git@247691a1c292654867deb35cabb27f18d75a1363
