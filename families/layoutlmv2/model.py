@@ -14,6 +14,8 @@ from . import graph as g
 def build(request, writer):
     if request.task != "document_words_to_token_features" or request.backend != "trt":
         raise ValueError("LayoutLMv2 requires document_words_to_token_features with backend=trt")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("layoutlmv2 does not support dynamic_kv_cache")
     if (
         request.precision != "fp32"
         or request.tensor_parallel_size != 1

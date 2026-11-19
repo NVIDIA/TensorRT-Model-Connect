@@ -73,6 +73,8 @@ std::vector<char> section(const BundleReader& reader, const char* name) {
 } // namespace
 } // namespace trtmc::layoutlmv2
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("layoutlmv2 does not support --kv-cache-size");
     using namespace trtmc;
     if (context.kv_cache_size_bytes ||
         context.reader.info().task != "document_words_to_token_features")
