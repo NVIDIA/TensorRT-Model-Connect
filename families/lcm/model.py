@@ -117,6 +117,8 @@ def _tokenizer_bytes(model_dir: Path, component: str = "tokenizer") -> bytes:
 def build(request, writer):
     if request.task != "image_generation" or request.backend != "trt":
         raise ValueError("LCM requires image_generation with backend=trt")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("lcm does not support dynamic_kv_cache")
     if (
         request.precision != "fp32"
         or request.tensor_parallel_size != 1

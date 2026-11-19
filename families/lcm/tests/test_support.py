@@ -9,3 +9,4 @@ def test_pipeline_has_one_owner():
     )
     assert family == "lcm"
     assert support.tasks == ("image_generation",)
+    assert support.default_task == "image_generation"

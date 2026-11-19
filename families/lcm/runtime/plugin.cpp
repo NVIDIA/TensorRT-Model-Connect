@@ -150,8 +150,10 @@ class Pipeline final : public IImageGeneration {
 } // namespace trtmc::lcm
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("lcm does not support --kv-cache-size");
     using namespace trtmc;
-    if (context.kv_cache_size_bytes || context.reader.info().task != "image_generation")
+    if (context.reader.info().task != "image_generation")
         throw std::invalid_argument("LCM requires image generation without a KV cache");
     const auto raw = lcm::section(context.reader, "runtime.json");
     const auto cfg = nlohmann::json::parse(raw.begin(), raw.end());

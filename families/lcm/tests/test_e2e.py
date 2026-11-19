@@ -9,11 +9,13 @@ import json
 import math
 import os
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "lcm"
 TASKS = frozenset({"image_generation"})
@@ -93,6 +95,46 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
+@cache
+def _native_test_binary(name: str) -> Path:
+    """Build source-only helpers in the configured native test tree."""
+    build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--parallel", "2", "--target", name],
+        check=True,
+        timeout=600,
+    )
+    return _required_path(str(build_dir / name), name)
+
+
+def _record_comparison(tmp_path, label, native, reference, checks):
+    """Retain the output pair and the result of already enforced comparisons."""
+    if not evidence_enabled():
+        return
+    import numpy as np
+
+    paths = []
+    for role, value in (("native", native), ("reference", reference)):
+        if isinstance(value, np.ndarray):
+            path = tmp_path / f"{label}-{role}.npz"
+            np.savez_compressed(path, output=value)
+        else:
+            path = tmp_path / f"{label}-{role}.json"
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+        paths.append(path)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": paths[0],
+            "reference": paths[1],
+            "checks": [dict(check, scope="independent_reference") for check in checks],
+        },
+    )
+
+
 def _model_dir(manifest: dict) -> Path:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
     if explicit:
@@ -150,38 +192,48 @@ def _run_json(
     command: str,
     *arguments: str,
 ) -> dict:
-    invocation = [
-        str(binary),
-        command,
-        str(bundle),
-        "--runtime-root",
-        str(runtime_root),
-        *arguments,
-    ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    completed = subprocess.run(
-        invocation,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
-    assert completed.returncode == 0, completed.stderr + completed.stdout
-    payloads = []
-    for line in completed.stdout.splitlines():
-        start = line.find("{")
-        if start >= 0:
-            try:
-                payloads.append(json.loads(line[start:]))
-            except json.JSONDecodeError:
-                pass
-    assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
-    assert all((payload == payloads[0] for payload in payloads))
-    return payloads[0]
+    with evidence_stage("runtime"):
+        invocation = [
+            str(binary),
+            command,
+            str(bundle),
+            "--runtime-root",
+            str(runtime_root),
+            *arguments,
+        ]
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = ":".join(
+            (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
+        )
+        completed = subprocess.run(
+            invocation,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "stdout": (completed.stdout or "")[-4096:],
+                "stderr": (completed.stderr or "")[-16384:],
+                "returncode": completed.returncode,
+            },
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
+        payloads = []
+        for line in completed.stdout.splitlines():
+            start = line.find("{")
+            if start >= 0:
+                try:
+                    payloads.append(json.loads(line[start:]))
+                except json.JSONDecodeError:
+                    pass
+        assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
+        assert all((payload == payloads[0] for payload in payloads))
+        return payloads[0]
 
 
 def test_scheduler_reference(case_name):
@@ -191,8 +243,8 @@ def test_scheduler_reference(case_name):
 
     _, manifest, _ = CASES[case_name]
     directory = _model_dir(manifest)
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
-    helper = runtime_root / "test_lcm_scheduler"
+    _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+    helper = _native_test_binary("test_lcm_scheduler")
     assert helper.is_file(), "build the family scheduler test target"
     for steps in (1, 4, 7, 50):
         scheduler = LCMScheduler.from_pretrained(directory / "scheduler")
@@ -226,16 +278,46 @@ def test_scheduler_reference(case_name):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
+    _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
+    )
+    record_evidence(
+        "thresholds",
+        {
+            key: value
+            for key, value in case.items()
+            if any(
+                word in key
+                for word in ("error", "cosine", "atol", "rtol", "snr", "rmse", "max_abs")
+            )
+        },
+    )
+    for asset_key in ("image", "test_image", "audio"):
+        if asset_key in case:
+            for asset_path in (TEST_ROOT / case[asset_key], TEST_ROOT / "data" / case[asset_key]):
+                if asset_path.is_file():
+                    record_evidence("inputs", {asset_key: asset_path})
+                    break
     import numpy as np
     import torch
     from PIL import Image
     from diffusers import LatentConsistencyModelPipeline
 
     _, manifest, case = CASES[case_name]
-    directory = _model_dir(manifest)
+    with evidence_stage("checkpoint"):
+        directory = _model_dir(manifest)
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
-    _build(directory, bundle, manifest)
+    with evidence_stage("build"):
+        _build(directory, bundle, manifest)
+    record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     generator = torch.Generator().manual_seed(case["seed"])
@@ -243,14 +325,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     latents = torch.randn((1, 4, side, side), generator=generator)
     initial = tmp_path / "latents.f32"
     initial.write_bytes(latents.numpy().astype("<f4").tobytes())
-    pipeline = LatentConsistencyModelPipeline.from_pretrained(
-        directory,
-        torch_dtype=torch.float32,
-        safety_checker=None,
-        feature_extractor=None,
-        requires_safety_checker=False,
-    ).to("cuda")
-    with torch.no_grad():
+    with evidence_stage("reference"):
+        pipeline = LatentConsistencyModelPipeline.from_pretrained(
+            directory,
+            torch_dtype=torch.float32,
+            safety_checker=None,
+            feature_extractor=None,
+            requires_safety_checker=False,
+        ).to("cuda")
+    with evidence_stage("reference"), torch.no_grad():
         expected = pipeline(
             case["prompt"],
             latents=latents.to("cuda"),
@@ -260,6 +343,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             width=manifest["image_width"],
             output_type="np",
         ).images[0]
+    record_evidence(
+        "inputs",
+        {"prompt": case["prompt"], "seed": case["seed"], "initial_latents": latents.numpy()},
+    )
+    record_evidence("thresholds", {"one_step_psnr_min": 40, "four_step_repeat": "exact equality"})
+    record_evidence(
+        "reference",
+        {
+            "mode": "diffusers",
+            "num_inference_steps": case["num_inference_steps"],
+            "image": expected,
+        },
+    )
+    if evidence_enabled():
+        reference_path = tmp_path / "reference.png"
+        Image.fromarray(np.rint(np.clip(expected, 0, 1) * 255).astype(np.uint8)).save(
+            reference_path
+        )
+        record_evidence("views", [{"title": "One step / reference", "image": reference_path}])
     del pipeline
     torch.cuda.empty_cache()
     images = []
@@ -285,12 +387,46 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             str(case["seed"]),
         )
         image = np.asarray(Image.open(output).convert("RGB"), dtype=np.float32) / 255
-        assert image.shape == expected.shape == (512, 512, 3)
-        assert np.isfinite(image).all() and float(image.std()) > 0.05
+        with evidence_stage("comparison"):
+            assert image.shape == expected.shape == (512, 512, 3)
+        with evidence_stage("comparison"):
+            assert np.isfinite(image).all() and float(image.std()) > 0.05
+        record_evidence(
+            "native", {"sample": len(images), "num_inference_steps": steps, "image": image}
+        )
+        record_evidence(
+            "views", [{"title": f"Sample {len(images)} / native ({steps} steps)", "image": output}]
+        )
         images.append(image)
     mse = float(np.mean((images[0] - expected) ** 2))
     psnr = float("inf") if mse == 0 else -10 * math.log10(mse)
-    assert psnr >= 40, f"LCM one-step image PSNR {psnr}"
-    np.testing.assert_array_equal(images[1], images[2])
-    assert not np.array_equal(images[0], images[1])
+    record_evidence(
+        "metrics",
+        {
+            "one_step_psnr": psnr,
+            "one_step_mse": mse,
+            "four_step_repeat_equal": bool(np.array_equal(images[1], images[2])),
+        },
+    )
+    with evidence_stage("comparison"):
+        assert psnr >= 40, f"LCM one-step image PSNR {psnr}"
+    with evidence_stage("comparison"):
+        np.testing.assert_array_equal(images[1], images[2])
+    with evidence_stage("comparison"):
+        assert not np.array_equal(images[0], images[1])
+    _record_comparison(
+        tmp_path,
+        "one-step-image",
+        images[0],
+        expected,
+        [
+            {
+                "name": "psnr_below_limit",
+                "actual": int(psnr < 40),
+                "operator": "==",
+                "expected": 0,
+                "passed": psnr >= 40,
+            },
+        ],
+    )
     print(f"LCM one-step image PSNR={psnr:.3f}; four-step native output is reproducible")
