@@ -7,3 +7,4 @@ def test_mellum_checkpoint_has_one_owner():
     family, support = resolve_family(ModelMetadata({"model_type": "mellum"}, {}))
     assert family == "mellum"
     assert support.tasks == ("text_continuation",)
+    assert support.default_task == "text_continuation"
