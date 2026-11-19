@@ -189,8 +189,10 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
 } // namespace trtmc::kimi_linear
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("kimi_linear does not support --kv-cache-size");
     using namespace trtmc;
-    if (context.kv_cache_size_bytes || context.reader.info().task != "text_continuation")
+    if (context.reader.info().task != "text_continuation")
         throw std::invalid_argument(
             "KimiLinear uses a family-owned fixed KV profile for text continuation");
     const auto raw = kimi_linear::section(context.reader, "runtime.json");

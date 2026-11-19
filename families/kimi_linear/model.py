@@ -350,6 +350,8 @@ class Graph:
 def build(request, writer):
     if request.task != "text_continuation" or request.backend != "trt":
         raise ValueError("Kimi Linear requires text_continuation with backend=trt")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("kimi_linear does not support dynamic_kv_cache")
     if (
         request.precision != "fp16"
         or request.tensor_parallel_size != 1
