@@ -93,6 +93,34 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
+def _record_comparison(tmp_path, label, native, reference, checks):
+    """Retain the output pair and the result of already enforced comparisons."""
+    if not evidence_enabled():
+        return
+    import numpy as np
+
+    paths = []
+    for role, value in (("native", native), ("reference", reference)):
+        if isinstance(value, np.ndarray):
+            path = tmp_path / f"{label}-{role}.npz"
+            np.savez_compressed(path, output=value)
+        else:
+            path = tmp_path / f"{label}-{role}.json"
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+        paths.append(path)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": paths[0],
+            "reference": paths[1],
+            "checks": [dict(check, scope="independent_reference") for check in checks],
+        },
+    )
+
+
 def _model_dir(manifest: dict) -> Path:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
     if explicit:
@@ -336,6 +364,8 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
         f"worst score delta {worst_score:.4f}"
     )
 
+    return {"worst_iou": worst_iou, "worst_score_error": worst_score}
+
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
@@ -410,4 +440,26 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             )
         record_evidence("views", views)
     with evidence_stage("comparison"):
-        _assert_parity(actual, expected, case)
+        comparison = _assert_parity(actual, expected, case)
+    _record_comparison(
+        tmp_path,
+        "detections",
+        actual,
+        expected,
+        [
+            {
+                "name": "box_iou",
+                "actual": comparison["worst_iou"],
+                "operator": ">=",
+                "expected": _IOU_FLOOR,
+                "passed": comparison["worst_iou"] >= _IOU_FLOOR,
+            },
+            {
+                "name": "score_error",
+                "actual": comparison["worst_score_error"],
+                "operator": "<=",
+                "expected": _SCORE_TOLERANCE,
+                "passed": comparison["worst_score_error"] <= _SCORE_TOLERANCE,
+            },
+        ],
+    )
