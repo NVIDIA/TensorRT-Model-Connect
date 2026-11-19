@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "owlvit"
 TASKS = frozenset({"image_text_to_boxes"})
@@ -141,7 +142,6 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     )
 
 
-
 def _run_json(
     binary: Path,
     runtime_root: Path,
@@ -150,37 +150,47 @@ def _run_json(
     command: str,
     *arguments: str,
 ) -> dict:
-    invocation = [
-        str(binary),
-        command,
-        str(bundle),
-        "--runtime-root",
-        str(runtime_root),
-        *arguments,
-    ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
-    payloads = []
-    for line in completed.stdout.splitlines():
-        start = line.find("{")
-        if start >= 0:
-            try:
-                payloads.append(json.loads(line[start:]))
-            except json.JSONDecodeError:
-                pass
-    assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
-    assert all((payload == payloads[0] for payload in payloads))
-    return payloads[0]
+    with evidence_stage("runtime"):
+        invocation = [
+            str(binary),
+            command,
+            str(bundle),
+            "--runtime-root",
+            str(runtime_root),
+            *arguments,
+        ]
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = ":".join(
+            (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
+        )
+        completed = subprocess.run(
+            invocation,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "stdout": (completed.stdout or "")[-4096:],
+                "stderr": (completed.stderr or "")[-16384:],
+                "returncode": completed.returncode,
+            },
+        )
+        payloads = []
+        for line in completed.stdout.splitlines():
+            start = line.find("{")
+            if start >= 0:
+                try:
+                    payloads.append(json.loads(line[start:]))
+                except json.JSONDecodeError:
+                    pass
+        assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
+        assert all((payload == payloads[0] for payload in payloads))
+        return payloads[0]
 
 
 def _asset(raw: str) -> Path:
@@ -213,31 +223,32 @@ def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict) -> dict:
 
 def _official_reference(model_dir: Path, case: dict) -> list[dict]:
     """Official OWL-ViT predictions, mapped onto the original rectangular image."""
-    import torch
-    from PIL import Image
-    from transformers import AutoProcessor, OwlViTForObjectDetection
+    with evidence_stage("reference"):
+        import torch
+        from PIL import Image
+        from transformers import AutoProcessor, OwlViTForObjectDetection
 
-    image = Image.open(_asset(case["test_image"])).convert("RGB")
-    phrases = _phrases(str(case["prompt"]))
-    processor = AutoProcessor.from_pretrained(str(model_dir))
-    model = OwlViTForObjectDetection.from_pretrained(str(model_dir)).eval()
-    encoding = processor(images=image, text=[phrases], return_tensors="pt")
-    with torch.no_grad():
-        outputs = model(**encoding)
-    # OWL-ViT stretches each image axis; its postprocessor takes original H/W.
-    results = processor.post_process_grounded_object_detection(
-        outputs=outputs,
-        threshold=float(case["score_threshold"]),
-        target_sizes=torch.tensor([[image.height, image.width]]),
-    )[0]
-    return [
-        {
-            "score": float(score),
-            "label": phrases[int(label)],
-            "box": [float(value) for value in box.tolist()],
-        }
-        for score, label, box in zip(results["scores"], results["labels"], results["boxes"])
-    ]
+        image = Image.open(_asset(case["test_image"])).convert("RGB")
+        phrases = _phrases(str(case["prompt"]))
+        processor = AutoProcessor.from_pretrained(str(model_dir))
+        model = OwlViTForObjectDetection.from_pretrained(str(model_dir)).eval()
+        encoding = processor(images=image, text=[phrases], return_tensors="pt")
+        with torch.no_grad():
+            outputs = model(**encoding)
+        # OWL-ViT stretches each image axis; its postprocessor takes original H/W.
+        results = processor.post_process_grounded_object_detection(
+            outputs=outputs,
+            threshold=float(case["score_threshold"]),
+            target_sizes=torch.tensor([[image.height, image.width]]),
+        )[0]
+        return [
+            {
+                "score": float(score),
+                "label": phrases[int(label)],
+                "box": [float(value) for value in box.tolist()],
+            }
+            for score, label, box in zip(results["scores"], results["labels"], results["boxes"])
+        ]
 
 
 def _box_iou(left: list[float], right: list[float]) -> float:
@@ -312,6 +323,10 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
         )
         worst_iou = min(worst_iou, best_iou)
         worst_score = max(worst_score, abs(mine["score"] - theirs["score"]))
+    record_evidence(
+        "metrics",
+        {"worst_iou": worst_iou, "worst_score_error": worst_score, "detection_count": len(native)},
+    )
     assert worst_iou >= _IOU_FLOOR, f"worst box IoU {worst_iou:.4f} below {_IOU_FLOOR}"
     assert worst_score <= _SCORE_TOLERANCE, (
         f"worst score delta {worst_score:.4f} above {_SCORE_TOLERANCE}"
@@ -324,12 +339,75 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
+    )
+    record_evidence(
+        "thresholds",
+        {
+            key: value
+            for key, value in case.items()
+            if any(
+                word in key
+                for word in ("error", "cosine", "atol", "rtol", "snr", "rmse", "max_abs")
+            )
+        },
+    )
+    for asset_key in ("image", "test_image", "audio"):
+        if asset_key in case:
+            for asset_path in (TEST_ROOT / case[asset_key], TEST_ROOT / "data" / case[asset_key]):
+                if asset_path.is_file():
+                    record_evidence("inputs", {asset_key: asset_path})
+                    break
+    _, manifest, case = CASES[case_name]
     binary, runtime_root = _runtime()
-    model_dir = _model_dir(manifest)
+    with evidence_stage("checkpoint"):
+        model_dir = _model_dir(manifest)
     bundle = tmp_path / str(manifest["bundle"])
-    _build(model_dir, bundle, manifest)
-    assert bundle.is_file()
+    with evidence_stage("build"):
+        _build(model_dir, bundle, manifest)
+    record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
+    with evidence_stage("comparison"):
+        assert bundle.is_file()
 
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
-    _assert_parity(actual, expected, case)
+    record_evidence("thresholds", {"iou_min": _IOU_FLOOR, "score_atol": _SCORE_TOLERANCE})
+    record_evidence("native", actual)
+    record_evidence("reference", {"mode": "hf_transformers", "detections": expected})
+    if evidence_enabled():
+        from PIL import Image, ImageDraw
+
+        views = []
+        native_boxes = [
+            {
+                "box": actual["boxes"][i * 4 : i * 4 + 4],
+                "label": label,
+                "score": actual["scores"][i],
+            }
+            for i, label in enumerate(actual["labels"])
+        ]
+        for role, boxes in (("native", native_boxes), ("reference", expected)):
+            image = Image.open(_asset(case["test_image"])).convert("RGB")
+            draw = ImageDraw.Draw(image)
+            for box in boxes:
+                draw.rectangle(box["box"], outline="lime", width=3)
+                draw.text(tuple(box["box"][:2]), f"{box['label']}: {box['score']:.3f}", fill="lime")
+            output = tmp_path / f"{role}-detections.png"
+            image.save(output)
+            views.append(
+                {
+                    "title": f"Sample 0 / {role}",
+                    "image": output,
+                    "caption": "Detections in original image coordinates",
+                }
+            )
+        record_evidence("views", views)
+    with evidence_stage("comparison"):
+        _assert_parity(actual, expected, case)
