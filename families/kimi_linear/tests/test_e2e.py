@@ -316,10 +316,7 @@ def test_native_tokenizer(case_name, tmp_path):
 
     _, manifest, _ = CASES[case_name]
     directory = _model_dir(manifest)
-    runner = (
-        _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
-        / "test_kimi_linear_tokenizer"
-    )
+    runner = _native_test_binary("test_kimi_linear_tokenizer")
     reference = AutoTokenizer.from_pretrained(directory, trust_remote_code=True)
     assert reference.pat_str == PATTERN
     path = tmp_path / "tokenizer.json"
