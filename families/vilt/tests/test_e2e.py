@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_stage, record_evidence
 
 FAMILY = "vilt"
 TASKS = frozenset({"images_text_to_text"})
@@ -149,50 +150,90 @@ def _run_json(
     command: str,
     *arguments: str,
 ) -> dict:
-    invocation = [
-        str(binary),
-        command,
-        str(bundle),
-        "--runtime-root",
-        str(runtime_root),
-        *arguments,
-    ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    completed = subprocess.run(
-        invocation,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
-    assert completed.returncode == 0, completed.stderr + completed.stdout
-    payloads = []
-    for line in completed.stdout.splitlines():
-        start = line.find("{")
-        if start >= 0:
-            try:
-                payloads.append(json.loads(line[start:]))
-            except json.JSONDecodeError:
-                pass
-    assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
-    assert all((payload == payloads[0] for payload in payloads))
-    return payloads[0]
+    with evidence_stage("runtime"):
+        invocation = [
+            str(binary),
+            command,
+            str(bundle),
+            "--runtime-root",
+            str(runtime_root),
+            *arguments,
+        ]
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = ":".join(
+            (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
+        )
+        completed = subprocess.run(
+            invocation,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "stdout": (completed.stdout or "")[-4096:],
+                "stderr": (completed.stderr or "")[-16384:],
+                "returncode": completed.returncode,
+            },
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
+        payloads = []
+        for line in completed.stdout.splitlines():
+            start = line.find("{")
+            if start >= 0:
+                try:
+                    payloads.append(json.loads(line[start:]))
+                except json.JSONDecodeError:
+                    pass
+        assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
+        assert all((payload == payloads[0] for payload in payloads))
+        return payloads[0]
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
+    _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
+    )
+    record_evidence(
+        "thresholds",
+        {
+            key: value
+            for key, value in case.items()
+            if any(
+                word in key
+                for word in ("error", "cosine", "atol", "rtol", "snr", "rmse", "max_abs")
+            )
+        },
+    )
+    for asset_key in ("image", "test_image", "audio"):
+        if asset_key in case:
+            for asset_path in (TEST_ROOT / case[asset_key], TEST_ROOT / "data" / case[asset_key]):
+                if asset_path.is_file():
+                    record_evidence("inputs", {asset_key: asset_path})
+                    break
     import torch
     from PIL import Image
     from transformers import ViltForQuestionAnswering, ViltProcessor
 
     _, manifest, case = CASES[case_name]
-    directory = _model_dir(manifest)
+    with evidence_stage("checkpoint"):
+        directory = _model_dir(manifest)
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
-    _build(directory, bundle, manifest)
+    with evidence_stage("build"):
+        _build(directory, bundle, manifest)
+    record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     reference = (
@@ -207,7 +248,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         image.save(image_path)
         for question in case["questions"]:
             inputs = processor(images=image, text=question, return_tensors="pt").to("cuda")
-            with torch.no_grad():
+            record_evidence("inputs", {"sample": index, "image": image_path, "question": question})
+            with evidence_stage("reference"), torch.no_grad():
                 logits = reference(**inputs).logits[0]
             expected = reference.config.id2label[int(logits.argmax())]
             payload = _run_json(
@@ -223,6 +265,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 "--prompt",
                 question,
             )
-            assert payload["text"] == expected
-            assert payload["token_ids"] == []
+            record_evidence("thresholds", {"answer": "exact equality", "token_ids": "empty"})
+            record_evidence("native", {"sample": index, "question": question, **payload})
+            record_evidence(
+                "reference",
+                {
+                    "mode": "hf_transformers",
+                    "sample": index,
+                    "question": question,
+                    "text": expected,
+                    "logits": logits.cpu().numpy(),
+                },
+            )
+            record_evidence(
+                "metrics",
+                {
+                    "sample": index,
+                    "question": question,
+                    "answer_matches": payload["text"] == expected,
+                },
+            )
+            with evidence_stage("comparison"):
+                assert payload["text"] == expected
+            with evidence_stage("comparison"):
+                assert payload["token_ids"] == []
             print(f"ViLT image={index}, question={question!r}, answer={expected!r}")
