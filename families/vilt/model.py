@@ -149,6 +149,8 @@ def build_engine(weights, cfg, length, verbose=False):
 def build(request, writer):
     if request.task != "images_text_to_text" or request.backend != "trt":
         raise ValueError("ViLT VQA requires images_text_to_text with backend=trt")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("vilt does not support dynamic_kv_cache")
     if (
         request.precision != "fp32"
         or request.tensor_parallel_size != 1
