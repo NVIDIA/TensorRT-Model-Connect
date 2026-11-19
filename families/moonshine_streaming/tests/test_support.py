@@ -8,6 +8,7 @@ def test_moonshine_streaming_has_one_speech_owner():
     family, support = resolve_family(ModelMetadata({"model_type": "moonshine_streaming"}, {}))
     assert family == "moonshine_streaming"
     assert support.tasks == ("speech_transcription",)
+    assert support.default_task == "speech_transcription"
 
 
 def test_encoder_only_is_not_a_transcription_model():
