@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "vilt"
 TASKS = frozenset({"images_text_to_text"})
@@ -91,6 +91,34 @@ def _required_path(value: str | None, label: str) -> Path:
     path = Path(value)
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
+
+
+def _record_comparison(tmp_path, label, native, reference, checks):
+    """Retain the output pair and the result of already enforced comparisons."""
+    if not evidence_enabled():
+        return
+    import numpy as np
+
+    paths = []
+    for role, value in (("native", native), ("reference", reference)):
+        if isinstance(value, np.ndarray):
+            path = tmp_path / f"{label}-{role}.npz"
+            np.savez_compressed(path, output=value)
+        else:
+            path = tmp_path / f"{label}-{role}.json"
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+        paths.append(path)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": paths[0],
+            "reference": paths[1],
+            "checks": [dict(check, scope="independent_reference") for check in checks],
+        },
+    )
 
 
 def _model_dir(manifest: dict) -> Path:
@@ -289,4 +317,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 assert payload["text"] == expected
             with evidence_stage("comparison"):
                 assert payload["token_ids"] == []
+            mismatch = int(payload["text"] != expected)
+            _record_comparison(
+                tmp_path,
+                f"answer-{index}-{case['questions'].index(question)}",
+                payload,
+                {"text": expected},
+                [
+                    {
+                        "name": "answer_mismatch",
+                        "actual": mismatch,
+                        "operator": "==",
+                        "expected": 0,
+                        "passed": mismatch == 0,
+                    },
+                ],
+            )
             print(f"ViLT image={index}, question={question!r}, answer={expected!r}")

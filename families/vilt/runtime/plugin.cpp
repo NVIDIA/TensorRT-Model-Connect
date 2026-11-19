@@ -176,8 +176,10 @@ class Pipeline final : public internal::IModel, public internal::IImagesTextToTe
 } // namespace trtmc::vilt
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("vilt does not support --kv-cache-size");
     using namespace trtmc;
-    if (context.kv_cache_size_bytes != 0 || context.reader.info().task != "images_text_to_text")
+    if (context.reader.info().task != "images_text_to_text")
         throw std::invalid_argument("ViLT requires image/question answering without a KV cache");
     const auto data = vilt::section(context.reader, "runtime.json");
     const auto cfg = nlohmann::json::parse(data.begin(), data.end());
