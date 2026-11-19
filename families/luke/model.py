@@ -14,6 +14,8 @@ from . import graph as g
 def build(request, writer):
     if request.task != "text_entity_pair_to_relation_scores" or request.backend != "trt":
         raise ValueError("LUKE requires text_entity_pair_to_relation_scores with backend=trt")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("luke does not support dynamic_kv_cache")
     if (
         request.precision != "fp32"
         or request.tensor_parallel_size != 1
