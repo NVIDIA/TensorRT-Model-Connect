@@ -79,7 +79,6 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend, RuntimeConfig config,
       tokenizer_(std::move(tokenizer)) {
     if (!tokenizer_)
         throw std::runtime_error("diffusion_gemma tokenizer could not be loaded");
-    layers_.resize(static_cast<std::size_t>(config_.num_layers));
     reset();
 }
 
@@ -93,13 +92,6 @@ std::unique_ptr<ITrtModule> Pipeline::load(const std::string& name) {
         throw std::runtime_error("diffusion_gemma failed to load " + name);
     module->set_timing_label("diffusion_gemma/" + name);
     return module;
-}
-
-ITrtModule& Pipeline::layer(std::size_t index) {
-    auto& module = layers_.at(index);
-    if (!module)
-        module = load("layer_" + std::to_string(index) + ".plan");
-    return *module;
 }
 
 void Pipeline::reset() {
@@ -149,8 +141,6 @@ OwnedTensor Pipeline::zero_conditioning(std::size_t length) const {
 
 OwnedTensor Pipeline::embed(const std::vector<std::int32_t>& ids,
                             const OwnedTensor& self_conditioning, bool decoder) {
-    if (!embedding_)
-        embedding_ = load("embedding.plan");
     if (self_conditioning.shape !=
             std::vector<std::int64_t>{static_cast<std::int64_t>(ids.size()), config_.hidden_size} ||
         self_conditioning.dtype != config_.dtype)
@@ -159,8 +149,11 @@ OwnedTensor Pipeline::embed(const std::vector<std::int32_t>& ids,
     Tensor input{const_cast<std::int32_t*>(ids.data()),
                  {static_cast<std::int64_t>(ids.size())},
                  DType::kInt32};
-    const auto outputs = embedding_->forward(
-        {{"input_ids", input}, {"self_conditioning", self_conditioning.view()}});
+    // Outputs are copied before the module leaves scope. Its engine and
+    // context are not needed while the transformer layers execute.
+    auto embedding = load("embedding.plan");
+    const auto outputs =
+        embedding->forward({{"input_ids", input}, {"self_conditioning", self_conditioning.view()}});
     return OwnedTensor(
         require_output(outputs, decoder ? "decoder_embeddings" : "encoder_embeddings"));
 }
@@ -196,13 +189,14 @@ OwnedTensor Pipeline::transform(OwnedTensor hidden, bool decoder, const TraceCal
         const bool sliding = config_.layer_types[index] == "sliding_attention";
         auto mask = attention_mask(length, past, sliding ? config_.sliding_window : 0, decoder);
         Tensor mask_tensor{mask.data(), {length, past + length}, DType::kFloat32};
-        auto outputs = layer(index).forward({{"hidden_states", hidden.view()},
-                                             {"query", query.view()},
-                                             {"key", key.view()},
-                                             {"value", value.view()},
-                                             {"attention_mask", mask_tensor},
-                                             {"past_key", keys_[index].view()},
-                                             {"past_value", values_[index].view()}});
+        auto layer = load("layer_" + std::to_string(index) + ".plan");
+        auto outputs = layer->forward({{"hidden_states", hidden.view()},
+                                       {"query", query.view()},
+                                       {"key", key.view()},
+                                       {"value", value.view()},
+                                       {"attention_mask", mask_tensor},
+                                       {"past_key", keys_[index].view()},
+                                       {"past_value", values_[index].view()}});
         hidden = OwnedTensor(require_output(outputs, "hidden_states_out"));
         if (trace)
             trace("layer_" + std::to_string(index) + "_hidden_states", hidden.view());
@@ -211,10 +205,8 @@ OwnedTensor Pipeline::transform(OwnedTensor hidden, bool decoder, const TraceCal
             keys_[index] = tail_cache(require_output(outputs, "present_key"), limit);
             values_[index] = tail_cache(require_output(outputs, "present_value"), limit);
         }
-        // Plan weights and profile-maximum activation buffers are large. Each
-        // model-owned layer can be released once its outputs have been copied;
-        // cache and sequence state belong to this pipeline, not the module.
-        layers_[index].reset();
+        // The layer leaves scope after its outputs have been copied. Only
+        // pipeline-owned tensors and sequence state survive between stages.
     }
     return hidden;
 }
@@ -255,11 +247,10 @@ DecoderObservation Pipeline::denoise(const std::vector<std::int32_t>& canvas,
     if (trace)
         trace("decoder_embeddings", hidden.view());
     hidden = transform(std::move(hidden), true, trace);
-    if (!output_)
-        output_ = load("output.plan");
+    auto output = load("output.plan");
     Tensor temperature_tensor{&temperature, {1, 1}, DType::kFloat32};
     const auto outputs =
-        output_->forward({{"hidden_states", hidden.view()}, {"temperature", temperature_tensor}});
+        output->forward({{"hidden_states", hidden.view()}, {"temperature", temperature_tensor}});
     DecoderObservation result{OwnedTensor(require_output(outputs, "raw_logits")),
                               OwnedTensor(require_output(outputs, "self_conditioning"))};
     if (result.logits.dtype != DType::kFloat32 ||

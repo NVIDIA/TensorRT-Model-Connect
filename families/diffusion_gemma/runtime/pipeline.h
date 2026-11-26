@@ -97,7 +97,6 @@ class Pipeline final : public internal::IModel,
 
   private:
     std::unique_ptr<ITrtModule> load(const std::string& name);
-    ITrtModule& layer(std::size_t index);
     void validate_ids(const std::vector<std::int32_t>& ids, bool external_prompt = true) const;
     void encode_tokens(const std::vector<std::int32_t>& input_ids, bool external_prompt,
                        const TraceCallback& trace = {});
@@ -111,9 +110,6 @@ class Pipeline final : public internal::IModel,
     IBackend& backend_;
     RuntimeConfig config_;
     std::unique_ptr<ITokenizer> tokenizer_;
-    std::unique_ptr<ITrtModule> embedding_;
-    std::unique_ptr<ITrtModule> output_;
-    std::vector<std::unique_ptr<ITrtModule>> layers_;
     std::vector<OwnedTensor> keys_;
     std::vector<OwnedTensor> values_;
     std::int64_t prefix_length_{0};

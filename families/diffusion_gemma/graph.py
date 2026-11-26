@@ -234,36 +234,35 @@ def _experts(graph, residual):
     # multiply BF16 expert outputs in FP32, then their sum is cast to BF16 once.
     # Keep the router's original top-k order, as restored by that implementation.
     normalized = graph.norm(residual, "pre_feedforward_layernorm_2")
-    column = graph.reshape(normalized, (0, hidden, 1))
     # The checkpoint stores concatenated gate/up rows. These are independent
     # linear maps over the same expert input, with identical model semantics.
     gate_up = graph.weights["experts.gate_up_proj"]
     gate_weight = graph.const(gate_up[:, :width, :], graph.dtype)
     up_weight = graph.const(gate_up[:, width:, :], graph.dtype)
     down = graph.weight("experts.down_proj")
+    # Evaluate the expert axis with shared token inputs, then select activations.
+    # Gathering weights by token first expands each [experts,width,hidden]
+    # parameter to [tokens,top_k,width,hidden], including repeated experts.
+    # Selecting [tokens,top_k,hidden] outputs avoids that weight replication.
+    tokens = graph.unsqueeze_front(normalized)
+    gate = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
+                                 gate_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    up = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
+                               up_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    product = graph.op(graph.gelu(gate), up, trt.ElementWiseOperation.PROD)
+    outputs = n.add_matrix_multiply(product, trt.MatrixOperation.NONE,
+                                    down, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    outputs = graph.transpose(outputs, (1, 0, 2))
+    routed = n.add_gather(outputs, indices, 1)
+    routed.num_elementwise_dims = 1
     loop = n.add_loop()
     trips = graph.reshape(graph.const(np.array([selected], np.int32)), ())
     loop.add_trip_limit(trips, trt.TripLimit.COUNT)
-    # Each iterator emits one selected expert across the tokens. Accumulate
-    # its FP32 weighted output without intermediate BF16 rounding; TensorRT
-    # owns loop lowering and the actual buffer allocations.
-    expert = loop.add_iterator(indices, 1, False).get_output(0)
+    # Preserve top-k order and the FP32 weighted reduction before the final
+    # activation-dtype cast. TensorRT owns matmul and loop lowering.
+    output = loop.add_iterator(routed.get_output(0), 1, False).get_output(0)
     coefficient = loop.add_iterator(coefficients, 1, False).get_output(0)
     coefficient = graph.reshape(coefficient, (-1, 1))
-    matrix = n.add_gather(gate_weight, expert, 0).get_output(0)
-    gate = n.add_matrix_multiply(matrix, trt.MatrixOperation.NONE,
-                                  column, trt.MatrixOperation.NONE).get_output(0)
-    gate = graph.reshape(gate, (0, width))
-    matrix = n.add_gather(up_weight, expert, 0).get_output(0)
-    up = n.add_matrix_multiply(matrix, trt.MatrixOperation.NONE,
-                                column, trt.MatrixOperation.NONE).get_output(0)
-    up = graph.reshape(up, (0, width))
-    product = graph.op(graph.gelu(gate), up, trt.ElementWiseOperation.PROD)
-    matrix = n.add_gather(down, expert, 0).get_output(0)
-    output = n.add_matrix_multiply(matrix, trt.MatrixOperation.NONE,
-                                   graph.reshape(product, (0, width, 1)),
-                                   trt.MatrixOperation.NONE).get_output(0)
-    output = graph.reshape(output, (0, hidden))
     weighted = graph.op(graph.cast(output, trt.float32), coefficient,
                          trt.ElementWiseOperation.PROD)
     accumulation = loop.add_recurrence(graph.scalar(graph.cast(normalized, trt.float32), 0.0))
@@ -287,10 +286,6 @@ def _create(precision, verbose):
     if precision == "fp32":
         # An FP32 diagnostic must preserve its declared mantissa precision.
         config.clear_flag(trt.BuilderFlag.TF32)
-    # The exact checkpoint's 1024-token global layer requires about 98 GB
-    # of execution memory. A 64-GiB workspace ceiling rejected its tactic.
-    # This is an upper limit; TensorRT chooses the actual scratch allocation.
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 128 << 30)
     return logger, builder, network, config
 
 

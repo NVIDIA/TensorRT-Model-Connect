@@ -31,6 +31,7 @@ struct Probe {
     std::vector<std::int32_t> positions;
     bool qkv_live{false};
     bool layer_live{false};
+    int live_modules{0};
     int qkv_calls{0};
     int layer_calls{0};
     int initial_encoder_layers{0};
@@ -42,6 +43,9 @@ struct Probe {
 class Module final : public ITrtModule {
   public:
     Module(std::string name, Probe& probe) : name_(std::move(name)), probe_(probe) {
+        check(probe_.live_modules == 0,
+              "embedding, output, projection and layer contexts must not overlap");
+        ++probe_.live_modules;
         const bool qkv = name_.rfind("qkv_", 0) == 0;
         const bool layer = name_.rfind("layer_", 0) == 0;
         check(!(qkv || layer) || (!probe_.qkv_live && !probe_.layer_live),
@@ -52,6 +56,7 @@ class Module final : public ITrtModule {
         probe_.layer_live = probe_.layer_live || layer;
     }
     ~Module() override {
+        --probe_.live_modules;
         if (name_.rfind("qkv_", 0) == 0 || name_.rfind("layer_", 0) == 0) {
             std::fill(probe_.staging.begin(), probe_.staging.end(), 0xbeef);
             probe_.qkv_live = probe_.layer_live = false;
@@ -268,6 +273,8 @@ int main() {
         auto conditioning = pipeline.zero_conditioning(3);
         for (int step = 0; step < 2; ++step) {
             auto observation = pipeline.denoise({3, 4, 5}, conditioning, 0.8F);
+            check(backend.probe.live_modules == 0,
+                  "denoising must release the output context before the next step");
             conditioning = std::move(observation.self_conditioning);
             for (std::size_t layer = 0; layer < keys.size(); ++layer)
                 check(pipeline.keys()[layer].bytes == keys[layer].bytes &&
@@ -288,6 +295,7 @@ int main() {
             rejected = true;
         }
         check(rejected, "invalid QKV output shapes must fail before the main layer");
+        check(backend.probe.live_modules == 0, "failed stages must release their contexts");
         check(backend.probe.qkv_calls == backend.probe.layer_calls + 1,
               "shape failure cannot reach a main layer");
         std::cout << "diffusion_gemma paired pipeline contracts passed\n";

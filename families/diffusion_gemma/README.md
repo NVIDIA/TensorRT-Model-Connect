@@ -41,8 +41,13 @@ each stage.
 Both stages execute through the public backend interface, while the native
 Task contract stays unchanged. The runtime releases each stage module after
 copying its outputs, preserving the encoder caches independently of engine
-residency. Plan weights and selected-expert workspace are substantial; use a
-GPU with enough memory for the compiled layer profiles.
+residency. Embedding and output modules follow the same lifetime, including
+between denoising steps. The expert graph evaluates the expert axis with shared
+token inputs and gathers selected activations, rather than replicating expert
+weights for every routed token. This computes unselected expert activations
+as well, trading extra arithmetic for bounded intermediate storage. The
+selected outputs retain the router's top-k order and FP32 weighted reduction.
+Use a GPU with enough memory for the compiled layer profiles.
 
 The native primary task is `text_continuation`, exposed through the public
 `trtmc::TextContinuation` SDK interface. Its prefix can be text or token IDs.
