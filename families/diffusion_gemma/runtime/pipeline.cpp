@@ -163,7 +163,7 @@ OwnedTensor Pipeline::transform(OwnedTensor hidden, bool decoder, const TraceCal
     std::vector<std::int32_t> positions(static_cast<std::size_t>(length));
     std::iota(positions.begin(), positions.end(), static_cast<std::int32_t>(prefix_length_));
     Tensor position_tensor{positions.data(), {length}, DType::kInt32};
-    for (std::size_t index = 0; index < layers_.size(); ++index) {
+    for (std::size_t index = 0; index < static_cast<std::size_t>(config_.num_layers); ++index) {
         OwnedTensor query, key, value;
         {
             // These projection results are used inputs to the next engine,
