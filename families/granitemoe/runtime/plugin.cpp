@@ -126,6 +126,6 @@ ITask* create(const FamilyContext& context) {
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
-        throw std::invalid_argument("GraniteMoE does not support --kv-cache-size");
+        throw std::invalid_argument("granitemoe does not support --kv-cache-size");
     return trtmc::granitemoe::create(context);
 }

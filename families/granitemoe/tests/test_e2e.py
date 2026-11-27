@@ -189,13 +189,18 @@ def _reference(model_dir, prompt, max_new_tokens, precision):
         .to("cuda")
     )
     input_ids = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids
-    with torch.inference_mode():
-        output = model.generate(
-            input_ids.to("cuda"),
-            attention_mask=torch.ones_like(input_ids, device="cuda"),
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-        )
+    matmul_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        with torch.inference_mode():
+            output = model.generate(
+                input_ids.to("cuda"),
+                attention_mask=torch.ones_like(input_ids, device="cuda"),
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+            )
+    finally:
+        torch.set_float32_matmul_precision(matmul_precision)
     sequence = output[0, input_ids.shape[1] :].tolist()
     return (
         input_ids[0].tolist(),
