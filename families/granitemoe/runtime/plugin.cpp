@@ -39,7 +39,7 @@ std::int32_t bounded_integer(const nlohmann::json& value, std::int32_t minimum,
 }
 
 void require_contract(const ITrtModule& module, std::int32_t cache_length, std::int32_t head_width,
-                      std::int32_t rows, std::int32_t layers, DType dtype) {
+                      std::int32_t rows, std::int32_t layers, std::int32_t vocab, DType dtype) {
     for (const std::string name : {"token_id", "position_id"}) {
         if (module.tensor_dtype(name) != DType::kInt32 ||
             module.input_profile_shape(name, module.profile_idx(), ProfileShapeSelector::kMax) !=
@@ -50,7 +50,8 @@ void require_contract(const ITrtModule& module, std::int32_t cache_length, std::
         module.input_profile_shape("attention_mask", module.profile_idx(),
                                    ProfileShapeSelector::kMax) !=
             std::vector<std::int64_t>{rows, cache_length + rows} ||
-        module.tensor_dtype("logits") != DType::kFloat32)
+        !module.has_output("logits") || module.tensor_dtype("logits") != DType::kFloat32 ||
+        module.tensor_shape("logits") != std::vector<std::int64_t>{1, vocab})
         throw std::runtime_error("GraniteMoE engine has invalid attention mask or logits");
     for (std::int32_t layer = 0; layer < layers; ++layer) {
         for (const auto* kind : {"cache_k", "cache_v", "present_k", "present_v"}) {
@@ -114,8 +115,9 @@ ITask* create(const FamilyContext& context) {
     modules.decode->set_timing_label("granitemoe decode");
     const auto kv_width = heads * head_dim;
     require_contract(*modules.prefill, length, kv_width, pipeline.prefill_chunk_rows,
-                     pipeline.num_layers, dtype);
-    require_contract(*modules.decode, length, kv_width, 1, pipeline.num_layers, dtype);
+                     pipeline.num_layers, pipeline.vocab_size, dtype);
+    require_contract(*modules.decode, length, kv_width, 1, pipeline.num_layers, pipeline.vocab_size,
+                     dtype);
     auto cache = std::make_unique<KvCache>(pipeline.num_layers, length, kv_width,
                                            modules.decode->stream(), dtype);
     return new Pipeline(std::move(modules.prefill), std::move(modules.decode), std::move(cache),

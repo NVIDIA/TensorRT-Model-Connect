@@ -37,6 +37,14 @@ class GreedySampler final : public Sampler {
     }
 };
 
+// SplitMix64 finalization gives nearby request seeds distinct initial generator states.
+std::uint64_t mixed_seed(std::uint64_t seed) {
+    auto state = seed + 0x9E3779B97F4A7C15ULL;
+    state = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    state = (state ^ (state >> 27)) * 0x94D049BB133111EBULL;
+    return state ^ (state >> 31);
+}
+
 class RandomSampler final : public Sampler {
   public:
     explicit RandomSampler(std::uint64_t seed) : state_(seed == 0 ? 1 : seed) {}
@@ -121,7 +129,7 @@ std::unique_ptr<Sampler> create_sampler(const SamplingParams& params) {
     if (params.top_k <= 1 && !top_p_enabled(top_p) && min_p <= 0.0F && params.seed < 0)
         return std::make_unique<GreedySampler>();
     return std::make_unique<RandomSampler>(
-        params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL);
+        mixed_seed(params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL));
 }
 
 } // namespace trtmc::granitemoe

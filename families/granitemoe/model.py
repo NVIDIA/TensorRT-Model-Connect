@@ -16,6 +16,7 @@ import tensorrt as trt
 from .checkpoint import BF16, GraniteMoeWeights
 from .config import GraniteMoeConfig, load_config, read_object
 from .graph import add_profiles, define_network
+from .tokenizer_contract import validate_tokenizer
 
 
 if TYPE_CHECKING:
@@ -103,13 +104,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         max_cache = min(cfg.max_position_embeddings, DEFAULT_MAX_SEQUENCE_LENGTH)
     if type(max_cache) is not int or not 1 <= max_cache <= cfg.max_position_embeddings:
         raise ValueError("granitemoe max_sequence_length exceeds the checkpoint's context capacity")
-    tokenizer_path = model_dir / "tokenizer.json"
-    tokenizer = read_object(tokenizer_path)
-    vocab = tokenizer["model"]["vocab"]
-    ids = [*vocab.values(), *(entry["id"] for entry in tokenizer["added_tokens"])]
-    if not ids or any(type(token) is not int or not 0 <= token < cfg.vocab_size for token in ids):
-        raise ValueError("GraniteMoE tokenizer id exceeds the embedding vocabulary")
-
+    tokenizer = validate_tokenizer(model_dir / "tokenizer.json", cfg.vocab_size)
     eos_token_ids = _eos_token_ids(model_dir, cfg)
 
     started = time.monotonic()
@@ -140,4 +135,4 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             "precision": precision,
         },
     )
-    writer.add_bytes("tokenizer.json", tokenizer_path.read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer)

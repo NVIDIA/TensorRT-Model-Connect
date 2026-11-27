@@ -45,3 +45,15 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(granitemoe_tokenizer_probe PRIVATE nlohmann_json::nlohmann_json)
   target_compile_options(granitemoe_tokenizer_probe PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_granitemoe_native_contract
+    ${PROJECT_SOURCE_DIR}/families/granitemoe/tests/cpp/test_granitemoe_native_contract.cpp
+    sampler.cpp
+    tokenizer.cpp
+  )
+  target_include_directories(test_granitemoe_native_contract PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_granitemoe_native_contract PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_granitemoe_native_contract PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME test_granitemoe_native_contract COMMAND test_granitemoe_native_contract)
+endif()

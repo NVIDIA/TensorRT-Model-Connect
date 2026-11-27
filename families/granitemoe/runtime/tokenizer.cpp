@@ -251,8 +251,6 @@ struct Tokenizer::State {
     std::unordered_map<std::pair<std::string, std::string>, int, PairHash> merge_rank;
     std::vector<std::pair<std::string, std::int32_t>> added;
     std::unordered_set<std::int32_t> special;
-    // Bytes of the longest vocabulary or added token: no token covers more input bytes.
-    std::size_t longest_token = 1;
     std::int32_t largest_id = -1;
 
     void parse(const nlohmann::json& json);
@@ -263,6 +261,9 @@ struct Tokenizer::State {
 };
 
 void Tokenizer::State::parse(const nlohmann::json& json) {
+    require_equal(json, "version", "1.0");
+    require_equal(json, "truncation", nullptr);
+    require_equal(json, "padding", nullptr);
     const auto& model = require(json, "model");
     require_equal(model, "type", "BPE");
     require_equal(model, "byte_fallback", false);
@@ -298,7 +299,6 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
             throw std::runtime_error("granitemoe tokenizer.json repeats vocab id " +
                                      std::to_string(value));
         vocab[token] = value;
-        longest_token = std::max(longest_token, token.size());
         largest_id = std::max(largest_id, value);
     }
     const auto& merges = require(model, "merges");
@@ -353,7 +353,6 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
         added.emplace_back(content, id);
         id_to_token[id] = content;
         vocab[content] = id;
-        longest_token = std::max(longest_token, content.size());
         largest_id = std::max(largest_id, id);
         if (require(token, "special").get<bool>())
             special.insert(id);
@@ -482,6 +481,8 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     constexpr std::size_t kMaxInputBytes = 16 * 1024 * 1024;
     if (text.size() > kMaxInputBytes)
         throw too_many_tokens(max_tokens);
+    if (std::string_view(utf8_lossy(text)) != text)
+        throw std::invalid_argument("GraniteMoE requires a valid UTF-8 prefix");
     std::vector<std::int32_t> ids;
     std::size_t plain = 0;
     for (std::size_t k = 0; k < text.size();) {

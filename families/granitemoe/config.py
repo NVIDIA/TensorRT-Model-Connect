@@ -40,17 +40,21 @@ class GraniteMoeConfig:
         return self.num_key_value_heads * self.head_dim
 
 
-def read_object(path: Path) -> dict:
+def parse_object(source: str, label: str) -> dict:
     def unique(pairs):
         result = dict(pairs)
         if len(result) != len(pairs):
-            raise ValueError(f"{path.name} contains duplicate keys")
+            raise ValueError(f"{label} contains duplicate keys")
         return result
 
-    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    value = json.loads(source, object_pairs_hook=unique)
     if not isinstance(value, dict):
-        raise ValueError(f"{path.name} must be a JSON object")
+        raise ValueError(f"{label} must be a JSON object")
     return value
+
+
+def read_object(path: Path) -> dict:
+    return parse_object(path.read_text(encoding="utf-8"), path.name)
 
 
 def load_config(model_dir: Path) -> GraniteMoeConfig:
