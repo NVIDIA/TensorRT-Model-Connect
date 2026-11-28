@@ -180,7 +180,7 @@ def _worker_impl(rank, world, args, barrier, uid_queue, tmpdir):
             out[name] = a
         return out
 
-    def run(plan, prof, iters, communicator=None, sync=True):
+    def run(plan, prof, iters, communicator=None, sync=True, dump=None):
         rt = trt.Runtime(trt.Logger(trt.Logger.WARNING))
         engine = rt.deserialize_cuda_engine(plan)
         assert engine is not None, "deserialize failed"
@@ -191,7 +191,20 @@ def _worker_impl(rank, world, args, barrier, uid_queue, tmpdir):
         stream = ck(cudart.cudaStreamCreate())
         if communicator is not None:
             assert ctx.set_communicator(communicator), "set_communicator failed"
-        for name, a in make_inputs(prof, engine).items():
+        case_inputs = make_inputs(prof, engine)
+        if dump:
+            import json
+            os.makedirs(dump, exist_ok=True)
+            with open(os.path.join(dump, "plan.bin"), "wb") as f:
+                f.write(bytes(plan))
+            meta = []
+            for name, a in case_inputs.items():
+                dt = engine.get_tensor_dtype(name)
+                dname = {trt.bfloat16: "bfloat16", trt.float16: "float16", trt.int32: "int32"}.get(dt, "float32")
+                np.ascontiguousarray(a).tofile(os.path.join(dump, f"in_{name}.bin"))
+                meta.append({"name": name, "dtype": dname, "shape": list(a.shape), "file": f"in_{name}.bin"})
+            dump_meta = {"plan": "plan.bin", "world": world, "inputs": meta, "outputs": []}
+        for name, a in case_inputs.items():
             ptr = ck(cudart.cudaMalloc(a.nbytes))
             ck(cudart.cudaMemcpy(ptr, a.ctypes.data, a.nbytes, cudart.cudaMemcpyKind.cudaMemcpyHostToDevice))
             assert ctx.set_input_shape(name, a.shape), f"set_input_shape {name}"
@@ -224,7 +237,15 @@ def _worker_impl(rank, world, args, barrier, uid_queue, tmpdir):
             host = np.empty(int(np.prod(shape)), dtype=np.uint16 if dt == trt.bfloat16 else
                             np.float16 if esz == 2 else np.float32)
             ck(cudart.cudaMemcpy(host.ctypes.data, ptr, nb, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost))
+            if dump:
+                host.tofile(os.path.join(dump, f"ref_{name}.bin"))
+                dump_meta["outputs"].append({"name": name, "dtype": "bfloat16" if dt == trt.bfloat16 else
+                                             "float16" if esz == 2 else "float32", "shape": list(shape),
+                                             "file": f"ref_{name}.bin"})
             res[name] = (_bf16_to_f32(host) if dt == trt.bfloat16 else host).reshape(shape)
+        if dump:
+            with open(os.path.join(dump, "manifest.json"), "w") as f:
+                json.dump(dump_meta, f)
         log(f"first={first * 1e3:.0f}ms median={np.median(times) * 1e3:.1f}ms min={min(times) * 1e3:.1f}ms")
         return res, float(np.median(times))
 
@@ -271,7 +292,8 @@ def _worker_impl(rank, world, args, barrier, uid_queue, tmpdir):
     api.PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
     capsule = api.PyCapsule_New(handle.value, None, None)
 
-    res, med = run(plan, prof, args.iters, communicator=capsule)
+    res, med = run(plan, prof, args.iters, communicator=capsule,
+                   dump=args.dump_case if rank == 0 else None)
     np.savez(os.path.join(tmpdir, f"out_r{rank}.npz"), **res)
     barrier.wait()
     if rank == 0 and ref is not None:
@@ -304,6 +326,8 @@ def main():
     ap.add_argument("--small", action="store_true", help="tiny profile (hidden 256)")
     ap.add_argument("--nccl", help="path to nccl.dll / libnccl.so.2")
     ap.add_argument("--no-reference", action="store_true")
+    ap.add_argument("--dump-case", help="write the cp=world plan, its inputs and the Python outputs to this directory "
+                    "for the C++ runtime smoke test (trtmc_minimax_h3_cp_smoke)")
     ap.add_argument("--workaround-wddm", action=argparse.BooleanOptionalAction, default=False,
                     help="set NCCL_CUMEM_ENABLE=0 (not needed with NCCL >= 2.32.5; needed by the old 2.29.7 build)")
     args = ap.parse_args()

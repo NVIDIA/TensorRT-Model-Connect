@@ -7,6 +7,7 @@
 
 // IBackend: the narrow interface implemented by the TensorRT backend DSO.
 
+#include "trtmc/runtime/plugin_export.h"
 #include "trtmc/runtime/trt_module.h"
 
 #include <cstddef>
@@ -67,6 +68,6 @@ class IBackend {
 
 // C ABI exported by each DSO. The main binary resolves these via dlsym.
 extern "C" {
-trtmc::IBackend* trtmc_create_backend();
-void trtmc_destroy_backend(trtmc::IBackend* backend);
+TRTMC_PLUGIN_EXPORT trtmc::IBackend* trtmc_create_backend();
+TRTMC_PLUGIN_EXPORT void trtmc_destroy_backend(trtmc::IBackend* backend);
 }

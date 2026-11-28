@@ -16,6 +16,22 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
 
+if(MSVC)
+  # Windows: DLLs live next to the executables (no rpath), classes are exported wholesale
+  # (the stable C API uses explicit TRTMC_EXPORT), sources are UTF-8.
+  set(TRTMC_WARN_FLAGS /W3)
+  # Family entry points are extern "C" and throw (as on POSIX): drop the /EHsc 'c'.
+  string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>" "$<$<COMPILE_LANGUAGE:C,CXX>:/Zc:__cplusplus>")
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+else()
+  set(TRTMC_WARN_FLAGS -Wall -Wextra -Wpedantic)
+endif()
+
 include(GNUInstallDirs)
 find_package(CUDAToolkit REQUIRED)
 find_package(nlohmann_json 3.11 REQUIRED)
@@ -32,6 +48,15 @@ if(DEFINED ENV{TRT_ROOT})
   list(PREPEND _trtmc_dependency_roots "$ENV{TRT_ROOT}")
 endif()
 
+# The full-TensorRT backend (libnvinfer) is not available on Windows, where only the
+# TensorRT-RTX backend (TRTMC_BUILD_BACKEND_RTX) is built.
+if(WIN32)
+  set(_trtmc_trt_default OFF)
+else()
+  set(_trtmc_trt_default ON)
+endif()
+option(TRTMC_BUILD_BACKEND_TRT "Build the full TensorRT backend DSO" ${_trtmc_trt_default})
+if(TRTMC_BUILD_BACKEND_TRT)
 find_path(TRTMC_TRT_INCLUDE_DIR
   NAMES NvInferRuntime.h
   HINTS ${_trtmc_dependency_roots}
@@ -44,6 +69,7 @@ find_library(TRTMC_TRT_LIBRARY
   PATH_SUFFIXES lib lib64 lib/aarch64-linux-gnu lib/x86_64-linux-gnu
   REQUIRED
 )
+endif()
 
 option(TRTMC_ENABLE_BYOK "Enable the optional TVM-FFI BYOK bridge" ON)
 set(TRTMC_HAS_TVM_FFI OFF)
@@ -105,7 +131,7 @@ target_link_libraries(trtmc_core
   PRIVATE
     nlohmann_json::nlohmann_json
 )
-target_compile_options(trtmc_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc_core PRIVATE ${TRTMC_WARN_FLAGS})
 set_target_properties(trtmc_core PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
@@ -126,7 +152,7 @@ target_link_libraries(trtmc_runtime
     trtmc_core
     ${CMAKE_DL_LIBS}
 )
-target_compile_options(trtmc_runtime PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc_runtime PRIVATE ${TRTMC_WARN_FLAGS})
 set_target_properties(trtmc_runtime PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
@@ -164,10 +190,12 @@ target_compile_definitions(trtmc_c PRIVATE
   TRTMC_C_BUILD
   TRTMC_VERSION_STRING="${PROJECT_VERSION}"
 )
-target_compile_options(trtmc_c PRIVATE -Wall -Wextra -Wpedantic)
-target_link_options(trtmc_c PRIVATE
-  "-Wl,--version-script=${PROJECT_SOURCE_DIR}/core/api/runtime/exports.map"
-)
+target_compile_options(trtmc_c PRIVATE ${TRTMC_WARN_FLAGS})
+if(NOT MSVC)
+  target_link_options(trtmc_c PRIVATE
+    "-Wl,--version-script=${PROJECT_SOURCE_DIR}/core/api/runtime/exports.map"
+  )
+endif()
 set_target_properties(trtmc_c PROPERTIES
   EXPORT_NAME c
   VERSION 1
@@ -179,6 +207,7 @@ set_target_properties(trtmc_c PROPERTIES
   INSTALL_RPATH "\$ORIGIN"
 )
 
+if(TRTMC_BUILD_BACKEND_TRT)
 add_library(trtmc_backend_trt SHARED
   core/runtime/tensorrt/trt_backend.cpp
   core/runtime/tensorrt/trt_logger.cpp
@@ -200,11 +229,12 @@ target_link_libraries(trtmc_backend_trt
     CUDA::cudart
     ${CMAKE_DL_LIBS}
 )
-target_compile_options(trtmc_backend_trt PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc_backend_trt PRIVATE ${TRTMC_WARN_FLAGS})
 set_target_properties(trtmc_backend_trt PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+endif()
 
 option(TRTMC_BUILD_BACKEND_RTX "Build TensorRT-RTX backend DSO" OFF)
 if(TRTMC_BUILD_BACKEND_RTX)
@@ -220,7 +250,7 @@ if(TRTMC_BUILD_BACKEND_RTX)
     )
   endif()
   find_library(TRTMC_RTX_LIBRARY
-    NAMES tensorrt_rtx
+    NAMES tensorrt_rtx tensorrt_rtx_1_7 tensorrt_rtx_1_8 tensorrt_rtx_1_9
     PATHS "${TRTMC_RTX_LIBRARY_DIR}"
     NO_DEFAULT_PATH
   )
@@ -250,7 +280,7 @@ if(TRTMC_BUILD_BACKEND_RTX)
       ${TRTMC_RTX_LIBRARY}
       CUDA::cudart
   )
-  target_compile_options(trtmc_backend_rtx PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc_backend_rtx PRIVATE ${TRTMC_WARN_FLAGS})
   set_target_properties(trtmc_backend_rtx PROPERTIES
     OUTPUT_NAME trtmc_backend_trt_rtx
     BUILD_RPATH "\$ORIGIN"
@@ -287,7 +317,7 @@ if(TRTMC_HAS_TVM_FFI)
     TRTMC_HAS_TRT=1
     TRTMC_HAS_TVM_FFI=1
   )
-  target_compile_options(trtmc_byok_tvm_ffi PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc_byok_tvm_ffi PRIVATE ${TRTMC_WARN_FLAGS})
   set_target_properties(trtmc_byok_tvm_ffi PROPERTIES
     BUILD_RPATH "\$ORIGIN"
     INSTALL_RPATH "\$ORIGIN;${TRTMC_TVM_FFI_LIBRARY_DIR}"
@@ -306,10 +336,14 @@ endif()
 file(GLOB _trtmc_family_runtime_cmake CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/families/*/runtime/CMakeLists.txt"
 )
+set(TRTMC_FAMILIES "" CACHE STRING "Semicolon-separated families to build (default: all)")
 foreach(_trtmc_runtime_cmake IN LISTS _trtmc_family_runtime_cmake)
   get_filename_component(_trtmc_runtime_dir "${_trtmc_runtime_cmake}" DIRECTORY)
   get_filename_component(_trtmc_family_dir "${_trtmc_runtime_dir}" DIRECTORY)
   get_filename_component(_trtmc_family "${_trtmc_family_dir}" NAME)
+  if(TRTMC_FAMILIES AND NOT _trtmc_family IN_LIST TRTMC_FAMILIES)
+    continue()
+  endif()
   add_subdirectory(
     "${_trtmc_runtime_dir}"
     "${CMAKE_BINARY_DIR}/families/${_trtmc_family}"
@@ -335,7 +369,7 @@ target_include_directories(trtmc_media_io PRIVATE
   ${PROJECT_SOURCE_DIR}/core/runtime/include
 )
 target_include_directories(trtmc_media_io SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
-target_compile_options(trtmc_media_io PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc_media_io PRIVATE ${TRTMC_WARN_FLAGS})
 
 add_library(trtmc_cli STATIC
   apps/cli/cli.cpp
@@ -367,15 +401,17 @@ target_link_libraries(trtmc_cli
     ${CMAKE_DL_LIBS}
 )
 target_compile_definitions(trtmc_cli PRIVATE TRTMC_VERSION_STRING="${PROJECT_VERSION}")
-target_compile_options(trtmc_cli PRIVATE -Wall -Wextra -Wpedantic)
-set_source_files_properties(apps/cli/io.cpp PROPERTIES
-  COMPILE_OPTIONS "-Wno-missing-field-initializers;-Wno-pedantic"
-)
+target_compile_options(trtmc_cli PRIVATE ${TRTMC_WARN_FLAGS})
+if(NOT MSVC)
+  set_source_files_properties(apps/cli/io.cpp PROPERTIES
+    COMPILE_OPTIONS "-Wno-missing-field-initializers;-Wno-pedantic"
+  )
+endif()
 
 add_executable(trtmc apps/cli/main.cpp)
 target_include_directories(trtmc PRIVATE ${PROJECT_SOURCE_DIR}/apps)
 target_link_libraries(trtmc PRIVATE trtmc_cli)
-target_compile_options(trtmc PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc PRIVATE ${TRTMC_WARN_FLAGS})
 set_target_properties(trtmc PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
@@ -394,12 +430,12 @@ if(TRTMC_BUILD_SERVER)
     PRIVATE
       nlohmann_json::nlohmann_json
   )
-  target_compile_options(trtmc_server PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc_server PRIVATE ${TRTMC_WARN_FLAGS})
 
   add_executable(trtmc-server apps/server/main.cpp)
   target_include_directories(trtmc-server PRIVATE ${PROJECT_SOURCE_DIR}/apps)
   target_link_libraries(trtmc-server PRIVATE trtmc_server)
-  target_compile_options(trtmc-server PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc-server PRIVATE ${TRTMC_WARN_FLAGS})
   set_target_properties(trtmc-server PROPERTIES
     BUILD_RPATH "\$ORIGIN"
     INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
@@ -430,7 +466,7 @@ if(TRTMC_BUILD_EXAMPLES)
     CUDA::cudart
     nlohmann_json::nlohmann_json
   )
-  target_compile_options(trtmc_benchmark_worker PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc_benchmark_worker PRIVATE ${TRTMC_WARN_FLAGS})
   set_target_properties(trtmc_benchmark_worker PROPERTIES
     BUILD_RPATH "\$ORIGIN"
     INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
@@ -447,7 +483,7 @@ if(TRTMC_BUILD_EXAMPLES)
     trtmc_runtime
     nlohmann_json::nlohmann_json
   )
-  target_compile_options(trtmc_dataset_benchmark PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(trtmc_dataset_benchmark PRIVATE ${TRTMC_WARN_FLAGS})
   set_target_properties(trtmc_dataset_benchmark PROPERTIES
     BUILD_RPATH "\$ORIGIN"
     INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
@@ -458,24 +494,24 @@ if(TRTMC_BUILD_TESTS)
   add_executable(test_bundle_format_v1 core/runtime/tests/test_bundle_format_v1.cpp)
   target_include_directories(test_bundle_format_v1 PRIVATE ${PROJECT_SOURCE_DIR}/core)
   target_link_libraries(test_bundle_format_v1 PRIVATE trtmc_core)
-  target_compile_options(test_bundle_format_v1 PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_bundle_format_v1 PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME bundle_format_v1 COMMAND test_bundle_format_v1)
 
   add_executable(test_task_api core/runtime/tests/test_task_api.cpp)
   target_include_directories(test_task_api PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_compile_options(test_task_api PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_task_api PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME task_api COMMAND test_task_api)
 
   add_executable(test_internal_config core/runtime/tests/test_internal_config.cpp)
   target_include_directories(test_internal_config PRIVATE
     ${PROJECT_SOURCE_DIR}/core/runtime/include
   )
-  target_compile_options(test_internal_config PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_internal_config PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME internal_config COMMAND test_internal_config)
 
   add_executable(test_cpp_config core/api/tests/test_cpp_config.cpp)
   target_link_libraries(test_cpp_config PRIVATE trtmc_c)
-  target_compile_options(test_cpp_config PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_cpp_config PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME cpp_config COMMAND test_cpp_config)
 
   add_executable(test_header_helpers core/api/tests/test_header_helpers.cpp)
@@ -494,7 +530,7 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/apps
   )
   target_link_libraries(test_cli PRIVATE trtmc_cli trtmc_c nlohmann_json::nlohmann_json)
-  target_compile_options(test_cli PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_cli PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME cli COMMAND test_cli)
 
   if(TRTMC_BUILD_SERVER)
@@ -504,7 +540,7 @@ if(TRTMC_BUILD_TESTS)
       ${PROJECT_SOURCE_DIR}/apps
     )
     target_link_libraries(test_server_worker PRIVATE trtmc_server nlohmann_json::nlohmann_json)
-    target_compile_options(test_server_worker PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_server_worker PRIVATE ${TRTMC_WARN_FLAGS})
     add_test(NAME server_worker COMMAND test_server_worker)
   endif()
 
@@ -567,7 +603,7 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/core
   )
   target_link_libraries(test_family_loader PRIVATE trtmc_runtime)
-  target_compile_options(test_family_loader PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_family_loader PRIVATE ${TRTMC_WARN_FLAGS})
   add_dependencies(test_family_loader
     trtmc_test_backend_fake
     trtmc_test_backend_fake_rtx
@@ -846,7 +882,7 @@ if(TRTMC_BUILD_TESTS)
     ${TRTMC_TRT_LIBRARY}
     CUDA::cudart
   )
-  target_compile_options(test_trt_module_dynamic_input PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_trt_module_dynamic_input PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME trt_module_dynamic_input COMMAND test_trt_module_dynamic_input)
   set_tests_properties(trt_module_dynamic_input PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
@@ -854,7 +890,7 @@ if(TRTMC_BUILD_TESTS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_executable(trtmc_example_audio_streaming examples/audio_streaming/main.cpp)
     target_link_libraries(trtmc_example_audio_streaming PRIVATE trtmc_c trtmc_runtime)
-    target_compile_options(trtmc_example_audio_streaming PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(trtmc_example_audio_streaming PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(trtmc_example_audio_streaming trtmc_api_test_backend trtmc_api_test_speech_family)
     add_test(NAME example_audio_streaming_sdk COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/examples/audio_streaming/check_sdk_audio_streaming.py"
@@ -866,7 +902,7 @@ if(TRTMC_BUILD_TESTS)
     add_executable(trtmc_example_recorded_control examples/models/lerobot_act/recorded_control/main.cpp)
     target_include_directories(trtmc_example_recorded_control SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
     target_link_libraries(trtmc_example_recorded_control PRIVATE trtmc_c trtmc_runtime)
-    target_compile_options(trtmc_example_recorded_control PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(trtmc_example_recorded_control PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(trtmc_example_recorded_control trtmc_api_test_backend trtmc_api_test_action_family)
     add_test(NAME example_recorded_control_sdk COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/examples/models/lerobot_act/recorded_control/check_sdk_recorded_control.py"
@@ -876,7 +912,7 @@ if(TRTMC_BUILD_TESTS)
 
     add_executable(trtmc_example_preprocessed examples/models/foundationpose/preprocessed_refinement/main.cpp)
     target_link_libraries(trtmc_example_preprocessed PRIVATE trtmc_c trtmc_runtime)
-    target_compile_options(trtmc_example_preprocessed PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(trtmc_example_preprocessed PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(trtmc_example_preprocessed trtmc_api_test_backend trtmc_api_test_perception_family)
     add_test(NAME example_preprocessed_sdk COMMAND "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/examples/models/foundationpose/preprocessed_refinement/check_sdk_preprocessed.py"
@@ -887,7 +923,7 @@ if(TRTMC_BUILD_TESTS)
 
     add_executable(test_voicechat_sdk_io examples/models/nemotron_voicechat/full_duplex/test_sdk_session_io.cpp)
     target_link_libraries(test_voicechat_sdk_io PRIVATE trtmc_c Threads::Threads)
-    target_compile_options(test_voicechat_sdk_io PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_voicechat_sdk_io PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_voicechat_sdk_io trtmc_api_test_backend trtmc_api_test_speech_family)
     add_test(NAME voicechat_sdk_io COMMAND test_voicechat_sdk_io "${_trtmc_api_test_runtime_root}")
     set_tests_properties(voicechat_sdk_io PROPERTIES LABELS "cpu;e2e")
@@ -896,7 +932,7 @@ if(TRTMC_BUILD_TESTS)
     target_include_directories(test_dataset_answer PRIVATE
       ${PROJECT_SOURCE_DIR}/apps/benchmark/native
     )
-    target_compile_options(test_dataset_answer PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_dataset_answer PRIVATE ${TRTMC_WARN_FLAGS})
     add_test(NAME dataset_answer COMMAND test_dataset_answer)
 
     add_library(trtmc_dataset_test_family SHARED apps/benchmark/tests/native/dataset_family.cpp)
@@ -909,7 +945,7 @@ if(TRTMC_BUILD_TESTS)
     )
     add_executable(test_dataset_benchmark_e2e apps/benchmark/tests/native/test_dataset_benchmark_e2e.cpp)
     target_link_libraries(test_dataset_benchmark_e2e PRIVATE nlohmann_json::nlohmann_json)
-    target_compile_options(test_dataset_benchmark_e2e PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_dataset_benchmark_e2e PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_dataset_benchmark_e2e trtmc_dataset_benchmark
       trtmc_api_test_backend trtmc_api_test_family trtmc_dataset_test_family)
     add_test(NAME dataset_benchmark_e2e COMMAND test_dataset_benchmark_e2e
@@ -920,7 +956,7 @@ if(TRTMC_BUILD_TESTS)
       apps/benchmark/tests/native/test_benchmark_worker_e2e.cpp
     )
     target_link_libraries(test_benchmark_worker_e2e PRIVATE nlohmann_json::nlohmann_json)
-    target_compile_options(test_benchmark_worker_e2e PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_benchmark_worker_e2e PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_benchmark_worker_e2e
       trtmc_benchmark_worker
       trtmc_test_backend_fake
@@ -943,7 +979,7 @@ if(TRTMC_BUILD_TESTS)
     target_include_directories(test_benchmark_audio_e2e PRIVATE
       ${PROJECT_SOURCE_DIR}/apps ${PROJECT_SOURCE_DIR}/core/runtime/include)
     target_link_libraries(test_benchmark_audio_e2e PRIVATE trtmc_media_io nlohmann_json::nlohmann_json)
-    target_compile_options(test_benchmark_audio_e2e PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_benchmark_audio_e2e PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_benchmark_audio_e2e trtmc_benchmark_worker trtmc_api_test_backend
       trtmc_api_test_audio_family trtmc_api_test_speech_family)
     add_test(NAME benchmark_audio_e2e COMMAND test_benchmark_audio_e2e
@@ -954,7 +990,7 @@ if(TRTMC_BUILD_TESTS)
     target_include_directories(test_benchmark_remaining_e2e PRIVATE
       ${PROJECT_SOURCE_DIR}/apps ${PROJECT_SOURCE_DIR}/core/runtime/include)
     target_link_libraries(test_benchmark_remaining_e2e PRIVATE trtmc_media_io nlohmann_json::nlohmann_json)
-    target_compile_options(test_benchmark_remaining_e2e PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_benchmark_remaining_e2e PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_benchmark_remaining_e2e trtmc_benchmark_worker trtmc_api_test_backend
       trtmc_api_test_perception_family trtmc_api_test_features_family trtmc_api_test_image_family
       trtmc_api_test_video_family trtmc_api_test_action_family
@@ -978,7 +1014,7 @@ if(TRTMC_BUILD_TESTS AND TRTMC_HAS_TVM_FFI)
     ${TRTMC_TRT_LIBRARY}
     ${TRTMC_TVM_FFI_LIBRARY}
   )
-  target_compile_options(test_byok_shape_spec PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(test_byok_shape_spec PRIVATE ${TRTMC_WARN_FLAGS})
   add_test(NAME byok_shape_spec COMMAND test_byok_shape_spec)
 endif()
 
@@ -1020,7 +1056,7 @@ if(TRTMC_BUILD_EXAMPLES AND TRTMC_HAS_TVM_FFI)
       TRTMC_HAS_TRT=1
       TRTMC_HAS_TVM_FFI=1
     )
-    target_compile_options(test_byok_tvm_ffi PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(test_byok_tvm_ffi PRIVATE ${TRTMC_WARN_FLAGS})
     add_dependencies(test_byok_tvm_ffi trtmc_byok_identity_copy)
     add_test(NAME byok_tvm_ffi
       COMMAND test_byok_tvm_ffi $<TARGET_FILE:trtmc_byok_identity_copy>
@@ -1037,11 +1073,15 @@ install(TARGETS trtmc_core trtmc_runtime
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
-install(TARGETS trtmc_backend_trt
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
-)
+if(TARGET trtmc_backend_trt)
+  install(TARGETS trtmc_backend_trt
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
+  )
+endif()
 if(TARGET trtmc_backend_rtx)
   install(TARGETS trtmc_backend_rtx
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
   )
 endif()

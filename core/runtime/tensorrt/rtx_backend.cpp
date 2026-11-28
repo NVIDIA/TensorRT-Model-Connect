@@ -217,7 +217,7 @@ class RtxBackend final : public IBackend {
 
 } // namespace trtmc
 
-extern "C" trtmc::IBackend* trtmc_create_backend() {
+extern "C" TRTMC_PLUGIN_EXPORT trtmc::IBackend* trtmc_create_backend() {
     try {
         return new trtmc::RtxBackend();
     } catch (const std::exception& error) {
@@ -226,6 +226,6 @@ extern "C" trtmc::IBackend* trtmc_create_backend() {
     }
 }
 
-extern "C" void trtmc_destroy_backend(trtmc::IBackend* backend) {
+extern "C" TRTMC_PLUGIN_EXPORT void trtmc_destroy_backend(trtmc::IBackend* backend) {
     delete backend;
 }

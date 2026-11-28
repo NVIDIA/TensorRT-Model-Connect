@@ -46,7 +46,6 @@ constexpr int32_t kPatchDim = 96;
 constexpr int32_t kVideoRows = 37296;
 constexpr int32_t kMediaRows = kAudioRows + kVideoRows;
 constexpr int32_t kMaxSequenceRows = kMaxTextRows + kMediaRows;
-constexpr int32_t kLayers = 50;
 constexpr int32_t kHidden = 5376;
 constexpr int32_t kTimestepSlots = 4;
 constexpr int32_t kModalityCount = 3;
@@ -106,7 +105,7 @@ struct RawTensor {
 };
 
 struct StepModulation {
-    std::array<RawTensor, kLayers> blocks;
+    std::vector<RawTensor> blocks; // one per DiT block, discovered from the adaln plan outputs
     RawTensor final;
 };
 
@@ -345,12 +344,17 @@ std::vector<StepModulation> precompute_modulations(ITrtModule& module,
         inputs.emplace("timestep_features",
                        Tensor{features.data(), {kTimestepSlots, 256}, DType::kFloat32});
         const auto outputs = module.forward(inputs);
-        for (int32_t layer = 0; layer < kLayers; ++layer) {
+        // The block count is whatever the AdaLN plan exports (50 for the real model).
+        for (int32_t layer = 0;; ++layer) {
             const std::string name = "block_modulation_" + std::to_string(layer);
-            result[step].blocks[layer] =
+            if (outputs.find(name) == outputs.end())
+                break;
+            result[step].blocks.push_back(
                 copy_raw(require_output(outputs, name), DType::kBFloat16,
-                         static_cast<std::size_t>(kAdalnRows) * 6 * kHidden, name.c_str());
+                         static_cast<std::size_t>(kAdalnRows) * 6 * kHidden, name.c_str()));
         }
+        if (result[step].blocks.empty())
+            throw std::runtime_error("MiniMax-H3 AdaLN plan exports no block_modulation outputs");
         result[step].final =
             copy_raw(require_output(outputs, "final_modulation"), DType::kBFloat16,
                      static_cast<std::size_t>(kTimestepSlots) * 2 * kHidden, "final_modulation");
@@ -359,7 +363,7 @@ std::vector<StepModulation> precompute_modulations(ITrtModule& module,
 }
 
 void append_modulation_inputs(TensorMap& inputs, StepModulation& modulation) {
-    for (int32_t layer = 0; layer < kLayers; ++layer) {
+    for (std::size_t layer = 0; layer < modulation.blocks.size(); ++layer) {
         const std::string name = "block_modulation_" + std::to_string(layer);
         auto& value = modulation.blocks[layer];
         inputs.emplace(name, Tensor{value.bytes.data(), value.shape, value.dtype});
@@ -756,7 +760,8 @@ void MiniMaxH3Pipeline::ResidentState::load_modulations(const MiniMaxH3Schedule&
     modulations = precompute_modulations(*module, video_schedule, audio_schedule);
     module->sync();
     for (std::size_t step : {std::size_t{0}, modulations.size() / 2, modulations.size() - 1}) {
-        for (int32_t layer : {0, 25, kLayers - 1}) {
+        const auto last_layer = static_cast<int32_t>(modulations[step].blocks.size()) - 1;
+        for (int32_t layer : {0, last_layer / 2, last_layer}) {
             const auto& raw = modulations[step].blocks[layer];
             const auto* bits = reinterpret_cast<const std::uint16_t*>(raw.bytes.data());
             std::vector<float> values(raw.bytes.size() / 2);
@@ -913,7 +918,8 @@ DenoiserStats MiniMaxH3Pipeline::ResidentState::run_first_block_cache_denoiser(
             tail_inputs.emplace(
                 "adaln_indices",
                 Tensor{metadata.adaln_indices.data(), {sequence_rows}, DType::kInt32});
-            append_block_modulation_inputs(tail_inputs, modulation, 1, kLayers);
+            append_block_modulation_inputs(tail_inputs, modulation, 1,
+                                           static_cast<int32_t>(modulation.blocks.size()));
             tail.forward_async(tail_inputs);
             if (!previous_head_residual->copy_from(*head_residual))
                 throw std::runtime_error("MiniMax-H3 failed to update FirstBlockCache state");
@@ -985,7 +991,7 @@ DenoiserStats MiniMaxH3Pipeline::ResidentState::run_monolithic_denoiser(
                        metadata.adaln_indices.size() * sizeof(int32_t));
             debug_dump("timestep_indices.i32", metadata.timestep_indices.data(),
                        metadata.timestep_indices.size() * sizeof(int32_t));
-            for (int32_t layer = 0; layer < kLayers; ++layer) {
+            for (std::size_t layer = 0; layer < modulations[0].blocks.size(); ++layer) {
                 const auto& raw = modulations[0].blocks[layer];
                 debug_dump(("block_modulation_" + std::to_string(layer) + ".bf16").c_str(),
                            raw.bytes.data(), raw.bytes.size());

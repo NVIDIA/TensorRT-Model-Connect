@@ -6,6 +6,7 @@
 #pragma once
 
 #include "trtmc/bundle.h"
+#include "trtmc/runtime/plugin_export.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
@@ -26,4 +27,4 @@ inline constexpr const char* kCreateFamilySymbol = "trtmc_create_family";
 
 } // namespace trtmc
 
-extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context);
+extern "C" TRTMC_PLUGIN_EXPORT trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context);

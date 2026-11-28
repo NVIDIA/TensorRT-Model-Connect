@@ -6,10 +6,10 @@
 #include "trtmc/runtime/family_loader.h"
 
 #include "runtime/bundle/bundle_format.h"
+#include "trtmc/runtime/dynlib.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
-#include <dlfcn.h>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -62,13 +62,12 @@ fs::path resolve_runtime_root(const std::string& runtime_root) {
         return absolute_path(runtime_root, "runtime_root");
 
     static const char runtime_library_anchor = 0;
-    Dl_info info{};
-    if (dladdr(&runtime_library_anchor, &info) == 0 || info.dli_fname == nullptr ||
-        info.dli_fname[0] == '\0') {
+    const std::string module = dynlib::module_path_of(&runtime_library_anchor);
+    if (module.empty()) {
         throw std::runtime_error("Unable to locate the loaded libtrtmc_runtime shared library; "
                                  "specify runtime_root explicitly");
     }
-    const fs::path library = absolute_path(info.dli_fname, "loaded runtime library");
+    const fs::path library = absolute_path(module, "loaded runtime library");
     if (library.parent_path().empty())
         throw std::runtime_error("Loaded runtime library has no parent directory: '" +
                                  library.string() + "'");
@@ -78,13 +77,10 @@ fs::path resolve_runtime_root(const std::string& runtime_root) {
 class SharedLibrary {
   public:
     explicit SharedLibrary(const fs::path& path) : path_(path.string()) {
-        dlerror();
-        handle_ = dlopen(path_.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (handle_ == nullptr) {
-            const char* error = dlerror();
-            throw std::runtime_error("Unable to load '" + path_ +
-                                     "': " + (error != nullptr ? error : "unknown dlopen error"));
-        }
+        std::string error;
+        handle_ = dynlib::open(path_, error);
+        if (handle_ == nullptr)
+            throw std::runtime_error("Unable to load '" + path_ + "': " + error);
     }
 
     SharedLibrary(const SharedLibrary&) = delete;
@@ -92,14 +88,12 @@ class SharedLibrary {
 
     ~SharedLibrary() {
         if (handle_ != nullptr)
-            dlclose(handle_);
+            dynlib::close(handle_);
     }
 
     void* require_symbol(const char* name) const {
-        dlerror();
-        void* symbol = dlsym(handle_, name);
-        const char* error = dlerror();
-        if (error != nullptr || symbol == nullptr) {
+        void* symbol = dynlib::symbol(handle_, name);
+        if (symbol == nullptr) {
             throw std::runtime_error("Library '" + path_ + "' is missing required symbol '" + name +
                                      "'");
         }
@@ -114,7 +108,7 @@ class SharedLibrary {
 class BackendLibrary {
   public:
     BackendLibrary(const fs::path& runtime_root, const std::string& backend_id)
-        : library_(runtime_root / ("libtrtmc_backend_" + backend_id + ".so")) {
+        : library_(runtime_root / (dynlib::file_name("trtmc_backend_" + backend_id))) {
         const auto create =
             reinterpret_cast<CreateBackendFn>(library_.require_symbol("trtmc_create_backend"));
         destroy_ =
@@ -152,7 +146,7 @@ class BackendLibrary {
 class FamilyLibrary {
   public:
     FamilyLibrary(const fs::path& runtime_root, const std::string& family_id)
-        : library_(runtime_root / ("libtrtmc_model_" + family_id + ".so")),
+        : library_(runtime_root / (dynlib::file_name("trtmc_model_" + family_id))),
           create_(reinterpret_cast<CreateFamilyFn>(library_.require_symbol(kCreateFamilySymbol))) {}
 
     FamilyLibrary(const FamilyLibrary&) = delete;
@@ -245,7 +239,7 @@ RuntimeLibraryCache& runtime_library_cache() {
 }
 
 IBackend& cached_backend(const fs::path& runtime_root, const std::string& backend_id) {
-    const std::string path = (runtime_root / ("libtrtmc_backend_" + backend_id + ".so")).string();
+    const std::string path = (runtime_root / (dynlib::file_name("trtmc_backend_" + backend_id))).string();
     auto& cache = runtime_library_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     const auto found = cache.backends.find(path);
@@ -275,7 +269,7 @@ IBackend& cached_configured_backend(IBackend& backend, const std::string& runtim
 }
 
 FamilyLibrary& cached_family(const fs::path& runtime_root, const std::string& family_id) {
-    const std::string path = (runtime_root / ("libtrtmc_model_" + family_id + ".so")).string();
+    const std::string path = (runtime_root / (dynlib::file_name("trtmc_model_" + family_id))).string();
     auto& cache = runtime_library_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     const auto found = cache.families.find(path);
@@ -305,7 +299,7 @@ void preload_byok_kernel(const std::string& runtime_root, const std::string& lib
     if (library.empty() || function.empty() || kernel_name.empty())
         throw std::invalid_argument("BYOK library, function, and kernel name must be non-empty");
     using LoadKernel = const char* (*)(const char*, const char*, const char*) noexcept;
-    const auto path = resolve_runtime_root(runtime_root) / "libtrtmc_byok_tvm_ffi.so";
+    const auto path = resolve_runtime_root(runtime_root) / dynlib::file_name("trtmc_byok_tvm_ffi");
     LoadKernel load;
     {
         auto& cache = runtime_library_cache();
