@@ -44,3 +44,18 @@ Halving the quantized GEMM time would save at most about 0.55 ms per decoder
 step (20%) and 0.45 ms per encoder call (10%). The rest of the time is the fp32
 attention output projections, attention and small kernels. Revisit together
 with a TensorRT release that can quantize the attention output projections.
+
+## Native tokenizer score precision
+
+The native Unigram tokenizer keeps vocabulary and Viterbi path scores in
+`double`. With `google-t5/t5-small` tokenizer revision
+`df1b051c49625cf57a3d0d8d3863ed4d13564fe4`, float accumulation encoded `lll`
+as `[3, 195, 40]` instead of the HF Tokenizers result `[3, 40, 195]`.
+`t5_unigram_scores` covers the reduced official vocabulary, close scores,
+exact ties and a single unknown character through the public tokenizer factory.
+The strict winner comparison remains unchanged.
+
+This regression does not establish full tokenizer parity: consecutive unknown
+characters, decomposed accents and literal Metaspace markers still have known
+differences. It does not qualify GPU generation or performance. Host score
+storage grows from 32 to 64 bits; process memory and latency were not measured.
