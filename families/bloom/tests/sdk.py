@@ -13,6 +13,34 @@ import subprocess
 from tools.e2e_evidence import record_evidence
 
 
+def _token_mode_reference_ids(model_dir: Path, ids: list[int], case: dict) -> list[int]:
+    """Generate reference continuation token IDs directly from exact input IDs."""
+    import gc
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(model_dir, local_files_only=True, dtype=torch.float32)
+    if torch.cuda.is_available():
+        model = model.to("cuda")
+    model.eval()
+    try:
+        input_ids = torch.tensor([ids], dtype=torch.long, device=model.device)
+        generate_options: dict = {
+            "max_new_tokens": int(case["max_new_tokens"]),
+            "do_sample": False,
+        }
+        if "repetition_penalty" in case:
+            generate_options["repetition_penalty"] = float(case["repetition_penalty"])
+        with torch.no_grad():
+            generated = model.generate(input_ids=input_ids, **generate_options)
+        return generated[0, len(ids) :].tolist()
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def check_consumers(bundle: Path, runtime_root: Path, prompt: str, case: dict,
                     native: dict, model_dir: Path, tmp_path: Path) -> None:
     from transformers import AutoTokenizer
@@ -58,6 +86,9 @@ def check_consumers(bundle: Path, runtime_root: Path, prompt: str, case: dict,
         if mode == "text":
             assert outputs[0]["token_ids"] == native["token_ids"]
             assert outputs[0]["text"] == native["text"]
+        else:
+            ref_ids = _token_mode_reference_ids(model_dir, ids, case)
+            assert outputs[0]["token_ids"] == ref_ids
 
     for language in ("c", "cpp"):
         completed = subprocess.run(
