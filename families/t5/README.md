@@ -45,7 +45,7 @@ step (20%) and 0.45 ms per encoder call (10%). The rest of the time is the fp32
 attention output projections, attention and small kernels. Revisit together
 with a TensorRT release that can quantize the attention output projections.
 
-## Native tokenizer score precision
+## Native Unigram tokenization
 
 The native Unigram tokenizer keeps vocabulary and Viterbi path scores in
 `double`. With `google-t5/t5-small` tokenizer revision
@@ -61,6 +61,14 @@ known-token and whitespace boundaries, and repeated vocabulary entries whose
 ID equals the unknown ID. Only fallback runs are fused; vocabulary matches
 retain their own positions.
 
-These regressions do not establish full tokenizer parity: decomposed accents,
-literal Metaspace markers and added-token handling remain unqualified. It does not qualify GPU generation or performance. Host score
-storage grows from 32 to 64 bits; process memory and latency were not measured.
+Precompiled normalization reads the checkpoint's serialized charsmap instead
+of approximating it with control-character and whitespace rules. Precompiled
+and ASCII Lowercase stages execute in Sequence order. Malformed base64, trie,
+replacement offsets and UTF-8 pools fail at load. The family owns its Unicode
+16 grapheme data under Unicode-3.0; see `runtime/UNICODE-LICENSE.txt`.
+`t5_precompiled_normalizer` covers mapping-dependent results, composition,
+deletion, stage order, corrupt maps, valid suffix pools and missing/null controls.
+
+These scoped regressions do not establish full tokenizer or added-token parity,
+GPU generation quality or performance. Host score storage grows from 32 to 64
+bits; charsmap/trie storage is now loaded, and memory/latency are unmeasured.
