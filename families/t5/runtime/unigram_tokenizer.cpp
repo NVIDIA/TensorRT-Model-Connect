@@ -248,6 +248,7 @@ class Trie {
 struct ViterbiNode {
     double score;
     int token_id;
+    bool is_unknown = false;
     size_t prev_pos; // byte position of previous node
 };
 
@@ -258,7 +259,7 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
 
     size_t n = text.size();
     // best[i] = best path score to reach byte position i
-    std::vector<ViterbiNode> best(n + 1, {-std::numeric_limits<double>::infinity(), -1, 0});
+    std::vector<ViterbiNode> best(n + 1, {-std::numeric_limits<double>::infinity(), -1, false, 0});
     best[0].score = 0.0;
 
     std::vector<Trie::Match> matches;
@@ -276,6 +277,7 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
                 best[end].score = new_score;
                 best[end].token_id = m.token_id;
                 best[end].prev_pos = i;
+                best[end].is_unknown = false;
             }
         }
 
@@ -288,6 +290,7 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
                 best[end].score = new_score;
                 best[end].token_id = unk_id;
                 best[end].prev_pos = i;
+                best[end].is_unknown = true;
             }
         }
     }
@@ -295,13 +298,16 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
     // Backtrack to find the best path
     std::vector<int32_t> ids;
     size_t pos = n;
+    bool previous_unknown = false;
     while (pos > 0) {
         if (best[pos].token_id < 0) {
             // Unreachable after emitting UNK.
             ids.push_back(unk_id);
             break;
         }
-        ids.push_back(best[pos].token_id);
+        if (!best[pos].is_unknown || !previous_unknown)
+            ids.push_back(best[pos].token_id);
+        previous_unknown = best[pos].is_unknown;
         pos = best[pos].prev_pos;
     }
 

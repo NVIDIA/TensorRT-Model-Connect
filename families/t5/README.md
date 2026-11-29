@@ -55,7 +55,12 @@ as `[3, 195, 40]` instead of the HF Tokenizers result `[3, 40, 195]`.
 exact ties and a single unknown character through the public tokenizer factory.
 The strict winner comparison remains unchanged.
 
-This regression does not establish full tokenizer parity: consecutive unknown
-characters, decomposed accents and literal Metaspace markers still have known
-differences. It does not qualify GPU generation or performance. Host score
+Adjacent fallback characters produce one unknown token within each
+pre-tokenized span. `t5_unigram_unknown` covers ASCII and multibyte runs,
+known-token and whitespace boundaries, and repeated vocabulary entries whose
+ID equals the unknown ID. Only fallback runs are fused; vocabulary matches
+retain their own positions.
+
+These regressions do not establish full tokenizer parity: decomposed accents,
+literal Metaspace markers and added-token handling remain unqualified. It does not qualify GPU generation or performance. Host score
 storage grows from 32 to 64 bits; process memory and latency were not measured.
