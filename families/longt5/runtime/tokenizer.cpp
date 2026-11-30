@@ -115,7 +115,6 @@ struct PathNode {
     double score{-std::numeric_limits<double>::infinity()};
     std::size_t previous{};
     std::int32_t token{-1};
-    bool unknown{};
 };
 
 void append_token(std::vector<std::int32_t>& ids, std::size_t limit, std::int32_t id) {
@@ -231,10 +230,10 @@ void Tokenizer::Data::encode_piece(std::string_view text, std::vector<std::int32
     std::size_t start = 0;
     while (start < text.size()) {
         const auto char_end = start + codepoint(text, start).second;
-        auto relax = [&](std::size_t next, std::int32_t id, double score, bool unknown) {
+        auto relax = [&](std::size_t next, std::int32_t id, double score) {
             score += best[start].score;
             if (score > best[next].score)
-                best[next] = {score, start, id, unknown};
+                best[next] = {score, start, id};
         };
         std::size_t node = 0;
         bool matched_character = false;
@@ -245,12 +244,12 @@ void Tokenizer::Data::encode_piece(std::string_view text, std::vector<std::int32
             node = child->second;
             const auto token = trie[node].token;
             if (token >= 0) {
-                relax(end + 1, token, scores[static_cast<std::size_t>(token)], false);
+                relax(end + 1, token, scores[static_cast<std::size_t>(token)]);
                 matched_character |= end + 1 == char_end;
             }
         }
         if (!matched_character)
-            relax(char_end, kUnknown, unknown_score, true);
+            relax(char_end, kUnknown, unknown_score);
         start = char_end;
     }
 
@@ -260,9 +259,10 @@ void Tokenizer::Data::encode_piece(std::string_view text, std::vector<std::int32
         const auto& step = best[end];
         if (step.token < 0)
             throw std::runtime_error("LongT5 tokenizer failed to segment a source token");
-        if (!step.unknown || !previous_unknown)
+        const bool unknown = step.token == kUnknown;
+        if (!unknown || !previous_unknown)
             append_token(reverse, limit - ids.size(), step.token);
-        previous_unknown = step.unknown;
+        previous_unknown = unknown;
     }
     ids.insert(ids.end(), reverse.rbegin(), reverse.rend());
 }

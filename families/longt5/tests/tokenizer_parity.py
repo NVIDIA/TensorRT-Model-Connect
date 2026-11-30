@@ -13,6 +13,11 @@ from families.longt5.tokenizer import tokenizer_bytes
 
 
 CORPUS = [
+    "＜unk＞＜unk＞",
+    "＜unk＞🛸",
+    "🛸＜unk＞",
+    "＜unk＞a＜unk＞",
+    "<unk><unk>",
     "",
     "Some trees keep city streets cooler.",
     "ＡＢＣ ① ﬃ Café e\u0301.",
