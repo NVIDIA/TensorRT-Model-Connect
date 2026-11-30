@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import torch
-from families.cosmos2_video.model import SpatialRepeat
+from families.cosmos2_video.graphs import SpatialRepeat
 
 
 def test_integer_spatial_upsampling_preserves_nearest_exact():

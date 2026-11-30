@@ -9,4 +9,9 @@ set_target_properties(trtmc_model_cosmos2_video PROPERTIES LIBRARY_OUTPUT_DIRECT
 install(TARGETS trtmc_model_cosmos2_video LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 if(TRTMC_BUILD_TESTS)
   add_subdirectory(../tests "${CMAKE_CURRENT_BINARY_DIR}/tests")
+  add_executable(test_cosmos2_video_sdk_cpp
+    ${PROJECT_SOURCE_DIR}/families/cosmos2_video/tests/sdk_consumer.cpp)
+  target_link_libraries(test_cosmos2_video_sdk_cpp PRIVATE trtmc_c)
+  set_target_properties(test_cosmos2_video_sdk_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()
