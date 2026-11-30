@@ -456,7 +456,7 @@ def build(request, writer):
         )
         with writer.open_section("embedding.plan") as section:
             graph.save(section)
-        del graph
+        del token, graph
         gc.collect()
         for layer, kind in enumerate(kinds):
             graph = Graph(weights, cfg, logger)

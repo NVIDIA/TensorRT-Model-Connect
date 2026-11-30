@@ -43,6 +43,8 @@ def export_tokenizer(directory):
         not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in declarations
     ):
         raise ValueError("Kimi added-token IDs must use canonical decimal keys")
+    if type(expected) is not int or not 1 <= expected - len(vocab) <= 258:
+        raise ValueError("Kimi tokenizer ID range exceeds the reference capacity of 258 added IDs")
     declared_ids = set(map(int, declarations))
     if not declared_ids or min(declared_ids) != len(vocab) or max(declared_ids) != expected - 1:
         raise ValueError("Kimi tokenizer ID range does not match the model vocabulary")
@@ -54,6 +56,8 @@ def export_tokenizer(directory):
     for index in range(len(vocab), expected):
         declaration = declarations.get(str(index), {})
         content = declaration.get("content", f"<|reserved_token_{index}|>")
+        if not isinstance(content, str) or not content:
+            raise ValueError("Kimi added-token content must be a nonempty string")
         added.append(
             dict(
                 id=index,

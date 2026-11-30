@@ -85,7 +85,7 @@ def _fixture(directory):
         rope_scaling=None,
         num_hidden_layers=1,
         model_max_length=128,
-        vocab_size=258,
+        vocab_size=514,
         eos_token_id=257,
         hidden_size=4,
         qk_nope_head_dim=2,
@@ -104,7 +104,11 @@ def _fixture(directory):
         pad_token="</s>",
         unk_token="<unk>",
         additional_special_tokens=["<s>", "</s>"],
-        added_tokens_decoder={"256": {"content": "<s>"}, "257": {"content": "</s>"}},
+        added_tokens_decoder={
+            "256": {"content": "<s>"},
+            "257": {"content": "</s>"},
+            "513": {"content": "<|reserved_token_513|>"},
+        },
     )
     (directory / "tokenizer_config.json").write_text(json.dumps(tokenizer))
     return cfg, tokenizer, pieces
@@ -120,7 +124,7 @@ def test_byte_vocabulary_requires_every_singleton(tmp_path):
 
 def test_added_token_spellings_are_unique(tmp_path):
     _, tokenizer, _ = _fixture(tmp_path)
-    assert len(export_tokenizer(tmp_path)["added_tokens"]) == 2
+    assert len(export_tokenizer(tmp_path)["added_tokens"]) == 258
     tokenizer["added_tokens_decoder"]["257"]["content"] = "<s>"
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(tokenizer))
     with pytest.raises(ValueError, match="spellings"):
@@ -164,7 +168,7 @@ def test_build_rejects_runtime_invalid_metadata(tmp_path, monkeypatch):
         raise AssertionError("Weights must follow metadata admission")
 
     monkeypatch.setattr(model, "Weights", forbidden)
-    for eos, kernel, message in [(258, 4, "EOS ID"), (257, 17, "convolution kernel")]:
+    for eos, kernel, message in [(514, 4, "EOS ID"), (257, 17, "convolution kernel")]:
         cfg["eos_token_id"] = eos
         cfg["linear_attn_config"]["short_conv_kernel_size"] = kernel
         (tmp_path / "config.json").write_text(json.dumps(cfg))
@@ -197,7 +201,7 @@ def test_embedding_shape_is_checked_before_graph_compilation(tmp_path, monkeypat
         model,
         "Weights",
         lambda *args: SimpleNamespace(
-            shape=lambda name: (258, 4) if name == "lm_head.weight" else (258, 5)
+            shape=lambda name: (514, 4) if name == "lm_head.weight" else (514, 5)
         ),
     )
     monkeypatch.setattr(
