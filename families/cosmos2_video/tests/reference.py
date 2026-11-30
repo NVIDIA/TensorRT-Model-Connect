@@ -24,6 +24,8 @@ def _reference(directory, pixels, gaussian, case, guidance):
         negative_prompt="",
         do_classifier_free_guidance=guidance > 1,
         max_sequence_length=64,
+        device=torch.device("cuda"),
+        dtype=torch.float32,
     )
     video = (
         torch.from_numpy(np.asarray(pixels, dtype=np.float32) / 255)
