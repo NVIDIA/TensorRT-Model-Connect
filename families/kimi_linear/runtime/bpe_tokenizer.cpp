@@ -163,8 +163,6 @@ class BpeTokenizer final : public ITokenizer {
         const auto normalized = normalize_text(text);
         if (mIsSentencePiece) {
             encode_sentencepiece(normalized, result);
-        } else if (mIsMetaspace) {
-            encode_metaspace(normalized, result);
         } else {
             encode_bytelevel(normalized, result);
         }
@@ -330,29 +328,6 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     // ─── Encoding helpers ───
-
-    // Metaspace encode (DeepSeek style): raw UTF-8 char split, BPE merge.
-    // Spaces are dropped (not in vocab), Ġ (U+0120) used as separator.
-    void encode_metaspace(const std::string& text, std::vector<int32_t>& result) const {
-        std::vector<std::string> chars;
-        const char* cp = text.data();
-        const char* ce = cp + text.size();
-        while (cp < ce) {
-            const char* cs = cp;
-            read_utf8(cp, ce);
-            std::string ch(cs, cp);
-            if (mTokenToId.count(ch)) {
-                chars.push_back(std::move(ch));
-            }
-        }
-        auto tokens = apply_merges(std::move(chars));
-        for (const auto& token : tokens) {
-            auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end()) {
-                result.push_back(it->second);
-            }
-        }
-    }
 
     // SentencePiece-style encode: replace spaces with ▁, split to chars, BPE merge.
     // Used for Metaspace pre-tokenizer and Sequence decoder models (LLaMA, Mistral, Phi-3).
@@ -788,7 +763,7 @@ class BpeTokenizer final : public ITokenizer {
 
     DecoderType classify_decoder_type(const nlohmann::json& j) const {
         if (!j.contains("decoder") || j["decoder"].is_null()) {
-            return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+            return DecoderType::kByteLevel;
         }
         std::string dt = j["decoder"].value("type", "");
         if (dt == "ByteLevel")
@@ -797,7 +772,7 @@ class BpeTokenizer final : public ITokenizer {
             return DecoderType::kMetaspace;
         if (dt == "Sequence")
             return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+        return DecoderType::kByteLevel;
     }
 
     void detect_decoder(const nlohmann::json& j) {
@@ -1062,7 +1037,6 @@ class BpeTokenizer final : public ITokenizer {
 
     bool mAddSpecialTokens = false;
     bool mRankByVocab = false;
-    bool mIsMetaspace = false;
     bool mIsSentencePiece = false;
     bool mSentencePiecePrependAlways =
         false; // true for Normalizer Prepend, false for Metaspace first
