@@ -23,3 +23,16 @@ def test_local_attention_excludes_both_window_endpoints():
     assert mask[20, 23] == 0 and mask[20, 24] < -1e8
     causal = local_mask(40, 16, 0)[0, 0]
     assert causal[20, 20] == 0 and causal[20, 21] < -1e8
+
+
+def test_checkpoint_override_does_not_claim_the_manifest_revision(tmp_path, monkeypatch):
+    from families.moonshine_streaming.tests.test_e2e import _checkpoint_identity
+
+    manifest = {"hf_id": "moonshine-ai/example", "hf_revision": "a" * 40, "precision": "fp32"}
+    monkeypatch.delenv("TRTMC_MOONSHINE_STREAMING_MODEL_DIR", raising=False)
+    assert _checkpoint_identity(manifest, tmp_path)["revision"] == manifest["hf_revision"]
+    monkeypatch.setenv("TRTMC_MOONSHINE_STREAMING_MODEL_DIR", str(tmp_path))
+    identity = _checkpoint_identity(manifest, tmp_path)
+    assert identity["revision"] is None
+    assert identity["provenance"] == "unverified_local_override"
+    assert identity["directory"] == str(tmp_path.resolve())

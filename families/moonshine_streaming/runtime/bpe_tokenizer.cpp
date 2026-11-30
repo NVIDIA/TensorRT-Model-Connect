@@ -599,9 +599,12 @@ class BpeTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<BpeTokenizer> Create(const char* tokenizer_json_data,
                                                 std::size_t tokenizer_json_size,
-                                                bool add_special_tokens = false) {
+                                                bool add_special_tokens, std::size_t max_vocab_size,
+                                                bool decode_only) {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
+        tokenizer->mMaxVocabSize = std::min<std::size_t>(max_vocab_size, 1048576);
+        tokenizer->mDecodeOnly = decode_only;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
         return tokenizer;
     }
@@ -618,6 +621,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::vector<int32_t> encode(const std::string& text) const override {
+        if (mDecodeOnly)
+            throw std::logic_error("Moonshine transcription tokenizer is decode-only");
         std::vector<int32_t> result;
         if (text.empty())
             return result;
@@ -1107,6 +1112,8 @@ class BpeTokenizer final : public ITokenizer {
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
+        if (vocab_size == 0 || vocab_size > mMaxVocabSize)
+            throw std::runtime_error("Moonshine tokenizer vocabulary exceeds the model limit");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1154,8 +1161,10 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            std::string content = tok.at("content").get<std::string>();
+            int32_t id = tok.at("id").get<int32_t>();
+            if (id < 0 || static_cast<std::size_t>(id) >= mMaxVocabSize)
+                throw std::runtime_error("Moonshine added token exceeds the model vocabulary");
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
@@ -1373,14 +1382,18 @@ class BpeTokenizer final : public ITokenizer {
         auto& model = j["model"];
         if (!model.contains("vocab") || !model["vocab"].is_object())
             throw std::runtime_error("Invalid tokenizer.json: model.vocab must be an object");
-        if (!model.contains("merges") || !model["merges"].is_array())
+        if (!mDecodeOnly && (!model.contains("merges") || !model["merges"].is_array()))
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
         mByteFallback = model.value("byte_fallback", false);
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
-        parse_merges(j);
         parse_added_tokens(j);
+        if (mDecodeOnly) {
+            detect_decoder(j);
+            return;
+        }
+        parse_merges(j);
         parse_post_processor(j);
         detect_normalizer(j);
         detect_pre_tokenizer(j);
@@ -1527,6 +1540,8 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Data members ───
 
+    std::size_t mMaxVocabSize{1048576};
+    bool mDecodeOnly{false};
     std::vector<std::string> mVocab;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
@@ -1583,8 +1598,10 @@ class BpeTokenizer final : public ITokenizer {
 
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
                                                std::size_t tokenizer_json_size,
-                                               bool add_special_tokens) {
-    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
+                                               bool add_special_tokens, std::size_t max_vocab_size,
+                                               bool decode_only) {
+    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens,
+                                max_vocab_size, decode_only);
 }
 
 } // namespace trtmc

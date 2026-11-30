@@ -43,7 +43,8 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
         : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
           tokenizer_(std::move(tokenizer)), cfg_(std::move(cfg)),
           fields_{{"max_output_tokens", internal::ConfigKind::I64,
-                   internal::ConfigValue{int64_t{128}},
+                   internal::ConfigValue{
+                       std::min<int64_t>(128, cfg_.at("decoder_length").get<int64_t>() - 1)},
                    "Maximum generated tokens; greedy decoding"}} {}
     const char* task() const noexcept override { return "speech_transcription"; }
     std::vector<internal::TaskInstance> task_bindings() override {
@@ -140,9 +141,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
                   frame = cfg.at("frame_length");
     const int32_t frames = cfg.at("encoded_frames"), bos = cfg.at("bos_id"), eos = cfg.at("eos_id"),
                   pad = cfg.at("pad_id");
-    if (length < 2 || width <= 0 || vocab <= 0 || samples <= 0 || frame <= 0 || samples % frame ||
-        frames != (samples / frame + 3) / 4 || bos < 0 || bos >= vocab || eos < 0 || eos >= vocab ||
-        pad < 0 || pad >= vocab || cfg.at("sample_rate") != 16000 ||
+    if (length < 2 || width <= 0 || vocab <= 0 || vocab > 1048576 || samples <= 0 || frame <= 0 ||
+        samples % frame || frames != (samples / frame + 3) / 4 || bos < 0 || bos >= vocab ||
+        eos < 0 || eos >= vocab || pad < 0 || pad >= vocab || cfg.at("sample_rate") != 16000 ||
         cfg.at("source_language") != "en")
         throw std::runtime_error("Invalid Moonshine runtime dimensions");
     auto load = [&](const char* name) {
@@ -153,7 +154,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         return engine;
     };
     const auto raw_tokenizer = moonshine_streaming::section(context.reader, "tokenizer.json");
-    auto tokenizer = CreateBpeTokenizer(raw_tokenizer.data(), raw_tokenizer.size(), false);
+    auto tokenizer =
+        CreateBpeTokenizer(raw_tokenizer.data(), raw_tokenizer.size(), false, vocab, true);
     return new moonshine_streaming::Pipeline(load("encoder.plan"), load("decoder.plan"),
                                              std::move(tokenizer), cfg);
 }
