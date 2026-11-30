@@ -31,6 +31,12 @@ int main() {
         if (unsplit->encode("a!") != std::vector<int32_t>{7})
             throw std::runtime_error("An absent pre-tokenizer must permit cross-boundary merges");
 
+        merge_config["pre_tokenizer"] = {{"type", "ByteLevel"}, {"use_regex", false}};
+        serialized = merge_config.dump();
+        unsplit = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (unsplit->encode("a!") != std::vector<int32_t>{7})
+            throw std::runtime_error("ByteLevel use_regex=false must permit cross-boundary merges");
+
         const auto byte_config = nlohmann::json::parse(
             R"json({"model":{"vocab":{"<0x":0,"41>":1,"<0x41>":2,"<0xC3>":3,"<0xA9>":4,"<0xE2>":5,"<0x82>":6},"merges":[]},"decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}})json");
         serialized = byte_config.dump();

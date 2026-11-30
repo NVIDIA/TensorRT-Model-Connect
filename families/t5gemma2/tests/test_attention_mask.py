@@ -28,3 +28,13 @@ def test_local_mask_matches_transformers_at_both_edges(window, length, causal):
     query, key = np.arange(length)[:, None], np.arange(length)[None, :]
     reference = sliding_window_mask_function(window, is_causal=causal)
     np.testing.assert_array_equal(actual, reference(0, 0, query, key))
+
+
+def test_rotary_scaling_admission_and_default_semantics():
+    from families.t5gemma2.model import _rope_factor
+
+    assert _rope_factor(dict(rope_type="default", rope_theta=10000, factor=8)) == 1
+    assert _rope_factor(dict(rope_type="linear", rope_theta=10000, factor=8)) == 8
+    for mode in ["llama3", "yarn", "dynamic"]:
+        with pytest.raises(NotImplementedError, match="rotary scaling"):
+            _rope_factor(dict(rope_type=mode, rope_theta=10000, factor=8))

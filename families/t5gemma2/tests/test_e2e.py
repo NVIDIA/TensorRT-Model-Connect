@@ -90,7 +90,7 @@ def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
     path = Path(value)
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
-    return path
+    return path.resolve()
 
 
 def _record_comparison(tmp_path, label, native, reference, checks):
@@ -234,7 +234,7 @@ def _run_json(
         return payloads[0]
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     import torch
     from transformers import AutoTokenizer, T5Gemma2ForConditionalGeneration
 
@@ -249,8 +249,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     with evidence_stage("reference"):
         tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
         reference = (

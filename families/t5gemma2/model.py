@@ -9,6 +9,17 @@ import numpy as np
 import tensorrt as trt
 
 
+def _rope_factor(params):
+    kind = params.get("rope_type", params.get("type", "default"))
+    if kind not in ("default", "linear"):
+        raise NotImplementedError(f"Unsupported T5Gemma 2 rotary scaling: {kind}")
+    theta = params["rope_theta"]
+    factor = params.get("factor", 1) if kind == "linear" else 1
+    if not np.isfinite(theta) or theta <= 0 or not np.isfinite(factor) or factor <= 0:
+        raise ValueError("T5Gemma 2 rotary theta and scaling must be finite and positive")
+    return factor
+
+
 class Graph:
     def __init__(self, weights, config, length, verbose=False):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -68,7 +79,7 @@ class Graph:
         dim = self.cfg["head_dim"]
         params = self.cfg["rope_parameters"][kind]
         inv = params["rope_theta"] ** (-np.arange(0, dim, 2, dtype=np.float32) / dim)
-        positions = np.arange(self.length, dtype=np.float32) / params.get("factor", 1)
+        positions = np.arange(self.length, dtype=np.float32) / _rope_factor(params)
         angles = positions[:, None] * inv[None, :]
         angles = np.concatenate([angles, angles], axis=-1)[None, None]
         first = self.net.add_slice(
@@ -247,6 +258,8 @@ def build(request, writer):
         raise ValueError("Expected a T5Gemma 2 checkpoint and sequence profile in [2, 512]")
     enc, dec = cfg["encoder"]["text_config"], cfg["decoder"]
     for config in [enc, dec]:
+        for kind in set(config["layer_types"]):
+            _rope_factor(config["rope_parameters"][kind])
         if (
             config["hidden_activation"] != "gelu_pytorch_tanh"
             or config["attention_bias"]

@@ -1280,6 +1280,7 @@ class BpeTokenizer final : public ITokenizer {
         std::string pt_type = pt.value("type", "");
 
         if (pt_type == "ByteLevel") {
+            mUsePreTokenizer = pt.value("use_regex", true);
             mPreTokenizerVariant = pretok::Variant::kGemma;
         } else if (pt_type == "Sequence") {
             int digit_group = 0;
