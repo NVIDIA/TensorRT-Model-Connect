@@ -352,7 +352,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         "inputs",
         {"prompt": case["prompt"], "seed": case["seed"], "initial_latents": latents.numpy()},
     )
-    record_evidence("thresholds", {"one_step_psnr_min": 40, "four_step_repeat": "exact equality"})
+    record_evidence(
+        "thresholds",
+        {"one_step_psnr_min": 40, "four_step_repeat": "decoded 8-bit PNG pixel equality"},
+    )
     record_evidence(
         "reference",
         {
@@ -463,7 +466,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         {
             "one_step_psnr": psnr,
             "one_step_mse": mse,
-            "four_step_repeat_equal": bool(np.array_equal(images[1], images[2])),
+            "four_step_decoded_png_repeat_equal": bool(np.array_equal(images[1], images[2])),
         },
     )
     with evidence_stage("comparison"):

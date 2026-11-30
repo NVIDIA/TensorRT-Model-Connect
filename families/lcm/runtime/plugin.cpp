@@ -17,6 +17,16 @@
 
 namespace trtmc::lcm {
 namespace {
+constexpr std::size_t kMaxPromptBytes = 64 * 1024;
+void validate_prompt_size(std::size_t size) {
+    if (size > kMaxPromptBytes)
+        throw std::invalid_argument("LCM prompt exceeds the 65536-byte preprocessing limit");
+}
+void validate_initial_latents(Span<const float> values) {
+    for (const auto value : values)
+        if (!std::isfinite(value))
+            throw std::invalid_argument("LCM initial latents must be finite");
+}
 std::vector<char> section(const BundleReader& reader, const char* name) {
     const auto* found = reader.find_section(name);
     if (!found || found->length == 0)
@@ -49,6 +59,9 @@ class Pipeline final : public IImageGeneration,
           tokenizer_(std::move(tokenizer)), cfg_(std::move(config)),
           scheduler_(cfg_.at("alphas_cumprod").get<std::vector<float>>(),
                      cfg_.at("original_inference_steps"), cfg_.at("timestep_scaling")) {
+        if (text_->tensor_shape("last_hidden_state") !=
+            std::vector<int64_t>{1, cfg_.at("context_length"), cfg_.at("context_width")})
+            throw std::runtime_error("LCM text binding shape disagrees with runtime metadata");
         bos_ = tokenizer_->id_for_token("<|startoftext|>");
         eos_ = tokenizer_->id_for_token("<|endoftext|>");
         if (bos_ < 0 || eos_ < 0)
@@ -59,6 +72,7 @@ class Pipeline final : public IImageGeneration,
     }
     ImageResult run(const internal::TextToImageRequest& input,
                     internal::ConfigView config) override {
+        validate_prompt_size(input.prompt.size());
         const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
         internal::validate_config(fields, config);
         ImageGenerationConfig request;
@@ -75,6 +89,7 @@ class Pipeline final : public IImageGeneration,
                            cfg_.at("latent_size").get<int32_t>();
         if (!input.initial_latents.empty() && input.initial_latents.size() != count)
             throw std::invalid_argument("LCM initial latents have the wrong size");
+        validate_initial_latents(input.initial_latents);
         if (!input.initial_latents.empty())
             request.initial_latents.assign(input.initial_latents.begin(),
                                            input.initial_latents.end());
@@ -87,6 +102,8 @@ class Pipeline final : public IImageGeneration,
     }
     ImageResult generate(const std::string& prompt, const ImageGenerationConfig& request,
                          uint32_t seed) {
+        validate_prompt_size(prompt.size());
+        validate_initial_latents({request.initial_latents.data(), request.initial_latents.size()});
         const int32_t size = cfg_.at("image_size"), side = cfg_.at("latent_size");
         const int32_t channels = cfg_.at("latent_channels"), length = cfg_.at("context_length");
         const int32_t width = cfg_.at("context_width"), guidance_width = cfg_.at("guidance_width");
@@ -118,7 +135,11 @@ class Pipeline final : public IImageGeneration,
         input.shape = {1, length};
         input.dtype = DType::kInt32;
         const auto encoded = text_->forward({{"input_ids", input}});
-        const auto& hidden = output(encoded, "last_hidden_state", length * width);
+        const auto context_count =
+            static_cast<std::size_t>(length) * static_cast<std::size_t>(width);
+        const auto& hidden = output(encoded, "last_hidden_state", context_count);
+        if (hidden.shape != std::vector<int64_t>{1, length, width})
+            throw std::runtime_error("LCM text output shape disagrees with runtime metadata");
         const auto* hidden_values = static_cast<const float*>(hidden.data);
         std::vector<float> context(hidden_values, hidden_values + hidden.numel());
         std::vector<float> guidance_embedding(guidance_width, 0);
@@ -212,7 +233,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const int32_t width = cfg.at("context_width"), guidance = cfg.at("guidance_width");
     const float scaling_factor = cfg.at("scaling_factor");
     if (side <= 0 || size <= 0 || size % 8 || size / 8 != side || channels != 4 || length < 2 ||
-        width <= 0 || guidance < 4 || !std::isfinite(scaling_factor) || scaling_factor <= 0)
+        width <= 0 || (width > 0 && length > INT32_MAX / width) || guidance < 4 ||
+        !std::isfinite(scaling_factor) || scaling_factor <= 0)
         throw std::runtime_error("Invalid LCM runtime dimensions");
     auto load = [&](const char* name) {
         const auto plan = lcm::section(context.reader, name);

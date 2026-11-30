@@ -168,6 +168,14 @@ def build(request, writer):
         or timestep_scaling <= 0
     ):
         raise ValueError("LCM scheduler state does not match the native schedule contract")
+    largest = (
+        len(alphas) // scheduler.config.original_inference_steps
+    ) * scheduler.config.original_inference_steps - 1
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = np.float32(largest) * np.float32(timestep_scaling)
+        denominator = scaled * scaled + np.float32(0.25)
+    if not np.isfinite(denominator):
+        raise ValueError("LCM scheduler coefficient calculation overflows FP32")
     tokenizer = _tokenizer_bytes(directory)
     writer.set_header(family="lcm", task=request.task, backend=request.backend)
     writer.add_bytes(

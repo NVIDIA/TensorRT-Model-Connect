@@ -1288,7 +1288,8 @@ class BpeTokenizer final : public ITokenizer {
         // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
         // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
         static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        mIsSentencePiece = mPreTokenizerVariant != pretok::Variant::kClip &&
+                           (mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways);
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {

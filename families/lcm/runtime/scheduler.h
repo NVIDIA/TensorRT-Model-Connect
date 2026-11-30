@@ -17,6 +17,11 @@ class Scheduler {
         if (original_steps_ <= 0 || original_steps_ > static_cast<int32_t>(alphas_.size()) ||
             !std::isfinite(scaling_) || scaling_ <= 0)
             throw std::invalid_argument("Invalid LCM scheduler configuration");
+        const auto largest =
+            (alphas_.size() / static_cast<std::size_t>(original_steps_)) * original_steps_ - 1;
+        const float scaled = static_cast<float>(largest) * scaling_;
+        if (!std::isfinite(scaled * scaled + 0.25F))
+            throw std::invalid_argument("LCM scheduler coefficient calculation overflows FP32");
         for (const auto alpha : alphas_)
             if (!std::isfinite(alpha) || alpha <= 0 || alpha > 1)
                 throw std::invalid_argument("LCM cumulative alphas must be in (0, 1]");
