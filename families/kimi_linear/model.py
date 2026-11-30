@@ -422,6 +422,19 @@ def build(request, writer):
         raise ValueError("Kimi convolution kernel must be in [2, 16]")
     if type(cfg["eos_token_id"]) is not int or not 0 <= cfg["eos_token_id"] < cfg["vocab_size"]:
         raise ValueError("Kimi EOS ID must be an in-range integer")
+    dimensions = {
+        "layers": (cfg["num_hidden_layers"], 128),
+        "heads": (cfg["num_attention_heads"], 128),
+        "head_dim": (linear["head_dim"], 256),
+        "hidden_size": (cfg["hidden_size"], 65536),
+        "key_dim": (cfg["qk_nope_head_dim"] + cfg["qk_rope_head_dim"], 512),
+        "value_dim": (cfg["v_head_dim"], 512),
+    }
+    for name, (value, maximum) in dimensions.items():
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"Invalid Kimi runtime dimension: {name}")
+    if type(cfg["vocab_size"]) is not int or not 1 <= cfg["vocab_size"] <= 2147483647:
+        raise ValueError("Invalid Kimi vocabulary size")
     kinds = ["mla" if i + 1 in full else "kda" for i in range(cfg["num_hidden_layers"])]
     tokenizer = export_tokenizer(directory)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
@@ -431,6 +444,8 @@ def build(request, writer):
         weights = Weights(directory, stack)
         if weights.shape("lm_head.weight") != (cfg["vocab_size"], cfg["hidden_size"]):
             raise ValueError("Kimi lm_head.weight must match the vocabulary and hidden width")
+        if weights.shape("model.embed_tokens.weight") != (cfg["vocab_size"], cfg["hidden_size"]):
+            raise ValueError("Kimi embedding must match the vocabulary and hidden width")
         graph = Graph(weights, cfg, logger)
         token = graph.net.add_input("input_ids", trt.int32, (1,))
         graph.output(

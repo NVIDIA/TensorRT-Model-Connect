@@ -237,6 +237,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
             timeout=case.get("runtime_timeout_s", 3600),
         )
@@ -267,6 +268,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             [str(runner), str(bundle), str(runtime_root)],
             input=json.dumps(requests),
             text=True,
+            encoding="utf-8",
             capture_output=True,
             check=False,
             timeout=case.get("runtime_timeout_s", 3600),
@@ -320,7 +322,7 @@ def test_native_tokenizer(case_name, tmp_path):
     reference = AutoTokenizer.from_pretrained(directory, trust_remote_code=True)
     assert reference.pat_str == PATTERN
     path = tmp_path / "tokenizer.json"
-    path.write_text(json.dumps(export_tokenizer(directory), ensure_ascii=False))
+    path.write_text(json.dumps(export_tokenizer(directory), ensure_ascii=False), encoding="utf-8")
     texts = [
         "",
         "The capital of Germany is",
@@ -350,6 +352,7 @@ def test_native_tokenizer(case_name, tmp_path):
         [str(runner), str(path)],
         input=json.dumps({"texts": texts, "decode_ids": decode_ids}),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=120,

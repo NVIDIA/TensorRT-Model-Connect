@@ -88,6 +88,9 @@ def _fixture(directory):
         vocab_size=258,
         eos_token_id=257,
         hidden_size=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        v_head_dim=4,
         linear_attn_config=dict(
             num_heads=1, full_attn_layers=[1], kda_layers=[], short_conv_kernel_size=4, head_dim=4
         ),
@@ -183,3 +186,41 @@ def test_head_shape_is_checked_before_graph_compilation(tmp_path, monkeypatch):
     writer = SimpleNamespace(set_header=lambda **kw: None, add_json=lambda *args: None)
     with pytest.raises(ValueError, match="lm_head.weight"):
         model.build(_request(tmp_path), writer)
+
+
+def test_embedding_shape_is_checked_before_graph_compilation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from families.kimi_linear import model
+
+    _fixture(tmp_path)
+    monkeypatch.setattr(
+        model,
+        "Weights",
+        lambda *args: SimpleNamespace(
+            shape=lambda name: (258, 4) if name == "lm_head.weight" else (258, 5)
+        ),
+    )
+    monkeypatch.setattr(
+        model, "Graph", lambda *args: pytest.fail("Invalid embedding reached compilation")
+    )
+    writer = SimpleNamespace(set_header=lambda **kw: None, add_json=lambda *args: None)
+    with pytest.raises(ValueError, match="embedding"):
+        model.build(_request(tmp_path), writer)
+
+
+def test_unused_attention_geometry_still_matches_runtime_contract(tmp_path):
+    from families.kimi_linear import model
+
+    cfg, _, _ = _fixture(tmp_path)
+    cfg["linear_attn_config"]["head_dim"] = 257
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="head_dim"):
+        model.build(_request(tmp_path), None)
+
+
+def test_added_token_keys_cannot_change_during_export(tmp_path):
+    _, tokenizer, _ = _fixture(tmp_path)
+    tokenizer["added_tokens_decoder"]["0256"] = tokenizer["added_tokens_decoder"].pop("256")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(tokenizer))
+    with pytest.raises(ValueError, match="canonical"):
+        export_tokenizer(tmp_path)

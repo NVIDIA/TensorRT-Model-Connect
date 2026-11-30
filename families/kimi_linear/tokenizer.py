@@ -39,6 +39,10 @@ def export_tokenizer(directory):
     expected = json.loads((directory / "config.json").read_text())["vocab_size"]
     config = json.loads((directory / "tokenizer_config.json").read_text())
     declarations = config["added_tokens_decoder"]
+    if any(
+        not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in declarations
+    ):
+        raise ValueError("Kimi added-token IDs must use canonical decimal keys")
     declared_ids = set(map(int, declarations))
     if not declared_ids or min(declared_ids) != len(vocab) or max(declared_ids) != expected - 1:
         raise ValueError("Kimi tokenizer ID range does not match the model vocabulary")

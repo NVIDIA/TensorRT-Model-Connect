@@ -195,19 +195,21 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
-        std::string joined = join_vocab_tokens(ids);
-        switch (mDecoderType) {
-        case DecoderType::kByteLevel:
-            return byte_decode(joined);
-        case DecoderType::kMetaspace:
-            return decode_metaspace(joined);
-        case DecoderType::kSequence:
-            return decode_sequence(joined);
+        std::string bytes;
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            bytes += mAddedIds.count(id) ? mVocab[id] : byte_decode(mVocab[id]);
         }
-        return byte_decode(joined);
+        std::string valid;
+        icu::UnicodeString::fromUTF8(bytes).toUTF8String(valid);
+        return valid;
     }
 
     int32_t id_for_token(std::string_view token) const override {
+        for (const auto& [content, id] : mAddedTokenPatterns)
+            if (content == token)
+                return id;
         auto it = mTokenToId.find(std::string(token));
         return it != mTokenToId.end() ? it->second : -1;
     }
@@ -591,9 +593,7 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        std::string valid;
-        icu::UnicodeString::fromUTF8(result).toUTF8String(valid);
-        return valid;
+        return result;
     }
 
     // ─── BPE merge algorithm ───
@@ -739,7 +739,7 @@ class BpeTokenizer final : public ITokenizer {
             }
             if (id >= 0) {
                 mVocab[id] = content;
-                mTokenToId[content] = id;
+                mAddedIds.insert(id);
             }
 
             if (tok.value("special", false)) {
@@ -1016,6 +1016,7 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<std::string> mVocab;
     std::unordered_map<std::string, int32_t> mTokenToId;
+    std::unordered_set<int32_t> mAddedIds;
 
     struct PairHash {
         size_t operator()(const std::pair<std::string, std::string>& p) const {
