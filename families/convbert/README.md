@@ -1,7 +1,9 @@
 # ConvBERT
 
 This family builds ConvBERT encoders (`YituTech/conv-bert-base` in the
-manifests) as one TensorRT engine for the `encoding` task. Each layer mixes
+manifests) as one TensorRT engine for the `text_to_pooled_features` (default)
+or `text_to_embedding` Task. Existing bundles built for legacy `encoding`,
+`embedding`, or `reranking` tasks must be rebuilt. Each layer mixes
 self-attention on half of the heads with span-based dynamic convolution on the
 other half, followed by a GELU MLP (post-norm). Batch is 1. The manifests build
 fp16, and fp32 with tensor parallelism (2 GPUs); the family default is fp32.
