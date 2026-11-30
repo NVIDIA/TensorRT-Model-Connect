@@ -45,9 +45,12 @@ def _unique_items(items):
     return result
 
 
+def parse_json(content, name):
+    return _object(json.loads(content, object_pairs_hook=_unique_items), name)
+
+
 def read_json(path: Path) -> dict:
-    return _object(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_items),
-                   path.name)
+    return parse_json(path.read_bytes(), path.name)
 
 
 @dataclass(frozen=True)

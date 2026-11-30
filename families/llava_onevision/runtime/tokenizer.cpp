@@ -59,7 +59,7 @@ struct Tokenizer::Impl {
         const auto document = nlohmann::json::parse(serialized);
         const auto& model = document.at("model");
         const auto& pre = document.at("pre_tokenizer");
-        if (model.at("type") != "BPE" ||
+        if (document.at("version") != "1.0" || model.at("type") != "BPE" ||
             document.at("normalizer") != nlohmann::json{{"type", "NFC"}} ||
             !model.at("dropout").is_null() || !model.at("unk_token").is_null() ||
             model.at("byte_fallback") != false || model.at("ignore_merges") != false ||
@@ -105,10 +105,15 @@ struct Tokenizer::Impl {
             vocab.emplace(token, id);
         }
         int32_t rank = 0;
-        for (const auto& merge : model.at("merges")) {
+        const auto& ranks = model.at("merges");
+        if (!ranks.is_array() || ranks.size() > vocab.size() + 1)
+            throw std::invalid_argument("Invalid LLaVA-OneVision BPE merge list");
+        for (const auto& merge : ranks) {
             if (!merge.is_string())
                 throw std::invalid_argument("LLaVA-OneVision BPE merges require string pairs");
             const auto& text = merge.get_ref<const std::string&>();
+            if (text.compare(0, 8, "#version") == 0)
+                continue;
             const auto space = text.find(' ');
             if (space == 0 || space == std::string::npos || space + 1 == text.size() ||
                 text.find(' ', space + 1) != std::string::npos)
@@ -126,7 +131,10 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument("Duplicate LLaVA-OneVision BPE merge");
         }
         std::unordered_set<std::string> literals;
-        for (const auto& item : document.at("added_tokens")) {
+        const auto& added_tokens = document.at("added_tokens");
+        if (!added_tokens.is_array() || added_tokens.size() > size_t(limit) - vocab.size())
+            throw std::invalid_argument("Invalid LLaVA-OneVision added-token count");
+        for (const auto& item : added_tokens) {
             if (item.value("single_word", false) || item.value("lstrip", false) ||
                 item.value("rstrip", false) || item.value("normalized", false))
                 throw std::invalid_argument("LLaVA-OneVision added tokens must match literally");

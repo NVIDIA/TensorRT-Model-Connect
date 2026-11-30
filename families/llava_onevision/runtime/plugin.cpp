@@ -149,7 +149,7 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
 
         decoder_ = load(context, "decoder.plan");
         vision_ = load(context, "vision.plan");
-        check_tensor(*vision_, "pixel_values", DType::kFloat16,
+        check_tensor(*vision_, "pixel_values", DType::kFloat32,
                      {vision_batch_, 3, image_size_, image_size_}, true);
         check_tensor(*vision_, "image_features", DType::kFloat32,
                      {vision_batch_, side_ * side_, hidden_}, false);
@@ -329,15 +329,10 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
         features.reserve(size_t(tiles) * side_ * side_ * hidden_);
         for (int offset = 0; offset < tiles; offset += vision_batch_) {
             const int count = std::min(tiles - offset, vision_batch_);
-            const Span<const float> data{pixels.data() + size_t(offset) * tile_size,
-                                         size_t(count) * tile_size};
-            std::vector<__half> half;
-            half.reserve(data.size());
-            for (const float value : data)
-                half.push_back(__float2half_rn(value));
-            const TensorMap input{
-                {"pixel_values",
-                 {half.data(), {count, 3, image_size_, image_size_}, DType::kFloat16}}};
+            const TensorMap input{{"pixel_values",
+                                   {const_cast<float*>(pixels.data() + size_t(offset) * tile_size),
+                                    {count, 3, image_size_, image_size_},
+                                    DType::kFloat32}}};
             const auto output = vision_->forward(input).at("image_features");
             const std::vector<int64_t> expected{count, side_ * side_, hidden_};
             if (!output.data || output.dtype != DType::kFloat32 || output.shape != expected)

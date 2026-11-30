@@ -8,18 +8,20 @@ import pytest
 pytestmark = [pytest.mark.trt, pytest.mark.gpu]
 
 
-def _execute(values, output_shape, operation):
+def _execute(values, output_shape, operation, *, fp32_input=False):
     import tensorrt as trt
     import torch
 
     from families.llava_onevision.graph import _Graph
 
     graph = _Graph(verbose=False)
+    torch_dtype = torch.float32 if fp32_input else torch.float16
+    trt_dtype = trt.float32 if fp32_input else trt.float16
     tensors = [
-        torch.tensor(value, dtype=torch.float16, device="cuda").contiguous() for value in values
+        torch.tensor(value, dtype=torch_dtype, device="cuda").contiguous() for value in values
     ]
     nodes = [
-        graph.network.add_input(f"x{index}", trt.float16, tuple(tensor.shape))
+        graph.network.add_input(f"x{index}", trt_dtype, tuple(tensor.shape))
         for index, tensor in enumerate(tensors)
     ]
     graph.output(operation(graph, *nodes), "y", trt.float32)
@@ -71,3 +73,18 @@ def test_qwen2_logits_can_exceed_half_range():
         lambda graph, x: graph.linear(graph.cast(x, trt.float32), weights, "head"),
     )
     np.testing.assert_allclose(result, [[80000., 4.]], rtol=2e-6)
+
+
+def test_patch_embedding_keeps_normalized_pixels_in_fp32():
+    import numpy as np
+
+    data = np.float32(0.5 + 2**-13)
+    weights = np.full((1, 1, 1, 1), 16, dtype=np.float16)
+    bias = np.zeros(1, dtype=np.float16)
+    result = _execute(
+        [[[[[float(data)]]]]], (1, 1, 1, 1),
+        lambda graph, x: graph.patch_embedding(x, weights, bias, 1),
+        fp32_input=True,
+    )
+    # Rounding this input to FP16 before the projection produces exactly 8.
+    np.testing.assert_array_equal(result, [[[[8.001953125]]]])

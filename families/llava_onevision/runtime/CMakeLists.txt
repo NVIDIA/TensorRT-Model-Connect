@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 find_package(ICU REQUIRED COMPONENTS uc i18n)
+set_source_files_properties(media.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 add_library(trtmc_model_llava_onevision SHARED plugin.cpp tokenizer.cpp media.cpp sampler.cpp)
 target_include_directories(trtmc_model_llava_onevision PRIVATE
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)

@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import contextmanager
+from itertools import zip_longest
 from pathlib import Path
 
 import pytest
@@ -48,7 +50,8 @@ def _check_selection(request, name):
     if cases and not families:
         all_cases = {
             item.callspec.params.get("case_name") for item in request.session.items
-            if hasattr(item, "callspec") and item.originalname.startswith("test_e2e")
+            if hasattr(item, "callspec")
+            and item.originalname.startswith("test_") and item.originalname.endswith("e2e")
         }
         if cases - all_cases:
             pytest.fail(f"Requested testcases were not collected: {sorted(cases - all_cases)}")
@@ -125,6 +128,19 @@ def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
     return json.loads(destination.read_text(encoding="utf-8"))
 
 
+@contextmanager
+def _fp32_reference(torch):
+    matmul_precision = torch.get_float32_matmul_precision()
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+        torch.set_float32_matmul_precision(matmul_precision)
+
+
 def _reference(checkpoint, input_images, prompt, *, video, device="cuda"):
     import numpy as np
     import torch
@@ -161,18 +177,53 @@ def _reference(checkpoint, input_images, prompt, *, video, device="cuda"):
                                          tokenize=False, add_generation_prompt=True)
     media = {"videos": [np.stack([np.asarray(image) for image in images])]} if video else {"images": images}
     inputs = processor(text=text, **media, return_tensors="pt").to(device)
-    with torch.inference_mode():
+    with torch.inference_mode(), _fp32_reference(torch):
         model = LlavaOnevisionForConditionalGeneration.from_pretrained(
             checkpoint, local_files_only=True, dtype=torch.float32, attn_implementation="eager",
         ).eval().to(device)
-        matmul_precision = torch.get_float32_matmul_precision()
-        try:
-            torch.set_float32_matmul_precision("highest")
-            output = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
-        finally:
-            torch.set_float32_matmul_precision(matmul_precision)
+        output = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
         ids = output[0, inputs.input_ids.shape[1]:].tolist()
     return {"reference_ids": ids, "reference_text": tokenizer.decode(ids, skip_special_tokens=True)}
+
+
+def _record_comparison(directory, actual, reference, expected_answer):
+    native_path, reference_path = directory / "native.json", directory / "reference.json"
+    for path, result in ((native_path, actual), (reference_path, reference)):
+        path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    native_ids, reference_ids = actual["token_ids"], reference["reference_ids"]
+    native_answer = actual["text"].strip().removesuffix(".").casefold() == expected_answer
+    reference_answer = reference["reference_text"].strip().removesuffix(".").casefold() == expected_answer
+    mismatches = sum(left != right for left, right in zip_longest(native_ids, reference_ids))
+    record_evidence("reference_comparison", {
+        "label": "Greedy generation from the recorded media",
+        "scope": "independent_reference",
+        "enforced": True,
+        "native": native_path,
+        "reference": reference_path,
+        "checks": [{
+            "name": "token_mismatches",
+            "label": "Generated token mismatches",
+            "scope": "independent_reference",
+            "actual": mismatches,
+            "operator": "==",
+            "expected": 0,
+            "passed": mismatches == 0,
+        }, *[
+            {
+                "name": f"{side}_answer",
+                "label": f"{side.capitalize()} answer matches the input",
+                "scope": "contract",
+                "actual": passed,
+                "operator": "==",
+                "expected": True,
+                "passed": passed,
+            }
+            for side, passed in (("native", native_answer), ("reference", reference_answer))
+        ]],
+    })
+    assert native_ids and reference_ids
+    assert native_answer and reference_answer, (actual["text"], reference["reference_text"], expected_answer)
+    assert native_ids == reference_ids
 
 
 @pytest.mark.gpu
@@ -206,9 +257,4 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("reference"):
         reference = _reference(checkpoint, paths, prompt, video=video)
         record_evidence("reference", reference)
-    native_ids = actual["token_ids"]
-    reference_ids = reference["reference_ids"]
-    assert native_ids and reference_ids
-    assert actual["text"].strip().removesuffix(".").casefold() == case["expected_answer"]
-    assert reference["reference_text"].strip().removesuffix(".").casefold() == case["expected_answer"]
-    assert native_ids == reference_ids
+    _record_comparison(tmp_path, actual, reference, case["expected_answer"])

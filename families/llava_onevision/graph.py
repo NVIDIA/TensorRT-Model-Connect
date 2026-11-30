@@ -69,6 +69,18 @@ class _Graph:
             result = self.add(result, self.cast(self.constant(weights[prefix + ".bias"][None, :]), value.dtype))
         return result
 
+    def patch_embedding(self, pixels, kernel, bias, patch):
+        # Pixel normalization and patch projection both stay FP32. The source
+        # checkpoint still stores the learned kernel and bias in FP16.
+        kernel = np.ascontiguousarray(kernel, dtype=np.float32)
+        bias = np.ascontiguousarray(bias, dtype=np.float32)
+        self.constants.extend((kernel, bias))
+        embed = self.network.add_convolution_nd(
+            pixels, len(bias), (patch, patch), kernel, bias,
+        )
+        embed.stride_nd = (patch, patch)
+        return embed.get_output(0)
+
     def layer_norm(self, value, weights, prefix, eps):
         x = self.cast(value, trt.float32)
         axis = 1 << (len(value.shape) - 1)
@@ -139,19 +151,15 @@ def build_vision(config: ModelConfig, weights, *, max_tiles: int, verbose: bool)
     g = _Graph(verbose)
     n = g.network
     size = vision.image_size
-    pixels = n.add_input("pixel_values", g.dtype, (-1, 3, size, size))
+    pixels = n.add_input("pixel_values", trt.float32, (-1, 3, size, size))
     g.profile.set_shape("pixel_values", (1, 3, size, size), (min(4, max_tiles), 3, size, size),
                         (max_tiles, 3, size, size))
     # The strided VALID convolution discards the six trailing pixels in each dimension.
     prefix = f"{VISION}.embeddings.patch_embedding"
-    kernel = np.ascontiguousarray(weights[prefix + ".weight"], dtype=np.float16)
-    bias = np.ascontiguousarray(weights[prefix + ".bias"], dtype=np.float16)
-    g.constants.extend((kernel, bias))
-    embed = n.add_convolution_nd(pixels, width, (patch, patch), kernel, bias)
-    embed.stride_nd = (patch, patch)
-    x = g.shuffle(embed.get_output(0), (-1, patches, width), first=(0, 2, 3, 1))
+    embedded = g.patch_embedding(pixels, weights[prefix + ".weight"], weights[prefix + ".bias"], patch)
+    x = g.shuffle(embedded, (-1, patches, width), first=(0, 2, 3, 1))
     positions = weights[f"{VISION}.embeddings.position_embedding.weight"]
-    x = g.shuffle(g.add(x, g.constant(positions[None])), (-1, width))
+    x = g.shuffle(g.add(x, g.constant(positions[None], trt.float32)), (-1, width))
     for layer in range(vision.num_hidden_layers):
         prefix = f"{VISION}.encoder.layers.{layer}"
         normed = g.layer_norm(x, weights, prefix + ".layer_norm1", vision.layer_norm_eps)

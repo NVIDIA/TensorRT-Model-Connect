@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .checkpoint import TEXT, CheckpointWeights, expected_shapes
 from .config import ModelConfig, read_json
+from .tokenizer_config import validate_tokenizer
 
 TASKS = ("images_text_to_text", "video_text_to_text")
 VISION_BATCH = 4
@@ -70,6 +71,7 @@ def build(request, writer):
         raise ValueError("LLaVA-OneVision context exceeds the checkpoint limits")
     chunk = min(capacity, PREFILL_CHUNK)
     tokenizer = (root / "tokenizer.json").read_bytes()
+    validate_tokenizer(tokenizer, model)
 
     from .graph import build_decoder, build_vision
 
