@@ -197,6 +197,16 @@ int main() {
             if (!caught)
                 throw std::runtime_error("Invalid token ID accepted");
         }
+        const std::string occupied_empty =
+            R"({"model":{"vocab":{"":0},"merges":[]},"added_tokens":[{"content":"x","id":0,"special":true}],"decoder":{"type":"ByteLevel"}})";
+        bool conflict = false;
+        try {
+            trtmc::CreateBpeTokenizer(occupied_empty.data(), occupied_empty.size(), false, 1, true);
+        } catch (const std::runtime_error& error) {
+            conflict = std::string(error.what()).find("Conflicting") != std::string::npos;
+        }
+        if (!conflict)
+            throw std::runtime_error("An occupied empty-token ID was overwritten");
         if (trtmc::moonshine_streaming::frame_count(INT32_MAX, 1) != 536870912)
             throw std::runtime_error("Frame count overflow");
         bool caught = false;

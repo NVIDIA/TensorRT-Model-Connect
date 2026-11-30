@@ -1205,6 +1205,7 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& item : vocab.items()) {
             const auto id = token_id(item.value());
             mVocab[id] = item.key();
+            mOccupiedTokenIds.insert(id);
             mTokenToId[item.key()] = id;
         }
     }
@@ -1252,14 +1253,14 @@ class BpeTokenizer final : public ITokenizer {
 
             const auto existing = mTokenToId.find(content);
             if ((existing != mTokenToId.end() && existing->second != id) ||
-                (static_cast<size_t>(id) < mVocab.size() && !mVocab[id].empty() &&
-                 mVocab[id] != content))
+                (mOccupiedTokenIds.count(id) && mVocab[id] != content))
                 throw std::runtime_error("Conflicting Moonshine base and added token mapping");
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
             }
             if (id >= 0) {
                 mVocab[id] = content;
+                mOccupiedTokenIds.insert(id);
                 mTokenToId[content] = id;
             }
 
@@ -1644,6 +1645,7 @@ class BpeTokenizer final : public ITokenizer {
     std::size_t mMaxVocabSize{1048576};
     bool mDecodeOnly{false};
     std::vector<std::string> mVocab;
+    std::unordered_set<int32_t> mOccupiedTokenIds;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
