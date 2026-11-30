@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Strongly typed FP32 LongT5 graph operations."""
+
+import numpy as np
+import tensorrt as trt
+
+
+EW = trt.ElementWiseOperation
+MM = trt.MatrixOperation
+UNARY = trt.UnaryOperation
+
+
+class Graph:
+    def __init__(self, network, weights, epsilon):
+        self.network = network
+        self.weights = weights
+        self.constants = []
+        self.epsilon = self.scalar(epsilon)
+
+    def constant(self, values, dtype=np.float32):
+        values = np.ascontiguousarray(values, dtype=dtype)
+        self.constants.append(values)
+        return self.network.add_constant(values.shape, values).get_output(0)
+
+    def scalar(self, value, rank=2, dtype=np.float32):
+        return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
+
+    def reshape(self, value, shape, permutation=None):
+        layer = self.network.add_shuffle(value)
+        layer.reshape_dims = shape
+        if permutation is not None:
+            layer.second_transpose = permutation
+        return layer.get_output(0)
+
+    def gather(self, value, index, axis=0):
+        return self.network.add_gather(value, index, axis).get_output(0)
+
+    def binary(self, a, b, op):
+        return self.network.add_elementwise(a, b, op).get_output(0)
+
+    def sum(self, a, b):
+        return self.binary(a, b, EW.SUM)
+
+    def product(self, a, b):
+        return self.binary(a, b, EW.PROD)
+
+    def select(self, condition, yes, no):
+        return self.network.add_select(condition, yes, no).get_output(0)
+
+    def matmul(self, a, b, *, transpose_rhs=False):
+        return self.network.add_matrix_multiply(
+            a, MM.NONE, b, MM.TRANSPOSE if transpose_rhs else MM.NONE
+        ).get_output(0)
+
+    def linear(self, value, prefix):
+        weight = self.constant(self.weights[f"{prefix}.weight"])
+        return self.matmul(value, weight, transpose_rhs=True)
+
+    def concat(self, values, axis):
+        layer = self.network.add_concatenation(values)
+        layer.axis = axis
+        return layer.get_output(0)
+
+    def output(self, value, name):
+        value.name = name
+        self.network.mark_output(value)
+
+    def rms_norm(self, value, prefix):
+        square = self.product(value, value)
+        mean = self.network.add_reduce(square, trt.ReduceOperation.AVG, 1 << 1, True)
+        stabilized = self.sum(mean.get_output(0), self.epsilon)
+        root = self.network.add_unary(stabilized, UNARY.SQRT).get_output(0)
+        unit = self.binary(value, root, EW.DIV)
+        weight = self.constant(self.weights[f"{prefix}.weight"][None, :])
+        return self.product(unit, weight)
+
+    def gelu(self, value):
+        # Multiply by the small coefficient before forming the cubic term.
+        cubic = self.product(self.product(value, self.scalar(0.044715)), value)
+        polynomial = self.product(value, self.sum(self.scalar(1.0), cubic))
+        tanh_input = self.product(polynomial, self.scalar(np.sqrt(2.0 / np.pi)))
+        tanh = self.network.add_activation(tanh_input, trt.ActivationType.TANH).get_output(0)
+        return self.product(self.product(value, self.scalar(0.5)), self.sum(self.scalar(1.0), tanh))
+
+    def feed_forward(self, hidden, prefix):
+        normalized = self.rms_norm(hidden, f"{prefix}.layer_norm")
+        dense = f"{prefix}.DenseReluDense"
+        gates = self.gelu(self.linear(normalized, f"{dense}.wi_0"))
+        gated = self.product(gates, self.linear(normalized, f"{dense}.wi_1"))
+        return self.sum(hidden, self.linear(gated, f"{dense}.wo"))
+
+    def attend(self, queries, keys, values, bias, visible):
+        scores = self.sum(self.matmul(queries, keys, transpose_rhs=True), bias)
+        # Select a finite score directly so a masked dot product cannot affect Softmax.
+        axis = len(scores.shape) - 1
+        scores = self.select(visible, scores, self.scalar(-1.0e30, axis + 1))
+        probabilities = self.network.add_softmax(scores)
+        probabilities.axes = 1 << axis
+        return self.matmul(probabilities.get_output(0), values)
+
+
+def network_builder(verbose):
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    options = builder.create_builder_config()
+    options.builder_optimization_level = 1
+    options.clear_flag(trt.BuilderFlag.TF32)
+    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    return logger, builder, network, options
+
+
+def serialize(builder, network, options, name):
+    plan = builder.build_serialized_network(network, options)
+    if plan is None:
+        raise RuntimeError(f"TensorRT failed to build the LongT5 {name} engine")
+    return bytes(plan)
