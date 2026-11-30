@@ -204,10 +204,17 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
     const auto task = model.task<DocumentWordsToTokenFeatures>();
     auto result =
         Model::load(path.string(), options).task<DocumentWordsToTokenFeatures>().run(input);
+    const std::vector<DocumentFeatureToken> expected{
+        {0, -1, 0}, {17, 0, 1}, {18, 1, 2}, {1, -2, 3}};
+    const auto tokens = result.tokens();
+    check(tokens.size() == expected.size(), "one document token record per feature row");
+    for (size_t i = 0; i < expected.size(); ++i)
+        check(tokens[i].token_id == expected[i].token_id &&
+                  tokens[i].word_index == expected[i].word_index &&
+                  tokens[i].token_index == expected[i].token_index,
+              "every feature row retains its token ID, input word and token position");
     check(result.features().rows == 4 && result.features().values[2] == 0.25F &&
-              result.features().values[4] == 2 && result.tokens()[0].word_index == -1 &&
-              result.tokens()[2].word_index == 1 && result.tokens()[3].word_index == -2 &&
-              result.source_word_count() == 2,
+              result.features().values[4] == 2 && result.source_word_count() == 2,
           "document words preserve order, original pixel boxes and explicit text-token mapping");
     check(model.tasks().size() == 1 && !model.supports<TextToTokenFeatures>(),
           "document features retain their own Task identity");

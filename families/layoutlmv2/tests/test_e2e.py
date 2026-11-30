@@ -151,6 +151,18 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
+def _checkpoint_identity(manifest: dict, directory: Path) -> dict:
+    # An arbitrary override can establish parity, but cannot establish a Hub revision.
+    override = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    return {
+        "repo_id": manifest["hf_id"],
+        "revision": None if override else manifest["hf_revision"],
+        "directory": str(directory.resolve()),
+        "provenance": "unverified_local_override" if override else "pinned_hub_snapshot",
+        "precision": manifest["precision"],
+    }
+
+
 def _runtime() -> tuple[Path, Path]:
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -247,17 +259,9 @@ def _bundle_section(path, name):
         return file.read(section["length"])
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
-    record_evidence(
-        "checkpoint",
-        {
-            "repo_id": manifest["hf_id"],
-            "revision": manifest["hf_revision"],
-            "precision": manifest["precision"],
-        },
-    )
     record_evidence(
         "thresholds",
         {
@@ -284,6 +288,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _, manifest, case = CASES[case_name]
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
+        record_evidence("checkpoint", _checkpoint_identity(manifest, directory))
     _, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
@@ -296,8 +301,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         tokenizer = LayoutLMv2Tokenizer.from_pretrained(directory)
     with evidence_stage("reference"):
         processor = LayoutLMv2ImageProcessor.from_pretrained(directory, apply_ocr=False)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     with evidence_stage("reference"):
         reference = (
             LayoutLMv2Model.from_pretrained(directory, dtype=torch.float32).eval().to("cuda")
@@ -320,6 +325,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             ],
         ),
     ]
+    # Transformers 5.20 resizes float inputs with Torchvision, retaining fractions.
+    documents.append(
+        (
+            Image.fromarray(np.array([[[0, 0, 0], [1, 1, 1]]], dtype=np.uint8)),
+            ["cafế", "cafe\u0302\u0301", "Ա", "ա"],
+            [(0, 0, 0.4, 1), (0.25, 0, 0.5, 1), (0.5, 0, 0.75, 1), (0.75, 0, 1, 1)],
+        )
+    )
     length = manifest["max_sequence_length"]
     total = length + 49
     for index, (image, words, boxes) in enumerate(documents):

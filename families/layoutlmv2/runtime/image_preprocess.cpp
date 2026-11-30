@@ -37,6 +37,8 @@ std::vector<SpanWeights> plan(int32_t source, int32_t target) {
     return result;
 }
 } // namespace
+// The pinned Transformers 5.20 processor uses Torchvision float32 bilinear
+// resize, so both passes retain fractional samples (unlike the PIL backend).
 std::vector<float> image_pixels(const internal::ImageView& image) {
     if (!image.data || !image.height || !image.width || image.channels != 3 ||
         image.height > INT32_MAX || image.width > INT32_MAX)
