@@ -1,0 +1,20 @@
+# T5Gemma 2
+
+This family implements the text encoder and autoregressive decoder of
+`google/t5gemma-2-1b-1b` through two TensorRT engines. Decoder self-attention
+and cross-attention share projections and one joint softmax, as in the
+checkpoint's Transformers reference. Local and global rotary frequencies,
+query/key normalization, gated GELU, and four normalization sites per block
+are preserved.
+
+The initial profile supports one FP32 text request, greedy decoding, and
+independent encoder and decoder bounds of 2–512 tokens (default 64).
+The `text_continuation` request supplies encoder input; returned token IDs
+contain decoder output without its starting BOS token. Image inputs,
+sampling, quantization, dynamic KV caching, and parallel execution are
+unsupported and rejected. The vision tower is not loaded by this text path.
+
+Access to the gated checkpoint is required. The manifest pins its revision
+and compares native generated IDs and decoded text exactly with the
+independent Transformers implementation. Generated bundles and evidence
+belong outside the source tree.
