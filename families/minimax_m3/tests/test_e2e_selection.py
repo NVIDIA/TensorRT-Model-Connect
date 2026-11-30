@@ -37,7 +37,9 @@ def checkpoint_boundary(monkeypatch):
 def test_explicit_selection_reaches_checkpoint(checkpoint_boundary, tmp_path, option, values):
     config = SimpleNamespace(getoption=lambda name: values if name == option else None)
     with pytest.raises(CheckpointRequested):
-        owning.test_full_checkpoint_native_continuation(config, tmp_path)
+        owning.test_full_checkpoint_native_continuation_e2e(
+            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+        )
 
 
 def test_testcase_selection_file_reaches_checkpoint(checkpoint_boundary, tmp_path):
@@ -47,7 +49,9 @@ def test_testcase_selection_file_reaches_checkpoint(checkpoint_boundary, tmp_pat
         getoption=lambda name: str(selection) if name == "--e2e-models-file" else None
     )
     with pytest.raises(CheckpointRequested):
-        owning.test_full_checkpoint_native_continuation(config, tmp_path)
+        owning.test_full_checkpoint_native_continuation_e2e(
+            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -56,4 +60,6 @@ def test_testcase_selection_file_reaches_checkpoint(checkpoint_boundary, tmp_pat
 def test_unselected_case_skips_before_checkpoint(checkpoint_boundary, tmp_path, options):
     config = SimpleNamespace(getoption=options.get)
     with pytest.raises(pytest.skip.Exception):
-        owning.test_full_checkpoint_native_continuation(config, tmp_path)
+        owning.test_full_checkpoint_native_continuation_e2e(
+            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+        )

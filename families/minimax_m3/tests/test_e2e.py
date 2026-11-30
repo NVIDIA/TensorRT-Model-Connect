@@ -47,7 +47,10 @@ def compare(actual, expected):
     )
 
 
-def test_full_checkpoint_native_continuation(pytestconfig, tmp_path):
+@pytest.mark.e2e
+@pytest.mark.gpu
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_name):
     selected = []
     for name in ["--e2e-model", "--e2e-testcase"]:
         selected.extend(
@@ -88,7 +91,7 @@ def test_full_checkpoint_native_continuation(pytestconfig, tmp_path):
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
-    case = MANIFEST["testcases"][0]
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     assert case["max_new_tokens"] == 1
     tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
     texts = [
