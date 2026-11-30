@@ -2,7 +2,9 @@
 
 This family builds the native Cosmos3-Nano text-to-video bundle
 (`nvidia/Cosmos3-Nano` in the manifests, bf16, with and without context
-parallelism). The denoiser is a dual-stream transformer (an understanding
+parallelism) for the `text_to_video` Task. Existing bundles built for the
+legacy `image_generation` task must be rebuilt. The denoiser is a dual-stream
+transformer (an understanding
 stream for the text tokens and a generation stream for the video latents); the
 bundle also holds the VAE step.
 

@@ -4,7 +4,7 @@
   "hf_revision": "411f42a8fdfb8c5b2583cb8786e0938f49796eaa",
   "bundle": "cosmos3-nano-l0-cp2.bundle",
   "family": "cosmos3",
-  "task": "image_generation",
+  "task": "text_to_video",
   "precision": "bf16",
   "max_sequence_length": 4096,
   "image_height": 720,
