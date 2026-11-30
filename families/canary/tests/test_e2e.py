@@ -485,7 +485,7 @@ def test_contract_rejects_empty_reference() -> None:
 
 def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict) -> None:
     native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
-    audio_path = TEST_ROOT / case["audio"]
+    audio_path = _asset(case["test_input_audio"])
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ":".join(
         value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
