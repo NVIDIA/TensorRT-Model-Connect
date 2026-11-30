@@ -7,3 +7,4 @@ def test_clap_checkpoint_has_one_owner():
     family, support = resolve_family(ModelMetadata({"model_type": "clap"}, {}))
     assert family == "clap"
     assert support.tasks == ("text_to_embedding",)
+    assert support.default_task == "text_to_embedding"

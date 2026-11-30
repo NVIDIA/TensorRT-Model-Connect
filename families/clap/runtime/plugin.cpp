@@ -98,8 +98,10 @@ class Pipeline final : public internal::IModel, public internal::ITextToEmbeddin
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
-    if (context.kv_cache_size_bytes != 0 || context.reader.info().task != "text_to_embedding")
-        throw std::invalid_argument("CLAP requires text embedding without a KV cache");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("clap does not support --kv-cache-size");
+    if (context.reader.info().task != "text_to_embedding")
+        throw std::invalid_argument("CLAP requires text embedding");
     const auto data = clap::section(context.reader, "runtime.json");
     const auto cfg = nlohmann::json::parse(data.begin(), data.end());
     const int32_t length = cfg.at("sequence_length"), width = cfg.at("hidden_size");
