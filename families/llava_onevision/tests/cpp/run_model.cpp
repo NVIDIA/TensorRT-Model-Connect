@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
         trtmc::Config config;
         config.add("max_new_tokens", request.at("max_new_tokens").get<int64_t>());
         config.add("temperature", 0.0);
+        if (request.contains("top_p"))
+            config.add("top_p", request.at("top_p").get<double>());
         const trtmc::TextPart text{request.at("prompt").get<std::string>()};
         const auto result = [&] {
             if (request.at("video") == true)

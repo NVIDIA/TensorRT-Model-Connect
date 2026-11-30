@@ -115,15 +115,21 @@ def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
     assert runner.is_file(), f"Build owning test driver: {runner}"
     source = directory / "request.json"
     destination = directory / "result.json"
-    source.write_text(json.dumps({
-        "files": files, "prompt": prompt, "video": video, "max_new_tokens": MAX_NEW_TOKENS,
-    }), encoding="utf-8")
+    payload = {"files": files, "prompt": prompt, "video": video, "max_new_tokens": MAX_NEW_TOKENS}
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-    result = subprocess.run(
-        [runner, bundle, runtime, source, destination],
-        capture_output=True, text=True, timeout=300, env=env, check=False,
-    )
+    command = [runner, bundle, runtime, source, destination]
+
+    # A reserved text marker would fail during prompt preparation. The sampling
+    # error must win with valid media, before prompt handling or any forward call.
+    source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
+    rejected = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env, check=False)
+    assert rejected.returncode == 1, rejected.stderr
+    assert "0 < top_p <= 1" in rejected.stderr, rejected.stderr
+    assert not destination.exists()
+
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(destination.read_text(encoding="utf-8"))
 

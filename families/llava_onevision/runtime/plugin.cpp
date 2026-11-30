@@ -212,6 +212,7 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
     template <typename Media, typename Request>
     TextResult run_media(const Request& request, ConfigView supplied, int32_t media_token) {
         const auto config = read_config(supplied);
+        Sampler sampler(config.sampling);
         if (!request.tools.empty() || config.max_new_tokens > capacity_ || request.messages.empty())
             throw std::invalid_argument("Invalid LLaVA-OneVision generation request");
         const size_t budget = size_t(capacity_ - config.max_new_tokens + 1);
@@ -288,7 +289,6 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
             logits = step(rows.data() + offset * hidden_, count, int(offset));
         }
         result.prefill_ms = elapsed(prefill);
-        Sampler sampler(config.sampling);
         const auto decode = Clock::now();
         for (int i = 0; i < config.max_new_tokens; ++i) {
             const int32_t token = sampler.next(logits.data(), tokenizer_.vocab_size());
