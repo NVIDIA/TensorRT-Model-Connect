@@ -1,0 +1,22 @@
+NeuCodec decoder reference and provenance
+
+The family-owned TensorRT graph implements the mathematical NeuCodec decoder
+described by these upstream references:
+
+- Hugging Face Transformers, v5.24.0, NeuCodec modeling and configuration:
+  https://github.com/huggingface/transformers/tree/v5.24.0/src/transformers/models/neucodec
+  Copyright 2026 The HuggingFace Inc. team. Apache License 2.0.
+  Transformers is an optional family dependency used by validation. Its source
+  and weights are not vendored here.
+- Neuphonic NeuCodec model and implementation:
+  https://github.com/neuphonic/neucodec
+  https://huggingface.co/neuphonic/neucodec/tree/a940021324df13a07f44185f0a17c6dac3698179
+  The model card declares Apache License 2.0. The model repository requires
+  access approval; obtain access separately. Checkpoint tensors are embedded
+  in locally built TensorRT plans, which remain subject to their model terms.
+- NeuCodec's Vocos-style ISTFT reconstruction is described in the upstream
+  Transformers NeuCodecISTFTHead. This family expresses that reconstruction
+  using real Fourier constants and TensorRT tensor operations.
+
+No third-party model weights, tokenizer assets, audio fixtures, GPU kernels,
+or reference implementation source are redistributed with this family.
