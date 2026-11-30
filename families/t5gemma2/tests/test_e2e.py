@@ -256,6 +256,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 local_files_only=True,
             )
             .eval()
+            .float()
             .to("cuda")
         )
     for index, prompt in enumerate(case["prompts"]):
