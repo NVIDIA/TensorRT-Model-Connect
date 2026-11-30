@@ -684,13 +684,13 @@ class BpeTokenizer final : public ITokenizer {
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
-            return byte_decode(joined);
+            return decode_bytelevel_tokens(ids);
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);
         case DecoderType::kSequence:
             return decode_sequence(ids);
         }
-        return byte_decode(joined);
+        return decode_bytelevel_tokens(ids);
     }
 
     int32_t id_for_token(std::string_view token) const override {
@@ -922,6 +922,29 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     // ─── Decoding helpers ───
+
+    std::string decode_bytelevel_tokens(const std::vector<int32_t>& ids) const {
+        std::string bytes;
+        for (const auto id : ids) {
+            if (mSpecialIds.count(id) || id < 0 || static_cast<size_t>(id) >= mVocab.size())
+                continue;
+            const auto& piece = mVocab[id];
+            std::string mapped;
+            size_t position = 0;
+            bool all_mapped = true;
+            while (position < piece.size()) {
+                const auto codepoint = utf8_to_char32(piece, position);
+                const auto found = byte_tables().cp_to_byte.find(codepoint);
+                if (found == byte_tables().cp_to_byte.end()) {
+                    all_mapped = false;
+                    break;
+                }
+                mapped.push_back(static_cast<char>(found->second));
+            }
+            bytes += all_mapped ? mapped : piece;
+        }
+        return utf8_replace(bytes);
+    }
 
     std::string join_vocab_tokens(const std::vector<int32_t>& ids) const {
         std::string joined;

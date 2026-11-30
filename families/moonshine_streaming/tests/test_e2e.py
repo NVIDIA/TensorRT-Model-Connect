@@ -90,7 +90,7 @@ def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
     path = Path(value)
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
-    return path
+    return path.resolve()
 
 
 def _record_comparison(tmp_path, label, native, reference, checks):

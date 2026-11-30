@@ -180,6 +180,10 @@ int main() {
         tokenizer = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false, 3, true);
         if (tokenizer->decode({0, 2}) != "wordtail")
             throw std::runtime_error("Sparse ID lost");
+        json["added_tokens"][0]["content"] = "word";
+        json["added_tokens"][0]["id"] = 0;
+        serialized = json.dump();
+        trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false, 3, true);
         for (const auto& invalid :
              {nlohmann::json(0.5), nlohmann::json(4294967296ULL), nlohmann::json(-1)}) {
             json["added_tokens"][0]["id"] = invalid;
@@ -187,8 +191,8 @@ int main() {
             bool caught = false;
             try {
                 trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false, 3, true);
-            } catch (const std::runtime_error&) {
-                caught = true;
+            } catch (const std::runtime_error& error) {
+                caught = std::string(error.what()).find("integer") != std::string::npos;
             }
             if (!caught)
                 throw std::runtime_error("Invalid token ID accepted");
