@@ -304,12 +304,49 @@ def _preview(values, path):
     return path
 
 
+def _executed_manifest(manifest):
+    actual = dict(manifest)
+    if os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"):
+        actual.pop("hf_revision", None)
+        actual["checkpoint_provenance"] = "unverified_local_override"
+    return actual
+
+
+def _validate_video_pair(tmp_path, label, native, reference):
+    import numpy as np
+
+    shape_ok = native.shape == reference.shape == (5, 128, 128, 3)
+    finite = bool(np.isfinite(native).all() and np.isfinite(reference).all())
+    if not shape_ok or not finite:
+        _record_comparison(
+            tmp_path,
+            label,
+            native,
+            reference,
+            [
+                dict(
+                    name="video_shape",
+                    actual=shape_ok,
+                    operator="==",
+                    expected=True,
+                    passed=shape_ok,
+                ),
+                dict(name="finite", actual=finite, operator="==", expected=True, passed=finite),
+            ],
+        )
+    assert shape_ok, f"Video shapes must be (5,128,128,3): {native.shape}, {reference.shape}"
+    assert finite, "Video operands must be finite"
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     import numpy as np
     from PIL import Image
 
     _, manifest, case = CASES[case_name]
-    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "inputs",
+        {"manifest": _executed_manifest(manifest), "requested_recipe": manifest, "case": case},
+    )
     record_evidence(
         "thresholds", {"max_abs_error": case["max_abs_error"], "min_psnr_db": case["min_psnr_db"]}
     )
@@ -319,6 +356,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     build_root = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
+        subprocess.run(
+            [
+                "cmake",
+                "--build",
+                str(build_root),
+                "--parallel",
+                "2",
+                "--target",
+                "test_cosmos2_video_noise",
+                "test_cosmos2_video_sdk_cpp",
+            ],
+            check=True,
+        )
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
     yy, xx = np.mgrid[:128, :128]
@@ -368,23 +418,27 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 text=True,
                 timeout=3600,
             )
-        record_evidence(
-            "native_process",
-            {
-                "argv": completed.args,
-                "returncode": completed.returncode,
-                "stdout": completed.stdout,
-                "stderr": completed.stderr[-16384:],
-            },
-        )
-        assert completed.returncode == 0, completed.stderr
-        native = np.fromfile(output, dtype=np.float32).reshape(5, 128, 128, 3)
+            record_evidence(
+                "native_process",
+                {
+                    "argv": completed.args,
+                    "returncode": completed.returncode,
+                    "stdout": completed.stdout,
+                    "stderr": completed.stderr[-16384:],
+                },
+            )
+            assert completed.returncode == 0, completed.stderr
+        native = np.fromfile(output, dtype=np.float32)
+        if native.size == 5 * 128 * 128 * 3:
+            native = native.reshape(5, 128, 128, 3)
         with evidence_stage("reference"):
             reference = _reference(directory, pixels, noise, case, guidance, manifest)
-        error = np.abs(native.astype(np.float64) - reference)
-        max_abs = float(error.max())
-        mse = float(np.mean(error**2))
-        psnr = float(-10 * np.log10(max(mse, 1e-30)))
+        with evidence_stage("comparison"):
+            _validate_video_pair(tmp_path, f"guidance-{index}", native, reference)
+            error = np.abs(native.astype(np.float64) - reference)
+            max_abs = float(error.max())
+            mse = float(np.mean(error**2))
+            psnr = float(-10 * np.log10(max(mse, 1e-30)))
         checks = [
             dict(
                 name="max_abs_error",

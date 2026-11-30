@@ -440,12 +440,24 @@ class UnigramTokenizer final : public ITokenizer {
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab = j["model"]["vocab"];
         mIdToToken.resize(vocab.size());
-        mUnkId = j["model"].value("unk_id", 0);
+        const auto unknown = j.at("model").value("unk_id", nlohmann::json(0));
+        if (vocab.empty() || !unknown.is_number_integer() ||
+            (unknown.is_number_unsigned()
+                 ? unknown.get<uint64_t>() >= vocab.size()
+                 : unknown.get<int64_t>() < 0 ||
+                       static_cast<uint64_t>(unknown.get<int64_t>()) >= vocab.size()))
+            throw std::runtime_error("Cosmos unknown token ID is outside the model vocabulary");
+        mUnkId = unknown.get<int32_t>();
 
         for (size_t i = 0; i < vocab.size(); ++i) {
             auto& entry = vocab[i];
-            std::string token = entry[0].get<std::string>();
-            float score = entry[1].get<float>();
+            if (!entry.is_array() || entry.size() != 2 || !entry.at(0).is_string() ||
+                !entry.at(1).is_number())
+                throw std::runtime_error("Invalid Cosmos vocabulary row " + std::to_string(i));
+            std::string token = entry.at(0).get<std::string>();
+            float score = entry.at(1).get<float>();
+            if (!std::isfinite(score))
+                throw std::runtime_error("Nonfinite Cosmos token score");
 
             mIdToToken[i] = token;
             mTokenToId[token] = static_cast<int32_t>(i);
