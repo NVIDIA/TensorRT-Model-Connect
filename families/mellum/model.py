@@ -46,10 +46,22 @@ def load_weights(directory, cfg):
     return weights
 
 
-def build_engine(weights, cfg, length, verbose=False):
+def _rope_tables(cfg, length, width):
     import torch
     from transformers import MellumConfig
     from transformers.models.mellum.modeling_mellum import MellumRotaryEmbedding
+
+    with torch.device("cpu"), torch.no_grad():
+        rotary = MellumRotaryEmbedding(MellumConfig(**cfg), device="cpu").to(dtype=torch.float32)
+        operand = torch.empty(1, length, width, device="cpu", dtype=torch.float32)
+        positions = torch.arange(length, device="cpu", dtype=torch.int64)[None, :]
+        return {
+            kind: tuple(x.numpy()[0] for x in rotary(operand, positions, kind))
+            for kind in set(cfg["layer_types"])
+        }
+
+
+def build_engine(weights, cfg, length, verbose=False):
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -116,19 +128,13 @@ def build_engine(weights, cfg, length, verbose=False):
         (1, 1, 1, 1, length),
     )
     hidden = net.add_gather(const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
-    rotary = MellumRotaryEmbedding(MellumConfig(**cfg))
-    tables = {}
-    with torch.no_grad():
-        for kind in set(cfg["layer_types"]):
-            cosine, sine = rotary(
-                torch.empty(1, length, width), torch.arange(length)[None, :], kind
-            )
-            tables[kind] = tuple(
-                reshape(
-                    net.add_gather(const(x.numpy()[0]), position, 0).get_output(0), (1, 1, 1, dim)
-                )
-                for x in (cosine, sine)
-            )
+    tables = {
+        kind: tuple(
+            reshape(net.add_gather(const(x), position, 0).get_output(0), (1, 1, 1, dim))
+            for x in pair
+        )
+        for kind, pair in _rope_tables(cfg, length, width).items()
+    }
     for layer in range(cfg["num_hidden_layers"]):
         prefix = f"model.layers.{layer}"
         normal = norm(hidden, prefix + ".input_layernorm")
@@ -255,6 +261,9 @@ def build(request, writer):
         raise ValueError("Expected Mellum normalized top-k sparse decoder")
     if not 2 <= length <= min(1024, cfg["sliding_window"], cfg["max_position_embeddings"]):
         raise ValueError("Mellum fixed KV profile must fit inside the sliding attention window")
+    eos = cfg["eos_token_id"]
+    if type(eos) is not int or not 0 <= eos < cfg["vocab_size"]:
+        raise ValueError("Mellum requires one in-range integer EOS token")
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
