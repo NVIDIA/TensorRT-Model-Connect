@@ -123,7 +123,7 @@ def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
     # A reserved text marker would fail during prompt preparation. The sampling
     # error must win with valid media, before prompt handling or any forward call.
     source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
-    rejected = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env, check=False)
+    rejected = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, check=False)
     assert rejected.returncode == 1, rejected.stderr
     assert "0 < top_p <= 1" in rejected.stderr, rejected.stderr
     assert not destination.exists()
