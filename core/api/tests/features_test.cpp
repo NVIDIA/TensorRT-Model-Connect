@@ -208,7 +208,9 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
         {0, -1, 0}, {17, 0, 1}, {18, 1, 2}, {1, -2, 3}};
     const auto tokens = result.tokens();
     check(tokens.size() == expected.size(), "one document token record per feature row");
-    if (tokens.size() == expected.size()) {
+    if (tokens.size() != expected.size())
+        return;
+    {
         for (size_t i = 0; i < expected.size(); ++i)
             check(tokens[i].token_id == expected[i].token_id &&
                       tokens[i].word_index == expected[i].word_index &&
@@ -241,7 +243,8 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
         std::filesystem::remove(file);
     }
     auto moved = std::move(result);
-    check(moved.tokens()[2].word_index == 1 && moved.features().values[2] == 0.25F &&
+    check(moved.tokens().size() > 2 && moved.features().values.size() > 2 &&
+              moved.tokens()[2].word_index == 1 && moved.features().values[2] == 0.25F &&
               result.tokens().empty(),
           "document result retains feature and token ownership across moves");
     std::filesystem::remove(path);
