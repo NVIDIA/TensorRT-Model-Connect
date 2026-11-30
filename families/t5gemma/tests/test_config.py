@@ -75,6 +75,7 @@ def test_separate_embeddings_and_compact_cross_projection(module_config):
         ("rms_norm_eps", 1e-60),
         ("attn_logit_softcapping", 1e40),
         ("sliding_window", 2**32),
+        ("rope_theta", 1e-37),
     ],
 )
 def test_reject_unsupported_module_geometry(module_config, field, value):

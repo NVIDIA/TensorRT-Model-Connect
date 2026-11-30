@@ -87,6 +87,9 @@ def _module(config, sequence_length, *, decoder):
     window = _positive_int(config, "sliding_window")
     if window >= 2**31:
         raise ValueError("sliding_window exceeds the INT32 mask range")
+    theta = _positive_number(config, "rope_theta")
+    if theta < 1.0:
+        raise ValueError("rope_theta must be at least 1 to keep rotary frequencies bounded")
     return ModuleConfig(
         hidden=_positive_int(config, "hidden_size"),
         ffn=_positive_int(config, "intermediate_size"),
@@ -97,7 +100,7 @@ def _module(config, sequence_length, *, decoder):
         layers=tuple(layers),
         window=window,
         epsilon=_positive_number(config, "rms_norm_eps"),
-        theta=_positive_number(config, "rope_theta"),
+        theta=theta,
         scale=_positive_number(config, "query_pre_attn_scalar") ** -0.5,
         attention_cap=_positive_number(
             config, "attn_logit_softcapping", optional=True, default=50.0
