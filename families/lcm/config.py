@@ -66,6 +66,8 @@ def resolve(model_dir: str | Path, *, latent_size: int) -> dict:
         "image_size": int(latent_size) * 8,
         "unet": {
             "in_channels": int(unet["in_channels"]),
+            "freq_shift": float(unet.get("freq_shift", 0)),
+            "flip_sin_to_cos": bool(unet.get("flip_sin_to_cos", True)),
             "sample_size": int(latent_size),
             "block_out_channels": [int(v) for v in unet["block_out_channels"]],
             "layers_per_block": int(unet["layers_per_block"]),
@@ -88,9 +90,11 @@ def resolve(model_dir: str | Path, *, latent_size: int) -> dict:
             "layers_per_block": int(vae["layers_per_block"]),
             "norm_num_groups": int(vae.get("norm_num_groups", 32)),
             "latent_channels": int(vae["latent_channels"]),
+            "mid_block_add_attention": bool(vae.get("mid_block_add_attention", True)),
         },
         "text_encoder": {
             "hidden_size": int(text["hidden_size"]),
+            "hidden_act": str(text.get("hidden_act", "quick_gelu")),
             "num_hidden_layers": int(text["num_hidden_layers"]),
             "num_attention_heads": int(text["num_attention_heads"]),
             "max_position_embeddings": int(text["max_position_embeddings"]),

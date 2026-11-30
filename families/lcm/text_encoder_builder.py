@@ -57,7 +57,10 @@ def build_text_encoder(
         network, embedded, g.add_constant(network, (1, tokens, hidden), position, dtype=dtype)
     )
 
-    activation = g.add_gelu if cfg.get("hidden_act") == "gelu" else g.add_quick_gelu
+    hidden_act = cfg.get("hidden_act", "quick_gelu")
+    if hidden_act not in ("gelu", "quick_gelu"):
+        raise ValueError("LCM CLIP supports gelu or quick_gelu activations")
+    activation = g.add_gelu if hidden_act == "gelu" else g.add_quick_gelu
     scale = 1.0 / math.sqrt(head_dim)
     tapped = None
     total = cfg["num_hidden_layers"]

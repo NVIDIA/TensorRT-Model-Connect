@@ -43,20 +43,29 @@ def _conv(network, x, weights, name, dtype, quant, stride=(1, 1), padding=(0, 0)
 
 
 def _timestep_embedding(
-    network, timestep, channels: int, max_period: float = 10000.0, dtype=np.float32
+    network,
+    timestep,
+    channels: int,
+    max_period: float = 10000.0,
+    dtype=np.float32,
+    freq_shift: float = 0.0,
+    flip_sin_to_cos: bool = True,
 ):
     """Sinusoidal embedding, cos first then sin, matching diffusers' flip_sin_to_cos."""
     half = channels // 2
-    frequencies = np.exp(-math.log(max_period) * np.arange(half, dtype=np.float32) / half).reshape(
-        1, half
-    )
+    denominator = half - freq_shift
+    if not math.isfinite(denominator) or denominator <= 0:
+        raise ValueError("Invalid LCM UNet timestep frequency shift")
+    frequencies = np.exp(
+        -math.log(max_period) * np.arange(half, dtype=np.float32) / denominator
+    ).reshape(1, half)
     table = g.add_constant(network, (1, half), frequencies, dtype=dtype)
     angles = network.add_elementwise(
         timestep, g._retype(network, table, timestep.dtype), trt.ElementWiseOperation.PROD
     ).get_output(0)
     cos = network.add_unary(angles, trt.UnaryOperation.COS).get_output(0)
     sin = network.add_unary(angles, trt.UnaryOperation.SIN).get_output(0)
-    return g.concat(network, [cos, sin], axis=1)
+    return g.concat(network, [cos, sin] if flip_sin_to_cos else [sin, cos], axis=1)
 
 
 def _added_conditioning(network, pooled, time_ids, weights, cfg, dtype, quant=None):
@@ -339,7 +348,14 @@ def build_unet(network, weights, cfg, dtype, work_trt, quant=None):
         else network.add_cast(timestep, work_trt).get_output(0)
     )
 
-    temb = _timestep_embedding(network, t, channels[0], dtype=dtype)
+    temb = _timestep_embedding(
+        network,
+        t,
+        channels[0],
+        dtype=dtype,
+        freq_shift=cfg.get("freq_shift", 0),
+        flip_sin_to_cos=cfg.get("flip_sin_to_cos", True),
+    )
     condition = network.add_input("timestep_cond", trt.float32, (1, cfg["time_cond_proj_dim"]))
     if condition.dtype != work_trt:
         condition = network.add_cast(condition, work_trt).get_output(0)
@@ -460,9 +476,9 @@ def build_unet(network, weights, cfg, dtype, work_trt, quant=None):
                     quant=quant,
                 )
         if _has(weights, f"up_blocks.{block}.upsamplers.0."):
-            shape = tuple(int(v) for v in h.shape)
-            # diffusers upsamples nearest, not bilinear.
-            h = g.add_resize_nearest(network, h, (shape[2] * 2, shape[3] * 2))
+            target = tuple(int(v) for v in skips[-1].shape)
+            # Diffusers uses the next skip size, including odd spatial dimensions.
+            h = g.add_resize_nearest(network, h, (target[2], target[3]))
             h = _conv(
                 network,
                 h,

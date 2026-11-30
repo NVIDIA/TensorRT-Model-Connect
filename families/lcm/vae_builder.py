@@ -146,7 +146,10 @@ def build_decoder(network, latents, weights, cfg, dtype):
     )
 
     h = _resnet(network, h, weights, "decoder.mid_block.resnets.0", groups, eps, dtype)
-    h = _mid_attention(network, h, weights, "decoder.mid_block.attentions.0", groups, eps, dtype)
+    if cfg.get("mid_block_add_attention", True):
+        h = _mid_attention(
+            network, h, weights, "decoder.mid_block.attentions.0", groups, eps, dtype
+        )
     h = _resnet(network, h, weights, "decoder.mid_block.resnets.1", groups, eps, dtype)
 
     # The decoder walks its blocks from the deepest channel count outward, so the

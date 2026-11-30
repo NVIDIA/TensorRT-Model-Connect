@@ -4,6 +4,8 @@
  */
 #include "families/lcm/runtime/scheduler.h"
 #include "families/lcm/runtime/tokenizer.h"
+#include "trtmc/internal/image.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -36,7 +38,9 @@ Tensor tensor(std::vector<float>& values, std::initializer_list<int64_t> shape) 
     return result;
 }
 
-class Pipeline final : public IImageGeneration {
+class Pipeline final : public IImageGeneration,
+                       public internal::IModel,
+                       public internal::ITextToImage {
   public:
     Pipeline(std::unique_ptr<ITrtModule> text, std::unique_ptr<ITrtModule> unet,
              std::unique_ptr<ITrtModule> vae, std::unique_ptr<ITokenizer> tokenizer,
@@ -49,6 +53,28 @@ class Pipeline final : public IImageGeneration {
         eos_ = tokenizer_->id_for_token("<|endoftext|>");
         if (bos_ < 0 || eos_ < 0)
             throw std::runtime_error("LCM tokenizer lacks CLIP special tokens");
+    }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextToImage>(*this, {fields_.data(), fields_.size()})};
+    }
+    ImageResult run(const internal::TextToImageRequest& input,
+                    internal::ConfigView config) override {
+        const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
+        internal::validate_config(fields, config);
+        ImageGenerationConfig request;
+        const auto steps = *internal::config_get<int64_t>(config, fields, "num_steps");
+        const auto seed = *internal::config_get<int64_t>(config, fields, "seed");
+        const auto guidance = *internal::config_get<double>(config, fields, "guidance_scale");
+        if (steps <= 0 || steps > cfg_.at("original_inference_steps").get<int64_t>() || seed < 0 ||
+            seed > UINT32_MAX || !std::isfinite(guidance) || guidance < 0)
+            throw std::invalid_argument("Invalid LCM image generation configuration");
+        request.num_steps = static_cast<int32_t>(steps);
+        request.seed = seed;
+        request.guidance_scale = static_cast<float>(guidance);
+        if (!input.initial_latents.empty())
+            request.initial_latents.assign(input.initial_latents.begin(),
+                                           input.initial_latents.end());
+        return generate_image(std::string(input.prompt), request);
     }
     ImageResult generate_image(const std::string& prompt,
                                const ImageGenerationConfig& request) override {
@@ -63,7 +89,9 @@ class Pipeline final : public IImageGeneration {
         const float guidance = request.guidance_scale < 0 ? 8.0F : request.guidance_scale;
         if (!std::isfinite(guidance))
             throw std::invalid_argument("LCM guidance must be finite");
-        const auto schedule = scheduler_.timesteps(request.num_steps < 0 ? 4 : request.num_steps);
+        const auto schedule = scheduler_.timesteps(
+            request.num_steps < 0 ? std::min(4, cfg_.at("original_inference_steps").get<int32_t>())
+                                  : request.num_steps);
         auto ids = tokenizer_->encode(prompt);
         if (ids.size() > static_cast<std::size_t>(length - 2))
             throw std::invalid_argument("LCM prompt exceeds the CLIP context length");
@@ -145,6 +173,15 @@ class Pipeline final : public IImageGeneration {
     nlohmann::json cfg_;
     Scheduler scheduler_;
     int32_t bos_, eos_;
+    std::vector<internal::ConfigField> fields_{
+        {"num_steps", internal::ConfigKind::I64,
+         internal::ConfigValue{
+             std::min<int64_t>(4, cfg_.at("original_inference_steps").get<int64_t>())},
+         "LCM distillation steps"},
+        {"seed", internal::ConfigKind::I64, internal::ConfigValue{int64_t{0}},
+         "Gaussian stream seed"},
+        {"guidance_scale", internal::ConfigKind::F64, internal::ConfigValue{8.0},
+         "Learned guidance"}};
 };
 } // namespace
 } // namespace trtmc::lcm
@@ -161,8 +198,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const int32_t channels = cfg.at("latent_channels"), length = cfg.at("context_length");
     const int32_t width = cfg.at("context_width"), guidance = cfg.at("guidance_width");
     const float scaling_factor = cfg.at("scaling_factor");
-    if (side <= 0 || size != side * 8 || channels != 4 || length < 2 || width <= 0 ||
-        guidance < 4 || !std::isfinite(scaling_factor) || scaling_factor <= 0)
+    if (side <= 0 || size <= 0 || size % 8 || size / 8 != side || channels != 4 || length < 2 ||
+        width <= 0 || guidance < 4 || !std::isfinite(scaling_factor) || scaling_factor <= 0)
         throw std::runtime_error("Invalid LCM runtime dimensions");
     auto load = [&](const char* name) {
         const auto plan = lcm::section(context.reader, name);

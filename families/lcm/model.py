@@ -86,6 +86,8 @@ def build_vae_engine(weights, cfg, latent_size, *, precision, verbose=False) -> 
         if source.dtype != work_trt:
             source = network.add_cast(source, work_trt).get_output(0)
         out = vae_builder.build_decoder(network, source, weights, cfg, work_np)
+        if tuple(out.shape) != (1, 3, latent_size * 8, latent_size * 8):
+            raise ValueError("LCM VAE output must match the advertised image dimensions")
         if out.dtype != trt.float32:
             out = network.add_cast(out, trt.float32).get_output(0)
         out.name = "image"
@@ -140,6 +142,10 @@ def build(request, writer):
     cfg = config_module.resolve(directory, latent_size=height // 8)
     if cfg["text_encoder_2"] is not None or not cfg["unet"]["time_cond_proj_dim"]:
         raise ValueError("Expected LCM single-CLIP UNet with guidance conditioning")
+    if len(cfg["vae"]["block_out_channels"]) != 4:
+        raise ValueError("LCM requires an 8x VAE decoder")
+    if cfg["text_encoder"]["hidden_act"] not in ("gelu", "quick_gelu"):
+        raise ValueError("Unsupported LCM CLIP activation")
     from diffusers import LCMScheduler
 
     scheduler = LCMScheduler.from_pretrained(directory / "scheduler")
@@ -149,6 +155,17 @@ def build(request, writer):
         or scheduler.config.clip_sample
     ):
         raise NotImplementedError("LCM requires unclipped epsilon prediction")
+    alphas = np.asarray(scheduler.alphas_cumprod)
+    if (
+        alphas.ndim != 1
+        or len(alphas) != scheduler.config.num_train_timesteps
+        or not np.isfinite(alphas).all()
+        or not ((alphas > 0) & (alphas <= 1)).all()
+        or not 0 < scheduler.config.original_inference_steps <= len(alphas)
+        or not np.isfinite(scheduler.config.timestep_scaling)
+        or scheduler.config.timestep_scaling <= 0
+    ):
+        raise ValueError("LCM scheduler state does not match the native schedule contract")
     writer.set_header(family="lcm", task=request.task, backend=request.backend)
     writer.add_bytes(
         "text_encoder.plan",

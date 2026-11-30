@@ -152,6 +152,18 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
+def _checkpoint_identity(manifest: dict, directory: Path) -> dict:
+    # An arbitrary override can establish parity, but cannot establish a Hub revision.
+    override = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    return {
+        "repo_id": manifest["hf_id"],
+        "revision": None if override else manifest["hf_revision"],
+        "directory": str(directory.resolve()),
+        "provenance": "unverified_local_override" if override else "pinned_hub_snapshot",
+        "precision": manifest["precision"],
+    }
+
+
 def _runtime() -> tuple[Path, Path]:
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -277,17 +289,9 @@ def test_scheduler_reference(case_name):
         np.testing.assert_allclose(result["states"], expected, atol=2e-5, rtol=2e-5)
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
-    record_evidence(
-        "checkpoint",
-        {
-            "repo_id": manifest["hf_id"],
-            "revision": manifest["hf_revision"],
-            "precision": manifest["precision"],
-        },
-    )
     record_evidence(
         "thresholds",
         {
@@ -313,13 +317,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _, manifest, case = CASES[case_name]
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
+        record_evidence("checkpoint", _checkpoint_identity(manifest, directory))
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     generator = torch.Generator().manual_seed(case["seed"])
     side = manifest["image_height"] // 8
     latents = torch.randn((1, 4, side, side), generator=generator)
@@ -364,6 +369,57 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("views", [{"title": "One step / reference", "image": reference_path}])
     del pipeline
     torch.cuda.empty_cache()
+    # Exercise opening and generation through the public Task SDK as well as the CLI.
+    sdk_output = tmp_path / "sdk-image.f32"
+    with evidence_stage("runtime"):
+        completed = subprocess.run(
+            [str(_native_test_binary("test_lcm_runtime")), str(bundle), str(runtime_root)],
+            input=json.dumps(
+                dict(
+                    prompt=case["prompt"],
+                    initial_latents=latents.flatten().tolist(),
+                    num_steps=case["num_inference_steps"],
+                    seed=case["seed"],
+                    guidance_scale=case["guidance_scale"],
+                    output_path=str(sdk_output),
+                )
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "stdout": completed.stdout[-4096:],
+                "stderr": completed.stderr[-16384:],
+                "returncode": completed.returncode,
+            },
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
+    with evidence_stage("comparison"):
+        sdk = np.fromfile(sdk_output, dtype="<f4").reshape(expected.shape)
+        assert np.isfinite(sdk).all()
+        sdk_mse = float(np.mean((sdk - expected) ** 2))
+        sdk_psnr = float("inf") if sdk_mse == 0 else -10 * math.log10(sdk_mse)
+        assert sdk_psnr >= 40, f"LCM SDK image PSNR {sdk_psnr}"
+    _record_comparison(
+        tmp_path,
+        "sdk-one-step-image",
+        sdk,
+        expected,
+        [
+            {
+                "name": "psnr_below_limit",
+                "actual": int(sdk_psnr < 40),
+                "operator": "==",
+                "expected": 0,
+                "passed": sdk_psnr >= 40,
+            },
+        ],
+    )
     images = []
     for steps in (1, 4, 4):
         output = tmp_path / f"native-{len(images)}.png"
@@ -430,3 +486,27 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ],
     )
     print(f"LCM one-step image PSNR={psnr:.3f}; four-step native output is reproducible")
+
+
+def test_native_clip_tokenizer(case_name, tmp_path):
+    from transformers import CLIPTokenizerFast
+    from families.lcm.model import _tokenizer_bytes
+
+    _, manifest, _ = CASES[case_name]
+    directory = _model_dir(manifest)
+    reference = CLIPTokenizerFast.from_pretrained(directory / "tokenizer")
+    serialized = tmp_path / "clip.json"
+    serialized.write_bytes(_tokenizer_bytes(directory))
+    texts = ["a1b", "a١b", "CAFÉ", "café", "cafe\u0301", "a\u2003b", "a b"]
+    completed = subprocess.run(
+        [str(_native_test_binary("test_lcm_tokenizer")), str(serialized)],
+        input=json.dumps(texts),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == [
+        reference.encode(text, add_special_tokens=False) for text in texts
+    ]
