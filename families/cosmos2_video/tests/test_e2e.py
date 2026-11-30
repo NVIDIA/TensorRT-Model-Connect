@@ -138,6 +138,18 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
+def _checkpoint_identity(manifest: dict, directory: Path) -> dict:
+    # An arbitrary override can establish parity, but cannot establish a Hub revision.
+    override = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    return {
+        "repo_id": manifest["hf_id"],
+        "revision": None if override else manifest["hf_revision"],
+        "directory": str(directory.resolve()),
+        "provenance": "unverified_local_override" if override else "pinned_hub_snapshot",
+        "precision": manifest["precision"],
+    }
+
+
 def _runtime() -> tuple[Path, Path]:
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -299,17 +311,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
-        "checkpoint",
-        {
-            "repo_id": manifest["hf_id"],
-            "revision": manifest["hf_revision"],
-            "precision": manifest["precision"],
-        },
-    )
-    record_evidence(
         "thresholds", {"max_abs_error": case["max_abs_error"], "min_psnr_db": case["min_psnr_db"]}
     )
     directory = _model_dir(manifest)
+    record_evidence("checkpoint", _checkpoint_identity(manifest, directory))
     binary, runtime_root = _runtime()
     build_root = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     bundle = tmp_path / manifest["bundle"]
@@ -434,3 +439,38 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert payload["conditioned_prefix_frames"] == 1
             assert pngs.shape == native.shape
             assert np.max(np.abs(pngs.astype(np.float32) / 255 - native)) <= 1 / 255 + 1e-7
+
+
+def test_native_unigram_tokenizer(case_name, tmp_path):
+    from tokenizers import Tokenizer
+
+    _, manifest, _ = CASES[case_name]
+    directory = _model_dir(manifest)
+    tokenizer_path = directory / "tokenizer" / "tokenizer.json"
+    serialized = json.loads(tokenizer_path.read_text())
+    assert serialized["model"]["byte_fallback"] is False
+    reference = Tokenizer.from_file(str(tokenizer_path))
+    texts = ["\U0010fffd", "\U0010fffd\U0010fffd", "\U0010fffda\U0010fffd", "a normal prompt"]
+    build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--parallel",
+            "2",
+            "--target",
+            "test_cosmos2_video_tokenizer",
+        ],
+        check=True,
+    )
+    completed = subprocess.run(
+        [str(build_dir / "test_cosmos2_video_tokenizer"), str(tokenizer_path)],
+        input=json.dumps(texts),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == [reference.encode(text).ids for text in texts]
