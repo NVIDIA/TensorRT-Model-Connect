@@ -259,11 +259,15 @@ ImageLayout layout_image(Size original, Span<const Size> grids, int tile, int pa
     const auto canvas = result.canvas;
     const bool width_limited =
         int64_t(canvas.width) * original.height < int64_t(canvas.height) * original.width;
+    // Transformers computes the fit with a double scale before taking the
+    // ceiling. A mathematically integral product can round above the integer.
+    const double fit_scale = width_limited ? double(canvas.width) / original.width
+                                           : double(canvas.height) / original.height;
     result.fit = width_limited
-                     ? Size{(original.height * canvas.width + original.width - 1) / original.width,
+                     ? Size{std::min(int(std::ceil(original.height * fit_scale)), canvas.height),
                             canvas.width}
-                     : Size{canvas.height, (original.width * canvas.height + original.height - 1) /
-                                               original.height};
+                     : Size{canvas.height,
+                            std::min(int(std::ceil(original.width * fit_scale)), canvas.width)};
     result.tile_grid = {canvas.height / tile, canvas.width / tile};
     result.unpadded = {result.tile_grid.height * patch_side, result.tile_grid.width * patch_side};
     auto& [height, width] = result.unpadded;
@@ -280,8 +284,15 @@ ImageLayout layout_image(Size original, Span<const Size> grids, int tile, int pa
         throw std::invalid_argument("LLaVA-OneVision image aspect ratio leaves no patch features");
     result.output = result.unpadded;
     const double ratio = std::sqrt(double(height * width) / double(9 * patch_side * patch_side));
-    if (ratio > 1.1)
-        result.output = {int(height / ratio), int(width / ratio)};
+    if (ratio > 1.1) {
+        // Python floor division uses the remainder before rounding the
+        // recovered integer quotient. Direct division can round up first.
+        const auto floor_division = [ratio](int extent) {
+            const double remainder = std::fmod(double(extent), ratio);
+            return int(std::round((extent - remainder) / ratio));
+        };
+        result.output = {floor_division(height), floor_division(width)};
+    }
     return result;
 }
 

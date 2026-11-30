@@ -29,6 +29,17 @@ int main() {
     require(wide.fit == Size{384, 766}, "Wrong ceiling on fit width");
     require(wide.unpadded == Size{27, 54} && wide.tokens() == 2214, "Wrong unpadded feature count");
 
+    const std::array square_canvas{Size{384, 384}};
+    const auto floating_fit =
+        layout_image({170, 272}, {square_canvas.data(), square_canvas.size()}, 384, 27);
+    require(floating_fit.fit == Size{241, 384}, "Wrong floating-point resize ceiling");
+
+    const std::array large_canvas{Size{768, 2304}};
+    const auto capped =
+        layout_image({768, 2134}, {large_canvas.data(), large_canvas.size()}, 384, 27);
+    require(capped.unpadded == Size{54, 150}, "Unexpected AnyRes test feature shape");
+    require(capped.output == Size{48, 134}, "Wrong Python floor division in AnyRes cap");
+
     const auto multi = layout_image({384, 768}, {}, 384, 27);
     require(multi.tiles() == 1 && multi.tokens() == 730, "Wrong multi-image base/newline layout");
     const std::array packed_source{10.F, 20.F, 30.F, 40.F, 1.F, 2.F, 3.F, 4.F, 5.F, 6.F, 7.F, 8.F};

@@ -16,7 +16,7 @@ struct SamplingParams {
 };
 
 // Host token selection: argmax (first maximum) when greedy, otherwise
-// temperature softmax over the top-k tokens, nucleus-filtered, xorshift64 draws.
+// temperature softmax over the top-k tokens, nucleus-filtered, SplitMix64 draws.
 class Sampler {
   public:
     explicit Sampler(const SamplingParams& params);
