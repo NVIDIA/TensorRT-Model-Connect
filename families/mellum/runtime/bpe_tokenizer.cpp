@@ -11,11 +11,14 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <list>
 #include <nlohmann/json.hpp>
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unordered_map>
@@ -829,17 +832,38 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    void encode_bytelevel(const std::string& input, std::vector<int32_t>& result) const {
-        const std::string text =
-            mAddPrefixSpace && !input.empty() && input.front() != ' ' ? " " + input : input;
-        std::vector<std::string> words;
-        if (!mUsePreTokenizer) {
-            words = {text};
-        } else if (mPreTokenizerVariant == pretok::Variant::kBloom) {
-            words = pretok::bloom_pre_tokenize(text);
-        } else {
-            words = pretok::pre_tokenize(text, mPreTokenizerVariant, mPreTokenizerDigitGroup);
+    std::vector<std::string> pre_tokenize_input(const std::string& input) const {
+        std::vector<std::string> chunks;
+        size_t begin = 0, position = 0;
+        while (mIndividualDigits && position < input.size()) {
+            const auto start = position;
+            const auto cp = utf8_to_char32(input, position);
+            if (!pretok::is_digit(cp))
+                continue;
+            if (start > begin)
+                chunks.push_back(input.substr(begin, start - begin));
+            chunks.push_back(input.substr(start, position - start));
+            begin = position;
         }
+        if (begin < input.size())
+            chunks.push_back(input.substr(begin));
+        std::vector<std::string> words;
+        for (auto& text : chunks) {
+            if (mAddPrefixSpace && text.front() != ' ')
+                text.insert(text.begin(), ' ');
+            auto split =
+                !mUsePreTokenizer ? fallback_pre_tokenize(text)
+                : mPreTokenizerVariant == pretok::Variant::kBloom
+                    ? pretok::bloom_pre_tokenize(text)
+                    : pretok::pre_tokenize(text, mPreTokenizerVariant, mPreTokenizerDigitGroup);
+            words.insert(words.end(), std::make_move_iterator(split.begin()),
+                         std::make_move_iterator(split.end()));
+        }
+        return words;
+    }
+
+    void encode_bytelevel(const std::string& input, std::vector<int32_t>& result) const {
+        const auto words = pre_tokenize_input(input);
 
         for (const auto& word : words) {
             auto chars = byte_encode(word);
@@ -1020,56 +1044,46 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── BPE merge algorithm ───
 
-    struct MergeCandidate {
-        int rank;
-        std::string first;
-        std::string second;
-    };
-
-    MergeCandidate find_best_merge(const std::vector<std::string>& tokens) const {
-        MergeCandidate best{INT_MAX, "", ""};
-        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-            auto it =
-                mMergeRank.find(std::make_pair(std::cref(tokens[i]), std::cref(tokens[i + 1])));
-            if (it != mMergeRank.end() && it->second < best.rank) {
-                best = {it->second, tokens[i], tokens[i + 1]};
-            }
-        }
-        return best;
-    }
-
-    static std::vector<std::string> merge_all_pairs(std::vector<std::string> tokens,
-                                                    const std::string& first,
-                                                    const std::string& second) {
-        std::string merged = first + second;
-        std::vector<std::string> result;
-        result.reserve(tokens.size());
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (i + 1 < tokens.size() && tokens[i] == first && tokens[i + 1] == second) {
-                result.push_back(merged);
-                ++i; // skip next
-            } else {
-                result.push_back(std::move(tokens[i]));
-            }
-        }
-        return result;
-    }
-
-    // Optimized: merge ALL occurrences of the best pair per pass.
     std::vector<std::string> apply_merges(std::vector<std::string> tokens) const {
-        if (tokens.size() <= 1)
+        if (tokens.size() < 2)
             return tokens;
-
-        while (true) {
-            auto best = find_best_merge(tokens);
-            if (best.rank == INT_MAX)
-                break;
-            tokens = merge_all_pairs(std::move(tokens), best.first, best.second);
-            if (tokens.size() <= 1)
-                break;
+        using Candidate = std::tuple<int, size_t, size_t>;
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> pending;
+        const auto end = tokens.size();
+        std::vector<size_t> previous(end), next(end);
+        std::vector<bool> live(end, true);
+        auto push = [&](size_t left) {
+            if (left == end || next[left] == end)
+                return;
+            auto found = mMergeRank.find({tokens[left], tokens[next[left]]});
+            if (found != mMergeRank.end())
+                pending.emplace(found->second, left, next[left]);
+        };
+        for (size_t i = 0; i < end; ++i) {
+            previous[i] = i ? i - 1 : end;
+            next[i] = i + 1;
+            push(i);
         }
-
-        return tokens;
+        while (!pending.empty()) {
+            const auto [rank, left, right] = pending.top();
+            pending.pop();
+            if (!live[left] || !live[right] || next[left] != right)
+                continue;
+            const auto found = mMergeRank.find({tokens[left], tokens[right]});
+            if (found == mMergeRank.end() || found->second != rank)
+                continue;
+            tokens[left] += tokens[right];
+            live[right] = false;
+            next[left] = next[right];
+            if (next[left] != end)
+                previous[next[left]] = left;
+            push(previous[left]);
+            push(left);
+        }
+        std::vector<std::string> merged;
+        for (size_t i = 0; i != end; i = next[i])
+            merged.push_back(std::move(tokens[i]));
+        return merged;
     }
 
     // ─── JSON parsing helpers ───
@@ -1140,6 +1154,8 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
+            if (tok.value("rstrip", false))
+                throw std::runtime_error("Mellum added-token rstrip is unsupported");
             std::string content = tok.at("content").get<std::string>();
             int32_t id = token_id(tok.at("id"));
             if (id < 0 || id >= 1048576)
@@ -1219,20 +1235,21 @@ class BpeTokenizer final : public ITokenizer {
 
     // Classify one Split pre-tokenizer from both its pattern and contract.
     static pretok::Variant classify_split(const nlohmann::json& split, int& digit_group_out) {
-        const auto regex = split["pattern"]["Regex"].get<std::string>();
-        if (is_clip_split_regex(regex))
-            return classify_clip_split(split);
-        if (is_qwen3_split_regex(regex)) {
-            digit_group_out = parse_digit_group(regex);
-            return pretok::Variant::kQwen3;
+        if (split.value("behavior", "") != "Isolated" || split.value("invert", false))
+            throw std::runtime_error("Unsupported Mellum Split behavior/invert contract");
+        const auto regex = split.at("pattern").at("Regex").get<std::string>();
+        const std::string prefix = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|)";
+        const std::string suffix = R"(| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+        for (const auto& digits : {std::string(R"(\p{N})"), std::string(R"(\p{N}{1,3})")}) {
+            if (regex == prefix + digits + suffix) {
+                digit_group_out = digits == R"(\p{N})" ? 1 : 3;
+                return pretok::Variant::kQwen3;
+            }
         }
-        if (is_bloom_split_regex(regex)) {
-            return pretok::Variant::kBloom;
-        }
-        if (regex.find("\\s?[A-Za-z") != std::string::npos) {
-            return pretok::Variant::kDeepSeek;
-        }
-        return pretok::Variant::kGpt2;
+        if (regex ==
+            R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)")
+            return pretok::Variant::kGpt2;
+        throw std::runtime_error("Unsupported Mellum Split regex");
     }
 
     // Detect variant from the Split inside a Sequence pre_tokenizer.
@@ -1272,9 +1289,25 @@ class BpeTokenizer final : public ITokenizer {
             mAddPrefixSpace = pt.value("add_prefix_space", true);
             mPreTokenizerVariant = pretok::Variant::kGpt2;
         } else if (pt_type == "Sequence") {
-            int digit_group = 0;
-            mPreTokenizerVariant = detect_split_variant(pt, digit_group);
-            mPreTokenizerDigitGroup = digit_group;
+            const auto& children = pt.at("pretokenizers");
+            if (children.size() == 1 && children.at(0).value("type", "") == "ByteLevel") {
+                detect_pre_tokenizer(nlohmann::json{{"pre_tokenizer", children.at(0)}});
+                return;
+            }
+            if (children.size() != 2 || children.at(1).value("type", "") != "ByteLevel")
+                throw std::runtime_error("Unsupported Mellum pre-tokenizer sequence");
+            const auto& bytelevel = children.at(1);
+            const auto& first = children.at(0);
+            if (first.value("type", "") == "Digits" && first.value("individual_digits", false)) {
+                mIndividualDigits = true;
+                mUsePreTokenizer = bytelevel.value("use_regex", true);
+                mAddPrefixSpace = bytelevel.value("add_prefix_space", true);
+            } else if (first.value("type", "") == "Split" && !bytelevel.value("use_regex", true) &&
+                       !bytelevel.value("add_prefix_space", true)) {
+                mPreTokenizerVariant = classify_split(first, mPreTokenizerDigitGroup);
+            } else {
+                throw std::runtime_error("Unsupported Mellum pre-tokenizer sequence settings");
+            }
         } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
             // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
             // pre-tokenizer with spaces already normalized to U+2581.
@@ -1541,6 +1574,7 @@ class BpeTokenizer final : public ITokenizer {
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;
     bool mAddPrefixSpace = false;
+    bool mIndividualDigits = false;
     bool mIsMetaspace = false; // Set by detect_pre_tokenizer.
     bool mIsSentencePiece = false;
     bool mSentencePiecePrependAlways =

@@ -16,7 +16,8 @@ int main() {
             throw std::runtime_error("Arabic punctuation and numbers must not be letters");
         for (const std::string input : {std::string("\xe2", 1), std::string("\xf0\x9f", 2)}) {
             const char* cursor = input.data();
-            if (trtmc::mellum_detail::read_utf8(cursor, cursor + input.size()) != 0xfffd)
+            if (trtmc::mellum_detail::read_utf8(cursor, cursor + input.size()) != 0xfffd ||
+                cursor != input.data() + 1)
                 throw std::runtime_error("Truncated UTF-8 must reach replacement handling");
         }
         const std::string boundaries =
