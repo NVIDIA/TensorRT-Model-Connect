@@ -619,9 +619,6 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> result;
-        if (text.empty())
-            return result;
-
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
                 result.push_back(bos_id);
@@ -644,6 +641,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
+        if (mDecoderType == DecoderType::kSequence)
+            return decode_sequence(ids);
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
@@ -651,7 +650,7 @@ class BpeTokenizer final : public ITokenizer {
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);
         case DecoderType::kSequence:
-            return decode_sequence(joined);
+            return decode_sequence(ids);
         }
         return byte_decode(joined);
     }
@@ -903,21 +902,35 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
+    std::string decode_sequence(const std::vector<int32_t>& ids) const {
+        std::string text, bytes;
+        auto flush_bytes = [&] {
+            if (valid_utf8(bytes)) {
+                text += bytes;
+            } else {
+                // ByteFallback replaces the whole invalid run, once per byte token.
+                for (size_t i = 0; i < bytes.size(); ++i)
+                    text += "\xef\xbf\xbd";
+            }
+            bytes.clear();
+        };
+        for (const auto id : ids) {
+            if (mSpecialIds.count(id) || id < 0 || static_cast<size_t>(id) >= mVocab.size())
+                continue;
+            std::string piece = mVocab[id];
+            for (const auto& replacement : mSeqDecoderReplaces)
+                piece = string_replace_all(piece, replacement.pattern, replacement.content);
+            const int value = piece.size() == 6 ? try_parse_byte_token(piece, 0) : -1;
+            if (mSeqDecoderByteFallback && value >= 0) {
+                bytes.push_back(static_cast<char>(value));
+            } else {
+                flush_bytes();
+                text += piece;
+            }
         }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
-        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
+        flush_bytes();
+        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ')
             text.erase(0, 1);
-        }
         return text;
     }
 
@@ -964,21 +977,30 @@ class BpeTokenizer final : public ITokenizer {
         return (h << 4) | l;
     }
 
-    static std::string apply_byte_fallback(const std::string& text) {
-        std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            int byte_val = try_parse_byte_token(text, pos);
-            if (byte_val >= 0) {
-                result.push_back(static_cast<char>(byte_val));
-                pos += 6;
-            } else {
-                result.push_back(text[pos]);
-                ++pos;
+    static bool valid_utf8(const std::string& bytes) {
+        size_t position = 0;
+        while (position < bytes.size()) {
+            const auto first = static_cast<unsigned char>(bytes[position]);
+            const size_t count = first < 0x80                     ? 1
+                                 : first >= 0xc2 && first <= 0xdf ? 2
+                                 : first >= 0xe0 && first <= 0xef ? 3
+                                 : first >= 0xf0 && first <= 0xf4 ? 4
+                                                                  : 0;
+            if (!count || count > bytes.size() - position)
+                return false;
+            uint32_t cp = first & (count == 1 ? 0x7f : (1U << (7 - count)) - 1);
+            for (size_t i = 1; i < count; ++i) {
+                const auto byte = static_cast<unsigned char>(bytes[position + i]);
+                if ((byte & 0xc0) != 0x80)
+                    return false;
+                cp = (cp << 6) | (byte & 0x3f);
             }
+            if ((count == 2 && cp < 0x80) || (count == 3 && cp < 0x800) ||
+                (count == 4 && cp < 0x10000) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+                return false;
+            position += count;
         }
-        return result;
+        return true;
     }
 
     // ─── Byte-level encoding ───
@@ -1250,8 +1272,10 @@ class BpeTokenizer final : public ITokenizer {
         mUsePreTokenizer = true;
         mPreTokenizerVariant = pretok::Variant::kGemma;
 
-        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
+        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null()) {
+            mUsePreTokenizer = false;
             return;
+        }
         auto& pt = j["pre_tokenizer"];
         std::string pt_type = pt.value("type", "");
 

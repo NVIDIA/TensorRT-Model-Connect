@@ -47,7 +47,9 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
              std::unique_ptr<ITokenizer> tokenizer, nlohmann::json cfg)
         : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
           tokenizer_(std::move(tokenizer)), cfg_(std::move(cfg)),
-          fields_{{"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{int64_t{16}},
+          fields_{{"max_new_tokens", internal::ConfigKind::I64,
+                   internal::ConfigValue{
+                       std::min<int64_t>(16, cfg_.at("sequence_length").get<int64_t>() - 1)},
                    "Maximum decoder tokens, independent of encoder input length"},
                   {"do_sample", internal::ConfigKind::Bool, internal::ConfigValue{false},
                    "Greedy decoding only"}} {}

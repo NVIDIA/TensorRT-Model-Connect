@@ -99,7 +99,10 @@ class Graph:
             allowed &= (
                 (distance < self.cfg["sliding_window"])
                 if causal
-                else (abs(distance) < self.cfg["sliding_window"])
+                else (
+                    (distance < (self.cfg["sliding_window"] + 1) // 2)
+                    & (-distance < self.cfg["sliding_window"] // 2 + 1)
+                )
             )
         return self.binary(self.constant(np.where(allowed, 0, -1e9).reshape(1, 1, n, n)), padding)
 

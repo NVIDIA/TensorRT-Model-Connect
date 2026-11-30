@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "families/t5gemma2/runtime/tokenizer.h"
+#include "families/t5gemma2/runtime/plugin.cpp"
 
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -16,6 +16,37 @@ int main() {
             throw std::runtime_error("Encoder BOS or ranked BPE merge mismatch");
         if (tokenizer->decode({2, 5, 1}) != "ab")
             throw std::runtime_error("Decoder special tokens were not filtered");
+        if (tokenizer->encode("") != std::vector<int32_t>{2})
+            throw std::runtime_error("Empty input must retain the BOS template");
+        auto bare = trtmc::CreateBpeTokenizer(raw.data(), raw.size(), false);
+        if (!bare->encode("").empty())
+            throw std::runtime_error("Empty input without special tokens must stay empty");
+        auto merge_config = nlohmann::json::parse(raw);
+        merge_config["model"]["vocab"]["!"] = 6;
+        merge_config["model"]["vocab"]["a!"] = 7;
+        merge_config["model"]["merges"].push_back({"a", "!"});
+        merge_config["pre_tokenizer"] = nullptr;
+        auto serialized = merge_config.dump();
+        auto unsplit = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (unsplit->encode("a!") != std::vector<int32_t>{7})
+            throw std::runtime_error("An absent pre-tokenizer must permit cross-boundary merges");
+
+        const auto byte_config = nlohmann::json::parse(
+            R"json({"model":{"vocab":{"<0x":0,"41>":1,"<0x41>":2,"<0xC3>":3,"<0xA9>":4,"<0xE2>":5,"<0x82>":6},"merges":[]},"decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}})json");
+        serialized = byte_config.dump();
+        auto bytes = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (bytes->decode({0, 1}) != "<0x41>" || bytes->decode({2}) != "A")
+            throw std::runtime_error("ByteFallback must preserve original token boundaries");
+        if (bytes->decode({3, 4}) != "é" || bytes->decode({3}) != "\xef\xbf\xbd" ||
+            bytes->decode({5, 6}) != "\xef\xbf\xbd\xef\xbf\xbd")
+            throw std::runtime_error("ByteFallback UTF-8 replacement must match the reference");
+        // JSON serialization must succeed even if generation stops mid-character.
+        (void)nlohmann::json{{"text", bytes->decode({5, 6})}}.dump();
+        trtmc::t5gemma2::Pipeline short_profile(nullptr, nullptr, nullptr,
+                                                {{"sequence_length", 2}});
+        const auto fields = short_profile.task_bindings().at(0).fields;
+        if (*trtmc::internal::config_get<int64_t>({}, fields, "max_new_tokens") != 1)
+            throw std::runtime_error("Omitted generation must fit the shortest valid profile");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

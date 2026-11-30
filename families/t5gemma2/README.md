@@ -8,7 +8,10 @@ query/key normalization, gated GELU, and four normalization sites per block
 are preserved.
 
 The initial profile supports one FP32 text request, greedy decoding, and
-independent encoder and decoder bounds of 2–512 tokens (default 64).
+one shared `max_sequence_length` of 2–512 tokens (default 64) for both engines.
+The encoder accepts up to that many input IDs. The decoder reserves one slot
+for its starting BOS token, so a length-64 bundle accepts at most 63 generated
+tokens. An omitted generation budget is the smaller of 16 and that decoder limit.
 The `text_continuation` request supplies encoder input; returned token IDs
 contain decoder output without its starting BOS token. Image inputs,
 sampling, quantization, dynamic KV caching, and parallel execution are
