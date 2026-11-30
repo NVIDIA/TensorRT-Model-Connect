@@ -18,6 +18,17 @@ int main() {
                                                   "max_output_tokens") != 128)
             throw std::runtime_error("Explicit budgets must reach the range validator unchanged");
 
+        const std::vector<trtmc::TensorInfo> declared{{"input_ids", {64}, trtmc::DType::kInt32}};
+        trtmc::moonshine_streaming::require_inputs(declared, declared);
+        bool mismatched = false;
+        try {
+            trtmc::moonshine_streaming::require_inputs({{"input_ids", {256}, trtmc::DType::kInt32}},
+                                                       declared);
+        } catch (const std::runtime_error& error) {
+            mismatched = std::string(error.what()).find("profile mismatch") != std::string::npos;
+        }
+        if (!mismatched)
+            throw std::runtime_error("Mismatched plan shape was accepted");
         nlohmann::json json = {
             {"model", {{"vocab", {{"word", 0}}}}},
             {"added_tokens", {{{"content", "</s>"}, {"id", 1}, {"special", true}}}},

@@ -53,6 +53,19 @@ const Tensor& output(const TensorMap& outputs, const char* name, std::size_t cou
     return found->second;
 }
 
+void require_inputs(const std::vector<TensorInfo>& actual,
+                    const std::vector<TensorInfo>& expected) {
+    if (actual.size() != expected.size())
+        throw std::runtime_error("Moonshine plan input profile mismatch");
+    for (const auto& field : expected) {
+        const auto found =
+            std::find_if(actual.begin(), actual.end(),
+                         [&](const TensorInfo& candidate) { return candidate.name == field.name; });
+        if (found == actual.end() || found->shape != field.shape || found->dtype != field.dtype)
+            throw std::runtime_error("Moonshine plan input profile mismatch: " + field.name);
+    }
+}
+
 class Pipeline final : public internal::IModel, public internal::ISpeechTranscription {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
@@ -176,6 +189,17 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto raw_tokenizer = moonshine_streaming::section(context.reader, "tokenizer.json");
     auto tokenizer =
         CreateBpeTokenizer(raw_tokenizer.data(), raw_tokenizer.size(), false, vocab, true);
-    return new moonshine_streaming::Pipeline(load("encoder.plan"), load("decoder.plan"),
+    auto encoder = load("encoder.plan");
+    auto decoder = load("decoder.plan");
+    moonshine_streaming::require_inputs(encoder->input_info(),
+                                        {{"input_values", {samples}, DType::kFloat32},
+                                         {"frame_mask", {samples / frame}, DType::kFloat32}});
+    moonshine_streaming::require_inputs(decoder->input_info(),
+                                        {{"input_ids", {length}, DType::kInt32},
+                                         {"attention_mask", {length}, DType::kInt32},
+                                         {"encoder_hidden", {frames, width}, DType::kFloat32},
+                                         {"encoder_mask", {frames}, DType::kFloat32},
+                                         {"last_index", {1}, DType::kInt32}});
+    return new moonshine_streaming::Pipeline(std::move(encoder), std::move(decoder),
                                              std::move(tokenizer), cfg);
 }
