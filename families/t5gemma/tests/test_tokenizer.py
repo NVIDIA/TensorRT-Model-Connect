@@ -96,3 +96,54 @@ def test_native_tokenizer_rejects_malformed_ids(token_json, tmp_path, bad_id):
 
     assert result.returncode != 0
     assert "Invalid T5Gemma vocabulary ID" in result.stderr
+
+
+def _duplicate_merges(token_json):
+    model = token_json["model"]
+    model["vocab"]["aa"] = len(model["vocab"])
+    model["merges"] = [["a", "a"], ["a", "a"]]
+
+
+def test_duplicate_merges_fail_builder_validation(token_json, tmp_path):
+    _duplicate_merges(token_json)
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(token_json), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Duplicate T5Gemma BPE merge"):
+        checked_tokenizer_bytes(path, len(token_json["model"]["vocab"]))
+
+
+@pytest.mark.trt
+@pytest.mark.parametrize(
+    ("invalid_data", "message"),
+    [("added_id", "Invalid T5Gemma vocabulary ID"), ("merge", "Duplicate T5Gemma BPE merge")],
+)
+def test_native_rejects_invalid_added_ids_and_merges(token_json, tmp_path, invalid_data, message):
+    if invalid_data == "merge":
+        _duplicate_merges(token_json)
+    else:
+        token_json["added_tokens"] = [
+            {
+                "id": 0.0,
+                "content": "a",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            }
+        ]
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(token_json), encoding="utf-8")
+    binary = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve() / "test_t5gemma_tokenizer"
+
+    result = subprocess.run(
+        [str(binary), str(path), str(len(token_json["model"]["vocab"]))],
+        input='["a"]',
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode != 0
+    assert message in result.stderr

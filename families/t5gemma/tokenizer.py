@@ -72,12 +72,27 @@ def _validate_model(data, vocab_size):
     for byte in range(256):
         if f"<0x{byte:02X}>" not in vocab and (byte >= 128 or chr(byte) not in vocab):
             raise ValueError("Incomplete T5Gemma byte-fallback vocabulary")
-    merges = model.get("merges")
-    if not isinstance(merges, list) or any(
-        not isinstance(pair, list) or len(pair) != 2 for pair in merges
-    ):
-        raise ValueError("T5Gemma BPE merges must be token pairs")
+    _validate_merges(model.get("merges"), vocab)
     return vocab
+
+
+def _validate_merges(merges, vocab):
+    if not isinstance(merges, list):
+        raise ValueError("T5Gemma BPE merges must be token pairs")
+    seen = set()
+    for pair in merges:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(isinstance(part, str) for part in pair)
+        ):
+            raise ValueError("T5Gemma BPE merges must be token pairs")
+        left, right = pair
+        if left not in vocab or right not in vocab or left + right not in vocab:
+            raise ValueError("T5Gemma BPE merge refers to an unknown token")
+        if (left, right) in seen:
+            raise ValueError("Duplicate T5Gemma BPE merge")
+        seen.add((left, right))
 
 
 def _validate_added(data, vocab):

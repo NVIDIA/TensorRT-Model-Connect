@@ -5,7 +5,11 @@
 
 from dataclasses import dataclass
 import json
-import math
+import numpy as np
+
+
+_FP32_MIN = float(np.finfo(np.float32).tiny)
+_FP32_MAX = float(np.finfo(np.float32).max)
 
 
 @dataclass(frozen=True)
@@ -50,8 +54,8 @@ def _positive_number(config, name, *, optional=False, default=None):
     value = config.get(name, default)
     if optional and value is None:
         return None
-    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be finite and positive")
+    if type(value) not in (float, int) or not _FP32_MIN <= value <= _FP32_MAX:
+        raise ValueError(f"{name} must be a positive normal FP32 number")
     return float(value)
 
 
@@ -80,6 +84,9 @@ def _module(config, sequence_length, *, decoder):
         raise ValueError("num_key_value_heads must divide num_attention_heads")
     if head_dim % 2:
         raise ValueError("head_dim must be even for rotary embeddings")
+    window = _positive_int(config, "sliding_window")
+    if window >= 2**31:
+        raise ValueError("sliding_window exceeds the INT32 mask range")
     return ModuleConfig(
         hidden=_positive_int(config, "hidden_size"),
         ffn=_positive_int(config, "intermediate_size"),
@@ -88,7 +95,7 @@ def _module(config, sequence_length, *, decoder):
         kv_heads=kv_heads,
         head_dim=head_dim,
         layers=tuple(layers),
-        window=_positive_int(config, "sliding_window"),
+        window=window,
         epsilon=_positive_number(config, "rms_norm_eps"),
         theta=_positive_number(config, "rope_theta"),
         scale=_positive_number(config, "query_pre_attn_scalar") ** -0.5,

@@ -178,10 +178,14 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
     }
     merges_.reserve(model.at("merges").size());
     for (const auto& pair : model.at("merges")) {
+        if (!pair.is_array() || pair.size() != 2)
+            throw std::invalid_argument("T5Gemma BPE merges must be token pairs");
         const auto left = pair.at(0).get<std::string>();
         const auto right = pair.at(1).get<std::string>();
-        merges_.emplace(merge_key(vocab_.at(left), vocab_.at(right)),
-                        Merge{merges_.size(), vocab_.at(left + right)});
+        const auto inserted = merges_.emplace(merge_key(vocab_.at(left), vocab_.at(right)),
+                                              Merge{merges_.size(), vocab_.at(left + right)});
+        if (!inserted.second)
+            throw std::invalid_argument("Duplicate T5Gemma BPE merge");
     }
 }
 

@@ -72,6 +72,9 @@ def test_separate_embeddings_and_compact_cross_projection(module_config):
         ("layer_types", ["linear_attention", "full_attention"]),
         ("rope_scaling", {"rope_type": "linear", "factor": 2}),
         ("rms_norm_eps", float("nan")),
+        ("rms_norm_eps", 1e-60),
+        ("attn_logit_softcapping", 1e40),
+        ("sliding_window", 2**32),
     ],
 )
 def test_reject_unsupported_module_geometry(module_config, field, value):
