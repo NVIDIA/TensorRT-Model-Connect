@@ -269,6 +269,8 @@ def build(request, writer):
             or config["vocab_size"] != 262144
         ):
             raise NotImplementedError("Unsupported T5Gemma 2 attention or vocabulary geometry")
+    if cfg["vocab_size"] != enc["vocab_size"] or cfg["vocab_size"] != dec["vocab_size"]:
+        raise ValueError("T5Gemma 2 outer, encoder and decoder vocabularies must agree")
     if enc["hidden_size"] != dec["hidden_size"]:
         raise NotImplementedError(
             "T5Gemma 2 merged attention requires matching encoder and decoder widths"
@@ -288,6 +290,12 @@ def build(request, writer):
                 )
             )
         }
+    # The encoder embedding is tied into both decoder lookup and the logits head.
+    if weights["model.encoder.embed_tokens.weight"].shape != (
+        enc["vocab_size"],
+        enc["hidden_size"],
+    ):
+        raise ValueError("T5Gemma 2 embedding table must match the declared vocabulary and width")
     writer.set_header(family="t5gemma2", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", Graph(weights, enc, length, request.verbose).build())
     writer.add_bytes(

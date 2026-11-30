@@ -836,7 +836,9 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_bytelevel(const std::string& input, std::vector<int32_t>& result) const {
+        const std::string text =
+            mAddPrefixSpace && !input.empty() && input.front() != ' ' ? " " + input : input;
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
             words = fallback_pre_tokenize(text);
@@ -847,7 +849,18 @@ class BpeTokenizer final : public ITokenizer {
         }
 
         for (const auto& word : words) {
-            auto chars = byte_encode(word);
+            std::vector<std::string> chars;
+            if (mByteLevelEncoding) {
+                chars = byte_encode(word);
+            } else {
+                const char* cursor = word.data();
+                const char* end = cursor + word.size();
+                while (cursor < end) {
+                    const char* start = cursor;
+                    read_utf8(cursor, end);
+                    chars.emplace_back(start, cursor);
+                }
+            }
             if (!chars.empty() && !mEndOfWordSuffix.empty()) {
                 chars.back() += mEndOfWordSuffix;
             }
@@ -1015,6 +1028,34 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
+    static std::string utf8_replace(const std::string& bytes) {
+        std::string text;
+        for (size_t i = 0; i < bytes.size();) {
+            const auto first = static_cast<unsigned char>(bytes[i]);
+            const size_t count = first < 0x80                     ? 1
+                                 : first >= 0xC2 && first <= 0xDF ? 2
+                                 : first >= 0xE0 && first <= 0xEF ? 3
+                                 : first >= 0xF0 && first <= 0xF4 ? 4
+                                                                  : 0;
+            size_t consumed = 1;
+            while (count && consumed < count && consumed < bytes.size() - i) {
+                const auto next = static_cast<unsigned char>(bytes[i + consumed]);
+                if (next < 0x80 || next > 0xBF ||
+                    (consumed == 1 &&
+                     ((first == 0xE0 && next < 0xA0) || (first == 0xED && next >= 0xA0) ||
+                      (first == 0xF0 && next < 0x90) || (first == 0xF4 && next >= 0x90))))
+                    break;
+                ++consumed;
+            }
+            if (count && consumed == count)
+                text.append(bytes, i, count);
+            else
+                text += "\xef\xbf\xbd";
+            i += consumed;
+        }
+        return text;
+    }
+
     static std::string byte_decode(const std::string& text) {
         const auto& tables = byte_tables();
         std::string result;
@@ -1031,7 +1072,7 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        return utf8_replace(result);
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1154,8 +1195,8 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            std::string content = tok.at("content").get<std::string>();
+            int32_t id = tok.at("id").get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
@@ -1281,6 +1322,8 @@ class BpeTokenizer final : public ITokenizer {
 
         if (pt_type == "ByteLevel") {
             mUsePreTokenizer = pt.value("use_regex", true);
+            mByteLevelEncoding = true;
+            mAddPrefixSpace = pt.value("add_prefix_space", true);
             mPreTokenizerVariant = pretok::Variant::kGemma;
         } else if (pt_type == "Sequence") {
             int digit_group = 0;
@@ -1322,7 +1365,9 @@ class BpeTokenizer final : public ITokenizer {
         // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
         // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
         static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        mIsSentencePiece = mSentencePiecePrependAlways ||
+                           (j.contains("normalizer") && !j.at("normalizer").is_null() &&
+                            mTokenToId.count(spiece_marker) > 0);
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
@@ -1550,6 +1595,8 @@ class BpeTokenizer final : public ITokenizer {
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;
+    bool mByteLevelEncoding = false;
+    bool mAddPrefixSpace = false;
     bool mIsMetaspace = false; // Set by detect_pre_tokenizer.
     bool mIsSentencePiece = false;
     bool mSentencePiecePrependAlways =

@@ -222,7 +222,7 @@ def _run_json(
         )
         assert completed.returncode == 0, completed.stderr + completed.stdout
         payloads = []
-        for line in completed.stdout.splitlines():
+        for line in completed.stdout.split("\n"):
             start = line.find("{")
             if start >= 0:
                 try:
@@ -234,7 +234,7 @@ def _run_json(
         return payloads[0]
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
+def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
     import torch
     from transformers import AutoTokenizer, T5Gemma2ForConditionalGeneration
 
@@ -249,7 +249,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    precision = torch.get_float32_matmul_precision()
+    request.addfinalizer(lambda: torch.set_float32_matmul_precision(precision))
+    torch.set_float32_matmul_precision("highest")
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     with evidence_stage("reference"):
         tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)

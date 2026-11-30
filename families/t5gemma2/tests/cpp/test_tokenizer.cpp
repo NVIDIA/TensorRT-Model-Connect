@@ -31,11 +31,35 @@ int main() {
         if (unsplit->encode("a!") != std::vector<int32_t>{7})
             throw std::runtime_error("An absent pre-tokenizer must permit cross-boundary merges");
 
-        merge_config["pre_tokenizer"] = {{"type", "ByteLevel"}, {"use_regex", false}};
+        merge_config["pre_tokenizer"] = {
+            {"type", "ByteLevel"}, {"use_regex", false}, {"add_prefix_space", false}};
         serialized = merge_config.dump();
         unsplit = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
         if (unsplit->encode("a!") != std::vector<int32_t>{7})
             throw std::runtime_error("ByteLevel use_regex=false must permit cross-boundary merges");
+
+        auto unicode_config = nlohmann::json::parse(
+            R"({"model":{"vocab":{"▁":0,"é":1,"a":2,"!":3,"a!":4,"Ġ":5,"Ġa":6},"merges":[["a","!"],["Ġ","a"]]},"pre_tokenizer":null,"normalizer":null})");
+        serialized = unicode_config.dump();
+        auto unicode = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (unicode->encode("é") != std::vector<int32_t>{1} ||
+            unicode->encode("a!") != std::vector<int32_t>{4})
+            throw std::runtime_error(
+                "Bare BPE must preserve Unicode without SentencePiece or byte mapping");
+        unicode_config["pre_tokenizer"] = {
+            {"type", "ByteLevel"}, {"use_regex", false}, {"add_prefix_space", true}};
+        serialized = unicode_config.dump();
+        auto prefixed = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (prefixed->encode("a") != std::vector<int32_t>{6} ||
+            prefixed->encode(" a") != std::vector<int32_t>{6})
+            throw std::runtime_error(
+                "ByteLevel prefix spaces must apply once without regex splitting");
+        const std::string truncated =
+            R"({"model":{"vocab":{"Ã":0,"©":1},"merges":[]},"decoder":{"type":"ByteLevel"}})";
+        auto bytelevel = trtmc::CreateBpeTokenizer(truncated.data(), truncated.size(), false);
+        if (bytelevel->decode({0}) != "\xef\xbf\xbd" || bytelevel->decode({0, 1}) != "é")
+            throw std::runtime_error(
+                "ByteLevel must replace incomplete UTF-8 after joining tokens");
 
         const auto byte_config = nlohmann::json::parse(
             R"json({"model":{"vocab":{"<0x":0,"41>":1,"<0x41>":2,"<0xC3>":3,"<0xA9>":4,"<0xE2>":5,"<0x82>":6},"merges":[]},"decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}})json");
