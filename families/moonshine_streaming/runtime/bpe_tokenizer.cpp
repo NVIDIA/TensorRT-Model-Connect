@@ -649,6 +649,37 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
+        const auto raw = decode_tokens(ids);
+        std::string text;
+        for (std::size_t i = 0; i < raw.size();) {
+            const auto first = static_cast<unsigned char>(raw[i]);
+            const std::size_t count = first < 0x80                     ? 1
+                                      : first >= 0xC2 && first <= 0xDF ? 2
+                                      : first >= 0xE0 && first <= 0xEF ? 3
+                                      : first >= 0xF0 && first <= 0xF4 ? 4
+                                                                       : 0;
+            bool valid = count && count <= raw.size() - i;
+            for (std::size_t j = 1; valid && j < count; ++j) {
+                const auto byte = static_cast<unsigned char>(raw[i + j]);
+                valid = byte >= 0x80 && byte <= 0xBF;
+            }
+            if (valid && count > 2) {
+                const auto second = static_cast<unsigned char>(raw[i + 1]);
+                valid = !(first == 0xE0 && second < 0xA0) && !(first == 0xED && second >= 0xA0) &&
+                        !(first == 0xF0 && second < 0x90) && !(first == 0xF4 && second >= 0x90);
+            }
+            if (valid) {
+                text.append(raw, i, count);
+                i += count;
+            } else {
+                text += "\xEF\xBF\xBD";
+                ++i;
+            }
+        }
+        return text;
+    }
+
+    std::string decode_tokens(const std::vector<int32_t>& ids) const {
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
@@ -1109,19 +1140,34 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
-    void parse_vocab(const nlohmann::json& j) {
-        auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
-        if (vocab_size == 0 || vocab_size > mMaxVocabSize)
-            throw std::runtime_error("Moonshine tokenizer vocabulary exceeds the model limit");
-        mVocab.resize(vocab_size);
+    int32_t token_id(const nlohmann::json& value) const {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned()
+                 ? value.get<uint64_t>() >= mMaxVocabSize
+                 : value.get<int64_t>() < 0 ||
+                       static_cast<uint64_t>(value.get<int64_t>()) >= mMaxVocabSize))
+            throw std::runtime_error(
+                "Moonshine token ID exceeds the model vocabulary or is not an integer");
+        return value.get<int32_t>();
+    }
 
-        for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+    void parse_vocab(const nlohmann::json& j) {
+        const auto& vocab = j.at("model").at("vocab");
+        if (!vocab.is_object() || vocab.empty() || vocab.size() > mMaxVocabSize)
+            throw std::runtime_error("Moonshine tokenizer vocabulary exceeds the model limit");
+        std::size_t size = 0;
+        std::unordered_set<int32_t> seen;
+        for (const auto& item : vocab.items()) {
+            const auto id = token_id(item.value());
+            if (!seen.insert(id).second)
+                throw std::runtime_error("Moonshine vocabulary has duplicate token IDs");
+            size = std::max(size, static_cast<std::size_t>(id) + 1);
+        }
+        mVocab.resize(size);
+        for (const auto& item : vocab.items()) {
+            const auto id = token_id(item.value());
+            mVocab[id] = item.key();
+            mTokenToId[item.key()] = id;
         }
     }
 
@@ -1162,7 +1208,7 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok.at("content").get<std::string>();
-            int32_t id = tok.at("id").get<int32_t>();
+            int32_t id = token_id(tok.at("id"));
             if (id < 0 || static_cast<std::size_t>(id) >= mMaxVocabSize)
                 throw std::runtime_error("Moonshine added token exceeds the model vocabulary");
 

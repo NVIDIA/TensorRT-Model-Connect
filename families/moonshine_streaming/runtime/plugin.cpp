@@ -15,6 +15,23 @@
 
 namespace trtmc::moonshine_streaming {
 namespace {
+int32_t runtime_integer(const nlohmann::json& cfg, const char* key) {
+    const auto& value = cfg.at(key);
+    if (!value.is_number_integer() ||
+        (value.is_number_unsigned() ? value.get<uint64_t>() > INT32_MAX
+                                    : value.get<int64_t>() < 0 || value.get<int64_t>() > INT32_MAX))
+        throw std::runtime_error(std::string("Invalid Moonshine integer: ") + key);
+    return value.get<int32_t>();
+}
+int32_t decoder_length(const nlohmann::json& cfg) {
+    const auto length = runtime_integer(cfg, "decoder_length");
+    if (length < 2)
+        throw std::runtime_error("Invalid Moonshine decoder length");
+    return length;
+}
+int64_t frame_count(int32_t samples, int32_t frame) {
+    return (static_cast<int64_t>(samples) / frame + 3) / 4;
+}
 std::vector<char> section(const BundleReader& reader, const char* name) {
     const auto* found = reader.find_section(name);
     if (!found || found->length == 0)
@@ -43,8 +60,7 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
         : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
           tokenizer_(std::move(tokenizer)), cfg_(std::move(cfg)),
           fields_{{"max_output_tokens", internal::ConfigKind::I64,
-                   internal::ConfigValue{
-                       std::min<int64_t>(128, cfg_.at("decoder_length").get<int64_t>() - 1)},
+                   internal::ConfigValue{std::min<int64_t>(128, decoder_length(cfg_) - 1)},
                    "Maximum generated tokens; greedy decoding"}} {}
     const char* task() const noexcept override { return "speech_transcription"; }
     std::vector<internal::TaskInstance> task_bindings() override {
@@ -56,7 +72,7 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
         const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
         internal::validate_config(fields, config);
         const auto max_new = *internal::config_get<int64_t>(config, fields, "max_output_tokens");
-        const int32_t length = cfg_.at("decoder_length"), vocab = cfg_.at("vocab_size");
+        const int32_t length = decoder_length(cfg_), vocab = cfg_.at("vocab_size");
         const int32_t samples = cfg_.at("max_samples"), frame = cfg_.at("frame_length");
         const int32_t frames = cfg_.at("encoded_frames"), width = cfg_.at("source_width");
         const auto& audio = request.audio;
@@ -136,15 +152,19 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
             "Moonshine requires speech transcription without an external KV cache");
     const auto raw = moonshine_streaming::section(context.reader, "runtime.json");
     const auto cfg = nlohmann::json::parse(raw.begin(), raw.end());
-    const int32_t length = cfg.at("decoder_length"), width = cfg.at("source_width");
-    const int32_t vocab = cfg.at("vocab_size"), samples = cfg.at("max_samples"),
-                  frame = cfg.at("frame_length");
-    const int32_t frames = cfg.at("encoded_frames"), bos = cfg.at("bos_id"), eos = cfg.at("eos_id"),
-                  pad = cfg.at("pad_id");
+    const int32_t length = moonshine_streaming::decoder_length(cfg),
+                  width = moonshine_streaming::runtime_integer(cfg, "source_width");
+    const int32_t vocab = moonshine_streaming::runtime_integer(cfg, "vocab_size"),
+                  samples = moonshine_streaming::runtime_integer(cfg, "max_samples"),
+                  frame = moonshine_streaming::runtime_integer(cfg, "frame_length");
+    const int32_t frames = moonshine_streaming::runtime_integer(cfg, "encoded_frames"),
+                  bos = moonshine_streaming::runtime_integer(cfg, "bos_id"),
+                  eos = moonshine_streaming::runtime_integer(cfg, "eos_id"),
+                  pad = moonshine_streaming::runtime_integer(cfg, "pad_id");
     if (length < 2 || width <= 0 || vocab <= 0 || vocab > 1048576 || samples <= 0 || frame <= 0 ||
-        samples % frame || frames != (samples / frame + 3) / 4 || bos < 0 || bos >= vocab ||
-        eos < 0 || eos >= vocab || pad < 0 || pad >= vocab || cfg.at("sample_rate") != 16000 ||
-        cfg.at("source_language") != "en")
+        samples % frame || frames != moonshine_streaming::frame_count(samples, frame) || bos < 0 ||
+        bos >= vocab || eos < 0 || eos >= vocab || pad < 0 || pad >= vocab ||
+        cfg.at("sample_rate") != 16000 || cfg.at("source_language") != "en")
         throw std::runtime_error("Invalid Moonshine runtime dimensions");
     auto load = [&](const char* name) {
         const auto plan = moonshine_streaming::section(context.reader, name);

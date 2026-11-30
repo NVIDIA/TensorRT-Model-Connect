@@ -113,6 +113,7 @@ def _record_comparison(tmp_path, label, native, reference, checks):
         {
             "label": label,
             "scope": "independent_reference",
+            "shared_components": "Transformers MoonshineStreamingRotaryEmbedding generates RoPE tables for both paths; this comparison validates native execution using those shared tables",
             "enforced": True,
             "native": paths[0],
             "reference": paths[1],
@@ -335,6 +336,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
             "reference",
             {
                 "mode": "hf_transformers",
+                "shared_components": "RoPE tables use Transformers MoonshineStreamingRotaryEmbedding in both implementations; token/text parity validates native execution with shared table generation",
                 "gain": gain,
                 "text": expected_text,
                 "token_ids": expected_ids,
