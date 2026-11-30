@@ -113,6 +113,9 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
         const auto& memory =
             output(encoded, "encoder_hidden", static_cast<std::size_t>(frames) * width);
         const auto& mask = output(encoded, "encoder_mask", frames);
+        if (memory.shape != std::vector<int64_t>{frames, width} ||
+            mask.shape != std::vector<int64_t>{frames})
+            throw std::runtime_error("Moonshine encoder output shape mismatch");
         const auto* memory_data = static_cast<const float*>(memory.data);
         const auto* mask_data = static_cast<const float*>(mask.data);
         std::vector<float> source(memory_data, memory_data + memory.numel());

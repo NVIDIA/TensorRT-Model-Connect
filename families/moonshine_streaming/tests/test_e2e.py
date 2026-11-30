@@ -112,12 +112,12 @@ def _record_comparison(tmp_path, label, native, reference, checks):
         "reference_comparison",
         {
             "label": label,
-            "scope": "independent_reference",
+            "scope": "shared_component_reference",
             "shared_components": "Transformers MoonshineStreamingRotaryEmbedding generates RoPE tables for both paths; this comparison validates native execution using those shared tables",
             "enforced": True,
             "native": paths[0],
             "reference": paths[1],
-            "checks": [dict(check, scope="independent_reference") for check in checks],
+            "checks": [dict(check, scope="contract") for check in checks],
         },
     )
 
@@ -223,7 +223,7 @@ def _run_json(
         )
         assert completed.returncode == 0, completed.stderr + completed.stdout
         payloads = []
-        for line in completed.stdout.splitlines():
+        for line in completed.stdout.split("\n"):
             start = line.find("{")
             if start >= 0:
                 try:
@@ -235,7 +235,7 @@ def _run_json(
         return payloads[0]
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
+def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
@@ -278,7 +278,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    precision = torch.get_float32_matmul_precision()
+    request.addfinalizer(lambda: torch.set_float32_matmul_precision(precision))
+    torch.set_float32_matmul_precision("highest")
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     with evidence_stage("reference"):
         reference = (

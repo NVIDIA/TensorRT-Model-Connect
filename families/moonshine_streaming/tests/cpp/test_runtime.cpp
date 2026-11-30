@@ -6,6 +6,87 @@
 
 #include <iostream>
 
+namespace {
+using namespace trtmc;
+class FixedOutput final : public ITrtModule {
+  public:
+    explicit FixedOutput(TensorMap outputs) : outputs_(std::move(outputs)) {}
+    TensorMap forward(const TensorMap&) override { return outputs_; }
+    DeviceTensorMap forward_device(const DeviceTensorMap&) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void forward_device_async(const DeviceTensorMap&) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void forward_async(const TensorMap&) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void sync() override { throw std::logic_error("Unexpected module operation"); }
+    cudaStream_t stream() const override { throw std::logic_error("Unexpected module operation"); }
+    void enable_cuda_graph() override { throw std::logic_error("Unexpected module operation"); }
+    bool cuda_graph_active() const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    bool cuda_graph_captured() const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    int32_t profile_idx() const override { throw std::logic_error("Unexpected module operation"); }
+    std::vector<TensorInfo> input_info() const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    std::vector<TensorInfo> output_info() const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    bool has_input(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    bool has_output(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    DType tensor_dtype(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    std::vector<int64_t> tensor_shape(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
+                                             ProfileShapeSelector) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    int32_t optimization_profile_count() const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void* device_ptr(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void bind_external(const std::string&, void*) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    int32_t input_rank(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    bool input_is_dynamic(const std::string&) const override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void reset_execution_context() override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    void set_timing_label(std::string) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+    bool ok() const override { throw std::logic_error("Unexpected module operation"); }
+    void keep_alive(std::shared_ptr<void>) override {
+        throw std::logic_error("Unexpected module operation");
+    }
+
+  private:
+    TensorMap outputs_;
+};
+} // namespace
+
 int main() {
     try {
         trtmc::moonshine_streaming::Pipeline pipeline(nullptr, nullptr, nullptr,
@@ -17,6 +98,50 @@ int main() {
         if (*trtmc::internal::config_get<int64_t>({&explicit_budget, 1}, fields,
                                                   "max_output_tokens") != 128)
             throw std::runtime_error("Explicit budgets must reach the range validator unchanged");
+
+        using namespace trtmc;
+        float hidden[2]{}, mask[1]{1}, logits[3]{0, 0, 1}, audio[4]{};
+        const std::string minimal =
+            R"({"model":{"vocab":{"pad":0,"bos":1,"eos":2}},"decoder":{"type":"ByteLevel"}})";
+        const nlohmann::json profile{{"decoder_length", 64}, {"max_samples", 4},
+                                     {"frame_length", 1},    {"encoded_frames", 1},
+                                     {"source_width", 2},    {"vocab_size", 3},
+                                     {"sample_rate", 16000}, {"pad_id", 0},
+                                     {"bos_id", 1},          {"eos_id", 2}};
+        const auto make_pipeline = [&](bool transposed) {
+            return moonshine_streaming::Pipeline(
+                std::make_unique<FixedOutput>(TensorMap{
+                    {"encoder_hidden",
+                     {hidden, transposed ? std::vector<int64_t>{2, 1} : std::vector<int64_t>{1, 2},
+                      DType::kFloat32}},
+                    {"encoder_mask", {mask, {1}, DType::kFloat32}}}),
+                std::make_unique<FixedOutput>(
+                    TensorMap{{"logits", {logits, {3}, DType::kFloat32}}}),
+                CreateBpeTokenizer(minimal.data(), minimal.size(), false, 3, true), profile);
+        };
+        internal::SpeechTranscriptionRequest request;
+        request.audio.samples = {audio, 4};
+        request.audio.channels = 1;
+        auto valid_pipeline = make_pipeline(false);
+        if (valid_pipeline.run(request, {}).token_ids != std::vector<int32_t>{2})
+            throw std::runtime_error(
+                "Omitted cap must complete transcription on a 64-position profile");
+        bool oversized = false;
+        try {
+            valid_pipeline.run(request, {&explicit_budget, 1});
+        } catch (const std::invalid_argument& error) {
+            oversized = std::string(error.what()).find("decoder profile") != std::string::npos;
+        }
+        if (!oversized)
+            throw std::runtime_error("Oversized explicit cap must fail transcription");
+        bool transposed = false;
+        try {
+            make_pipeline(true).run(request, {});
+        } catch (const std::runtime_error& error) {
+            transposed = std::string(error.what()).find("output shape") != std::string::npos;
+        }
+        if (!transposed)
+            throw std::runtime_error("Transposed encoder memory must fail before decoding");
 
         const std::vector<trtmc::TensorInfo> declared{{"input_ids", {64}, trtmc::DType::kInt32}};
         trtmc::moonshine_streaming::require_inputs(declared, declared);
@@ -85,7 +210,8 @@ int main() {
                   {"decoders", {{{"type", "ByteFallback"}}, {{"type", "Fuse"}}}}}}};
         serialized = json.dump();
         tokenizer = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false, 2, true);
-        if (tokenizer->decode({0}) != "\xEF\xBF\xBD" || tokenizer->decode({0, 1}) != "\xC3\xA9")
+        if (tokenizer->decode({0}) != "\xEF\xBF\xBD" || tokenizer->decode({0, 1}) != "\xC3\xA9" ||
+            tokenizer->decode({0, 1, 0}) != "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD")
             throw std::runtime_error("Invalid UTF-8 fallback result");
         nlohmann::json(tokenizer->decode({0})).dump();
     } catch (const std::exception& error) {

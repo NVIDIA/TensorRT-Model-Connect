@@ -649,32 +649,33 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
-        const auto raw = decode_tokens(ids);
+        return utf8_replace(decode_tokens(ids));
+    }
+
+    static std::string utf8_replace(const std::string& bytes) {
         std::string text;
-        for (std::size_t i = 0; i < raw.size();) {
-            const auto first = static_cast<unsigned char>(raw[i]);
-            const std::size_t count = first < 0x80                     ? 1
-                                      : first >= 0xC2 && first <= 0xDF ? 2
-                                      : first >= 0xE0 && first <= 0xEF ? 3
-                                      : first >= 0xF0 && first <= 0xF4 ? 4
-                                                                       : 0;
-            bool valid = count && count <= raw.size() - i;
-            for (std::size_t j = 1; valid && j < count; ++j) {
-                const auto byte = static_cast<unsigned char>(raw[i + j]);
-                valid = byte >= 0x80 && byte <= 0xBF;
+        for (size_t i = 0; i < bytes.size();) {
+            const auto first = static_cast<unsigned char>(bytes[i]);
+            const size_t count = first < 0x80                     ? 1
+                                 : first >= 0xC2 && first <= 0xDF ? 2
+                                 : first >= 0xE0 && first <= 0xEF ? 3
+                                 : first >= 0xF0 && first <= 0xF4 ? 4
+                                                                  : 0;
+            size_t consumed = 1;
+            while (count && consumed < count && consumed < bytes.size() - i) {
+                const auto next = static_cast<unsigned char>(bytes[i + consumed]);
+                if (next < 0x80 || next > 0xBF ||
+                    (consumed == 1 &&
+                     ((first == 0xE0 && next < 0xA0) || (first == 0xED && next >= 0xA0) ||
+                      (first == 0xF0 && next < 0x90) || (first == 0xF4 && next >= 0x90))))
+                    break;
+                ++consumed;
             }
-            if (valid && count > 2) {
-                const auto second = static_cast<unsigned char>(raw[i + 1]);
-                valid = !(first == 0xE0 && second < 0xA0) && !(first == 0xED && second >= 0xA0) &&
-                        !(first == 0xF0 && second < 0x90) && !(first == 0xF4 && second >= 0x90);
-            }
-            if (valid) {
-                text.append(raw, i, count);
-                i += count;
-            } else {
-                text += "\xEF\xBF\xBD";
-                ++i;
-            }
+            if (count && consumed == count)
+                text.append(bytes, i, count);
+            else
+                text += "\xef\xbf\xbd";
+            i += consumed;
         }
         return text;
     }
@@ -687,7 +688,7 @@ class BpeTokenizer final : public ITokenizer {
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);
         case DecoderType::kSequence:
-            return decode_sequence(joined);
+            return decode_sequence(ids);
         }
         return byte_decode(joined);
     }
@@ -961,21 +962,35 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
+    std::string decode_sequence(const std::vector<int32_t>& ids) const {
+        std::string text, bytes;
+        const auto flush = [&] {
+            if (utf8_replace(bytes) == bytes)
+                text += bytes;
+            else
+                for (size_t i = 0; i < bytes.size(); ++i)
+                    text += "\xEF\xBF\xBD";
+            bytes.clear();
+        };
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            std::string token = mVocab[id];
+            for (const auto& rep : mSeqDecoderReplaces)
+                token = string_replace_all(token, rep.pattern, rep.content);
+            if (mSeqDecoderByteFallback && token.size() == 6 && token.substr(0, 3) == "<0x" &&
+                token.back() == '>' && hex_char_value(token[3]) >= 0 &&
+                hex_char_value(token[4]) >= 0) {
+                bytes.push_back(
+                    static_cast<char>(hex_char_value(token[3]) * 16 + hex_char_value(token[4])));
+            } else {
+                flush();
+                text += token;
+            }
         }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
-        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
+        flush();
+        if (mSeqDecoderStripLeft && !text.empty() && text.front() == ' ')
             text.erase(0, 1);
-        }
         return text;
     }
 
@@ -1212,6 +1227,11 @@ class BpeTokenizer final : public ITokenizer {
             if (id < 0 || static_cast<std::size_t>(id) >= mMaxVocabSize)
                 throw std::runtime_error("Moonshine added token exceeds the model vocabulary");
 
+            const auto existing = mTokenToId.find(content);
+            if ((existing != mTokenToId.end() && existing->second != id) ||
+                (static_cast<size_t>(id) < mVocab.size() && !mVocab[id].empty() &&
+                 mVocab[id] != content))
+                throw std::runtime_error("Conflicting Moonshine base and added token mapping");
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
             }
@@ -1362,10 +1382,10 @@ class BpeTokenizer final : public ITokenizer {
         if (dt == "ByteLevel")
             return DecoderType::kByteLevel;
         if (dt == "Metaspace")
-            return DecoderType::kMetaspace;
+            throw std::runtime_error("Moonshine does not support a Metaspace decoder");
         if (dt == "Sequence")
             return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+        throw std::runtime_error("Unsupported Moonshine decoder type: " + dt);
     }
 
     void detect_decoder(const nlohmann::json& j) {
@@ -1391,21 +1411,33 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void parse_sequence_decoder(const nlohmann::json& dec) {
-        if (!dec.contains("decoders"))
-            return;
-        for (auto& sub : dec["decoders"]) {
-            std::string sub_type = sub.value("type", "");
-            if (sub_type == "Replace") {
+        const auto& stages = dec.at("decoders");
+        if (!stages.is_array())
+            throw std::runtime_error("Moonshine decoder stages must be an array");
+        bool fused = false, stripped = false;
+        for (const auto& sub : stages) {
+            const auto kind = sub.at("type").get<std::string>();
+            if (kind == "Replace" && !mSeqDecoderByteFallback && !fused &&
+                sub.at("pattern").is_object() && sub.at("pattern").size() == 1 &&
+                sub.at("pattern").contains("String") &&
+                sub.at("pattern").at("String").is_string() &&
+                !sub.at("pattern").at("String").get<std::string>().empty() &&
+                sub.at("content").is_string()) {
                 parse_seq_decoder_replace(sub);
-            } else if (sub_type == "ByteFallback") {
+            } else if (kind == "ByteFallback" && !mSeqDecoderByteFallback && !fused) {
                 mSeqDecoderByteFallback = true;
-            } else if (sub_type == "Strip") {
-                if (sub.value("content", " ") == " " && sub.value("start", 0) > 0) {
-                    mSeqDecoderStripLeft = true;
-                }
+            } else if (kind == "Fuse" && !fused) {
+                fused = true;
+            } else if (kind == "Strip" && fused && !stripped && sub.at("content") == " " &&
+                       sub.at("start") == 1 && sub.at("stop") == 0) {
+                mSeqDecoderStripLeft = true;
+                stripped = true;
+            } else {
+                throw std::runtime_error("Unsupported Moonshine decoder stage or order: " + kind);
             }
-            // Fuse is implicit (tokens already joined)
         }
+        if (!fused)
+            throw std::runtime_error("Moonshine Sequence decoder must fuse its token strings");
     }
 
     static std::string optional_model_string(const nlohmann::json& model, const char* key) {
