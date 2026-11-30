@@ -220,7 +220,7 @@ def build_engine(weights, cfg, length, verbose=False):
     plan = builder.build_serialized_network(net, options)
     if plan is None:
         raise RuntimeError("Mellum engine build failed")
-    return bytes(plan)
+    return plan
 
 
 def build(request, writer):
@@ -253,15 +253,16 @@ def build(request, writer):
         or set(cfg["mlp_layer_types"]) != {"sparse"}
     ):
         raise ValueError("Expected Mellum normalized top-k sparse decoder")
-    if not 2 <= length <= min(cfg["sliding_window"], cfg["max_position_embeddings"]):
+    if not 2 <= length <= min(1024, cfg["sliding_window"], cfg["max_position_embeddings"]):
         raise ValueError("Mellum fixed KV profile must fit inside the sliding attention window")
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
     writer.set_header(family="mellum", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "model.plan", build_engine(load_weights(directory, cfg), cfg, length, request.verbose)
-    )
+    plan = build_engine(load_weights(directory, cfg), cfg, length, request.verbose)
+    with writer.open_section("model.plan") as section:
+        section.write(plan)
+    del plan
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
