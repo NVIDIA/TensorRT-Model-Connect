@@ -152,8 +152,7 @@ def _model_dir(manifest: dict) -> Path:
     return snapshot
 
 
-def _runtime() -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
+def _runtime() -> Path:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
@@ -161,7 +160,7 @@ def _runtime() -> tuple[Path, Path]:
 
     assert torch.cuda.is_available(), f"selected {FAMILY} E2E requires CUDA"
     assert torch.cuda.device_count() >= 1, f"selected {FAMILY} E2E requires one GPU"
-    return (binary, runtime_root)
+    return runtime_root
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -219,7 +218,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _, manifest, case = CASES[case_name]
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
-    _, runtime_root = _runtime()
+    runtime_root = _runtime()
     runner = _native_test_binary("test_kimi_linear_runtime")
     with evidence_stage("comparison"):
         assert runner.is_file()
@@ -288,10 +287,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("thresholds", {"tokens_and_text": "exact equality for every prompt"})
     record_evidence("native", {"generations": payload})
     record_evidence("reference", {"mode": "hf_transformers", "generations": expected})
-    with evidence_stage("comparison"):
-        assert payload == expected
-    with evidence_stage("comparison"):
-        assert all(item["text"].strip() for item in payload)
+    equal = payload == expected
     _record_comparison(
         tmp_path,
         "greedy-generations",
@@ -300,13 +296,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         [
             {
                 "name": "generation_mismatch",
-                "actual": int(payload != expected),
+                "actual": int(not equal),
                 "operator": "==",
                 "expected": 0,
-                "passed": payload == expected,
+                "passed": equal,
             },
         ],
     )
+    with evidence_stage("comparison"):
+        assert equal
+        assert all(item["text"].strip() for item in payload)
     print(f"KimiLinear exact native greedy generations: {payload!r}", flush=True)
 
 

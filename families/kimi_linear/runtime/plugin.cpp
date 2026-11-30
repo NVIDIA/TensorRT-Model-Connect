@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -22,20 +23,35 @@ std::vector<char> section(const BundleReader& reader, const char* name) {
         throw std::runtime_error(std::string("KimiLinear bundle lacks ") + name);
     return reader.read_section(name);
 }
-Tensor tensor(void* data, std::initializer_list<int64_t> shape, DType dtype) {
-    Tensor result;
-    result.data = data;
-    result.shape = shape;
-    result.dtype = dtype;
+void checked(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(status));
+}
+DeviceTensor allocate(std::vector<int64_t> shape, DType dtype, cudaStream_t stream,
+                      bool zero = false) {
+    DeviceTensor result(std::move(shape), dtype, stream);
+    if (!result.ok())
+        throw std::runtime_error("Kimi device buffer allocation failed");
+    if (zero)
+        checked(cudaMemsetAsync(result.data(), 0, result.nbytes(), stream));
     return result;
 }
-Tensor output(const TensorMap& outputs, const std::string& name, std::size_t count,
-              DType dtype = DType::kFloat32) {
-    const auto found = outputs.find(name);
-    if (found == outputs.end() || !found->second.data || found->second.dtype != dtype ||
-        found->second.numel() != count)
-        throw std::runtime_error("Invalid KimiLinear output " + name);
-    return found->second;
+void* output(ITrtModule& module, const std::string& name, std::size_t count, DType dtype) {
+    auto* pointer = module.device_ptr(name);
+    std::size_t actual = 1;
+    for (const auto dim : module.tensor_shape(name)) {
+        if (dim <= 0)
+            throw std::runtime_error("Invalid Kimi device output shape");
+        actual *= static_cast<std::size_t>(dim);
+    }
+    if (!pointer || actual != count || module.tensor_dtype(name) != dtype)
+        throw std::runtime_error("Invalid KimiLinear device output " + name);
+    return pointer;
+}
+void retain(ITrtModule& module, const std::string& name, DeviceTensor& destination) {
+    checked(cudaMemcpyAsync(destination.data(),
+                            output(module, name, destination.numel(), destination.dtype()),
+                            destination.nbytes(), cudaMemcpyDeviceToDevice, module.stream()));
 }
 
 class Pipeline final : public internal::IModel, public internal::ITextContinuation {
@@ -56,6 +72,11 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     }
     internal::TextResult run(const internal::TextContinuationRequest& request,
                              internal::ConfigView config) override {
+        using Clock = std::chrono::steady_clock;
+        const auto setup_start = Clock::now();
+        auto elapsed = [](Clock::time_point start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
         const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
         internal::validate_config(fields, config);
         const auto budget = internal::config_get<int64_t>(config, fields, "max_new_tokens");
@@ -86,98 +107,101 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         const int32_t key_dim = cfg_.at("key_dim"), value_dim = cfg_.at("value_dim"),
                       kernel = cfg_.at("conv_kernel");
         const auto kinds = cfg_.at("layer_types").get<std::vector<std::string>>();
-        const auto key_count = static_cast<std::size_t>(heads) * length * key_dim;
-        const auto value_count = static_cast<std::size_t>(heads) * length * value_dim;
-        const auto state_count = static_cast<std::size_t>(heads) * dim * dim;
-        const auto conv_count = static_cast<std::size_t>(heads) * dim * (kernel - 1);
         struct State {
-            std::vector<uint16_t> key, value;
-            std::vector<float> recurrent;
-            std::array<std::vector<uint16_t>, 3> convolution;
+            DeviceTensor key, value, recurrent;
+            std::array<DeviceTensor, 3> convolution;
         };
         std::vector<State> states(layers);
         for (int32_t i = 0; i < layers; ++i) {
+            const auto stream = layers_[i]->stream();
             if (kinds[i] == "mla") {
-                states[i].key.resize(key_count, 0);
-                states[i].value.resize(value_count, 0);
+                states[i].key =
+                    allocate({1, heads, length, key_dim}, DType::kFloat16, stream, true);
+                states[i].value =
+                    allocate({1, heads, length, value_dim}, DType::kFloat16, stream, true);
             } else {
-                states[i].recurrent.resize(state_count, 0);
+                states[i].recurrent = allocate({heads, dim, dim}, DType::kFloat32, stream, true);
                 for (auto& history : states[i].convolution)
-                    history.resize(conv_count, 0);
+                    history = allocate({heads * dim, kernel - 1}, DType::kFloat16, stream, true);
             }
+            checked(cudaStreamSynchronize(stream));
         }
-        std::vector<uint16_t> hidden(width);
-        std::vector<float> logits;
+        auto hidden = allocate({1, width}, DType::kFloat16, embedding_->stream());
+        auto token_input = allocate({1}, DType::kInt32, embedding_->stream());
+        auto position_input = allocate({1}, DType::kInt32, embedding_->stream());
+        std::vector<float> logits(vocab);
         int32_t position = 0;
         auto step = [&](int32_t token, bool need_logits) {
             if (position >= length)
                 throw std::runtime_error("KimiLinear exhausted its KV profile");
-            const auto embedded =
-                embedding_->forward({{"input_ids", tensor(&token, {1}, DType::kInt32)}});
-            const auto initial = output(embedded, "result", width, DType::kFloat16);
-            std::copy_n(static_cast<const uint16_t*>(initial.data), width, hidden.data());
+            if (!token_input.copy_from_host(&token) || !position_input.copy_from_host(&position))
+                throw std::runtime_error("Kimi input upload failed");
+            embedding_->forward_device_async({{"input_ids", &token_input}});
+            retain(*embedding_, "result", hidden);
+            checked(cudaStreamSynchronize(embedding_->stream()));
             for (int32_t i = 0; i < layers; ++i) {
                 auto& state = states[i];
-                TensorMap inputs{{"hidden", tensor(hidden.data(), {1, width}, DType::kFloat16)}};
+                DeviceTensorMap inputs{{"hidden", &hidden}};
                 if (kinds[i] == "mla") {
-                    inputs.emplace("position", tensor(&position, {1}, DType::kInt32));
-                    inputs.emplace("cache_k", tensor(state.key.data(), {1, heads, length, key_dim},
-                                                     DType::kFloat16));
-                    inputs.emplace(
-                        "cache_v",
-                        tensor(state.value.data(), {1, heads, length, value_dim}, DType::kFloat16));
+                    inputs.emplace("position", &position_input);
+                    inputs.emplace("cache_k", &state.key);
+                    inputs.emplace("cache_v", &state.value);
                 } else {
-                    inputs.emplace("state", tensor(state.recurrent.data(), {heads, dim, dim},
-                                                   DType::kFloat32));
+                    inputs.emplace("state", &state.recurrent);
                     for (int j = 0; j < 3; ++j)
-                        inputs.emplace(std::string("conv_") + "qkv"[j],
-                                       tensor(state.convolution[j].data(),
-                                              {heads * dim, kernel - 1}, DType::kFloat16));
+                        inputs.emplace(std::string("conv_") + "qkv"[j], &state.convolution[j]);
                 }
-                const auto predicted = layers_[i]->forward(inputs);
-                const auto result = output(predicted, "result", width, DType::kFloat16);
-                std::copy_n(static_cast<const uint16_t*>(result.data), width, hidden.data());
-                auto retain_half = [&](const std::string& name, std::vector<uint16_t>& storage) {
-                    const auto view = output(predicted, name, storage.size(), DType::kFloat16);
-                    std::copy_n(static_cast<const uint16_t*>(view.data), storage.size(),
-                                storage.data());
-                };
+                auto& module = *layers_[i];
+                module.forward_device_async(inputs);
+                retain(module, "result", hidden);
                 if (kinds[i] == "mla") {
-                    retain_half("present_k", state.key);
-                    retain_half("present_v", state.value);
+                    retain(module, "present_k", state.key);
+                    retain(module, "present_v", state.value);
                 } else {
-                    const auto view = output(predicted, "present_state", state.recurrent.size());
-                    std::copy_n(static_cast<const float*>(view.data), state.recurrent.size(),
-                                state.recurrent.data());
+                    retain(module, "present_state", state.recurrent);
                     for (int j = 0; j < 3; ++j)
-                        retain_half(std::string("present_conv_") + "qkv"[j], state.convolution[j]);
+                        retain(module, std::string("present_conv_") + "qkv"[j],
+                               state.convolution[j]);
                 }
+                // Outputs and retention copies finish before another module/stream consumes them.
+                checked(cudaStreamSynchronize(module.stream()));
             }
             if (need_logits) {
-                const auto predicted = head_->forward(
-                    {{"hidden", tensor(hidden.data(), {1, width}, DType::kFloat16)}});
-                const auto& scores = output(predicted, "logits", vocab);
-                const auto* data = static_cast<const float*>(scores.data);
-                logits.assign(data, data + vocab);
+                head_->forward_device_async({{"hidden", &hidden}});
+                checked(cudaMemcpyAsync(
+                    logits.data(), output(*head_, "logits", vocab, DType::kFloat32),
+                    logits.size() * sizeof(float), cudaMemcpyDeviceToHost, head_->stream()));
+                checked(cudaStreamSynchronize(head_->stream()));
                 for (const auto value : logits)
                     if (!std::isfinite(value))
                         throw std::runtime_error("KimiLinear logit is nonfinite");
             }
             ++position;
         };
+        internal::TextResult result;
+        result.setup_ms = elapsed(setup_start);
+        const auto prefill_start = Clock::now();
         for (std::size_t index = 0; index < ids.size(); ++index)
             step(ids[index], index + 1 == ids.size());
         const auto eos = cfg_.at("eos_ids").get<std::vector<int32_t>>();
-        internal::TextResult result;
+        result.prefill_ms = elapsed(prefill_start);
+        Clock::time_point decode_start;
+        bool decoded = false;
         for (int64_t i = 0; i < max_new; ++i) {
             const auto next = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) -
                                                    logits.begin());
             result.token_ids.push_back(next);
             if (std::find(eos.begin(), eos.end(), next) != eos.end())
                 break;
-            if (i + 1 < max_new)
+            if (i + 1 < max_new) {
+                if (!decoded) {
+                    decode_start = Clock::now();
+                    decoded = true;
+                }
                 step(next, true);
+            }
         }
+        result.decode_ms = decoded ? elapsed(decode_start) : 0;
         result.text = tokenizer_->decode(result.token_ids);
         return result;
     }

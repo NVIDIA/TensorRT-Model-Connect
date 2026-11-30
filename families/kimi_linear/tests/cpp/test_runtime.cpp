@@ -22,6 +22,9 @@ int main(int argc, char** argv) {
             trtmc::Config config;
             config.add("max_new_tokens", request.at("max_new_tokens").get<int64_t>());
             const auto result = task.run({request.at("prompt").get<std::string>()}, config);
+            if (!(result.setup_ms() > 0 && result.prefill_ms() > 0 && result.decode_ms() >= 0) ||
+                (result.token_ids().size() > 1 && !(result.decode_ms() > 0)))
+                throw std::runtime_error("Kimi phase timings were not measured");
             results.push_back({{"text", result.text()},
                                {"token_ids", std::vector<int32_t>(result.token_ids().begin(),
                                                                   result.token_ids().end())}});

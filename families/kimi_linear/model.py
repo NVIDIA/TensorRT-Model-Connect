@@ -30,6 +30,7 @@ def _shard_path(directory: Path, name: str) -> Path:
     if (
         root.parent.name == "snapshots"
         and repository.name.startswith("models--")
+        and not blobs.is_symlink()
         and blobs.is_dir()
         and resolved.is_relative_to(blobs.resolve(strict=True))
         and resolved.is_file()
@@ -51,6 +52,9 @@ class Weights:
             )
             for name in set(self.index.values())
         }
+
+    def shape(self, name):
+        return tuple(self.files[self.index[name]].get_slice(name).get_shape())
 
     def read(self, name, dtype=np.float16):
         import torch
@@ -414,6 +418,10 @@ def build(request, writer):
     length = request.max_sequence_length or 128
     if not 2 <= length <= min(512, cfg["model_max_length"]):
         raise ValueError("Kimi Linear fixed KV profile must be in [2, 512]")
+    if not 2 <= linear["short_conv_kernel_size"] <= 16:
+        raise ValueError("Kimi convolution kernel must be in [2, 16]")
+    if type(cfg["eos_token_id"]) is not int or not 0 <= cfg["eos_token_id"] < cfg["vocab_size"]:
+        raise ValueError("Kimi EOS ID must be an in-range integer")
     kinds = ["mla" if i + 1 in full else "kda" for i in range(cfg["num_hidden_layers"])]
     tokenizer = export_tokenizer(directory)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
@@ -421,6 +429,8 @@ def build(request, writer):
     writer.add_json("tokenizer.json", tokenizer)
     with ExitStack() as stack:
         weights = Weights(directory, stack)
+        if weights.shape("lm_head.weight") != (cfg["vocab_size"], cfg["hidden_size"]):
+            raise ValueError("Kimi lm_head.weight must match the vocabulary and hidden width")
         graph = Graph(weights, cfg, logger)
         token = graph.net.add_input("input_ids", trt.int32, (1,))
         graph.output(

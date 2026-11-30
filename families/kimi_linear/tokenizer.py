@@ -42,6 +42,8 @@ def export_tokenizer(directory):
     declared_ids = set(map(int, declarations))
     if not declared_ids or min(declared_ids) != len(vocab) or max(declared_ids) != expected - 1:
         raise ValueError("Kimi tokenizer ID range does not match the model vocabulary")
+    if any(mapping[byte] not in vocab for byte in range(256)):
+        raise ValueError("Kimi byte vocabulary must contain all 256 singleton bytes")
     special_names = {config[key] for key in ("bos_token", "eos_token", "pad_token", "unk_token")}
     special_names.update(config["additional_special_tokens"])
     added = []
@@ -59,6 +61,8 @@ def export_tokenizer(directory):
                 special=declaration.get("special", False) or content in special_names,
             )
         )
+    if len({token["content"] for token in added}) != len(added):
+        raise ValueError("Kimi added-token spellings must be unique")
     return dict(
         version="1.0",
         normalizer=None,
