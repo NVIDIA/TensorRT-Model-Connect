@@ -292,26 +292,17 @@ inline void scan_all_whitespace(const char*& p, const char* end) {
 // contiguous newline run itself, but stop before whitespace that follows the
 // last newline.
 inline void scan_qwen3_newline_chunk(char32_t first_cp, const char*& p, const char* end) {
-    bool saw_newline = is_newline(first_cp);
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!saw_newline) {
-            if (is_newline(nc)) {
-                saw_newline = true;
-                p = peek;
-                continue;
-            }
-            if (is_whitespace(nc)) {
-                p = peek;
-                continue;
-            }
+    const char* last_newline = is_newline(first_cp) ? p : nullptr;
+    const char* cursor = p;
+    while (cursor < end) {
+        const auto cp = read_utf8(cursor, end);
+        if (!is_whitespace(cp))
             break;
-        }
-        if (!is_newline(nc))
-            break;
-        p = peek;
+        if (is_newline(cp))
+            last_newline = cursor;
     }
+    if (last_newline)
+        p = last_newline;
 }
 
 inline void scan_bloom_words(const char*& p, const char* end) {
@@ -348,13 +339,17 @@ inline bool is_two_char_contraction(char c1, char c2) {
 }
 
 // Returns length of contraction suffix after apostrophe ('s 't 'm 'd 're 've 'll)
-inline int match_contraction_suffix(const char* p, const char* end) {
+inline int match_contraction_suffix(const char* p, const char* end, bool insensitive) {
     if (p >= end)
         return 0;
-    char c = *p;
+    const auto lower = [insensitive](char value) {
+        return insensitive && value >= 'A' && value <= 'Z' ? static_cast<char>(value + 'a' - 'A')
+                                                           : value;
+    };
+    char c = lower(*p);
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
         return 1;
-    if (end - p >= 2 && is_two_char_contraction(c, p[1]))
+    if (end - p >= 2 && is_two_char_contraction(c, lower(p[1])))
         return 2;
     return 0;
 }
@@ -363,10 +358,12 @@ inline int match_contraction_suffix(const char* p, const char* end) {
 
 // Handle apostrophe: either contraction or "other" chars run
 inline bool try_contraction(char32_t cp, const char*& p, const char* end, const char* start,
-                            std::vector<std::string>& result) {
+                            std::vector<std::string>& result, Variant variant) {
     if (cp != '\'')
         return false;
-    int suffix = match_contraction_suffix(p, end);
+    int suffix = match_contraction_suffix(p, end, variant == Variant::kQwen3);
+    if (!suffix && variant == Variant::kQwen3)
+        return false;
     if (suffix > 0) {
         p += suffix;
     } else {
@@ -401,7 +398,7 @@ inline bool try_prefix_run(char32_t cp, const char*& p, const char* end, const c
         result.emplace_back(start, p);
         return true;
     }
-    if (!is_whitespace(next_cp)) {
+    if (!is_whitespace(next_cp) && (variant != Variant::kQwen3 || cp == ' ')) {
         scan_others(p, end);
         if (variant == Variant::kQwen3)
             scan_newlines(p, end);
@@ -492,7 +489,7 @@ std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
         const char* start = p;
         char32_t cp = read_utf8(p, end);
 
-        if (try_contraction(cp, p, end, start, result))
+        if (try_contraction(cp, p, end, start, result, variant))
             continue;
         if (try_prefix_run(cp, p, end, start, variant, result))
             continue;
@@ -832,10 +829,12 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_bytelevel(const std::string& input, std::vector<int32_t>& result) const {
+        const std::string text =
+            mAddPrefixSpace && !input.empty() && input.front() != ' ' ? " " + input : input;
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
-            words = fallback_pre_tokenize(text);
+            words = {text};
         } else if (mPreTokenizerVariant == pretok::Variant::kBloom) {
             words = pretok::bloom_pre_tokenize(text);
         } else {
@@ -1079,16 +1078,28 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
+    static int32_t token_id(const nlohmann::json& value) {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned()
+                 ? value.get<uint64_t>() >= 1048576
+                 : value.get<int64_t>() < 0 || value.get<int64_t>() >= 1048576))
+            throw std::runtime_error(
+                "Mellum token ID must be an integer within the vocabulary limit");
+        return value.get<int32_t>();
+    }
+
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
+            int32_t parsed_id = token_id(id);
+            if (static_cast<size_t>(parsed_id) >= mVocab.size())
+                mVocab.resize(static_cast<size_t>(parsed_id) + 1);
+            {
+                mVocab[parsed_id] = token;
+                mTokenToId[token] = parsed_id;
             }
         }
     }
@@ -1130,7 +1141,7 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok.at("content").get<std::string>();
-            int32_t id = tok.at("id").get<int32_t>();
+            int32_t id = token_id(tok.at("id"));
             if (id < 0 || id >= 1048576)
                 throw std::runtime_error("Mellum added-token ID exceeds the vocabulary limit");
 
@@ -1257,6 +1268,8 @@ class BpeTokenizer final : public ITokenizer {
         std::string pt_type = pt.value("type", "");
 
         if (pt_type == "ByteLevel") {
+            mUsePreTokenizer = pt.value("use_regex", true);
+            mAddPrefixSpace = pt.value("add_prefix_space", true);
             mPreTokenizerVariant = pretok::Variant::kGpt2;
         } else if (pt_type == "Sequence") {
             int digit_group = 0;
@@ -1527,6 +1540,7 @@ class BpeTokenizer final : public ITokenizer {
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;
+    bool mAddPrefixSpace = false;
     bool mIsMetaspace = false; // Set by detect_pre_tokenizer.
     bool mIsSentencePiece = false;
     bool mSentencePiecePrependAlways =

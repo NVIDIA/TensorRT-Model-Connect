@@ -10,6 +10,32 @@ import numpy as np
 import tensorrt as trt
 
 
+def _shard_path(directory: Path, name: str) -> Path:
+    if not isinstance(name, str) or not name or "\\" in name:
+        raise ValueError("Mellum shard names must be relative snapshot paths")
+    relative = Path(name)
+    if relative.is_absolute() or any(part in (".", "..") for part in name.split("/")):
+        raise ValueError("Mellum shard names must stay inside the snapshot")
+    root = directory.resolve(strict=True)
+    candidate = root / relative
+    resolved = candidate.resolve(strict=True)
+    if resolved.is_relative_to(root) and resolved.is_file():
+        return candidate
+    # Hub snapshots intentionally link into the same repository's cache blobs.
+    repository = root.parent.parent
+    blobs = repository / "blobs"
+    if (
+        root.parent.name == "snapshots"
+        and repository.name.startswith("models--")
+        and not blobs.is_symlink()
+        and blobs.is_dir()
+        and resolved.is_relative_to(blobs.resolve(strict=True))
+        and resolved.is_file()
+    ):
+        return candidate
+    raise ValueError("Mellum shard resolves outside its snapshot and repository cache")
+
+
 def load_weights(directory, cfg):
     from safetensors import safe_open
 
@@ -19,7 +45,7 @@ def load_weights(directory, cfg):
     with ExitStack() as stack:
         files = {
             name: stack.enter_context(
-                safe_open(str(directory / name), framework="pt", device="cpu")
+                safe_open(str(_shard_path(directory, name)), framework="pt", device="cpu")
             )
             for name in set(index.values())
         }

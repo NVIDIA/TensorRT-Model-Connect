@@ -19,6 +19,13 @@ int main() {
             if (trtmc::mellum_detail::read_utf8(cursor, cursor + input.size()) != 0xfffd)
                 throw std::runtime_error("Truncated UTF-8 must reach replacement handling");
         }
+        const std::string boundaries =
+            R"({"model":{"type":"BPE","vocab":{"a":0,"Ø":1,"Į":2,"¨":3,"Ù":4,"¡":5,"aØ":6,"aØĮ":7,"aØĮØ":8,"aØĮØ¨":9,"aÙ":10,"aÙ¡":11,"aÙ¡Ø":12,"aÙ¡Ø¨":13},"merges":[["a","Ø"],["aØ","Į"],["aØĮ","Ø"],["aØĮØ","¨"],["a","Ù"],["aÙ","¡"],["aÙ¡","Ø"],["aÙ¡Ø","¨"]]},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true}})";
+        auto mixed = trtmc::CreateBpeTokenizer(boundaries.data(), boundaries.size(), false);
+        if (mixed->encode("a،ب") != std::vector<int32_t>{0, 1, 2, 1, 3} ||
+            mixed->encode("a١ب") != std::vector<int32_t>{0, 4, 5, 1, 3})
+            throw std::runtime_error(
+                "Arabic punctuation and digits must preserve mixed-input BPE boundaries");
         nlohmann::json json = {
             {"model", {{"vocab", {{"Ã", 0}}}, {"merges", nlohmann::json::array()}}},
             {"decoder", {{"type", "ByteLevel"}}}};

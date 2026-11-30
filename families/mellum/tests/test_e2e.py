@@ -100,14 +100,29 @@ def _record_comparison(tmp_path, label, native, reference, checks):
     import numpy as np
 
     paths = []
-    for role, value in (("native", native), ("reference", reference)):
-        if isinstance(value, np.ndarray):
-            path = tmp_path / f"{label}-{role}.npz"
-            np.savez_compressed(path, output=value)
-        else:
-            path = tmp_path / f"{label}-{role}.json"
-            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
-        paths.append(path)
+    try:
+        for role, value in (("native", native), ("reference", reference)):
+            if isinstance(value, np.ndarray):
+                path = tmp_path / f"{label}-{role}.npz"
+                np.savez_compressed(path, output=value)
+            else:
+                path = tmp_path / f"{label}-{role}.json"
+                path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+            paths.append(path)
+    except OSError as error:
+        record_evidence("artifact_error", {"label": label, "complete": False, "error": str(error)})
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": label,
+                "scope": "independent_reference",
+                "enforced": True,
+                "native": None,
+                "reference": None,
+                "checks": [dict(check, scope="independent_reference") for check in checks],
+            },
+        )
+        return
     record_evidence(
         "reference_comparison",
         {
