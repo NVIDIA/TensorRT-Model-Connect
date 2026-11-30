@@ -115,6 +115,7 @@ def build(request, writer):
             request.verbose,
         ),
     )
+    text_vocab_size = int(text.module.get_input_embeddings().weight.shape[0])
     del text
     gc.collect()
     vae = AutoencoderKLWan.from_pretrained(
@@ -184,6 +185,7 @@ def build(request, writer):
             sequence_length=length,
             latent_shape=latent_shape,
             text_width=1024,
+            text_vocab_size=text_vocab_size,
             fps=16,
             latents_mean=means,
             latents_std=stds,

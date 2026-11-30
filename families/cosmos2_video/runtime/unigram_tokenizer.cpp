@@ -321,8 +321,12 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
 class UnigramTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<UnigramTokenizer> Create(const char* json_data, std::size_t json_size,
-                                                    bool add_special_tokens) {
+                                                    bool add_special_tokens,
+                                                    std::size_t max_vocab_size) {
         auto tok = std::unique_ptr<UnigramTokenizer>(new UnigramTokenizer());
+        if (max_vocab_size == 0 || max_vocab_size > 1048576)
+            throw std::runtime_error("Invalid Cosmos text vocabulary limit");
+        tok->mMaxVocabSize = max_vocab_size;
         tok->mAddSpecialTokens = add_special_tokens;
         tok->parse_tokenizer_json(json_data, json_size);
         return tok;
@@ -439,6 +443,8 @@ class UnigramTokenizer final : public ITokenizer {
 
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab = j["model"]["vocab"];
+        if (vocab.size() > mMaxVocabSize)
+            throw std::runtime_error("Cosmos vocabulary exceeds text encoder embeddings");
         mIdToToken.resize(vocab.size());
         const auto unknown = j.at("model").value("unk_id", nlohmann::json(0));
         if (vocab.empty() || !unknown.is_number_integer() ||
@@ -531,11 +537,21 @@ class UnigramTokenizer final : public ITokenizer {
         }
     }
 
+    int32_t token_id(const nlohmann::json& value) const {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned()
+                 ? value.get<uint64_t>() >= mMaxVocabSize
+                 : value.get<int64_t>() < 0 ||
+                       static_cast<uint64_t>(value.get<int64_t>()) >= mMaxVocabSize))
+            throw std::runtime_error("Cosmos token ID exceeds text encoder embeddings");
+        return value.get<int32_t>();
+    }
+
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            int32_t tok_id = tok.value("id", -1);
+            int32_t tok_id = token_id(tok.at("id"));
             std::string content = tok.value("content", "");
             if (tok_id >= 0 && !content.empty()) {
                 if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
@@ -572,9 +588,9 @@ class UnigramTokenizer final : public ITokenizer {
     }
 
     // Extract BOS/EOS from RobertaProcessing cls/sep arrays
-    static int32_t extract_pp_id(const nlohmann::json& pp, const char* key) {
+    int32_t extract_pp_id(const nlohmann::json& pp, const char* key) {
         if (pp.contains(key) && pp[key].is_array() && pp[key].size() >= 2)
-            return pp[key][1].get<int32_t>();
+            return token_id(pp.at(key).at(1));
         return -1;
     }
 
@@ -623,6 +639,7 @@ class UnigramTokenizer final : public ITokenizer {
     std::unordered_set<int32_t> mDecodeSkipIds;
     Trie mTrie;
 
+    std::size_t mMaxVocabSize = 1048576;
     int32_t mUnkId = 0;
     float mUnkScore = -100.0f;
     bool mAddSpecialTokens = true;
@@ -638,8 +655,10 @@ class UnigramTokenizer final : public ITokenizer {
 
 std::unique_ptr<ITokenizer> CreateUnigramTokenizer(const char* tokenizer_json_data,
                                                    std::size_t tokenizer_json_size,
-                                                   bool add_special_tokens) {
-    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
+                                                   bool add_special_tokens,
+                                                   std::size_t max_vocab_size) {
+    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens,
+                                    max_vocab_size);
 }
 
 } // namespace trtmc

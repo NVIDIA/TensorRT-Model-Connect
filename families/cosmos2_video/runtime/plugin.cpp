@@ -240,6 +240,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         modules.push_back(std::move(module));
     }
     const auto token_bytes = cosmos2_video::section(context.reader, "tokenizer.json");
-    auto tokenizer = CreateUnigramTokenizer(token_bytes.data(), token_bytes.size(), true);
+    auto tokenizer = CreateUnigramTokenizer(token_bytes.data(), token_bytes.size(), true,
+                                            cfg.at("text_vocab_size").get<std::size_t>());
     return new cosmos2_video::Pipeline(std::move(modules), std::move(tokenizer), cfg);
 }

@@ -116,7 +116,7 @@ def _record_comparison(tmp_path, label, native, reference, checks):
             "enforced": True,
             "native": paths[0],
             "reference": paths[1],
-            "checks": [dict(check, scope="independent_reference") for check in checks],
+            "checks": [dict({"scope": "independent_reference"}, **check) for check in checks],
         },
     )
 
@@ -294,13 +294,20 @@ def _reference(directory, pixels, gaussian, case, guidance, manifest):
 
 
 def _preview(values, path):
+    if not evidence_enabled():
+        return None
     import numpy as np
     from PIL import Image
 
-    frames = [
-        Image.fromarray(np.round(values * 255).clip(0, 255).astype(np.uint8)[i]) for i in range(5)
-    ]
-    frames[0].save(path, save_all=True, append_images=frames[1:], duration=63, loop=0)
+    try:
+        frames = [
+            Image.fromarray(np.round(values * 255).clip(0, 255).astype(np.uint8)[i])
+            for i in range(5)
+        ]
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=63, loop=0)
+    except Exception as error:
+        record_evidence("preview_error", {"error": str(error), "complete": False})
+        return None
     return path
 
 
@@ -326,16 +333,32 @@ def _validate_video_pair(tmp_path, label, native, reference):
             [
                 dict(
                     name="video_shape",
+                    scope="contract",
                     actual=shape_ok,
                     operator="==",
                     expected=True,
                     passed=shape_ok,
                 ),
-                dict(name="finite", actual=finite, operator="==", expected=True, passed=finite),
+                dict(
+                    name="finite",
+                    scope="contract",
+                    actual=finite,
+                    operator="==",
+                    expected=True,
+                    passed=finite,
+                ),
             ],
         )
     assert shape_ok, f"Video shapes must be (5,128,128,3): {native.shape}, {reference.shape}"
     assert finite, "Video operands must be finite"
+
+
+def _video_metrics(tmp_path, label, native, reference):
+    import numpy as np
+
+    _validate_video_pair(tmp_path, label, native, reference)
+    error = np.abs(native.astype(np.float64) - reference)
+    return float(error.max()), float(-10 * np.log10(max(float(np.mean(error**2)), 1e-30)))
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
@@ -434,11 +457,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         with evidence_stage("reference"):
             reference = _reference(directory, pixels, noise, case, guidance, manifest)
         with evidence_stage("comparison"):
-            _validate_video_pair(tmp_path, f"guidance-{index}", native, reference)
-            error = np.abs(native.astype(np.float64) - reference)
-            max_abs = float(error.max())
-            mse = float(np.mean(error**2))
-            psnr = float(-10 * np.log10(max(mse, 1e-30)))
+            max_abs, psnr = _video_metrics(tmp_path, f"guidance-{index}", native, reference)
         checks = [
             dict(
                 name="max_abs_error",

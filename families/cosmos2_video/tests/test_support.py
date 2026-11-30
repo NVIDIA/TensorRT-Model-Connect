@@ -33,7 +33,7 @@ def test_video_shape_is_checked_before_broadcasting(tmp_path, monkeypatch):
     retained = []
     monkeypatch.setattr(test_e2e, "_record_comparison", lambda *args: retained.append(args))
     with pytest.raises(AssertionError, match="Video shapes"):
-        test_e2e._validate_video_pair(
-            tmp_path, "bad-shape", np.zeros((5, 128, 128, 3)), np.zeros((1, 128, 128, 3))
+        test_e2e._video_metrics(
+            tmp_path, "bad-shape", np.zeros((5, 128, 128, 3)), np.zeros((2, 128, 128, 3))
         )
     assert retained and not retained[0][-1][0]["passed"]
