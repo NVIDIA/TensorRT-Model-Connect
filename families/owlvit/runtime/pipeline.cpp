@@ -24,7 +24,7 @@ namespace {
 
 const internal::ConfigField kFields[] = {
     {"score_threshold", internal::ConfigKind::F64, std::nullopt,
-     "Minimum score for a patch to be reported; the bundle's value is used when unset"},
+     "Minimum score for a patch to be reported; the family default is used when unset"},
 };
 
 float sigmoid(float value) {

@@ -112,14 +112,18 @@ def _record_comparison(tmp_path, label, native, reference, checks):
     import numpy as np
 
     paths = []
-    for role, value in (("native", native), ("reference", reference)):
-        if isinstance(value, np.ndarray):
-            path = tmp_path / f"{label}-{role}.npz"
-            np.savez_compressed(path, output=value)
-        else:
-            path = tmp_path / f"{label}-{role}.json"
-            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
-        paths.append(path)
+    try:
+        for role, value in (("native", native), ("reference", reference)):
+            if isinstance(value, np.ndarray):
+                path = tmp_path / f"{label}-{role}.npz"
+                np.savez_compressed(path, output=value)
+            else:
+                path = tmp_path / f"{label}-{role}.json"
+                path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+            paths.append(path)
+    except OSError as error:
+        record_evidence("diagnostics", {"artifact_write_error": str(error)})
+        paths = [None, None]
     record_evidence(
         "reference_comparison",
         {
@@ -128,7 +132,7 @@ def _record_comparison(tmp_path, label, native, reference, checks):
             "enforced": True,
             "native": paths[0],
             "reference": paths[1],
-            "checks": [dict(check, scope="independent_reference") for check in checks],
+            "checks": [dict({"scope": "independent_reference"}, **check) for check in checks],
         },
     )
 
@@ -453,37 +457,51 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 "detections",
                 actual,
                 expected,
-                [dict(name="parity", actual=False, operator="==", expected=True, passed=False)],
+                [
+                    dict(
+                        name="parity",
+                        actual=False,
+                        operator="==",
+                        expected=True,
+                        passed=False,
+                        scope="contract",
+                    )
+                ],
             )
             raise
     if evidence_enabled():
-        from PIL import Image, ImageDraw
+        try:
+            from PIL import Image, ImageDraw
 
-        views = []
-        native_boxes = [
-            {
-                "box": actual["boxes"][i * 4 : i * 4 + 4],
-                "label": label,
-                "score": actual["scores"][i],
-            }
-            for i, label in enumerate(actual["labels"])
-        ]
-        for role, boxes in (("native", native_boxes), ("reference", expected)):
-            image = Image.open(_asset(case["test_image"])).convert("RGB")
-            draw = ImageDraw.Draw(image)
-            for box in boxes:
-                draw.rectangle(box["box"], outline="lime", width=3)
-                draw.text(tuple(box["box"][:2]), f"{box['label']}: {box['score']:.3f}", fill="lime")
-            output = tmp_path / f"{role}-detections.png"
-            image.save(output)
-            views.append(
+            views = []
+            native_boxes = [
                 {
-                    "title": f"Sample 0 / {role}",
-                    "image": output,
-                    "caption": "Detections in original image coordinates",
+                    "box": actual["boxes"][i * 4 : i * 4 + 4],
+                    "label": label,
+                    "score": actual["scores"][i],
                 }
-            )
-        record_evidence("views", views)
+                for i, label in enumerate(actual["labels"])
+            ]
+            for role, boxes in (("native", native_boxes), ("reference", expected)):
+                image = Image.open(_asset(case["test_image"])).convert("RGB")
+                draw = ImageDraw.Draw(image)
+                for box in boxes:
+                    draw.rectangle(box["box"], outline="lime", width=3)
+                    draw.text(
+                        tuple(box["box"][:2]), f"{box['label']}: {box['score']:.3f}", fill="lime"
+                    )
+                output = tmp_path / f"{role}-detections.png"
+                image.save(output)
+                views.append(
+                    {
+                        "title": f"Sample 0 / {role}",
+                        "image": output,
+                        "caption": "Detections in original image coordinates",
+                    }
+                )
+            record_evidence("views", views)
+        except (OSError, ValueError) as error:
+            record_evidence("diagnostics", {"preview_write_error": str(error)})
     _record_comparison(
         tmp_path,
         "detections",
@@ -512,7 +530,26 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     special_actual = _native(binary, runtime_root, bundle, special_case)
     special_expected = _official_reference(model_dir, special_case)
     with evidence_stage("comparison"):
-        special_metrics = _assert_parity(special_actual, special_expected, special_case)
+        try:
+            special_metrics = _assert_parity(special_actual, special_expected, special_case)
+        except AssertionError:
+            _record_comparison(
+                tmp_path,
+                "literal-eos-detections",
+                special_actual,
+                special_expected,
+                [
+                    dict(
+                        name="parity",
+                        actual=False,
+                        operator="==",
+                        expected=True,
+                        passed=False,
+                        scope="contract",
+                    )
+                ],
+            )
+            raise
     _record_comparison(
         tmp_path,
         "literal-eos-detections",
