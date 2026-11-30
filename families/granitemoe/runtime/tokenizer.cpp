@@ -352,7 +352,6 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
         largest_added = std::max<std::int64_t>(largest_added, id);
         added.emplace_back(content, id);
         id_to_token[id] = content;
-        vocab[content] = id;
         largest_id = std::max(largest_id, id);
         if (require(token, "special").get<bool>())
             special.insert(id);

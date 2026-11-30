@@ -126,7 +126,7 @@ bool is_eos_token(const SamplingParams& params, std::int32_t token_id) {
 std::unique_ptr<Sampler> create_sampler(const SamplingParams& params) {
     const float top_p = clamp_unit(params.top_p, 1.0F);
     const float min_p = clamp_unit(params.min_p, 0.0F);
-    if (params.top_k <= 1 && !top_p_enabled(top_p) && min_p <= 0.0F && params.seed < 0)
+    if (params.top_k == 1 && !top_p_enabled(top_p) && min_p <= 0.0F && params.seed < 0)
         return std::make_unique<GreedySampler>();
     return std::make_unique<RandomSampler>(
         mixed_seed(params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL));
