@@ -22,6 +22,11 @@ tensor parallelism (`bert-base-uncased`, 4 GPUs).
 
 ## Unigram score precision
 
+Metaspace respects `split` in both top-level and supported Sequence configurations.
+Missing or true values keep replacement-delimited boundaries; false keeps each
+transformed span together for Viterbi. A preceding WhitespaceSplit still separates
+its spans before Metaspace runs.
+
 Vocabulary scores, unknown-token penalties and accumulated path scores use
 double precision, matching the reference tokenizer. Float rounding can select
 different token IDs when competing paths have close scores. Exact ties retain

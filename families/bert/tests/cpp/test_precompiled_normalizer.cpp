@@ -142,6 +142,22 @@ int main(int argc, char** argv) {
     auto no_crossing = metaspace_identity;
     no_crossing["model"]["vocab"].push_back({u8"▁A▁B", 100.0});
     check(*create(no_crossing), u8"A▁B", {3, 4, 3, 5});
+    for (bool split_whitespace : {false, true}) {
+        auto unsplit = no_crossing;
+        auto metaspace = fixture["pre_tokenizer"];
+        metaspace["split"] = false;
+        unsplit["pre_tokenizer"] =
+            split_whitespace
+                ? nlohmann::json{{"type", "Sequence"},
+                                 {"pretokenizers", {{{"type", "WhitespaceSplit"}}, metaspace}}}
+                : metaspace;
+        check(*create(unsplit), u8"A▁B", {12});
+        check(*create(unsplit), "A B",
+              split_whitespace ? std::vector<int32_t>{3, 4, 3, 5} : std::vector<int32_t>{12});
+        const auto bytes = unsplit.dump();
+        auto framed = trtmc::CreateUnigramTokenizer(bytes.data(), bytes.size(), true);
+        check(*framed, u8"A▁B", {1, 12, 2});
+    }
     const auto framed_added = metaspace_identity.dump();
     auto metaspace_frame =
         trtmc::CreateUnigramTokenizer(framed_added.data(), framed_added.size(), true);
