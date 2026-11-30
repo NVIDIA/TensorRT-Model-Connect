@@ -265,7 +265,7 @@ def test_native_entity_tokenization(case_name, tmp_path):
         pad_token_id=tokenizer.pad_token_id,
         bos_token_id=tokenizer.bos_token_id,
         eos_token_id=tokenizer.eos_token_id,
-        entity_markers=[tokenizer.entity_1_token_id, tokenizer.entity_2_token_id],
+        entity_markers=list(tokenizer.extra_special_tokens_ids[:2]),
     )
     for text, spans, request in _examples(case):
         expected = tokenizer(
