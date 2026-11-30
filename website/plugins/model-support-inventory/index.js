@@ -80,6 +80,7 @@ const TASKS = {
   points_to_embedding: ['Point-cloud embedding', 'Computer Vision', null, null],
   text_pair_to_relevance: ['Text-pair relevance', 'Natural Language Processing', 'text-ranking', 'rerank'],
   text_image_to_relevance: ['Text and image relevance', 'Multimodal', null, 'rerank'],
+  text_video_to_relevance: ['Text and video relevance', 'Multimodal', null, null],
   text_image_text_to_relevance: ['Text, image and text relevance', 'Multimodal', null, 'rerank'],
   image_to_class_scores: ['Image class scores', 'Computer Vision', 'image-classification', 'classify'],
   image_to_token_and_pooled_features: ['Image token and pooled features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],

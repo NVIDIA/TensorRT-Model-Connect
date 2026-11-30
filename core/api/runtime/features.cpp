@@ -272,6 +272,12 @@ struct RelevanceStorage final : ResultStorage {
     }
     trtmc_relevance_view_v1 view{};
 };
+struct VideoRelevanceStorage final : ResultStorage {
+    explicit VideoRelevanceStorage(std::vector<float> scores)
+        : scores(std::move(scores)), view{this->scores.data(), this->scores.size()} {}
+    std::vector<float> scores;
+    trtmc_f32_view view;
+};
 struct DocumentRelevanceStorage final : ResultStorage {
     explicit DocumentRelevanceStorage(internal::DocumentRelevanceResult result)
         : value(std::move(result)) {
@@ -729,6 +735,46 @@ const trtmc_image_to_class_scores_api_v1 image_to_class_scores_api = {
     label_scores_result_view};
 static_assert(offsetof(trtmc_image_to_class_scores_api_v1, header) == 0);
 
+trtmc_status TRTMC_CALL video_relevance_run(trtmc_model* model,
+                                            const trtmc_text_video_to_relevance_request_v1* input,
+                                            const trtmc_config_view_v1* config, trtmc_result** out,
+                                            trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(input && out, "video relevance request and output are required");
+        const auto source = checked_span(input->candidates.data, input->candidates.size);
+        require(!source.empty(), "video relevance requires at least one candidate");
+        std::vector<internal::ImageView> frames;
+        const auto video = video_input(input->video, frames);
+        std::vector<std::string_view> candidates;
+        candidates.reserve(source.size());
+        for (const auto candidate : source)
+            candidates.push_back(string_view(candidate));
+        const internal::TextVideoToRelevanceRequest request{video,
+                                                            {candidates.data(), candidates.size()}};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family = require_interface<internal::ITextVideoToRelevance>(
+            model, internal::ITextVideoToRelevance::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::ITextVideoToRelevance>(),
+                             options.view());
+        auto scores = family.run(request, options.view());
+        result_require(scores.size() == candidates.size(),
+                       "video relevance score count differs from candidate count");
+        for (const float score : scores)
+            result_require(std::isfinite(score), "video relevance score is nonfinite");
+        *out = make_result<VideoRelevanceStorage>(std::move(scores));
+    });
+}
+
+const trtmc_text_video_to_relevance_api_v1 text_video_to_relevance_api = {
+    {1, 0, sizeof(trtmc_text_video_to_relevance_api_v1)},
+    video_relevance_run,
+    result_view<VideoRelevanceStorage, trtmc_f32_view>};
+static_assert(offsetof(trtmc_text_video_to_relevance_api_v1, header) == 0);
+
 trtmc_status TRTMC_CALL query_documents_run(
     trtmc_model* model, const trtmc_text_query_documents_to_relevance_request_v1* input,
     const trtmc_config_view_v1* config, trtmc_result** out, trtmc_error** error) noexcept {
@@ -1044,6 +1090,7 @@ const TaskBinding bindings[] = {
     {internal::IImageTextToEmbedding::kTask, 1, 0, &image_text_to_embedding_api.header},
     {internal::IPointsToEmbedding::kTask, 1, 0, &points_to_embedding_api.header},
     {internal::ITextPairToRelevance::kTask, 1, 0, &text_pair_to_relevance_api.header},
+    {internal::ITextVideoToRelevance::kTask, 1, 0, &text_video_to_relevance_api.header},
     {internal::ITextImageToRelevance::kTask, 1, 0, &text_image_to_relevance_api.header},
     {internal::ITextImageTextToRelevance::kTask, 1, 0, &text_image_text_to_relevance_api.header},
     {internal::IImageToClassScores::kTask, 1, 0, &image_to_class_scores_api.header},

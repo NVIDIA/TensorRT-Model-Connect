@@ -27,6 +27,11 @@ using ImageFeatureToken = trtmc_image_feature_token_v1;
 using VideoFeatureToken = trtmc_video_feature_token_v1;
 using SpatialFeatureMapView = trtmc_spatial_feature_map_v1;
 
+struct TextVideoToRelevanceRequest {
+    VideoInput video;
+    std::vector<std::string> candidates;
+};
+
 struct TextQueryDocumentsToRelevanceRequest {
     std::string query;
     std::vector<std::string> documents;
@@ -385,6 +390,54 @@ class DocumentRelevanceResult
         return {view_.scores, static_cast<std::size_t>(view_.count)};
     }
     uint32_t kind() const noexcept { return view_.kind; }
+};
+
+class VideoRelevanceResult : public detail::FeatureResultOwner<trtmc_f32_view> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    Span<const float> scores() const noexcept {
+        return {view_.data, static_cast<std::size_t>(view_.size)};
+    }
+};
+
+class TextVideoToRelevance {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_VIDEO_TO_RELEVANCE;
+    static constexpr uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        if (!table || table->major != kMajor || table->minor != kMinor ||
+            table->byte_size < sizeof(trtmc_text_video_to_relevance_api_v1))
+            throw Error(TRTMC_VERSION_MISMATCH, "incompatible video relevance Task table");
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    VideoRelevanceResult run(const TextVideoToRelevanceRequest& input,
+                             const Config& config = {}) const {
+        detail::VideoWireInputs backing;
+        const trtmc_text_video_to_relevance_request_v1 request{backing.video(input.video),
+                                                               backing.strings(input.candidates)};
+        const auto entries = config.c_entries();
+        const auto options = entries.view();
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        auto status = api_->run(state_->handle, &request, &options, &raw, &error);
+        VideoRelevanceResult result(state_, raw);
+        detail::check(state_->api, status, error);
+        error = nullptr;
+        status = api_->result_view(raw, &result.wire_view(), &error);
+        detail::check(state_->api, status, error);
+        return result;
+    }
+
+  private:
+    friend class Model;
+    TextVideoToRelevance(std::shared_ptr<detail::ModelState> state,
+                         const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_text_video_to_relevance_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_text_video_to_relevance_api_v1* api_;
 };
 
 class TextQueryDocumentsToRelevance {

@@ -49,6 +49,48 @@ void rejects(Function function, trtmc_status expected, const char* message) {
     check(rejected, message);
 }
 
+void video_relevance(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "features_video_relevance.bundle";
+    bundle(path, "relevance_video");
+    const float first[]{0.25F, 0, 0}, second[]{0.75F, 0, 0};
+    TextVideoToRelevanceRequest input{
+        {{ImageInput({first, 3}, 1, 1), ImageInput({second, 3}, 1, 1)}, {2.0, 2.5}},
+        {"zzz", "", "a", "zzz"}};
+    auto retained = Model::load(path.string(), options).task<TextVideoToRelevance>().run(input);
+    const auto model = Model::load(path.string(), options);
+    check(model.supports<TextVideoToRelevance>() && !model.supports<VideoToTokenFeatures>(),
+          "video scoring is independently advertised");
+    const auto task = model.task<TextVideoToRelevance>();
+    auto invalid = input;
+    invalid.video.timestamps_seconds = {2.5, 2.0};
+    rejects([&] { (void)task.run(invalid); }, TRTMC_INVALID_ARGUMENT,
+            "video scoring rejects nonmonotonic timestamps");
+    invalid = input;
+    invalid.video.frames.clear();
+    rejects([&] { (void)task.run(invalid); }, TRTMC_INVALID_ARGUMENT,
+            "video scoring rejects empty clips");
+    invalid = input;
+    invalid.candidates.clear();
+    rejects([&] { (void)task.run(invalid); }, TRTMC_INVALID_ARGUMENT,
+            "video scoring rejects empty candidate lists");
+    for (const auto* mode : {"relevance_video_short", "relevance_video_nan"}) {
+        const auto bad = root / (std::string(mode) + ".bundle");
+        bundle(bad, mode);
+        const auto bad_task = Model::load(bad.string(), options).task<TextVideoToRelevance>();
+        rejects([&] { (void)bad_task.run(input); }, TRTMC_INTERNAL_ERROR,
+                "video scoring rejects malformed family results");
+        std::filesystem::remove(bad);
+    }
+    input = {};
+    const auto scores = retained.scores();
+    const std::vector<float> expected{3.75F, 0.75F, 1.75F, 3.75F};
+    check(scores.size() == expected.size() &&
+              std::equal(scores.begin(), scores.end(), expected.begin()),
+          "owned scores preserve candidate order and duplicates after model and input release");
+    std::filesystem::remove(path);
+}
+
 void video_features(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
     using namespace trtmc;
     const auto path = root / "features_video_tokens.bundle";
@@ -671,6 +713,7 @@ int main(int argc, char** argv) {
         trtmc::LoadOptions options;
         options.runtime_root = root.string();
         video_features(root, options);
+        video_relevance(root, options);
         spectral_features(root, options);
 
         document_features(root, options);
