@@ -4,6 +4,7 @@
  */
 
 #include "families/mellum/runtime/tokenizer.h"
+#include "families/mellum/runtime/tokenizer_detail.h"
 
 #include <algorithm>
 #include <cassert>
@@ -23,7 +24,47 @@
 #include <vector>
 
 namespace trtmc {
+namespace mellum_detail {
+char32_t read_utf8(const char*& p, const char* end) {
+    if (p >= end)
+        return 0xFFFD;
+    unsigned char c = static_cast<unsigned char>(*p);
+    if (c < 0x80) {
+        ++p;
+        return c;
+    }
+    if ((c & 0xE0) == 0xC0 && end - p >= 2) {
+        char32_t cp =
+            (static_cast<char32_t>(c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F);
+        p += 2;
+        return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && end - p >= 3) {
+        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
+                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 6) |
+                      (static_cast<unsigned char>(p[2]) & 0x3F);
+        p += 3;
+        return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && end - p >= 4) {
+        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
+                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 12) |
+                      (static_cast<char32_t>(static_cast<unsigned char>(p[2]) & 0x3F) << 6) |
+                      (static_cast<unsigned char>(p[3]) & 0x3F);
+        p += 4;
+        return cp;
+    }
+    ++p;
+    return 0xFFFD;
+}
+
+bool is_letter(char32_t cp) {
+    return u_isalpha(static_cast<UChar32>(cp));
+}
+
+} // namespace mellum_detail
 namespace {
+using mellum_detail::read_utf8;
 
 // ─── UTF-8 helpers ───
 
@@ -80,38 +121,6 @@ inline std::string utf32_to_utf8(char32_t cp) {
 }
 
 // Read one UTF-8 codepoint from raw bytes, advance ptr. Returns 0xFFFD on error.
-inline char32_t read_utf8(const char*& p, const char* end) {
-    if (p >= end)
-        return 0xFFFD;
-    unsigned char c = static_cast<unsigned char>(*p);
-    if (c < 0x80) {
-        ++p;
-        return c;
-    }
-    if ((c & 0xE0) == 0xC0 && end - p >= 2) {
-        char32_t cp =
-            (static_cast<char32_t>(c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F);
-        p += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && end - p >= 3) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[2]) & 0x3F);
-        p += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && end - p >= 4) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[2]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[3]) & 0x3F);
-        p += 4;
-        return cp;
-    }
-    ++p;
-    return 0xFFFD;
-}
 
 // ─── GPT-2 byte encoder: byte value <-> Unicode codepoint ───
 
@@ -166,9 +175,7 @@ enum class Variant { kGpt2, kQwen3, kBloom, kDeepSeek, kClip };
 
 // ── Character classification ──
 
-inline bool is_letter(char32_t cp) {
-    return u_isalpha(static_cast<UChar32>(cp));
-}
+using mellum_detail::is_letter;
 
 inline bool is_digit(char32_t cp) {
     const auto category = u_charType(static_cast<UChar32>(cp));

@@ -2,18 +2,21 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "families/mellum/runtime/bpe_tokenizer.cpp"
+#include "families/mellum/runtime/tokenizer.h"
+#include "families/mellum/runtime/tokenizer_detail.h"
 
 #include <iostream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 
 int main() {
     try {
-        if (trtmc::pretok::is_letter(U'،') || trtmc::pretok::is_letter(U'١') ||
-            !trtmc::pretok::is_letter(U'ب') || !trtmc::pretok::is_letter(U'a'))
+        if (trtmc::mellum_detail::is_letter(U'،') || trtmc::mellum_detail::is_letter(U'١') ||
+            !trtmc::mellum_detail::is_letter(U'ب') || !trtmc::mellum_detail::is_letter(U'a'))
             throw std::runtime_error("Arabic punctuation and numbers must not be letters");
         for (const std::string input : {std::string("\xe2", 1), std::string("\xf0\x9f", 2)}) {
             const char* cursor = input.data();
-            if (trtmc::read_utf8(cursor, cursor + input.size()) != 0xfffd)
+            if (trtmc::mellum_detail::read_utf8(cursor, cursor + input.size()) != 0xfffd)
                 throw std::runtime_error("Truncated UTF-8 must reach replacement handling");
         }
         nlohmann::json json = {
