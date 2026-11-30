@@ -41,6 +41,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/gemma3n/tests/data/test_img.jpeg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
+- `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
