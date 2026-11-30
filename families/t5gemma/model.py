@@ -9,14 +9,15 @@ from .config import parse_config
 from .weights import open_weights
 
 
-def _validate_request(request):
+def build(request, writer):
     if request.task != "conditional_text_generation" or request.backend != "trt":
         raise ValueError("T5Gemma requires conditional_text_generation and the trt backend")
     if request.precision != "fp32":
         raise ValueError("T5Gemma supports FP32 only")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("t5gemma does not support dynamic_kv_cache")
     if (
-        request.dynamic_kv_cache
-        or request.max_batch_size != 1
+        request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.image_height is not None
@@ -29,9 +30,6 @@ def _validate_request(request):
     ):
         raise ValueError("T5Gemma requires unquantized batch-one, single-GPU text execution")
 
-
-def build(request, writer):
-    _validate_request(request)
     directory = request.model_dir
     raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     generation_path = directory / "generation_config.json"
