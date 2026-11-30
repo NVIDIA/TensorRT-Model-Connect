@@ -81,6 +81,13 @@ def _validate(actual, expected, prefix):
 def validate_config(model, processor):
     _validate(model, MODEL_CONFIG, "model")
     _validate(processor, PROCESSOR_CONFIG, "processor")
+    for key, value in (("do_rescale", True), ("rescale_factor", 1 / 255)):
+        if key in processor:
+            _validate(processor[key], value, f"processor.{key}")
+    if "crop_size" in processor:
+        size = processor["crop_size"]
+        expected = {"height": IMAGE, "width": IMAGE} if isinstance(size, dict) else IMAGE
+        _validate(size, expected, "processor.crop_size")
 
 
 def validate_tokenizer(source):
@@ -114,8 +121,11 @@ def validate_tokenizer(source):
         ],
     }, "tokenizer")
     byte_level = tokenizer["pre_tokenizer"]["pretokenizers"][1]
-    if byte_level.get("use_regex", True) is not True or tokenizer["model"].get("byte_fallback", False) is not False:
-        raise ValueError("X-CLIP tokenizer has unsupported ByteLevel or BPE options")
+    if byte_level.get("use_regex", True) is not True:
+        raise ValueError("X-CLIP tokenizer requires the ByteLevel regex")
+    for option in ("byte_fallback", "ignore_merges"):
+        if tokenizer["model"].get(option, False) is not False:
+            raise ValueError(f"X-CLIP tokenizer has unsupported BPE option {option}")
     validate_tokenizer_vocabulary(tokenizer["model"].get("vocab"), tokenizer["model"].get("merges"))
 
 

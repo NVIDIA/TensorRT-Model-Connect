@@ -95,3 +95,32 @@ def test_tokenizer_size_and_version_checked_before_model_load():
         c.validate_tokenizer(b" " * (c.MAX_TOKENIZER_BYTES + 1))
     with pytest.raises(ValueError, match="tokenizer.version"):
         c.validate_tokenizer(b'{"version":"2.0"}')
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("do_rescale", False),
+    ("do_rescale", 1),
+    ("rescale_factor", 1.0),
+    ("rescale_factor", None),
+    ("crop_size", 192),
+    ("crop_size", {"height": 224, "width": 192}),
+])
+def test_processor_rejects_unsupported_optional_transforms(key, value):
+    with pytest.raises(ValueError, match=key):
+        validate_config(MODEL_CONFIG, {**PROCESSOR_CONFIG, key: value})
+
+
+def test_explicit_processor_defaults_are_supported():
+    validate_config(MODEL_CONFIG, {
+        **PROCESSOR_CONFIG, "do_rescale": True, "rescale_factor": 1 / 255,
+        "crop_size": {"height": 224, "width": 224},
+    })
+
+
+def test_local_checkpoint_evidence_uses_the_override(tmp_path):
+    from families.x_clip.tests.test_e2e import MANIFEST, _checkpoint_source
+
+    assert _checkpoint_source(str(tmp_path)) == {"model_dir": str(tmp_path)}
+    assert _checkpoint_source(None) == {
+        "hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"],
+    }

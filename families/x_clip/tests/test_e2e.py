@@ -61,14 +61,25 @@ def _verify_unmatched(request):
     pytest.fail(f"No collected E2E case matches {sorted(wanted)}")
 
 
+def _checkpoint_source(model_dir):
+    if model_dir:
+        return {"model_dir": model_dir}
+    return {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+
+
 @pytest.fixture(scope="session")
-def snapshot():
+def checkpoint_source():
+    return _checkpoint_source(os.environ.get("TRTMC_X_CLIP_MODEL_DIR"))
+
+
+@pytest.fixture(scope="session")
+def snapshot(checkpoint_source):
+    if "model_dir" in checkpoint_source:
+        return Path(checkpoint_source["model_dir"])
+
     from huggingface_hub import snapshot_download
 
-    explicit = os.environ.get("TRTMC_X_CLIP_MODEL_DIR")
-    if explicit:
-        return Path(explicit)
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    return Path(snapshot_download(repo_id=checkpoint_source["hf_id"], revision=checkpoint_source["hf_revision"],
                                   local_files_only=True, allow_patterns=[
                                       "config.json", "preprocessor_config.json", "model.safetensors",
                                       "tokenizer_config.json", "tokenizer.json", "special_tokens_map.json",
@@ -188,8 +199,7 @@ def test_xclip_e2e(case_name, request, tmp_path):
         _verify_unmatched(request)
     case = CASES[case_name]
     candidates = case["candidates"]
-    record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"],
-                                   "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", request.getfixturevalue("checkpoint_source"))
     bundle = request.getfixturevalue("xclip_bundle")
     model, tokenizer = request.getfixturevalue("xclip_reference")
 
