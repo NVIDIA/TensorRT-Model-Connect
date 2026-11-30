@@ -126,7 +126,8 @@ def parse_config(config, generation, sequence_length):
         raise ValueError("T5Gemma max_sequence_length must be in [1, 512]")
     encoder = _module(config.get("encoder"), sequence_length, decoder=False)
     decoder = _module(config.get("decoder"), sequence_length, decoder=True)
-    if config["decoder"].get("cross_attention_hidden_size") != encoder.hidden:
+    cross_hidden = _positive_int(config["decoder"], "cross_attention_hidden_size")
+    if cross_hidden != encoder.hidden:
         raise ValueError("cross_attention_hidden_size must equal the encoder hidden size")
     if encoder.vocab != decoder.vocab:
         raise ValueError("encoder and decoder must share the tokenizer vocabulary")

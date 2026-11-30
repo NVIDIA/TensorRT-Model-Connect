@@ -108,3 +108,10 @@ def test_softcap_defaults_are_distinct_from_explicit_null(module_config, explici
 def test_config_json_requires_objects_and_rejects_duplicate_keys(text):
     with pytest.raises(ValueError):
         parse_json_object(text)
+
+
+def test_cross_attention_width_requires_an_integer(module_config):
+    raw = config_for(module_config)
+    raw["decoder"]["cross_attention_hidden_size"] = float(module_config["hidden_size"])
+    with pytest.raises(ValueError, match="cross_attention_hidden_size"):
+        parse_config(raw, {"bos_token_id": 2, "eos_token_id": 1}, 32)
