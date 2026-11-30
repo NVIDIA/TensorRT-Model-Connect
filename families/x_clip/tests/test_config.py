@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -58,14 +59,20 @@ def test_unqualified_precision_fails_before_engine_build(precision, tmp_path):
         build(request, object())
 
 
-def test_vocabulary_validation_matches_the_runtime():
+def _tokenizer_vocab():
     from families.x_clip import config as c
 
     symbols = list(c.byte_symbols())
     entries = symbols + [symbol + "</w>" for symbol in symbols] + ["ab", "ab</w>"]
     entries += [f"token-{i}" for i in range(c.BOS - len(entries))]
     entries.extend(["<|startoftext|>", "<|endoftext|>"])
-    vocab = dict(zip(entries, range(c.VOCAB), strict=True))
+    return dict(zip(entries, range(c.VOCAB), strict=True))
+
+
+def test_vocabulary_validation_matches_the_runtime():
+    from families.x_clip import config as c
+
+    vocab = _tokenizer_vocab()
     c.validate_tokenizer_vocabulary(vocab, ["a b", "a b</w>"])
     for bad_id, diagnostic in (
         (True, "invalid vocabulary entry"),
@@ -125,3 +132,18 @@ def test_local_checkpoint_evidence_uses_the_override(tmp_path):
     assert _checkpoint_source(None) == {
         "hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"],
     }
+
+
+@pytest.mark.parametrize(("option", "invalid"), [
+    ("use_regex", False), ("byte_fallback", True), ("ignore_merges", True),
+])
+def test_tokenizer_rejects_unsupported_options(option, invalid):
+    from families.x_clip import config as c
+
+    tokenizer = deepcopy(c._TOKENIZER_PROFILE)
+    tokenizer["model"].update(vocab=_tokenizer_vocab(), merges=[])
+    c.validate_tokenizer(json.dumps(tokenizer))
+    target = tokenizer["pre_tokenizer"]["pretokenizers"][1] if option == "use_regex" else tokenizer["model"]
+    target[option] = invalid
+    with pytest.raises(ValueError, match=option):
+        c.validate_tokenizer(json.dumps(tokenizer))

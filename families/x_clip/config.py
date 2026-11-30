@@ -94,39 +94,41 @@ def validate_config(model, processor):
         _validate(size, expected, "processor.crop_size")
 
 
+_TOKENIZER_PROFILE = {
+    "version": "1.0",
+    "normalizer": {"type": "Sequence", "normalizers": [
+        {"type": "NFC"},
+        {"type": "Replace", "pattern": {"Regex": r"\s+"}, "content": " "},
+        {"type": "Lowercase"},
+    ]},
+    "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+        {"type": "Split", "behavior": "Removed", "invert": True, "pattern": {
+            "Regex": (r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|"
+                      r"[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"),
+        }},
+        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True},
+    ]},
+    "post_processor": {"type": "RobertaProcessing", "cls": ["<|startoftext|>", BOS],
+                       "sep": ["<|endoftext|>", EOS], "trim_offsets": False,
+                       "add_prefix_space": False},
+    "model": {"type": "BPE", "dropout": None, "unk_token": "<|endoftext|>",
+              "continuing_subword_prefix": "", "end_of_word_suffix": "</w>", "fuse_unk": False},
+    "added_tokens": [
+        {"id": BOS, "content": "<|startoftext|>", "single_word": False,
+         "lstrip": False, "rstrip": False, "normalized": True, "special": True},
+        {"id": EOS, "content": "<|endoftext|>", "single_word": False,
+         "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+    ],
+}
+
 def validate_tokenizer(source):
     if not 0 < len(source) <= MAX_TOKENIZER_BYTES:
         raise ValueError("X-CLIP tokenizer has an invalid size")
     tokenizer = json.loads(source, object_pairs_hook=_unique_fields)
-    _validate(tokenizer, {
-        "version": "1.0",
-        "normalizer": {"type": "Sequence", "normalizers": [
-            {"type": "NFC"},
-            {"type": "Replace", "pattern": {"Regex": r"\s+"}, "content": " "},
-            {"type": "Lowercase"},
-        ]},
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "behavior": "Removed", "invert": True, "pattern": {
-                "Regex": (r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|"
-                          r"[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"),
-            }},
-            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True},
-        ]},
-        "post_processor": {"type": "RobertaProcessing", "cls": ["<|startoftext|>", BOS],
-                           "sep": ["<|endoftext|>", EOS], "trim_offsets": False,
-                           "add_prefix_space": False},
-        "model": {"type": "BPE", "dropout": None, "unk_token": "<|endoftext|>",
-                  "continuing_subword_prefix": "", "end_of_word_suffix": "</w>", "fuse_unk": False},
-        "added_tokens": [
-            {"id": BOS, "content": "<|startoftext|>", "single_word": False,
-             "lstrip": False, "rstrip": False, "normalized": True, "special": True},
-            {"id": EOS, "content": "<|endoftext|>", "single_word": False,
-             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
-        ],
-    }, "tokenizer")
+    _validate(tokenizer, _TOKENIZER_PROFILE, "tokenizer")
     byte_level = tokenizer["pre_tokenizer"]["pretokenizers"][1]
     if byte_level.get("use_regex", True) is not True:
-        raise ValueError("X-CLIP tokenizer requires the ByteLevel regex")
+        raise ValueError("X-CLIP tokenizer requires the ByteLevel use_regex option")
     for option in ("byte_fallback", "ignore_merges"):
         if tokenizer["model"].get(option, False) is not False:
             raise ValueError(f"X-CLIP tokenizer has unsupported BPE option {option}")
