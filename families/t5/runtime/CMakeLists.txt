@@ -66,6 +66,17 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/families/t5/tests/data/precompiled-unigram.json
   )
 
+  add_executable(test_t5_added_tokens
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_added_tokens.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_added_tokens PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_added_tokens PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_added_tokens PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_added_tokens COMMAND test_t5_added_tokens
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/data/precompiled-unigram.json
+  )
+
   add_executable(test_t5_runtime_config
     ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_t5_runtime_config.cpp
   )

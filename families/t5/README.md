@@ -69,6 +69,14 @@ replacement offsets and UTF-8 pools fail at load. The family owns its Unicode
 `t5_precompiled_normalizer` covers mapping-dependent results, composition,
 deletion, stage order, corrupt maps, valid suffix pools and missing/null controls.
 
-These scoped regressions do not establish full tokenizer or added-token parity,
+Added tokens are extracted before or after normalization according to their
+`normalized` flag. Matching uses the leftmost occurrence and longest content,
+preserves repeated special-token IDs, and applies Unicode `lstrip`/`rstrip`.
+`WhitespaceSplit` uses Unicode White_Space, including NEXT LINE (U+0085).
+`t5_added_tokens` covers these paths, special framing and rejection of
+unsupported `single_word` or empty normalized patterns. Raw and normalized
+patterns are stored separately; normalization of patterns happens at load.
+
+These scoped regressions do not establish every tokenizer profile or decode parity,
 GPU generation quality or performance. Host score storage grows from 32 to 64
 bits; charsmap/trie storage is now loaded, and memory/latency are unmeasured.
