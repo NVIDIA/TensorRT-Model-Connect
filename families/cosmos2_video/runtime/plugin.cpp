@@ -200,7 +200,9 @@ class Pipeline final : public internal::IModel, public internal::IInitialImageTe
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
-    if (context.kv_cache_size_bytes || context.reader.info().task != "initial_image_text_to_video")
+    if (context.kv_cache_size_bytes)
+        throw std::invalid_argument("cosmos2_video does not support --kv-cache-size");
+    if (context.reader.info().task != "initial_image_text_to_video")
         throw std::invalid_argument(
             "Cosmos Predict2 supports fixed-profile image-conditioned video");
     const auto raw = cosmos2_video::section(context.reader, "runtime.json");

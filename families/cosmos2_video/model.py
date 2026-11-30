@@ -118,6 +118,8 @@ def compile_component(module, inputs, names, outputs, verbose=False):
 
 
 def build(request, writer):
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("cosmos2_video does not support dynamic_kv_cache")
     if request.backend != "trt" or request.task != "initial_image_text_to_video":
         raise ValueError("Cosmos Predict2 requires TensorRT initial-image/text-to-video execution")
     if (
@@ -125,7 +127,6 @@ def build(request, writer):
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.dynamic_kv_cache
         or request.fp32_layers
         or request.quantization not in (None, "none")
         or request.mtp_seq_len is not None
