@@ -15,9 +15,8 @@ _SUPPORT = FamilySupport(
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
-    if (
-        metadata.model_type == "t5gemma"
-        and metadata.architectures == ("T5GemmaForConditionalGeneration",)
+    if metadata.model_type == "t5gemma" and metadata.architectures == (
+        "T5GemmaForConditionalGeneration",
     ):
         return _SUPPORT
     return None

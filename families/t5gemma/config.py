@@ -132,6 +132,8 @@ def parse_config(config, generation, sequence_length):
         sequence_length=sequence_length,
         decoder_start=_token(start, vocab, "decoder_start_token_id"),
         eos=tuple(_token(value, vocab, "eos_token_id") for value in eos),
-        pad=_token(generation.get("pad_token_id", config.get("pad_token_id")), vocab, "pad_token_id"),
+        pad=_token(
+            generation.get("pad_token_id", config.get("pad_token_id")), vocab, "pad_token_id"
+        ),
         logit_cap=_positive_number(config["decoder"], "final_logit_softcapping", optional=True),
     )
