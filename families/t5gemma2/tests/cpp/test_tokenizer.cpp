@@ -69,6 +69,15 @@ int main() {
             fallback->encode("a") != std::vector<int32_t>{1})
             throw std::runtime_error("SentencePiece byte fallback must retain known symbols");
 
+        auto bare_config = nlohmann::json::parse(fallback_encoder);
+        bare_config["normalizer"] = nullptr;
+        bare_config["pre_tokenizer"] = nullptr;
+        serialized = bare_config.dump();
+        auto bare_fallback = trtmc::CreateBpeTokenizer(serialized.data(), serialized.size(), false);
+        if (bare_fallback->encode("é") != std::vector<int32_t>{2, 3} ||
+            bare_fallback->encode("a") != std::vector<int32_t>{1})
+            throw std::runtime_error("Bare BPE byte fallback must retain known symbols");
+
         const auto byte_config = nlohmann::json::parse(
             R"json({"model":{"vocab":{"<0x":0,"41>":1,"<0x41>":2,"<0xC3>":3,"<0xA9>":4,"<0xE2>":5,"<0x82>":6},"merges":[]},"decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}})json");
         serialized = byte_config.dump();
