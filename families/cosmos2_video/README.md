@@ -21,3 +21,9 @@ float video output through the public SDK, and verify the CLI PNG output.
 The first decoded frame is marked as conditioned context. Checkpoint access
 must be granted before the pinned manifest can run. Store generated plans,
 videos and evidence outside source control.
+
+The independent Diffusers reference requires `cosmos_guardrail` and the two
+additional pinned checkpoint repositories declared in `hf_dependencies` in
+the manifest. Its child process resolves the upstream library's default
+repository names through private aliases to those exact cached snapshots.
+It keeps the shared cache unchanged and runs with network access disabled.

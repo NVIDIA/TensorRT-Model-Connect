@@ -5,3 +5,4 @@ accelerate>=1.0
 Pillow>=10
 sentencepiece>=0.1.99
 onnx>=1.18
+cosmos_guardrail==0.3.2
