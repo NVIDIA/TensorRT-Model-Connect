@@ -1,3 +1,3 @@
 numpy
 torch
-transformers>=5.20
+transformers==5.2.0
