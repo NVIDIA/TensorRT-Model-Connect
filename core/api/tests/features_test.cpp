@@ -208,11 +208,13 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
         {0, -1, 0}, {17, 0, 1}, {18, 1, 2}, {1, -2, 3}};
     const auto tokens = result.tokens();
     check(tokens.size() == expected.size(), "one document token record per feature row");
-    for (size_t i = 0; i < expected.size(); ++i)
-        check(tokens[i].token_id == expected[i].token_id &&
-                  tokens[i].word_index == expected[i].word_index &&
-                  tokens[i].token_index == expected[i].token_index,
-              "every feature row retains its token ID, input word and token position");
+    if (tokens.size() == expected.size()) {
+        for (size_t i = 0; i < expected.size(); ++i)
+            check(tokens[i].token_id == expected[i].token_id &&
+                      tokens[i].word_index == expected[i].word_index &&
+                      tokens[i].token_index == expected[i].token_index,
+                  "every feature row retains its token ID, input word and token position");
+    }
     check(result.features().rows == 4 && result.features().values[2] == 0.25F &&
               result.features().values[4] == 2 && result.source_word_count() == 2,
           "document words preserve order, original pixel boxes and explicit text-token mapping");

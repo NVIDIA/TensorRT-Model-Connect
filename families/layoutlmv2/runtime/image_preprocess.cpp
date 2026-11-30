@@ -49,8 +49,11 @@ std::vector<float> image_pixels(const internal::ImageView& image) {
             static_cast<uint64_t>(image.height) * image.width * 3 * (byte ? 1 : sizeof(float)))
         throw std::invalid_argument("Invalid LayoutLMv2 RGB storage");
     const auto xp = plan(image.width, 224), yp = plan(image.height, 224);
-    std::vector<float> horizontal(static_cast<size_t>(image.height) * 224 * 3);
-    for (uint32_t y = 0; y < image.height; ++y)
+    std::vector<float> horizontal(224 * 3);
+    std::vector<float> output(3 * 224 * 224, 0);
+    // Stream rows so scratch does not expand a narrow source to height * 224.
+    // Each output accumulates source rows in the original ascending order.
+    for (uint32_t y = 0; y < image.height; ++y) {
         for (uint32_t x = 0; x < 224; ++x)
             for (uint32_t c = 0; c < 3; ++c) {
                 const auto& span = xp[x];
@@ -65,18 +68,19 @@ std::vector<float> image_pixels(const internal::ImageView& image) {
                         throw std::invalid_argument("Invalid LayoutLMv2 RGB value");
                     sum += value * span.weights[k];
                 }
-                horizontal[(static_cast<size_t>(y) * 224 + x) * 3 + c] = sum;
+                horizontal[x * 3 + c] = sum;
             }
-    std::vector<float> output(3 * 224 * 224);
-    for (uint32_t y = 0; y < 224; ++y)
-        for (uint32_t x = 0; x < 224; ++x)
-            for (uint32_t c = 0; c < 3; ++c) {
-                const auto& span = yp[y];
-                float sum = 0;
-                for (size_t k = 0; k < span.weights.size(); ++k)
-                    sum += horizontal[((span.first + k) * 224 + x) * 3 + c] * span.weights[k];
-                output[(static_cast<size_t>(2 - c) * 224 + y) * 224 + x] = sum;
-            }
+        for (uint32_t target = 0; target < 224; ++target) {
+            const auto& span = yp[target];
+            if (y < static_cast<size_t>(span.first) || y - span.first >= span.weights.size())
+                continue;
+            const auto weight = span.weights[y - span.first];
+            for (uint32_t x = 0; x < 224; ++x)
+                for (uint32_t c = 0; c < 3; ++c)
+                    output[(static_cast<size_t>(2 - c) * 224 + target) * 224 + x] +=
+                        horizontal[x * 3 + c] * weight;
+        }
+    }
     return output;
 }
 } // namespace trtmc::layoutlmv2

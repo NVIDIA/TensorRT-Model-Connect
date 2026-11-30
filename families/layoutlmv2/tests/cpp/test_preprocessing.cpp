@@ -30,6 +30,9 @@ int main() {
         if (tokenizer->encode("Ա") != tokenizer->encode("ա") ||
             tokenizer->encode("Ա") != std::vector<int32_t>{4})
             throw std::runtime_error("Unicode lowercase must cover Armenian text");
+        if (tokenizer->encode("cafe𫠠cafe") != std::vector<int32_t>{0} ||
+            tokenizer->encode("cafe𫤠cafe") != std::vector<int32_t>{3, 0, 3})
+            throw std::runtime_error("CJK boundary must match BertNormalizer");
         std::string repeated;
         for (int i = 0; i < 5000; ++i)
             repeated += "[CLS]";
@@ -42,6 +45,13 @@ int main() {
         if (!std::isfinite(image.at(56)) || std::abs(image.at(56) - 0.0044643283F) > 1e-6F)
             throw std::runtime_error(
                 "Float resize must retain the pinned Torchvision fractional pixel");
+        std::vector<uint8_t> scan(100000 * 32 * 3, 73);
+        const trtmc::internal::ImageView tall{
+            scan.data(), scan.size(), 100000, 32, 3, trtmc::internal::ImageFormat::UInt8};
+        const auto resized = trtmc::layoutlmv2::image_pixels(tall);
+        for (const auto pixel : resized)
+            if (!std::isfinite(pixel) || std::abs(pixel - 73.0F) > 0.01F)
+                throw std::runtime_error("Streaming resize changed tall-scan values");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
