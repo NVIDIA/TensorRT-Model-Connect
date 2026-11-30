@@ -208,6 +208,7 @@ def _run_json(
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             env=env,
             timeout=int(case.get("runtime_timeout_s", 3600)),
         )

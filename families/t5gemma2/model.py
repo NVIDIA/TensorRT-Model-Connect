@@ -275,6 +275,10 @@ def build(request, writer):
         raise NotImplementedError(
             "T5Gemma 2 merged attention requires matching encoder and decoder widths"
         )
+    for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        value = cfg[name]
+        if type(value) is not int or not 0 <= value < cfg["vocab_size"]:
+            raise ValueError(f"T5Gemma 2 {name} must be an integer within the vocabulary")
     from safetensors import safe_open
 
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as handle:

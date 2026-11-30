@@ -61,6 +61,14 @@ int main() {
             throw std::runtime_error(
                 "ByteLevel must replace incomplete UTF-8 after joining tokens");
 
+        const std::string fallback_encoder =
+            R"json({"model":{"vocab":{"▁":0,"a":1,"<0xC3>":2,"<0xA9>":3},"merges":[],"byte_fallback":true},"normalizer":{"type":"Replace","pattern":{"String":" "},"content":"▁"}})json";
+        auto fallback =
+            trtmc::CreateBpeTokenizer(fallback_encoder.data(), fallback_encoder.size(), false);
+        if (fallback->encode("é") != std::vector<int32_t>{2, 3} ||
+            fallback->encode("a") != std::vector<int32_t>{1})
+            throw std::runtime_error("SentencePiece byte fallback must retain known symbols");
+
         const auto byte_config = nlohmann::json::parse(
             R"json({"model":{"vocab":{"<0x":0,"41>":1,"<0x41>":2,"<0xC3>":3,"<0xA9>":4,"<0xE2>":5,"<0x82>":6},"merges":[]},"decoder":{"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}})json");
         serialized = byte_config.dump();

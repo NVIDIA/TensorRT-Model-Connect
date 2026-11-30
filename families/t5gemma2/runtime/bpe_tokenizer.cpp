@@ -645,14 +645,28 @@ class BpeTokenizer final : public ITokenizer {
             return decode_sequence(ids);
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
+        case DecoderType::kNone: {
+            std::string text;
+            bool first = true;
+            for (const auto id : ids) {
+                if (mSpecialIds.count(id) || id < 0 || static_cast<size_t>(id) >= mVocab.size() ||
+                    mVocab[id].empty())
+                    continue;
+                if (!first)
+                    text += ' ';
+                text += mVocab[id];
+                first = false;
+            }
+            return text;
+        }
         case DecoderType::kByteLevel:
-            return byte_decode(joined);
+            return decode_bytelevel_tokens(ids);
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);
         case DecoderType::kSequence:
             return decode_sequence(ids);
         }
-        return byte_decode(joined);
+        return decode_bytelevel_tokens(ids);
     }
 
     int32_t id_for_token(std::string_view token) const override {
@@ -670,7 +684,7 @@ class BpeTokenizer final : public ITokenizer {
   private:
     BpeTokenizer() = default;
 
-    enum class DecoderType { kByteLevel, kMetaspace, kSequence };
+    enum class DecoderType { kNone, kByteLevel, kMetaspace, kSequence };
 
     std::string normalize_text(const std::string& text) const {
         if (!mNormalizeLowercase && !mNormalizeWhitespace) {
@@ -864,6 +878,8 @@ class BpeTokenizer final : public ITokenizer {
             if (!chars.empty() && !mEndOfWordSuffix.empty()) {
                 chars.back() += mEndOfWordSuffix;
             }
+            if (mByteFallback)
+                chars = apply_byte_fallback_encode(std::move(chars));
             auto tokens = apply_merges(std::move(chars));
             for (const auto& token : tokens) {
                 auto it = mTokenToId.find(token);
@@ -875,6 +891,29 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     // ─── Decoding helpers ───
+
+    std::string decode_bytelevel_tokens(const std::vector<int32_t>& ids) const {
+        std::string bytes;
+        for (const auto id : ids) {
+            if (mSpecialIds.count(id) || id < 0 || static_cast<size_t>(id) >= mVocab.size())
+                continue;
+            const auto& piece = mVocab[id];
+            std::string mapped;
+            size_t position = 0;
+            bool all_mapped = true;
+            while (position < piece.size()) {
+                const auto codepoint = utf8_to_char32(piece, position);
+                const auto found = byte_tables().cp_to_byte.find(codepoint);
+                if (found == byte_tables().cp_to_byte.end()) {
+                    all_mapped = false;
+                    break;
+                }
+                mapped.push_back(static_cast<char>(found->second));
+            }
+            bytes += all_mapped ? mapped : piece;
+        }
+        return utf8_replace(bytes);
+    }
 
     std::string join_vocab_tokens(const std::vector<int32_t>& ids) const {
         std::string joined;
@@ -1326,9 +1365,10 @@ class BpeTokenizer final : public ITokenizer {
             mAddPrefixSpace = pt.value("add_prefix_space", true);
             mPreTokenizerVariant = pretok::Variant::kGemma;
         } else if (pt_type == "Sequence") {
-            int digit_group = 0;
-            mPreTokenizerVariant = detect_split_variant(pt, digit_group);
-            mPreTokenizerDigitGroup = digit_group;
+            const auto& children = pt.at("pretokenizers");
+            if (children.size() != 1 || children.at(0).value("type", "") != "ByteLevel")
+                throw std::runtime_error("Unsupported T5Gemma 2 pre-tokenizer sequence");
+            detect_pre_tokenizer(nlohmann::json{{"pre_tokenizer", children.at(0)}});
         } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
             // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
             // pre-tokenizer with spaces already normalized to U+2581.
@@ -1345,7 +1385,7 @@ class BpeTokenizer final : public ITokenizer {
 
     DecoderType classify_decoder_type(const nlohmann::json& j) const {
         if (!j.contains("decoder") || j["decoder"].is_null()) {
-            return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+            return DecoderType::kNone;
         }
         std::string dt = j["decoder"].value("type", "");
         if (dt == "ByteLevel")
