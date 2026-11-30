@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from families.t5gemma.config import parse_config
+from families.t5gemma.weights import weight_layout
+
+
+@pytest.fixture
+def module_config():
+    return {
+        "model_type": "t5_gemma_module",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "vocab_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 8,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "max_position_embeddings": 64,
+        "query_pre_attn_scalar": 8,
+        "rms_norm_eps": 1e-6,
+        "attn_logit_softcapping": 50.0,
+        "rope_theta": 10000.0,
+    }
+
+
+def config_for(module):
+    return {
+        "architectures": ["T5GemmaForConditionalGeneration"],
+        "model_type": "t5gemma",
+        "is_encoder_decoder": True,
+        "encoder": module,
+        "decoder": {
+            **module,
+            "is_decoder": True,
+            "hidden_size": 24,
+            "cross_attention_hidden_size": module["hidden_size"],
+            "final_logit_softcapping": 30.0,
+        },
+        "pad_token_id": 0,
+    }
+
+
+def test_separate_embeddings_and_compact_cross_projection(module_config):
+    config = parse_config(
+        config_for(module_config), {"bos_token_id": 2, "eos_token_id": [1, 107]}, 32
+    )
+    layout = weight_layout(config)
+    assert config.decoder_start == 2
+    assert config.eos == (1, 107)
+    assert layout["model.encoder.embed_tokens.weight"] == (128, 32)
+    assert layout["model.decoder.embed_tokens.weight"] == (128, 24)
+    assert layout["model.decoder.layers.0.cross_attn.k_proj.weight"] == (16, 32)
+    assert layout["model.decoder.layers.0.cross_attn.q_proj.weight"] == (32, 24)
+    assert layout["model.decoder.layers.0.cross_attn.o_proj.weight"] == (24, 32)
+    assert "lm_head.out_proj.weight" not in layout
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("attention_bias", True),
+        ("hidden_activation", "relu"),
+        ("head_dim", 7),
+        ("num_key_value_heads", 3),
+        ("num_hidden_layers", 3),
+        ("layer_types", ["linear_attention", "full_attention"]),
+        ("rope_scaling", {"rope_type": "linear", "factor": 2}),
+        ("rms_norm_eps", float("nan")),
+    ],
+)
+def test_reject_unsupported_module_geometry(module_config, field, value):
+    with pytest.raises(ValueError, match=field):
+        parse_config(
+            config_for({**module_config, field: value}), {"bos_token_id": 2, "eos_token_id": 1}, 32
+        )
