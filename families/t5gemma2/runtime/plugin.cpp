@@ -123,7 +123,9 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
-    if (context.kv_cache_size_bytes || context.reader.info().task != "text_continuation")
+    if (context.kv_cache_size_bytes)
+        throw std::invalid_argument("t5gemma2 does not support --kv-cache-size");
+    if (context.reader.info().task != "text_continuation")
         throw std::invalid_argument(
             "T5Gemma 2 uses fixed profiles for encoder-decoder text generation");
     const auto raw = t5gemma2::section(context.reader, "runtime.json");

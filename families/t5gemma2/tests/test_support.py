@@ -7,4 +7,5 @@ def test_encoder_decoder_checkpoint_has_one_owner():
     family, support = resolve_family(ModelMetadata({"model_type": "t5gemma2"}, {}))
     assert family == "t5gemma2"
     assert support.tasks == ("text_continuation",)
+    assert support.default_task == "text_continuation"
     assert support.default_precision == "fp32"
