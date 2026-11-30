@@ -162,14 +162,24 @@ def _decoder_logits(torch, model, engine, cfg, encoded, mask, cross):
     return torch.stack(logits), torch.stack(expected)
 
 
-@pytest.mark.trt
-def test_sliding_attention_matches_transformers_at_window_edges(monkeypatch):
+@pytest.fixture
+def fp32_torch():
     import torch
 
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield torch
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+
+@pytest.mark.trt
+def test_sliding_attention_matches_transformers_at_window_edges(fp32_torch):
     from families.t5gemma.engines import _decoder, _encoder
 
+    torch = fp32_torch
     assert torch.cuda.is_available()
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     cfg, model, weights = _checkpoint(torch)
     model = model.cuda()
     comparisons = {"rtol": 2e-4, "atol": 2e-5}
