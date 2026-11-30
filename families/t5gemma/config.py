@@ -4,6 +4,7 @@
 """Validate the T5Gemma checkpoint and bounded batch-one profile."""
 
 from dataclasses import dataclass
+import json
 import math
 
 
@@ -45,8 +46,8 @@ def _positive_int(config, name):
     return value
 
 
-def _positive_number(config, name, *, optional=False):
-    value = config.get(name)
+def _positive_number(config, name, *, optional=False, default=None):
+    value = config.get(name, default)
     if optional and value is None:
         return None
     if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
@@ -91,7 +92,9 @@ def _module(config, sequence_length, *, decoder):
         epsilon=_positive_number(config, "rms_norm_eps"),
         theta=_positive_number(config, "rope_theta"),
         scale=_positive_number(config, "query_pre_attn_scalar") ** -0.5,
-        attention_cap=_positive_number(config, "attn_logit_softcapping", optional=True),
+        attention_cap=_positive_number(
+            config, "attn_logit_softcapping", optional=True, default=50.0
+        ),
     )
 
 
@@ -135,5 +138,23 @@ def parse_config(config, generation, sequence_length):
         pad=_token(
             generation.get("pad_token_id", config.get("pad_token_id")), vocab, "pad_token_id"
         ),
-        logit_cap=_positive_number(config["decoder"], "final_logit_softcapping", optional=True),
+        logit_cap=_positive_number(
+            config["decoder"], "final_logit_softcapping", optional=True, default=30.0
+        ),
     )
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate T5Gemma JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def parse_json_object(text):
+    value = json.loads(text, object_pairs_hook=_unique_object)
+    if not isinstance(value, dict):
+        raise ValueError("T5Gemma configuration must be a JSON object")
+    return value

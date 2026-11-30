@@ -4,10 +4,11 @@
 """Resolve the family-owned T5Gemma safetensors layout."""
 
 from contextlib import ExitStack, contextmanager
-import json
 from pathlib import Path
 
 from safetensors import safe_open
+
+from .config import parse_json_object
 
 
 def _attention(layout, prefix, module, key_hidden):
@@ -50,7 +51,7 @@ def _shard_names(directory, layout):
     index = directory / "model.safetensors.index.json"
     if not index.is_file():
         return dict.fromkeys(layout, "model.safetensors")
-    names = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+    names = parse_json_object(index.read_bytes()).get("weight_map")
     if not isinstance(names, dict) or layout.keys() - names.keys():
         raise ValueError("T5Gemma checkpoint index is missing required weights")
     return {key: _validate_shard_name(names[key]) for key in layout}

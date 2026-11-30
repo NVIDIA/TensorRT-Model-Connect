@@ -3,9 +3,8 @@
 
 """Package the T5Gemma encoder and incremental decoder as a native bundle."""
 
-import json
-
-from .config import parse_config
+from .config import parse_config, parse_json_object
+from .tokenizer import checked_tokenizer_bytes
 from .weights import open_weights
 
 
@@ -31,14 +30,14 @@ def build(request, writer):
         raise ValueError("T5Gemma requires unquantized batch-one, single-GPU text execution")
 
     directory = request.model_dir
-    raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    raw = parse_json_object((directory / "config.json").read_bytes())
     generation_path = directory / "generation_config.json"
     generation = (
-        json.loads(generation_path.read_text(encoding="utf-8")) if generation_path.is_file() else {}
+        parse_json_object(generation_path.read_bytes()) if generation_path.is_file() else {}
     )
     slots = 128 if request.max_sequence_length is None else request.max_sequence_length
     cfg = parse_config(raw, generation, slots)
-    tokenizer = (directory / "tokenizer.json").read_bytes()
+    tokenizer = checked_tokenizer_bytes(directory / "tokenizer.json", cfg.decoder.vocab)
 
     from .engines import write_engine
 

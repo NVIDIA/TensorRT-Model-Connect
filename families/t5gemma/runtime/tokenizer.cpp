@@ -93,6 +93,23 @@ void validate_format(const Json& root) {
         throw std::invalid_argument("Unsupported T5Gemma tokenizer processing");
 }
 
+std::int32_t vocabulary_id(const Json& value, std::int32_t vocab_size) {
+    if (!value.is_number_unsigned() || value >= vocab_size)
+        throw std::invalid_argument("Invalid T5Gemma vocabulary ID");
+    return value.get<std::int32_t>();
+}
+
+std::unordered_map<std::string, std::int32_t> parse_vocabulary(const Json& raw,
+                                                               std::int32_t vocab_size) {
+    if (vocab_size <= 0 || !raw.is_object() || raw.size() != static_cast<std::size_t>(vocab_size))
+        throw std::invalid_argument("T5Gemma tokenizer vocabulary size does not match the engine");
+    std::unordered_map<std::string, std::int32_t> vocab;
+    vocab.reserve(raw.size());
+    for (const auto& [token, id] : raw.items())
+        vocab.emplace(token, vocabulary_id(id, vocab_size));
+    return vocab;
+}
+
 struct Symbol {
     std::int32_t token;
     std::size_t previous;
@@ -127,9 +144,7 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
     const auto root = Json::parse(json.begin(), json.end());
     validate_format(root);
     const auto& model = root.at("model");
-    vocab_ = model.at("vocab").get<decltype(vocab_)>();
-    if (vocab_size <= 0 || static_cast<std::size_t>(vocab_size) != vocab_.size())
-        throw std::invalid_argument("T5Gemma tokenizer vocabulary size does not match the engine");
+    vocab_ = parse_vocabulary(model.at("vocab"), vocab_size);
     tokens_.resize(vocab_.size());
     special_.resize(vocab_.size());
     token_bytes_.resize(vocab_.size(), -1);
@@ -152,7 +167,7 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
             throw std::invalid_argument("Unsupported T5Gemma added token flags");
         auto value = token.at("content").get<std::string>();
         const auto id = vocab_.at(value);
-        if (token.at("id") != id)
+        if (vocabulary_id(token.at("id"), vocab_size) != id)
             throw std::invalid_argument("T5Gemma tokenizer added token ID does not match");
         special_[static_cast<std::size_t>(id)] = token.at("special").get<bool>();
         added_[static_cast<unsigned char>(value.front())].push_back(std::move(value));

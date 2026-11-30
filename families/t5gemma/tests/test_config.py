@@ -3,7 +3,7 @@
 
 import pytest
 
-from families.t5gemma.config import parse_config
+from families.t5gemma.config import parse_config, parse_json_object
 from families.t5gemma.weights import weight_layout
 
 
@@ -79,3 +79,28 @@ def test_reject_unsupported_module_geometry(module_config, field, value):
         parse_config(
             config_for({**module_config, field: value}), {"bos_token_id": 2, "eos_token_id": 1}, 32
         )
+
+
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_softcap_defaults_are_distinct_from_explicit_null(module_config, explicit_null):
+    raw = config_for(module_config)
+    for side in ("encoder", "decoder"):
+        raw[side].pop("attn_logit_softcapping", None)
+        if explicit_null:
+            raw[side]["attn_logit_softcapping"] = None
+    raw["decoder"].pop("final_logit_softcapping")
+    if explicit_null:
+        raw["decoder"]["final_logit_softcapping"] = None
+    config = parse_config(raw, {"bos_token_id": 2, "eos_token_id": 1}, 32)
+    expected_attention = None if explicit_null else 50.0
+    assert config.encoder.attention_cap == config.decoder.attention_cap == expected_attention
+    assert config.logit_cap == (None if explicit_null else 30.0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (b"[]", b"false", b'{"decoder":{"field":1,"field":2}}'),
+)
+def test_config_json_requires_objects_and_rejects_duplicate_keys(text):
+    with pytest.raises(ValueError):
+        parse_json_object(text)

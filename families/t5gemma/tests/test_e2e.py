@@ -61,7 +61,28 @@ def pytest_generate_tests(metafunc):
     )
     if not selected and (direct or family_selected or cases.intersection(CASES)):
         raise pytest.UsageError("The supplied T5Gemma E2E selectors did not select a case")
+    if cases and not models and not selected:
+        selected = [pytest.param(None, id="validate-selection")]
     metafunc.parametrize("case_name", selected)
+
+
+def _require_selected_cases(request):
+    requested = _names(request.config.getoption("--e2e-testcase"))
+    if (
+        not requested
+        or request.config.getoption("--e2e-model")
+        or request.config.getoption("--e2e-models-file")
+    ):
+        return
+    selected = {
+        name
+        for item in request.session.items
+        if (getattr(item, "originalname", None) or "").endswith("e2e")
+        and (name := getattr(getattr(item, "callspec", None), "params", {}).get("case_name"))
+    }
+    missing = requested - selected
+    if missing:
+        pytest.fail(f"E2E testcases match no collected case: {sorted(missing)}")
 
 
 def _required_path(name):
@@ -183,8 +204,11 @@ def _comparison(tmp_path, native, ids, text):
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
-def test_t5gemma_e2e(case_name, evaluation, tmp_path):
-    binary, runtime, bundle, token, model = evaluation
+def test_t5gemma_e2e(case_name, request, tmp_path):
+    _require_selected_cases(request)
+    if case_name is None:
+        pytest.skip("another collected family owns the requested E2E cases")
+    binary, runtime, bundle, token, model = request.getfixturevalue("evaluation")
     case = CASES[case_name]
     path, source = _source(case)
     ids = token.encode(source).ids
