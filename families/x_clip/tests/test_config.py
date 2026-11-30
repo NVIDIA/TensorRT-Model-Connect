@@ -104,6 +104,7 @@ def test_tokenizer_size_and_version_checked_before_model_load():
     ("rescale_factor", None),
     ("crop_size", 192),
     ("crop_size", {"height": 224, "width": 192}),
+    ("crop_size", {"height": 224, "width": 224, "shortest_edge": 224}),
 ])
 def test_processor_rejects_unsupported_optional_transforms(key, value):
     with pytest.raises(ValueError, match=key):

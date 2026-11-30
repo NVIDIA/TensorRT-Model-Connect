@@ -86,7 +86,11 @@ def validate_config(model, processor):
             _validate(processor[key], value, f"processor.{key}")
     if "crop_size" in processor:
         size = processor["crop_size"]
-        expected = {"height": IMAGE, "width": IMAGE} if isinstance(size, dict) else IMAGE
+        expected = IMAGE
+        if isinstance(size, dict):
+            if size.keys() != {"height", "width"}:
+                raise ValueError("X-CLIP processor.crop_size requires exactly height and width")
+            expected = {"height": IMAGE, "width": IMAGE}
         _validate(size, expected, "processor.crop_size")
 
 
