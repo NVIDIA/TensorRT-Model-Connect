@@ -138,12 +138,13 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
         if (const auto raw = vocab_.find(byte_token(byte)); raw != vocab_.end()) {
             byte_ids_[byte] = raw->second;
             token_bytes_[static_cast<std::size_t>(raw->second)] = static_cast<int>(byte);
-        } else if (byte < 0x80 && vocab_.contains(std::string(1, static_cast<char>(byte)))) {
-            // A directly represented ASCII character never needs byte fallback.
-            byte_ids_[byte] = vocab_.at(std::string(1, static_cast<char>(byte)));
-        } else {
-            throw std::invalid_argument("Incomplete T5Gemma byte-fallback vocabulary");
+            continue;
         }
+        // A directly represented ASCII character never needs byte fallback.
+        const auto literal = vocab_.find(std::string(1, static_cast<char>(byte)));
+        if (byte >= 0x80 || literal == vocab_.end())
+            throw std::invalid_argument("Incomplete T5Gemma byte-fallback vocabulary");
+        byte_ids_[byte] = literal->second;
     }
     for (const auto& token : root.at("added_tokens")) {
         if (token.at("single_word") != false || token.at("lstrip") != false ||
@@ -157,7 +158,8 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
         added_[static_cast<unsigned char>(value.front())].push_back(std::move(value));
     }
     for (auto& bucket : added_) {
-        std::ranges::sort(bucket, [](const auto& a, const auto& b) { return a.size() > b.size(); });
+        std::sort(bucket.begin(), bucket.end(),
+                  [](const auto& a, const auto& b) { return a.size() > b.size(); });
     }
     merges_.reserve(model.at("merges").size());
     for (const auto& pair : model.at("merges")) {
@@ -181,7 +183,7 @@ void Tokenizer::read_vocabulary(const std::unordered_map<std::string, std::int32
 
 std::string_view Tokenizer::added_at(std::string_view remaining) const {
     for (const auto& token : added_[static_cast<unsigned char>(remaining.front())]) {
-        if (remaining.starts_with(token))
+        if (remaining.substr(0, token.size()) == token)
             return token;
     }
     return {};

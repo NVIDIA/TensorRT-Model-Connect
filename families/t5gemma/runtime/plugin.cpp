@@ -224,7 +224,8 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
                     throw std::runtime_error("T5Gemma decoder returned non-finite logits");
                 token = static_cast<std::int32_t>(std::max_element(logits, end) - logits);
                 output.push_back(token);
-                if (std::ranges::find(cfg_.eos, token) != cfg_.eos.end() || position + 1 == limit)
+                if (std::find(cfg_.eos.begin(), cfg_.eos.end(), token) != cfg_.eos.end() ||
+                    position + 1 == limit)
                     break;
                 append_cache(cache_, *decoder_, position);
             }
