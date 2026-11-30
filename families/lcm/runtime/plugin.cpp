@@ -71,6 +71,11 @@ class Pipeline final : public IImageGeneration,
         request.num_steps = static_cast<int32_t>(steps);
         request.seed = seed;
         request.guidance_scale = static_cast<float>(guidance);
+        const auto count = static_cast<std::size_t>(cfg_.at("latent_channels").get<int32_t>()) *
+                           cfg_.at("latent_size").get<int32_t>() *
+                           cfg_.at("latent_size").get<int32_t>();
+        if (!input.initial_latents.empty() && input.initial_latents.size() != count)
+            throw std::invalid_argument("LCM initial latents have the wrong size");
         if (!input.initial_latents.empty())
             request.initial_latents.assign(input.initial_latents.begin(),
                                            input.initial_latents.end());
@@ -86,6 +91,9 @@ class Pipeline final : public IImageGeneration,
             (request.width && request.width != size))
             throw std::invalid_argument(
                 "LCM uses one image, learned guidance and the built image size");
+        const auto count = static_cast<std::size_t>(channels) * side * side;
+        if (!request.initial_latents.empty() && request.initial_latents.size() != count)
+            throw std::invalid_argument("LCM initial latents have the wrong size");
         const float guidance = request.guidance_scale < 0 ? 8.0F : request.guidance_scale;
         if (!std::isfinite(guidance))
             throw std::invalid_argument("LCM guidance must be finite");
@@ -117,7 +125,6 @@ class Pipeline final : public IImageGeneration,
             guidance_embedding[i] = std::sin(angle);
             guidance_embedding[half + i] = std::cos(angle);
         }
-        const auto count = static_cast<std::size_t>(channels) * side * side;
         std::mt19937 random(request.seed < 0 ? 0 : static_cast<uint32_t>(request.seed));
         std::normal_distribution<float> normal(0, 1);
         auto latents = request.initial_latents;
@@ -125,8 +132,7 @@ class Pipeline final : public IImageGeneration,
             latents.resize(count);
             for (auto& value : latents)
                 value = normal(random);
-        } else if (latents.size() != count)
-            throw std::invalid_argument("LCM initial latents have the wrong size");
+        }
         for (const auto value : latents)
             if (!std::isfinite(value))
                 throw std::invalid_argument("LCM initial latents must be finite");
