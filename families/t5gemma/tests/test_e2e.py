@@ -131,6 +131,7 @@ def evaluation(tmp_path_factory):
             task=MANIFEST["task"],
             precision=MANIFEST["precision"],
             max_sequence_length=MANIFEST["max_sequence_length"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         )
     )
     precision = torch.get_float32_matmul_precision()
