@@ -576,6 +576,15 @@ class BpeTokenizer final : public ITokenizer {
 
     void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
         const auto normalized = normalize_text(text);
+        for (const auto& segment : split_added_tokens(normalized, true)) {
+            if (segment.added_id >= 0)
+                result.push_back(segment.added_id);
+            else
+                encode_normalized(segment.text, result);
+        }
+    }
+
+    void encode_normalized(const std::string& normalized, std::vector<int32_t>& result) const {
         if (mIsSentencePiece) {
             encode_sentencepiece(normalized, result);
         } else if (mIsMetaspace) {
@@ -681,10 +690,13 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
-    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
+    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos,
+                                                        bool normalized) const {
         int32_t best_id = -1;
         size_t best_len = 0;
         for (const auto& [content, id] : mAddedTokenPatterns) {
+            if ((mNormalizedAddedIds.count(id) != 0) != normalized)
+                continue;
             if (pos + content.size() <= text.size() && content.size() > best_len &&
                 text.compare(pos, content.size(), content) == 0) {
                 best_id = id;
@@ -694,7 +706,8 @@ class BpeTokenizer final : public ITokenizer {
         return {best_id, best_len};
     }
 
-    std::vector<Segment> split_added_tokens(const std::string& text) const {
+    std::vector<Segment> split_added_tokens(const std::string& text,
+                                            bool normalized = false) const {
         std::vector<Segment> segments;
         if (mAddedTokenPatterns.empty()) {
             segments.push_back({text, -1});
@@ -702,7 +715,7 @@ class BpeTokenizer final : public ITokenizer {
         }
         size_t pos = 0;
         while (pos < text.size()) {
-            auto [best_id, best_len] = find_longest_added_token(text, pos);
+            auto [best_id, best_len] = find_longest_added_token(text, pos, normalized);
             if (best_id >= 0) {
                 segments.push_back({text.substr(pos, best_len), best_id});
                 pos += best_len;
@@ -1128,7 +1141,10 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            const bool normalized = tok.value("normalized", true);
+            if (normalized)
+                mNormalizedAddedIds.insert(id);
+            mAddedTokenPatterns.push_back({normalized ? normalize_text(content) : content, id});
         }
         // Sort by length descending for longest-match-first
         std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
@@ -1331,9 +1347,9 @@ class BpeTokenizer final : public ITokenizer {
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
         parse_merges(j);
+        detect_normalizer(j);
         parse_added_tokens(j);
         parse_post_processor(j);
-        detect_normalizer(j);
         detect_pre_tokenizer(j);
         detect_decoder(j);
     }
@@ -1501,6 +1517,7 @@ class BpeTokenizer final : public ITokenizer {
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
     std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::unordered_set<int32_t> mNormalizedAddedIds;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

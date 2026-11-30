@@ -66,6 +66,14 @@ def resolve(model_dir: str | Path, *, latent_size: int) -> dict:
     if int(unet["in_channels"]) != int(vae["latent_channels"]):
         raise ValueError("Latent Consistency Model unet and vae disagree on the latent width")
 
+    if int(unet["in_channels"]) != 4:
+        raise ValueError("LCM native plans require four latent channels")
+    if text_2 is None and int(text["hidden_size"]) != int(unet["cross_attention_dim"]):
+        raise ValueError("LCM CLIP hidden width must match the UNet context width")
+    norm_eps = float(unet.get("norm_eps", 1e-5))
+    if norm_eps != 1e-5:
+        raise ValueError("LCM UNet currently supports norm_eps=1e-5")
+
     scheduler_path = model_dir / "scheduler" / "scheduler_config.json"
     scheduler = (
         json.loads(scheduler_path.read_text(encoding="utf-8")) if scheduler_path.is_file() else {}

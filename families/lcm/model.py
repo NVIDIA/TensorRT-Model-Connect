@@ -155,6 +155,8 @@ def build(request, writer):
         or scheduler.config.clip_sample
     ):
         raise NotImplementedError("LCM requires unclipped epsilon prediction")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        timestep_scaling = float(np.float32(scheduler.config.timestep_scaling))
     alphas = np.asarray(scheduler.alphas_cumprod)
     if (
         alphas.ndim != 1
@@ -162,10 +164,11 @@ def build(request, writer):
         or not np.isfinite(alphas).all()
         or not ((alphas > 0) & (alphas <= 1)).all()
         or not 0 < scheduler.config.original_inference_steps <= len(alphas)
-        or not np.isfinite(scheduler.config.timestep_scaling)
-        or scheduler.config.timestep_scaling <= 0
+        or not np.isfinite(timestep_scaling)
+        or timestep_scaling <= 0
     ):
         raise ValueError("LCM scheduler state does not match the native schedule contract")
+    tokenizer = _tokenizer_bytes(directory)
     writer.set_header(family="lcm", task=request.task, backend=request.backend)
     writer.add_bytes(
         "text_encoder.plan",
@@ -195,7 +198,7 @@ def build(request, writer):
             verbose=request.verbose,
         ),
     )
-    writer.add_bytes("tokenizer.json", _tokenizer_bytes(directory))
+    writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json(
         "runtime.json",
         dict(
@@ -207,7 +210,7 @@ def build(request, writer):
             scaling_factor=cfg["scaling_factor"],
             guidance_width=cfg["unet"]["time_cond_proj_dim"],
             original_inference_steps=scheduler.config.original_inference_steps,
-            timestep_scaling=scheduler.config.timestep_scaling,
+            timestep_scaling=timestep_scaling,
             alphas_cumprod=scheduler.alphas_cumprod.tolist(),
         ),
     )

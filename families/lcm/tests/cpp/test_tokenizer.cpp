@@ -12,6 +12,10 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         const auto valid = nlohmann::json::parse(
             R"({"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[{"content":"cat","id":1}]})");
+        const auto original = valid.dump();
+        const auto accepted = trtmc::CreateBpeTokenizer(original.data(), original.size(), false);
+        if (accepted->encode("cat") != std::vector<int32_t>{1})
+            return 1;
         for (const auto* field : {"id", "content", "single_word"}) {
             auto value = valid;
             if (std::string(field) == "single_word")

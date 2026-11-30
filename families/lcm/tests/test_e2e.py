@@ -400,6 +400,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         )
         assert completed.returncode == 0, completed.stderr + completed.stdout
     with evidence_stage("comparison"):
+        dimensions = json.loads(completed.stdout)
+        assert (dimensions["height"], dimensions["width"], dimensions["channels"]) == expected.shape
         sdk = np.fromfile(sdk_output, dtype="<f4").reshape(expected.shape)
         assert np.isfinite(sdk).all()
         sdk_mse = float(np.mean((sdk - expected) ** 2))
@@ -505,7 +507,17 @@ def test_native_clip_tokenizer(case_name, tmp_path):
         timeout=120,
     )
     assert validation.returncode == 0, validation.stderr
-    texts = ["a1b", "a١b", "CAFÉ", "café", "cafe\u0301", "a\u2003b", "a b"]
+    texts = [
+        "a1b",
+        "a١b",
+        "CAFÉ",
+        "café",
+        "cafe\u0301",
+        "a\u2003b",
+        "a b",
+        "<|startoftext|>",
+        "<|STARTOFTEXT|>",
+    ]
     completed = subprocess.run(
         [str(_native_test_binary("test_lcm_tokenizer")), str(serialized)],
         input=json.dumps(texts),

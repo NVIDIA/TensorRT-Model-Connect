@@ -49,6 +49,20 @@ def test_resolver_retains_checkpoint_activation_and_decoder_options(tmp_path):
     assert resolved["unet"]["freq_shift"] == 1
     assert resolved["unet"]["flip_sin_to_cos"] is False
 
+    # Admission must reject topologies and normalization math the plans do not implement.
+    for patch, message in [
+        ({"unet": {"norm_eps": 0.001}}, "norm_eps"),
+        ({"unet": {"in_channels": 8}, "vae": {"latent_channels": 8}}, "four latent"),
+        ({"unet": {"cross_attention_dim": 16}}, "CLIP hidden width"),
+    ]:
+        changed = json.loads(json.dumps(components))
+        for component, values in patch.items():
+            changed[component].update(values)
+        for name, values in changed.items():
+            (tmp_path / name / "config.json").write_text(json.dumps(values))
+        with pytest.raises(ValueError, match=message):
+            config.resolve(tmp_path, latent_size=8)
+
 
 @pytest.mark.parametrize("shift,flip", [(0, True), (1, False)])
 @pytest.mark.parametrize("channels", [8, 33])

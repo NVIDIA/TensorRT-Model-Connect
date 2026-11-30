@@ -69,7 +69,6 @@ class Pipeline final : public IImageGeneration,
             seed > UINT32_MAX || !std::isfinite(guidance) || guidance < 0)
             throw std::invalid_argument("Invalid LCM image generation configuration");
         request.num_steps = static_cast<int32_t>(steps);
-        request.seed = seed;
         request.guidance_scale = static_cast<float>(guidance);
         const auto count = static_cast<std::size_t>(cfg_.at("latent_channels").get<int32_t>()) *
                            cfg_.at("latent_size").get<int32_t>() *
@@ -79,10 +78,15 @@ class Pipeline final : public IImageGeneration,
         if (!input.initial_latents.empty())
             request.initial_latents.assign(input.initial_latents.begin(),
                                            input.initial_latents.end());
-        return generate_image(std::string(input.prompt), request);
+        return generate(std::string(input.prompt), request, static_cast<uint32_t>(seed));
     }
     ImageResult generate_image(const std::string& prompt,
                                const ImageGenerationConfig& request) override {
+        return generate(prompt, request,
+                        request.seed < 0 ? 0 : static_cast<uint32_t>(request.seed));
+    }
+    ImageResult generate(const std::string& prompt, const ImageGenerationConfig& request,
+                         uint32_t seed) {
         const int32_t size = cfg_.at("image_size"), side = cfg_.at("latent_size");
         const int32_t channels = cfg_.at("latent_channels"), length = cfg_.at("context_length");
         const int32_t width = cfg_.at("context_width"), guidance_width = cfg_.at("guidance_width");
@@ -125,7 +129,7 @@ class Pipeline final : public IImageGeneration,
             guidance_embedding[i] = std::sin(angle);
             guidance_embedding[half + i] = std::cos(angle);
         }
-        std::mt19937 random(request.seed < 0 ? 0 : static_cast<uint32_t>(request.seed));
+        std::mt19937 random(seed);
         std::normal_distribution<float> normal(0, 1);
         auto latents = request.initial_latents;
         if (latents.empty()) {
