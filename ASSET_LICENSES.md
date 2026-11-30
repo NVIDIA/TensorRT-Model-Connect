@@ -107,6 +107,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   single-line GLM-OCR E2E cases
 - `families/lighton_ocr/tests/data/invoice.png` — synthetic invoice with
   invented data rendered by the family-owned `generate_fixture.py`
+- `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
+- `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
+  (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
