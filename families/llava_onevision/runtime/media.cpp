@@ -15,16 +15,19 @@
 namespace trtmc::llava_onevision {
 namespace {
 
-constexpr std::int32_t kPillowPrecisionBits = 22;
-constexpr std::int64_t kPillowScale = std::int64_t{1} << kPillowPrecisionBits;
-constexpr std::int64_t kPillowRounding = std::int64_t{1} << (kPillowPrecisionBits - 1);
+enum class Resampler { Pillow, Torchvision };
 
-struct PillowSpan {
+struct FilterSpan {
     std::int32_t first{0};
     std::vector<std::int32_t> weights;
 };
 
-double pillow_cubic(double value) {
+struct ResamplePlan {
+    int precision{22};
+    std::vector<FilterSpan> spans;
+};
+
+double cubic(double value) {
     constexpr double kA = -0.5;
     value = std::abs(value);
     if (value < 1.0)
@@ -34,12 +37,14 @@ double pillow_cubic(double value) {
     return 0.0;
 }
 
-std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size) {
+ResamplePlan make_resize_plan(int input_size, int output_size, Resampler resampler) {
     const double scale = static_cast<double>(input_size) / output_size;
     const double filter_scale = std::max(scale, 1.0);
     const double support = 2.0 * filter_scale;
     const double inverse_filter_scale = 1.0 / filter_scale;
-    std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
+    std::vector<int> starts(size_t(output_size), 0);
+    std::vector<std::vector<double>> taps(static_cast<size_t>(output_size));
+    double largest = 0.0;
     for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
         const auto first =
@@ -49,44 +54,51 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
         if (end <= first)
             throw std::runtime_error("LLaVA-OneVision bicubic resize produced empty support");
 
-        auto& span = plan[static_cast<std::size_t>(output_index)];
-        span.first = first;
-        std::vector<double> floating(static_cast<std::size_t>(end - first));
+        starts[output_index] = first;
+        auto& weights = taps[output_index];
+        weights.reserve(size_t(end - first));
         double total = 0.0;
         for (std::int32_t index = first; index < end; ++index) {
             const double weight =
-                pillow_cubic((static_cast<double>(index) - center + 0.5) * inverse_filter_scale);
-            floating[static_cast<std::size_t>(index - first)] = weight;
+                cubic((static_cast<double>(index) - center + 0.5) * inverse_filter_scale);
+            weights.push_back(weight);
             total += weight;
         }
         if (!std::isfinite(total) || total == 0.0)
             throw std::runtime_error("LLaVA-OneVision bicubic resize has invalid coefficients");
-        span.weights.reserve(floating.size());
-        for (double weight : floating) {
-            const double scaled = weight / total * static_cast<double>(kPillowScale);
-            if (!std::isfinite(scaled) ||
-                scaled < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
-                scaled > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
-                throw std::runtime_error("LLaVA-OneVision bicubic resize coefficient overflowed");
-            }
-            span.weights.push_back(
-                static_cast<std::int32_t>(scaled < 0.0 ? scaled - 0.5 : scaled + 0.5));
+        for (double& weight : weights) {
+            weight /= total;
+            largest = std::max(largest, std::abs(weight));
         }
+    }
+    ResamplePlan plan;
+    if (resampler == Resampler::Torchvision) {
+        // PyTorch picks a single signed-16-bit coefficient precision per axis.
+        plan.precision = 0;
+        while (plan.precision < 22 &&
+               0.5 + largest * double(int64_t{1} << (plan.precision + 1)) < double(1 << 15))
+            ++plan.precision;
+    }
+    const auto quantization_scale = double(int64_t{1} << plan.precision);
+    plan.spans.reserve(starts.size());
+    for (size_t row = 0; row < starts.size(); ++row) {
+        FilterSpan span{starts[row], {}};
+        span.weights.reserve(taps[row].size());
+        for (const double weight : taps[row])
+            span.weights.push_back(int32_t(std::lround(weight * quantization_scale)));
+        plan.spans.push_back(std::move(span));
     }
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
-                               const PillowSpan& span) {
-    std::int64_t sum = kPillowRounding;
-    for (std::size_t index = 0; index < span.weights.size(); ++index) {
-        sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
-               span.weights[index];
-    }
+uint8_t apply_resize_span(const uint8_t* source, int stride, const FilterSpan& span,
+                          int precision) {
+    int64_t sum = int64_t{1} << (precision - 1);
+    for (size_t index = 0; index < span.weights.size(); ++index)
+        sum += int64_t(source[(span.first + int(index)) * stride]) * span.weights[index];
     if (sum <= 0)
         return 0;
-    return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
+    return uint8_t(std::min<int64_t>(sum >> precision, 255));
 }
 
 using Rgb = std::vector<std::uint8_t>;
@@ -123,41 +135,44 @@ Rgb rgb8(const internal::ImageView& view) {
     return output;
 }
 
-Rgb resize_axis(const Rgb& source, Size from, Size to, bool horizontal) {
-    const auto plan = horizontal ? make_pillow_plan(from.width, to.width)
-                                 : make_pillow_plan(from.height, to.height);
+Rgb resize_axis(const Rgb& source, Size from, Size to, bool horizontal, Resampler resampler) {
+    const auto plan = horizontal ? make_resize_plan(from.width, to.width, resampler)
+                                 : make_resize_plan(from.height, to.height, resampler);
     const int stride = horizontal ? 3 : from.width * 3;
     Rgb output(size_t(to.height) * to.width * 3);
     for (int y = 0; y < to.height; ++y) {
         for (int x = 0; x < to.width; ++x) {
             const size_t input_start = horizontal ? size_t(y) * from.width * 3 : size_t(x) * 3;
             const size_t output_start = (size_t(y) * to.width + x) * 3;
-            const auto& span = plan[horizontal ? x : y];
+            const auto& span = plan.spans[horizontal ? x : y];
             for (int channel = 0; channel < 3; ++channel)
-                output[output_start + channel] =
-                    apply_pillow_span(source.data() + input_start + channel, stride, span);
+                output[output_start + channel] = apply_resize_span(
+                    source.data() + input_start + channel, stride, span, plan.precision);
         }
     }
     return output;
 }
 
-Rgb resize(const Rgb& source, Size from, Size to) {
+Rgb resize(const Rgb& source, Size from, Size to, Resampler resampler = Resampler::Pillow) {
     if (from == to)
         return source;
     if (from.width == to.width)
-        return resize_axis(source, from, to, false);
+        return resize_axis(source, from, to, false, resampler);
     if (from.height == to.height)
-        return resize_axis(source, from, to, true);
+        return resize_axis(source, from, to, true, resampler);
     const int height_reduction = from.height - to.height;
     const int width_reduction = from.width - to.width;
     // Each pass rounds to bytes. Pillow performs the vertical pass first
     // when it reduces the input far more than the horizontal pass.
-    if (height_reduction > 0 && height_reduction > 2 * width_reduction) {
+    if (resampler == Resampler::Pillow && height_reduction > 0 &&
+        height_reduction > 2 * width_reduction) {
         const Size intermediate{to.height, from.width};
-        return resize_axis(resize_axis(source, from, intermediate, false), intermediate, to, true);
+        return resize_axis(resize_axis(source, from, intermediate, false, resampler), intermediate,
+                           to, true, resampler);
     }
     const Size intermediate{from.height, to.width};
-    return resize_axis(resize_axis(source, from, intermediate, true), intermediate, to, false);
+    return resize_axis(resize_axis(source, from, intermediate, true, resampler), intermediate, to,
+                       false, resampler);
 }
 
 constexpr std::array<float, 3> kImageMean{0.5F, 0.5F, 0.5F};
@@ -306,8 +321,10 @@ std::vector<float> video_pixels(const internal::ImageView& frame, int tile) {
     const auto rgb = rgb8(frame);
     std::vector<float> pixels;
     pixels.reserve(size_t(tile) * tile * 3);
-    append_tile(pixels, resize(rgb, {int(frame.height), int(frame.width)}, {tile, tile}), tile,
-                tile, kImageMean, kImageStd);
+    append_tile(
+        pixels,
+        resize(rgb, {int(frame.height), int(frame.width)}, {tile, tile}, Resampler::Torchvision),
+        tile, tile, kImageMean, kImageStd);
     return pixels;
 }
 

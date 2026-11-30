@@ -74,6 +74,14 @@ int main() {
         require(std::lround((portrait_pixels[i] + 1.0F) * 127.5F) == expected[i],
                 "Bicubic global view differs from Pillow 13");
 
+    const auto video_portrait = video_pixels(tall, 4);
+    // The video's torchvision CPU path quantizes taps and resizes width first.
+    const std::array expected_video{141, 121, 97,  123, 189, 177, 184, 105,
+                                    78,  86,  144, 120, 132, 94,  160, 196};
+    for (size_t i = 0; i < expected_video.size(); ++i)
+        require(std::lround((video_portrait[i] + 1.0F) * 127.5F) == expected_video[i],
+                "Video bicubic resize differs from torchvision");
+
     const std::array invalid{0.F, std::numeric_limits<float>::quiet_NaN(), 1.F};
     const trtmc::internal::ImageView view{
         invalid.data(), sizeof(invalid), 1, 1, 3, trtmc::internal::ImageFormat::Float32};

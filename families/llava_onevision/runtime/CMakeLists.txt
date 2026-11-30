@@ -13,6 +13,8 @@ target_compile_options(trtmc_model_llava_onevision PRIVATE -Wall -Wextra -Wpedan
 set_target_properties(trtmc_model_llava_onevision PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_llava_onevision LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/llava_onevision)
 
 if(TRTMC_BUILD_TESTS)
   set(_llava_onevision_tests "${PROJECT_SOURCE_DIR}/families/llava_onevision/tests")

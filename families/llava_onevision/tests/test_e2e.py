@@ -91,9 +91,9 @@ def _inputs(case, directory, *, video):
         return [ROOT / case["test_image"]]
     frames = []
     for index in range(4):
-        image = Image.new("RGB", (384, 384), "white")
-        start = 26 + index * 54
-        ImageDraw.Draw(image).rectangle((start, 110, start + 140, 250), fill="red")
+        image = Image.new("RGB", (640, 360), "white")
+        start = 40 + index * 110
+        ImageDraw.Draw(image).rectangle((start, 95, start + 150, 245), fill="red")
         frame = directory / f"frame-{index}.png"
         image.save(frame)
         frames.append(frame)
