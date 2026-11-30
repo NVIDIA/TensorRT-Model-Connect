@@ -615,7 +615,7 @@ class BpeTokenizer final : public ITokenizer {
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
-            if (mEndOfWordSuffix == "</w>") {
+            if (mPreTokenizerVariant == pretok::Variant::kClip && mEndOfWordSuffix == "</w>") {
                 auto text = string_replace_all(byte_decode(joined), mEndOfWordSuffix, " ");
                 const auto first = text.find_first_not_of(" ");
                 return first == std::string::npos

@@ -36,7 +36,9 @@ def _count_layers(shapes, prefix):
 
 def _tower(shapes, stated, prefix, which):
     hidden = _require(shapes, f"{prefix}.encoder.layers.0.layer_norm1.weight")[0]
-    heads = int(stated.get("num_attention_heads", _DEFAULT_HEADS[which]))
+    heads = stated.get("num_attention_heads", _DEFAULT_HEADS[which])
+    if type(heads) is not int or heads <= 0:
+        raise ValueError(f"owlvit {which} attention head count must be a positive integer")
     if hidden % heads:
         raise ValueError(f"owlvit {which} width {hidden} is not divisible by {heads} heads")
     activation = stated.get("hidden_act", "quick_gelu")

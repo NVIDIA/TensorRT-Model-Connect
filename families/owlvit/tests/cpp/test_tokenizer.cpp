@@ -14,6 +14,18 @@ int main(int argc, char** argv) {
         const std::string raw =
             R"({"model":{"type":"BPE","vocab":{"a</w>":0,"b</w>":1},"merges":[],"end_of_word_suffix":"</w>"},"decoder":{"type":"ByteLevel"}})";
         auto tokenizer = trtmc::CreateBpeTokenizer(raw.data(), raw.size(), false);
+        if (tokenizer->decode({0, 1}) != "a</w>b</w>")
+            return 1;
+        auto clip = nlohmann::json::parse(raw);
+        clip["pre_tokenizer"] = {
+            {"type", "Sequence"},
+            {"pretokenizers",
+             {{{"type", "Split"},
+               {"pattern", {{"Regex", R"(<\|startoftext\|>|<\|endoftext\|>|\p{L}+|\p{N}+)"}}},
+               {"behavior", "Removed"},
+               {"invert", true}}}}};
+        const auto clip_raw = clip.dump();
+        tokenizer = trtmc::CreateBpeTokenizer(clip_raw.data(), clip_raw.size(), false);
         if (tokenizer->decode({0, 1}) != "a b")
             return 1;
         if (!trtmc::split_owlvit_phrases("\xe2\x80\x83").empty())
@@ -27,11 +39,11 @@ int main(int argc, char** argv) {
             return 1;
         return 0;
     }
-    if (argc != 2)
+    if (argc != 2 && argc != 3)
         return 2;
     std::ifstream file(argv[1]);
     const std::string data((std::istreambuf_iterator<char>(file)), {});
-    const auto tokenizer = trtmc::CreateBpeTokenizer(data.data(), data.size(), false);
+    const auto tokenizer = trtmc::CreateBpeTokenizer(data.data(), data.size(), argc == 3);
     nlohmann::json input;
     std::cin >> input;
     auto output = nlohmann::json::array();

@@ -254,7 +254,7 @@ def _asset(raw: str) -> Path:
 
 
 def _phrases(prompt: str) -> list[str]:
-    return [phrase.strip() for phrase in prompt.split(".") if phrase.strip()]
+    return [phrase.strip(" \t\n\r") for phrase in prompt.split(".") if phrase.strip()]
 
 
 def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict) -> dict:
@@ -333,6 +333,11 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
     assert all(math.isfinite(float(item["score"])) for item in expected), (
         "reference scores must be finite"
     )
+    assert all(math.isfinite(float(value)) for value in boxes), "native boxes must be finite"
+    assert all(
+        len(item["box"]) == 4 and all(math.isfinite(float(value)) for value in item["box"])
+        for item in expected
+    ), "reference boxes must have four finite coordinates"
     native = sorted(
         (
             {
@@ -558,4 +563,19 @@ def test_native_clip_tokenizer(case_name, tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert json.loads(completed.stdout) == [
         reference.encode(text, add_special_tokens=False) for text in texts
+    ]
+
+    boundary_texts = ["a car", "cat <|endoftext|> dog", "a car  beside road. CAFÉ. cafe\u0301."]
+    production = subprocess.run(
+        [str(probe), str(serialized), "--add-special-tokens"],
+        input=json.dumps(boundary_texts),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=120,
+    )
+    assert production.returncode == 0, production.stderr
+    assert json.loads(production.stdout) == [
+        reference.encode(text, add_special_tokens=True) for text in boundary_texts
     ]

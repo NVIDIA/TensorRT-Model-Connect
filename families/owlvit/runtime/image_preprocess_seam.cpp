@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -107,31 +108,44 @@ std::vector<float> resize_pillow_bicubic(const float* source, std::int32_t input
     });
 
     const auto horizontal_plan = make_pillow_plan(input_w, output_w);
-    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y) {
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            const auto& span = horizontal_plan[static_cast<std::size_t>(x)];
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(y) * input_w * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                horizontal[target] = apply_pillow_span(input.data() + source_offset, 3, span);
-            }
-        }
-    }
-
     const auto vertical_plan = make_pillow_plan(input_h, output_h);
+    std::deque<std::vector<std::uint8_t>> horizontal;
+    std::int32_t first_row = 0;
     std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
     for (std::int32_t y = 0; y < output_h; ++y) {
         const auto& span = vertical_plan[static_cast<std::size_t>(y)];
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset,
-                                     static_cast<std::size_t>(output_w) * 3U, span)) /
-                                 255.0F;
+        while (!horizontal.empty() && first_row < span.first) {
+            horizontal.pop_front();
+            ++first_row;
+        }
+        if (horizontal.empty())
+            first_row = span.first;
+        const auto end_row = static_cast<std::size_t>(span.first) + span.weights.size();
+        for (auto row = static_cast<std::size_t>(first_row) + horizontal.size(); row < end_row;
+             ++row) {
+            std::vector<std::uint8_t> values(static_cast<std::size_t>(output_w) * 3U);
+            for (std::int32_t x = 0; x < output_w; ++x) {
+                for (std::int32_t channel = 0; channel < 3; ++channel) {
+                    const auto offset = row * input_w * 3U + channel;
+                    values[static_cast<std::size_t>(x) * 3U + channel] =
+                        apply_pillow_span(input.data() + offset, 3, horizontal_plan[x]);
+                }
             }
+            horizontal.push_back(std::move(values));
+        }
+        std::vector<std::int64_t> sums(static_cast<std::size_t>(output_w) * 3U, kPillowRounding);
+        for (std::size_t row = 0; row < span.weights.size(); ++row) {
+            const auto& values = horizontal[row];
+            const auto weight = span.weights[row];
+            for (std::size_t column = 0; column < sums.size(); ++column)
+                sums[column] += static_cast<std::int64_t>(values[column]) * weight;
+        }
+        for (std::size_t column = 0; column < sums.size(); ++column) {
+            const auto sum = sums[column];
+            const auto value =
+                sum <= 0 ? 0 : std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255);
+            output[static_cast<std::size_t>(y) * sums.size() + column] =
+                static_cast<float>(value) / 255.0F;
         }
     }
     return output;

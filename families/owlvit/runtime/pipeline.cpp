@@ -31,13 +31,13 @@ float sigmoid(float value) {
     return 1.0F / (1.0F + std::exp(-value));
 }
 
-float threshold_from(internal::ConfigView supplied, std::string_view name, float fallback) {
+double threshold_from(internal::ConfigView supplied, std::string_view name, double fallback) {
     const auto value = internal::config_get<double>(supplied, kFields, name);
     if (!value.has_value())
         return fallback;
     if (!std::isfinite(*value) || *value < 0.0 || *value > 1.0)
         throw internal::ConfigError("owlvit score_threshold must lie in [0, 1]");
-    return static_cast<float>(*value);
+    return *value;
 }
 
 const Tensor& require_output(const TensorMap& outputs, const char* name) {
@@ -139,7 +139,7 @@ std::vector<float> OwlViTPipeline::embed_query(const std::string& phrase) {
 
 internal::GroundedBoxesResult OwlViTPipeline::run(const internal::ImageTextToBoxesRequest& request,
                                                   internal::ConfigView config) {
-    const float threshold = threshold_from(config, "score_threshold", config_.score_threshold);
+    const double threshold = threshold_from(config, "score_threshold", config_.score_threshold);
 
     const internal::ImageView& image = request.image;
     if (image.format != internal::ImageFormat::Float32 || image.channels != 3 ||
