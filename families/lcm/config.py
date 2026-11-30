@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import math
+import struct
 from pathlib import Path
 
 # diffusers supplies these when a component config stays silent.
@@ -13,6 +15,17 @@ _CLIP_LAYER_NORM_EPS = 1e-5
 _VAE_SCALING_FACTOR = 0.18215
 # (original_h, original_w, crop_top, crop_left, target_h, target_w)
 _ADDITION_TIME_IDS = 6
+
+
+def _scaling_factor(vae):
+    value = float(vae.get("scaling_factor", _VAE_SCALING_FACTOR))
+    try:
+        stored = struct.unpack("f", struct.pack("f", value))[0]
+    except OverflowError as error:
+        raise ValueError("LCM VAE scaling factor must be finite positive FP32") from error
+    if not math.isfinite(stored) or stored <= 0:
+        raise ValueError("LCM VAE scaling factor must be finite positive FP32")
+    return stored
 
 
 def _heads(unet: dict):
@@ -113,7 +126,7 @@ def resolve(model_dir: str | Path, *, latent_size: int) -> dict:
         else None,
         # SDXL's VAE overflows in fp16, which is what force_upcast records.
         "vae_force_upcast": bool(vae.get("force_upcast", False)),
-        "scaling_factor": float(vae.get("scaling_factor") or _VAE_SCALING_FACTOR),
+        "scaling_factor": _scaling_factor(vae),
         "num_train_timesteps": int(scheduler.get("num_train_timesteps", 1000)),
         "beta_start": float(scheduler.get("beta_start", 0.00085)),
         "beta_end": float(scheduler.get("beta_end", 0.012)),

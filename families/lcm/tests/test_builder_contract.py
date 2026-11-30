@@ -51,7 +51,8 @@ def test_resolver_retains_checkpoint_activation_and_decoder_options(tmp_path):
 
 
 @pytest.mark.parametrize("shift,flip", [(0, True), (1, False)])
-def test_timestep_embedding_matches_diffusers(monkeypatch, shift, flip):
+@pytest.mark.parametrize("channels", [8, 33])
+def test_timestep_embedding_matches_diffusers(monkeypatch, shift, flip, channels):
     import torch
     from diffusers.models.embeddings import get_timestep_embedding
 
@@ -75,24 +76,25 @@ def test_timestep_embedding_matches_diffusers(monkeypatch, shift, flip):
     )
     times = np.array([[125]], dtype=np.float32)
     actual = unet_builder._timestep_embedding(
-        Network(), times, 8, freq_shift=shift, flip_sin_to_cos=flip
+        Network(), times, channels, freq_shift=shift, flip_sin_to_cos=flip
     )
     expected = get_timestep_embedding(
-        torch.from_numpy(times[:, 0]), 8, downscale_freq_shift=shift, flip_sin_to_cos=flip
+        torch.from_numpy(times[:, 0]), channels, downscale_freq_shift=shift, flip_sin_to_cos=flip
     ).numpy()
     np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
 
 
 @pytest.mark.parametrize("alphas,train_steps", [([0.9, 0.0], 2), ([0.9, 0.8, 0.7], 2)])
+@pytest.mark.parametrize("guidance_width", [1, 2, 3, 8])
 def test_invalid_scheduler_is_rejected_before_compilation(
-    monkeypatch, tmp_path, alphas, train_steps
+    monkeypatch, tmp_path, alphas, train_steps, guidance_width
 ):
     from diffusers import LCMScheduler
 
     cfg = {
         "text_encoder_2": None,
         "text_encoder": {"hidden_act": "quick_gelu"},
-        "unet": {"time_cond_proj_dim": 8},
+        "unet": {"time_cond_proj_dim": guidance_width},
         "vae": {"block_out_channels": [8, 16, 32, 32]},
     }
     monkeypatch.setattr(model.config_module, "resolve", lambda *_a, **_k: cfg)
@@ -125,5 +127,14 @@ def test_invalid_scheduler_is_rejected_before_compilation(
         image_width=512,
         model_dir=tmp_path,
     )
-    with pytest.raises(ValueError, match="scheduler state"):
+    with pytest.raises(
+        ValueError, match="guidance conditioning" if guidance_width < 4 else "scheduler state"
+    ):
         model.build(request, None)
+
+
+@pytest.mark.parametrize("value", [0, -0.18215, float("nan"), float("inf"), 1e40, 1e-60])
+def test_invalid_vae_scaling_is_rejected(value):
+    with pytest.raises(ValueError, match="scaling factor"):
+        config._scaling_factor({"scaling_factor": value})
+    assert config._scaling_factor({}) > 0

@@ -140,7 +140,7 @@ def build(request, writer):
         raise ValueError("LCM builds square images with an edge divisible by 64")
     directory = Path(request.model_dir)
     cfg = config_module.resolve(directory, latent_size=height // 8)
-    if cfg["text_encoder_2"] is not None or not cfg["unet"]["time_cond_proj_dim"]:
+    if cfg["text_encoder_2"] is not None or cfg["unet"]["time_cond_proj_dim"] < 4:
         raise ValueError("Expected LCM single-CLIP UNet with guidance conditioning")
     if len(cfg["vae"]["block_out_channels"]) != 4:
         raise ValueError("LCM requires an 8x VAE decoder")

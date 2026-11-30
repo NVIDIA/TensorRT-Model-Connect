@@ -1103,6 +1103,8 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
+            if (tok.value("single_word", false))
+                throw std::runtime_error("LCM single_word added tokens are unsupported");
             std::string content = tok.at("content").get<std::string>();
             int32_t id = tok.at("id").get<int32_t>();
             if (id < 0 || id >= 1048576)

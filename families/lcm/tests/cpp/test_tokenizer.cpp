@@ -9,6 +9,27 @@
 #include <nlohmann/json.hpp>
 
 int main(int argc, char** argv) {
+    if (argc == 1) {
+        const auto valid = nlohmann::json::parse(
+            R"({"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[{"content":"cat","id":1}]})");
+        for (const auto* field : {"id", "content", "single_word"}) {
+            auto value = valid;
+            if (std::string(field) == "single_word")
+                value["added_tokens"][0][field] = true;
+            else
+                value["added_tokens"][0].erase(field);
+            const auto raw = value.dump();
+            bool rejected = false;
+            try {
+                trtmc::CreateBpeTokenizer(raw.data(), raw.size(), false);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            if (!rejected)
+                return 1;
+        }
+        return 0;
+    }
     if (argc != 2)
         return 2;
     std::ifstream file(argv[1]);

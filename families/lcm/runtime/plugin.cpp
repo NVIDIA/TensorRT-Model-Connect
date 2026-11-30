@@ -89,6 +89,9 @@ class Pipeline final : public IImageGeneration,
         const float guidance = request.guidance_scale < 0 ? 8.0F : request.guidance_scale;
         if (!std::isfinite(guidance))
             throw std::invalid_argument("LCM guidance must be finite");
+        const float scaled_guidance = (guidance - 1.0F) * 1000.0F;
+        if (!std::isfinite(scaled_guidance))
+            throw std::invalid_argument("LCM scaled guidance must be finite FP32");
         const auto schedule = scheduler_.timesteps(
             request.num_steps < 0 ? std::min(4, cfg_.at("original_inference_steps").get<int32_t>())
                                   : request.num_steps);
@@ -110,7 +113,7 @@ class Pipeline final : public IImageGeneration,
         const int32_t half = guidance_width / 2;
         const float exponent = std::log(10000.0F) / (half - 1);
         for (int32_t i = 0; i < half; ++i) {
-            const float angle = ((guidance - 1) * 1000) * std::exp(-float(i) * exponent);
+            const float angle = scaled_guidance * std::exp(-float(i) * exponent);
             guidance_embedding[i] = std::sin(angle);
             guidance_embedding[half + i] = std::cos(angle);
         }

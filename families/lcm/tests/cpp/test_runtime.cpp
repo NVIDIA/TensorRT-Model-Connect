@@ -18,6 +18,16 @@ int main(int argc, char** argv) {
         options.runtime_root = argv[2];
         const auto model = trtmc::Model::load(argv[1], options);
         const auto task = model.task<trtmc::TextToImage>();
+        trtmc::Config invalid;
+        invalid.add("guidance_scale", 1e36);
+        bool rejected = false;
+        try {
+            task.run({"invalid guidance"}, invalid);
+        } catch (const std::exception& error) {
+            rejected = std::string(error.what()).find("scaled guidance") != std::string::npos;
+        }
+        if (!rejected)
+            throw std::runtime_error("Scaled guidance overflow was not rejected");
         const auto latents = input.at("initial_latents").get<std::vector<float>>();
         trtmc::Config config;
         config.add("num_steps", input.at("num_steps").get<int64_t>());

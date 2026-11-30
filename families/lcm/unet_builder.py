@@ -65,7 +65,10 @@ def _timestep_embedding(
     ).get_output(0)
     cos = network.add_unary(angles, trt.UnaryOperation.COS).get_output(0)
     sin = network.add_unary(angles, trt.UnaryOperation.SIN).get_output(0)
-    return g.concat(network, [cos, sin] if flip_sin_to_cos else [sin, cos], axis=1)
+    ordered = [cos, sin] if flip_sin_to_cos else [sin, cos]
+    if channels % 2:
+        ordered.append(g.add_constant(network, (1, 1), np.zeros((1, 1)), dtype=dtype))
+    return g.concat(network, ordered, axis=1)
 
 
 def _added_conditioning(network, pooled, time_ids, weights, cfg, dtype, quant=None):

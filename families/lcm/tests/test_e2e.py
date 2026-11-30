@@ -497,6 +497,14 @@ def test_native_clip_tokenizer(case_name, tmp_path):
     reference = CLIPTokenizerFast.from_pretrained(directory / "tokenizer")
     serialized = tmp_path / "clip.json"
     serialized.write_bytes(_tokenizer_bytes(directory))
+    validation = subprocess.run(
+        [str(_native_test_binary("test_lcm_tokenizer"))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert validation.returncode == 0, validation.stderr
     texts = ["a1b", "a١b", "CAFÉ", "café", "cafe\u0301", "a\u2003b", "a b"]
     completed = subprocess.run(
         [str(_native_test_binary("test_lcm_tokenizer")), str(serialized)],
