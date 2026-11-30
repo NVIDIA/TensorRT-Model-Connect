@@ -258,7 +258,10 @@ def _asset(raw: str) -> Path:
 
 
 def _phrases(prompt: str) -> list[str]:
-    return [phrase.strip(" \t\n\r") for phrase in prompt.split(".") if phrase.strip()]
+    # Unicode White_Space matches ICU u_isUWhiteSpace; Python strip additionally
+    # removes U+001C..U+001F, which are retained as labels by the native splitter.
+    whitespace = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+    return [phrase.strip(" \t\n\r") for phrase in prompt.split(".") if phrase.strip(whitespace)]
 
 
 def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict) -> dict:
