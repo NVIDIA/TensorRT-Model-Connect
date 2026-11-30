@@ -36,12 +36,16 @@ def export_tokenizer(directory):
         vocab[token] = int(rank)
     if set(vocab.values()) != set(range(len(vocab))):
         raise ValueError("Kimi byte vocabulary ranks must be contiguous")
+    expected = json.loads((directory / "config.json").read_text())["vocab_size"]
     config = json.loads((directory / "tokenizer_config.json").read_text())
     declarations = config["added_tokens_decoder"]
+    declared_ids = set(map(int, declarations))
+    if not declared_ids or min(declared_ids) != len(vocab) or max(declared_ids) != expected - 1:
+        raise ValueError("Kimi tokenizer ID range does not match the model vocabulary")
     special_names = {config[key] for key in ("bos_token", "eos_token", "pad_token", "unk_token")}
     special_names.update(config["additional_special_tokens"])
     added = []
-    for index in range(len(vocab), len(vocab) + 258):
+    for index in range(len(vocab), expected):
         declaration = declarations.get(str(index), {})
         content = declaration.get("content", f"<|reserved_token_{index}|>")
         added.append(

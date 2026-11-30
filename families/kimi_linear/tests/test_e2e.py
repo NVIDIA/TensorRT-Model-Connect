@@ -135,20 +135,21 @@ def _record_comparison(tmp_path, label, native, reference, checks):
 
 
 def _model_dir(manifest: dict) -> Path:
-    explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
     from huggingface_hub import snapshot_download
 
-    try:
-        snapshot = snapshot_download(
-            repo_id=manifest["hf_id"], revision=manifest.get("hf_revision"), local_files_only=True
+    snapshot = Path(
+        snapshot_download(
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
-    except Exception as error:
-        raise AssertionError(
-            f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
-        ) from error
-    return Path(snapshot)
+    )
+    explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    if explicit:
+        directory = _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+        assert directory.resolve() == snapshot.resolve(), (
+            "Kimi reference code requires the exact pinned cached snapshot; "
+            "an arbitrary local override is not trusted"
+        )
+    return snapshot
 
 
 def _runtime() -> tuple[Path, Path]:
@@ -342,6 +343,8 @@ def test_native_tokenizer(case_name, tmp_path):
         [163584],
         [163839],
         [163700],
+        [163597, 163598],
+        [ranks[b"a"], 163597, ranks[b"b"]],
         reference.encode("Grüße 世界"),
     ]
     completed = subprocess.run(

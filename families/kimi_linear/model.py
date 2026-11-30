@@ -13,6 +13,31 @@ import tensorrt as trt
 from .tokenizer import export_tokenizer
 
 
+def _shard_path(directory: Path, name: str) -> Path:
+    if not isinstance(name, str) or not name or "\\" in name:
+        raise ValueError("Kimi shard names must be relative snapshot paths")
+    relative = Path(name)
+    if relative.is_absolute() or any(part in (".", "..") for part in name.split("/")):
+        raise ValueError("Kimi shard names must stay inside the snapshot")
+    root = directory.resolve(strict=True)
+    candidate = root / relative
+    resolved = candidate.resolve(strict=True)
+    if resolved.is_relative_to(root) and resolved.is_file():
+        return candidate
+    # Hub snapshots intentionally link into the same repository's cache blobs.
+    repository = root.parent.parent
+    blobs = repository / "blobs"
+    if (
+        root.parent.name == "snapshots"
+        and repository.name.startswith("models--")
+        and blobs.is_dir()
+        and resolved.is_relative_to(blobs.resolve(strict=True))
+        and resolved.is_file()
+    ):
+        return candidate
+    raise ValueError("Kimi shard resolves outside its snapshot and repository cache")
+
+
 class Weights:
     def __init__(self, directory, stack):
         from safetensors import safe_open
@@ -22,7 +47,7 @@ class Weights:
         ]
         self.files = {
             name: stack.enter_context(
-                safe_open(str(directory / name), framework="pt", device="cpu")
+                safe_open(str(_shard_path(directory, name)), framework="pt", device="cpu")
             )
             for name in set(self.index.values())
         }
@@ -298,14 +323,13 @@ class Graph:
             net.add_topk(corrected, trt.TopKOperation.MAX, top, 2).get_output(1), (top,)
         )
         scores = net.add_gather(corrected, ids, 1).get_output(0)
-        total = self.add(
-            self.reduce(scores, trt.ReduceOperation.SUM, 2), self.const([[1e-20]], np.float32)
-        )
+        if top > 1:
+            total = self.add(
+                self.reduce(scores, trt.ReduceOperation.SUM, 2), self.const([[1e-20]], np.float32)
+            )
+            scores = self.op(scores, total, trt.ElementWiseOperation.DIV)
         scores = self.reshape(
-            self.mul(
-                self.op(scores, total, trt.ElementWiseOperation.DIV),
-                self.const([[cfg["routed_scaling_factor"]]], np.float32),
-            ),
+            self.mul(scores, self.const([[cfg["routed_scaling_factor"]]], np.float32)),
             (top, 1, 1),
         )
         up = np.empty((experts, 2 * middle, width), np.float16)
@@ -382,6 +406,8 @@ def build(request, writer):
         or cfg["rope_scaling"]
     ):
         raise ValueError("Unsupported Kimi Linear routing or hybrid attention configuration")
+    if cfg["num_hidden_layers"] < 1:
+        raise ValueError("Kimi Linear requires at least one hidden layer")
     full, recurrent = set(linear["full_attn_layers"]), set(linear["kda_layers"])
     if full & recurrent or full | recurrent != set(range(1, cfg["num_hidden_layers"] + 1)):
         raise ValueError("Kimi Linear attention layer assignments must form a complete partition")
@@ -389,8 +415,10 @@ def build(request, writer):
     if not 2 <= length <= min(512, cfg["model_max_length"]):
         raise ValueError("Kimi Linear fixed KV profile must be in [2, 512]")
     kinds = ["mla" if i + 1 in full else "kda" for i in range(cfg["num_hidden_layers"])]
+    tokenizer = export_tokenizer(directory)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     writer.set_header(family="kimi_linear", task=request.task, backend=request.backend)
+    writer.add_json("tokenizer.json", tokenizer)
     with ExitStack() as stack:
         weights = Weights(directory, stack)
         graph = Graph(weights, cfg, logger)
@@ -435,7 +463,6 @@ def build(request, writer):
         )
         with writer.open_section("head.plan") as section:
             graph.save(section)
-    writer.add_json("tokenizer.json", export_tokenizer(directory))
     writer.add_json(
         "runtime.json",
         dict(
