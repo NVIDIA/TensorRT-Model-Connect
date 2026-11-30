@@ -27,6 +27,10 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/api/include ${PROJECT_SOURCE_DIR}/core/runtime/include)
   add_test(NAME test_llava_onevision_media COMMAND test_llava_onevision_media)
 
+  add_executable(test_llava_onevision_sampler ${_llava_onevision_tests}/cpp/test_sampler.cpp sampler.cpp)
+  target_include_directories(test_llava_onevision_sampler PRIVATE ${PROJECT_SOURCE_DIR})
+  add_test(NAME test_llava_onevision_sampler COMMAND test_llava_onevision_sampler)
+
   add_executable(llava_onevision_tokenizer_probe ${_llava_onevision_tests}/cpp/tokenizer_probe.cpp tokenizer.cpp)
   target_include_directories(llava_onevision_tokenizer_probe PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(llava_onevision_tokenizer_probe PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n)

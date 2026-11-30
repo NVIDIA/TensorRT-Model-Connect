@@ -88,3 +88,28 @@ def test_patch_embedding_keeps_normalized_pixels_in_fp32():
     )
     # Rounding this input to FP16 before the projection produces exactly 8.
     np.testing.assert_array_equal(result, [[[[8.001953125]]]])
+
+
+@pytest.mark.parametrize("norm", ["layer_norm", "rms_norm"])
+def test_fp32_projection_keeps_norm_output_precision(norm):
+    import numpy as np
+    import tensorrt as trt
+
+    source = np.asarray([[1., 2., 4.]], dtype=np.float32)
+    epsilon = 1e-6
+    weights = {
+        "norm.weight": np.ones(3, dtype=np.float16),
+        "norm.bias": np.zeros(3, dtype=np.float16),
+        "projection.weight": np.eye(3, dtype=np.float16),
+    }
+    values = source - source.mean() if norm == "layer_norm" else source
+    expected = values / np.sqrt(np.mean(values * values) + epsilon)
+
+    def projection(graph, x):
+        normalized = getattr(graph, norm)(x, weights, "norm", epsilon, trt.float32)
+        return graph.linear(normalized, weights, "projection")
+
+    output = _execute([source.tolist()], source.shape, projection, fp32_input=True)
+    rounded = expected.astype(np.float16).astype(np.float32)
+    assert np.max(np.abs(rounded - expected)) > 1e-4
+    np.testing.assert_allclose(output, expected, rtol=1e-6, atol=1e-6)

@@ -81,7 +81,7 @@ class _Graph:
         embed.stride_nd = (patch, patch)
         return embed.get_output(0)
 
-    def layer_norm(self, value, weights, prefix, eps):
+    def layer_norm(self, value, weights, prefix, eps, output_dtype):
         x = self.cast(value, trt.float32)
         axis = 1 << (len(value.shape) - 1)
         mean = self.network.add_reduce(x, trt.ReduceOperation.AVG, axis, True).get_output(0)
@@ -94,16 +94,16 @@ class _Graph:
         shape = (1,) * (rank - 1) + (-1,)
         x = self.mul(x, self.constant(weights[prefix + ".weight"].reshape(shape), trt.float32))
         x = self.add(x, self.constant(weights[prefix + ".bias"].reshape(shape), trt.float32))
-        return self.cast(x, self.dtype)
+        return self.cast(x, output_dtype)
 
-    def rms_norm(self, value, weights, prefix, eps):
+    def rms_norm(self, value, weights, prefix, eps, output_dtype):
         # Qwen2 normalizes in FP32 before applying the learned scale.
         x = self.cast(value, trt.float32)
         mean_square = self.network.add_reduce(self.mul(x, x), trt.ReduceOperation.AVG, 2, True).get_output(0)
         denominator = self.network.add_unary(
             self.add(mean_square, self.scalar(eps, 2, trt.float32)), trt.UnaryOperation.SQRT).get_output(0)
         x = self.binary(x, denominator, trt.ElementWiseOperation.DIV)
-        return self.cast(self.mul(x, self.constant(weights[prefix + ".weight"][None, :], trt.float32)), self.dtype)
+        return self.cast(self.mul(x, self.constant(weights[prefix + ".weight"][None, :], trt.float32)), output_dtype)
 
     def gelu(self, value, *, approximate):
         # Widen before the activation to avoid low-range intermediate products.
@@ -162,13 +162,13 @@ def build_vision(config: ModelConfig, weights, *, max_tiles: int, verbose: bool)
     x = g.shuffle(g.add(x, g.constant(positions[None], trt.float32)), (-1, width))
     for layer in range(vision.num_hidden_layers):
         prefix = f"{VISION}.encoder.layers.{layer}"
-        normed = g.layer_norm(x, weights, prefix + ".layer_norm1", vision.layer_norm_eps)
+        normed = g.layer_norm(x, weights, prefix + ".layer_norm1", vision.layer_norm_eps, g.dtype)
         q, k, v = [g.shuffle(g.linear(normed, weights, f"{prefix}.self_attn.{kind}_proj", True),
                              (-1, patches, heads, head_dim), (0, 2, 1, 3)) for kind in ("q", "k", "v")]
         attended = g.shuffle(g.attention(q, k, v, head_dim), (-1, width), first=(0, 2, 1, 3))
         x = g.add(g.cast(x, trt.float32), g.linear(attended, weights, prefix + ".self_attn.out_proj", True))
-        normed = g.layer_norm(x, weights, prefix + ".layer_norm2", vision.layer_norm_eps)
-        fc1 = g.linear(g.cast(normed, trt.float32), weights, prefix + ".mlp.fc1", True)
+        normed = g.layer_norm(x, weights, prefix + ".layer_norm2", vision.layer_norm_eps, trt.float32)
+        fc1 = g.linear(normed, weights, prefix + ".mlp.fc1", True)
         hidden = g.gelu(fc1, approximate=True)
         x = g.add(x, g.linear(hidden, weights, prefix + ".mlp.fc2", True))
     # hidden_states[-1] exposes the last encoder block before post_layernorm.
@@ -208,7 +208,7 @@ def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *
 
     for layer in range(text.num_hidden_layers):
         prefix = f"{TEXT}.layers.{layer}"
-        normed = g.rms_norm(x, weights, prefix + ".input_layernorm", text.rms_norm_eps)
+        normed = g.rms_norm(x, weights, prefix + ".input_layernorm", text.rms_norm_eps, g.dtype)
         q, k, v = [g.shuffle(g.linear(normed, weights, f"{prefix}.self_attn.{kind}_proj", True),
                              (-1, count, d), (1, 0, 2))
                    for kind, count in (("q", heads), ("k", kv_heads), ("v", kv_heads))]
@@ -223,8 +223,7 @@ def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *
             cached.append(n.add_gather(joined.get_output(0), repeat, 0).get_output(0))
         attended = g.shuffle(g.attention(q, cached[0], cached[1], d, mask), (-1, heads * d), None, (1, 0, 2))
         x = g.add(x, g.linear(attended, weights, prefix + ".self_attn.o_proj"))
-        normed = g.rms_norm(x, weights, prefix + ".post_attention_layernorm", text.rms_norm_eps)
-        normed = g.cast(normed, trt.float32)
+        normed = g.rms_norm(x, weights, prefix + ".post_attention_layernorm", text.rms_norm_eps, trt.float32)
         gate = g.linear(normed, weights, prefix + ".mlp.gate_proj")
         up = g.linear(normed, weights, prefix + ".mlp.up_proj")
         x = g.add(x, g.linear(g.swiglu(gate, up), weights, prefix + ".mlp.down_proj"))
@@ -235,6 +234,6 @@ def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *
     start.axis = 0
     tail = n.add_slice(x, (0, 0), (1, hidden), (1, 1))
     tail.set_input(1, start.get_output(0))
-    x = g.rms_norm(tail.get_output(0), weights, f"{TEXT}.norm", text.rms_norm_eps)
-    g.output(g.linear(g.cast(x, trt.float32), weights, f"{TEXT}.embed_tokens"), "logits")
+    x = g.rms_norm(tail.get_output(0), weights, f"{TEXT}.norm", text.rms_norm_eps, trt.float32)
+    g.output(g.linear(x, weights, f"{TEXT}.embed_tokens"), "logits")
     return g.finish("decoder")
