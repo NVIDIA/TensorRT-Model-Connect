@@ -135,6 +135,8 @@ class Pipeline final : public internal::IModel, public internal::IInitialImageTe
             cfg_.at("schedules").at(std::to_string(steps)).get<std::vector<float>>();
         const float sigma_conditioning = cfg_.at("sigma_conditioning");
         for (int64_t step = 0; step < steps; ++step) {
+            if (schedule[step] == schedule[step + 1])
+                continue;
             const float sigma = schedule[step], t = sigma / (sigma + 1);
             std::vector<float> hidden(count),
                 time{sigma_conditioning / (sigma_conditioning + 1), t};
@@ -224,8 +226,10 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         if (schedule.size() != static_cast<std::size_t>(steps + 1))
             throw std::runtime_error("Invalid Cosmos Predict2 scheduler length");
         float previous = std::numeric_limits<float>::infinity();
-        for (const auto sigma : schedule) {
-            if (!std::isfinite(sigma) || sigma <= 0 || sigma > previous)
+        for (std::size_t i = 0; i < schedule.size(); ++i) {
+            const auto sigma = schedule[i];
+            if (!std::isfinite(sigma) || sigma <= 0 || sigma > previous ||
+                (i > 0 && i + 1 < schedule.size() && sigma == previous))
                 throw std::runtime_error("Invalid Cosmos Predict2 scheduler sigma");
             previous = sigma;
         }

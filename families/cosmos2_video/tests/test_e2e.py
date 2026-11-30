@@ -100,14 +100,18 @@ def _record_comparison(tmp_path, label, native, reference, checks):
     import numpy as np
 
     paths = []
-    for role, value in (("native", native), ("reference", reference)):
-        if isinstance(value, np.ndarray):
-            path = tmp_path / f"{label}-{role}.npz"
-            np.savez_compressed(path, output=value)
-        else:
-            path = tmp_path / f"{label}-{role}.json"
-            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
-        paths.append(path)
+    try:
+        for role, value in (("native", native), ("reference", reference)):
+            if isinstance(value, np.ndarray):
+                path = tmp_path / f"{label}-{role}.npz"
+                np.savez_compressed(path, output=value)
+            else:
+                path = tmp_path / f"{label}-{role}.json"
+                path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+            paths.append(path)
+    except OSError as error:
+        record_evidence("diagnostics", {"artifact_write_error": str(error)})
+        paths = [None, None]
     record_evidence(
         "reference_comparison",
         {
@@ -420,7 +424,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "randomness": "identical C++ Gaussian operands replayed into reference",
         },
     )
-    for index, guidance in enumerate(case["guidance_scales"]):
+    combinations = (
+        (steps, guidance)
+        for steps in sorted({case["num_steps"], 4})
+        for guidance in case["guidance_scales"]
+    )
+    for index, (steps, guidance) in enumerate(combinations):
+        validation_case = dict(case, num_steps=steps)
+        record_evidence("inputs", {"num_steps": steps, "guidance_scale": guidance})
         output = tmp_path / f"sdk-{index}.f32"
         with evidence_stage("runtime"):
             completed = subprocess.run(
@@ -432,7 +443,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                     "128",
                     "128",
                     str(case["seed"]),
-                    str(case["num_steps"]),
+                    str(steps),
                     str(output),
                     case["prompt"],
                     str(guidance),
@@ -455,7 +466,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         if native.size == 5 * 128 * 128 * 3:
             native = native.reshape(5, 128, 128, 3)
         with evidence_stage("reference"):
-            reference = _reference(directory, pixels, noise, case, guidance, manifest)
+            reference = _reference(directory, pixels, noise, validation_case, guidance, manifest)
         with evidence_stage("comparison"):
             max_abs, psnr = _video_metrics(tmp_path, f"guidance-{index}", native, reference)
         checks = [
@@ -492,7 +503,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             binary,
             runtime_root,
             bundle,
-            case,
+            validation_case,
             "generate-video",
             "--image",
             str(image),
@@ -503,7 +514,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--seed",
             str(case["seed"]),
             "--num-steps",
-            str(case["num_steps"]),
+            str(steps),
             "--guidance-scale",
             str(guidance),
         )

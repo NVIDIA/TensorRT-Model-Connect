@@ -95,7 +95,6 @@ def build(request, writer):
         FlowMatchEulerDiscreteScheduler,
     )
 
-    torch.set_num_threads(4)
     writer.set_header(family="cosmos2_video", task=request.task, backend=request.backend)
     text = TextEncoder(
         T5EncoderModel.from_pretrained(
@@ -125,7 +124,7 @@ def build(request, writer):
         "vae_encoder.plan",
         compile_component(
             VideoEncoder(vae),
-            (torch.zeros(1, 3, frames, height, width),),
+            (torch.zeros(1, 3, frames, height, width, dtype=torch.float32),),
             ["pixels"],
             ["mean", "std"],
             request.verbose,
@@ -136,7 +135,7 @@ def build(request, writer):
         "vae_decoder.plan",
         compile_component(
             VideoDecoder(vae),
-            (torch.zeros(latent_shape),),
+            (torch.zeros(latent_shape, dtype=torch.float32),),
             ["latents"],
             ["video"],
             request.verbose,
@@ -156,10 +155,10 @@ def build(request, writer):
         compile_component(
             Denoiser(denoiser, height, width, 16),
             (
-                torch.zeros(latent_shape),
-                torch.ones(1, 1, 2, 1, 1),
-                torch.zeros(1, length, 1024),
-                torch.zeros(1, 1, 2, 16, 16),
+                torch.zeros(latent_shape, dtype=torch.float32),
+                torch.ones(1, 1, 2, 1, 1, dtype=torch.float32),
+                torch.zeros(1, length, 1024, dtype=torch.float32),
+                torch.zeros(1, 1, 2, 16, 16, dtype=torch.float32),
             ),
             ["hidden_states", "timestep", "encoder_hidden_states", "condition_mask"],
             ["prediction"],
