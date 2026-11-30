@@ -18,7 +18,7 @@ import torch
 from .graphs import Denoiser, TextEncoder, VideoDecoder, VideoEncoder
 
 
-def export_component(module, inputs, names, outputs, path):
+def export_component(module, inputs, names, outputs, path, *, dynamo=False):
     """Retain external weights when an ONNX graph exceeds protobuf's 2 GB bound."""
     with torch.no_grad():
         torch.onnx.export(
@@ -28,18 +28,18 @@ def export_component(module, inputs, names, outputs, path):
             input_names=names,
             output_names=outputs,
             opset_version=18,
-            dynamo=False,
+            dynamo=dynamo,
             external_data=True,
             do_constant_folding=True,
         )
 
 
-def compile_component(module, inputs, names, outputs, verbose=False):
+def compile_component(module, inputs, names, outputs, verbose=False, *, dynamo=False):
     import tensorrt as trt
 
     with tempfile.TemporaryDirectory(prefix="cosmos2-onnx-") as directory:
         path = Path(directory) / "component.onnx"
-        export_component(module, inputs, names, outputs, path)
+        export_component(module, inputs, names, outputs, path, dynamo=dynamo)
         logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         builder = trt.Builder(logger)
         net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -134,7 +134,14 @@ def build(request, writer):
     writer.add_bytes(
         "vae_decoder.plan",
         compile_component(
-            VideoDecoder(vae), (torch.zeros(latent_shape),), ["latents"], ["video"], request.verbose
+            VideoDecoder(vae),
+            (torch.zeros(latent_shape),),
+            ["latents"],
+            ["video"],
+            request.verbose,
+            # The legacy exporter corrupts recurrent feature-cache reuse on
+            # later frames. Export the complete causal decoder through FX.
+            dynamo=True,
         ),
     )
     means, stds = vae.config.latents_mean, vae.config.latents_std
