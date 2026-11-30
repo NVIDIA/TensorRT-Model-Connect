@@ -59,6 +59,8 @@ void test_resize_matches_pillow_bicubic_pixels() {
                                        18, 57, 96, 86, 125, 164, 154, 193, 232};
     const auto result = trtmc::preprocess_owlvit_image(source.data(), 2, 4, config);
     check(result.size() == expected.size(), "Pillow golden output shape");
+    if (result.size() != expected.size())
+        return;
     for (std::size_t index = 0; index < expected.size(); ++index)
         check_close(result[index], static_cast<float>(expected[index]) / 255.0F, 1e-7F,
                     "direct bicubic resize matches Pillow");
@@ -71,6 +73,9 @@ void test_fractional_float_rgb_matches_pillow_byte_conversion() {
     config.image_std = {1, 1, 1};
     std::vector<float> pixels(2 * 4 * 3, 0.5F);
     const auto output = trtmc::preprocess_owlvit_image(pixels.data(), 2, 4, config);
+    check(output.size() == 27, "fractional image shape");
+    if (output.size() != 27)
+        return;
     for (const auto value : output)
         check_close(value, 127.0F / 255, 1e-7F, "fractional RGB truncates to Pillow byte 127");
     config.input_image_h = config.input_image_w = 16;
@@ -79,6 +84,9 @@ void test_fractional_float_rgb_matches_pillow_byte_conversion() {
         for (size_t c = 0; c < 3; ++c)
             pixels[i * 3 + c] = static_cast<float>(i) / 255;
     const auto roundtrip = trtmc::preprocess_owlvit_image(pixels.data(), 16, 16, config);
+    check(roundtrip.size() == 16U * 16U * 3U, "round-trip image shape");
+    if (roundtrip.size() != 16U * 16U * 3U)
+        return;
     for (size_t i = 0; i < 256; ++i)
         check_close(roundtrip[i], static_cast<float>(i) / 255, 1e-7F,
                     "decoded RGB bytes round trip exactly");
@@ -100,6 +108,9 @@ void test_normalisation_is_per_channel() {
     }
     const auto values = trtmc::preprocess_owlvit_image(pixels.data(), 224, 224, config);
     const std::size_t plane = 224U * 224U;
+    check(values.size() == 3 * plane, "normalized image shape");
+    if (values.size() != 3 * plane)
+        return;
     check_close(values[0], (0.6F - 0.1F) / 0.5F, 2e-2F, "red channel normalised");
     check_close(values[plane], (0.4F - 0.2F) / 0.25F, 2e-2F, "green channel normalised");
     check_close(values[2 * plane], (0.8F - 0.3F) / 0.125F, 2e-2F, "blue channel normalised");

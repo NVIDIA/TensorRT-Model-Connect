@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/owlvit/runtime/pipeline.h"
 #include "families/owlvit/runtime/tokenizer.h"
 
 #include <fstream>
@@ -9,6 +10,23 @@
 #include <nlohmann/json.hpp>
 
 int main(int argc, char** argv) {
+    if (argc == 1) {
+        const std::string raw =
+            R"({"model":{"type":"BPE","vocab":{"a</w>":0,"b</w>":1},"merges":[],"end_of_word_suffix":"</w>"},"decoder":{"type":"ByteLevel"}})";
+        auto tokenizer = trtmc::CreateBpeTokenizer(raw.data(), raw.size(), false);
+        if (tokenizer->decode({0, 1}) != "a b")
+            return 1;
+        if (!trtmc::split_owlvit_phrases("\xe2\x80\x83").empty())
+            return 1;
+        const auto labels = trtmc::split_owlvit_phrases("\xe2\x80\x83"
+                                                        "cat"
+                                                        "\xe2\x80\x83");
+        if (labels != std::vector<std::string>{"\xe2\x80\x83"
+                                               "cat"
+                                               "\xe2\x80\x83"})
+            return 1;
+        return 0;
+    }
     if (argc != 2)
         return 2;
     std::ifstream file(argv[1]);

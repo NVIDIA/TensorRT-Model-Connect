@@ -615,6 +615,13 @@ class BpeTokenizer final : public ITokenizer {
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
+            if (mEndOfWordSuffix == "</w>") {
+                auto text = string_replace_all(byte_decode(joined), mEndOfWordSuffix, " ");
+                const auto first = text.find_first_not_of(" ");
+                return first == std::string::npos
+                           ? ""
+                           : text.substr(first, text.find_last_not_of(" ") - first + 1);
+            }
             return byte_decode(joined);
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);

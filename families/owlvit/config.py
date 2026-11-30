@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import math
+import struct
 import re
 from pathlib import Path
 
@@ -48,6 +50,18 @@ def _tower(shapes, stated, prefix, which):
         "num_layers": _count_layers(shapes, prefix),
         "eps": float(stated.get("layer_norm_eps", _DEFAULT_EPS)),
     }
+
+
+def _validate_image_statistics(means, deviations):
+    if len(means) != 3 or len(deviations) != 3:
+        raise ValueError("owlvit image statistics must have three channels")
+    for index, value in enumerate([*means, *deviations]):
+        try:
+            stored = struct.unpack("f", struct.pack("f", value))[0]
+        except OverflowError as error:
+            raise ValueError("owlvit image statistics must be finite FP32") from error
+        if not math.isfinite(stored) or (index >= 3 and stored <= 0):
+            raise ValueError("owlvit means must be finite and standard deviations positive in FP32")
 
 
 def resolve(model_dir: Path, shapes: dict) -> dict:
@@ -94,8 +108,7 @@ def resolve(model_dir: Path, shapes: dict) -> dict:
         loaded = json.loads(preprocessor.read_text())
         image_mean = [float(v) for v in loaded.get("image_mean", image_mean)]
         image_std = [float(v) for v in loaded.get("image_std", image_std)]
-    if len(image_mean) != 3 or len(image_std) != 3:
-        raise ValueError("owlvit image statistics must have three channels")
+    _validate_image_statistics(image_mean, image_std)
 
     return {
         "text": text,

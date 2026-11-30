@@ -354,31 +354,38 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
     # offered, so a label can never be an index that drifted.
     allowed = set(_phrases(str(case["prompt"])))
 
-    # Pair on geometry, not on score order. Several patches sit within a few
-    # thousandths of each other - 0.1697 and 0.1612 on this case - and fp16
-    # moves them by about that much, so two detections legitimately swap rank
-    # between the reference and the runtime. Zipping the two score-sorted
-    # lists then compares a box against its neighbour and reports an IoU of
-    # 0.26 for a model that is actually right. The label still has to agree on
-    # whichever pair the geometry picked.
-    remaining = list(range(len(native)))
-    worst_iou = 1.0
-    worst_score = 0.0
-    for theirs in reference:
-        best_index, best_iou = None, -1.0
-        for index in remaining:
-            iou = _box_iou(native[index]["box"], theirs["box"])
-            if iou > best_iou:
-                best_index, best_iou = index, iou
-        assert best_index is not None
-        mine = native[best_index]
-        remaining.remove(best_index)
+    for mine in native:
         assert mine["label"] in allowed, f"native label is not a prompt phrase: {mine['label']}"
-        assert mine["label"] == theirs["label"], (
-            f"label mismatch: native={mine['label']} reference={theirs['label']}"
-        )
-        worst_iou = min(worst_iou, best_iou)
-        worst_score = max(worst_score, abs(mine["score"] - theirs["score"]))
+    candidates = [
+        [
+            index
+            for index, mine in enumerate(native)
+            if mine["label"] == theirs["label"]
+            and _box_iou(mine["box"], theirs["box"]) >= _IOU_FLOOR
+            and abs(mine["score"] - theirs["score"]) <= _SCORE_TOLERANCE
+        ]
+        for theirs in reference
+    ]
+    owner = {}
+
+    def assign(row, seen):
+        for index in candidates[row]:
+            if index in seen:
+                continue
+            seen.add(index)
+            if index not in owner or assign(owner[index], seen):
+                owner[index] = row
+                return True
+        return False
+
+    for row in range(len(reference)):
+        assert assign(row, set()), "No complete label/IoU/score matching exists"
+    worst_iou = min(
+        _box_iou(native[index]["box"], reference[row]["box"]) for index, row in owner.items()
+    )
+    worst_score = max(
+        abs(native[index]["score"] - reference[row]["score"]) for index, row in owner.items()
+    )
     record_evidence(
         "metrics",
         {"worst_iou": worst_iou, "worst_score_error": worst_score, "detection_count": len(native)},
@@ -432,6 +439,18 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("thresholds", {"iou_min": _IOU_FLOOR, "score_atol": _SCORE_TOLERANCE})
     record_evidence("native", actual)
     record_evidence("reference", {"mode": "hf_transformers", "detections": expected})
+    with evidence_stage("comparison"):
+        try:
+            comparison = _assert_parity(actual, expected, case)
+        except AssertionError:
+            _record_comparison(
+                tmp_path,
+                "detections",
+                actual,
+                expected,
+                [dict(name="parity", actual=False, operator="==", expected=True, passed=False)],
+            )
+            raise
     if evidence_enabled():
         from PIL import Image, ImageDraw
 
@@ -460,8 +479,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 }
             )
         record_evidence("views", views)
-    with evidence_stage("comparison"):
-        comparison = _assert_parity(actual, expected, case)
     _record_comparison(
         tmp_path,
         "detections",
@@ -524,6 +541,11 @@ def test_native_clip_tokenizer(case_name, tmp_path):
     reference = AutoTokenizer.from_pretrained(directory)
     serialized = tmp_path / "clip.json"
     serialized.write_bytes(_tokenizer_json(directory))
+    probe = _native_test_binary("test_owlvit_tokenizer")
+    validation = subprocess.run(
+        [str(probe)], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert validation.returncode == 0, validation.stderr
     texts = ["a1b", "a١b", "CAFÉ", "café", "cafe\u0301", "a\u2003b", "a b", "cat <|endoftext|> dog"]
     completed = subprocess.run(
         [str(_native_test_binary("test_owlvit_tokenizer")), str(serialized)],

@@ -13,6 +13,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
 #include <utility>
 #include <vector>
 
@@ -57,6 +59,17 @@ const float* require_matrix(const TensorMap& outputs, const char* name, std::int
 }
 
 std::string trim(std::string_view value) {
+    bool blank = true;
+    for (std::size_t i = 0; i < value.size();) {
+        UChar32 cp;
+        U8_NEXT(value.data(), i, value.size(), cp);
+        if (!u_isUWhiteSpace(cp)) {
+            blank = false;
+            break;
+        }
+    }
+    if (blank)
+        return {};
     const auto first = value.find_first_not_of(" \t\n\r");
     if (first == std::string_view::npos)
         return {};
