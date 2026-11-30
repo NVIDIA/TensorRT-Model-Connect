@@ -409,14 +409,16 @@ class UnigramTokenizer final : public ITokenizer {
 
     std::string decode(const std::vector<int32_t>& ids) const override {
         std::string result;
+        bool first = true;
         for (int32_t id : ids) {
-            if (mDecodeSkipIds.count(id))
+            if (id < 0 || static_cast<size_t>(id) >= mIdToToken.size() || mDecodeSkipIds.count(id))
                 continue;
-            std::string token = token_for_id(id);
-            result += token;
+            if (static_cast<size_t>(id) >= mVocabSize && mIdToToken[id].empty())
+                continue;
+            result += decode_metaspace(mIdToToken[id], first);
+            first = false;
         }
-        // Remove metaspace characters and clean up
-        return decode_metaspace(result);
+        return result;
     }
 
     int32_t id_for_token(std::string_view token) const override {
@@ -519,13 +521,13 @@ class UnigramTokenizer final : public ITokenizer {
         return segments;
     }
 
-    static std::string decode_metaspace(const std::string& text) {
+    static std::string decode_metaspace(const std::string& text, bool first) {
         std::string result;
         size_t pos = 0;
         while (pos < text.size()) {
             if (pos + kMetaspaceChar.size() <= text.size() &&
                 text.compare(pos, kMetaspaceChar.size(), kMetaspaceChar) == 0) {
-                if (!result.empty())
+                if (!first)
                     result += ' ';
                 pos += kMetaspaceChar.size();
             } else {
@@ -578,6 +580,7 @@ class UnigramTokenizer final : public ITokenizer {
 
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab = j["model"]["vocab"];
+        mVocabSize = vocab.size();
         mIdToToken.resize(vocab.size());
         mUnkId = j["model"].value("unk_id", 0);
 
@@ -690,6 +693,8 @@ class UnigramTokenizer final : public ITokenizer {
                 }
                 mIdToToken[tok_id] = content;
                 mTokenToId[content] = tok_id;
+                if (tok.value("special", false))
+                    mDecodeSkipIds.insert(tok_id);
             }
         }
     }
@@ -769,6 +774,7 @@ class UnigramTokenizer final : public ITokenizer {
     std::unordered_set<int32_t> mDecodeSkipIds;
     Trie mTrie;
     std::vector<AddedToken> mAddedTokens[2];
+    size_t mVocabSize = 0;
 
     int32_t mUnkId = 0;
     double mUnkScore = -100.0;

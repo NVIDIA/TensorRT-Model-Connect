@@ -77,6 +77,12 @@ preserves repeated special-token IDs, and applies Unicode `lstrip`/`rstrip`.
 unsupported `single_word` or empty normalized patterns. Raw and normalized
 patterns are stored separately; normalization of patterns happens at load.
 
-These scoped regressions do not establish every tokenizer profile or decode parity,
+Decode filters added tokens marked special, including official sentinels and UNK,
+before applying Metaspace to each retained token. Replacement markers in the first
+retained token are removed; markers in later tokens become spaces, even when the
+first token decoded to an empty string. `t5_unigram_decode` covers these boundaries,
+non-special added tokens and skipped IDs under plain and framed factories.
+
+These scoped regressions do not establish every tokenizer or decoder profile,
 GPU generation quality or performance. Host score storage grows from 32 to 64
 bits; charsmap/trie storage is now loaded, and memory/latency are unmeasured.
