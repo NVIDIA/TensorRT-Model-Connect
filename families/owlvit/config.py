@@ -62,11 +62,13 @@ def resolve(model_dir: Path, shapes: dict) -> dict:
     vision = _tower(shapes, config.get("vision_config", {}), "owlvit.vision_model", "vision")
 
     text["vocab_size"] = int(
-        _require(shapes, "owlvit.text_model.embeddings.token_embedding.weight")[0])
+        _require(shapes, "owlvit.text_model.embeddings.token_embedding.weight")[0]
+    )
     # The text position table is the prompt length: this checkpoint trains on 16
     # tokens per query, not CLIP's 77.
     text["max_position_embeddings"] = int(
-        _require(shapes, "owlvit.text_model.embeddings.position_embedding.weight")[0])
+        _require(shapes, "owlvit.text_model.embeddings.position_embedding.weight")[0]
+    )
 
     patch = _require(shapes, "owlvit.vision_model.embeddings.patch_embedding.weight")
     vision["patch_size"] = int(patch[-1])
@@ -83,7 +85,8 @@ def resolve(model_dir: Path, shapes: dict) -> dict:
     if stated_size is not None and int(stated_size) != vision["image_size"]:
         raise ValueError(
             f"owlvit config.json states image_size {stated_size} but the position table "
-            f"describes {vision['image_size']}")
+            f"describes {vision['image_size']}"
+        )
 
     preprocessor = model_dir / "preprocessor_config.json"
     image_mean, image_std = _FALLBACK_IMAGE_MEAN, _FALLBACK_IMAGE_STD

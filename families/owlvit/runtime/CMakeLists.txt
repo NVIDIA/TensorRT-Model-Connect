@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+find_package(ICU REQUIRED COMPONENTS uc i18n)
 add_library(trtmc_model_owlvit SHARED
   bpe_tokenizer.cpp
   image_preprocess_seam.cpp
@@ -18,6 +19,7 @@ target_include_directories(trtmc_model_owlvit SYSTEM PRIVATE
 )
 target_link_libraries(trtmc_model_owlvit PRIVATE
   trtmc_core
+  ICU::uc ICU::i18n
   nlohmann_json::nlohmann_json
   ${TRTMC_CUDART_LIBRARY}
 )
@@ -53,4 +55,11 @@ if(TRTMC_BUILD_TESTS)
     NAME owlvit_image_preprocess_seam
     COMMAND test_owlvit_image_preprocess_seam
   )
+endif()
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_owlvit_tokenizer ../tests/cpp/test_tokenizer.cpp)
+  target_include_directories(test_owlvit_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_owlvit_tokenizer PRIVATE trtmc_model_owlvit nlohmann_json::nlohmann_json)
+  set_target_properties(test_owlvit_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

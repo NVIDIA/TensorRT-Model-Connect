@@ -15,8 +15,7 @@ import numpy as np
 from . import graph as g
 
 
-def build_layers(network, hidden, weights, prefix, cfg, *, mask=None, dtype=np.float32,
-                 quant=None):
+def build_layers(network, hidden, weights, prefix, cfg, *, mask=None, dtype=np.float32, quant=None):
     """Run ``cfg["num_layers"]`` pre-norm encoder layers over rows ``[seq, width]``.
 
     ``quant`` (an ``OwlViTQuantContext``) routes its projections through FP8 Q/DQ.
@@ -25,22 +24,35 @@ def build_layers(network, hidden, weights, prefix, cfg, *, mask=None, dtype=np.f
     for index in range(cfg["num_layers"]):
         layer = f"{prefix}.encoder.layers.{index}"
 
-        normed = g.add_layer_norm(network, hidden,
-                                  weights[f"{layer}.layer_norm1.weight"],
-                                  weights[f"{layer}.layer_norm1.bias"], cfg["eps"])
+        normed = g.add_layer_norm(
+            network,
+            hidden,
+            weights[f"{layer}.layer_norm1.weight"],
+            weights[f"{layer}.layer_norm1.bias"],
+            cfg["eps"],
+        )
         projections = []
         for name in ("q_proj", "k_proj", "v_proj"):
-            projections.append(g.add_projection(network, normed, weights,
-                                                f"{layer}.self_attn.{name}", dtype, quant=quant))
-        attention = g.add_attention(network, *projections, num_heads=cfg["num_heads"],
-                                    head_dim=cfg["head_dim"], mask=mask)
-        attention = g.add_projection(network, attention, weights,
-                                     f"{layer}.self_attn.out_proj", dtype, quant=quant)
+            projections.append(
+                g.add_projection(
+                    network, normed, weights, f"{layer}.self_attn.{name}", dtype, quant=quant
+                )
+            )
+        attention = g.add_attention(
+            network, *projections, num_heads=cfg["num_heads"], head_dim=cfg["head_dim"], mask=mask
+        )
+        attention = g.add_projection(
+            network, attention, weights, f"{layer}.self_attn.out_proj", dtype, quant=quant
+        )
         hidden = g.add_sum(network, hidden, attention)
 
-        normed = g.add_layer_norm(network, hidden,
-                                  weights[f"{layer}.layer_norm2.weight"],
-                                  weights[f"{layer}.layer_norm2.bias"], cfg["eps"])
+        normed = g.add_layer_norm(
+            network,
+            hidden,
+            weights[f"{layer}.layer_norm2.weight"],
+            weights[f"{layer}.layer_norm2.bias"],
+            cfg["eps"],
+        )
         inner = g.add_projection(network, normed, weights, f"{layer}.mlp.fc1", dtype, quant=quant)
         inner = g.add_quick_gelu(network, inner, dtype=dtype)
         inner = g.add_projection(network, inner, weights, f"{layer}.mlp.fc2", dtype, quant=quant)

@@ -26,38 +26,62 @@ def build_features(network, pixels, weights, cfg, *, dtype=np.float32, quant=Non
     width = cfg["hidden_size"]
     count = cfg["num_patches"]
 
-    patches = g.add_conv2d(network, pixels,
-                           weights[f"{PREFIX}.embeddings.patch_embedding.weight"],
-                           stride=(cfg["patch_size"], cfg["patch_size"]), dtype=dtype)
+    patches = g.add_conv2d(
+        network,
+        pixels,
+        weights[f"{PREFIX}.embeddings.patch_embedding.weight"],
+        stride=(cfg["patch_size"], cfg["patch_size"]),
+        dtype=dtype,
+    )
     rows = network.add_shuffle(patches)
     rows.reshape_dims = (width, count)
     rows.second_transpose = (1, 0)
 
-    class_token = g.add_constant(network, (1, width),
-                                 weights[f"{PREFIX}.embeddings.class_embedding"], dtype=dtype)
+    class_token = g.add_constant(
+        network, (1, width), weights[f"{PREFIX}.embeddings.class_embedding"], dtype=dtype
+    )
     sequence = network.add_concatenation([class_token, rows.get_output(0)])
     sequence.axis = 0
-    hidden = g.add_sum(network, sequence.get_output(0),
-                       g.add_constant(network, (cfg["num_positions"], width),
-                                      weights[f"{PREFIX}.embeddings.position_embedding.weight"],
-                                      dtype=dtype))
-    hidden = g.add_layer_norm(network, hidden, weights[f"{PREFIX}.pre_layernorm.weight"],
-                              weights[f"{PREFIX}.pre_layernorm.bias"], cfg["eps"])
-    hidden = encoder_builder.build_layers(network, hidden, weights, PREFIX, cfg,
-                                          mask=None, dtype=dtype, quant=quant)
+    hidden = g.add_sum(
+        network,
+        sequence.get_output(0),
+        g.add_constant(
+            network,
+            (cfg["num_positions"], width),
+            weights[f"{PREFIX}.embeddings.position_embedding.weight"],
+            dtype=dtype,
+        ),
+    )
+    hidden = g.add_layer_norm(
+        network,
+        hidden,
+        weights[f"{PREFIX}.pre_layernorm.weight"],
+        weights[f"{PREFIX}.pre_layernorm.bias"],
+        cfg["eps"],
+    )
+    hidden = encoder_builder.build_layers(
+        network, hidden, weights, PREFIX, cfg, mask=None, dtype=dtype, quant=quant
+    )
     # The whole sequence, not just the pooled row.
-    hidden = g.add_layer_norm(network, hidden, weights[f"{PREFIX}.post_layernorm.weight"],
-                              weights[f"{PREFIX}.post_layernorm.bias"], cfg["eps"])
+    hidden = g.add_layer_norm(
+        network,
+        hidden,
+        weights[f"{PREFIX}.post_layernorm.weight"],
+        weights[f"{PREFIX}.post_layernorm.bias"],
+        cfg["eps"],
+    )
 
     class_row = network.add_slice(hidden, (0, 0), (1, width), (1, 1)).get_output(0)
     patch_rows = network.add_slice(hidden, (1, 0), (count, width), (1, 1)).get_output(0)
     # [1, width] against [count, width]: the class token multiplies every patch.
-    merged = network.add_elementwise(patch_rows, class_row,
-                                     trt.ElementWiseOperation.PROD).get_output(0)
+    merged = network.add_elementwise(
+        patch_rows, class_row, trt.ElementWiseOperation.PROD
+    ).get_output(0)
     return merged
 
 
 def merge_norm(network, merged, weights, cfg, *, dtype=np.float32):
     """The top-level ``layer_norm`` that follows the class-token merge."""
-    return g.add_layer_norm(network, merged, weights["layer_norm.weight"],
-                            weights["layer_norm.bias"], cfg["eps"])
+    return g.add_layer_norm(
+        network, merged, weights["layer_norm.weight"], weights["layer_norm.bias"], cfg["eps"]
+    )

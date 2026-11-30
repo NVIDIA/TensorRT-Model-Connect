@@ -30,9 +30,17 @@ _SUPPORTED_TASKS = ("image_text_to_boxes",)
 
 def _load(model_dir: Path):
     import torch
-    weights = {key: value.float().numpy() for key,value in torch.load(
-        model_dir / "pytorch_model.bin", map_location="cpu", weights_only=True).items()}
-    return weights, {key: value.shape for key,value in weights.items()}
+    from packaging.version import Version
+
+    if Version(str(torch.__version__)) < Version("2.10.0"):
+        raise RuntimeError("OWL-ViT checkpoint loading requires torch>=2.10.0")
+    weights = {
+        key: value.float().numpy()
+        for key, value in torch.load(
+            model_dir / "pytorch_model.bin", map_location="cpu", weights_only=True
+        ).items()
+    }
+    return weights, {key: value.shape for key, value in weights.items()}
 
 
 def _require_weights(weights: dict) -> None:
@@ -96,8 +104,11 @@ def _serialize(builder, network, config, what):
 
 
 def _as_fp32(network, tensor, name):
-    out = (tensor if tensor.dtype == trt.float32
-           else network.add_cast(tensor, trt.float32).get_output(0))
+    out = (
+        tensor
+        if tensor.dtype == trt.float32
+        else network.add_cast(tensor, trt.float32).get_output(0)
+    )
     out.name = name
     network.mark_output(out)
     return out
@@ -105,22 +116,27 @@ def _as_fp32(network, tensor, name):
 
 def build_vision_engine(weights, cfg, *, precision, verbose=False, quant_ctx=None) -> bytes:
     builder, network, config = _builder(precision, verbose, quant_ctx)
-    work_np, work_trt = ((np.float16, trt.float16) if precision == "fp16"
-                         else (np.float32, trt.float32))
+    work_np, work_trt = (
+        (np.float16, trt.float16) if precision == "fp16" else (np.float32, trt.float32)
+    )
     vision = cfg["vision"]
     size = vision["image_size"]
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
-    source = (pixels if pixels.dtype == work_trt
-              else network.add_cast(pixels, work_trt).get_output(0))
+    source = (
+        pixels if pixels.dtype == work_trt else network.add_cast(pixels, work_trt).get_output(0)
+    )
 
-    merged = vision_builder.build_features(network, source, weights, vision, dtype=work_np,
-                                           quant=quant_ctx)
+    merged = vision_builder.build_features(
+        network, source, weights, vision, dtype=work_np, quant=quant_ctx
+    )
     feats = vision_builder.merge_norm(network, merged, weights, vision, dtype=work_np)
 
-    boxes = head_builder.build_boxes(network, feats, weights, grid=vision["grid"], dtype=work_np,
-                                     quant=quant_ctx)
-    embeds, shift, scale = head_builder.build_class_terms(network, feats, weights, dtype=work_np,
-                                                          quant=quant_ctx)
+    boxes = head_builder.build_boxes(
+        network, feats, weights, grid=vision["grid"], dtype=work_np, quant=quant_ctx
+    )
+    embeds, shift, scale = head_builder.build_class_terms(
+        network, feats, weights, dtype=work_np, quant=quant_ctx
+    )
     _as_fp32(network, boxes, "pred_boxes")
     _as_fp32(network, embeds, "class_embeds")
     _as_fp32(network, shift, "logit_shift")
@@ -128,14 +144,16 @@ def build_vision_engine(weights, cfg, *, precision, verbose=False, quant_ctx=Non
     return _serialize(builder, network, config, "vision")
 
 
-def build_text_engine(weights, cfg, *, max_text_len, precision, verbose=False,
-                      quant_ctx=None) -> bytes:
+def build_text_engine(
+    weights, cfg, *, max_text_len, precision, verbose=False, quant_ctx=None
+) -> bytes:
     builder, network, config = _builder(precision, verbose, quant_ctx)
     work_np = np.float16 if precision == "fp16" else np.float32
     input_ids = network.add_input("input_ids", trt.int32, (max_text_len,))
     eos_index = network.add_input("eos_index", trt.int32, (1,))
-    query = text_builder.build_query(network, input_ids, eos_index, weights, cfg["text"],
-                                     dtype=work_np, quant=quant_ctx)
+    query = text_builder.build_query(
+        network, input_ids, eos_index, weights, cfg["text"], dtype=work_np, quant=quant_ctx
+    )
     _as_fp32(network, query, "query_embeds")
     return _serialize(builder, network, config, "text")
 
@@ -158,7 +176,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("owlvit does not support video_num_frames")
     if request.quantization not in {None, "none"}:
         raise NotImplementedError(
-            f"owlvit supports unquantized weights only; got {request.quantization!r}")
+            f"owlvit supports unquantized weights only; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("owlvit does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -181,25 +200,38 @@ def build(request, writer) -> None:
         # One position row per patch of the trained grid, and the box bias is
         # that grid too. A different size needs both rebuilt, not just resized.
         raise NotImplementedError(
-            f"owlvit input size is fixed at the checkpoint's {vision['image_size']}")
+            f"owlvit input size is fixed at the checkpoint's {vision['image_size']}"
+        )
 
     max_text_len = cfg["text"]["max_position_embeddings"]
     if request.max_sequence_length is not None:
         if int(request.max_sequence_length) != max_text_len:
             raise NotImplementedError(
-                "owlvit phrase length is fixed at the checkpoint's position table")
+                "owlvit phrase length is fixed at the checkpoint's position table"
+            )
 
     quant_ctx = None
     if request.quantization not in {None, "none"}:
         raise NotImplementedError("owlvit requires unquantized weights")
 
     writer.set_header(family="owlvit", task=request.task, backend=request.backend)
-    writer.add_bytes("vision.plan", build_vision_engine(
-        weights, cfg, precision=precision, verbose=bool(request.verbose),
-        quant_ctx=quant_ctx))
-    writer.add_bytes("text.plan", build_text_engine(
-        weights, cfg, max_text_len=max_text_len, precision=precision,
-        verbose=bool(request.verbose), quant_ctx=quant_ctx))
+    writer.add_bytes(
+        "vision.plan",
+        build_vision_engine(
+            weights, cfg, precision=precision, verbose=bool(request.verbose), quant_ctx=quant_ctx
+        ),
+    )
+    writer.add_bytes(
+        "text.plan",
+        build_text_engine(
+            weights,
+            cfg,
+            max_text_len=max_text_len,
+            precision=precision,
+            verbose=bool(request.verbose),
+            quant_ctx=quant_ctx,
+        ),
+    )
     writer.add_bytes("tokenizer.json", _tokenizer_json(model_dir))
     writer.add_json(
         "runtime.json",

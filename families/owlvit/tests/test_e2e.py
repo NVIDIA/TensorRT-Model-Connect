@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -93,6 +94,17 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
+def _native_test_binary(name: str) -> Path:
+    """Build source-only helpers in the configured native test tree."""
+    build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--parallel", "2", "--target", name],
+        check=True,
+        timeout=600,
+    )
+    return _required_path(str(build_dir / name), name)
+
+
 def _record_comparison(tmp_path, label, native, reference, checks):
     """Retain the output pair and the result of already enforced comparisons."""
     if not evidence_enabled():
@@ -136,6 +148,18 @@ def _model_dir(manifest: dict) -> Path:
             f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
         ) from error
     return Path(snapshot)
+
+
+def _checkpoint_identity(manifest: dict, directory: Path) -> dict:
+    # An arbitrary override can establish parity, but cannot establish a Hub revision.
+    override = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    return {
+        "repo_id": manifest["hf_id"],
+        "revision": None if override else manifest["hf_revision"],
+        "directory": str(directory.resolve()),
+        "provenance": "unverified_local_override" if override else "pinned_hub_snapshot",
+        "precision": manifest["precision"],
+    }
 
 
 def _runtime() -> tuple[Path, Path]:
@@ -305,6 +329,10 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
     )
     assert actual.get("box_format") == "xyxy"
     assert actual.get("coordinate_space") == "original_image_pixels"
+    assert all(math.isfinite(float(score)) for score in scores), "native scores must be finite"
+    assert all(math.isfinite(float(item["score"])) for item in expected), (
+        "reference scores must be finite"
+    )
     native = sorted(
         (
             {
@@ -371,14 +399,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
-        "checkpoint",
-        {
-            "repo_id": manifest["hf_id"],
-            "revision": manifest["hf_revision"],
-            "precision": manifest["precision"],
-        },
-    )
-    record_evidence(
         "thresholds",
         {
             key: value
@@ -399,6 +419,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     binary, runtime_root = _runtime()
     with evidence_stage("checkpoint"):
         model_dir = _model_dir(manifest)
+        record_evidence("checkpoint", _checkpoint_identity(manifest, model_dir))
     bundle = tmp_path / str(manifest["bundle"])
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -463,3 +484,56 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             },
         ],
     )
+
+    special_case = dict(case, prompt="a car <|endoftext|> beside road. CAFÉ. cafe\u0301.")
+    record_evidence("inputs", {"literal_eos_prompt": special_case["prompt"]})
+    special_actual = _native(binary, runtime_root, bundle, special_case)
+    special_expected = _official_reference(model_dir, special_case)
+    with evidence_stage("comparison"):
+        special_metrics = _assert_parity(special_actual, special_expected, special_case)
+    _record_comparison(
+        tmp_path,
+        "literal-eos-detections",
+        special_actual,
+        special_expected,
+        [
+            {
+                "name": "box_iou",
+                "actual": special_metrics["worst_iou"],
+                "operator": ">=",
+                "expected": _IOU_FLOOR,
+                "passed": special_metrics["worst_iou"] >= _IOU_FLOOR,
+            },
+            {
+                "name": "score_error",
+                "actual": special_metrics["worst_score_error"],
+                "operator": "<=",
+                "expected": _SCORE_TOLERANCE,
+                "passed": special_metrics["worst_score_error"] <= _SCORE_TOLERANCE,
+            },
+        ],
+    )
+
+
+def test_native_clip_tokenizer(case_name, tmp_path):
+    from transformers import AutoTokenizer
+    from families.owlvit.model import _tokenizer_json
+
+    _, manifest, _ = CASES[case_name]
+    directory = _model_dir(manifest)
+    reference = AutoTokenizer.from_pretrained(directory)
+    serialized = tmp_path / "clip.json"
+    serialized.write_bytes(_tokenizer_json(directory))
+    texts = ["a1b", "a١b", "CAFÉ", "café", "cafe\u0301", "a\u2003b", "a b", "cat <|endoftext|> dog"]
+    completed = subprocess.run(
+        [str(_native_test_binary("test_owlvit_tokenizer")), str(serialized)],
+        input=json.dumps(texts),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == [
+        reference.encode(text, add_special_tokens=False) for text in texts
+    ]

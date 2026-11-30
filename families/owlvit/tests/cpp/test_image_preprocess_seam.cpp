@@ -22,7 +22,8 @@ void check(bool condition, const char* name) {
 }
 
 void check_close(float actual, float expected, float tolerance, const char* name) {
-    if (std::fabs(actual - expected) > tolerance) {
+    if (!std::isfinite(actual) || !std::isfinite(expected) ||
+        std::fabs(actual - expected) > tolerance) {
         std::cerr << "FAIL: " << name << " actual=" << actual << " expected=" << expected << '\n';
         ++g_failures;
     }
@@ -61,6 +62,26 @@ void test_resize_matches_pillow_bicubic_pixels() {
     for (std::size_t index = 0; index < expected.size(); ++index)
         check_close(result[index], static_cast<float>(expected[index]) / 255.0F, 1e-7F,
                     "direct bicubic resize matches Pillow");
+}
+
+void test_fractional_float_rgb_matches_pillow_byte_conversion() {
+    auto config = base_config();
+    config.input_image_h = config.input_image_w = 3;
+    config.image_mean = {0, 0, 0};
+    config.image_std = {1, 1, 1};
+    std::vector<float> pixels(2 * 4 * 3, 0.5F);
+    const auto output = trtmc::preprocess_owlvit_image(pixels.data(), 2, 4, config);
+    for (const auto value : output)
+        check_close(value, 127.0F / 255, 1e-7F, "fractional RGB truncates to Pillow byte 127");
+    config.input_image_h = config.input_image_w = 16;
+    pixels.resize(16 * 16 * 3);
+    for (size_t i = 0; i < 256; ++i)
+        for (size_t c = 0; c < 3; ++c)
+            pixels[i * 3 + c] = static_cast<float>(i) / 255;
+    const auto roundtrip = trtmc::preprocess_owlvit_image(pixels.data(), 16, 16, config);
+    for (size_t i = 0; i < 256; ++i)
+        check_close(roundtrip[i], static_cast<float>(i) / 255, 1e-7F,
+                    "decoded RGB bytes round trip exactly");
 }
 
 void test_normalisation_is_per_channel() {
@@ -110,6 +131,7 @@ void test_invalid_input_is_refused() {
 int main() {
     test_resize_preserves_the_full_rectangular_source();
     test_resize_matches_pillow_bicubic_pixels();
+    test_fractional_float_rgb_matches_pillow_byte_conversion();
     test_normalisation_is_per_channel();
     test_invalid_input_is_refused();
     if (g_failures == 0)

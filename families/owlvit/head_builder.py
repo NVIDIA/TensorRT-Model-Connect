@@ -50,8 +50,9 @@ def _mlp(network, feats, weights, prefix, *, dtype, quant=None):
 def build_boxes(network, feats, weights, *, grid, dtype=np.float32, quant=None):
     """Per-patch boxes as normalised ``cxcywh`` in ``[0, 1]``, shape ``[patches, 4]``."""
     raw = _mlp(network, feats, weights, "box_head", dtype=dtype, quant=quant)
-    biased = g.add_sum(network, raw, g.add_constant(network, (grid * grid, 4), box_bias(grid),
-                                                    dtype=dtype))
+    biased = g.add_sum(
+        network, raw, g.add_constant(network, (grid * grid, 4), box_bias(grid), dtype=dtype)
+    )
     return network.add_activation(biased, trt.ActivationType.SIGMOID).get_output(0)
 
 
@@ -64,8 +65,18 @@ def build_class_terms(network, feats, weights, *, dtype=np.float32, quant=None):
     """
     embeds = g.add_projection(network, feats, weights, "class_head.dense0", dtype, quant=quant)
     embeds = g.add_l2_normalise_eps(network, embeds)
-    shift = g.add_linear(network, feats, weights["class_head.logit_shift.weight"],
-                         weights["class_head.logit_shift.bias"], dtype=dtype)
-    scale = g.add_linear(network, feats, weights["class_head.logit_scale.weight"],
-                         weights["class_head.logit_scale.bias"], dtype=dtype)
+    shift = g.add_linear(
+        network,
+        feats,
+        weights["class_head.logit_shift.weight"],
+        weights["class_head.logit_shift.bias"],
+        dtype=dtype,
+    )
+    scale = g.add_linear(
+        network,
+        feats,
+        weights["class_head.logit_scale.weight"],
+        weights["class_head.logit_scale.bias"],
+        dtype=dtype,
+    )
     return embeds, shift, g.add_elu_plus_one(network, scale, dtype=dtype)

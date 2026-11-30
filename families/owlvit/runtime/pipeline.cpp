@@ -105,19 +105,16 @@ std::vector<float> OwlViTPipeline::embed_query(const std::string& phrase) {
     if (ids.empty())
         throw std::runtime_error("owlvit tokenizer returned no tokens");
 
-    // The reference locates the pooled row with argmax over the ids, which
-    // works only because the end marker is the largest id and the pad is 0. A
-    // phrase long enough to be truncated would lose that marker off the end,
-    // so the marker is put back on the last row and the index is passed to the
-    // engine rather than rediscovered there.
+    // Preserve EOS through truncation, then select the reference first-argmax row.
     const auto end_id = ids.back();
     const auto limit = static_cast<std::size_t>(config_.max_text_len);
     if (ids.size() > limit) {
         ids.resize(limit);
         ids.back() = end_id;
     }
-    const auto eos_index = static_cast<std::int32_t>(ids.size() - 1);
     ids.resize(limit, static_cast<std::int32_t>(config_.pad_token_id));
+    const auto eos_index =
+        static_cast<std::int32_t>(std::max_element(ids.begin(), ids.end()) - ids.begin());
 
     Tensor input_ids{ids.data(), {config_.max_text_len}, DType::kInt32};
     std::int32_t index = eos_index;
