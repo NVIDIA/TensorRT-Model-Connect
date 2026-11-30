@@ -1,0 +1,450 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned Cosmos Predict2 MoE parity through native incremental text continuation."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
+
+FAMILY = "cosmos2_video"
+TASKS = frozenset({"initial_image_text_to_video"})
+TEST_ROOT = Path(__file__).resolve().parent
+MANIFEST_ROOT = TEST_ROOT / "manifests"
+
+
+def _case_index() -> dict[str, tuple[Path, dict, dict]]:
+    result = {}
+    for path in sorted(MANIFEST_ROOT.glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert manifest["family"] == FAMILY
+        assert manifest["task"] in TASKS
+        for case in manifest["testcases"]:
+            name = str(case["name"])
+            assert name not in result
+            result[name] = (path, manifest, case)
+    return result
+
+
+CASES = _case_index()
+
+
+def _selected_cases(config) -> tuple[list[str], bool]:
+    model_filters = set()
+    for raw in config.getoption("--e2e-model") or []:
+        model_filters.update((item.strip() for item in str(raw).split(",") if item.strip()))
+    models_file = config.getoption("--e2e-models-file")
+    if models_file:
+        model_filters.update(
+            (
+                line.strip()
+                for line in Path(models_file).read_text(encoding="utf-8").splitlines()
+                if line.strip() and (not line.lstrip().startswith("#"))
+            )
+        )
+    testcase_filters = set()
+    for raw in config.getoption("--e2e-testcase") or []:
+        testcase_filters.update((item.strip() for item in str(raw).split(",") if item.strip()))
+    if not model_filters and (not testcase_filters):
+        return (sorted(CASES), False)
+    selected = []
+    for name, (_, manifest, _) in CASES.items():
+        model_match = (
+            not model_filters
+            or FAMILY in model_filters
+            or name in model_filters
+            or (manifest["name"] in model_filters)
+        )
+        testcase_match = not testcase_filters or name in testcase_filters
+        if model_match and testcase_match:
+            selected.append(name)
+    return (sorted(selected), True)
+
+
+def pytest_generate_tests(metafunc) -> None:
+    if "case_name" in metafunc.fixturenames:
+        names, enabled = _selected_cases(metafunc.config)
+        parameters = names
+        if not enabled:
+            parameters = [
+                pytest.param(
+                    name,
+                    marks=pytest.mark.skip(
+                        reason="direct E2E requires one of the three explicit E2E selectors"
+                    ),
+                )
+                for name in names
+            ]
+        metafunc.parametrize("case_name", parameters, ids=names)
+
+
+def _required_path(value: str | None, label: str) -> Path:
+    assert value, f"selected {FAMILY} E2E requires {label}"
+    path = Path(value)
+    assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
+    return path
+
+
+def _record_comparison(tmp_path, label, native, reference, checks):
+    """Retain the output pair and the result of already enforced comparisons."""
+    if not evidence_enabled():
+        return
+    import numpy as np
+
+    paths = []
+    for role, value in (("native", native), ("reference", reference)):
+        if isinstance(value, np.ndarray):
+            path = tmp_path / f"{label}-{role}.npz"
+            np.savez_compressed(path, output=value)
+        else:
+            path = tmp_path / f"{label}-{role}.json"
+            path.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+        paths.append(path)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": paths[0],
+            "reference": paths[1],
+            "checks": [dict(check, scope="independent_reference") for check in checks],
+        },
+    )
+
+
+def _model_dir(manifest: dict) -> Path:
+    explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    if explicit:
+        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    from huggingface_hub import snapshot_download
+
+    try:
+        snapshot = snapshot_download(
+            repo_id=manifest["hf_id"], revision=manifest.get("hf_revision"), local_files_only=True
+        )
+    except Exception as error:
+        raise AssertionError(
+            f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
+        ) from error
+    return Path(snapshot)
+
+
+def _runtime() -> tuple[Path, Path]:
+    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+    assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
+    assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
+    import torch
+
+    assert torch.cuda.is_available(), f"selected {FAMILY} E2E requires CUDA"
+    assert torch.cuda.device_count() >= 1, f"selected {FAMILY} E2E requires one GPU"
+    return (binary, runtime_root)
+
+
+def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
+    build(
+        BuildRequest(
+            model_dir=model_dir,
+            output_path=bundle,
+            family=FAMILY,
+            task=manifest["task"],
+            precision=manifest["precision"],
+            max_sequence_length=manifest.get("max_sequence_length"),
+            image_height=manifest.get("image_height"),
+            image_width=manifest.get("image_width"),
+            video_num_frames=manifest.get("video_num_frames"),
+            max_batch_size=int(manifest.get("max_batch_size", 1)),
+            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
+            fp32_layers=tuple((int(layer) for layer in manifest.get("fp32_layers", ()))),
+        )
+    )
+
+
+def _run_json(
+    binary: Path,
+    runtime_root: Path,
+    bundle: Path,
+    case: dict,
+    command: str,
+    *arguments: str,
+) -> dict:
+    with evidence_stage("runtime"):
+        invocation = [
+            str(binary),
+            command,
+            str(bundle),
+            "--runtime-root",
+            str(runtime_root),
+            *arguments,
+        ]
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = ":".join(
+            (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
+        )
+        completed = subprocess.run(
+            invocation,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "stdout": (completed.stdout or "")[-4096:],
+                "stderr": (completed.stderr or "")[-16384:],
+                "returncode": completed.returncode,
+            },
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
+        payloads = []
+        for line in completed.stdout.splitlines():
+            start = line.find("{")
+            if start >= 0:
+                try:
+                    payloads.append(json.loads(line[start:]))
+                except json.JSONDecodeError:
+                    pass
+        assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
+        assert all((payload == payloads[0] for payload in payloads))
+        return payloads[0]
+
+
+def _reference(directory, pixels, gaussian, case, guidance):
+    """Official components and scheduler, with identical sampled input operands."""
+    import numpy as np
+    import torch
+    from diffusers import Cosmos2VideoToWorldPipeline
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    pipe = Cosmos2VideoToWorldPipeline.from_pretrained(
+        directory, torch_dtype=torch.float32, local_files_only=True
+    ).to("cuda", torch.float32)
+    pipe.text_encoder.set_attn_implementation("eager")
+    context, negative = pipe.encode_prompt(
+        prompt=case["prompt"],
+        negative_prompt="",
+        do_classifier_free_guidance=guidance > 1,
+        max_sequence_length=64,
+    )
+    video = (
+        torch.from_numpy(np.asarray(pixels, dtype=np.float32) / 255)
+        .permute(2, 0, 1)[None, :, None]
+        .to("cuda")
+    )
+    video = (video * 2 - 1).repeat(1, 1, 5, 1, 1)
+    noise = torch.from_numpy(gaussian.copy()).to("cuda").reshape(2, 1, 16, 2, 16, 16)
+    with torch.no_grad():
+        posterior = pipe.vae.encode(video).latent_dist
+        means = torch.tensor(pipe.vae.config.latents_mean, device="cuda")[None, :, None, None, None]
+        stds = torch.tensor(pipe.vae.config.latents_std, device="cuda")[None, :, None, None, None]
+        conditioning = (
+            (posterior.mean + posterior.std * noise[0] - means)
+            / stds
+            * pipe.scheduler.config.sigma_data
+        )
+        latents = noise[1] * pipe.scheduler.config.sigma_max
+        indicator = torch.zeros(1, 1, 2, 1, 1, device="cuda")
+        indicator[:, :, 0] = 1
+        mask = indicator.expand(1, 1, 2, 16, 16).contiguous()
+        padding = torch.zeros(1, 1, 128, 128, device="cuda")
+        pipe.scheduler.set_timesteps(
+            sigmas=torch.linspace(0, 1, case["num_steps"], dtype=torch.float64), device="cuda"
+        )
+        pipe.scheduler.sigmas[-1] = pipe.scheduler.sigmas[-2]
+        for i, timestep in enumerate(pipe.scheduler.timesteps):
+            sigma = pipe.scheduler.sigmas[i].to("cuda")
+            t = sigma / (sigma + 1)
+            hidden = indicator * conditioning + (1 - indicator) * latents * (1 - t)
+            time = indicator * (0.0001 / 1.0001) + (1 - indicator) * t
+
+            def prediction(embeds):
+                value = pipe.transformer(
+                    hidden_states=hidden,
+                    timestep=time,
+                    encoder_hidden_states=embeds,
+                    condition_mask=mask,
+                    padding_mask=padding,
+                    fps=16,
+                    return_dict=False,
+                )[0]
+                denoised = (1 - t) * latents - t * value
+                return indicator * conditioning + (1 - indicator) * denoised
+
+            denoised = prediction(context)
+            if guidance > 1:
+                denoised = denoised + guidance * (denoised - prediction(negative))
+            derivative = (latents - denoised) / sigma
+            latents = pipe.scheduler.step(derivative, timestep, latents, return_dict=False)[0]
+        decoded = pipe.vae.decode(
+            latents * stds / pipe.scheduler.config.sigma_data + means, return_dict=False
+        )[0]
+    return (decoded[0].permute(1, 2, 3, 0).float().cpu().numpy() * 0.5 + 0.5).clip(0, 1)
+
+
+def _preview(values, path):
+    import numpy as np
+    from PIL import Image
+
+    frames = [
+        Image.fromarray(np.round(values * 255).clip(0, 255).astype(np.uint8)[i]) for i in range(5)
+    ]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=63, loop=0)
+    return path
+
+
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
+    )
+    record_evidence(
+        "thresholds", {"max_abs_error": case["max_abs_error"], "min_psnr_db": case["min_psnr_db"]}
+    )
+    directory = _model_dir(manifest)
+    binary, runtime_root = _runtime()
+    build_root = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        _build(directory, bundle, manifest)
+    record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
+    yy, xx = np.mgrid[:128, :128]
+    pixels = np.stack([xx * 2, yy * 2, (xx + yy) % 256], axis=-1).astype(np.uint8)
+    image = tmp_path / "conditioning.png"
+    Image.fromarray(pixels).save(image)
+    raw = tmp_path / "conditioning.u8"
+    pixels.tofile(raw)
+    record_evidence("inputs", {"image": image})
+    replay = tmp_path / "gaussian.f32"
+    subprocess.run(
+        [
+            str(build_root / "test_cosmos2_video_noise"),
+            str(2 * 16 * 2 * 16 * 16),
+            str(case["seed"]),
+            str(replay),
+        ],
+        check=True,
+    )
+    noise = np.fromfile(replay, dtype=np.float32)
+    assert noise.size == 2 * 16 * 2 * 16 * 16 and np.isfinite(noise).all()
+    record_evidence(
+        "inputs",
+        {
+            "gaussian": replay,
+            "randomness": "identical C++ Gaussian operands replayed into reference",
+        },
+    )
+    for index, guidance in enumerate(case["guidance_scales"]):
+        output = tmp_path / f"sdk-{index}.f32"
+        with evidence_stage("runtime"):
+            completed = subprocess.run(
+                [
+                    str(build_root / "test_cosmos2_video_sdk_cpp"),
+                    str(bundle),
+                    str(runtime_root),
+                    str(raw),
+                    "128",
+                    "128",
+                    str(case["seed"]),
+                    str(case["num_steps"]),
+                    str(output),
+                    case["prompt"],
+                    str(guidance),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3600,
+            )
+        record_evidence(
+            "native_process",
+            {
+                "argv": completed.args,
+                "returncode": completed.returncode,
+                "stdout": completed.stdout,
+                "stderr": completed.stderr[-16384:],
+            },
+        )
+        assert completed.returncode == 0, completed.stderr
+        native = np.fromfile(output, dtype=np.float32).reshape(5, 128, 128, 3)
+        with evidence_stage("reference"):
+            reference = _reference(directory, pixels, noise, case, guidance)
+        error = np.abs(native.astype(np.float64) - reference)
+        max_abs = float(error.max())
+        mse = float(np.mean(error**2))
+        psnr = float(-10 * np.log10(max(mse, 1e-30)))
+        checks = [
+            dict(
+                name="max_abs_error",
+                actual=max_abs,
+                operator="<=",
+                expected=case["max_abs_error"],
+                passed=max_abs <= case["max_abs_error"],
+            ),
+            dict(
+                name="psnr_db",
+                actual=psnr,
+                operator=">=",
+                expected=case["min_psnr_db"],
+                passed=psnr >= case["min_psnr_db"],
+            ),
+        ]
+        _record_comparison(tmp_path, f"guidance-{index}", native, reference, checks)
+        record_evidence("native", {"video": _preview(native, tmp_path / f"native-{index}.gif")})
+        record_evidence(
+            "reference",
+            {
+                "video": _preview(reference, tmp_path / f"reference-{index}.gif"),
+                "source": "official Diffusers components and FlowMatchEulerDiscreteScheduler; identical image, text and Gaussian operands",
+            },
+        )
+        with evidence_stage("comparison"):
+            assert native.shape == reference.shape
+            assert np.isfinite(native).all() and np.isfinite(reference).all()
+            assert max_abs <= case["max_abs_error"]
+            assert psnr >= case["min_psnr_db"]
+        payload = _run_json(
+            binary,
+            runtime_root,
+            bundle,
+            case,
+            "generate-video",
+            "--image",
+            str(image),
+            "--prompt",
+            case["prompt"],
+            "--output",
+            str(tmp_path / f"cli-{index}"),
+            "--seed",
+            str(case["seed"]),
+            "--num-steps",
+            str(case["num_steps"]),
+            "--guidance-scale",
+            str(guidance),
+        )
+        pngs = np.stack([np.asarray(Image.open(path).convert("RGB")) for path in payload["frames"]])
+        with evidence_stage("comparison"):
+            assert payload["conditioned_prefix_frames"] == 1
+            assert pngs.shape == native.shape
+            assert np.max(np.abs(pngs.astype(np.float32) / 255 - native)) <= 1 / 255 + 1e-7
