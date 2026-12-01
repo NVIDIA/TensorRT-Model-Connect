@@ -393,6 +393,18 @@ def test_prompted_masks_are_scored_against_the_object_polygon():
     assert gold_metrics.mask_iou_units([{"gold": gold}], {}) == [0.0]
 
 
+def test_prompted_mask_probabilities_use_the_half_probability_threshold():
+    from trtmc_aiperf_qual import gold_metrics
+    from trtmc_aiperf_qual.suites import polygon_mask
+
+    polygon, size = [0, 0, 3, 0, 3, 3, 0, 3], [8, 4]
+    mask = polygon_mask(polygon, size)
+    options = {"height": 4, "width": 8, "masks": [0.9 if pixel else 0.1 for pixel in mask.flat]}
+    problems = [{"gold": {"polygon": polygon, "image_size": size}}]
+    units, _, _ = gold_metrics.CORPUS["probability_mask_iou"]
+    assert units(problems, {0: options}) == [1.0]
+
+
 def test_geneval_runs_only_for_the_image_families():
     from trtmc_aiperf_qual.runner import applies, expected_suites
 
