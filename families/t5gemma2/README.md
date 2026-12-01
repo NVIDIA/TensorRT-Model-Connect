@@ -17,6 +17,12 @@ contain decoder output without its starting BOS token. Image inputs,
 sampling, quantization, dynamic KV caching, and parallel execution are
 unsupported and rejected. The vision tower is not loaded by this text path.
 
+Token-ID input is checked against the encoder profile before copying. Text
+input is limited to 65,536 bytes, including whitespace, before copying or
+tokenization; the resulting tokens must also fit the encoder profile. These
+per-request limits bound preprocessing work on the loaded model. Deployment
+scheduling and admission remain the caller's responsibility.
+
 Access to the gated checkpoint is required. The manifest pins its revision
 and compares native generated IDs and decoded text exactly with the
 independent Transformers implementation. Generated bundles and evidence

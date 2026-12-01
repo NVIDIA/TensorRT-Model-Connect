@@ -71,10 +71,15 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             throw std::invalid_argument(
                 "T5Gemma 2 requires greedy generation within the built decoder profile");
         std::vector<int32_t> tokens;
-        if (const auto* text = std::get_if<std::string_view>(&request.prefix))
+        if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+            if (text->size() > 65536)
+                throw std::invalid_argument(
+                    "T5Gemma 2 prompt exceeds the 65536-byte preprocessing limit");
             tokens = tokenizer_->encode(std::string(*text));
-        else {
+        } else {
             const auto ids = std::get<Span<const int32_t>>(request.prefix);
+            if (ids.empty() || ids.size() > static_cast<std::size_t>(length))
+                throw std::invalid_argument("T5Gemma 2 encoder input exceeds its built profile");
             tokens.assign(ids.begin(), ids.end());
         }
         if (tokens.empty() || tokens.size() > static_cast<std::size_t>(length))

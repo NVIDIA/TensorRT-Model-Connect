@@ -94,6 +94,32 @@ int main() {
         const auto fields = short_profile.task_bindings().at(0).fields;
         if (*trtmc::internal::config_get<int64_t>({}, fields, "max_new_tokens") != 1)
             throw std::runtime_error("Omitted generation must fit the shortest valid profile");
+
+        trtmc::t5gemma2::Pipeline admission(nullptr, nullptr,
+                                            trtmc::CreateBpeTokenizer(raw.data(), raw.size(), true),
+                                            {{"sequence_length", 4},
+                                             {"hidden_size", 1},
+                                             {"vocab_size", 6},
+                                             {"pad_id", 0},
+                                             {"eos_id", 1}});
+        const auto rejected = [&](const trtmc::internal::TextContinuationRequest& input,
+                                  const char* diagnostic) {
+            try {
+                admission.run(input, {});
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find(diagnostic) != std::string::npos;
+            }
+            return false;
+        };
+        trtmc::internal::TextContinuationRequest input;
+        const std::string oversized_prompt(65537, 'a');
+        input.prefix = std::string_view(oversized_prompt);
+        if (!rejected(input, "65536-byte"))
+            throw std::runtime_error("Oversized text must fail before tokenization");
+        const std::vector<int32_t> oversized_ids(5, 3);
+        input.prefix = trtmc::Span<const int32_t>{oversized_ids.data(), oversized_ids.size()};
+        if (!rejected(input, "encoder input"))
+            throw std::runtime_error("Oversized IDs must fail before engine execution");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
