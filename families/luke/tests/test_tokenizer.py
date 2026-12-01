@@ -9,8 +9,21 @@ import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 
+@pytest.fixture(scope="module")
+def tokenizer_binary():
+    build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    subprocess.run(
+        ["cmake", "--build", str(build), "--parallel", "2", "--target", "test_luke_tokenizer"],
+        check=True,
+        timeout=600,
+    )
+    binary = build / "test_luke_tokenizer"
+    assert binary.is_file(), "native tokenizer consumer was not built"
+    return binary
+
+
 @pytest.fixture
-def invoke(tmp_path):
+def invoke(tmp_path, tokenizer_binary):
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     tokenizer = Tokenizer(
         models.BPE(vocab={token: i for i, token in enumerate(alphabet)}, merges=[])
@@ -27,8 +40,6 @@ def invoke(tmp_path):
         eos_token_id=2,
         entity_markers=[256, 257],
     )
-    binary = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_luke_tokenizer"
-    assert binary.is_file(), "build test_luke_tokenizer first"
 
     def run(mutation=None, text="AB", subject=(0, 1), object=(1, 2)):
         if mutation:
@@ -39,7 +50,7 @@ def invoke(tmp_path):
             tokenizer_path=str(path), config=config, text=text, subject=subject, object=object
         )
         return subprocess.run(
-            [str(binary)], input=json.dumps(request), text=True, capture_output=True
+            [str(tokenizer_binary)], input=json.dumps(request), text=True, capture_output=True
         )
 
     return run
