@@ -21,9 +21,25 @@ _CASE = _MANIFEST["testcases"][0]
 _MANIFESTS = [
     json.loads(path.read_text(encoding="utf-8")) for path in sorted(_MANIFEST_ROOT.glob("*.json"))
 ]
-_CASES = {
-    case["name"]: (manifest, case) for manifest in _MANIFESTS for case in manifest["testcases"]
-}
+
+
+def _index_cases(manifests):
+    profiles = set()
+    cases = {}
+    for manifest in manifests:
+        profile = manifest["name"]
+        if profile in profiles:
+            raise ValueError(f"Duplicate Cosmos E2E manifest name: {profile}")
+        profiles.add(profile)
+        for case in manifest["testcases"]:
+            name = case["name"]
+            if name in cases:
+                raise ValueError(f"Duplicate Cosmos E2E testcase name: {name}")
+            cases[name] = (manifest, case)
+    return cases
+
+
+_CASES = _index_cases(_MANIFESTS)
 
 
 def pytest_generate_tests(metafunc):

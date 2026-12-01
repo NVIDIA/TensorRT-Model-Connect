@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from .conftest import pytest_collection_modifyitems
+from .test_e2e import _index_cases
 
 
 @pytest.mark.parametrize(
@@ -64,3 +65,20 @@ def test_other_family_parameter_id_matches_selection(tmp_path):
     with pytest.raises(pytest.UsageError, match="names no E2E case"):
         pytest_collection_modifyitems(config, [own_item])
     pytest_collection_modifyitems(config, [own_item, other_item])
+
+
+@pytest.mark.parametrize(
+    ("profile", "case", "message"),
+    [
+        ("profile-a", "case-b", "manifest name: profile-a"),
+        ("profile-b", "case-a", "testcase name: case-a"),
+    ],
+)
+def test_duplicate_e2e_names_are_rejected(profile, case, message):
+    manifests = [
+        {"name": "profile-a", "testcases": [{"name": "case-a"}]},
+        {"name": profile, "testcases": [{"name": case}]},
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        _index_cases(manifests)
