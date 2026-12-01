@@ -336,6 +336,9 @@ def test_e2e(case_name, tmp_path, monkeypatch):
 
     mse = np.mean(np.square(native.astype(np.float64) - reference), axis=(1, 2, 3))
     frame_psnr = float(np.min(-10 * np.log10(np.maximum(mse, 1e-12))))
+    # One B300/TensorRT 11.4 run per profile gave 66.52 dB (9 frames) and
+    # 45.87 dB (93 frames). The 9-frame run with the missing provider default
+    # negative prompt gave 15.95 dB on the same input.
     limit = 24.0
     record_evidence(
         "reference_comparison",
