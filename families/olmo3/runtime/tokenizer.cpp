@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <climits>
 #include <functional>
 #include <nlohmann/json.hpp>
@@ -76,33 +75,47 @@ void append_utf8(std::string& out, char32_t cp) {
     }
 }
 
+// Returns whether a scalar is well-formed and how many bytes of its prefix are valid.
+bool utf8_prefix(std::string_view bytes, std::size_t start, std::size_t& valid) {
+    const auto lead = static_cast<unsigned char>(bytes[start]);
+    const std::size_t length = lead < 0x80                    ? 1
+                               : lead >= 0xC2 && lead <= 0xDF ? 2
+                               : lead >= 0xE0 && lead <= 0xEF ? 3
+                               : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                              : 0;
+    valid = length == 0 ? 0 : 1;
+    while (valid < length && valid < bytes.size() - start) {
+        const auto byte = static_cast<unsigned char>(bytes[start + valid]);
+        if (byte < 0x80 || byte > 0xBF)
+            break;
+        if (valid == 1 && ((lead == 0xE0 && byte < 0xA0) || (lead == 0xED && byte >= 0xA0) ||
+                           (lead == 0xF0 && byte < 0x90) || (lead == 0xF4 && byte >= 0x90)))
+            break;
+        ++valid;
+    }
+    return length != 0 && valid == length;
+}
+
+void require_utf8(std::string_view text) {
+    for (std::size_t i = 0; i < text.size();) {
+        std::size_t length;
+        if (!utf8_prefix(text, i, length))
+            throw std::invalid_argument("Olmo 3 prompt must be valid UTF-8");
+        i += length;
+    }
+}
+
 // Replaces malformed UTF-8 with U+FFFD, as String::from_utf8_lossy.
 std::string utf8_lossy(std::string_view bytes) {
     std::string out;
     out.reserve(bytes.size());
     for (std::size_t i = 0; i < bytes.size();) {
-        const auto lead = static_cast<unsigned char>(bytes[i]);
-        const std::size_t length = lead < 0x80                    ? 1
-                                   : lead >= 0xC2 && lead <= 0xDF ? 2
-                                   : lead >= 0xE0 && lead <= 0xEF ? 3
-                                   : lead >= 0xF0 && lead <= 0xF4 ? 4
-                                                                  : 0;
-        std::size_t valid = length == 0 ? 0 : 1;
-        for (std::size_t j = 1; valid == j && j < length && i + j < bytes.size(); ++j) {
-            const auto byte = static_cast<unsigned char>(bytes[i + j]);
-            bool ok = byte >= 0x80 && byte <= 0xBF;
-            if (j == 1)
-                ok = ok && !(lead == 0xE0 && byte < 0xA0) && !(lead == 0xED && byte >= 0xA0) &&
-                     !(lead == 0xF0 && byte < 0x90) && !(lead == 0xF4 && byte >= 0x90);
-            valid += ok ? 1 : 0;
-        }
-        if (length != 0 && valid == length) {
-            out.append(bytes.substr(i, length));
-            i += length;
-        } else {
+        std::size_t valid;
+        if (utf8_prefix(bytes, i, valid))
+            out.append(bytes.substr(i, valid));
+        else
             out += "\xEF\xBF\xBD";
-            i += std::max<std::size_t>(valid, 1);
-        }
+        i += std::max<std::size_t>(valid, 1);
     }
     return out;
 }
@@ -160,18 +173,23 @@ std::size_t scan_while(std::string_view s, std::size_t i, Predicate predicate) {
 
 // (?i:'s|'t|'re|'ve|'m|'ll|'d) after the apostrophe at `i`; 0 when none.
 std::size_t contraction_length(std::string_view s, std::size_t i) {
-    const auto lower = [&](std::size_t k) {
-        return i + k < s.size()
-                   ? static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + k])))
-                   : '\0';
+    const auto fold = [&](std::size_t offset, std::size_t& width) {
+        const auto cp = peek(s, offset, width);
+        for (const auto& entry : kContractionFolds) {
+            if (entry.source == cp)
+                return entry.target;
+        }
+        return cp;
     };
-    const char first = lower(1);
-    if (first == 's' || first == 't' || first == 'm' || first == 'd')
-        return 2;
-    const char second = lower(2);
-    if ((first == 'r' && second == 'e') || (first == 'v' && second == 'e') ||
-        (first == 'l' && second == 'l'))
-        return 3;
+    std::size_t first_width;
+    const auto first = fold(i + 1, first_width);
+    if (first == U's' || first == U't' || first == U'm' || first == U'd')
+        return 1 + first_width;
+    std::size_t second_width;
+    const auto second = fold(i + 1 + first_width, second_width);
+    if ((first == U'r' && second == U'e') || (first == U'v' && second == U'e') ||
+        (first == U'l' && second == U'l'))
+        return 1 + first_width + second_width;
     return 0;
 }
 
@@ -430,6 +448,8 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
         if (require(token, "special").get<bool>())
             special.insert(id);
     }
+    if (static_cast<std::uint64_t>(largest_id) + 1 != id_to_token.size())
+        throw std::runtime_error("olmo3 tokenizer.json token IDs must be contiguous");
     // Longest content first: the first hit at a position is the longest match.
     std::stable_sort(added.begin(), added.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
@@ -554,6 +574,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     // A text longer than max_text_bytes(max_tokens) has more tokens than the budget.
     if (text.size() > max_text_bytes(max_tokens))
         throw too_many_tokens(max_tokens);
+    require_utf8(text);
     std::vector<std::int32_t> ids;
     std::size_t plain = 0;
     for (std::size_t k = 0; k < text.size();) {
@@ -613,6 +634,7 @@ std::int32_t Tokenizer::id_for_token(std::string_view token) const {
 }
 
 std::vector<std::string> pre_tokenize(std::string_view text) {
+    require_utf8(text);
     std::vector<std::string> words;
     for_each_word(text, [&](std::string_view word) { words.emplace_back(word); });
     return words;
