@@ -147,7 +147,9 @@ Rgb rgb8(const internal::ImageView& view) {
     const auto* bytes = static_cast<const uint8_t*>(view.data);
     const bool floats = view.format == internal::ImageFormat::Float32;
     Rgb output(pixels * 3);
-    for (size_t i = 0; i < pixels; ++i)
+    for (size_t i = 0; i < pixels; ++i) {
+        if (floats && channels == 4)
+            static_cast<void>(checked_component(view, i * 4 + 3));
         for (unsigned c = 0; c < 3; ++c) {
             const size_t index = i * channels + (channels == 1 ? 0 : c);
             if (floats) {
@@ -156,6 +158,7 @@ Rgb rgb8(const internal::ImageView& view) {
                 output[i * 3 + c] = bytes[index];
             }
         }
+    }
     return output;
 }
 
@@ -258,20 +261,15 @@ std::vector<float> resize_float_axis(const std::vector<float>& source, Size from
     return output;
 }
 
-std::vector<float> composite_transparent_video(const internal::ImageView& frame, int tile) {
-    if (frame.channels != 4)
-        return {};
+std::vector<float> resize_video_float(const internal::ImageView& frame, int tile) {
     const size_t count = size_t(frame.height) * frame.width;
-    bool transparent = false;
-    for (size_t i = 0; i < count; ++i)
-        transparent |= checked_component(frame, 4 * i + 3) < 1.0F;
-    if (!transparent)
-        return {};
     std::vector<float> rgb(count * 3);
     for (size_t i = 0; i < count; ++i) {
-        const float alpha = checked_component(frame, 4 * i + 3);
-        for (int c = 0; c < 3; ++c)
-            rgb[i * 3 + c] = (1.0F - alpha) + alpha * checked_component(frame, 4 * i + c);
+        const float alpha = frame.channels == 4 ? checked_component(frame, 4 * i + 3) : 1.0F;
+        for (int c = 0; c < 3; ++c) {
+            const size_t component = i * frame.channels + (frame.channels == 1 ? 0 : c);
+            rgb[i * 3 + c] = (1.0F - alpha) + alpha * checked_component(frame, component);
+        }
     }
     auto horizontal = resize_float_axis(rgb, {int(frame.height), int(frame.width)}, tile, true);
     auto resized = resize_float_axis(horizontal, {int(frame.height), tile}, tile, false);
@@ -435,11 +433,22 @@ std::vector<float> image_pixels(const internal::ImageView& view, int tile,
     return output;
 }
 
-std::vector<float> video_pixels(const internal::ImageView& frame, int tile) {
-    validate_image(frame);
-    auto composite = composite_transparent_video(frame, tile);
-    if (!composite.empty())
-        return composite;
+bool video_uses_float_resize(Span<const internal::ImageView> frames) {
+    bool transparent = false;
+    for (const auto& frame : frames) {
+        const auto pixels = validate_image(frame);
+        if (frame.channels == 4)
+            for (size_t i = 0; i < pixels; ++i)
+                transparent |= checked_component(frame, 4 * i + 3) < 1.0F;
+    }
+    return transparent;
+}
+
+std::vector<float> video_pixels(const internal::ImageView& frame, int tile, bool float_resize) {
+    if (float_resize) {
+        validate_image(frame);
+        return resize_video_float(frame, tile);
+    }
     const auto rgb = rgb8(frame);
     std::vector<float> pixels;
     pixels.reserve(size_t(tile) * tile * 3);

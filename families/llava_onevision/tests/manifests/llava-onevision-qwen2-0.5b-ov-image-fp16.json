@@ -6,6 +6,7 @@
   "family": "llava_onevision",
   "task": "images_text_to_text",
   "precision": "fp16",
+  "tensor_parallel_size": 1,
   "max_sequence_length": 4096,
   "testcases": [{
     "name": "llava-onevision-qwen2-0.5b-ov-image-fp16",

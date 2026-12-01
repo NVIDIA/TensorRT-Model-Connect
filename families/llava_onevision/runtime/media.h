@@ -34,7 +34,8 @@ struct ImageLayout {
 ImageLayout layout_image(Size original, Span<const Size> grids, int tile, int patch_side);
 std::vector<float> image_pixels(const internal::ImageView& view, int tile,
                                 const ImageLayout& layout);
-std::vector<float> video_pixels(const internal::ImageView& frame, int tile);
+bool video_uses_float_resize(Span<const internal::ImageView> frames);
+std::vector<float> video_pixels(const internal::ImageView& frame, int tile, bool float_resize);
 std::vector<float> pack_image(Span<const float> features, Span<const float> newline,
                               const ImageLayout& layout);
 std::vector<float> pool_frame(Span<const float> features, int patch_side, int width);

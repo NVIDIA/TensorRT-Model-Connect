@@ -123,13 +123,13 @@ def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
     # A reserved text marker would fail during prompt preparation. The sampling
     # error must win with valid media, before prompt handling or any forward call.
     source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
-    rejected = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, check=False)
+    rejected = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False)
     assert rejected.returncode == 1, rejected.stderr
     assert "0 < top_p <= 1" in rejected.stderr, rejected.stderr
     assert not destination.exists()
 
     source.write_text(json.dumps(payload), encoding="utf-8")
-    result = subprocess.run(command, capture_output=True, text=True, timeout=300, env=env, check=False)
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(destination.read_text(encoding="utf-8"))
 
@@ -255,7 +255,8 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("build"):
         build(BuildRequest(
             model_dir=checkpoint, output_path=bundle, family=FAMILY, task=manifest["task"],
-            precision=manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+            precision=manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         ))
     with evidence_stage("native"):
         actual = _run_native(runtime, bundle, tmp_path, paths, prompt, video=video)

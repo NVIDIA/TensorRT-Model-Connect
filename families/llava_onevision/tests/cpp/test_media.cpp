@@ -64,7 +64,7 @@ int main() {
     const std::array<uint8_t, 3> rgb{255, 0, 128};
     const trtmc::internal::ImageView color{
         rgb.data(), rgb.size(), 1, 1, 3, trtmc::internal::ImageFormat::UInt8};
-    const auto normalized = video_pixels(color, 4);
+    const auto normalized = video_pixels(color, 4, false);
     require(normalized.size() == 48 && normalized[0] == 1.0F && normalized[16] == -1.0F &&
                 std::abs(normalized[32] - 1.0F / 255.0F) < 1e-7F,
             "Video normalization differs from the checkpoint processor");
@@ -85,7 +85,7 @@ int main() {
         require(std::lround((portrait_pixels[i] + 1.0F) * 127.5F) == expected[i],
                 "Bicubic global view differs from Pillow 13");
 
-    const auto video_portrait = video_pixels(tall, 4);
+    const auto video_portrait = video_pixels(tall, 4, false);
     // The video's torchvision CPU path quantizes taps and resizes width first.
     const std::array expected_video{141, 121, 97,  123, 189, 177, 184, 105,
                                     78,  86,  144, 120, 132, 94,  160, 196};
@@ -96,7 +96,7 @@ int main() {
     const std::array<uint8_t, 8> rgba{0, 64, 255, 128, 10, 15, 20, 0};
     const trtmc::internal::ImageView transparent{
         rgba.data(), rgba.size(), 1, 2, 4, trtmc::internal::ImageFormat::UInt8};
-    const auto blended = video_pixels(transparent, 1);
+    const auto blended = video_pixels(transparent, 1, true);
     const float alpha = 128.0F / 255.0F;
     require(blended.size() == 3 && std::abs(blended[0] - (1 - alpha)) < 1e-6F &&
                 std::abs(blended[1] - (1 - alpha + alpha * (64.0F / 255.0F))) < 1e-6F &&
@@ -108,7 +108,38 @@ int main() {
         opaque_rgba.data(), opaque_rgba.size(), 1, 1, 4, trtmc::internal::ImageFormat::UInt8};
     const trtmc::internal::ImageView rgb_only{
         opaque_rgba.data(), 3, 1, 1, 3, trtmc::internal::ImageFormat::UInt8};
-    require(video_pixels(opaque, 4) == video_pixels(rgb_only, 4), "Opaque video must preserve RGB");
+    require(video_pixels(opaque, 4, false) == video_pixels(rgb_only, 4, false),
+            "Opaque video must preserve RGB");
+
+    const std::array<uint8_t, 8> almost_black{0, 0, 0, 255, 1, 1, 1, 255};
+    const trtmc::internal::ImageView opaque_pair{
+        almost_black.data(), almost_black.size(), 1, 2, 4, trtmc::internal::ImageFormat::UInt8};
+    const std::array frames{transparent, opaque_pair};
+    const bool float_video = video_uses_float_resize({frames.data(), frames.size()});
+    require(float_video, "A translucent frame must promote the whole video");
+    require(!video_uses_float_resize({frames.data() + 1, 1}),
+            "An opaque-only video stays in bytes");
+    const auto opaque_float = video_pixels(opaque_pair, 1, float_video);
+    require(std::abs(opaque_float[0] - (1.0F / 255.0F - 1.0F)) < 1e-6F,
+            "An opaque frame in a translucent video must keep fractions");
+
+    const auto image_rgba = image_pixels(transparent, 2, layout_image({1, 2}, {}, 2, 1));
+    require(image_rgba[0] == -1.0F,
+            "PIL image conversion must preserve the color under transparent pixels");
+    const std::array invalid_alpha{0.F, 0.F, 0.F, std::numeric_limits<float>::quiet_NaN()};
+    const trtmc::internal::ImageView with_invalid_alpha{invalid_alpha.data(),
+                                                        sizeof(invalid_alpha),
+                                                        1,
+                                                        1,
+                                                        4,
+                                                        trtmc::internal::ImageFormat::Float32};
+    bool rejected_alpha = false;
+    try {
+        static_cast<void>(image_pixels(with_invalid_alpha, 1, layout_image({1, 1}, {}, 1, 1)));
+    } catch (const std::invalid_argument&) {
+        rejected_alpha = true;
+    }
+    require(rejected_alpha, "Invalid alpha passed input validation");
 
     const std::vector<uint8_t> narrow_pixels(8192 * 3, 127);
     const trtmc::internal::ImageView narrow{narrow_pixels.data(),
@@ -127,7 +158,7 @@ int main() {
         invalid.data(), sizeof(invalid), 1, 1, 3, trtmc::internal::ImageFormat::Float32};
     bool rejected = false;
     try {
-        static_cast<void>(video_pixels(view, 4));
+        static_cast<void>(video_pixels(view, 4, false));
     } catch (const std::invalid_argument&) {
         rejected = true;
     }

@@ -372,8 +372,11 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
             throw std::invalid_argument(
                 "LLaVA-OneVision video frame count exceeds the decoder context");
         check_budget(rows, video.frames.size() * tokens_per_frame + 1, budget);
+        // Transformers composites and promotes the entire video when any frame
+        // contains transparency, including opaque frames next to it.
+        const bool float_resize = video_uses_float_resize(video.frames);
         for (const auto& frame : video.frames) {
-            const auto pixels = video_pixels(frame, image_size_);
+            const auto pixels = video_pixels(frame, image_size_, float_resize);
             const auto features = encode_tiles({pixels.data(), pixels.size()}, 1);
             const auto pooled = pool_frame({features.data(), features.size()}, side_, hidden_);
             rows.insert(rows.end(), pooled.begin(), pooled.end());
