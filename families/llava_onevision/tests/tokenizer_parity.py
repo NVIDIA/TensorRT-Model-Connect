@@ -24,7 +24,7 @@ def check_tokenizer(probe, tokenizer_path):
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     completed = subprocess.run(
         [probe, tokenizer_path], input=json.dumps(STRINGS), capture_output=True,
-        text=True, timeout=30, check=False,
+        encoding="utf-8", timeout=30, check=False,
     )
     assert completed.returncode == 0, completed.stderr
     native = json.loads(completed.stdout)

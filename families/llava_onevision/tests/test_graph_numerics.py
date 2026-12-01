@@ -113,3 +113,18 @@ def test_fp32_projection_keeps_norm_output_precision(norm):
     rounded = expected.astype(np.float16).astype(np.float32)
     assert np.max(np.abs(rounded - expected)) > 1e-4
     np.testing.assert_allclose(output, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_half_projection_applies_bias_before_rounding():
+    import numpy as np
+
+    weights = {
+        "projection.weight": np.asarray([[40000., 40000.]], dtype=np.float16),
+        "projection.bias": np.asarray([-40000.], dtype=np.float16),
+    }
+    result = _execute(
+        [[[1., 1.]]], (1, 1),
+        lambda graph, x: graph.linear(x, weights, "projection", bias=True),
+    )
+    # The uncorrected dot product exceeds the half range. Its biased result fits.
+    np.testing.assert_array_equal(result, [[40000.]])

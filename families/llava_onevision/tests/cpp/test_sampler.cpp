@@ -43,6 +43,17 @@ int main() {
     require(used.size() == 3 && used.count(3) == 0,
             "top_p failed to retain the smallest sufficient prefix");
 
+    params.top_k = 0;
+    params.top_p = 1.0;
+    Sampler unfiltered(params);
+    require(unfiltered.next(logits.data(), logits.size()) == 3, "Full vocabulary omits its tail");
+
+    const std::array<float, 10> tied{};
+    params.top_p = 0.9;
+    Sampler tied_nucleus(params);
+    require(tied_nucleus.next(tied.data(), tied.size()) == 7,
+            "Nucleus threshold rounded up on uniform logits");
+
     params.top_p = 0.2;
     Sampler nucleus(params);
     require(nucleus.next(logits.data(), logits.size()) == 0,

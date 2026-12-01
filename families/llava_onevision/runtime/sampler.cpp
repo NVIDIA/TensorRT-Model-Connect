@@ -52,8 +52,8 @@ int32_t Sampler::next(const float* logits, int32_t vocab_size) {
     int32_t kept = keep;
     double mass = 0;
     for (int32_t i = 0; i < keep; ++i) {
-        mass += probability[static_cast<size_t>(i)] / total;
-        if (mass >= params_.top_p) {
+        mass += probability[static_cast<size_t>(i)];
+        if (mass >= params_.top_p * total) {
             kept = i + 1;
             break;
         }

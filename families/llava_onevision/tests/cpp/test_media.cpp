@@ -93,6 +93,35 @@ int main() {
         require(std::lround((video_portrait[i] + 1.0F) * 127.5F) == expected_video[i],
                 "Video bicubic resize differs from torchvision");
 
+    const std::array<uint8_t, 8> rgba{0, 64, 255, 128, 10, 15, 20, 0};
+    const trtmc::internal::ImageView transparent{
+        rgba.data(), rgba.size(), 1, 2, 4, trtmc::internal::ImageFormat::UInt8};
+    const auto blended = video_pixels(transparent, 1);
+    const float alpha = 128.0F / 255.0F;
+    require(blended.size() == 3 && std::abs(blended[0] - (1 - alpha)) < 1e-6F &&
+                std::abs(blended[1] - (1 - alpha + alpha * (64.0F / 255.0F))) < 1e-6F &&
+                blended[2] == 1.0F,
+            "Transparent video needs fractional white compositing before resize");
+
+    const std::array<uint8_t, 4> opaque_rgba{9, 74, 195, 255};
+    const trtmc::internal::ImageView opaque{
+        opaque_rgba.data(), opaque_rgba.size(), 1, 1, 4, trtmc::internal::ImageFormat::UInt8};
+    const trtmc::internal::ImageView rgb_only{
+        opaque_rgba.data(), 3, 1, 1, 3, trtmc::internal::ImageFormat::UInt8};
+    require(video_pixels(opaque, 4) == video_pixels(rgb_only, 4), "Opaque video must preserve RGB");
+
+    const std::vector<uint8_t> narrow_pixels(8192 * 3, 127);
+    const trtmc::internal::ImageView narrow{narrow_pixels.data(),
+                                            narrow_pixels.size(),
+                                            8192,
+                                            1,
+                                            3,
+                                            trtmc::internal::ImageFormat::UInt8};
+    const auto padded = image_pixels(narrow, 4, layout_image({8192, 1}, {}, 4, 2));
+    require(padded.size() == 48, "Narrow image produced a wrong padded tile shape");
+    for (float value : padded)
+        require(std::abs(value + 1.0F / 255.0F) < 1e-7F, "Padding introduced a pixel seam");
+
     const std::array invalid{0.F, std::numeric_limits<float>::quiet_NaN(), 1.F};
     const trtmc::internal::ImageView view{
         invalid.data(), sizeof(invalid), 1, 1, 3, trtmc::internal::ImageFormat::Float32};

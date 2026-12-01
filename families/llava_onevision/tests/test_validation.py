@@ -3,6 +3,9 @@
 
 """Tests for preflight and the case report contract."""
 
+import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -49,3 +52,24 @@ def test_fp32_reference_disables_and_restores_both_tf32_controls():
             assert not fake.backends.cudnn.allow_tf32
             raise RuntimeError("force restoration")
     assert fake.precision == "high" and fake.backends.cudnn.allow_tf32
+
+
+def test_tokenizer_probe_does_not_use_locale_encoding(monkeypatch, tmp_path):
+    from families.llava_onevision.tests.tokenizer_parity import STRINGS, check_tokenizer
+
+    class Oracle:
+        @staticmethod
+        def from_file(_):
+            return SimpleNamespace(
+                encode=lambda _: SimpleNamespace(ids=[7]), decode=lambda _: "café",
+            )
+
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(Tokenizer=Oracle))
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "ascii")
+    probe = tmp_path / "probe"
+    probe.write_text('#!/bin/sh\ncat "$1"\n', encoding="utf-8")
+    probe.chmod(0o755)
+    output = tmp_path / "probe-output.json"
+    output.write_text(json.dumps([{"ids": [7], "text": "café"}] * len(STRINGS), ensure_ascii=False),
+                      encoding="utf-8")
+    check_tokenizer(probe, output)

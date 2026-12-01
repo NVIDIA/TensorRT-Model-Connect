@@ -62,12 +62,13 @@ class _Graph:
 
     def linear(self, value, weights, prefix, bias=False):
         """``value [rows, in] @ W[out, in]^T (+ b)`` on a 2-D activation."""
-        matrix = self.cast(self.constant(weights[prefix + ".weight"]), value.dtype)
+        matrix = self.cast(self.constant(weights[prefix + ".weight"]), trt.float32)
         result = self.network.add_matrix_multiply(
-            value, trt.MatrixOperation.NONE, matrix, trt.MatrixOperation.TRANSPOSE).get_output(0)
+            self.cast(value, trt.float32), trt.MatrixOperation.NONE,
+            matrix, trt.MatrixOperation.TRANSPOSE).get_output(0)
         if bias:
-            result = self.add(result, self.cast(self.constant(weights[prefix + ".bias"][None, :]), value.dtype))
-        return result
+            result = self.add(result, self.cast(self.constant(weights[prefix + ".bias"][None, :]), trt.float32))
+        return self.cast(result, value.dtype)
 
     def patch_embedding(self, pixels, kernel, bias, patch):
         # Pixel normalization and patch projection both stay FP32. The source
