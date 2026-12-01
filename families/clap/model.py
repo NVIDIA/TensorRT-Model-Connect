@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLAP's RoBERTa text encoder, CLS pooler, projection MLP and L2 normalization."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -41,8 +42,20 @@ def build(request, writer):
         or cfg.get("position_embedding_type", "absolute") != "absolute"
     ):
         raise ValueError("Unsupported CLAP text activation or position embeddings")
-    if not 2 <= length <= cfg["max_position_embeddings"] - cfg["pad_token_id"] - 1:
-        raise ValueError("CLAP text profile exceeds the learned position table")
+    if not 3 <= length <= cfg["max_position_embeddings"] - cfg["pad_token_id"] - 1:
+        raise ValueError(
+            "CLAP text profile requires at least 3 tokens and must fit the learned position table"
+        )
+    tokenizer = AutoTokenizer.from_pretrained(directory)
+    tokenizer_bytes = tokenizer.backend_tokenizer.to_str().encode()
+    pretokenizer = json.loads(tokenizer_bytes).get("pre_tokenizer")
+    if (
+        not isinstance(pretokenizer, dict)
+        or pretokenizer.get("type") != "ByteLevel"
+        or pretokenizer.get("add_prefix_space", True)
+        or not pretokenizer.get("use_regex", False)
+    ):
+        raise ValueError("Unsupported CLAP ByteLevel pre-tokenizer")
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as handle:
         weights = {
             key: handle.get_tensor(key).float().numpy()
@@ -110,8 +123,7 @@ def build(request, writer):
     net.mark_output(embedding)
     writer.set_header(family="clap", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", graph.finish())
-    tokenizer = AutoTokenizer.from_pretrained(directory)
-    writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
+    writer.add_bytes("tokenizer.json", tokenizer_bytes)
     writer.add_json(
         "runtime.json",
         dict(

@@ -192,9 +192,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     directory = _model_dir(manifest)
     binary, runtime_root = _runtime()
     tokenizer = AutoTokenizer.from_pretrained(directory)
+    native_build = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
+    assert native_build, "CLAP E2E requires TRTMC_NATIVE_BUILD_DIR for its tokenizer consumer"
+    tokenizer_binary = Path(native_build) / "test_clap_tokenizer"
+    assert tokenizer_binary.is_file(), "build the test_clap_tokenizer native target first"
     tokenizer_json = tmp_path / "tokenizer.json"
     tokenizer_json.write_text(tokenizer.backend_tokenizer.to_str())
     for text in [
+        "",
         *case["inputs"],
         "ABC123 45678\n\nCafé?!",
         "日本語の文章 中文 한국어",
@@ -204,7 +209,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         "<s>the cat</s>",
     ]:
         completed = subprocess.run(
-            [str(runtime_root / "test_clap_tokenizer"), str(tokenizer_json), text],
+            [str(tokenizer_binary), str(tokenizer_json), text],
             capture_output=True,
             text=True,
             check=False,
