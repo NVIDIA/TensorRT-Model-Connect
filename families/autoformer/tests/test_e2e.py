@@ -215,8 +215,8 @@ def test_e2e(case_name, request, tmp_path):
             "checks": checks,
         },
     )
-    # On both cases the CPU graph parity probe stayed below 1.3e-7 L2 and
-    # 0.00027 absolute error. Shifting the month, changing the category or
-    # ignoring the masked observations gave at least 0.016 L2 and 63.0
-    # absolute error across five controls. The bounds reserve device margin.
+    # Two independent B300 / TensorRT 11.4 builds across both cases gave at
+    # most 1.70e-7 relative L2 and 0.00031 absolute error. Shifting the month,
+    # changing the category or ignoring the mask gave at least 0.016 relative
+    # L2 and 63.0 absolute error across five Transformers negative controls.
     assert all(check["passed"] for check in checks), checks
