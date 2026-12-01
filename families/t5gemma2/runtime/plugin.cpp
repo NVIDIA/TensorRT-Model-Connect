@@ -9,6 +9,7 @@
 #include "trtmc/runtime/trt_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -41,6 +42,20 @@ std::vector<float> output(const TensorMap& outputs, const char* name, std::size_
     return result;
 }
 
+class RequestGuard {
+  public:
+    explicit RequestGuard(std::atomic_flag& active) : active_(active) {
+        if (active_.test_and_set(std::memory_order_acquire))
+            throw std::invalid_argument("T5Gemma 2 does not support overlapping requests");
+    }
+    ~RequestGuard() { active_.clear(std::memory_order_release); }
+    RequestGuard(const RequestGuard&) = delete;
+    RequestGuard& operator=(const RequestGuard&) = delete;
+
+  private:
+    std::atomic_flag& active_;
+};
+
 class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
@@ -60,6 +75,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     }
     internal::TextResult run(const internal::TextContinuationRequest& request,
                              internal::ConfigView config) override {
+        const RequestGuard request_guard(active_);
         const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
         internal::validate_config(fields, config);
         const auto max_new = *internal::config_get<int64_t>(config, fields, "max_new_tokens");
@@ -124,6 +140,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     std::unique_ptr<ITokenizer> tokenizer_;
     nlohmann::json cfg_;
     std::vector<internal::ConfigField> fields_;
+    std::atomic_flag active_ = ATOMIC_FLAG_INIT;
 };
 } // namespace
 } // namespace trtmc::t5gemma2

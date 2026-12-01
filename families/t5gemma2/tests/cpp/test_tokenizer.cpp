@@ -5,6 +5,9 @@
 #include "families/t5gemma2/runtime/plugin.cpp"
 
 #include <cerrno>
+#include <chrono>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <sys/mman.h>
@@ -18,7 +21,13 @@ struct EncoderReached {};
 
 class AdmissionEngine final : public trtmc::ITrtModule {
   public:
-    trtmc::TensorMap forward(const trtmc::TensorMap&) override { throw EncoderReached{}; }
+    using Forward = std::function<trtmc::TensorMap(const trtmc::TensorMap&)>;
+    explicit AdmissionEngine(Forward forward = {}) : forward_(std::move(forward)) {}
+    trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
+        if (forward_)
+            return forward_(inputs);
+        throw EncoderReached{};
+    }
     trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { unexpected(); }
     void forward_device_async(const trtmc::DeviceTensorMap&) override { unexpected(); }
     void forward_async(const trtmc::TensorMap&) override { unexpected(); }
@@ -52,10 +61,113 @@ class AdmissionEngine final : public trtmc::ITrtModule {
     void keep_alive(std::shared_ptr<void>) override { unexpected(); }
 
   private:
+    Forward forward_;
     [[noreturn]] static void unexpected() {
         throw std::logic_error("Unexpected admission-test engine operation");
     }
 };
+
+class ObservedTokenizer final : public trtmc::ITokenizer {
+  public:
+    explicit ObservedTokenizer(std::atomic<int>& encodes) : encodes_(encodes) {}
+    std::vector<int32_t> encode(const std::string&) const override {
+        ++encodes_;
+        return {3};
+    }
+    std::string decode(const std::vector<int32_t>&) const override { return "decoded"; }
+    int32_t id_for_token(std::string_view) const override { return -1; }
+    std::string token_for_id(int32_t) const override { return {}; }
+
+  private:
+    std::atomic<int>& encodes_;
+};
+
+struct ResumeOnExit {
+    std::promise<void>& resume;
+    ~ResumeOnExit() { resume.set_value(); }
+};
+
+void test_overlapping_requests() {
+    float hidden[4]{}, logits[6]{0, 1, 0, 0, 0, 0};
+    std::atomic<int> encodes{0}, forwards{0};
+    std::atomic<bool> fail_encoder{false};
+    std::promise<void> entered, resume;
+    auto entered_future = entered.get_future();
+    auto release = resume.get_future().share();
+    const auto encoder_output = [&](const trtmc::TensorMap&) {
+        return trtmc::TensorMap{{"encoder_hidden", {hidden, {4, 1}, trtmc::DType::kFloat32}}};
+    };
+    const auto decoder_output = [&](const trtmc::TensorMap&) {
+        return trtmc::TensorMap{{"logits", {logits, {6}, trtmc::DType::kFloat32}}};
+    };
+    const nlohmann::json profile{{"sequence_length", 4}, {"hidden_size", 1}, {"vocab_size", 6},
+                                 {"pad_id", 0},          {"eos_id", 1},      {"bos_id", 2}};
+    trtmc::t5gemma2::Pipeline pipeline(
+        std::make_unique<AdmissionEngine>([&](const trtmc::TensorMap& inputs) {
+            if (forwards.fetch_add(1) == 0) {
+                entered.set_value();
+                release.wait();
+            } else if (release.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                throw std::runtime_error("An overlapping call reached the encoder");
+            }
+            if (fail_encoder.exchange(false))
+                throw std::runtime_error("injected encoder failure");
+            return encoder_output(inputs);
+        }),
+        std::make_unique<AdmissionEngine>(decoder_output),
+        std::make_unique<ObservedTokenizer>(encodes), profile);
+    const int32_t ids[4]{3, 3, 3, 3};
+    trtmc::internal::TextContinuationRequest input;
+    input.prefix = trtmc::Span<const int32_t>{ids, 4};
+    auto first = std::async(std::launch::async, [&] { return pipeline.run(input, {}); });
+    {
+        // Unblock the worker before its future is destroyed, including on a failed assertion.
+        const ResumeOnExit unblock{resume};
+        if (entered_future.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+            throw std::runtime_error("The first request did not reach the encoder");
+        trtmc::internal::TextContinuationRequest overlapping;
+        overlapping.prefix = std::string_view("a");
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool rejected = false;
+            try {
+                pipeline.run(overlapping, {});
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string_view(error.what()).find("overlapping requests") !=
+                           std::string_view::npos;
+            }
+            if (!rejected || encodes.load() != 0 || forwards.load() != 1)
+                throw std::runtime_error("Overlapping input reached the tokenizer or engine");
+        }
+        trtmc::t5gemma2::Pipeline independent(std::make_unique<AdmissionEngine>(encoder_output),
+                                              std::make_unique<AdmissionEngine>(decoder_output),
+                                              std::make_unique<ObservedTokenizer>(encodes),
+                                              profile);
+        if (independent.run(input, {}).token_ids != std::vector<int32_t>{1})
+            throw std::runtime_error("Independent pipelines must admit independent calls");
+    }
+    if (first.get().token_ids != std::vector<int32_t>{1} || forwards.load() != 1)
+        throw std::runtime_error("Rejected overlap interfered with the active request");
+    trtmc::internal::TextContinuationRequest text;
+    text.prefix = std::string_view("a");
+    if (pipeline.run(text, {}).text != "decoded" || encodes.load() != 1)
+        throw std::runtime_error("Admission was not released after successful generation");
+    trtmc::internal::TextContinuationRequest empty;
+    empty.prefix = trtmc::Span<const int32_t>{};
+    try {
+        pipeline.run(empty, {});
+        throw std::runtime_error("Empty input was unexpectedly accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    fail_encoder = true;
+    bool failed_in_encoder = false;
+    try {
+        pipeline.run(input, {});
+    } catch (const std::runtime_error& error) {
+        failed_in_encoder = std::string_view(error.what()) == "injected encoder failure";
+    }
+    if (!failed_in_encoder || pipeline.run(input, {}).token_ids != std::vector<int32_t>{1})
+        throw std::runtime_error("Admission was not released after an exception");
+}
 
 void test_token_span_admission() {
     const nlohmann::json profile{{"sequence_length", 4},
@@ -224,6 +336,7 @@ int main() {
         if (!rejected(input, "65536-byte"))
             throw std::runtime_error("Oversized text must fail before tokenization");
         test_token_span_admission();
+        test_overlapping_requests();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

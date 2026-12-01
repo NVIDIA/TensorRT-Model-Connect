@@ -23,6 +23,12 @@ tokenization; the resulting tokens must also fit the encoder profile. These
 per-request limits bound preprocessing work on the loaded model. Deployment
 scheduling and admission remain the caller's responsibility.
 
+Each native pipeline instance admits one active call. Overlapping direct calls
+are rejected before configuration validation, tokenization, or engine access.
+Admission is released when the call returns or throws. Separate instances have
+independent admission state. Calls through the public API retain its existing
+per-model serialization.
+
 Access to the gated checkpoint is required. The manifest pins its revision
 and compares native generated IDs and decoded text exactly with the
 independent Transformers implementation. Generated bundles and evidence
