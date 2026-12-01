@@ -70,6 +70,8 @@ class Tokenizer final : public ITokenizer {
                 token.at("rstrip").get<bool>() || token.at("normalized").get<bool>())
                 throw std::runtime_error("unsupported MiniMax added-token matching contract");
             const auto text = token.at("content").get<std::string>();
+            if (text.empty())
+                throw std::runtime_error("empty MiniMax added-token content");
             const int id = token.at("id");
             added_.emplace_back(text, id);
             pieces_[id] = text;

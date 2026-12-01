@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Native ByteLevel decoding against the independent Rust tokenizer."""
+"""Native tokenizer validation and ByteLevel parity with the Rust tokenizer."""
 
 import json
 import os
@@ -32,8 +32,8 @@ def tokenizer_binary():
     return binary
 
 
-@pytest.mark.parametrize("piece", [" ", "a b", "λ", "你好", "Ġλ"])
-def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece, tokenizer_binary):
+@pytest.fixture
+def reference_tokenizer():
     reference = Tokenizer(models.BPE(vocab={"a": 0}, merges=[]))
     reference.normalizer = normalizers.NFC()
     reference.pre_tokenizer = pre_tokenizers.Sequence(
@@ -43,6 +43,14 @@ def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece
         ]
     )
     reference.decoder = decoders.ByteLevel()
+    return reference
+
+
+@pytest.mark.parametrize("piece", [" ", "a b", "λ", "你好", "Ġλ"])
+def test_non_special_added_piece_uses_bytelevel_decoder_fallback(
+    tmp_path, piece, tokenizer_binary, reference_tokenizer
+):
+    reference = reference_tokenizer
     reference.add_tokens([AddedToken(piece, normalized=False)])
     tokenizer = tmp_path / "tokenizer.json"
     tokenizer.write_text(reference.to_str())
@@ -60,3 +68,22 @@ def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece
     assert [item["decoded"] for item in actual] == [
         reference.decode(ids, skip_special_tokens=True) for ids in requests
     ]
+
+
+def test_rejects_empty_added_token_at_load(tmp_path, tokenizer_binary, reference_tokenizer):
+    reference_tokenizer.add_tokens([AddedToken("added", normalized=False)])
+    config = json.loads(reference_tokenizer.to_str())
+    config["added_tokens"][0]["content"] = ""
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text(json.dumps(config))
+    # No encode request is sent. The malformed tokenizer must fail construction.
+    requests = tmp_path / "requests.json"
+    requests.write_text("[]")
+    completed = subprocess.run(
+        [str(tokenizer_binary), str(tokenizer), str(requests)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert completed.returncode == 1
+    assert "empty MiniMax added-token content" in completed.stderr
