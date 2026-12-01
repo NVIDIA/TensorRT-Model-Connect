@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 
-from .config import ModelConfig, check_preprocessor, check_processor, read_config
+from .config import ModelConfig, _matches, check_preprocessor, check_processor, read_config
 
 
 MAX_CONTEXT = 4096
@@ -158,8 +158,8 @@ def check_tokenizer(payload, vocab_size, image_id, eos):
     if (
         payload.get("version") != "1.0"
         or payload["pre_tokenizer"] is not None
-        or payload["normalizer"] != normalizer
-        or payload["decoder"] != decoder
+        or not _matches(payload["normalizer"], normalizer)
+        or not _matches(payload["decoder"], decoder)
         or model.get("type") != "BPE"
         or model.get("unk_token") != "<unk>"
         or model.get("byte_fallback") is not True
@@ -169,8 +169,8 @@ def check_tokenizer(payload, vocab_size, image_id, eos):
             for key in ("dropout", "continuing_subword_prefix", "end_of_word_suffix")
         )
         or post.get("type") != "TemplateProcessing"
-        or post.get("single") != bos_processor
-        or post["special_tokens"]["<s>"]["ids"] != [1]
+        or not _matches(post.get("single"), bos_processor)
+        or not _matches(post["special_tokens"]["<s>"]["ids"], [1])
     ):
         raise ValueError("Unsupported LLaVA-NeXT tokenizer configuration")
     base = model["vocab"]
@@ -190,7 +190,10 @@ def check_tokenizer(payload, vocab_size, image_id, eos):
         pieces.get("<s>") != 1
         or "▁" not in base
         or "▁" in special
-        or any(f"<0x{byte:02X}>" not in base for byte in range(256))
+        or any(
+            token not in base or token in special
+            for token in (f"<0x{byte:02X}>" for byte in range(256))
+        )
     ):
         raise ValueError("Incomplete LLaVA-NeXT tokenizer vocabulary")
 

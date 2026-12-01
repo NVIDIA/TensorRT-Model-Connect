@@ -75,6 +75,12 @@ void reject(const Json& input, Mutate mutate) {
 
 int main() {
     const auto input = fixture();
+    reject(input, [](auto& json) { json["decoder"]["decoders"][3]["start"] = true; });
+    reject(input, [](auto& json) { json["decoder"]["decoders"][3]["start"] = 1.0; });
+    reject(input,
+           [](auto& json) { json["post_processor"]["single"][1]["Sequence"]["type_id"] = 0.0; });
+    reject(input,
+           [](auto& json) { json["post_processor"]["special_tokens"]["<s>"]["ids"][0] = 1.0; });
     reject(input, [](auto& json) { json["truncation"] = {{"max_length", 4}}; });
     reject(input, [](auto& json) { json["padding"]["strategy"] = {{"Fixed", 4}}; });
     reject(input, [](auto& json) { json["padding"]["pad_to_multiple_of"] = 4; });
@@ -109,7 +115,18 @@ int main() {
     reject(input, [](auto& json) { json["model"]["vocab"]["a"] = 4.5; });
     reject(input, [](auto& json) { json["model"]["vocab"]["a"] = 5; });
     reject(input, [](auto& json) { json["model"]["vocab"]["a"] = uint64_t{1} << 32; });
-    reject(input, [](auto& json) { json["model"]["vocab"].erase("<0xFF>"); });
+    reject(input, [](auto& json) {
+        auto special = json["added_tokens"][0];
+        special["content"] = "<0xC3>";
+        special["id"] = json["model"]["vocab"]["<0xC3>"];
+        json["added_tokens"].push_back(special);
+    });
+    reject(input, [](auto& json) {
+        auto& vocab = json["model"]["vocab"];
+        const auto id = vocab.at("<0xFF>");
+        vocab.erase("<0xFF>");
+        vocab["unused_byte_piece"] = id;
+    });
     reject(input, [](auto& json) { json["added_tokens"][2]["id"] = 266; });
     reject(input, [](auto& json) { json["added_tokens"][2]["content"] = ""; });
     reject(input, [](auto& json) { json["model"]["merges"][0] = "a b c"; });

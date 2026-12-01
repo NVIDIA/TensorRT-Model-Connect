@@ -66,6 +66,11 @@ struct Rule {
     int32_t result;
 };
 
+// Compare the canonical JSON representations so integers and floats stay distinct.
+bool matches_json(const Json& actual, const Json& expected) {
+    return actual.dump() == expected.dump();
+}
+
 class Tokenizer final : public ITokenizer {
   public:
     explicit Tokenizer(const Json& config) {
@@ -73,13 +78,15 @@ class Tokenizer final : public ITokenizer {
             throw std::invalid_argument("LLaVA-NeXT tokenizer requires untruncated input");
         const auto& model = config.at("model");
         if (config.at("version") != "1.0" || config.at("pre_tokenizer") != nullptr ||
-            config.at("normalizer") != Json::parse(kNormalizer) ||
-            config.at("decoder") != Json::parse(kDecoder) || model.at("type") != "BPE" ||
-            model.at("byte_fallback") != true || model.at("unk_token") != "<unk>" ||
-            model.at("dropout") != nullptr || model.at("continuing_subword_prefix") != nullptr ||
+            !matches_json(config.at("normalizer"), Json::parse(kNormalizer)) ||
+            !matches_json(config.at("decoder"), Json::parse(kDecoder)) ||
+            model.at("type") != "BPE" || model.at("byte_fallback") != true ||
+            model.at("unk_token") != "<unk>" || model.at("dropout") != nullptr ||
+            model.at("continuing_subword_prefix") != nullptr ||
             model.at("end_of_word_suffix") != nullptr || model.value("ignore_merges", false))
             throw std::invalid_argument("Unsupported LLaVA-NeXT tokenizer configuration");
-        load_vocab(model.at("vocab"));
+        const auto& vocab = model.at("vocab");
+        load_vocab(vocab);
         const auto space_id = id_for_token(kSpace);
         if (space_id < 0)
             throw std::invalid_argument("Missing LLaVA-NeXT base whitespace token");
@@ -107,8 +114,9 @@ class Tokenizer final : public ITokenizer {
         }
         load_merges(model.at("merges"));
         for (unsigned int byte = 0; byte < byte_ids_.size(); ++byte) {
-            const auto id = id_for_token(byte_token(static_cast<uint8_t>(byte)));
-            if (id < 0)
+            const auto token = byte_token(static_cast<uint8_t>(byte));
+            const auto id = id_for_token(token);
+            if (!vocab.contains(token) || id < 0 || special_ids_[id])
                 throw std::invalid_argument("Incomplete LLaVA-NeXT byte-fallback vocabulary");
             byte_ids_[byte] = id;
             fallback_bytes_.emplace(id, static_cast<char>(byte));
@@ -116,8 +124,9 @@ class Tokenizer final : public ITokenizer {
         const auto& post = config.at("post_processor");
         const auto expected_single = Json::parse(R"([{"SpecialToken":{"id":"<s>","type_id":0}},
                                                       {"Sequence":{"id":"A","type_id":0}}])");
-        if (post.at("type") != "TemplateProcessing" || post.at("single") != expected_single ||
-            post.at("special_tokens").at("<s>").at("ids") != Json::array({1}) ||
+        if (post.at("type") != "TemplateProcessing" ||
+            !matches_json(post.at("single"), expected_single) ||
+            !matches_json(post.at("special_tokens").at("<s>").at("ids"), Json::array({1})) ||
             id_for_token("<s>") != 1)
             throw std::invalid_argument("Unsupported LLaVA-NeXT token post-processor");
     }
