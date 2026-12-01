@@ -55,6 +55,13 @@ def test_known_e2e_case_collects():
     assert "test_e2e[cosmos-transfer25-edge-robot]" in result.stdout
 
 
+def test_model_filter_for_another_family_leaves_cosmos_unselected():
+    result = _collect_e2e("--e2e-model", "other-family", "--e2e-testcase", "other-case")
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    assert "cosmos-transfer25-edge-robot" not in result.stdout
+
+
 def test_other_family_parameter_id_matches_selection(tmp_path):
     options = {"--e2e-testcase": ["other-case"], "--e2e-model": [], "--e2e-models-file": None}
     config = SimpleNamespace(getoption=options.__getitem__)
