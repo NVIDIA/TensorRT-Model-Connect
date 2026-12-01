@@ -40,8 +40,9 @@ def build(request, writer):
     ):
         raise ValueError("Expected LUKE entity-aware relation classification")
     length = request.max_sequence_length or 128
-    if not 8 <= length <= cfg["max_position_embeddings"] - cfg["pad_token_id"] - 1:
-        raise ValueError("LUKE word profile exceeds its position table")
+    max_length = min(512, cfg["max_position_embeddings"] - cfg["pad_token_id"] - 1)
+    if not 8 <= length <= max_length:
+        raise ValueError(f"LUKE word profile must be between 8 and {max_length} tokens")
     import torch
     from transformers import LukeTokenizer
 

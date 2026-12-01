@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/luke/runtime/token_id.h"
 #include "families/luke/runtime/tokenizer.h"
 
 #include <algorithm>
@@ -702,13 +703,10 @@ class BpeTokenizer final : public ITokenizer {
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id < 0 || token_id >= static_cast<int32_t>(vocab_size))
-                throw std::runtime_error("Invalid LUKE base vocabulary ID");
-            {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+            const auto token_id =
+                luke::checked_token_id(id, vocab_size, "Invalid LUKE base vocabulary ID");
+            mVocab[token_id] = token;
+            mTokenToId[token] = token_id;
         }
     }
 
@@ -749,14 +747,9 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok.at("content").get<std::string>();
-            const auto& raw_id = tok.at("id");
-            if (!raw_id.is_number_integer() ||
-                (raw_id.is_number_unsigned() && raw_id.get<uint64_t>() > INT32_MAX))
-                throw std::runtime_error("LUKE added-token ID must be a nonnegative int32");
-            const auto value = raw_id.get<int64_t>();
-            if (value < 0 || value > INT32_MAX)
-                throw std::runtime_error("LUKE added-token ID must be a nonnegative int32");
-            const auto id = static_cast<int32_t>(value);
+            const auto id =
+                luke::checked_token_id(tok.at("id"), uint64_t{INT32_MAX} + 1,
+                                       "LUKE added-token ID must be a nonnegative int32");
 
             // Added IDs can be sparse and need not extend the base vocabulary.
             // Keep storage proportional to token count, never to an untrusted ID.

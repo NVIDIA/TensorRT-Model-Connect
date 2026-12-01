@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/luke/runtime/relation_input.h"
+#include "families/luke/runtime/token_id.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
@@ -78,11 +79,15 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const int64_t length = cfg.at("sequence_length"), mention = cfg.at("max_mention_length"),
                   vocab = cfg.at("vocab_size");
     if (length < 8 || length > 512 || mention < 1 || mention > 512 || vocab <= 0 ||
-        vocab > INT32_MAX || cfg.at("entity_markers").size() != 2 || cfg.at("labels").empty())
+        vocab > INT32_MAX || cfg.at("labels").empty())
         throw std::runtime_error("Invalid LUKE relation profile");
+    const auto& markers = cfg.at("entity_markers");
+    if (!markers.is_array() || markers.size() != 2)
+        throw std::runtime_error("LUKE entity_markers must be an array of two token IDs");
+    for (const auto& marker : markers)
+        luke::checked_token_id(marker, vocab, "Invalid LUKE entity marker ID");
     for (const auto field : {"bos_token_id", "eos_token_id", "pad_token_id"})
-        if (cfg.at(field).get<int64_t>() < 0 || cfg.at(field).get<int64_t>() >= vocab)
-            throw std::runtime_error("Invalid LUKE special token");
+        luke::checked_token_id(cfg.at(field), vocab, "Invalid LUKE special token");
     const auto plan = luke::section(context.reader, "model.plan");
     auto engine = context.backend.create_module(plan.data(), plan.size(), {});
     if (!engine || !engine->ok())

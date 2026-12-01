@@ -65,6 +65,19 @@ def test_added_tokens_beyond_base_and_short_word_profile(invoke):
     assert result["entity_position_ids"][30:] == [4, 5, 6] + [-1] * 27
 
 
+def test_added_token_is_matched_inside_entity_text(invoke):
+    process = invoke(text="<ent>B", subject=(0, 5), object=(5, 6))
+    assert process.returncode == 0, process.stderr
+    assert json.loads(process.stdout)["input_ids"][1:4] == [256, 256, 256]
+
+
+@pytest.mark.parametrize("identifier", [42.5, -1, 256, 2**32 + 42, 2**64 - 1])
+def test_invalid_base_vocabulary_id_is_rejected(invoke, identifier):
+    process = invoke(lambda source: source["model"]["vocab"].update(A=identifier))
+    assert process.returncode == 1
+    assert "Invalid LUKE base vocabulary ID" in process.stderr
+
+
 @pytest.mark.parametrize("field", ["id", "content"])
 def test_missing_added_token_field_is_rejected(invoke, field):
     process = invoke(lambda source: source["added_tokens"][0].pop(field))
