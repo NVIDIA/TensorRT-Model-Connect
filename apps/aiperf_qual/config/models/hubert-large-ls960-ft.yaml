@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# CTC transcribes the input frames without an autoregressive generation budget.
+absolute: [{name: librispeech, request: {max_new_tokens: null}}]

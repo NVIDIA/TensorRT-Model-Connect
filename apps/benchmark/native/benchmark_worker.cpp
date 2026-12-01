@@ -3983,8 +3983,17 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
         check_batch_size(request, 1);
         const auto source = read_text_source(request);
         auto run = [&](const auto& task, const auto& input) {
+            const auto fields = task.config_fields();
+            // The completions route sends false for a raw prompt. For a Task with no
+            // template option this already matches the plain source input contract.
+            const bool raw_source =
+                request.contains("use_chat_template") && request.at("use_chat_template") == false &&
+                std::none_of(fields.begin(), fields.end(),
+                             [](const auto& field) { return field.name == "use_chat_template"; });
             const auto config =
-                sdk_config(request, task.config_fields(), {"prompt", "token_ids", "batch_size"});
+                raw_source ? sdk_config(request, fields,
+                                        {"prompt", "token_ids", "batch_size", "use_chat_template"})
+                           : sdk_config(request, fields, {"prompt", "token_ids", "batch_size"});
             return measure(timing, [&]() { return task.run(input, config); }, text_observation);
         };
         if (primary == trtmc::ConditionalTextGeneration::kTask)
