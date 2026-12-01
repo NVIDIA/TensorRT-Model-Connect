@@ -149,6 +149,12 @@ __global__ void router_weights(const float* selected, float* output, int rows) {
     double total = 0.0;
     for (int slot = 0; slot < 4; ++slot)
         total = __dadd_rn(total, static_cast<double>(selected[row * 4 + slot]));
+    if (total == 0.0) {
+        // The Task rejects nonfinite weights before dispatching routed experts.
+        for (int slot = 0; slot < 4; ++slot)
+            output[row * 4 + slot] = nanf("");
+        return;
+    }
     for (int slot = 0; slot < 4; ++slot)
         output[row * 4 + slot] = __double2float_rn(
             __ddiv_rn(__dmul_rn(2.0, static_cast<double>(selected[row * 4 + slot])), total));

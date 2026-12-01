@@ -93,8 +93,9 @@ def test_zero_mass_router_row_remains_invalid():
         selected = graph.input("selected", (-1, 4))
         return {"weights": add_precision_kernel(graph.net, "router_weights", [selected])}
 
-    selected = np.zeros((1, 4), np.float32)
+    selected = np.array([[0, 0, 0, 0], [0.125, 0, 0.375, 0]], dtype=np.float32)
     actual = Runner(definition)(selected=selected)["weights"]
     expected = routing_weights(torch.from_numpy(selected)).numpy()
-    assert not np.isfinite(actual).any()
-    assert not np.isfinite(expected).any()
+    assert np.isnan(actual[0]).all()
+    assert np.isnan(expected[0]).all()
+    np.testing.assert_array_equal(actual[1], expected[1])

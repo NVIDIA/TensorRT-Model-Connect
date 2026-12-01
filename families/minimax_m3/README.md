@@ -68,9 +68,10 @@ static activation global scale. Dyadic regression cases cover multiple token
 amplitudes, including inputs that a missing outer multiplier collapses to zero.
 This follows the pre-dispatch contract in SGLang's pinned `sgl-deep-gemm==0.2.7`.
 
-A router row with no representable positive score mass has no normalized
-mixture. The native Task rejects its nonfinite routing weights; it does not
-substitute a uniform mixture or change the independent reference equation.
+A router row with zero selected score mass has no normalized mixture. The
+kernel marks its weights as NaN before division. The native Task rejects the
+request before dispatching routed experts. The independent reference equation
+also produces NaN for that row.
 
 All 60 decoder layers, 128 routed experts per MoE layer, the four-expert router,
 shared experts, Gemma RMS norms, partial RoPE, and the checkpoint's clipped
