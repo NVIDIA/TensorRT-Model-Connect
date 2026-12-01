@@ -170,8 +170,10 @@ def build(request, writer):
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     length = request.max_sequence_length or cfg["max_position_embeddings"]
-    if not 2 <= length <= cfg["max_position_embeddings"]:
-        raise ValueError("ViLT question profile exceeds the checkpoint position table")
+    if not 2 <= length <= min(40, cfg["max_position_embeddings"]):
+        raise ValueError(
+            "ViLT question profile must fit the checkpoint position table and the 40-token runtime limit"
+        )
     if cfg["patch_size"] != PATCH or cfg.get("max_image_length", -1) != -1:
         raise ValueError("ViLT VQA requires all image patches with patch_size=32")
     import torch

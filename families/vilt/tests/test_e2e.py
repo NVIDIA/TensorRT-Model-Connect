@@ -123,8 +123,6 @@ def _record_comparison(tmp_path, label, native, reference, checks):
 
 def _model_dir(manifest: dict) -> Path:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
     from huggingface_hub import snapshot_download
 
     try:
@@ -135,7 +133,14 @@ def _model_dir(manifest: dict) -> Path:
         raise AssertionError(
             f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
         ) from error
-    return Path(snapshot)
+    from .checkpoint_identity import verify_pinned_copy
+
+    candidate = (
+        _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+        if explicit
+        else Path(snapshot)
+    )
+    return verify_pinned_copy(candidate, Path(snapshot))
 
 
 def _runtime() -> tuple[Path, Path]:

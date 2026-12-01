@@ -100,6 +100,8 @@ std::vector<float> resize_pillow_bicubic(const float* source, std::int32_t input
                                          std::int32_t output_w) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
+        if (!std::isfinite(value))
+            throw std::invalid_argument("ViLT RGB pixels must be finite");
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
     });
 
