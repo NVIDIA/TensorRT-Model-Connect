@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -66,7 +67,10 @@ def _check_case_selection(case_name, request):
     collected = {
         item.callspec.params.get("case_name")
         for item in request.session.items
-        if hasattr(item, "callspec") and getattr(item, "originalname", "") == "test_e2e"
+        if hasattr(item, "callspec")
+        and "case_name" in item.callspec.params
+        and item.callspec.params["case_name"] != ELSEWHERE
+        and re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
     }
     unmatched = filters - collected
     if unmatched:
