@@ -289,6 +289,7 @@ def test_e2e(case_name, tmp_path, monkeypatch):
                 model_dir=checkpoint,
                 output_path=bundle,
                 precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
                 image_height=shape[1],
                 image_width=shape[2],
