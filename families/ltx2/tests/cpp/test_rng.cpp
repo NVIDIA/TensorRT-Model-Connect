@@ -29,10 +29,14 @@ int main() {
                                0.5425600435859647, -0.46341769281246226, -0.46572975357025687};
     trtmc::ltx2::NormalGenerator random(42);
     for (const auto value : expected)
-        if (std::abs(random.normal() - value) > 2e-15)
+        if (!(std::abs(random.normal() - value) <= 2e-15))
             throw std::runtime_error("LTX-2 RandomState Gaussian compatibility regression");
+    trtmc::ltx2::NormalGenerator first(42), second(42);
+    for (int i = 0; i < 101; ++i)
+        if (first.normal() != second.normal())
+            throw std::runtime_error("LTX-2 independent seeded generators diverged");
     trtmc::ltx2::NormalGenerator zero(0);
-    if (std::abs(zero.normal() - 1.764052345967664) > 2e-15 ||
-        std::abs(zero.normal() - 0.4001572083672233) > 2e-15)
+    if (!(std::abs(zero.normal() - 1.764052345967664) <= 2e-15) ||
+        !(std::abs(zero.normal() - 0.4001572083672233) <= 2e-15))
         throw std::runtime_error("LTX-2 RandomState cached Gaussian regression");
 }

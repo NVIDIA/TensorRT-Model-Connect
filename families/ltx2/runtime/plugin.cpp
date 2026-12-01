@@ -22,52 +22,6 @@ std::vector<char> section(const BundleReader& bundle, const char* name) {
     return bundle.read_section(name);
 }
 
-std::int32_t positive_int(const nlohmann::json& json, const char* name) {
-    const auto& entry = json.at(name);
-    if (!entry.is_number_integer())
-        throw std::runtime_error(std::string("LTX-2 requires integer runtime field: ") + name);
-    const auto value = entry.get<std::int64_t>();
-    if (value <= 0 || value > std::numeric_limits<std::int32_t>::max())
-        throw std::runtime_error(std::string("LTX-2 invalid runtime field: ") + name);
-    return static_cast<std::int32_t>(value);
-}
-
-RuntimeConfig parse(const std::vector<char>& bytes) {
-    const auto json = nlohmann::json::parse(bytes.begin(), bytes.end());
-    RuntimeConfig config{};
-    config.width = positive_int(json, "width");
-    config.height = positive_int(json, "height");
-    config.frames = positive_int(json, "num_frames");
-    config.text_length = positive_int(json, "text_length");
-    config.video_tokens = positive_int(json, "video_tokens");
-    config.audio_tokens = positive_int(json, "audio_tokens");
-    config.sample_rate = positive_int(json, "sample_rate");
-    config.fps = json.at("fps").get<double>();
-    config.guidance_scale = json.at("guidance_scale").get<float>();
-    config.sigmas = json.at("sigmas").get<std::vector<float>>();
-    config.timesteps = json.at("timesteps").get<std::vector<float>>();
-    if (positive_int(json, "conditioning_batch_size") != 2)
-        throw std::runtime_error("LTX-2 requires paired negative/positive conditioning");
-    if (config.width % 32 || config.height % 32 || (config.frames - 1) % 8 ||
-        config.text_length > 1024 || config.sample_rate != 24000 || !std::isfinite(config.fps) ||
-        config.fps <= 0 || !std::isfinite(config.guidance_scale) || config.guidance_scale < 0 ||
-        config.timesteps.size() != 40 || config.sigmas.size() != 41 || config.sigmas.back() != 0.0F)
-        throw std::runtime_error("LTX-2 runtime geometry or diffusion schedule is invalid");
-    const auto expected_tokens = (static_cast<std::int64_t>(config.frames - 1) / 8 + 1) *
-                                 (config.height / 32) * (config.width / 32);
-    if (config.video_tokens != expected_tokens)
-        throw std::runtime_error("LTX-2 video token count does not match latent geometry");
-    for (std::size_t i = 0; i < config.sigmas.size(); ++i) {
-        if (!std::isfinite(config.sigmas[i]) || config.sigmas[i] < 0 ||
-            (i && config.sigmas[i] > config.sigmas[i - 1]))
-            throw std::runtime_error("LTX-2 requires a finite decreasing sigma schedule");
-    }
-    for (const auto value : config.timesteps)
-        if (!std::isfinite(value) || value < 0)
-            throw std::runtime_error("LTX-2 requires finite nonnegative timesteps");
-    return config;
-}
-
 std::unique_ptr<ITrtModule> load(const FamilyContext& context, const char* name) {
     const auto plan = section(context.reader, name);
     auto module = context.backend.create_module(plan.data(), plan.size(), {});
@@ -87,7 +41,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.reader.info().family != "ltx2" ||
         context.reader.info().task != "text_to_audio_video")
         throw std::invalid_argument("LTX-2 requires its text_to_audio_video bundle");
-    auto config = parse(section(context.reader, "runtime.json"));
+    auto config = parse_runtime_config(section(context.reader, "runtime.json"));
     const auto tokenizer = section(context.reader, "tokenizer.json");
     Modules modules{load(context, "text.plan"), load(context, "connectors.plan"),
                     load(context, "joint.plan"), load(context, "video_decode.plan"),

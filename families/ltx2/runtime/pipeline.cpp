@@ -177,21 +177,23 @@ internal::AudioVideoResult Pipeline::run(const internal::TextToAudioVideoRequest
     for (std::size_t step = 0; step < config_.timesteps.size(); ++step) {
         auto [paired_video, paired_audio] =
             velocity(video, audio, context, config_.timesteps[step]);
-        std::vector<float> negative_video(paired_video.begin(),
-                                          paired_video.begin() + video.size());
-        std::vector<float> positive_video(paired_video.begin() + video.size(), paired_video.end());
-        std::vector<float> negative_audio(paired_audio.begin(),
-                                          paired_audio.begin() + audio.size());
-        std::vector<float> positive_audio(paired_audio.begin() + audio.size(), paired_audio.end());
-        if (step == 0) {
+        const auto* negative_video = paired_video.data();
+        auto* positive_video = paired_video.data() + video.size();
+        const auto* negative_audio = paired_audio.data();
+        auto* positive_audio = paired_audio.data() + audio.size();
+        if (step == 0 && trace.enabled()) {
             trace.tensor("first_timestep", std::vector<float>{config_.timesteps[step]}, {1});
-            trace.tensor("first_positive_video_velocity", positive_video,
+            trace.tensor("first_positive_video_velocity",
+                         std::vector<float>(positive_video, positive_video + video.size()),
                          {1, config_.video_tokens, 128});
-            trace.tensor("first_positive_audio_velocity", positive_audio,
+            trace.tensor("first_positive_audio_velocity",
+                         std::vector<float>(positive_audio, positive_audio + audio.size()),
                          {1, config_.audio_tokens, 128});
-            trace.tensor("first_negative_video_velocity", negative_video,
+            trace.tensor("first_negative_video_velocity",
+                         std::vector<float>(negative_video, negative_video + video.size()),
                          {1, config_.video_tokens, 128});
-            trace.tensor("first_negative_audio_velocity", negative_audio,
+            trace.tensor("first_negative_audio_velocity",
+                         std::vector<float>(negative_audio, negative_audio + audio.size()),
                          {1, config_.audio_tokens, 128});
         }
         const float delta = config_.sigmas[step + 1] - config_.sigmas[step];
@@ -204,17 +206,19 @@ internal::AudioVideoResult Pipeline::run(const internal::TextToAudioVideoRequest
                 positive_audio[i] =
                     negative_audio[i] + strength * (positive_audio[i] - negative_audio[i]);
         }
-        if (step == 0) {
-            trace.tensor("first_guided_video_velocity", positive_video,
+        if (step == 0 && trace.enabled()) {
+            trace.tensor("first_guided_video_velocity",
+                         std::vector<float>(positive_video, positive_video + video.size()),
                          {1, config_.video_tokens, 128});
-            trace.tensor("first_guided_audio_velocity", positive_audio,
+            trace.tensor("first_guided_audio_velocity",
+                         std::vector<float>(positive_audio, positive_audio + audio.size()),
                          {1, config_.audio_tokens, 128});
         }
         for (std::size_t i = 0; i < video.size(); ++i)
             video[i] += delta * positive_video[i];
         for (std::size_t i = 0; i < audio.size(); ++i)
             audio[i] += delta * positive_audio[i];
-        if (step == 0) {
+        if (step == 0 && trace.enabled()) {
             trace.tensor("first_video_latents", video, {1, config_.video_tokens, 128});
             trace.tensor("first_audio_latents", audio, {1, config_.audio_tokens, 128});
         }

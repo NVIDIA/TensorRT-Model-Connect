@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-add_library(trtmc_model_ltx2 SHARED pipeline.cpp plugin.cpp tokenizer.cpp)
+add_library(trtmc_model_ltx2 SHARED pipeline.cpp plugin.cpp config.cpp tokenizer.cpp)
 target_include_directories(trtmc_model_ltx2 PRIVATE
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
 target_include_directories(trtmc_model_ltx2 SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
@@ -21,6 +21,13 @@ if(TRTMC_BUILD_TESTS)
     set_target_properties(test_ltx2_sdk_${language} PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   endforeach()
+  add_executable(test_ltx2_contract ../tests/cpp/test_contract.cpp)
+  target_include_directories(test_ltx2_contract PRIVATE ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_ltx2_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_ltx2_contract PRIVATE trtmc_model_ltx2 nlohmann_json::nlohmann_json)
+  set_target_properties(test_ltx2_contract PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME test_ltx2_contract COMMAND test_ltx2_contract)
   add_executable(test_ltx2_rng ../tests/cpp/test_rng.cpp)
   target_include_directories(test_ltx2_rng PRIVATE ${PROJECT_SOURCE_DIR})
   set_target_properties(test_ltx2_rng PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

@@ -127,6 +127,7 @@ def _reference(model_dir, manifest, case, output):
 
 def test_direct_e2e(case_name, tmp_path):
     manifest, case = CASES[case_name]
+    assert case["negative_prompt"] == "", "LTX-2 native profile requires an empty negative prompt"
     record_evidence("manifest", manifest)
     record_evidence("case", case)
     model_dir = _checkpoint(manifest)
@@ -222,6 +223,18 @@ def test_direct_e2e(case_name, tmp_path):
         ]
         record_evidence("native_command", command)
         subprocess.run(command, check=True)
+        # C and C++ exercise the same public Task from independently compiled consumers.
+        subprocess.run(
+            [
+                str(native_build / "test_ltx2_sdk_c"),
+                str(bundle),
+                str(runtime_root),
+                case["prompt"],
+                str(case["seed"]),
+            ],
+            check=True,
+        )
+
         metadata = json.loads(stem.with_suffix(".json").read_text())
         record_evidence("native_result", metadata)
         actual_video = np.fromfile(stem.with_suffix(".video.f32"), dtype="<f4")
@@ -274,14 +287,3 @@ def test_direct_e2e(case_name, tmp_path):
         assert video_cosine >= limits["video_centered_cosine"]
         assert audio_relative <= limits["audio_relative_l2"]
         assert audio_cosine >= limits["audio_cosine"]
-        # C and C++ exercise the same public Task from independently compiled consumers.
-        subprocess.run(
-            [
-                str(native_build / "test_ltx2_sdk_c"),
-                str(bundle),
-                str(runtime_root),
-                case["prompt"],
-                str(case["seed"]),
-            ],
-            check=True,
-        )

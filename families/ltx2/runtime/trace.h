@@ -6,7 +6,7 @@
 #pragma once
 
 // Family-local mismatch diagnostic. No Task option or inference path changes
-// when TRTMC_LTX2_TRACE_DIR is absent. The caller selects one local run directory.
+// when TRTMC_LTX2_TRACE_DIR is absent. The caller selects a parent for private per-run directories.
 
 #include <cstdint>
 #include <cstdlib>
@@ -26,8 +26,14 @@ class Trace {
         const char* path = std::getenv("TRTMC_LTX2_TRACE_DIR");
         if (!path || !*path)
             return;
-        directory_ = path;
-        std::filesystem::create_directories(directory_);
+        std::filesystem::create_directories(path);
+        const auto pattern = (std::filesystem::path(path) / "run-XXXXXX").string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back('\0');
+        const auto* created = ::mkdtemp(name.data());
+        if (!created)
+            throw std::runtime_error("LTX-2 cannot create a private trace directory");
+        directory_ = created;
         const std::uint32_t one = 1;
         metadata_ = {
             {"schema_version", 1},

@@ -128,3 +128,9 @@ tokenizer and Euler schedule identity, invokes both public SDK consumers, and
 compares complete video and stereo audio. Geometry, finite values, nontrivial
 signals and synchronized clock metadata are required alongside numerical
 limits. An explicitly selected E2E fails when a prerequisite is missing.
+
+`TRTMC_LTX2_TRACE_DIR` enables local diagnostic capture and names a parent directory.
+Each inference creates a private `run-*` subdirectory containing its tensors and
+`trace.json`; concurrent runs never share capture files. Captures contain prompts
+and model activations. Store and remove them according to your local data policy.
+The current native profile uses an empty negative prompt.

@@ -25,6 +25,8 @@ struct RuntimeConfig {
     std::vector<float> sigmas, timesteps;
 };
 
+RuntimeConfig parse_runtime_config(const std::vector<char>& bytes);
+
 struct Modules {
     std::unique_ptr<ITrtModule> text, connectors, joint, video_decode, audio_decode;
 };
