@@ -500,6 +500,19 @@ def _recorded_db(value: float) -> float:
     return min(float(value), _SNR_RECORD_CAP_DB)
 
 
+def _report_json(report: dict) -> str:
+    def scalar(value):
+        if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+            return str(value)
+        return value
+
+    fields = {
+        name: [scalar(item) for item in value] if isinstance(value, list) else scalar(value)
+        for name, value in report.items()
+    }
+    return json.dumps(fields, allow_nan=False)
+
+
 def _check(name: str, label: str, scope: str, actual, operator: str, expected) -> dict:
     passed = {
         "==": actual == expected,
@@ -684,21 +697,27 @@ def _assert_contract(
             "checks": checks,
         },
     )
-    assert rms >= thresholds["min_rms"], report
+    assert rms >= thresholds["min_rms"], _report_json(report)
     if precision == "fp32":
-        assert native.size == expected.size, f"frame counts differ: {report}"
-        assert frames >= required, f"{frames} frames compared, {required} required: {report}"
-        assert min(report["frame_snr_db"]) >= thresholds["fp32_min_frame_snr_db"], report
-    else:
-        assert report["frame_count_ratio"] <= thresholds["bf16_max_frame_count_ratio"], report
-        assert prefix // 3200 >= required, (
-            f"{prefix // 3200} prefix frames compared, {required} required: {report}"
+        assert native.size == expected.size, f"frame counts differ: {_report_json(report)}"
+        assert frames >= required, (
+            f"{frames} frames compared, {required} required: {_report_json(report)}"
         )
-        assert report["prefix_snr_db"] >= thresholds["bf16_min_prefix_snr_db"], report
-        assert excess <= thresholds["bf16_max_drift_excess_db"], report
+        assert min(report["frame_snr_db"]) >= thresholds["fp32_min_frame_snr_db"], _report_json(
+            report
+        )
+    else:
+        assert report["frame_count_ratio"] <= thresholds["bf16_max_frame_count_ratio"], (
+            _report_json(report)
+        )
+        assert prefix // 3200 >= required, (
+            f"{prefix // 3200} prefix frames compared, {required} required: {_report_json(report)}"
+        )
+        assert report["prefix_snr_db"] >= thresholds["bf16_min_prefix_snr_db"], _report_json(report)
+        assert excess <= thresholds["bf16_max_drift_excess_db"], _report_json(report)
     if truncated:
-        assert report["native_frames"] == report["reference_frames"], report
-    assert report["asr_edit_distance"] <= thresholds["max_asr_edit_distance"], report
+        assert report["native_frames"] == report["reference_frames"], _report_json(report)
+    assert report["asr_edit_distance"] <= thresholds["max_asr_edit_distance"], _report_json(report)
     return report
 
 
@@ -786,6 +805,88 @@ def test_bf16_length_is_judged_against_the_official_length_span(monkeypatch) -> 
         assert [name for name, check in checks.items() if not check["passed"]] == [
             "frame_count_ratio"
         ], native
+
+
+def test_bf16_failure_prints_the_complete_report_as_json(monkeypatch) -> None:
+    _, error = _contract(monkeypatch, "bf16", native=41, reference=31, fp32=31)
+    assert error is not None
+    report = json.JSONDecoder().raw_decode(str(error).removeprefix("AssertionError: "))[0]
+    assert report == {
+        "native_frames": 41,
+        "reference_frames": 31,
+        "fp32_reference_frames": 31,
+        "frame_count_ratio": 41 / 31,
+        "prefix_snr_db": "inf",
+        "native_vs_fp32_prefix_snr_db": "inf",
+        "official_bf16_vs_fp32_prefix_snr_db": "inf",
+        "transcript": "Hello there.",
+        "asr_edit_distance": 0.0,
+    }
+
+
+@pytest.mark.parametrize("prompt_fault", [None, "empty", "partial", "nonfinite"])
+def test_voice_clone_uses_a_prompt_independent_of_the_native_bundle(
+    monkeypatch, tmp_path, prompt_fault
+) -> None:
+    pytest.importorskip("soundfile")
+    case_name = "vibevoice-1.5b-voice-clone"
+    _, _, case = CASES[case_name]
+    voice = np.full(4 * 3200, 0.1, dtype=np.float32)
+    native_voice = np.full_like(voice, 0.2)
+    reference_calls = []
+    native_calls = []
+
+    def reference(
+        model_dir, tokenizer_dir, precision, text, *, seed, max_new_tokens, voice_prompts
+    ):
+        reference_calls.append((precision, text, seed, tuple(voice_prompts)))
+        if voice_prompts:
+            np.testing.assert_array_equal(_read_audio(voice_prompts[0]), voice)
+        elif prompt_fault == "empty":
+            return voice[:0]
+        elif prompt_fault == "partial":
+            return voice[:-1]
+        elif prompt_fault == "nonfinite":
+            invalid = voice.copy()
+            invalid[0] = np.nan
+            return invalid
+        return voice
+
+    def generate(
+        binary, runtime_root, bundle, text, output, *, seed, max_new_tokens, voice_prompts
+    ):
+        native_calls.append((text, seed, tuple(voice_prompts)))
+        if voice_prompts:
+            np.testing.assert_array_equal(_read_audio(Path(voice_prompts[0])), voice)
+        _write_audio(output, voice if voice_prompts else native_voice)
+        return {}
+
+    monkeypatch.setitem(globals(), "_model_dir", lambda manifest: tmp_path)
+    monkeypatch.setitem(globals(), "_dependency", lambda manifest, name: tmp_path)
+    monkeypatch.setitem(globals(), "_runtime", lambda: (tmp_path, tmp_path))
+    monkeypatch.setitem(globals(), "_build", lambda *args: None)
+    monkeypatch.setitem(globals(), "_generate", generate)
+    monkeypatch.setitem(globals(), "_reference", reference)
+    monkeypatch.setitem(globals(), "_assert_sdk_consumers", lambda *args: None)
+    monkeypatch.setitem(globals(), "_transcribe", lambda *args: _turns(case["text"])[0][1])
+
+    if prompt_fault:
+        with pytest.raises(
+            AssertionError, match="voice prompt is not whole frames of finite samples"
+        ):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+        assert native_calls == []
+        return
+
+    test_official_checkpoint_e2e(case_name, tmp_path)
+
+    prompt = tmp_path / "voice.wav"
+    assert native_calls == [(case["text"], case["seed"], (str(prompt),))]
+    assert reference_calls == [
+        ("fp32", case["voice_text"], case["voice_seed"], ()),
+        ("bf16", case["text"], case["seed"], (prompt,)),
+        ("fp32", case["text"], case["seed"], (prompt,)),
+    ]
 
 
 def test_frame_checks_name_the_frames_they_compare(monkeypatch) -> None:
@@ -977,21 +1078,24 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _build(model_dir, bundle, manifest)
     voice_prompts: list[Path] = []
     if "voice_text" in case:
-        # The voice prompt is speech the family synthesized itself, so the case
-        # needs no third-party recording; both sides then clone that voice.
-        voice = tmp_path / "voice.wav"
-        with evidence_stage("native"):
-            _generate(
-                binary,
-                runtime_root,
-                bundle,
+        # All syntheses clone the same voice. Generate the prompt in the FP32
+        # reference so the BF16 engine under test cannot change that input.
+        with evidence_stage("reference"):
+            prompt_audio = _reference(
+                model_dir,
+                tokenizer_dir,
+                "fp32",
                 case["voice_text"],
-                voice,
                 seed=int(case["voice_seed"]),
                 max_new_tokens=int(case["max_new_tokens"]),
                 voice_prompts=[],
             )
-        voice_prompts.append(voice)
+            assert (
+                prompt_audio.size > 0
+                and prompt_audio.size % 3200 == 0
+                and np.isfinite(prompt_audio).all()
+            ), "the Transformers FP32 voice prompt is not whole frames of finite samples"
+            voice_prompts.append(_write_audio(tmp_path / "voice.wav", prompt_audio))
     output = tmp_path / "native.wav"
     with evidence_stage("native"):
         payload = _generate(
@@ -1037,7 +1141,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         for precision, audio in references.items()
     }
     views = [
-        {"title": "Voice prompt (input)", "audio": path, "caption": case["voice_text"]}
+        {"title": "Voice prompt (Transformers FP32)", "audio": path, "caption": case["voice_text"]}
         for path in voice_prompts
     ]
     views.append({"title": "Native synthesis", "audio": output, "caption": case["text"]})
