@@ -4,8 +4,11 @@
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from .conftest import pytest_collection_modifyitems
 
 
 @pytest.mark.parametrize(
@@ -44,9 +47,20 @@ def test_known_e2e_case_collects():
     assert "test_e2e[cosmos-transfer25-edge-robot]" in result.stdout
 
 
-def test_sibling_e2e_case_collects():
-    sibling_e2e = Path(__file__).resolve().parents[2] / "clef/tests/test_e2e.py"
-    result = _collect_e2e(str(sibling_e2e), "--e2e-testcase", "clef-flash-invoice")
+def test_other_family_parameter_id_matches_selection(tmp_path):
+    options = {"--e2e-testcase": ["other-case"], "--e2e-model": [], "--e2e-models-file": None}
+    config = SimpleNamespace(getoption=options.__getitem__)
+    own_item = SimpleNamespace(
+        path=Path(__file__).with_name("test_e2e.py"),
+        originalname="test_e2e",
+        callspec=SimpleNamespace(params={}, id="placeholder"),
+    )
+    other_item = SimpleNamespace(
+        path=tmp_path / "test_other_e2e.py",
+        originalname="test_other_e2e",
+        callspec=SimpleNamespace(params={"manifest": {}, "case": {}}, id="other-case"),
+    )
 
-    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
-    assert "test_e2e[clef-flash-invoice]" in result.stdout
+    with pytest.raises(pytest.UsageError, match="names no E2E case"):
+        pytest_collection_modifyitems(config, [own_item])
+    pytest_collection_modifyitems(config, [own_item, other_item])
