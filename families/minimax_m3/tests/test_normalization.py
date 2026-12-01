@@ -60,5 +60,5 @@ def test_bf16_normalization_precision(width, heads):
         )
         np.testing.assert_array_equal(actual, expected)
     finally:
-        for pointer in pointers.values():
-            assert int(cuda.cudaFree(pointer)[0]) == 0
+        free_statuses = [int(cuda.cudaFree(pointer)[0]) for pointer in pointers.values()]
+        assert all(status == 0 for status in free_statuses), free_statuses

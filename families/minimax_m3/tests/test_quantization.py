@@ -44,8 +44,8 @@ def execute(kind, values):
         assert int(cuda.cudaMemcpy(actual.ctypes.data, pointers[1], actual.nbytes, 2)[0]) == 0
         return actual
     finally:
-        for pointer in pointers:
-            assert int(cuda.cudaFree(pointer)[0]) == 0
+        free_statuses = [int(cuda.cudaFree(pointer)[0]) for pointer in pointers]
+        assert all(status == 0 for status in free_statuses), free_statuses
 
 
 @pytest.mark.gpu

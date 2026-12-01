@@ -9,6 +9,7 @@ import os
 
 import numpy as np
 import pytest
+import torch
 from cuda.bindings import runtime as cuda
 
 from families.minimax_m3.precision import add_precision_kernel
@@ -82,3 +83,18 @@ def test_routing_weights_match_exact_rational_normalization():
         for slot, value in enumerate(exact):
             expected[row, slot] = float(2 * value / sum(exact))
     np.testing.assert_array_equal(runner(selected=selected)["weights"], expected)
+
+
+@pytest.mark.gpu
+def test_zero_mass_router_row_remains_invalid():
+    from .reference import routing_weights
+
+    def definition(graph):
+        selected = graph.input("selected", (-1, 4))
+        return {"weights": add_precision_kernel(graph.net, "router_weights", [selected])}
+
+    selected = np.zeros((1, 4), np.float32)
+    actual = Runner(definition)(selected=selected)["weights"]
+    expected = routing_weights(torch.from_numpy(selected)).numpy()
+    assert not np.isfinite(actual).any()
+    assert not np.isfinite(expected).any()

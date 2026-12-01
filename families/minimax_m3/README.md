@@ -22,7 +22,7 @@ family-specific Python package installation is required.
 cmake -S . -B build -DTRTMC_ENABLE_BYOK=ON -DTRTMC_BUILD_TESTS=ON
 cmake --build build --parallel 12 --target \
   trtmc trtmc_backend_trt trtmc_model_minimax_m3 \
-  test_minimax_m3_sdk_c test_minimax_m3_sdk_cpp
+  test_minimax_m3_sdk_c test_minimax_m3_sdk_cpp test_bundle_format_v1
 export PYTHONPATH=core/builder:apps/benchmark:.
 export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python -m tensorrt_model_connect build MiniMaxAI/MiniMax-M3.1-Flash \
@@ -68,6 +68,10 @@ static activation global scale. Dyadic regression cases cover multiple token
 amplitudes, including inputs that a missing outer multiplier collapses to zero.
 This follows the pre-dispatch contract in SGLang's pinned `sgl-deep-gemm==0.2.7`.
 
+A router row with no representable positive score mass has no normalized
+mixture. The native Task rejects its nonfinite routing weights; it does not
+substitute a uniform mixture or change the independent reference equation.
+
 All 60 decoder layers, 128 routed experts per MoE layer, the four-expert router,
 shared experts, Gemma RMS norms, partial RoPE, and the checkpoint's clipped
 SwiGLU-OAI activation are retained. For prefixes within one 128-token block,
@@ -110,6 +114,7 @@ decoded text are compared against the checkpoint tokenizer on English, Arabic,
 Chinese, normalization, whitespace, number, contraction, and special-token cases.
 
 ```bash
+export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TRTMC_BINARY="$PWD/build/trtmc"
 export TRTMC_RUNTIME_ROOT="$PWD/build"
 export TRTMC_NATIVE_BUILD_DIR="$PWD/build"

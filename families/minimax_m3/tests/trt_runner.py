@@ -59,5 +59,5 @@ class Runner:
                     )
             return {k: v for k, v in arrays.items() if k not in inputs}
         finally:
-            for pointer in pointers.values():
-                assert int(cuda.cudaFree(pointer)[0]) == 0
+            free_statuses = [int(cuda.cudaFree(pointer)[0]) for pointer in pointers.values()]
+            assert all(status == 0 for status in free_statuses), free_statuses

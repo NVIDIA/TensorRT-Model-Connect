@@ -290,7 +290,7 @@ __global__ void nv_input_quantize(const float* input, float* encoded, float* out
         const float raw_scale = __fdiv_rn(group_maximum, __fmul_rn(6.0f, multiplier));
         const auto sf_byte = __nv_cvt_float_to_fp8(raw_scale, __NV_SATFINITE, __NV_E4M3);
         const auto sf_half = __nv_cvt_fp8_to_halfraw(sf_byte, __NV_E4M3);
-        const float scale = __half2float(*reinterpret_cast<const __half*>(&sf_half));
+        const float scale = __half2float(__half{sf_half});
         // Compare exact dyadic boundaries in FP64, avoiding reciprocal noise
         // crossing a FP4 tie. No rounding to BF16 occurs before this quantizer.
         const double quantum =

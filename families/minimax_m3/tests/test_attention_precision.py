@@ -43,7 +43,9 @@ def test_attention_matches_decimal_probabilities_and_exact_weighted_sum(attentio
         query[row, :, 0] = 0 if uniform else row + 1
         for head in range(4):
             key[row, head, 0] = (row - 1) * (head + 1) / 4
-            values[row, head, :] = (row * 3 - 2) * (head + 1) / 8
+            values[row, head, :] = (row * 3 - 2) * (head + 1) / 8 + np.arange(
+                128, dtype=np.float32
+            ) / 512
     for row in range(3):
         for head in range(64):
             scores = [
@@ -55,15 +57,22 @@ def test_attention_matches_decimal_probabilities_and_exact_weighted_sum(attentio
                 exponents = [Decimal(float(s)).exp() for s in scores]
                 total = sum(exponents)
                 probabilities = [np.float32(float(e / total)) for e in exponents]
-            exact = sum(
-                (
-                    Fraction(float(probabilities[p])) * Fraction(float(values[p, head // 16, 0]))
-                    for p in range(row + 1)
-                ),
-                Fraction(),
-            )
+            exact = [
+                sum(
+                    (
+                        Fraction(float(probabilities[p]))
+                        * Fraction(float(values[p, head // 16, channel]))
+                        for p in range(row + 1)
+                    ),
+                    Fraction(),
+                )
+                for channel in range(128)
+            ]
             expected[row, head, :] = (
-                torch.tensor(float(exact), dtype=torch.float32).bfloat16().float().item()
+                torch.tensor([float(value) for value in exact], dtype=torch.float32)
+                .bfloat16()
+                .float()
+                .numpy()
             )
     actual = attention(query=query, key=key, value=values)["result"]
     np.testing.assert_array_equal(actual, expected)
