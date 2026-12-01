@@ -45,18 +45,28 @@ EncodedRelation encode_relation(const ITokenizer& tokenizer,
     std::array<std::pair<size_t, size_t>, 2> spans;
     for (size_t i = 0; i < 2; ++i)
         spans[i] = {mapping.at(entities[i].begin), mapping.at(entities[i].end)};
+    for (const auto span : spans)
+        if (span.first == span.second)
+            throw std::invalid_argument("LUKE entity spans must contain at least one token");
+    // Emit closing markers before opening markers at a shared token boundary.
+    // Compute positions from the final sequence, including its leading BOS.
     const auto original = spans;
-    const std::array<size_t, 2> order =
-        spans[0].first < spans[1].first ? std::array<size_t, 2>{1, 0} : std::array<size_t, 2>{0, 1};
-    for (const auto i : order) {
-        const int32_t marker = cfg.at("entity_markers").at(i);
-        body.insert(body.begin() + original[i].second, marker);
-        body.insert(body.begin() + original[i].first, marker);
+    std::vector<int32_t> marked;
+    for (size_t position = 0; position <= body.size(); ++position) {
+        for (size_t i = 0; i < 2; ++i)
+            if (original[i].second == position) {
+                marked.push_back(cfg.at("entity_markers").at(i));
+                spans[i].second = marked.size() + 1;
+            }
+        for (size_t i = 0; i < 2; ++i)
+            if (original[i].first == position) {
+                spans[i].first = marked.size() + 1;
+                marked.push_back(cfg.at("entity_markers").at(i));
+            }
+        if (position < body.size())
+            marked.push_back(body[position]);
     }
-    for (size_t i = 0; i < 2; ++i) {
-        const auto offset = original[1 - i].first < original[i].first ? 2 : 0;
-        spans[i] = {original[i].first + offset + 1, original[i].second + offset + 3};
-    }
+    body = std::move(marked);
     EncodedRelation result;
     result.ids.push_back(cfg.at("bos_token_id"));
     result.ids.insert(result.ids.end(), body.begin(), body.end());

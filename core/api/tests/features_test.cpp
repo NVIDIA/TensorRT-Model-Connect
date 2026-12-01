@@ -259,12 +259,15 @@ void entity_relations(const std::filesystem::path& root, const trtmc::LoadOption
     const auto task = model.task<TextEntityPairToRelationScores>();
     auto result =
         Model::load(path.string(), options).task<TextEntityPairToRelationScores>().run(input);
-    check(result.labels()[1] == "knows" && result.scores()[0] == -1 && result.scores()[3] == 9 &&
+    check(result.labels()[1] == "knows" && result.scores()[0] == -1 && result.scores()[2] == 0 &&
+              result.scores()[3] == 4 && result.scores()[4] == 9 && result.scores()[5] == 13 &&
               result.kind() == TRTMC_SCORE_LOGIT,
           "entity relation scores retain named classes, raw logits and UTF-8 byte roles");
     auto swapped = input;
     std::swap(swapped.subject, swapped.object);
-    check(task.run(swapped).scores()[2] == 9,
+    const auto reversed = task.run(swapped);
+    check(reversed.scores()[2] == 9 && reversed.scores()[3] == 13 && reversed.scores()[4] == 0 &&
+              reversed.scores()[5] == 4,
           "subject and object roles survive reversed text order");
     check(model.tasks().size() == 1 && !model.supports<TextPairToPretrainingRelationScores>(),
           "entity relations are independent of document pair pretraining scores");
@@ -287,7 +290,8 @@ void entity_relations(const std::filesystem::path& root, const trtmc::LoadOption
         },
         TRTMC_INTERNAL_ERROR, "entity relation output requires complete label identity");
     auto moved = std::move(result);
-    check(moved.labels()[1] == "knows" && moved.scores()[3] == 9,
+    check(moved.labels()[1] == "knows" && moved.scores()[2] == 0 && moved.scores()[3] == 4 &&
+              moved.scores()[4] == 9 && moved.scores()[5] == 13,
           "entity relation result retains owned labels and scores");
     std::filesystem::remove(path);
     std::filesystem::remove(broken);

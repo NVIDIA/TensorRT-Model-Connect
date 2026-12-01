@@ -718,12 +718,17 @@ class EntityRelationFixture final : public IModel, public ITextEntityPairToRelat
                           ConfigView config) override {
         validate_config({}, config);
         LabelScoresResult result;
-        result.scores = {-1, 2, static_cast<float>(input.subject.begin),
-                         static_cast<float>(input.object.begin)};
-        result.labels = {"unrelated", "knows", "subject_marker", "object_marker"};
+        result.scores = {-1,
+                         2,
+                         static_cast<float>(input.subject.begin),
+                         static_cast<float>(input.subject.end),
+                         static_cast<float>(input.object.begin),
+                         static_cast<float>(input.object.end)};
+        result.labels = {"unrelated",   "knows",        "subject_begin",
+                         "subject_end", "object_begin", "object_end"};
         result.kind = ScoreKind::Logit;
         if (mode_ == "entity_bad_labels")
-            result.labels.pop_back();
+            result.labels.clear();
         return result;
     }
 

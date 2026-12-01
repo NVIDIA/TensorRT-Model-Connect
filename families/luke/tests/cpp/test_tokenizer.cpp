@@ -6,7 +6,7 @@
 
 #include <fstream>
 #include <iostream>
-int main() {
+int main() try {
     nlohmann::json request;
     std::cin >> request;
     std::ifstream file(request.at("tokenizer_path").get<std::string>(), std::ios::binary);
@@ -24,4 +24,7 @@ int main() {
                                 {"entity_position_ids", result.entity_positions}}
                      .dump()
               << '\n';
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

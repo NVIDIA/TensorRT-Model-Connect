@@ -77,8 +77,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto cfg = nlohmann::json::parse(raw.begin(), raw.end());
     const int64_t length = cfg.at("sequence_length"), mention = cfg.at("max_mention_length"),
                   vocab = cfg.at("vocab_size");
-    if (length < 8 || length > 512 || mention < 1 || mention > length || vocab <= 0 ||
-        cfg.at("entity_markers").size() != 2 || cfg.at("labels").empty())
+    if (length < 8 || length > 512 || mention < 1 || mention > 512 || vocab <= 0 ||
+        vocab > INT32_MAX || cfg.at("entity_markers").size() != 2 || cfg.at("labels").empty())
         throw std::runtime_error("Invalid LUKE relation profile");
     for (const auto field : {"bos_token_id", "eos_token_id", "pad_token_id"})
         if (cfg.at(field).get<int64_t>() < 0 || cfg.at(field).get<int64_t>() >= vocab)

@@ -47,6 +47,8 @@ def build(request, writer):
 
     tokenizer = LukeTokenizer.from_pretrained(directory, task="entity_pair_classification")
     mention = tokenizer.max_mention_length
+    if not 1 <= mention <= 512:
+        raise ValueError("LUKE mention profile must be between 1 and 512")
     entity_ids = [tokenizer.entity_mask_token_id, tokenizer.entity_mask2_token_id]
     state = torch.load(
         directory / "pytorch_model.bin", map_location="cpu", weights_only=True, mmap=True
