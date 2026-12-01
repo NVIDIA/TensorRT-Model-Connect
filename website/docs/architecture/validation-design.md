@@ -36,6 +36,18 @@ family's owner-selected cases; nightly runs the complete declared inventory.
   `tools/test_impact.py --validate` rejects any file under `families/`, `core/`,
   or another application that names it.
 
+## Known failures
+
+`tools/e2e_known_failures.yaml` is the only place to acknowledge an E2E failure
+that cannot be fixed yet. Each entry names one nightly-only manifest testcase,
+the public issue that tracks it, an owner, and an expiry date at most 30 days
+ahead. Until the entry expires, the testcase still runs and records its
+evidence. An assertion failure is reported as a known failure instead of
+failing the run, so the family's remaining cases still run. A pass, any other
+exception, or an expired entry fails as usual. Family tests never declare their
+own expected failures, and premerge cases cannot be listed. Remove the entry in
+the change that fixes the testcase.
+
 ## Local checks
 
 ```bash
