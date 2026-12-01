@@ -6,12 +6,13 @@
 # failure is reported as a known failure instead of failing the run. A pass, any other
 # exception, or an expired entry fails as usual. Only nightly-only testcases can be listed.
 #
-# [[known_failures]]
-# family = "<family>"
-# testcase = "<manifest testcase name>"
-# issue = "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/<number>"
-# owner = "<GitHub login>"
-# expires = 2026-12-31  # a TOML date, at most 30 days ahead
-# reason = "<what fails and why it is not fixed yet>"
+# known_failures:
+#   - family: <family>
+#     testcase: <manifest testcase name>
+#     issue: https://github.com/NVIDIA/TensorRT-Model-Connect/issues/<number>
+#     owner: <GitHub login>
+#     expires: 2026-12-31  # an unquoted YAML date, at most 30 days ahead
+#     reason: <what fails and why it is not fixed yet>
 
-schema_version = 1
+schema_version: 1
+known_failures: []

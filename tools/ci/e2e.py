@@ -112,7 +112,7 @@ def _stopped(result: ET.Element, stop_after: str) -> bool:
 
 
 def _known_failure(result: ET.Element) -> bool:
-    """A testcase that failed as declared in ``tools/e2e_known_failures.toml``.
+    """A testcase that failed as declared in ``tools/e2e_known_failures.yaml``.
 
     Pytest reports an expected failure as a skip of type ``pytest.xfail``; only the
     shared known-failure list writes this marker, so a test-local xfail stays a skip.

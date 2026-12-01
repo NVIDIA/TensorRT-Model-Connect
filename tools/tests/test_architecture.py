@@ -524,7 +524,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/community_gpu_ci.py",
         "tools/e2e_evidence.py",
         "tools/e2e_known_failures.py",
-        "tools/e2e_known_failures.toml",
+        "tools/e2e_known_failures.yaml",
         "tools/e2e_report.py",
         "tools/legal_header_exceptions.toml",
         "tools/legal_headers.py",

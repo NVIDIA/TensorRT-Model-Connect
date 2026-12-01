@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools import e2e_known_failures as known
 from tools.ci.e2e import _require_e2e_junit
@@ -35,16 +36,8 @@ def _entry(**changes) -> dict:
     return {key: value for key, value in entry.items() if value is not None}
 
 
-def _toml(entries: list[dict]) -> str:
-    lines = ["schema_version = 1"]
-    for entry in entries:
-        lines.append("[[known_failures]]")
-        lines.extend(
-            f"{key} = "
-            + (value.isoformat() if isinstance(value, datetime.date) else json.dumps(value))
-            for key, value in entry.items()
-        )
-    return "\n".join(lines) + "\n"
+def _yaml(entries: list[dict]) -> str:
+    return yaml.safe_dump({"schema_version": 1, "known_failures": entries}, sort_keys=False)
 
 
 def test_committed_known_failures_name_nightly_cases_within_the_time_limit() -> None:
@@ -72,8 +65,9 @@ def test_family_tests_never_declare_their_own_expected_failures() -> None:
         ({"owner": "two words"}, "GitHub login"),
         ({"owner": None}, "exactly"),
         ({"reviewer": "octo-cat"}, "exactly"),
-        ({"expires": "2026-12-31"}, "TOML date"),
-        ({"expires": datetime.datetime(2026, 12, 31)}, "TOML date"),
+        ({"expires": "2026-12-31"}, "YAML date"),
+        ({"expires": datetime.datetime(2026, 12, 31)}, "YAML date"),
+        ({"owner": False}, "non-empty"),
         ({"reason": ""}, "non-empty"),
         ({"family": "../demo"}, "plain names"),
     ],
@@ -81,22 +75,41 @@ def test_family_tests_never_declare_their_own_expected_failures() -> None:
 def test_load_rejects_an_incomplete_or_unlinked_entry(
     tmp_path: Path, changes: dict, message: str
 ) -> None:
-    path = tmp_path / "known.toml"
-    path.write_text(_toml([_entry(**changes)]), encoding="utf-8")
+    path = tmp_path / "known.yaml"
+    path.write_text(_yaml([_entry(**changes)]), encoding="utf-8")
 
     with pytest.raises(ValueError, match=message):
         known.load(path)
 
 
 def test_load_rejects_duplicates_and_accepts_no_entries(tmp_path: Path) -> None:
-    path = tmp_path / "known.toml"
-    path.write_text(_toml([_entry(), _entry()]), encoding="utf-8")
+    path = tmp_path / "known.yaml"
+    path.write_text(_yaml([_entry(), _entry()]), encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate"):
         known.load(path)
 
-    path.write_text("schema_version = 1\n", encoding="utf-8")
-    assert known.load(path) == ()
-    assert known.load(tmp_path / "missing.toml") == ()
+    for empty in ("schema_version: 1\n", "schema_version: 1\nknown_failures:\n", _yaml([])):
+        path.write_text(empty, encoding="utf-8")
+        assert known.load(path) == ()
+    assert known.load(tmp_path / "missing.yaml") == ()
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("", "schema_version: 1"),
+        ("- schema_version: 1\n", "schema_version: 1"),
+        ("schema_version: 2\nknown_failures: []\n", "schema_version: 1"),
+        ("schema_version: 1\nwaivers: []\n", "schema_version: 1"),
+        ("schema_version: 1\nknown_failures: {}\n", "a list of entries"),
+    ],
+)
+def test_load_rejects_a_malformed_document(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "known.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        known.load(path)
 
 
 def test_problems_reject_unknown_premerge_and_long_lived_entries(tmp_path: Path) -> None:
@@ -150,7 +163,7 @@ def _run(pytester, monkeypatch, cases: list[str], entries: list[dict], *options:
     pytester.makeconftest('pytest_plugins = ("tools.e2e_evidence", "tools.e2e_known_failures")')
     listing = pytester.path / known.KNOWN_FAILURES_FILE
     listing.parent.mkdir(exist_ok=True)
-    listing.write_text(_toml(entries), encoding="utf-8")
+    listing.write_text(_yaml(entries), encoding="utf-8")
     test = pytester.path / "families/demo/tests/test_e2e.py"
     test.parent.mkdir(parents=True, exist_ok=True)
     test.write_text(_FAMILY_E2E.format(cases=cases), encoding="utf-8")

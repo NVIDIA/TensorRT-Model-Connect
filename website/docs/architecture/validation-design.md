@@ -38,7 +38,7 @@ family's owner-selected cases; nightly runs the complete declared inventory.
 
 ## Known failures
 
-`tools/e2e_known_failures.toml` is the only place to acknowledge an E2E failure
+`tools/e2e_known_failures.yaml` is the only place to acknowledge an E2E failure
 that cannot be fixed yet. Each entry names one nightly-only manifest testcase,
 the public issue that tracks it, an owner, and an expiry date at most 30 days
 ahead. Until the entry expires, the testcase still runs and records its

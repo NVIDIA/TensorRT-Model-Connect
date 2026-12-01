@@ -3,7 +3,7 @@
 
 """The single list of acknowledged family E2E failures, applied as strict expected failures.
 
-Each entry in ``tools/e2e_known_failures.toml`` names one family-owned E2E testcase, the public
+Each entry in ``tools/e2e_known_failures.yaml`` names one family-owned E2E testcase, the public
 issue that tracks it, the owner who will resolve it, and an expiry date. Until the entry expires,
 the testcase still runs and records its evidence. An assertion failure is reported as a known
 failure rather than a failure, so the rest of the family's cases still run under ``-x``. A pass,
@@ -16,14 +16,14 @@ from __future__ import annotations
 import datetime
 import json
 import re
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 
 
-KNOWN_FAILURES_FILE = Path("tools/e2e_known_failures.toml")
+KNOWN_FAILURES_FILE = Path("tools/e2e_known_failures.yaml")
 # CI recognizes a known failure by this prefix on the JUnit xfail message.
 KNOWN_FAILURE_MARKER = "trtmc-known-failure:"
 MAX_DAYS = 30
@@ -59,7 +59,9 @@ def _entry(path: Path, raw: object) -> KnownFailure:
         raise ValueError(f"{path}: a known failure needs exactly {sorted(_FIELDS)}: {raw!r}")
     expires = raw["expires"]
     if type(expires) is not datetime.date:
-        raise ValueError(f"{path}: expires must be a TOML date such as 2026-12-31: {raw!r}")
+        raise ValueError(
+            f"{path}: expires must be an unquoted YAML date such as 2026-12-31: {raw!r}"
+        )
     text = {key: raw[key] for key in _FIELDS - {"expires"}}
     if not all(
         isinstance(value, str) and value.strip() == value and value for value in text.values()
@@ -78,12 +80,19 @@ def load(path: Path) -> tuple[KnownFailure, ...]:
     """Every entry in ``path``; a missing file declares none."""
     if not path.is_file():
         return ()
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1 or not set(data) <= {"schema_version", "known_failures"}:
-        raise ValueError(f"{path}: expected schema_version = 1 and [[known_failures]] entries")
-    raw_entries = data.get("known_failures", [])
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != 1
+        or not set(data) <= {"schema_version", "known_failures"}
+    ):
+        raise ValueError(f"{path}: expected schema_version: 1 and a known_failures list")
+    # An empty ``known_failures:`` key loads as None and declares nothing.
+    raw_entries = data.get("known_failures")
+    if raw_entries is None:
+        raw_entries = []
     if not isinstance(raw_entries, list):
-        raise ValueError(f"{path}: known_failures must be [[known_failures]] entries")
+        raise ValueError(f"{path}: known_failures must be a list of entries")
     entries = tuple(_entry(path, raw) for raw in raw_entries)
     keys = [(entry.family, entry.testcase) for entry in entries]
     duplicates = sorted({key for key in keys if keys.count(key) > 1})
