@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Like other CTC models, TurboCTC has no autoregressive token limit.
+absolute: [{name: librispeech, request: {max_new_tokens: null}}]
+
+reference:
+  requirements: families/granite_speech5/requirements.txt
