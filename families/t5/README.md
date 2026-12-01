@@ -55,11 +55,13 @@ as `[3, 195, 40]` instead of the HF Tokenizers result `[3, 40, 195]`.
 exact ties and a single unknown character through the public tokenizer factory.
 The strict winner comparison remains unchanged.
 
-Adjacent fallback characters produce one unknown token within each
-pre-tokenized span. `t5_unigram_unknown` covers ASCII and multibyte runs,
-known-token and whitespace boundaries, and repeated vocabulary entries whose
-ID equals the unknown ID. Only fallback runs are fused; vocabulary matches
-retain their own positions.
+Consecutive selected Unigram paths with the unknown ID are fused within each
+pre-tokenized span. The combined input substring is looked up in the model
+vocabulary again, otherwise it emits UNK. This includes vocabulary matches with
+the unknown ID, such as normalized fullwidth `<unk>` spellings. Separately
+extracted added tokens retain their own IDs. `t5_unigram_unknown` covers ASCII,
+multibyte, vocabulary relookup and ordinary-token boundaries; the normalizer
+fixture also covers fullwidth input that maps to an unknown-ID vocabulary piece.
 
 Precompiled normalization reads the checkpoint's serialized charsmap instead
 of approximating it with control-character and whitespace rules. Precompiled
@@ -85,4 +87,5 @@ non-special added tokens and skipped IDs under plain and framed factories.
 
 These scoped regressions do not establish every tokenizer or decoder profile,
 GPU generation quality or performance. Host score storage grows from 32 to 64
-bits; charsmap/trie storage is now loaded, and memory/latency are unmeasured.
+bits; charsmap/trie storage is now loaded, fused UNK spans perform another trie
+lookup, and memory/latency are unmeasured.

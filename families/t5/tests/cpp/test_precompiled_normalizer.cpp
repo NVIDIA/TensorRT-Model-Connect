@@ -92,5 +92,10 @@ int main(int argc, char** argv) {
     reject(missing);
     missing["normalizer"]["precompiled_charsmap"] = 7;
     reject(missing);
+    auto normalized_unknown = fixture;
+    normalized_unknown["model"]["unk_id"] = 4;
+    normalized_unknown["model"]["vocab"].push_back({"AA", -3.0});
+    check(normalized_unknown, u8"ＡＡ", {3, 12});
+    check(normalized_unknown, u8"Ａ?", {3, 4});
     return failures == 0 ? 0 : 1;
 }
