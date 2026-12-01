@@ -4,6 +4,7 @@
  */
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <trtmc/trtmc.h>
 static trtmc_string_view string(const char* s) {
@@ -20,12 +21,23 @@ int main(int argc, char** argv) {
     trtmc_load_options_v1 options = {0};
     trtmc_text_continuation_request_v1 request = {0};
     trtmc_config_entry_v1 entry = {0};
-    trtmc_config_view_v1 config = {&entry, 1};
+    trtmc_config_view_v1 config = {0};
     trtmc_text_result_view_v1 view = {0};
     uint64_t i;
     int status = 1;
-    if (argc != 4)
+    if (argc != 4 && argc != 5)
         return 2;
+    if (argc == 5) {
+        char* end;
+        long count = strtol(argv[4], &end, 10);
+        if (end == argv[4] || *end != '\0' || count < 1 || count > 128)
+            return 2;
+        entry.name = string("max_new_tokens");
+        entry.value.kind = TRTMC_CONFIG_I64;
+        entry.value.as.i64 = count;
+        config.entries = &entry;
+        config.count = 1;
+    }
     if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core)
         return 1;
     options.struct_size = sizeof(options);
@@ -38,9 +50,6 @@ int main(int argc, char** argv) {
     task = (const trtmc_text_continuation_api_v1*)header;
     request.prefix.kind = TRTMC_TEXT_UTF8;
     request.prefix.as.text = string(argv[3]);
-    entry.name = string("max_new_tokens");
-    entry.value.kind = TRTMC_CONFIG_I64;
-    entry.value.as.i64 = 1;
     if (task->run(model, &request, &config, &result, &error) != TRTMC_OK)
         goto cleanup;
     core->model_release(model);

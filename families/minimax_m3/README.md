@@ -93,6 +93,11 @@ space for staged bundle sections and the final bundle. The staged execution
 path bounds resident weight memory at the cost of host decoding and transfers.
 It is an initial correctness path, not a latency or throughput qualification.
 
+Local validation uses one NVIDIA Blackwell GPU (compute capability 10.3) with
+143 GiB of visible GPU memory, 251 GiB of host RAM, and TensorRT 11.4 on
+Linux x86-64. These capacities describe the validation machine. Minimum
+memory requirements have not been measured.
+
 ## Validate
 
 The family oracle independently evaluates the complete 60-layer text model in
@@ -108,7 +113,10 @@ not reproduce the accumulation order of an upstream fused serving kernel.
 
 The direct E2E compares six intermediate layer outputs and final full-vocabulary
 logits (relative L2 below `1e-2`, cosine above `0.9999`), then requires an exact
-greedy token and text match through the CLI and public C/C++ SDKs. The C++
+greedy token and text match through the CLI and public C/C++ SDKs. The manifest
+exercises an explicit one-token request and a two-token request using the
+default configuration. The independent oracle recomputes logits after the
+first generated token to check the second decode step. The C++
 consumer repeats a request through one loaded Task. Both SDK consumers inspect
 owned results after releasing the model wrapper. Native tokenizer IDs and
 decoded text are compared against the checkpoint tokenizer on English, Arabic,
@@ -127,6 +135,6 @@ ctest --test-dir build -R '^bundle_format_v1$' --output-on-failure
 
 Set `TRTMC_MINIMAX_M3_BUNDLE` only to reuse an already-built bundle. Tests still
 execute the independent reference and real native inference. The manifest pins
-the checkpoint and declares the prompt and build profile. This small exact
-case does not establish corpus-level accuracy, chat/vision/video support,
+the checkpoint and declares the prompt and build profile. These cases do not
+establish corpus-level accuracy, chat/vision/video support,
 long-context behavior, performance, or other hardware/TensorRT cohorts.

@@ -4,10 +4,11 @@
  */
 #include <iomanip>
 #include <iostream>
+#include <string>
 #include <trtmc/core.hpp>
 
 int main(int argc, char** argv) {
-    if (argc != 4)
+    if (argc != 4 && argc != 5)
         return 2;
     try {
         std::vector<trtmc::TextContinuationResult> results;
@@ -16,7 +17,14 @@ int main(int argc, char** argv) {
             options.runtime_root = argv[2];
             auto model = trtmc::Model::load(argv[1], options);
             auto task = model.task<trtmc::TextContinuation>();
-            trtmc::Config config{{"max_new_tokens", int64_t{1}}};
+            trtmc::Config config;
+            if (argc == 5) {
+                std::size_t parsed = 0;
+                const auto count = std::stoll(argv[4], &parsed);
+                if (argv[4][parsed] != '\0' || count < 1 || count > 128)
+                    return 2;
+                config = {{"max_new_tokens", static_cast<int64_t>(count)}};
+            }
             for (int i = 0; i < 2; ++i)
                 results.push_back(task.run({std::string(argv[3])}, config));
         }

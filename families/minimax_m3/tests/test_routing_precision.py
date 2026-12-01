@@ -59,12 +59,17 @@ def test_routing_scores_match_decimal_sigmoid_after_exact_dot():
     hidden = np.ones((1, 6144), np.float32)
     weight = np.zeros((128, 6144), np.float32)
     expected = np.empty((1, 128), np.float32)
-    for row in range(128):
+    for row in range(126):
         weight[row, [0, 1, 32]] = [2.0**24, (row - 64) / 32, -(2.0**24)]
+    # The first dot is halfway between FP32 values and rounds to -1.
+    # The second is exactly representable in FP32 but rounds to -1 in BF16.
+    weight[126, :2] = [-1, -(2.0**-24)]
+    weight[127, :2] = [-1, -(2.0**-8)]
+    for row in range(128):
         exact = sum((Fraction(float(v)) for v in weight[row]), Fraction())
         with localcontext() as context:
             context.prec = 80
-            logit = Decimal(exact.numerator) / Decimal(exact.denominator)
+            logit = Decimal(float(np.float32(float(exact))))
             expected[0, row] = float(1 / (1 + (-logit).exp()))
     np.testing.assert_array_equal(runner(hidden=hidden, weight=weight)["scores"], expected)
 

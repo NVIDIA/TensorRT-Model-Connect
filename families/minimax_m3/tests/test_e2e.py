@@ -47,22 +47,8 @@ def compare(actual, expected):
     )
 
 
-@pytest.mark.e2e
-@pytest.mark.gpu
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
-def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_name):
-    selected = []
-    for name in ["--e2e-model", "--e2e-testcase"]:
-        selected.extend(
-            x.strip() for raw in (pytestconfig.getoption(name) or []) for x in str(raw).split(",")
-        )
-    selection_file = pytestconfig.getoption("--e2e-models-file")
-    if selection_file:
-        selected.extend(Path(selection_file).read_text().splitlines())
-    names = {"minimax_m3", MANIFEST["name"]}
-    names.update(case["name"] for case in MANIFEST["testcases"])
-    if not set(selected) & names:
-        pytest.skip("MiniMax full checkpoint E2E requires an explicit selection")
+@pytest.fixture(scope="module")
+def checkpoint_bundle(tmp_path_factory):
     if os.environ.get("TRTMC_MINIMAX_M3_MODEL_DIR"):
         checkpoint = required("TRTMC_MINIMAX_M3_MODEL_DIR")
     else:
@@ -73,13 +59,10 @@ def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_na
                 MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
             )
         )
-    binary = required("TRTMC_BINARY")
-    runtime = required("TRTMC_RUNTIME_ROOT")
-    native = required("TRTMC_NATIVE_BUILD_DIR")
     if os.environ.get("TRTMC_MINIMAX_M3_BUNDLE"):
         bundle = required("TRTMC_MINIMAX_M3_BUNDLE")
     else:
-        bundle = tmp_path / MANIFEST["bundle"]
+        bundle = tmp_path_factory.mktemp("minimax-m3-bundle") / MANIFEST["bundle"]
         build(
             BuildRequest(
                 model_dir=checkpoint,
@@ -91,8 +74,29 @@ def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_na
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
+    return checkpoint, bundle
+
+
+@pytest.mark.e2e
+@pytest.mark.gpu
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_full_checkpoint_native_continuation_e2e(request, tmp_path, case_name):
+    selected = []
+    for name in ["--e2e-model", "--e2e-testcase"]:
+        selected.extend(
+            x.strip() for raw in (request.config.getoption(name) or []) for x in str(raw).split(",")
+        )
+    selection_file = request.config.getoption("--e2e-models-file")
+    if selection_file:
+        selected.extend(Path(selection_file).read_text().splitlines())
+    if not set(selected) & {"minimax_m3", MANIFEST["name"], case_name}:
+        pytest.skip("MiniMax full checkpoint E2E requires an explicit selection")
+    checkpoint, bundle = request.getfixturevalue("checkpoint_bundle")
+    binary = required("TRTMC_BINARY")
+    runtime = required("TRTMC_RUNTIME_ROOT")
+    native = required("TRTMC_NATIVE_BUILD_DIR")
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    assert case["max_new_tokens"] == 1
+    max_new_tokens = case["max_new_tokens"]
     tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
     texts = [
         case["prompt"],
@@ -179,9 +183,22 @@ def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_na
     assert int(actual.argmax()) == int(expected.argmax())
     eos = json.loads((checkpoint / "generation_config.json").read_text())["eos_token_id"]
     eos = eos if isinstance(eos, list) else [eos]
-    generated = [] if int(expected.argmax()) in eos else [int(expected.argmax())]
+    generated = []
+    for step in range(max_new_tokens):
+        if step:
+            print(f"reference decode step {step + 1}/{max_new_tokens}", flush=True)
+            expected, _ = reference.logits(ids + generated)
+            assert np.isfinite(expected).all()
+            np.save(tmp_path / f"reference-logits-step-{step}.npy", expected)
+        next_token = int(expected.argmax())
+        if next_token in eos:
+            break
+        generated.append(next_token)
+    assert len(generated) == max_new_tokens, "Reference stopped before exercising every decode step"
     text = tokenizer.decode(generated, skip_special_tokens=True)
     evidence.update(token_ids=generated, text=text)
+    config = [] if case.get("use_default_config") else [str(max_new_tokens)]
+    cli_config = ["--set", f"max_new_tokens={max_new_tokens}"] if config else []
     cli = command(
         [
             binary,
@@ -193,14 +210,13 @@ def test_full_checkpoint_native_continuation_e2e(pytestconfig, tmp_path, case_na
             MANIFEST["task"],
             "--prompt",
             case["prompt"],
-            "--set",
-            f"max_new_tokens={case['max_new_tokens']}",
+            *cli_config,
         ]
     )[0]
     assert cli["token_ids"] == generated and cli["text"] == text, cli
     for language in ["c", "cpp"]:
         results = command(
-            [native / f"test_minimax_m3_sdk_{language}", bundle, runtime, case["prompt"]]
+            [native / f"test_minimax_m3_sdk_{language}", bundle, runtime, case["prompt"], *config]
         )
         assert len(results) == (2 if language == "cpp" else 1)
         for result in results:

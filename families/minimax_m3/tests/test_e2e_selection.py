@@ -13,15 +13,12 @@ class CheckpointRequested(Exception):
     pass
 
 
-@pytest.fixture
-def checkpoint_boundary(monkeypatch):
-    monkeypatch.setenv("TRTMC_MINIMAX_M3_MODEL_DIR", "/not-needed-for-selection")
-
-    def required(name):
-        assert name == "TRTMC_MINIMAX_M3_MODEL_DIR"
+def request_for(config):
+    def getfixturevalue(name):
+        assert name == "checkpoint_bundle"
         raise CheckpointRequested
 
-    monkeypatch.setattr(owning, "required", required)
+    return SimpleNamespace(config=config, getfixturevalue=getfixturevalue)
 
 
 @pytest.mark.parametrize(
@@ -34,15 +31,15 @@ def checkpoint_boundary(monkeypatch):
         ("--e2e-testcase", ["unrelated", owning.MANIFEST["testcases"][0]["name"]]),
     ],
 )
-def test_explicit_selection_reaches_checkpoint(checkpoint_boundary, tmp_path, option, values):
+def test_explicit_selection_reaches_checkpoint(tmp_path, option, values):
     config = SimpleNamespace(getoption=lambda name: values if name == option else None)
     with pytest.raises(CheckpointRequested):
         owning.test_full_checkpoint_native_continuation_e2e(
-            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+            request_for(config), tmp_path, owning.MANIFEST["testcases"][0]["name"]
         )
 
 
-def test_testcase_selection_file_reaches_checkpoint(checkpoint_boundary, tmp_path):
+def test_testcase_selection_file_reaches_checkpoint(tmp_path):
     selection = tmp_path / "selection.txt"
     selection.write_text(owning.MANIFEST["testcases"][0]["name"] + "\n")
     config = SimpleNamespace(
@@ -50,16 +47,22 @@ def test_testcase_selection_file_reaches_checkpoint(checkpoint_boundary, tmp_pat
     )
     with pytest.raises(CheckpointRequested):
         owning.test_full_checkpoint_native_continuation_e2e(
-            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+            request_for(config), tmp_path, owning.MANIFEST["testcases"][0]["name"]
         )
 
 
 @pytest.mark.parametrize(
-    "options", [{}, {"--e2e-model": ["unrelated"]}, {"--e2e-testcase": ["unrelated"]}]
+    "options",
+    [
+        {},
+        {"--e2e-model": ["unrelated"]},
+        {"--e2e-testcase": ["unrelated"]},
+        {"--e2e-testcase": [owning.MANIFEST["testcases"][1]["name"]]},
+    ],
 )
-def test_unselected_case_skips_before_checkpoint(checkpoint_boundary, tmp_path, options):
+def test_unselected_case_skips_before_checkpoint(tmp_path, options):
     config = SimpleNamespace(getoption=options.get)
     with pytest.raises(pytest.skip.Exception):
         owning.test_full_checkpoint_native_continuation_e2e(
-            config, tmp_path, owning.MANIFEST["testcases"][0]["name"]
+            request_for(config), tmp_path, owning.MANIFEST["testcases"][0]["name"]
         )
