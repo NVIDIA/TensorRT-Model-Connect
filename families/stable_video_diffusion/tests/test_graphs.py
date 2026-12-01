@@ -142,8 +142,7 @@ def test_temporal_vae_decoder_graph(precision, tolerance):
     assert _relative_error(actual, expected) <= tolerance
 
 
-@pytest.mark.parametrize(("precision", "tolerance"), [("fp32", 5e-5), ("fp16", 2e-2)])
-def test_spatio_temporal_unet_graph(precision, tolerance):
+def _tiny_unet():
     model = diffusers.UNetSpatioTemporalConditionModel(
         sample_size=16, in_channels=8, out_channels=4,
         down_block_types=("CrossAttnDownBlockSpatioTemporal",) * 3 + ("DownBlockSpatioTemporal",),
@@ -157,6 +156,12 @@ def test_spatio_temporal_unet_graph(precision, tolerance):
            "up_block_types": list(model.config.up_block_types), "layers_per_block": 2,
            "num_attention_heads": [1, 2, 2, 4], "cross_attention_dim": 24,
            "addition_time_embed_dim": 16, "added_time_ids": 3, "num_frames": FRAMES}
+    return model, cfg
+
+
+@pytest.mark.parametrize(("precision", "tolerance"), [("fp32", 5e-5), ("fp16", 2e-2)])
+def test_spatio_temporal_unet_graph(precision, tolerance):
+    model, cfg = _tiny_unet()
     work = trt.float16 if precision == "fp16" else trt.float32
     weights = _weights(model)
     plan = _compile(lambda network: unet_builder.build_unet(network, weights, cfg, FRAMES, 16, 24,
@@ -326,13 +331,18 @@ def test_fp16_unet_attention_sums_in_fp32():
     assert _relative_error(actual.cpu(), expected) <= 1e-3
 
 
-@pytest.mark.parametrize("component", ["image_encoder", "vae_decoder"])
-def test_fp16_networks_keep_clip_and_vae_attention_explicit(component):
-    """FP16 networks compute the CLIP and VAE attention with explicit FP32 matrix multiplies
-    around an FP32 softmax (graph.fp32_attention), not with an attention layer, whose FP16
-    decomposition TensorRT may pick even for FP32 operands (the VAE attention test above). At
-    the CLIP's head width TensorRT 11.4 picks a fused kernel that accumulates in FP32, so only
-    the network shows the difference there."""
+_ATTENTION = {trt.LayerType.ATTENTION_INPUT, trt.LayerType.ATTENTION_OUTPUT}
+# The layers that sum or reduce. A layer of a strongly typed network computes in its inputs'
+# dtype; for FP16 inputs TensorRT may pick tactics that accumulate in FP16.
+_SUMMING = {trt.LayerType.MATRIX_MULTIPLY, trt.LayerType.CONVOLUTION,
+            trt.LayerType.DECONVOLUTION, trt.LayerType.REDUCE, trt.LayerType.NORMALIZATION,
+            trt.LayerType.SOFTMAX}
+
+
+def _component_layers(component: str, work) -> list[tuple]:
+    """(type, name, input dtypes) of each layer of a small component's strongly typed network."""
+    builder = trt.Builder(trt.Logger(trt.Logger.WARNING))
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     if component == "image_encoder":
         config = transformers.CLIPVisionConfig(
             hidden_size=64, intermediate_size=128, num_hidden_layers=1, num_attention_heads=4,
@@ -340,28 +350,49 @@ def test_fp16_networks_keep_clip_and_vae_attention_explicit(component):
         weights = _weights(_randomize(transformers.CLIPVisionModelWithProjection(config), 1))
         cfg = {"image_size": 56, "patch_size": 14, "hidden_size": 64, "num_hidden_layers": 1,
                "num_attention_heads": 4, "projection_dim": 48, "layer_norm_eps": 1e-5}
-
-        def populate(network, work):
-            clip_builder.build_image_encoder(network, weights, cfg, work)
-    else:
-        weights = _weights(_tiny_vae())
+        clip_builder.build_image_encoder(network, weights, cfg, work)
+    elif component == "vae_decoder":
         cfg = {"in_channels": 3, "block_out_channels": [32, 64, 64], "layers_per_block": 2,
                "latent_channels": 4}
+        vae_builder.build_decoder(network, _weights(_tiny_vae()), cfg, FRAMES, 8, 12, work)
+    else:
+        model, cfg = _tiny_unet()
+        unet_builder.build_unet(network, _weights(model), cfg, FRAMES, 16, 24, work)
+    layers = []
+    for index in range(network.num_layers):
+        layer = network.get_layer(index)
+        inputs = [layer.get_input(slot) for slot in range(layer.num_inputs)]
+        dtypes = [tensor.dtype for tensor in inputs if tensor is not None]
+        layers.append((layer.type, layer.name, dtypes))
+    return layers
 
-        def populate(network, work):
-            vae_builder.build_decoder(network, weights, cfg, FRAMES, 8, 12, work)
 
-    logger = trt.Logger(trt.Logger.WARNING)
-    builder = trt.Builder(logger)
-    attention = {trt.LayerType.ATTENTION_INPUT, trt.LayerType.ATTENTION_OUTPUT}
-    found = {}
-    for work in (trt.float16, trt.float32):
-        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-        populate(network, work)
-        found[work] = sum(network.get_layer(index).type in attention
-                          for index in range(network.num_layers))
+@pytest.mark.parametrize("component", ["image_encoder", "vae_decoder"])
+def test_fp16_networks_keep_clip_and_vae_attention_explicit(component):
+    """FP16 networks compute the CLIP and VAE attention with explicit FP32 matrix multiplies
+    around an FP32 softmax (graph.fp32_attention), not with an attention layer, whose FP16
+    decomposition TensorRT may pick even for FP32 operands (the VAE attention test above). At
+    the CLIP's head width TensorRT 11.4 picks a fused kernel that accumulates in FP32, so only
+    the network shows the difference there."""
+    found = {work: sum(kind in _ATTENTION for kind, _, _ in _component_layers(component, work))
+             for work in (trt.float16, trt.float32)}
     assert found[trt.float16] == 0
     assert found[trt.float32] > 0  # FP32 networks keep the attention layer, computed in FP32
+
+
+@pytest.mark.parametrize("component", ["image_encoder", "vae_decoder", "unet"])
+def test_fp16_networks_accumulate_in_fp32(component):
+    """Every layer of an FP16 network that sums or reduces takes FP32 inputs (graph.py), so it
+    accumulates in FP32. Only the UNet's attention layers take FP16 operands: TensorRT's fused
+    attention kernel sums in FP32 (test_fp16_unet_attention_sums_in_fp32). The end-to-end FP16
+    checks do not separate FP16 accumulation from build-to-build variation on every GPU
+    (tests/test_e2e.py), so this test guards it."""
+    layers = _component_layers(component, trt.float16)
+    kinds = {kind for kind, _, _ in layers}
+    assert {trt.LayerType.MATRIX_MULTIPLY, trt.LayerType.CONVOLUTION} <= kinds
+    fp16 = [f"{name} ({kind.name})" for kind, name, dtypes in layers
+            if kind in _SUMMING and any(dtype != trt.float32 for dtype in dtypes)]
+    assert not fp16, fp16
 
 
 def test_frame_position_table_matches_diffusers_timesteps():
