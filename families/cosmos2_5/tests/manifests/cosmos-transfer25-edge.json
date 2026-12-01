@@ -3,6 +3,7 @@
   "family": "cosmos2_5",
   "task": "video_text_to_video_edit",
   "precision": "bf16",
+  "tensor_parallel_size": 1,
   "hf_id": "nvidia/Cosmos-Transfer2.5-2B",
   "hf_revision": "e81bab26e9b495d1778504f460519e2689306a0b",
   "hf_dependencies": [
