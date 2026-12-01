@@ -44,6 +44,12 @@ def vae_statistics(config_path: Path) -> tuple[list[float], list[float]]:
     return mean, std
 
 
+def default_negative_prompt() -> str:
+    from diffusers.pipelines.cosmos.pipeline_cosmos2_5_transfer import DEFAULT_NEGATIVE_PROMPT
+
+    return DEFAULT_NEGATIVE_PROMPT
+
+
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Write the plans, tokenizer and fixed video geometry consumed by the native family."""
     if request.task != "video_text_to_video_edit":
@@ -90,6 +96,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         "width": width,
         "latents_mean": mean,
         "latents_std": std,
+        "negative_prompt": default_negative_prompt(),
     }
     fp32_compute = (height, width) != (model_height, model_width)
     if fp32_compute:

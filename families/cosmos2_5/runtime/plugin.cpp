@@ -150,7 +150,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.kv_cache_size_bytes != 0) {
         throw std::invalid_argument("cosmos2_5 does not support --kv-cache-size");
     }
-    const auto geometry = geometry_from(require_json(context.reader, "runtime.json"));
+    const auto config = require_json(context.reader, "runtime.json");
+    const auto geometry = geometry_from(config);
+    auto negative = config.value("negative_prompt", std::string{});
     if (geometry.frames > 9) {
         require_section(context.reader, "vae_encode_first.plan");
         require_section(context.reader, "vae_decode_first.plan");
@@ -164,5 +166,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         return tokenizer->encode_prompt(text);
     };
     return new Pipeline(geometry, std::move(load), std::move(encode), canny_video,
-                        std::move(guardrails));
+                        std::move(guardrails), std::move(negative));
 }

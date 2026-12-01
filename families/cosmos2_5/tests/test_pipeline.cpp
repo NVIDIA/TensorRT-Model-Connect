@@ -51,7 +51,15 @@ int main() {
         throw std::logic_error("The C++ Task accepted a missing safety checker");
     }
 
-    Pipeline pipeline(geometry, loader, tokens, edges, std::make_unique<RejectPrompt>());
+    Pipeline pipeline(geometry, loader, tokens, edges, std::make_unique<RejectPrompt>(),
+                      "Reference negative conditioning");
+    const auto bindings = pipeline.task_bindings();
+    const auto* negative =
+        trtmc::internal::find_config_field(bindings.at(0).fields, "negative_prompt");
+    if (!negative || !negative->default_value ||
+        std::get<std::string_view>(*negative->default_value) != "Reference negative conditioning") {
+        throw std::logic_error("The native task must expose the bundle default negative prompt");
+    }
     std::array<trtmc::internal::ImageView, 5> source;
     try {
         pipeline.run({{{source.data(), source.size()}, {}}, "test prompt"}, {});

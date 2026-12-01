@@ -40,7 +40,6 @@ const std::array kFields{
     ConfigField{"negative_prompt", ConfigKind::String, std::string_view{},
                 "Negative conditioning."},
 };
-const Span<const ConfigField> kFieldView{kFields.data(), kFields.size()};
 
 std::int64_t elements(const Shape& shape) {
     std::int64_t elements = 1;
@@ -292,9 +291,11 @@ ImageResult decode(const ModuleLoader& load, const Geometry& geometry, std::vect
 } // namespace
 
 Pipeline::Pipeline(Geometry geometry, ModuleLoader load, Tokenize tokens, EdgeVideo edges,
-                   std::unique_ptr<Guardrails> guardrails)
+                   std::unique_ptr<Guardrails> guardrails, std::string default_negative_prompt)
     : geometry_(geometry), load_(std::move(load)), tokens_(std::move(tokens)),
-      edges_(std::move(edges)), guardrails_(std::move(guardrails)) {
+      edges_(std::move(edges)), guardrails_(std::move(guardrails)),
+      default_negative_prompt_(std::move(default_negative_prompt)), fields_(kFields) {
+    fields_.back().default_value = std::string_view(default_negative_prompt_);
     validate_geometry(geometry_);
     if (!load_ || !tokens_ || !edges_ || !guardrails_) {
         throw std::invalid_argument(
@@ -303,7 +304,8 @@ Pipeline::Pipeline(Geometry geometry, ModuleLoader load, Tokenize tokens, EdgeVi
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
-    return {internal::bind<internal::IVideoTextToVideoEdit>(*this, kFieldView)};
+    return {
+        internal::bind<internal::IVideoTextToVideoEdit>(*this, {fields_.data(), fields_.size()})};
 }
 
 std::unique_ptr<ITrtModule> Pipeline::load(const char* section) {
@@ -319,10 +321,11 @@ internal::VideoResult Pipeline::run(const internal::VideoTextToVideoEditRequest&
                                     internal::ConfigView config) {
     std::lock_guard guard(mutex_);
     const auto start = Clock::now();
-    internal::validate_config(kFieldView, config);
-    const auto seed = *internal::config_get<std::int64_t>(config, kFieldView, "seed");
-    const auto steps = *internal::config_get<std::int64_t>(config, kFieldView, "num_steps");
-    const auto guidance = *internal::config_get<double>(config, kFieldView, "guidance_scale");
+    const Span<const ConfigField> fields{fields_.data(), fields_.size()};
+    internal::validate_config(fields, config);
+    const auto seed = *internal::config_get<std::int64_t>(config, fields, "seed");
+    const auto steps = *internal::config_get<std::int64_t>(config, fields, "num_steps");
+    const auto guidance = *internal::config_get<double>(config, fields, "guidance_scale");
     if (seed < 0 || seed > std::numeric_limits<std::uint32_t>::max() || steps < 1 || steps > 1000 ||
         !std::isfinite(guidance) || guidance < 0.0 ||
         guidance > std::numeric_limits<float>::max()) {
@@ -345,7 +348,7 @@ internal::VideoResult Pipeline::run(const internal::VideoTextToVideoEditRequest&
     }
     guardrails_->check_prompt(request.prompt);
     const auto negative =
-        *internal::config_get<std::string_view>(config, kFieldView, "negative_prompt");
+        *internal::config_get<std::string_view>(config, fields, "negative_prompt");
     if (guidance > 1.0 && !negative.empty()) {
         guardrails_->check_prompt(negative);
     }

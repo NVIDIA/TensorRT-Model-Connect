@@ -34,3 +34,5 @@ The native entry point is `trtmc::VideoTextToVideoEdit` in
 `<trtmc/video.hpp>`. Pass RGB frames matching the fixed bundle geometry.
 The settings include the seed, denoising step count, guidance scale, and
 optional negative prompt.
+
+The qualification video is the robot clip linked in the [NVIDIA NIM quickstart](https://docs.nvidia.com/nim/cosmos/3.0.0/quickstart-guide.html). Both cases pin that public asset.

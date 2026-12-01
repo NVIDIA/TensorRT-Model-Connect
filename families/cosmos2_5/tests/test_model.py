@@ -79,6 +79,7 @@ def test_build_wires_plans_and_vae_statistics(tmp_path, monkeypatch, frames, lat
     monkeypatch.setattr(model, "build_face_detector", lambda *args, **kwargs: b"face guard")
     edge = tmp_path / "edge.safetensors"
     monkeypatch.setattr(model, "resolve_edge_controlnet", lambda: edge)
+    monkeypatch.setattr(model, "default_negative_prompt", lambda: "Reference negative conditioning")
 
     model_grid = (88, 120) if frames == 9 else (32, 56)
 
@@ -124,6 +125,7 @@ def test_build_wires_plans_and_vae_statistics(tmp_path, monkeypatch, frames, lat
         "width": 448,
         "latents_mean": [0.25] * 16,
         "latents_std": [1.5] * 16,
+        "negative_prompt": "Reference negative conditioning",
     }
     if frames == 9:
         geometry.update(model_height=704, model_width=960, fp32_compute=True)

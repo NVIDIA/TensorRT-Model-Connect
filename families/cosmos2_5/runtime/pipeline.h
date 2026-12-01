@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -47,7 +48,7 @@ using EdgeVideo = std::function<std::vector<float>(internal::VideoView, const Ge
 class Pipeline final : public internal::IModel, public internal::IVideoTextToVideoEdit {
   public:
     Pipeline(Geometry geometry, ModuleLoader load, Tokenize tokens, EdgeVideo edges,
-             std::unique_ptr<Guardrails> guardrails);
+             std::unique_ptr<Guardrails> guardrails, std::string default_negative_prompt = {});
 
     const char* task() const noexcept override {
         return internal::IVideoTextToVideoEdit::kTask.data();
@@ -64,6 +65,8 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToVid
     Tokenize tokens_;
     EdgeVideo edges_;
     std::unique_ptr<Guardrails> guardrails_;
+    std::string default_negative_prompt_;
+    std::array<internal::ConfigField, 4> fields_;
     std::mutex mutex_;
 };
 
