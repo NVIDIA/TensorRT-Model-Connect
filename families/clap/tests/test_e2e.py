@@ -194,8 +194,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     tokenizer = AutoTokenizer.from_pretrained(directory)
     native_build = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
     assert native_build, "CLAP E2E requires TRTMC_NATIVE_BUILD_DIR for its tokenizer consumer"
+    subprocess.run(
+        ["cmake", "--build", native_build, "--parallel", "2", "--target", "test_clap_tokenizer"],
+        check=True,
+        timeout=600,
+    )
     tokenizer_binary = Path(native_build) / "test_clap_tokenizer"
-    assert tokenizer_binary.is_file(), "build the test_clap_tokenizer native target first"
+    assert tokenizer_binary.is_file(), "native tokenizer consumer was not built"
     tokenizer_json = tmp_path / "tokenizer.json"
     tokenizer_json.write_text(tokenizer.backend_tokenizer.to_str())
     for text in [
