@@ -13,11 +13,18 @@ from .test_e2e import _index_cases
 
 
 @pytest.mark.parametrize(
-    "selector",
-    ["cosmos-transfer25-missing", "cosmos-transfer25-edge-robot,cosmos-transfer25-missing"],
+    ("selector", "model_args"),
+    [
+        ("cosmos-transfer25-missing", ()),
+        ("cosmos-transfer25-edge-robot,cosmos-transfer25-missing", ()),
+        (
+            "cosmos-transfer25-edge-robot,cosmos-transfer25-missing",
+            ("--e2e-model", "cosmos2_5"),
+        ),
+    ],
 )
-def test_unknown_e2e_case_fails_collection(selector):
-    result = _collect_e2e("--e2e-testcase", selector)
+def test_unknown_e2e_case_fails_collection(selector, model_args):
+    result = _collect_e2e("--e2e-testcase", selector, *model_args)
 
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
     assert "names no E2E case of this session: cosmos-transfer25-missing" in result.stderr

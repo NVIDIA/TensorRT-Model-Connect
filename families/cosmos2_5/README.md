@@ -8,7 +8,8 @@ request's frame count, dimensions, and available timestamps.
 
 ## Build a bundle
 
-Install this family's build dependencies from `requirements.txt`. Use the
+The native runtime requires ICU and OpenCV core and imgproc development
+packages. Install the Python build dependencies from `requirements.txt`. Use the
 `diffusers/general` model revision and pre-stage the matching Edge ControlNet
 and guardrail snapshots from the family test manifest in the Hugging Face
 cache. These auxiliary files are resolved from the local cache during the

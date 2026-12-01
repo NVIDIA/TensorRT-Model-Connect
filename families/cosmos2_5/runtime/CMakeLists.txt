@@ -1,10 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-find_package(ICU REQUIRED COMPONENTS uc i18n)
-find_path(TRTMC_COSMOS_TRANSFER_OPENCV_INCLUDE opencv2/imgproc.hpp PATH_SUFFIXES opencv4 REQUIRED)
-find_library(TRTMC_COSMOS_TRANSFER_OPENCV_CORE NAMES opencv_core REQUIRED)
-find_library(TRTMC_COSMOS_TRANSFER_OPENCV_IMGPROC NAMES opencv_imgproc REQUIRED)
+find_package(ICU COMPONENTS uc i18n QUIET)
+find_path(TRTMC_COSMOS_TRANSFER_OPENCV_INCLUDE opencv2/imgproc.hpp PATH_SUFFIXES opencv4)
+find_library(TRTMC_COSMOS_TRANSFER_OPENCV_CORE NAMES opencv_core)
+find_library(TRTMC_COSMOS_TRANSFER_OPENCV_IMGPROC NAMES opencv_imgproc)
+if(NOT ICU_FOUND OR NOT TRTMC_COSMOS_TRANSFER_OPENCV_INCLUDE OR
+   NOT TRTMC_COSMOS_TRANSFER_OPENCV_CORE OR NOT TRTMC_COSMOS_TRANSFER_OPENCV_IMGPROC)
+  set(_cosmos_dependencies "Cosmos Transfer2.5 requires ICU and OpenCV core/imgproc development packages")
+  if(NOT "*" IN_LIST TRTMC_BUILD_FAMILIES)
+    message(FATAL_ERROR "${_cosmos_dependencies}")
+  endif()
+  message(STATUS "Skipping cosmos2_5: ${_cosmos_dependencies}")
+  add_custom_target(trtmc_model_cosmos2_5
+    COMMAND ${CMAKE_COMMAND} -E echo "${_cosmos_dependencies}"
+    COMMAND ${CMAKE_COMMAND} -E false
+    VERBATIM)
+  return()
+endif()
 
 add_library(trtmc_model_cosmos2_5 SHARED
   blocklist.cpp

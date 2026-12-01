@@ -17,11 +17,11 @@ def pytest_collection_modifyitems(config, items):
         if (name := part.strip())
     }
     own_test = Path(__file__).with_name("test_e2e.py")
-    model_filtered = config.getoption("--e2e-model") or config.getoption("--e2e-models-file")
-    if not requested or model_filtered or not any(item.path == own_test for item in items):
+    if not requested or not any(item.path == own_test for item in items):
         return
 
     collected = set()
+    own_selected = False
     for item in items:
         if not re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or ""):
             continue
@@ -34,9 +34,15 @@ def pytest_collection_modifyitems(config, items):
         case = spec.params.get("case_name")
         if isinstance(case, str):
             collected.add(case)
+            own_selected |= item.path == own_test
         elif item.path != own_test:
             collected.add(spec.id)
 
+    # A selector for another model leaves only a placeholder in this family.
+    if not own_selected and (
+        config.getoption("--e2e-model") or config.getoption("--e2e-models-file")
+    ):
+        return
     missing = sorted(requested - collected)
     if missing:
         raise pytest.UsageError(
