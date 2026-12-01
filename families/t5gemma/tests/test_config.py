@@ -115,3 +115,10 @@ def test_cross_attention_width_requires_an_integer(module_config):
     raw["decoder"]["cross_attention_hidden_size"] = float(module_config["hidden_size"])
     with pytest.raises(ValueError, match="cross_attention_hidden_size"):
         parse_config(raw, {"bos_token_id": 2, "eos_token_id": 1}, 32)
+
+
+def test_eos_ids_are_deduplicated_in_checkpoint_order(module_config):
+    cfg = parse_config(
+        config_for(module_config), {"bos_token_id": 2, "eos_token_id": [7, 1, 7] * 129}, 32
+    )
+    assert cfg.eos == (7, 1)

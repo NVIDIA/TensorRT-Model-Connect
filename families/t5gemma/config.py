@@ -140,12 +140,13 @@ def parse_config(config, generation, sequence_length):
         eos = [eos]
     if not eos:
         raise ValueError("eos_token_id requires at least one vocabulary ID")
+    eos_ids = tuple(dict.fromkeys(_token(value, vocab, "eos_token_id") for value in eos))
     return Config(
         encoder=encoder,
         decoder=decoder,
         sequence_length=sequence_length,
         decoder_start=_token(start, vocab, "decoder_start_token_id"),
-        eos=tuple(_token(value, vocab, "eos_token_id") for value in eos),
+        eos=eos_ids,
         pad=_token(
             generation.get("pad_token_id", config.get("pad_token_id")), vocab, "pad_token_id"
         ),

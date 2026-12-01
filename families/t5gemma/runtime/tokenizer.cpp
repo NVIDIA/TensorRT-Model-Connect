@@ -94,9 +94,12 @@ void validate_format(const Json& root) {
 }
 
 std::int32_t vocabulary_id(const Json& value, std::int32_t vocab_size) {
-    if (!value.is_number_unsigned() || value >= vocab_size)
+    if (!value.is_number_unsigned())
         throw std::invalid_argument("Invalid T5Gemma vocabulary ID");
-    return value.get<std::int32_t>();
+    const auto id = value.get<std::uint64_t>();
+    if (id >= static_cast<std::uint64_t>(vocab_size))
+        throw std::invalid_argument("Invalid T5Gemma vocabulary ID");
+    return static_cast<std::int32_t>(id);
 }
 
 std::unordered_map<std::string, std::int32_t> parse_vocabulary(const Json& raw,
@@ -161,7 +164,10 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
             throw std::invalid_argument("Incomplete T5Gemma byte-fallback vocabulary");
         byte_ids_[byte] = literal->second;
     }
-    for (const auto& token : root.at("added_tokens")) {
+    const auto& added_tokens = root.at("added_tokens");
+    if (!added_tokens.is_array())
+        throw std::invalid_argument("T5Gemma added_tokens must be an array");
+    for (const auto& token : added_tokens) {
         if (token.at("single_word") != false || token.at("lstrip") != false ||
             token.at("rstrip") != false || token.at("normalized") != false)
             throw std::invalid_argument("Unsupported T5Gemma added token flags");
@@ -169,15 +175,20 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
         const auto id = vocab_.at(value);
         if (vocabulary_id(token.at("id"), vocab_size) != id)
             throw std::invalid_argument("T5Gemma tokenizer added token ID does not match");
-        special_[static_cast<std::size_t>(id)] = token.at("special").get<bool>();
+        const auto index = static_cast<std::size_t>(id);
+        const bool special = token.at("special").get<bool>();
+        special_[index] = special_[index] || special;
         added_[static_cast<unsigned char>(value.front())].push_back(std::move(value));
     }
     for (auto& bucket : added_) {
         std::sort(bucket.begin(), bucket.end(),
                   [](const auto& a, const auto& b) { return a.size() > b.size(); });
     }
-    merges_.reserve(model.at("merges").size());
-    for (const auto& pair : model.at("merges")) {
+    const auto& merges = model.at("merges");
+    if (!merges.is_array())
+        throw std::invalid_argument("T5Gemma merges must be an array");
+    merges_.reserve(merges.size());
+    for (const auto& pair : merges) {
         if (!pair.is_array() || pair.size() != 2)
             throw std::invalid_argument("T5Gemma BPE merges must be token pairs");
         const auto left = pair.at(0).get<std::string>();

@@ -78,7 +78,7 @@ def test_bad_vocabulary_is_rejected_before_engine_build(token_json, tmp_path, ba
 
 
 @pytest.mark.trt
-@pytest.mark.parametrize("bad_id", [0.0, 2**32])
+@pytest.mark.parametrize("bad_id", [0.0, 2**32, 2**63])
 def test_native_tokenizer_rejects_malformed_ids(token_json, tmp_path, bad_id):
     path = tmp_path / "tokenizer.json"
     vocab = token_json["model"]["vocab"]
@@ -90,7 +90,7 @@ def test_native_tokenizer_rejects_malformed_ids(token_json, tmp_path, bad_id):
         [str(binary), str(path), str(len(vocab))],
         input='["a"]',
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=20,
     )
 
@@ -141,9 +141,53 @@ def test_native_rejects_invalid_added_ids_and_merges(token_json, tmp_path, inval
         [str(binary), str(path), str(len(token_json["model"]["vocab"]))],
         input='["a"]',
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=20,
     )
 
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def _run_tokenizer_profile(token_json, tmp_path, inputs):
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(token_json), encoding="utf-8")
+    binary = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve() / "test_t5gemma_tokenizer"
+    return subprocess.run(
+        [str(binary), str(path), str(len(token_json["model"]["vocab"]))],
+        input=json.dumps(inputs),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+
+
+@pytest.mark.trt
+@pytest.mark.parametrize("field", ["added_tokens", "merges"])
+def test_native_tokenizer_requires_rule_arrays(token_json, tmp_path, field):
+    target = token_json if field == "added_tokens" else token_json["model"]
+    target[field] = None
+    result = _run_tokenizer_profile(token_json, tmp_path, ["a"])
+    assert result.returncode != 0
+    assert field in result.stderr
+
+
+@pytest.mark.trt
+def test_repeated_added_token_keeps_special_filtering(token_json, tmp_path):
+    from tokenizers import Tokenizer
+
+    token = {
+        "id": 0,
+        "content": "a",
+        "single_word": False,
+        "lstrip": False,
+        "rstrip": False,
+        "normalized": False,
+        "special": True,
+    }
+    token_json["added_tokens"] = [token, {**token, "special": False}]
+    result = _run_tokenizer_profile(token_json, tmp_path, [[0]])
+    assert result.returncode == 0, result.stderr
+    reference = Tokenizer.from_str(json.dumps(token_json))
+    assert reference.decode([0]) == ""
+    assert json.loads(result.stdout) == [{"ids": [0], "text": reference.decode([0])}]

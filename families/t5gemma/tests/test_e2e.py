@@ -98,8 +98,8 @@ def _source(case):
     return path, path.read_bytes().decode("utf-8")
 
 
-def _run_cli(binary, runtime, bundle, source, count):
-    result = subprocess.run(
+def _invoke_cli(binary, runtime, bundle, source, count, *, top_k):
+    return subprocess.run(
         [
             str(binary),
             "run",
@@ -111,12 +111,16 @@ def _run_cli(binary, runtime, bundle, source, count):
             "--max-new-tokens",
             str(count),
             "--top-k",
-            "1",
+            str(top_k),
         ],
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=300,
     )
+
+
+def _run_cli(binary, runtime, bundle, source, count):
+    result = _invoke_cli(binary, runtime, bundle, source, count, top_k=1)
     assert result.returncode == 0, result.stderr[-4000:]
     outputs = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     assert len(outputs) == 1, result.stdout[-4000:]
@@ -230,6 +234,10 @@ def test_t5gemma_e2e(case_name, request, tmp_path):
             "precision": MANIFEST["precision"],
         },
     )
+    if case_name == "t5gemma-2b-translate":
+        invalid = _invoke_cli(binary, runtime, bundle, source, 1, top_k=0)
+        assert invalid.returncode != 0
+        assert "T5Gemma supports greedy generation only" in invalid.stderr
     with evidence_stage("native"):
         native = _run_cli(binary, runtime, bundle, source, case["max_new_tokens"])
     with evidence_stage("reference"):

@@ -13,7 +13,7 @@ from families.t5gemma.config import parse_config
 _SLOTS = 8
 _WINDOW = 3
 _SOURCE = [4, 8, 40, 7, 2, 12, 19]
-_TARGET = [2, 7, 9, 12, 32]
+_TARGET = [2, 7, 9, 12, 32, 15, 20, 44]
 
 
 class _TensorSource:
@@ -106,8 +106,8 @@ class _Engine:
         return outputs
 
 
-def _encoder_outputs(torch, model, engine):
-    ids = torch.tensor([_SOURCE], device="cuda")
+def _encoder_outputs(torch, model, engine, source=_SOURCE):
+    ids = torch.tensor([source], device="cuda")
     mask = torch.ones_like(ids)
     encoded = model.get_encoder()(ids, attention_mask=mask)
     expected = {}
@@ -118,8 +118,10 @@ def _encoder_outputs(torch, model, engine):
     result = engine(
         torch,
         {
-            "input_ids": torch.tensor(_SOURCE + [0], device="cuda", dtype=torch.int32),
-            "source_length": torch.tensor([len(_SOURCE)], device="cuda", dtype=torch.int32),
+            "input_ids": torch.tensor(
+                source + [0] * (_SLOTS - len(source)), device="cuda", dtype=torch.int32
+            ),
+            "source_length": torch.tensor([len(source)], device="cuda", dtype=torch.int32),
         },
     )
     return encoded, mask, expected, result
@@ -189,6 +191,9 @@ def test_sliding_attention_matches_transformers_at_window_edges(fp32_torch):
         encoded, mask, expected, cross = _encoder_outputs(torch, model, encoder)
         for key, value in expected.items():
             torch.testing.assert_close(cross[key][: len(_SOURCE)], value, **comparisons)
+        _, _, full_expected, full_cross = _encoder_outputs(torch, model, encoder, _SOURCE + [23])
+        for key, value in full_expected.items():
+            torch.testing.assert_close(full_cross[key], value, **comparisons)
         actual, reference = _decoder_logits(
             torch, model, _Engine(_decoder, cfg, weights), cfg, encoded, mask, cross
         )

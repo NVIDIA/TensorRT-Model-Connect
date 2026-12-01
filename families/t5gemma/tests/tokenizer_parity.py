@@ -26,7 +26,7 @@ def check_tokenizer(binary, path, source_texts):
         [str(binary), str(path), str(token.get_vocab_size())],
         input=json.dumps(examples),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=90,
     )
     assert result.returncode == 0, result.stderr

@@ -27,7 +27,7 @@ namespace {
 constexpr internal::ConfigField kConfig[] = {
     {"max_new_tokens", internal::ConfigKind::I64, std::nullopt, "Generation token cap"},
     {"temperature", internal::ConfigKind::F64, 1.0, "Greedy decoding requires temperature=1"},
-    {"top_k", internal::ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires top_k=1 or 0"},
+    {"top_k", internal::ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires top_k=1"},
 };
 
 using Conditional = internal::IConditionalTextGeneration;
@@ -171,7 +171,7 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
             throw internal::ConfigError("T5Gemma output length exceeds decoder capacity");
         const auto top_k = internal::config_get<std::int64_t>(config, kConfig, "top_k").value();
         const auto temp = internal::config_get<double>(config, kConfig, "temperature").value();
-        if ((top_k != 0 && top_k != 1) || temp != 1.0)
+        if (top_k != 1 || temp != 1.0)
             throw internal::ConfigError("T5Gemma supports greedy generation only");
         auto ids = source_tokens(request.source, tokenizer_, cfg_);
         if (limit == 0)
