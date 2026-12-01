@@ -164,10 +164,18 @@ void validate(const OwlViTPreprocessConfig& config) {
 
 } // namespace
 
+void validate_owlvit_source_image_size(std::int64_t height, std::int64_t width) {
+    if (height <= 0 || width <= 0)
+        throw std::invalid_argument("owlvit source dimensions must be positive");
+    if (height > 8192 || width > 8192)
+        throw std::invalid_argument("owlvit source image exceeds the 8192-pixel side limit");
+    if (height * width > 16777216)
+        throw std::invalid_argument("owlvit source image exceeds the 16777216-pixel limit");
+}
+
 OwlViTResizeShape compute_owlvit_resize_shape(std::int32_t image_height, std::int32_t image_width,
                                               const OwlViTPreprocessConfig& config) {
-    if (image_height <= 0 || image_width <= 0)
-        throw std::invalid_argument("owlvit source dimensions must be positive");
+    validate_owlvit_source_image_size(image_height, image_width);
     validate(config);
     if (config.input_image_h != config.input_image_w)
         throw std::invalid_argument("owlvit crops to a square, so both sides must match");
@@ -182,6 +190,7 @@ std::vector<float> preprocess_owlvit_image(const float* image_pixels, std::int32
                                            const OwlViTPreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("owlvit source image must be non-empty");
+    validate_owlvit_source_image_size(image_height, image_width);
     validate(config);
 
     const auto shape = compute_owlvit_resize_shape(image_height, image_width, config);

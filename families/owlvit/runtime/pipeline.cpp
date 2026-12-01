@@ -147,6 +147,7 @@ internal::GroundedBoxesResult OwlViTPipeline::run(const internal::ImageTextToBox
     const double threshold = threshold_from(config, "score_threshold", config_.score_threshold);
 
     const internal::ImageView& image = request.image;
+    validate_owlvit_source_image_size(image.height, image.width);
     if (image.format != internal::ImageFormat::Float32 || image.channels != 3 ||
         image.data == nullptr || image.height == 0 || image.width == 0 ||
         image.byte_size !=

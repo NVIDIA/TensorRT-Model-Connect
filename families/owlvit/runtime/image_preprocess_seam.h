@@ -22,6 +22,9 @@ struct OwlViTResizeShape {
     std::int32_t width{0};
 };
 
+// Bound source-sized scratch storage and resize work before reading pixels.
+void validate_owlvit_source_image_size(std::int64_t height, std::int64_t width);
+
 // Direct resize to the checkpoint dimensions, preserving the full source image.
 OwlViTResizeShape compute_owlvit_resize_shape(std::int32_t image_height, std::int32_t image_width,
                                               const OwlViTPreprocessConfig& config);

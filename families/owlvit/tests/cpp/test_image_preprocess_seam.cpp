@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -137,6 +138,36 @@ void test_invalid_input_is_refused() {
     check(threw, "a zero standard deviation is refused");
 }
 
+void test_source_image_budget() {
+    const auto config = base_config();
+    for (const auto shape : {trtmc::compute_owlvit_resize_shape(4096, 4096, config),
+                             trtmc::compute_owlvit_resize_shape(8192, 2048, config),
+                             trtmc::compute_owlvit_resize_shape(2048, 8192, config)})
+        check(shape.height == 224 && shape.width == 224, "source limits include exact boundaries");
+
+    float sentinel = 0.5F;
+    for (const auto shape :
+         {trtmc::OwlViTResizeShape{4096, 4097}, trtmc::OwlViTResizeShape{8193, 1},
+          trtmc::OwlViTResizeShape{1, 8193}}) {
+        bool rejected = false;
+        try {
+            // Rejection must precede any read from the deliberately short input.
+            trtmc::preprocess_owlvit_image(&sentinel, shape.height, shape.width, config);
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("limit") != std::string::npos;
+        }
+        check(rejected, "source budget rejects before image allocation or reads");
+    }
+    bool rejected = false;
+    try {
+        trtmc::validate_owlvit_source_image_size(std::numeric_limits<std::int64_t>::max(),
+                                                 std::numeric_limits<std::int64_t>::max());
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "oversized dimensions reject before multiplication");
+}
+
 } // namespace
 
 int main() {
@@ -145,6 +176,7 @@ int main() {
     test_fractional_float_rgb_matches_pillow_byte_conversion();
     test_normalisation_is_per_channel();
     test_invalid_input_is_refused();
+    test_source_image_budget();
     if (g_failures == 0)
         std::cout << "owlvit image preprocess seam: all checks passed\n";
     return g_failures == 0 ? 0 : 1;
