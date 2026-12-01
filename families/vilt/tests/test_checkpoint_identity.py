@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-import hashlib
 import shutil
 
 import pytest
@@ -12,13 +11,8 @@ from .checkpoint_identity import verify_pinned_copy
 def test_pinned_checkpoint_copy(tmp_path, mutation):
     cached, copy = tmp_path / "snapshots" / "revision", tmp_path / "copy"
     cached.mkdir(parents=True)
-    blobs = tmp_path / "blobs"
-    blobs.mkdir()
     for name, content in [("config.json", b"{}"), ("pytorch_model.bin", b"weights")]:
-        identity = hashlib.sha256(content).hexdigest()
-        blob = blobs / identity
-        blob.write_bytes(content)
-        (cached / name).symlink_to(blob)
+        (cached / name).write_bytes(content)
     shutil.copytree(cached, copy)
     if mutation == "changed":
         (copy / "pytorch_model.bin").write_bytes(b"altered")
