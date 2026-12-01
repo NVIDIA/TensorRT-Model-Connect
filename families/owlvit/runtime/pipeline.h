@@ -11,11 +11,15 @@
 #include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace trtmc {
+
+inline constexpr std::size_t kOwlViTMaxPromptBytes = 65536;
+inline constexpr std::size_t kOwlViTMaxPhrases = 64;
 
 struct OwlViTRuntimeConfig {
     OwlViTPreprocessConfig preprocess;

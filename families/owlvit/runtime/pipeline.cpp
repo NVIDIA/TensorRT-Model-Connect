@@ -58,7 +58,7 @@ const float* require_matrix(const TensorMap& outputs, const char* name, std::int
     return static_cast<const float*>(tensor.data);
 }
 
-std::string trim(std::string_view value) {
+std::string_view trim(std::string_view value) {
     bool blank = true;
     for (std::size_t i = 0; i < value.size();) {
         UChar32 cp;
@@ -74,20 +74,25 @@ std::string trim(std::string_view value) {
     if (first == std::string_view::npos)
         return {};
     const auto last = value.find_last_not_of(" \t\n\r");
-    return std::string(value.substr(first, last - first + 1));
+    return value.substr(first, last - first + 1);
 }
 
 } // namespace
 
 std::vector<std::string> split_owlvit_phrases(std::string_view text) {
+    if (text.size() > kOwlViTMaxPromptBytes)
+        throw std::invalid_argument("owlvit prompt exceeds the 65536-byte preprocessing limit");
     std::vector<std::string> phrases;
     std::size_t start = 0;
     while (start <= text.size()) {
         const auto stop = text.find('.', start);
         auto phrase = trim(text.substr(
             start, stop == std::string_view::npos ? std::string_view::npos : stop - start));
-        if (!phrase.empty())
-            phrases.push_back(std::move(phrase));
+        if (!phrase.empty()) {
+            if (phrases.size() == kOwlViTMaxPhrases)
+                throw std::invalid_argument("owlvit prompt exceeds the 64-phrase limit");
+            phrases.emplace_back(phrase);
+        }
         if (stop == std::string_view::npos)
             break;
         start = stop + 1;

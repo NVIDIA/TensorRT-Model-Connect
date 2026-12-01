@@ -37,6 +37,27 @@ int main(int argc, char** argv) {
                                                "cat"
                                                "\xe2\x80\x83"})
             return 1;
+        std::string many_phrases;
+        for (std::size_t i = 0; i < 64; ++i)
+            many_phrases += "..cat. \t.";
+        if (trtmc::split_owlvit_phrases(many_phrases).size() != 64)
+            return 1;
+        const auto rejected = [](std::string_view prompt, const char* diagnostic) {
+            try {
+                trtmc::split_owlvit_phrases(prompt);
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find(diagnostic) != std::string::npos;
+            }
+            return false;
+        };
+        if (!rejected(many_phrases + "cat", "64-phrase"))
+            return 1;
+        std::string max_bytes(65536, 'a');
+        if (trtmc::split_owlvit_phrases(max_bytes) != std::vector<std::string>{max_bytes})
+            return 1;
+        max_bytes += 'a';
+        if (!rejected(max_bytes, "65536-byte"))
+            return 1;
         return 0;
     }
     if (argc != 2 && argc != 3)
