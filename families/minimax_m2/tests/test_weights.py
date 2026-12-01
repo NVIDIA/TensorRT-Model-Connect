@@ -13,6 +13,16 @@ import torch
 from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
+@pytest.fixture(scope="module", autouse=True)
+def native_weights_consumer():
+    build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    subprocess.run(
+        ["cmake", "--build", str(build), "--parallel", "2", "--target", "test_minimax_m2_weights"],
+        check=True,
+        timeout=600,
+    )
+
+
 def run_projection(tmp_path, shape=(129, 131), invalid=None):
     generator = torch.Generator().manual_seed(42)
     packed = torch.randn(shape, generator=generator).to(torch.float8_e4m3fn)

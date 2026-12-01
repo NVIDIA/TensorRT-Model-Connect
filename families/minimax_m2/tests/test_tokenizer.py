@@ -11,8 +11,29 @@ import pytest
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
 
 
+@pytest.fixture(scope="module")
+def tokenizer_binary():
+    build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(build),
+            "--parallel",
+            "2",
+            "--target",
+            "test_minimax_m2_tokenizer",
+        ],
+        check=True,
+        timeout=600,
+    )
+    binary = build / "test_minimax_m2_tokenizer"
+    assert binary.is_file(), "native tokenizer consumer was not built"
+    return binary
+
+
 @pytest.mark.parametrize("piece", [" ", "a b", "λ", "你好", "Ġλ"])
-def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece):
+def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece, tokenizer_binary):
     reference = Tokenizer(models.BPE(vocab={"a": 0}, merges=[]))
     reference.normalizer = normalizers.NFC()
     reference.pre_tokenizer = pre_tokenizers.Sequence(
@@ -29,9 +50,11 @@ def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece
     requests = [[token], [0, token, 0]]
     path = tmp_path / "requests.json"
     path.write_text(json.dumps(requests))
-    binary = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_minimax_m2_tokenizer"
     completed = subprocess.run(
-        [str(binary), str(tokenizer), str(path)], capture_output=True, text=True, check=True
+        [str(tokenizer_binary), str(tokenizer), str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     actual = json.loads(completed.stdout)
     assert [item["decoded"] for item in actual] == [
