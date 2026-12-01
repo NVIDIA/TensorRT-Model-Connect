@@ -38,13 +38,32 @@ def selected(config, name):
     )
 
 
+@pytest.fixture
+def reference_settings():
+    import torch
+
+    previous = (
+        torch.backends.cuda.matmul.allow_tf32,
+        torch.backends.cudnn.allow_tf32,
+        torch.get_num_threads(),
+    )
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_num_threads(4)
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous[0]
+        torch.backends.cudnn.allow_tf32 = previous[1]
+        torch.set_num_threads(previous[2])
+
+
 @pytest.mark.e2e
 @pytest.mark.gpu
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     if not selected(request.config, case_name):
         pytest.skip("select the MiniMax-M2 checkpoint E2E explicitly")
-    import torch
     from transformers import AutoTokenizer
     from huggingface_hub import snapshot_download
 
@@ -91,9 +110,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
             stderr=subprocess.STDOUT,
             timeout=21600,
         )
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.set_num_threads(4)
+    request.getfixturevalue("reference_settings")
     expected = Reference(directory).logits(token_ids, artifacts / "reference")
     expected.tofile(artifacts / "reference/logits.f32")
     actual = np.fromfile(native / "logits.f32", dtype=np.float32)

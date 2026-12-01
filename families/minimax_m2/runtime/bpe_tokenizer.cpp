@@ -136,14 +136,19 @@ class Tokenizer final : public ITokenizer {
             const auto& piece = pieces_.at(id);
             const auto* data = reinterpret_cast<const uint8_t*>(piece.data());
             int32_t at = 0;
+            std::string decoded_piece;
+            bool byte_level = true;
             while (at < static_cast<int32_t>(piece.size())) {
                 UChar32 point;
                 U8_NEXT(data, at, static_cast<int32_t>(piece.size()), point);
                 const auto found = inverse_.find(point);
-                if (found == inverse_.end())
-                    throw std::runtime_error("invalid MiniMax byte-level vocabulary piece");
-                result.push_back(static_cast<char>(found->second));
+                if (found == inverse_.end()) {
+                    byte_level = false;
+                    break;
+                }
+                decoded_piece.push_back(static_cast<char>(found->second));
             }
+            result += byte_level ? decoded_piece : piece;
         }
         // Byte-level tokens can end partway through a UTF-8 character. Match
         // the checkpoint decoder's replacement of malformed byte sequences.
