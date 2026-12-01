@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cassert>
 #include <climits>
-#include <cstdio>
 #include <cstring>
 #include <list>
 #include <nlohmann/json.hpp>
@@ -16,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unicode/regex.h>
+#include <unicode/uchar.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -145,27 +145,6 @@ static const ByteEncoderTables& byte_tables() {
     return tables;
 }
 
-// ─── Hand-written BPE pre-tokenizer ───
-//
-// Supports two regex variants:
-//
-// GPT-2 (used by GPT-2, Falcon, OPT):
-//   'contractions| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-//
-// Qwen3 (used by Qwen3, LLaMA-3, Mistral, Phi):
-//   (?i:contractions)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
-//   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-//
-// Key differences: Qwen3 allows any non-CR/LF/letter/digit as optional prefix before
-// letters, matches single digits, and has explicit newline handling.
-
-inline bool is_unicode_whitespace(char32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C // VT, FF
-           || cp == 0xA0                   // non-breaking space
-           || cp == 0x2000 || cp == 0x200A // en space through hair space
-           || cp == 0x3000;                // ideographic space
-}
-
 // ─── BpeTokenizer implementation ───
 
 class BpeTokenizer final : public ITokenizer {
@@ -177,17 +156,6 @@ class BpeTokenizer final : public ITokenizer {
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
         return tokenizer;
-    }
-
-    void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
-        const auto normalized = normalize_text(text);
-        if (mIsSentencePiece) {
-            encode_sentencepiece(normalized, result);
-        } else if (mIsMetaspace) {
-            encode_metaspace(normalized, result);
-        } else {
-            encode_bytelevel(normalized, result);
-        }
     }
 
     std::vector<int32_t> encode(const std::string& text) const override {
@@ -202,7 +170,7 @@ class BpeTokenizer final : public ITokenizer {
             if (seg.added_id >= 0)
                 result.push_back(seg.added_id);
             else
-                encode_segment(seg.text, result);
+                encode_bytelevel(normalize_text(seg.text), result);
         }
 
         if (mAddSpecialTokens) {
@@ -264,7 +232,7 @@ class BpeTokenizer final : public ITokenizer {
         while (cursor < end) {
             const char* char_start = cursor;
             const char32_t cp = read_utf8(cursor, end);
-            if (mNormalizeWhitespace && is_unicode_whitespace(cp)) {
+            if (mNormalizeWhitespace && u_isUWhiteSpace(cp)) {
                 if (!previous_was_whitespace) {
                     normalized.push_back(' ');
                 }
@@ -308,12 +276,7 @@ class BpeTokenizer final : public ITokenizer {
         size_t content_end = 0;
         while (cursor < end) {
             const char32_t cp = read_utf8(cursor, end);
-            // AddedToken lstrip uses the Unicode White_Space property.
-            const bool whitespace = (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 ||
-                                    cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
-                                    cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
-                                    cp == 0x3000;
-            if (!whitespace)
+            if (!u_isUWhiteSpace(cp))
                 content_end = static_cast<size_t>(cursor - begin);
         }
         text.resize(content_end);
@@ -347,95 +310,6 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     // ─── Encoding helpers ───
-
-    // Metaspace encode (DeepSeek style): raw UTF-8 char split, BPE merge.
-    // Spaces are dropped (not in vocab), Ġ (U+0120) used as separator.
-    void encode_metaspace(const std::string& text, std::vector<int32_t>& result) const {
-        std::vector<std::string> chars;
-        const char* cp = text.data();
-        const char* ce = cp + text.size();
-        while (cp < ce) {
-            const char* cs = cp;
-            read_utf8(cp, ce);
-            std::string ch(cs, cp);
-            if (mTokenToId.count(ch)) {
-                chars.push_back(std::move(ch));
-            }
-        }
-        auto tokens = apply_merges(std::move(chars));
-        for (const auto& token : tokens) {
-            auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end()) {
-                result.push_back(it->second);
-            }
-        }
-    }
-
-    // SentencePiece-style encode: replace spaces with ▁, split to chars, BPE merge.
-    // Used for Metaspace pre-tokenizer and Sequence decoder models (LLaMA, Mistral, Phi-3).
-    // Normalize text for SentencePiece: replace spaces with ▁, handle prepend
-    std::string normalize_sentencepiece(const std::string& text) const {
-        static const std::string sp = "\xe2\x96\x81"; // U+2581
-        std::string out;
-        if (mSentencePiecePrependAlways) {
-            out = sp;
-        }
-        for (char c : text) {
-            out += (c == ' ') ? sp : std::string(1, c);
-        }
-        // Metaspace prepend_scheme=first: prepend if not already starting with ▁
-        if (!mSentencePiecePrependAlways && mSentencePiecePrependIfMissing &&
-            (out.empty() || out.compare(0, sp.size(), sp) != 0)) {
-            out = sp + out;
-        }
-        return out;
-    }
-
-    void encode_sentencepiece(const std::string& text, std::vector<int32_t>& result) const {
-        std::string normalized = normalize_sentencepiece(text);
-
-        // Split into UTF-8 characters
-        std::vector<std::string> chars;
-        const char* cp = normalized.data();
-        const char* ce = cp + normalized.size();
-        while (cp < ce) {
-            const char* cs = cp;
-            read_utf8(cp, ce);
-            chars.emplace_back(cs, cp);
-        }
-
-        // byte_fallback: replace unknown chars with <0xXX>
-        if (mByteFallback) {
-            chars = apply_byte_fallback_encode(std::move(chars));
-        }
-
-        // BPE merge and lookup
-        auto tokens = apply_merges(std::move(chars));
-        for (const auto& token : tokens) {
-            auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end()) {
-                result.push_back(it->second);
-            }
-        }
-    }
-
-    // For byte_fallback: replace chars not in vocab with <0xXX> byte tokens
-    std::vector<std::string> apply_byte_fallback_encode(std::vector<std::string> chars) const {
-        std::vector<std::string> result;
-        for (auto& ch : chars) {
-            if (mTokenToId.count(ch)) {
-                result.push_back(std::move(ch));
-            } else {
-                // Split into individual bytes as <0xXX>
-                for (unsigned char byte : ch) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
-                    result.push_back(std::string(buf));
-                }
-            }
-        }
-        return result;
-    }
 
     void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
         std::vector<std::string> words;
@@ -776,7 +650,7 @@ class BpeTokenizer final : public ITokenizer {
 
     DecoderType classify_decoder_type(const nlohmann::json& j) const {
         if (!j.contains("decoder") || j["decoder"].is_null()) {
-            return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+            return DecoderType::kByteLevel;
         }
         std::string dt = j["decoder"].value("type", "");
         if (dt == "ByteLevel")
@@ -785,7 +659,7 @@ class BpeTokenizer final : public ITokenizer {
             return DecoderType::kMetaspace;
         if (dt == "Sequence")
             return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+        return DecoderType::kByteLevel;
     }
 
     void detect_decoder(const nlohmann::json& j) {
@@ -793,10 +667,6 @@ class BpeTokenizer final : public ITokenizer {
         if (mDecoderType == DecoderType::kSequence) {
             parse_sequence_decoder(j["decoder"]);
         }
-        // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
-        // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
-        static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
@@ -851,13 +721,13 @@ class BpeTokenizer final : public ITokenizer {
         if (!model.contains("merges") || !model["merges"].is_array())
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
-        mByteFallback = model.value("byte_fallback", false);
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
         parse_merges(j);
         parse_added_tokens(j);
         parse_post_processor(j);
-        detect_normalizer(j);
+        if (j.contains("normalizer") && !j["normalizer"].is_null())
+            detect_text_normalizers(j["normalizer"]);
         const auto& pretokenizer = j.at("pre_tokenizer");
         if (pretokenizer.value("type", "") != "ByteLevel" ||
             pretokenizer.value("add_prefix_space", true) || !pretokenizer.value("use_regex", false))
@@ -870,53 +740,6 @@ class BpeTokenizer final : public ITokenizer {
         if (U_FAILURE(regex_status))
             throw std::runtime_error("CLAP tokenizer regex compilation failed");
         detect_decoder(j);
-    }
-
-    // Detect normalizer: check for Prepend (always prepend ▁) vs none
-    static bool normalizer_sequence_prepends(const nlohmann::json& norm,
-                                             const std::string& norm_type) {
-        if (norm_type != "Sequence" || !norm.contains("normalizers"))
-            return false;
-        for (auto& sub : norm["normalizers"]) {
-            if (sub.value("type", "") == "Prepend")
-                return true;
-        }
-        return false;
-    }
-
-    static bool normalizer_replaces_space_with_sentence_piece(const nlohmann::json& norm,
-                                                              const std::string& norm_type) {
-        if (norm_type == "Sequence" && norm.contains("normalizers")) {
-            for (const auto& sub : norm["normalizers"]) {
-                if (normalizer_replaces_space_with_sentence_piece(sub, sub.value("type", ""))) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (norm_type != "Replace")
-            return false;
-        if (!norm.contains("pattern") || !norm["pattern"].contains("String"))
-            return false;
-        if (norm["pattern"]["String"].get<std::string>() != " ")
-            return false;
-        return norm.value("content", "") == "\xe2\x96\x81";
-    }
-
-    void detect_normalizer(const nlohmann::json& j) {
-        if (!j.contains("normalizer") || j["normalizer"].is_null())
-            return;
-        auto& norm = j["normalizer"];
-        std::string norm_type = norm.value("type", "");
-        detect_text_normalizers(norm);
-        if (normalizer_sequence_prepends(norm, norm_type)) {
-            mSentencePiecePrependAlways = true;
-        } else if (normalizer_replaces_space_with_sentence_piece(norm, norm_type)) {
-            // Gemma replaces spaces with ▁ but does not prepend ▁ to the
-            // first token. Preserve the old prepend-if-missing behavior for
-            // Metaspace-style SentencePiece models.
-            mSentencePiecePrependIfMissing = false;
-        }
     }
 
     void detect_text_normalizers(const nlohmann::json& normalizer) {
@@ -1042,12 +865,6 @@ class BpeTokenizer final : public ITokenizer {
     std::unordered_set<int32_t> mLstripAddedTokenIds;
 
     bool mAddSpecialTokens = false;
-    bool mIsMetaspace = false;
-    bool mIsSentencePiece = false;
-    bool mSentencePiecePrependAlways =
-        false; // true for Normalizer Prepend, false for Metaspace first
-    bool mSentencePiecePrependIfMissing = true;
-    bool mByteFallback = false;
     std::unique_ptr<icu::RegexPattern> mRegex;
     std::vector<std::pair<std::string, std::string>> mLiteralReplacements;
     bool mNormalizeLowercase = false;
