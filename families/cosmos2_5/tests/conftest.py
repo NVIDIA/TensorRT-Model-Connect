@@ -17,17 +17,25 @@ def pytest_collection_modifyitems(config, items):
         if (name := part.strip())
     }
     own_test = Path(__file__).with_name("test_e2e.py")
-    if not requested or not any(item.path == own_test for item in items):
+    model_filtered = config.getoption("--e2e-model") or config.getoption("--e2e-models-file")
+    if not requested or model_filtered or not any(item.path == own_test for item in items):
         return
 
     collected = set()
     for item in items:
         if not re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or ""):
             continue
-        params = getattr(getattr(item, "callspec", None), "params", {})
-        case = params.get("case_name")
+        spec = getattr(item, "callspec", None)
+        if spec is None or any(
+            type(value).__name__ == "NotSetType" or repr(value) == "<NOTSET>"
+            for value in spec.params.values()
+        ):
+            continue
+        case = spec.params.get("case_name")
         if isinstance(case, str):
             collected.add(case)
+        elif item.path != own_test:
+            collected.add(spec.id)
 
     missing = sorted(requested - collected)
     if missing:
