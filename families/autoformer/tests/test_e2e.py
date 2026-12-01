@@ -17,6 +17,7 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
 FAMILY = "autoformer"
+ELSEWHERE = "selected-elsewhere"
 MANIFEST = json.loads(
     (ROOT / "manifests/autoformer-tourism-monthly.json").read_text(encoding="utf-8")
 )
@@ -50,7 +51,28 @@ def pytest_generate_tests(metafunc):
             pytest.param(name, marks=pytest.mark.skip(reason="Explicit E2E selector required"))
             for name in selected
         ]
+    if not model_filters and case_filters and not selected:
+        selected = [ELSEWHERE]
     metafunc.parametrize("case_name", selected)
+
+
+def _check_case_selection(case_name, request):
+    config = request.config
+    if config.getoption("--e2e-model") or config.getoption("--e2e-models-file"):
+        return
+    filters = _names(config.getoption("--e2e-testcase") or [])
+    if not filters:
+        return
+    collected = {
+        item.callspec.params.get("case_name")
+        for item in request.session.items
+        if hasattr(item, "callspec") and getattr(item, "originalname", "") == "test_e2e"
+    }
+    unmatched = filters - collected
+    if unmatched:
+        pytest.fail(f"E2E selectors matched no collected cases: {sorted(unmatched)}")
+    if case_name == ELSEWHERE:
+        pytest.skip("The selection belongs to another collected family")
 
 
 @pytest.fixture(scope="module")
@@ -81,8 +103,9 @@ def artifacts(tmp_path_factory):
 
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_e2e(case_name, artifacts, tmp_path):
-    bundle, model = artifacts
+def test_e2e(case_name, request, tmp_path):
+    _check_case_selection(case_name, request)
+    bundle, model = request.getfixturevalue("artifacts")
     inputs = CASES[case_name]
     history = tmp_path / "history.f32"
     mask = tmp_path / "observed.f32"
@@ -188,4 +211,8 @@ def test_e2e(case_name, artifacts, tmp_path):
             "checks": checks,
         },
     )
+    # On both cases the CPU graph parity probe stayed below 1.3e-7 L2 and
+    # 0.00027 absolute error. Shifting the month, changing the category or
+    # ignoring the masked observations gave at least 0.016 L2 and 63.0
+    # absolute error across five controls. The bounds reserve device margin.
     assert all(check["passed"] for check in checks), checks

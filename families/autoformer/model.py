@@ -50,7 +50,12 @@ def read_config(directory):
     if not isinstance(config, dict) or config.get("architectures") != ["AutoformerForPrediction"]:
         raise ValueError("Autoformer requires the AutoformerForPrediction architecture")
     for field, expected in PROFILE.items():
-        if type(config.get(field)) is not type(expected) or config[field] != expected:
+        actual = config.get(field)
+        if (
+            type(actual) is not type(expected)
+            or actual != expected
+            or (isinstance(actual, list) and any(type(value) is not int for value in actual))
+        ):
             raise ValueError(f"Autoformer Tourism Monthly requires {field}={expected!r}")
     for field in ("default_scale", "scaling_dim", "keepdim", "minimum_scale"):
         if field in config:
@@ -58,7 +63,50 @@ def read_config(directory):
     return config
 
 
-def load_checkpoint(directory):
+def expected_weight_shapes(config):
+    width = config["d_model"]
+    features = config["feature_size"]
+    positions = config["context_length"] + config["prediction_length"]
+    shapes = {
+        "model.embedder.embedders.0.weight": (
+            config["cardinality"][0],
+            config["embedding_dimension"][0],
+        )
+    }
+
+    def linear(name, output_size, input_size, bias=True):
+        shapes[f"{name}.weight"] = (output_size, input_size)
+        if bias:
+            shapes[f"{name}.bias"] = (output_size,)
+
+    def norm(name):
+        shapes[f"{name}.weight"] = shapes[f"{name}.bias"] = (width,)
+
+    for stack in ("encoder", "decoder"):
+        prefix = f"model.{stack}"
+        linear(f"{prefix}.value_embedding.value_projection", width, features, bias=False)
+        shapes[f"{prefix}.embed_positions.weight"] = (positions, width)
+        norm(f"{prefix}.layernorm_embedding")
+        inner = config[f"{stack}_ffn_dim"]
+        attention_types = ("self_attn", "encoder_attn") if stack == "decoder" else ("self_attn",)
+        for index in range(config[f"{stack}_layers"]):
+            layer = f"{prefix}.layers.{index}"
+            for attention in attention_types:
+                for projection in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                    linear(f"{layer}.{attention}.{projection}", width, width)
+                norm(f"{layer}.{attention}_layer_norm")
+            linear(f"{layer}.fc1", inner, width)
+            linear(f"{layer}.fc2", width, inner)
+            norm(f"{layer}.final_layer_norm.layernorm")
+            if stack == "decoder":
+                shapes[f"{layer}.trend_projection.weight"] = (features, width, 3)
+    linear("model.decoder.seasonality_projection", features, width)
+    for index in range(3):
+        linear(f"parameter_projection.proj.{index}", 1, features)
+    return shapes
+
+
+def load_checkpoint(directory, config=None):
     import numpy as np
     import torch
     from transformers.utils.import_utils import check_torch_load_is_safe
@@ -68,10 +116,18 @@ def load_checkpoint(directory):
     state = torch.load(source, weights_only=True, map_location="cpu")
     if not isinstance(state, dict) or not state:
         raise ValueError("Autoformer weights must contain a nonempty state dict")
+    shapes = expected_weight_shapes(PROFILE if config is None else config)
+    if set(state) != set(shapes):
+        raise ValueError("Autoformer checkpoint tensor names do not match the architecture")
     weights = {}
-    for name, tensor in state.items():
-        if not isinstance(name, str) or not isinstance(tensor, torch.Tensor):
-            raise ValueError("Autoformer weights must contain named tensors")
+    for name, expected in shapes.items():
+        tensor = state[name]
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(f"Autoformer weight {name} must be a tensor")
+        if tuple(tensor.shape) != expected:
+            raise ValueError(
+                f"Autoformer weight {name} expected shape {expected}, got {tuple(tensor.shape)}"
+            )
         if tensor.dtype != torch.float32 or tensor.layout != torch.strided:
             raise ValueError(f"Autoformer weight {name} must be a dense float32 tensor")
         values = tensor.detach().contiguous().numpy()
@@ -107,7 +163,7 @@ def build(request, writer):
         )
 
     config = read_config(request.model_dir)
-    weights = load_checkpoint(request.model_dir)
+    weights = load_checkpoint(request.model_dir, config)
 
     import tensorrt as trt
 

@@ -40,3 +40,13 @@ def test_duplicate_checkpoint_fields_are_rejected(tmp_path):
     path.write_text(text[:-1] + ', "input_size": 1}', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate field: input_size"):
         read_config(tmp_path)
+
+
+@pytest.mark.parametrize("field", ["lags_sequence", "cardinality", "embedding_dimension"])
+def test_integer_list_elements_cannot_be_floats(tmp_path, field):
+    path = tmp_path / "config.json"
+    malformed = [float(PROFILE[field][0]), *PROFILE[field][1:]]
+    config = {**PROFILE, "architectures": ["AutoformerForPrediction"], field: malformed}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"requires {field}"):
+        read_config(tmp_path)
