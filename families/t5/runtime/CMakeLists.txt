@@ -46,6 +46,15 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_t5_unigram_scores PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME t5_unigram_scores COMMAND test_t5_unigram_scores)
 
+  add_executable(test_t5_unigram_pretokenizer
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_pretokenizer.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_unigram_pretokenizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_unigram_pretokenizer PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_unigram_pretokenizer PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_unigram_pretokenizer COMMAND test_t5_unigram_pretokenizer)
+
   add_executable(test_t5_unigram_unknown
     ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_unknown.cpp
     unigram_tokenizer.cpp

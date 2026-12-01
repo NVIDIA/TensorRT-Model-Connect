@@ -75,6 +75,14 @@ Added tokens are extracted before or after normalization according to their
 `normalized` flag. Matching uses the leftmost occurrence and longest content,
 preserves repeated special-token IDs, and applies Unicode `lstrip`/`rstrip`.
 `WhitespaceSplit` uses Unicode White_Space, including NEXT LINE (U+0085).
+Standalone Metaspace preserves repeated and trailing ASCII spaces and existing
+`▁` markers. Encoding honors `split` and the `always`/`never` prefix schemes;
+an optional preceding `WhitespaceSplit` removes Unicode whitespace first.
+Missing or null pre-tokenizers encode the normalized span directly. Other
+pre-tokenizer stages/orders, custom markers and the `first` prefix scheme fail
+at load. `t5_unigram_pretokenizer` covers these configurations and added-token
+boundaries. With `split=false`, Viterbi spans can grow to the entire transformed
+segment, potentially increasing peak working memory; concurrency impact is unmeasured.
 `t5_added_tokens` covers these paths, special framing and rejection of
 unsupported `single_word` or empty normalized patterns. Raw and normalized
 patterns are stored separately; normalization of patterns happens at load.

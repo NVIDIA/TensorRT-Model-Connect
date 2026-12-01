@@ -203,30 +203,27 @@ bool whitespace_at(const std::string& text, size_t pos) {
            cp == 0x205F || cp == 0x3000;
 }
 
-std::vector<std::string> whitespace_split(const std::string& text, bool unicode_whitespace) {
+std::vector<std::string> whitespace_split(const std::string& text) {
     std::vector<std::string> words;
-    const auto is_space = [&](size_t pos) {
-        return unicode_whitespace ? whitespace_at(text, pos) : text[pos] == ' ';
-    };
     size_t i = 0;
     while (i < text.size()) {
-        while (i < text.size() && is_space(i))
+        while (i < text.size() && whitespace_at(text, i))
             i = t5_unicode::codepoint_end(text, i);
         if (i >= text.size())
             break;
         size_t start = i;
-        while (i < text.size() && !is_space(i))
+        while (i < text.size() && !whitespace_at(text, i))
             i = t5_unicode::codepoint_end(text, i);
         words.push_back(text.substr(start, i - start));
     }
     return words;
 }
 
-[[maybe_unused]] std::string metaspace_pre_tokenize(const std::string& text,
-                                                    bool add_prefix_space) {
+std::string metaspace_pre_tokenize(const std::string& text, bool add_prefix_space) {
     std::string result;
     result.reserve(text.size() + 8);
-    if (add_prefix_space && !text.empty() && text[0] != ' ') {
+    if (add_prefix_space && !text.empty() && text[0] != ' ' &&
+        text.compare(0, kMetaspaceChar.size(), kMetaspaceChar) != 0) {
         result += kMetaspaceChar;
     }
     for (size_t i = 0; i < text.size(); ++i) {
@@ -402,9 +399,25 @@ class UnigramTokenizer final : public ITokenizer {
                     ids.push_back(segment.id);
                     continue;
                 }
-                for (const auto& word : whitespace_split(segment.text, mWhitespaceSplit)) {
-                    auto word_ids = viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
-                    ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+                const auto words = mWhitespaceSplit ? whitespace_split(segment.text)
+                                                    : std::vector<std::string>{segment.text};
+                for (const auto& word : words) {
+                    const auto transformed =
+                        mMetaspace ? metaspace_pre_tokenize(word, mAddPrefixSpace) : word;
+                    size_t pos = 0;
+                    while (pos < transformed.size()) {
+                        const auto prefix =
+                            transformed.compare(pos, kMetaspaceChar.size(), kMetaspaceChar) == 0
+                                ? kMetaspaceChar.size()
+                                : 0;
+                        const auto end = mMetaspace && mMetaspaceSplit
+                                             ? transformed.find(kMetaspaceChar, pos + prefix)
+                                             : std::string::npos;
+                        auto word_ids = viterbi_encode(transformed.substr(pos, end - pos), mTrie,
+                                                       mUnkId, mUnkScore);
+                        ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+                        pos = end == std::string::npos ? transformed.size() : end;
+                    }
                 }
             }
         }
@@ -657,6 +670,25 @@ class UnigramTokenizer final : public ITokenizer {
         apply_normalizer_config(norm);
     }
 
+    void parse_metaspace(const nlohmann::json& pt) {
+        if (pt.value("replacement", kMetaspaceChar) != kMetaspaceChar)
+            throw std::runtime_error("Unsupported Unigram Metaspace replacement");
+        const auto scheme = pt.value("prepend_scheme", std::string("always"));
+        if (scheme != "always" && scheme != "never")
+            throw std::runtime_error("Unsupported Unigram Metaspace prepend_scheme");
+        mAddPrefixSpace = scheme == "always";
+        if (pt.contains("add_prefix_space") && !pt.at("add_prefix_space").is_null()) {
+            const auto add_prefix_space = pt.at("add_prefix_space").get<bool>();
+            if (!add_prefix_space && pt.contains("prepend_scheme") && scheme != "never")
+                throw std::runtime_error("Unigram Metaspace prefix settings disagree");
+            if (!add_prefix_space)
+                mAddPrefixSpace = false;
+        }
+        mMetaspaceSplit =
+            !pt.contains("split") || pt.at("split").is_null() ? true : pt.at("split").get<bool>();
+        mMetaspace = true;
+    }
+
     void parse_pre_tokenizer(const nlohmann::json& j) {
         if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
             return;
@@ -664,17 +696,25 @@ class UnigramTokenizer final : public ITokenizer {
         std::string ptype = pt.value("type", "");
 
         if (ptype == "Metaspace") {
-            mAddPrefixSpace = pt.value("add_prefix_space", true);
+            parse_metaspace(pt);
         } else if (ptype == "Sequence") {
-            // Look for Metaspace inside the sequence
-            if (pt.contains("pretokenizers")) {
-                for (auto& sub : pt["pretokenizers"]) {
-                    if (sub.value("type", "") == "WhitespaceSplit")
-                        mWhitespaceSplit = true;
-                    if (sub.value("type", "") == "Metaspace")
-                        mAddPrefixSpace = sub.value("add_prefix_space", true);
-                }
+            if (!pt.contains("pretokenizers") || !pt["pretokenizers"].is_array())
+                throw std::runtime_error("Unigram pre-tokenizer sequence requires pretokenizers");
+            for (const auto& sub : pt["pretokenizers"]) {
+                if (mMetaspace)
+                    throw std::runtime_error("Unigram Metaspace must be the final pre-tokenizer");
+                const auto type = sub.value("type", "");
+                if (type == "WhitespaceSplit" && !mWhitespaceSplit)
+                    mWhitespaceSplit = true;
+                else if (type == "Metaspace")
+                    parse_metaspace(sub);
+                else
+                    throw std::runtime_error("Unsupported Unigram pre-tokenizer in sequence");
             }
+            if (!mMetaspace)
+                throw std::runtime_error("Unigram pre-tokenizer sequence requires Metaspace");
+        } else {
+            throw std::runtime_error("Unsupported Unigram pre-tokenizer");
         }
     }
 
@@ -788,6 +828,8 @@ class UnigramTokenizer final : public ITokenizer {
     bool mAddSpecialTokens = true;
     std::vector<NormalizerStep> mNormalizerSteps;
     bool mAddPrefixSpace = true;
+    bool mMetaspace = false;
+    bool mMetaspaceSplit = true;
     bool mWhitespaceSplit = false;
 
     int32_t mBosId = -1;
