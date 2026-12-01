@@ -468,7 +468,7 @@ class UnigramTokenizer final : public ITokenizer {
     };
 
     struct NormalizerStep {
-        enum class Type { Precompiled, Lowercase };
+        enum class Type { Precompiled, Lowercase, CollapseSpaces };
         Type type;
         std::unique_ptr<PrecompiledNormalizer> precompiled;
     };
@@ -478,8 +478,16 @@ class UnigramTokenizer final : public ITokenizer {
         for (const auto& step : mNormalizerSteps) {
             if (step.type == NormalizerStep::Type::Precompiled)
                 normalized = step.precompiled->normalize(normalized);
-            else
+            else if (step.type == NormalizerStep::Type::Lowercase)
                 normalized = lowercase_ascii(std::move(normalized));
+            else {
+                size_t end = 0;
+                for (size_t pos = 0; pos < normalized.size(); ++pos) {
+                    if (normalized[pos] != ' ' || end == 0 || normalized[end - 1] != ' ')
+                        normalized[end++] = normalized[pos];
+                }
+                normalized.resize(end);
+            }
         }
         return normalized;
     }
@@ -650,6 +658,14 @@ class UnigramTokenizer final : public ITokenizer {
         }
         if (ntype == "Lowercase") {
             mNormalizerSteps.push_back({NormalizerStep::Type::Lowercase, nullptr});
+            return;
+        }
+        if (ntype == "Replace") {
+            if (!norm.contains("pattern") ||
+                norm.at("pattern") != nlohmann::json{{"Regex", " {2,}"}} ||
+                norm.value("content", "") != " ")
+                throw std::runtime_error("Unsupported Unigram Replace normalizer");
+            mNormalizerSteps.push_back({NormalizerStep::Type::CollapseSpaces, nullptr});
             return;
         }
         if (ntype == "Prepend") {

@@ -70,6 +70,8 @@ replacement offsets and UTF-8 pools fail at load. The family owns its Unicode
 16 grapheme data under Unicode-3.0; see `runtime/UNICODE-LICENSE.txt`.
 `t5_precompiled_normalizer` covers mapping-dependent results, composition,
 deletion, stage order, corrupt maps, valid suffix pools and missing/null controls.
+The Flan-T5 `Replace` stage with regex ` {2,}` and replacement ` ` collapses
+consecutive ASCII spaces in Sequence order; other Replace settings fail at load.
 
 Added tokens are extracted before or after normalization according to their
 `normalized` flag. Matching uses the leftmost occurrence and longest content,
@@ -78,6 +80,8 @@ preserves repeated special-token IDs, and applies Unicode `lstrip`/`rstrip`.
 Standalone Metaspace preserves repeated and trailing ASCII spaces and existing
 `▁` markers. Encoding honors `split` and the `always`/`never` prefix schemes;
 an optional preceding `WhitespaceSplit` removes Unicode whitespace first.
+The legacy `add_prefix_space=false` form also disables prefixing when no scheme
+is present, although Tokenizers 0.23.3 rejects that legacy-only spelling.
 Missing or null pre-tokenizers encode the normalized span directly. Other
 pre-tokenizer stages/orders, custom markers and the `first` prefix scheme fail
 at load. `t5_unigram_pretokenizer` covers these configurations and added-token

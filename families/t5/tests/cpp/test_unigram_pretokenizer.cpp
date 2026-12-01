@@ -66,6 +66,22 @@ int main() {
     check(fixture, "a\tb", {1, 2, 5, 3});
     check(fixture, u8"a\u00a0b", {1, 2, 6, 3});
     check(fixture, "", {});
+    auto collapsed = fixture;
+    collapsed["normalizer"] = {
+        {"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", " "}};
+    check(collapsed, "a  b", {1, 2, 1, 3});
+    check(collapsed, "  a  b  ", {1, 2, 1, 3, 1});
+    check(collapsed, "  ", {1});
+    check(collapsed, "a\t\tb", {1, 2, 5, 5, 3});
+    auto invalid_normalizer = collapsed;
+    invalid_normalizer["normalizer"]["pattern"] = {{"Regex", "\\s+"}};
+    try {
+        const auto data = invalid_normalizer.dump();
+        trtmc::CreateUnigramTokenizer(data.data(), data.size(), false);
+        std::cerr << "accepted unsupported Replace normalizer\n";
+        ++failures;
+    } catch (const std::exception&) {
+    }
     fixture["pre_tokenizer"]["split"] = false;
     check(fixture, "a b", {1, 4});
     check(fixture, u8"a▁b", {1, 4});
@@ -73,6 +89,8 @@ int main() {
     fixture["pre_tokenizer"]["add_prefix_space"] = false;
     check(fixture, "a", {2});
     check(fixture, "a b", {4});
+    fixture["pre_tokenizer"].erase("prepend_scheme");
+    check(fixture, "a", {2});
     fixture["pre_tokenizer"] = metaspace;
     fixture["added_tokens"] = {{{"id", 7}, {"content", "!"}, {"normalized", false}}};
     check(fixture, "a! b", {1, 2, 7, 1, 3});

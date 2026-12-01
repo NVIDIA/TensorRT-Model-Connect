@@ -5,6 +5,7 @@
 
 #include "families/t5/runtime/tokenizer.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -43,6 +44,17 @@ int main(int argc, char** argv) {
     check(fixture, u8"A\u00adB", {3, 4, 5});
     check(fixture, std::string("A\0B", 3), {3, 4, 0, 5});
     check(fixture, "", {});
+    auto collapsed = fixture;
+    collapsed["normalizer"] = {
+        {"type", "Sequence"},
+        {"normalizers",
+         nlohmann::json::array(
+             {fixture["normalizer"],
+              {{"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", " "}}})}};
+    check(collapsed, u8"Ａ\u200b\u200bＢ", {3, 4, 3, 5});
+    std::reverse(collapsed["normalizer"]["normalizers"].begin(),
+                 collapsed["normalizer"]["normalizers"].end());
+    check(collapsed, u8"Ａ\u200b\u200bＢ", {3, 4, 3, 3, 5});
     auto map_b = fixture["normalizer"];
     map_b["precompiled_charsmap"] = data.at("normalizer_maps").at("B_to_A");
     auto sequence = fixture;
