@@ -4,8 +4,115 @@
  */
 #include "families/t5gemma2/runtime/plugin.cpp"
 
+#include <cerrno>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+
+struct EncoderReached {};
+
+class AdmissionEngine final : public trtmc::ITrtModule {
+  public:
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override { throw EncoderReached{}; }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { unexpected(); }
+    void forward_device_async(const trtmc::DeviceTensorMap&) override { unexpected(); }
+    void forward_async(const trtmc::TensorMap&) override { unexpected(); }
+    void sync() override { unexpected(); }
+    cudaStream_t stream() const override { unexpected(); }
+    void enable_cuda_graph() override { unexpected(); }
+    bool cuda_graph_active() const override { unexpected(); }
+    bool cuda_graph_captured() const override { unexpected(); }
+    int32_t profile_idx() const override { unexpected(); }
+    std::vector<trtmc::TensorInfo> input_info() const override { unexpected(); }
+    std::vector<trtmc::TensorInfo> output_info() const override { unexpected(); }
+    bool has_input(const std::string&) const override { unexpected(); }
+    bool has_output(const std::string&) const override { unexpected(); }
+    trtmc::DType tensor_dtype(const std::string&) const override { unexpected(); }
+    std::vector<int64_t> tensor_shape(const std::string&) const override { unexpected(); }
+    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
+                                             trtmc::ProfileShapeSelector) const override {
+        unexpected();
+    }
+    int32_t optimization_profile_count() const override { unexpected(); }
+    void* device_ptr(const std::string&) const override { unexpected(); }
+    void bind_external(const std::string&, void*) override { unexpected(); }
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {
+        unexpected();
+    }
+    int32_t input_rank(const std::string&) const override { unexpected(); }
+    bool input_is_dynamic(const std::string&) const override { unexpected(); }
+    void reset_execution_context() override { unexpected(); }
+    void set_timing_label(std::string) override { unexpected(); }
+    bool ok() const override { unexpected(); }
+    void keep_alive(std::shared_ptr<void>) override { unexpected(); }
+
+  private:
+    [[noreturn]] static void unexpected() {
+        throw std::logic_error("Unexpected admission-test engine operation");
+    }
+};
+
+void test_token_span_admission() {
+    const nlohmann::json profile{{"sequence_length", 4},
+                                 {"hidden_size", 1},
+                                 {"vocab_size", 6},
+                                 {"pad_id", 0},
+                                 {"eos_id", 1}};
+    // Isolate a regression's invalid read so it becomes an ordinary test failure.
+    const auto child = fork();
+    if (child < 0)
+        throw std::runtime_error("Could not fork the protected-span check");
+    if (child == 0) {
+        const rlimit no_core{0, 0};
+        if (setrlimit(RLIMIT_CORE, &no_core) != 0)
+            _exit(1);
+        const auto page_size = sysconf(_SC_PAGESIZE);
+        if (page_size < static_cast<long>(5 * sizeof(int32_t)))
+            _exit(1);
+        void* guard = mmap(nullptr, static_cast<std::size_t>(page_size), PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (guard == MAP_FAILED)
+            _exit(1);
+        try {
+            trtmc::t5gemma2::Pipeline admission(std::make_unique<AdmissionEngine>(), nullptr,
+                                                nullptr, profile);
+            trtmc::internal::TextContinuationRequest input;
+            input.prefix = trtmc::Span<const int32_t>{static_cast<const int32_t*>(guard), 5};
+            admission.run(input, {});
+        } catch (const std::invalid_argument& error) {
+            _exit(std::string(error.what()).find("encoder input") != std::string::npos ? 0 : 1);
+        } catch (...) {
+            _exit(1);
+        }
+        _exit(1);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        throw std::runtime_error("Oversized token span was read or was not rejected early");
+
+    trtmc::t5gemma2::Pipeline admission(std::make_unique<AdmissionEngine>(), nullptr, nullptr,
+                                        profile);
+    const int32_t ids[4]{3, 3, 3, 3};
+    trtmc::internal::TextContinuationRequest input;
+    input.prefix = trtmc::Span<const int32_t>{ids, 4};
+    try {
+        admission.run(input, {});
+    } catch (const EncoderReached&) {
+        return;
+    }
+    throw std::runtime_error("Token span at the encoder limit did not reach the engine");
+}
+
+} // namespace
 
 int main() {
     const std::string raw =
@@ -116,10 +223,7 @@ int main() {
         input.prefix = std::string_view(oversized_prompt);
         if (!rejected(input, "65536-byte"))
             throw std::runtime_error("Oversized text must fail before tokenization");
-        const std::vector<int32_t> oversized_ids(5, 3);
-        input.prefix = trtmc::Span<const int32_t>{oversized_ids.data(), oversized_ids.size()};
-        if (!rejected(input, "encoder input"))
-            throw std::runtime_error("Oversized IDs must fail before engine execution");
+        test_token_span_admission();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
