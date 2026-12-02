@@ -123,12 +123,14 @@ def built_bundle(tmp_path_factory):
 
     def prepare(manifest, case):
         nonlocal current_key, bundle
-        draft = case.get("companion", {})
+        draft_id = case.get("companion")
+        revisions = {dep["repo_id"]: dep["revision"] for dep in manifest.get("hf_dependencies", [])}
+        draft_revision = revisions[draft_id] if draft_id is not None else None
         key = (
             manifest["hf_id"],
             manifest["hf_revision"],
-            draft.get("hf_id"),
-            draft.get("hf_revision"),
+            draft_id,
+            draft_revision,
             manifest["task"],
             manifest["precision"],
             manifest["max_sequence_length"],
@@ -140,8 +142,8 @@ def built_bundle(tmp_path_factory):
             with evidence_stage("checkpoint"):
                 checkpoint = _snapshot(manifest["hf_id"], manifest["hf_revision"])
                 pair = []
-                if draft:
-                    local = _snapshot(draft["hf_id"], draft["hf_revision"])
+                if draft_id is not None:
+                    local = _snapshot(draft_id, draft_revision)
                     pair = ["--execution-variant", "lilicorr", "--companion", f"draft={local}"]
             bundle = tmp_path_factory.mktemp("bolt") / manifest["bundle"]
             with evidence_stage("build"):

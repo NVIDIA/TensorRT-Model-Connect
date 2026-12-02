@@ -98,10 +98,7 @@
           "expected": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29"
         }
       ],
-      "companion": {
-        "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr",
-        "hf_revision": "449d24140160b8e51871bfc0f0a7338abf640aa1"
-      }
+      "companion": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr"
     }
   ]
 }
