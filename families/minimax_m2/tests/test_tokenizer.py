@@ -32,8 +32,8 @@ def tokenizer_binary():
     return binary
 
 
-@pytest.mark.parametrize("piece", [" ", "a b", "λ", "你好", "Ġλ"])
-def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece, tokenizer_binary):
+@pytest.fixture
+def reference_tokenizer():
     reference = Tokenizer(models.BPE(vocab={"a": 0}, merges=[]))
     reference.normalizer = normalizers.NFC()
     reference.pre_tokenizer = pre_tokenizers.Sequence(
@@ -43,6 +43,14 @@ def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece
         ]
     )
     reference.decoder = decoders.ByteLevel()
+    return reference
+
+
+@pytest.mark.parametrize("piece", [" ", "a b", "λ", "你好", "Ġλ"])
+def test_non_special_added_piece_uses_bytelevel_decoder_fallback(
+    tmp_path, piece, tokenizer_binary, reference_tokenizer
+):
+    reference = reference_tokenizer
     reference.add_tokens([AddedToken(piece, normalized=False)])
     tokenizer = tmp_path / "tokenizer.json"
     tokenizer.write_text(reference.to_str())
@@ -60,3 +68,42 @@ def test_non_special_added_piece_uses_bytelevel_decoder_fallback(tmp_path, piece
     assert [item["decoded"] for item in actual] == [
         reference.decode(ids, skip_special_tokens=True) for ids in requests
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "budget", "fits"),
+    [
+        ("aaaa", 2, True),
+        ("aaaaa", 2, False),
+        ("aaaaa<extra>", 4, True),
+        ("aaaaa<extra>", 3, False),
+        ("e\u0301", 1, True),
+        ("a" * 8192, 1, False),
+    ],
+)
+def test_prefix_budget(tmp_path, tokenizer_binary, reference_tokenizer, text, budget, fits):
+    reference = reference_tokenizer
+    reference.model = models.BPE(
+        vocab={"a": 0, "aa": 1, "Ã": 2, "©": 3, "Ã©": 4},
+        merges=[("a", "a"), ("Ã", "©")],
+    )
+    reference.add_tokens([AddedToken("<extra>", normalized=False)])
+    tokenizer_path = tmp_path / "tokenizer.json"
+    tokenizer_path.write_text(reference.to_str())
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([text]))
+    expected = reference.encode(text).ids
+    assert (len(expected) <= budget) == fits
+
+    completed = subprocess.run(
+        [str(tokenizer_binary), str(tokenizer_path), str(requests), str(budget)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if fits:
+        completed.check_returncode()
+        assert json.loads(completed.stdout)[0]["ids"] == expected
+    else:
+        assert completed.returncode == 1
+        assert "prefix and requested output must fit bundle capacity" in completed.stderr

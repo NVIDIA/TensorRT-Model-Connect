@@ -191,11 +191,14 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto count = *internal::config_get<int64_t>(config, {fields, 1}, "max_new_tokens");
     if (count < 1 || count > capacity_)
         throw internal::ConfigError("minimax_m2 invalid max_new_tokens");
+    const auto max_prefix = static_cast<std::size_t>(capacity_ - count);
     std::vector<int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix))
-        ids = tokenizer_->encode(std::string(*text));
+        ids = tokenizer_->encode(*text, max_prefix);
     else {
-        const auto span = std::get<Span<const int32_t>>(request.prefix);
+        auto span = std::get<Span<const int32_t>>(request.prefix);
+        if (span.size() > max_prefix)
+            throw std::invalid_argument("minimax_m2 prefix and output exceed bundle capacity");
         ids.assign(span.begin(), span.end());
     }
     return generate_ids(std::move(ids), static_cast<int>(count));
