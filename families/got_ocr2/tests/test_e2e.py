@@ -96,6 +96,7 @@ def _expected(checkpoint, image, manifest, case):
     assert reference["precision"] == case["reference_precision"] == manifest["precision"]
     assert 0 < len(reference["token_ids"]) <= case["max_new_tokens"]
     assert reference["token_ids"][-1] in runtime["eos_token_ids"]
+    # The pinned reference splits the fixture's INVOICE into two words.
     assert _normalize_transcript(reference["text"]) == _normalize_transcript(case["reference_transcript"])
     del inputs
     gc.collect()
@@ -110,7 +111,7 @@ def _record_comparison(label, native_path, reference_path, native, reference, ca
                "passed": agreement == 1}]
     if case is not None:
         visible = _normalize_transcript(reference["text"]) == _normalize_transcript(case["reference_transcript"])
-        checks.append({"name": "manifest_transcript", "label": "Reference transcript matches visible invoice text",
+        checks.append({"name": "manifest_transcript", "label": "Output matches the pinned reference transcript",
                        "scope": "contract", "actual": visible, "operator": "==", "expected": True, "passed": visible})
     record_evidence("reference_comparison", {
         "label": label, "scope": "independent_reference", "enforced": True,
