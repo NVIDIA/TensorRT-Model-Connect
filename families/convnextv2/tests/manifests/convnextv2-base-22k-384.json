@@ -1,0 +1,17 @@
+{
+  "name": "convnextv2-base-22k-384",
+  "hf_id": "facebook/convnextv2-base-22k-384",
+  "hf_revision": "53ec0af6e1bd11bf7eba3e9131d29b69625accf3",
+  "bundle": "convnextv2-base-22k-384.bundle",
+  "family": "convnextv2",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "convnextv2-base-22k-384",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 import yaml
 
 from tools import community_ci, legal_headers
+from tools.ci.docker_image import toolchain_identity
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -209,7 +211,7 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
     authorization = jobs["authorize"]["steps"][0]["run"]
     assert 'stable) test "$CI_REF" = refs/heads/main' in authorization
     assert "Unknown Community CI lane" in authorization
-    for name in ("source-quality", "docs", "ownership-impact", "unit"):
+    for name in ("source-quality", "docs", "ownership-impact", "unit", "aiperf-qual"):
         job = jobs[name]
         assert job["needs"] == "authorize"
         assert job["runs-on"] == "ubuntu-24.04"
@@ -233,6 +235,7 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
         "docs",
         "ownership-impact",
         "unit",
+        "aiperf-qual",
     ]
     assert jobs["gpu-authorize"]["needs"] == ["authorize", "required"]
     assert "needs.required.result == 'success'" in jobs["gpu-authorize"]["if"]
@@ -254,6 +257,15 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
     assert docs["Install website dependencies"]["run"] == "npm ci"
     assert docs["Test generated model support inventory"]["run"] == "npm run test:model-support"
     assert docs["Build production documentation"]["run"] == "npm run build"
+    aiperf = {step["name"]: step for step in jobs["aiperf-qual"]["steps"]}
+    assert all("if" not in step for step in aiperf.values())
+    install = aiperf["Install the application and its AIPerf plugins"]["run"]
+    assert "--requirement apps/aiperf_qual/requirements.txt" in install
+    assert "grep -x 'pytest==.*' requirements/community-ci.txt" in install
+    assert "--no-deps apps/aiperf_qual/plugins" in install
+    test = aiperf["Test the application"]
+    assert test["run"].startswith("python -m pytest apps/aiperf_qual/tests ")
+    assert test["env"]["CUDA_VISIBLE_DEVICES"] == "" and test["env"]["HF_HUB_OFFLINE"] == "1"
 
 
 @pytest.mark.parametrize("event_head", ["", "a" * 40])
@@ -308,13 +320,15 @@ def test_community_authorize_pins_the_exact_merge_and_uses_its_base_parent(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("source_quality", "docs", "ownership_impact", "unit", "expected_returncode"),
+    ("source_quality", "docs", "ownership_impact", "unit", "aiperf_qual", "expected_returncode"),
     [
-        ("success", "success", "success", "success", 0),
-        ("failure", "success", "success", "success", 1),
-        ("success", "failure", "success", "success", 1),
-        ("success", "skipped", "success", "success", 1),
-        ("success", "success", "failure", "failure", 1),
+        ("success", "success", "success", "success", "success", 0),
+        ("failure", "success", "success", "success", "success", 1),
+        ("success", "failure", "success", "success", "success", 1),
+        ("success", "skipped", "success", "success", "success", 1),
+        ("success", "success", "failure", "failure", "success", 1),
+        ("success", "success", "success", "success", "failure", 1),
+        ("success", "success", "success", "success", "skipped", 1),
     ],
 )
 def test_public_required_job_fails_closed(
@@ -322,6 +336,7 @@ def test_public_required_job_fails_closed(
     docs: str,
     ownership_impact: str,
     unit: str,
+    aiperf_qual: str,
     expected_returncode: int,
 ) -> None:
     environment = {
@@ -330,6 +345,7 @@ def test_public_required_job_fails_closed(
         "DOCS_RESULT": docs,
         "OWNERSHIP_IMPACT_RESULT": ownership_impact,
         "UNIT_RESULT": unit,
+        "AIPERF_QUAL_RESULT": aiperf_qual,
     }
     result = subprocess.run(
         [
@@ -353,6 +369,7 @@ def test_public_required_job_fails_closed(
     assert f"Docs: {docs}" in result.stdout
     assert f"Ownership and impact: {ownership_impact}" in result.stdout
     assert f"Unit / C++ and Python: {unit}" in result.stdout
+    assert f"AIPerf qualification: {aiperf_qual}" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -680,6 +697,47 @@ def test_cpu_image_installs_the_same_pinned_community_requirements() -> None:
     assert "requirements/*" in dockerignore
     assert "!requirements/base.txt" in dockerignore
     assert "!requirements/community-ci.txt" not in dockerignore
+
+
+def _single(pattern: str, text: str, name: str) -> str:
+    values = set(re.findall(pattern, text, re.MULTILINE))
+    assert len(values) == 1, f"{name}: expected one value, found {sorted(values)}"
+    return values.pop()
+
+
+def test_cpu_image_matches_the_gating_image_toolchain() -> None:
+    """Community CPU runs the same C++ and Python units as the internal gating image.
+
+    Internal premerge relies on this gate for the units, so both images must
+    compile against the same CUDA, TensorRT, PyTorch and OpenCV.
+    """
+    gating = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    cpu = (REPO_ROOT / "Dockerfile.community-cpu").read_text(encoding="utf-8")
+    identity = toolchain_identity(REPO_ROOT)
+
+    tensorrt = _single(r"^ARG TENSORRT_VERSION=(\S+)$", cpu, "CPU TensorRT")
+    assert identity["dockerfile_tensorrt"] == [tensorrt]
+    assert _single(r"^ARG TENSORRT_APT_VERSION=(\S+)$", cpu, "CPU TensorRT apt") == _single(
+        r'"libnvinfer11=([^"]+)"', gating, "gating TensorRT apt"
+    )
+
+    cuda_image = r"nvidia/cuda:(\d+\.\d+\.\d+)-\w+-(ubuntu[\d.]+)@sha256:"
+    assert re.findall(cuda_image, cpu) == re.findall(cuda_image, gating)
+    assert len(re.findall(cuda_image, cpu)) == 1
+    (cuda,) = identity["cuda"]
+    versioned_cuda_packages = re.findall(r"^\s+[a-z][\w.-]*?-(\d+-\d+) \\$", cpu, re.MULTILINE)
+    assert versioned_cuda_packages
+    assert set(versioned_cuda_packages) == {cuda.replace(".", "-")}
+
+    assert _single(r"^ARG TORCH_VERSION=(\S+)$", cpu, "CPU torch") == _single(
+        r'"torch==([^"]+)"', gating, "gating torch"
+    )
+    for pin in (r"transformers==([\d.]+)", r"^ENV TORCH_CUDA_ARCH_LIST=(\S+)$"):
+        assert _single(pin, cpu, pin) == _single(pin, gating, pin)
+
+    opencv = set(re.findall(r"\blibopencv-[\w-]+-dev\b", gating))
+    assert opencv
+    assert opencv <= set(re.findall(r"\blibopencv-[\w-]+-dev\b", cpu))
 
 
 def test_gpu_image_verifies_the_native_byok_dependency() -> None:
@@ -1354,19 +1412,19 @@ def test_only_complete_pipeline_publishes_stable_and_dev_results(
 
 @pytest.mark.parametrize("lane,branch", [("stable", "main"), ("dev", "ci/developer")])
 @pytest.mark.parametrize(
-    "responses,success,expected_calls",
+    "responses",
     [
-        (["HTTP 404"], True, 2),
-        (["HTTP 404"] * 3, True, 4),
-        (["HTTP 404"] * 4, False, 4),
-        (["HTTP 403"], False, 1),
-        (["HTTP 500"], False, 1),
-        (["HTTP 404", "HTTP 403"], False, 2),
-        (["queued", "HTTP 404"], False, 2),
+        ["HTTP 404"],
+        ["HTTP 404"] * 4,
+        ["HTTP 502"],
+        ["queued", "HTTP 403"],
+        ["HTTP 404", "HTTP 403", "HTTP 502"],
+        ["queued", "HTTP 404"],
     ],
 )
-def test_complete_pipeline_retries_only_initial_run_visibility(
-    tmp_path, lane, branch, responses, success, expected_calls
+@pytest.mark.parametrize("completion", ["success", "failure", "wrong_identity"])
+def test_publisher_keeps_waiting_through_a_failed_run_lookup(
+    tmp_path, lane, branch, responses, completion
 ):
     fake = tmp_path / "gh"
     fake.write_text(
@@ -1375,6 +1433,7 @@ def test_complete_pipeline_retries_only_initial_run_visibility(
         " counter=Path(os.environ['COUNTER'])\n"
         " count=int(counter.read_text())+1 if counter.exists() else 1\n"
         " counter.write_text(str(count))\n"
+        " assert not Path(os.environ['CALLS']).exists()\n"
         " responses=json.loads(os.environ['RESPONSES'])\n"
         " response=responses[count-1] if count<=len(responses) else 'completed'\n"
         " if response.startswith('HTTP '):\n"
@@ -1389,6 +1448,7 @@ def test_complete_pipeline_retries_only_initial_run_visibility(
     sleep.write_text("#!/bin/sh\nexit 0\n")
     sleep.chmod(0o755)
     head, merge = "a" * 40, "b" * 40
+    observed_merge = "c" * 40 if completion == "wrong_identity" else merge
     result = subprocess.run(
         [
             "bash",
@@ -1418,9 +1478,9 @@ def test_complete_pipeline_retries_only_initial_run_visibility(
                     "path": ".github/workflows/community-ci.yml",
                     "event": "workflow_dispatch",
                     "head_branch": branch,
-                    "display_title": f"{lane.title()} Community CI · PR #17 · head {head} · merge {merge}",
+                    "display_title": f"{lane.title()} Community CI · PR #17 · head {head} · merge {observed_merge}",
                     "status": "completed",
-                    "conclusion": "success",
+                    "conclusion": "failure" if completion == "failure" else "success",
                 }
             ),
         },
@@ -1428,14 +1488,18 @@ def test_complete_pipeline_retries_only_initial_run_visibility(
         text=True,
         timeout=10,
     )
-    assert (result.returncode == 0) is success, result.stderr
-    assert int((tmp_path / "counter").read_text()) == expected_calls
-    if success:
-        assert "state=success" in (tmp_path / "calls").read_text().splitlines()
-        assert (tmp_path / "output").read_text() == "reported=true\n"
-    else:
+
+    assert (result.returncode == 0) is (completion == "success"), result.stderr
+    assert int((tmp_path / "counter").read_text()) == len(responses) + 1
+    if completion == "wrong_identity":
+        assert "does not match" in result.stdout
         assert not (tmp_path / "calls").exists()
         assert not (tmp_path / "output").exists()
+    else:
+        calls = (tmp_path / "calls").read_text().splitlines()
+        assert f"state={completion}" in calls
+        assert f"context={lane.title()} Community CI" in calls
+        assert (tmp_path / "output").read_text() == "reported=true\n"
 
 
 @pytest.mark.parametrize("ready_after", [1, 2, 7])

@@ -154,6 +154,19 @@ def test_the_near_capacity_prompt_shrinks_until_trtmc_accepts_it(monkeypatch):
         runner.near_capacity_request(None, model, greedy, 224, {"url": "u"})
 
 
+def test_the_near_capacity_request_covers_the_text_generation_task_under_either_name():
+    from trtmc_aiperf_qual import runner
+
+    def model(task):
+        return {"task": task, "candidate": {"max_sequence_length": 4096}}
+
+    assert runner.near_capacity_applies(model("text_generation"), {"prompt": "x"})
+    assert runner.near_capacity_applies(model("text_continuation"), {"prompt": "x"})
+    assert runner.near_capacity_applies(model("conditional_text_generation"), {"prompt": "x"})
+    assert not runner.near_capacity_applies(model("text_continuation"), {"prompt": "x", "image": "i"})
+    assert not runner.near_capacity_applies(model("vision_language_generation"), {"prompt": "x"})
+
+
 def _order_check(tmp_path, monkeypatch, measurements):
     """The real order check and native timing (``_time_reference``) over stubbed servers; ``measurements`` are
     the four timed runs' stats in the order they run: native first, TRTMC second, TRTMC first, native second."""
@@ -407,6 +420,16 @@ def test_label_hit_and_query_hit_score_the_best_class_by_name():
     assert gold_metrics.query_hit("church", zero_shot)[0] is False
 
 
+def test_text_parity_bounds_the_caption_edit_distance_and_needs_a_native_caption():
+    gate = {"max_distance": 0.15}
+    native = {"text": "a cat sitting on a couch"}
+    assert gold_metrics.text_parity({"text": "A cat  sitting on a couch"}, native, gate)[0] is True
+    assert gold_metrics.text_parity({"text": "a cat sitting on a sofa"}, native, gate)[0] is False
+    assert gold_metrics.text_parity({"text": ""}, native, gate)[0] is False
+    assert gold_metrics.text_parity({"text": "a cat"}, {"text": " "}, gate)[0] is None
+    assert "text_parity" in gold_metrics.PARITY
+
+
 def test_depth_parity_applies_the_family_correlation_and_error_gate():
     rng = np.random.default_rng(1)
     depth = rng.uniform(1.0, 10.0, size=12)
@@ -489,6 +512,23 @@ def test_action_parity_takes_an_absolute_tolerance_in_robot_units():
     assert gold_metrics.action_parity(close, native, {"max_error_of_range": 0.001})[0] is False
     assert gold_metrics.action_parity(close, native, {"max_error_of_range": 0.001, "max_abs_error": 0.03})[0] is True
     assert gold_metrics.action_parity(close, native, {"max_abs_error": 0.01})[0] is False
+
+
+def test_action_parity_compares_a_gripper_by_sign_and_bounds_the_arm():
+    native = {"action_dim": 3, "actions": [0.0, 1.0, 0.9, 0.5, 1.5, -0.8]}  # 2 steps of [arm, arm, gripper]
+    gate = {"max_abs_error": 0.03, "gripper_component": -1}
+    same_sign = {"actions": [0.0, 1.02, 0.2, 0.5, 1.5, -0.1]}  # the gripper moves by 0.7, same direction
+    ok, reason = gold_metrics.action_parity(same_sign, native, gate)
+    assert ok is True and "arm max abs error 0.02" in reason and "gripper sign changes 0" in reason
+    assert gold_metrics.action_parity(same_sign, native, {"max_abs_error": 0.03})[0] is False  # all components
+    arm_off = {"actions": [0.0, 1.05, 0.9, 0.5, 1.5, -0.8]}
+    assert gold_metrics.action_parity(arm_off, native, gate)[0] is False
+    flipped = {"actions": [0.0, 1.0, -0.1, 0.5, 1.5, -0.8]}  # the other direction at one step
+    assert gold_metrics.action_parity(flipped, native, gate)[0] is False
+    assert gold_metrics.action_parity(flipped, native, {**gate, "max_gripper_sign_changes": 1})[0] is True
+    assert gold_metrics.action_parity(flipped, native, {**gate, "gripper_component": 2})[0] is False
+    assert gold_metrics.action_parity(native, native, gate)[0] is True  # a valid output agrees with itself
+    assert gold_metrics.action_parity(flipped, {"actions": native["actions"]}, gate)[0] is None  # no action_dim
 
 
 def test_a_fitted_image_covers_the_video_size_and_keeps_its_center(tmp_path):

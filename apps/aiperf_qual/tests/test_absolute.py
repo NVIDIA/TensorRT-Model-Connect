@@ -135,6 +135,18 @@ def test_benchmarks_take_the_route_and_gate_of_the_catalog_request():
         _absolute(["hellaswag"], DEFINITIONS, {}, quantized=False)
 
 
+def test_a_quantized_parity_gate_replaces_the_mismatched_precision_tolerance():
+    parity = {"encoder_parity": {"suite": "encoder-parity", "metric": "vector_parity",
+                                 "gate": {"min_cosine": 0.999, "max_relative_l2": 0.02},
+                                 "mismatched_precision_gate": {"min_cosine": 0.998, "max_relative_l2": 0.04},
+                                 "quantized_gate": {"min_cosine": 0.99, "max_relative_l2": 0.15}}}
+    fp8, = _absolute(["encoder_parity"], parity, {}, quantized=True)
+    assert fp8["gate"] == {"min_cosine": 0.99, "max_relative_l2": 0.15} and "mismatched_precision_gate" not in fp8
+    fp16, = _absolute(["encoder_parity"], parity, {}, quantized=False)
+    assert fp16["gate"] == {"min_cosine": 0.999, "max_relative_l2": 0.02}
+    assert fp16["mismatched_precision_gate"] == {"min_cosine": 0.998, "max_relative_l2": 0.04}
+
+
 def test_workload_perf_compares_problems_answered_with_the_same_length():
     raw = [{"metadata": {"session_num": index},
             "responses": [{"text": '{"usage": {"prompt_tokens": 500, "completion_tokens": %d}, '
@@ -283,6 +295,12 @@ def test_forecasts_are_scored_on_the_point_or_median_quantile_forecast():
     assert gold_metrics.point_forecast({"values": [1.0, 2.0]}, 2) == [1.0, 2.0]
     quantiles = {"values": [0, 0, 1, 2, 9, 9], "shape": [1, 3, 2]}  # median row: [1, 2]
     assert gold_metrics.point_forecast(quantiles, 2) == [1.0, 2.0]
+    # the Task's [quantile, horizon, channel]: the 0.5 level's [horizon, channel] values
+    task = {"values": [0, 0, 7, 7, 1, 2, 9, 9], "shape": [4, 2, 1], "axes": ["quantile", "horizon", "channel"],
+            "quantile_levels": [0.1, 0.2, 0.5, 0.9]}
+    assert gold_metrics.point_forecast(task, 2) == [1.0, 2.0]
+    assert gold_metrics.point_forecast({**task, "quantile_levels": []}, 2) == [1.0, 2.0]  # the middle level
+    assert gold_metrics.point_forecast({**task, "shape": [4, 3, 1]}, 2) == []
     gold = {"values": [1.0, 4.0], "mean": [0.0], "std": [1.0]}
     units = gold_metrics.forecast_units([{"gold": gold}], {0: {"values": [1.0, 2.0]}})
     assert units == [(4.0, 2.0)] and gold_metrics.mse(units) == 2.0
@@ -1794,6 +1812,31 @@ def test_a_few_outliers_within_the_outlier_gate_pass_a_parity_entry():
                                  native)["status"] == "fail"  # a missing answer is never an outlier
     assert judged({7: near}, policy=False)["status"] == "fail"  # without a policy every sample must pass
     assert judged({})["status"] == "pass" and "outliers" not in judged({})
+
+
+def test_one_gripper_sign_change_is_a_tolerated_action_outlier_only_with_the_arm_in_tolerance():
+    gate = {"max_abs_error": 0.05, "gripper_component": -1,
+            "outliers": {"max_fraction": 0.02, "gate": {"max_gripper_sign_changes": 1}}}
+    item = {"suite": "action-chunk-parity", "metric": "action_parity", "gate": gate}
+    problems = [{"sample_id": f"frame{index}"} for index in range(50)]  # 2% of 50: one outlier allowed
+
+    def chunk(*actions):  # steps of [arm, gripper], as both sides report them
+        return {"action_dim": 2, "actions": list(actions)}
+
+    native = {"observations": {"greedy": {i: chunk(0.1, 1.0, 0.2, 1.0) for i in range(50)}}, "exit": {}}
+
+    def judged(changed):
+        outputs = {i: chunk(0.1, 1.0, 0.2, 1.0) for i in range(50)}
+        outputs.update(changed)
+        return absolute.judge_parity(item, problems, {"observations": {"greedy": outputs}, "exit": {}}, native)
+
+    flip = chunk(0.1, 1.0, 0.2, -1.0)
+    entry = judged({3: flip})
+    assert entry["status"] == "pass" and entry["outliers"][0]["sample_id"] == "frame3"
+    assert judged({3: flip, 4: flip})["status"] == "fail"  # more outliers than allowed
+    assert judged({3: chunk(0.1, -1.0, 0.2, -1.0)})["status"] == "fail"  # two sign changes
+    assert judged({3: chunk(0.2, 1.0, 0.2, -1.0)})["status"] == "fail"  # the arm out of tolerance too
+    assert judged({3: chunk(0.2, 1.0, 0.2, 1.0)})["status"] == "fail"  # an arm error is never an outlier
 
 
 def test_a_harmony_answer_is_graded_on_its_final_channel_only():

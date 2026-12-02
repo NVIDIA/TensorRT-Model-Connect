@@ -431,11 +431,19 @@ def geometry_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, An
     return ok, f"mask IoU {iou:.4f}, median relative depth error {relative:.4f}"
 
 
+def _sign(value: float) -> int:
+    return (value > 0) - (value < 0)
+
+
 def action_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] | None,
                   gate: Mapping[str, Any]) -> tuple[bool | None, str]:
     """A robot action chunk (``actions``, row-major [step, component]) against the native one: equal shape,
     finite values, and the largest absolute error at most ``max_error_of_range`` of the native chunk's range, or
-    at most ``max_abs_error`` (robot units) when the gate states that instead."""
+    at most ``max_abs_error`` (robot units) when the gate states that instead.
+
+    With ``gripper_component`` (an index into the native ``action_dim`` components, -1 for the last), that bound
+    covers the other (arm) components, and the gripper is compared by sign, the open or close command the robot
+    executes: at most ``max_gripper_sign_changes`` steps (default 0) may command the other direction."""
     mine = [float(value) for value in (candidate or {}).get("actions") or []]
     theirs = [float(value) for value in (native or {}).get("actions") or []]
     if not mine or not theirs:
@@ -444,11 +452,21 @@ def action_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any]
         return False, f"shape differs: {len(mine)} vs {len(theirs)} values"
     if not all(math.isfinite(value) for value in mine):
         return False, "non-finite actions"
+    label, changes, note = "max abs error", 0, ""
+    if gate.get("gripper_component") is not None:
+        dim = int((native or {}).get("action_dim") or 0)
+        if dim < 2 or len(theirs) % dim:
+            return None, f"no action_dim to find the gripper in ({dim} for {len(theirs)} values)"
+        column = int(gate["gripper_component"]) % dim
+        changes = sum(_sign(a) != _sign(b) for a, b in zip(mine[column::dim], theirs[column::dim]))
+        mine, theirs = ([value for index, value in enumerate(side) if index % dim != column] for side in (mine, theirs))
+        label, note = "arm max abs error", f", gripper sign changes {changes}"
     span = (max(theirs) - min(theirs)) or 1.0
     error = max(abs(a - b) for a, b in zip(mine, theirs))
     limit = (float(gate["max_abs_error"]) if "max_abs_error" in gate
              else float(gate.get("max_error_of_range", 1e-3)) * span)
-    return error <= limit, f"max abs error {error:.3g} (limit {limit:.3g}, range {span:.3g})"
+    ok = error <= limit and changes <= int(gate.get("max_gripper_sign_changes", 0))
+    return ok, f"{label} {error:.3g} (limit {limit:.3g}, range {span:.3g}){note}"
 
 
 def pose_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] | None,
@@ -574,6 +592,20 @@ def audio_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] 
     return match, reason
 
 
+def text_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] | None,
+                gate: Mapping[str, Any]) -> tuple[bool | None, str]:
+    """Generated text (a caption) against the native text: the character edit distance over the longer text
+    (case and whitespace folded, the plugins' ``parity_edit_distance``) at most ``max_distance``. An empty native
+    text is no evidence."""
+    from trtmc_aiperf_plugins.accuracy import normalized_edit_distance
+
+    mine, theirs = _text(candidate), _text(native)
+    if not theirs.strip():
+        return None, "no native text"
+    distance = normalized_edit_distance(mine, theirs)
+    return distance <= float(gate.get("max_distance", 0.0)), f"edit distance {distance:.3f}: {mine[:80]!r} vs {theirs[:80]!r}"
+
+
 @lru_cache(maxsize=None)
 def _family_checker(entrypoint: str) -> Callable:
     module, separator, name = entrypoint.partition(":")
@@ -598,7 +630,7 @@ PARITY: dict[str, Callable[..., tuple[bool | None, str]]] = {"family_parity": fa
                                                       "geometry_parity": geometry_parity,
                                                       "action_parity": action_parity, "disparity_parity": disparity_parity,
                                                       "audio_parity": audio_parity, "structure_parity": structure_parity,
-                                                      "pose_parity": pose_parity}
+                                                      "pose_parity": pose_parity, "text_parity": text_parity}
 # Parity metrics that read the output files the servers write (their artifacts are kept).
 ARTIFACT_METRICS = {"geometry_parity", "disparity_parity", "structure_parity"}
 
@@ -756,11 +788,18 @@ def mean_percent(units: Sequence[float]) -> float:
 
 def point_forecast(observation: Mapping[str, Any] | None, length: int) -> list[float]:
     """The point forecast of an output with ``length`` values: the values themselves, or the median
-    row of a quantile forecast ([1, quantiles, horizon], e.g. Chronos-Bolt's nine)."""
+    quantile of a quantile forecast: the ``series_to_quantile_forecast`` Task's [quantile, horizon, channel]
+    (the 0.5 level, else the middle one), or a pipeline's [1, quantiles, horizon] (e.g. Chronos-Bolt's nine)."""
     values = [float(value) for value in (observation or {}).get("values") or []]
     if len(values) == length:
         return values
     shape = (observation or {}).get("shape") or []
+    if list((observation or {}).get("axes") or []) == ["quantile", "horizon", "channel"]:
+        if len(shape) != 3 or shape[1] * shape[2] != length or len(values) != shape[0] * length:
+            return []
+        levels = [float(level) for level in (observation or {}).get("quantile_levels") or []]
+        middle = levels.index(0.5) if 0.5 in levels else shape[0] // 2
+        return values[middle * length:(middle + 1) * length]
     if len(shape) == 3 and len(values) == shape[1] * shape[2] and shape[2] == length:
         middle = shape[1] // 2
         return values[middle * length:(middle + 1) * length]
