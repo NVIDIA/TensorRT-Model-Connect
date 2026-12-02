@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from families.big_bird.support import describe
+from tensorrt_model_connect.model_support import ModelMetadata
+
+
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "supported"),
+    [
+        ("big_bird", "BigBirdForPreTraining", True),
+        ("big_bird", "BigBirdForMaskedLM", False),
+        ("bigbird_pegasus", "BigBirdForPreTraining", False),
+    ],
+)
+def test_checkpoint_identity(model_type, architecture, supported):
+    result = describe(
+        ModelMetadata({"model_type": model_type, "architectures": [architecture]}, {})
+    )
+    assert (result is not None) is supported
+    if result is not None:
+        assert result.tasks == ("text_prediction_positions_to_token_scores",)
+        assert result.default_task == result.tasks[0]
