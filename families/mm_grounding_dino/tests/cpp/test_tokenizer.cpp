@@ -31,14 +31,30 @@ int main() {
         std::fputs("Malformed UTF-8 consumed a valid punctuation token\n", stderr);
         return EXIT_FAILURE;
     }
+    const auto rejected = [](const std::string& invalid) {
+        try {
+            trtmc::CreateMMGroundingDinoTokenizer(invalid.data(), invalid.size(), true);
+            return false;
+        } catch (const std::exception&) {
+            return true;
+        }
+    };
     for (const auto& invalid : {std::string{"\"car\":5"}, std::string{"\"car\":6.5"}}) {
         auto changed = config;
         changed.replace(changed.find("\"car\":6"), 7, invalid);
-        try {
-            trtmc::CreateMMGroundingDinoTokenizer(changed.data(), changed.size(), true);
+        if (!rejected(changed)) {
             std::fputs("An invalid WordPiece id was accepted\n", stderr);
             return EXIT_FAILURE;
-        } catch (const std::exception&) {
+        }
+    }
+    for (const auto* extra :
+         {R"(,"added_tokens":[{"id":6,"content":"cafe","special":true}])",
+          R"(,"post_processor":{"type":"BertProcessing","cls":["[CLS]",101.5]})"}) {
+        auto changed = config;
+        changed.insert(changed.rfind('}'), extra);
+        if (!rejected(changed)) {
+            std::fputs("An invalid WordPiece special token was accepted\n", stderr);
+            return EXIT_FAILURE;
         }
     }
     return EXIT_SUCCESS;

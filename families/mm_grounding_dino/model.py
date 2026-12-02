@@ -68,6 +68,10 @@ def _load_weights(model_dir: Path) -> dict:
 
 
 def _validate_checkpoint_weights(weights, cfg):
+    for name, tensor in weights.items():
+        expected_dtype = np.int64 if name.endswith(".relative_position_index") else np.float32
+        if tensor.dtype != expected_dtype:
+            raise ValueError(f"Unexpected MM Grounding DINO tensor dtype for {name}: {tensor.dtype}")
     width = cfg["d_model"]
     expected_shapes = {
         "model.query_position_embeddings.weight": (cfg["num_queries"], width),

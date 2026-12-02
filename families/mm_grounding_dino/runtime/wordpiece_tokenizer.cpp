@@ -395,6 +395,9 @@ class WordPieceTokenizer final : public ITokenizer {
         parse_model_config(j);
         parse_vocab(j);
         parse_normalizer(j);
+        if (j.contains("pre_tokenizer") && !j["pre_tokenizer"].is_null() &&
+            j["pre_tokenizer"].value("type", "") != "BertPreTokenizer")
+            throw std::runtime_error("Expected a BertPreTokenizer");
         parse_added_tokens(j);
         resolve_special_ids();
         parse_post_processor(j);
@@ -408,6 +411,8 @@ class WordPieceTokenizer final : public ITokenizer {
 
         auto& model = j["model"];
 
+        if (model.value("type", "") != "WordPiece")
+            throw std::runtime_error("Expected a WordPiece tokenizer");
         if (!model.contains("vocab") || !model["vocab"].is_object())
             throw std::runtime_error("Invalid tokenizer.json: model.vocab must be an object");
     }
@@ -439,15 +444,8 @@ class WordPieceTokenizer final : public ITokenizer {
         if (!j.contains("normalizer") || j["normalizer"].is_null())
             return;
         auto& norm = j["normalizer"];
-        std::string norm_type = norm.value("type", "");
-        if (norm_type != "BertNormalizer" && norm_type != "Sequence")
-            return;
-
-        if (norm_type == "Sequence") {
-            // Some models wrap normalizer in a Sequence
-            parse_sequence_normalizer(norm);
-            return;
-        }
+        if (norm.value("type", "") != "BertNormalizer")
+            throw std::runtime_error("Expected a BertNormalizer");
 
         mNormConfig.clean_text = norm.value("clean_text", true);
         mNormConfig.handle_chinese_chars = norm.value("handle_chinese_chars", true);
@@ -455,23 +453,6 @@ class WordPieceTokenizer final : public ITokenizer {
         if (norm.contains("strip_accents") && !norm["strip_accents"].is_null()) {
             mNormConfig.strip_accents_flag = norm["strip_accents"].get<bool>();
             mNormConfig.strip_accents_set = true;
-        }
-    }
-
-    void parse_sequence_normalizer(const nlohmann::json& norm) {
-        if (!norm.contains("normalizers"))
-            return;
-        for (auto& sub : norm["normalizers"]) {
-            std::string sub_type = sub.value("type", "");
-            if (sub_type == "BertNormalizer") {
-                mNormConfig.clean_text = sub.value("clean_text", true);
-                mNormConfig.handle_chinese_chars = sub.value("handle_chinese_chars", true);
-                mNormConfig.lowercase = sub.value("lowercase", false);
-                if (sub.contains("strip_accents") && !sub["strip_accents"].is_null()) {
-                    mNormConfig.strip_accents_flag = sub["strip_accents"].get<bool>();
-                    mNormConfig.strip_accents_set = true;
-                }
-            }
         }
     }
 
@@ -512,10 +493,17 @@ class WordPieceTokenizer final : public ITokenizer {
     }
 
     // Extract ID from a post_processor cls/sep array: ["<token>", id]
-    static int32_t extract_pp_id(const nlohmann::json& pp, const char* key) {
-        if (pp.contains(key) && pp[key].is_array() && pp[key].size() >= 2)
-            return pp[key][1].get<int32_t>();
-        return -1;
+    int32_t extract_pp_id(const nlohmann::json& pp, const char* key) const {
+        if (!pp.contains(key))
+            return -1;
+        const auto& entry = pp.at(key);
+        if (!entry.is_array() || entry.size() != 2 || !entry[1].is_number_unsigned() ||
+            entry[1].get<std::uint64_t>() >= mIdToToken.size())
+            throw std::runtime_error("Invalid WordPiece post-processor token id");
+        const auto id = entry[1].get<std::int32_t>();
+        if (entry[0] != mIdToToken[id])
+            throw std::runtime_error("WordPiece post-processor token disagrees with vocabulary");
+        return id;
     }
 
     // Try to find CLS/SEP from post_processor (BERT, RoBERTa, Template styles)

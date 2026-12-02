@@ -36,9 +36,12 @@ std::int32_t positive_dimension(const nlohmann::json& json, const char* name) {
 }
 
 float finite_float(const nlohmann::json& value, const char* name) {
-    if (!value.is_number() || !std::isfinite(value.get<float>()))
+    if (!value.is_number())
         throw std::runtime_error(std::string("Invalid MM Grounding DINO number: ") + name);
-    return value.get<float>();
+    const auto number = value.get<double>();
+    if (!std::isfinite(number) || std::abs(number) > std::numeric_limits<float>::max())
+        throw std::runtime_error(std::string("Invalid MM Grounding DINO float range: ") + name);
+    return static_cast<float>(number);
 }
 
 std::array<float, 3> triple(const nlohmann::json& json, const char* name) {
@@ -61,9 +64,13 @@ MMGroundingDinoRuntimeConfig parse_config(const std::vector<char>& data) {
     config.d_model = positive_dimension(json, "d_model");
     config.box_threshold = finite_float(json.at("box_threshold"), "box_threshold");
     config.text_threshold = finite_float(json.at("text_threshold"), "text_threshold");
-    for (const auto deviation : config.preprocess.image_std) {
-        if (deviation <= 0.0F)
-            throw std::runtime_error("MM Grounding DINO image_std must be positive");
+    for (std::size_t i = 0; i < config.preprocess.image_std.size(); ++i) {
+        const double deviation = config.preprocess.image_std[i];
+        const double mean = config.preprocess.image_mean[i];
+        const double limit = std::numeric_limits<float>::max();
+        if (deviation <= 0.0 || std::abs(mean) / deviation > limit ||
+            std::abs(1.0 - mean) / deviation > limit)
+            throw std::runtime_error("MM Grounding DINO image_std must give finite normalization");
     }
     if (config.d_model % 2 != 0 || config.box_threshold < 0.0F || config.box_threshold > 1.0F ||
         config.text_threshold < 0.0F || config.text_threshold > 1.0F) {

@@ -70,7 +70,8 @@ def _selected_cases(config) -> tuple[list[str], bool]:
     local_collection = all(
         Path(arg.split("::", 1)[0]).resolve().is_relative_to(TEST_ROOT) for arg in config.args
     )
-    if not selected and (local_collection or FAMILY in model_filters):
+    own_names = {FAMILY, *CASES, *(manifest["name"] for _, manifest, _ in CASES.values())}
+    if not selected and (local_collection or own_names & model_filters):
         raise pytest.UsageError(f"No {FAMILY} testcase matched the explicit E2E selectors")
     return (sorted(selected), True)
 
@@ -272,13 +273,12 @@ def _box_iou(left: list[float], right: list[float]) -> float:
 
 
 # FP32 on one B200 matched four boxes at IoU 1.0000 (rounded), with score
-# error about 0.0001. The control that incorrectly ties decoder heads had
-# a best IoU of 0.12 for the highest-scored native box.
+# error about 0.0001. Each of the four matched scores has its own bound.
 _MIN_IOU = 0.90
 _MAX_SCORE_ERROR = 0.02
 
 
-def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], float, float, int]:
+def _compare_detections(actual: dict, expected: list[dict]) -> tuple[list[dict], float, float, int]:
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     labels = actual.get("labels", [])
@@ -325,16 +325,7 @@ def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], floa
         assert best_match is not None, (
             f"native detection {detection['label']} has no reference match"
         )
-        assert best_iou >= _MIN_IOU, (
-            f"native box={detection['box']} does not overlap "
-            f"reference box={reference[best_match]['box']}"
-        )
         labels_match = detection["label"].strip() == reference[best_match]["label"].strip()
-        assert labels_match, (
-            f"phrase mismatch: native={detection['label']!r} "
-            f"reference={reference[best_match]['label']!r}"
-        )
-        assert abs(detection["score"] - reference[best_match]["score"]) <= _MAX_SCORE_ERROR
         worst_iou = min(worst_iou, best_iou)
         worst_score = max(worst_score, abs(detection["score"] - reference[best_match]["score"]))
         matched.add(best_match)
@@ -397,13 +388,21 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     binary, runtime_root = _runtime()
     image = tmp_path / "detector-input.png"
     _prepare_image(_asset(case["test_image"]), image, manifest)
-    record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
+    record_evidence("inputs", {
+        "image": image, "prompt": case["prompt"],
+        "box_threshold": case["box_threshold"], "text_threshold": case["text_threshold"],
+    })
     record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]})
 
     bundle = tmp_path / manifest["bundle"]
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case, image)
     expected = _official_reference(model_dir, image, case)
-    detections, iou, error, matching_labels = _assert_parity(actual, expected)
+    record_evidence("native", actual)
+    record_evidence("reference", expected)
+    detections, iou, error, matching_labels = _compare_detections(actual, expected)
     if evidence_enabled():
         _record_outputs(tmp_path, image, detections, expected, iou, error, matching_labels)
+    assert iou >= _MIN_IOU, f"minimum matched IoU {iou} < {_MIN_IOU}"
+    assert error <= _MAX_SCORE_ERROR, f"maximum matched score error {error} > {_MAX_SCORE_ERROR}"
+    assert matching_labels == len(expected), "matched detection labels differ"

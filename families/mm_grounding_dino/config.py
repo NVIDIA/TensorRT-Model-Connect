@@ -15,6 +15,8 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
+
 _BACKBONE_STRIDES = (4, 8, 16, 32)
 
 
@@ -70,10 +72,21 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
     heads = _positive_ints(backbone["num_heads"], "num_heads")
     out_indices = _positive_ints(backbone["out_indices"], "out_indices")
     patch_size = _positive_int(backbone["patch_size"], "patch_size")
-    if len(depths) != 4 or len(heads) != 4 or out_indices != [1, 2, 3, 4] or patch_size != 4:
+    if (
+        depths != [2, 2, 18, 2] or heads != [6, 12, 24, 48]
+        or out_indices != [1, 2, 3, 4] or patch_size != 4
+    ):
         raise ValueError("Expected a four-stage Swin pyramid with patch size four")
 
     text = raw.get("text_config") or {}
+    if (_positive_int(text.get("num_attention_heads", 12), "num_attention_heads") != 12):
+        raise ValueError("Expected twelve BERT attention heads")
+    for key, expected in (
+        ("encoder_attention_heads", 8), ("decoder_attention_heads", 8),
+        ("encoder_n_points", 4), ("decoder_n_points", 4),
+    ):
+        if _positive_int(raw.get(key, expected), key) != expected:
+            raise ValueError(f"{key} disagrees with the supported Large All topology")
     levels = _positive_int(raw["num_feature_levels"], "num_feature_levels")
     if levels != 5 or _positive_int(raw["d_model"], "d_model") != 256:
         raise ValueError("Expected five 256-channel detector feature levels")
@@ -91,8 +104,13 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
         payload = json.loads(processor.read_text(encoding="utf-8"))
         mean = _triple(payload.get("image_mean", mean), "image_mean")
         std = _triple(payload.get("image_std", std), "image_std")
-        if any(value <= 0 for value in std):
-            raise ValueError("image_std must contain positive numbers")
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            means, deviations = np.asarray([mean, std], dtype=np.float32)
+            endpoints = (np.array([[0.0], [1.0]], dtype=np.float32) - means) / deviations
+        if not np.isfinite(means).all():
+            raise ValueError("image_mean must be finite in FP32")
+        if not np.isfinite(deviations).all() or (deviations <= 0).any() or not np.isfinite(endpoints).all():
+            raise ValueError("image_std must give finite FP32 normalization")
         if payload.get("do_normalize", True) is not True:
             raise NotImplementedError("mm_grounding_dino requires a normalising preprocessor")
 

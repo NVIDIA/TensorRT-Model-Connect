@@ -155,16 +155,18 @@ def test_decoder_uses_the_weight_set_for_each_layer(monkeypatch) -> None:
     {"decoder_bbox_embed_share": "false"},
     {"encoder_layers": 6.5},
     {"max_text_len": None},
+    {"decoder_attention_heads": 4, "decoder_n_points": 8},
 ])
 def test_config_rejects_coerced_checkpoint_values(tmp_path, overrides):
     with pytest.raises(ValueError):
         config_module.resolve(_model_dir(tmp_path, **overrides), image_size=800)
 
 
-def test_preprocessor_rejects_zero_standard_deviation(tmp_path):
+@pytest.mark.parametrize("bad_std", [0.0, 1.0e-50, 1.0e39])
+def test_preprocessor_rejects_unusable_standard_deviation(tmp_path, bad_std):
     checkpoint = _model_dir(tmp_path)
     (checkpoint / "preprocessor_config.json").write_text(
-        json.dumps({"image_std": [1.0, 0.0, 1.0]}), encoding="utf-8"
+        json.dumps({"image_std": [1.0, bad_std, 1.0]}), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="image_std"):
         config_module.resolve(checkpoint, image_size=800)
