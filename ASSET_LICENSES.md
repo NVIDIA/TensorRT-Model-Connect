@@ -51,6 +51,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/dinov2_with_registers/tests/data/test_img.jpeg`
 - `families/vitmatte/tests/data/test_img.jpeg`
 - `families/vjepa2/tests/data/test_img.jpeg`
+- `families/layoutlmv2/tests/data/test_img.jpeg`
 - `families/layoutlmv3/tests/data/test_img.jpeg`
 - `families/dinov3/tests/data/test_img.jpeg`
 - `families/dpt/tests/data/test_img.jpeg`
