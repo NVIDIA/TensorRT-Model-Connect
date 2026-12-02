@@ -169,6 +169,7 @@ def test_e2e(case_name, request, tmp_path):
             family=MANIFEST["family"],
             task=MANIFEST["task"],
             precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         )
     )
     result = subprocess.run(

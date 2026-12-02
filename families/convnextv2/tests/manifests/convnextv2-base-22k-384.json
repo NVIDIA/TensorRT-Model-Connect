@@ -6,6 +6,7 @@
   "family": "convnextv2",
   "task": "image_to_class_scores",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "convnextv2-base-22k-384",
