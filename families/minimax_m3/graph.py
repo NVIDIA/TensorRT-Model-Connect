@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded short-context M3 graphs; TensorRT graphs with family-owned BYOK precision reductions."""
+"""Bounded short-context M3 graphs with native TensorRT precision reductions."""
 
 import numpy as np
 import tensorrt as trt
@@ -167,8 +167,7 @@ class Graph(ProjectionMath):
         hidden = self.input("hidden", (-1, 6144))
         normalized = self.norm(hidden, self.input("norm", (6144,)), 6144)
         router = self.input("router", (128, 6144))
-        logits = self.mm(normalized, router)
-        scores = add_precision_kernel(self.net, "router_scores", [logits, normalized, router])
+        scores = add_precision_kernel(self.net, "router_scores", [normalized, router])
         biased = self.op(scores, self.reshape(self.input("bias", (128,)), (1, 128)))
         topk = self.net.add_topk(biased, trt.TopKOperation.MAX, 4, 1 << 1)
         ids = topk.get_output(1)

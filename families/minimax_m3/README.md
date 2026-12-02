@@ -13,17 +13,17 @@ parallelism, streaming, and KV caching are not implemented by this path.
 ## Build and run
 
 Use the repository development environment with TensorRT 11.1 or newer and
-ICU development libraries (`libicu-dev` on Ubuntu), and the public TVM-FFI
-BYOK bridge (`apache-tvm-ffi==0.1.12`, CMake `TRTMC_ENABLE_BYOK=ON`). Python
-dependencies are provided by the repository's base environment. No
+ICU development libraries (`libicu-dev` on Ubuntu). Python dependencies are
+provided by the repository's base environment. No
 family-specific Python package installation is required.
 
 ```bash
-cmake -S . -B build -DTRTMC_ENABLE_BYOK=ON -DTRTMC_BUILD_TESTS=ON
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON
 cmake --build build --parallel 12 --target \
   trtmc trtmc_backend_trt trtmc_model_minimax_m3 \
   test_minimax_m3_sdk_c test_minimax_m3_sdk_cpp test_bundle_format_v1
 export PYTHONPATH=core/builder:apps/benchmark:.
+export CMAKE_PREFIX_PATH="$PWD/build${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python -m tensorrt_model_connect build MiniMaxAI/MiniMax-M3.1-Flash \
   --revision ce7f4df87d2e05262f5775f373dac4772f134041 \
@@ -42,14 +42,15 @@ This is not a new quantization or calibration pass. The native runtime expands
 only projections needed for the current stage and passes their values through
 the ordinary backend Tensor API.
 
-Family-owned TVM-FFI BYOK bindings evaluate Gemma normalization, the small router,
+The family-owned TensorRT plugin evaluates Gemma normalization, the small router,
 rotary products, causal attention reductions, and the weighted expert merge in
 FP64 before the specified FP32/BF16 rounding boundaries. Attention scores and probabilities
 retain FP32 boundaries; final vocabulary logits use FP32 GEMM. These precision
 reductions limit summation noise before quantization.
-The family DSO loads its adjacent `libtrtmc_minimax_m3_precision.so` through the
-public BYOK bridge. Build that module before constructing the Python graphs;
-the builder resolves native libraries through the standard dynamic loader.
+The native wheel provides the precision plugin in `libtrtmc_model_minimax_m3.so`.
+For source builds, include the native build directory in `CMAKE_PREFIX_PATH`,
+as shown above. The family registers its plugin before deserializing engine
+plans. Rebuild MiniMax M3 bundles created with earlier precision plans.
 Rotary tables are calculated in FP64 before FP32 storage; rotation products
 are reduced before the FP32/BF16 boundaries. All model topology, kernels, and
 orchestration remain inside this family. The runtime validates each bundle
@@ -127,6 +128,7 @@ export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TRTMC_BINARY="$PWD/build/trtmc"
 export TRTMC_RUNTIME_ROOT="$PWD/build"
 export TRTMC_NATIVE_BUILD_DIR="$PWD/build"
+export CMAKE_PREFIX_PATH="$PWD/build${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 export TRTMC_MINIMAX_M3_MODEL_DIR=/path/to/pinned/checkpoint
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/minimax_m3/tests --e2e-model minimax_m3 -q -s

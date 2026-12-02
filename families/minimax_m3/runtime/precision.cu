@@ -2,14 +2,18 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <NvInferRuntime.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <initializer_list>
 #include <limits>
-#include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/c_env_api.h>
-#include <tvm/ffi/function.h>
+#include <mutex>
+#include <new>
 
 namespace {
 __global__ void gemma_norm(const float* input, const float* weight, float* output, int width) {
@@ -37,39 +41,6 @@ __global__ void gemma_norm(const float* input, const float* weight, float* outpu
     }
 }
 
-void run(tvm::ffi::TensorView input, tvm::ffi::TensorView weight, tvm::ffi::TensorView output) {
-    for (const auto& tensor : {input, weight, output}) {
-        const auto dtype = tensor.dtype();
-        if (!tensor.IsContiguous() || tensor.device().device_type != kDLCUDA ||
-            tensor.device().device_id != input.device().device_id || dtype.code != kDLFloat ||
-            dtype.bits != 32 || dtype.lanes != 1)
-            TVM_FFI_THROW(ValueError)
-                << "minimax_m3 normalization requires contiguous CUDA FP32 tensors";
-    }
-    if ((input.ndim() != 2 && input.ndim() != 3) || weight.ndim() != 1 ||
-        output.ndim() != input.ndim() || input.size(input.ndim() - 1) != weight.size(0) ||
-        (weight.size(0) != 128 && weight.size(0) != 6144) || input.numel() < 1 ||
-        input.numel() / weight.size(0) > std::numeric_limits<int>::max())
-        TVM_FFI_THROW(ValueError) << "minimax_m3 normalization tensor shape mismatch";
-    for (int dimension = 0; dimension < input.ndim(); ++dimension)
-        if (input.size(dimension) != output.size(dimension))
-            TVM_FFI_THROW(ValueError) << "minimax_m3 normalization output shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, input.device().device_id));
-    const auto* source = reinterpret_cast<const float*>(static_cast<const char*>(input.data_ptr()) +
-                                                        input.byte_offset());
-    const auto* scale = reinterpret_cast<const float*>(static_cast<const char*>(weight.data_ptr()) +
-                                                       weight.byte_offset());
-    auto* destination =
-        reinterpret_cast<float*>(static_cast<char*>(output.data_ptr()) + output.byte_offset());
-    gemma_norm<<<static_cast<unsigned>(input.numel() / weight.size(0)), 256, 0, stream>>>(
-        source, scale, destination, static_cast<int>(weight.size(0)));
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 normalization launch failed: " << cudaGetErrorString(error);
-}
-
 __global__ void merge_experts(const float* residual, const float* shared, const float* values,
                               const float* weights, float* output, std::size_t count) {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -87,40 +58,7 @@ __global__ void merge_experts(const float* residual, const float* shared, const 
     output[index] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(residual[index], mixture)));
 }
 
-void merge(tvm::ffi::TensorView residual, tvm::ffi::TensorView shared, tvm::ffi::TensorView values,
-           tvm::ffi::TensorView weights, tvm::ffi::TensorView output) {
-    for (const auto& tensor : {residual, shared, values, weights, output}) {
-        const auto dtype = tensor.dtype();
-        if (!tensor.IsContiguous() || tensor.device().device_type != kDLCUDA ||
-            tensor.device().device_id != residual.device().device_id || dtype.code != kDLFloat ||
-            dtype.bits != 32 || dtype.lanes != 1)
-            TVM_FFI_THROW(ValueError)
-                << "minimax_m3 expert merge requires contiguous CUDA FP32 tensors";
-    }
-    if (residual.ndim() != 2 || shared.ndim() != 2 || values.ndim() != 3 || weights.ndim() != 2 ||
-        output.ndim() != 2 || residual.size(0) < 1 || residual.size(0) > 128 ||
-        residual.size(1) != 6144 || shared.size(0) != residual.size(0) || shared.size(1) != 6144 ||
-        output.size(0) != residual.size(0) || output.size(1) != 6144 ||
-        values.size(0) != residual.size(0) || values.size(1) != 4 || values.size(2) != 6144 ||
-        weights.size(0) != residual.size(0) || weights.size(1) != 4)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 expert merge tensor shape mismatch";
-    const auto pointer = [](tvm::ffi::TensorView tensor) {
-        return reinterpret_cast<float*>(static_cast<char*>(tensor.data_ptr()) +
-                                        tensor.byte_offset());
-    };
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
-    const auto count = static_cast<std::size_t>(residual.numel());
-    merge_experts<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        pointer(residual), pointer(shared), pointer(values), pointer(weights), pointer(output),
-        count);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 expert merge launch failed: " << cudaGetErrorString(error);
-}
-// Re-evaluate the small router in FP64. Its FP32 GEMM tensor supplies the
-// output shape; the independently reduced logits define the numeric result.
+// Reduce the router dot product in FP64, then round the logit before sigmoid.
 __global__ void router_scores(const float* hidden, const float* weight, float* output) {
     __shared__ double sums[256];
     const int row = blockIdx.x;
@@ -160,51 +98,6 @@ __global__ void router_weights(const float* selected, float* output, int rows) {
             __ddiv_rn(__dmul_rn(2.0, static_cast<double>(selected[row * 4 + slot])), total));
 }
 
-void check_float(tvm::ffi::TensorView tensor, int device) {
-    const auto dtype = tensor.dtype();
-    if (!tensor.IsContiguous() || tensor.device().device_type != kDLCUDA ||
-        tensor.device().device_id != device || dtype.code != kDLFloat || dtype.bits != 32 ||
-        dtype.lanes != 1)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 routing requires contiguous CUDA FP32 tensors";
-}
-float* data(tvm::ffi::TensorView tensor) {
-    return reinterpret_cast<float*>(static_cast<char*>(tensor.data_ptr()) + tensor.byte_offset());
-}
-void scores(tvm::ffi::TensorView logits, tvm::ffi::TensorView hidden, tvm::ffi::TensorView weight,
-            tvm::ffi::TensorView output) {
-    for (const auto& tensor : {logits, hidden, weight, output})
-        check_float(tensor, hidden.device().device_id);
-    if (hidden.ndim() != 2 || hidden.size(0) < 1 || hidden.size(0) > 128 ||
-        hidden.size(1) != 6144 || weight.ndim() != 2 || weight.size(0) != 128 ||
-        weight.size(1) != 6144 || logits.ndim() != 2 || logits.size(0) != hidden.size(0) ||
-        logits.size(1) != 128 || output.ndim() != 2 || output.size(0) != hidden.size(0) ||
-        output.size(1) != 128)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 routing scores shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, hidden.device().device_id));
-    router_scores<<<dim3(static_cast<unsigned>(hidden.size(0)), 128), 256, 0, stream>>>(
-        data(hidden), data(weight), data(output));
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 routing scores launch failed: " << cudaGetErrorString(error);
-}
-void routing_weights(tvm::ffi::TensorView selected, tvm::ffi::TensorView output) {
-    for (const auto& tensor : {selected, output})
-        check_float(tensor, selected.device().device_id);
-    if (selected.ndim() != 2 || selected.size(0) < 1 || selected.size(0) > 128 ||
-        selected.size(1) != 4 || output.ndim() != 2 || output.size(0) != selected.size(0) ||
-        output.size(1) != 4)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 routing weights shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, selected.device().device_id));
-    router_weights<<<1, 128, 0, stream>>>(data(selected), data(output),
-                                          static_cast<int>(selected.size(0)));
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 routing weights launch failed: " << cudaGetErrorString(error);
-}
 // One bounded causal head per block. Preserve FP32 score/probability
 // boundaries while evaluating each reduction before its rounding boundary.
 __global__ void causal_attention(const float* query, const float* key, const float* value,
@@ -244,29 +137,6 @@ __global__ void causal_attention(const float* query, const float* key, const flo
                            static_cast<double>(value[(position * 4 + head / 16) * 128 + column])));
     output[(row * 64 + head) * 128 + column] =
         __bfloat162float(__float2bfloat16_rn(__double2float_rn(sum)));
-}
-void attention(tvm::ffi::TensorView query, tvm::ffi::TensorView key, tvm::ffi::TensorView value,
-               tvm::ffi::TensorView output) {
-    for (const auto& tensor : {query, key, value, output})
-        check_float(tensor, query.device().device_id);
-    const auto valid = [](tvm::ffi::TensorView tensor, int rows, int heads) {
-        return tensor.ndim() == 3 && tensor.size(0) == rows && tensor.size(1) == heads &&
-               tensor.size(2) == 128;
-    };
-    if (query.ndim() != 3 || query.size(0) < 1 || query.size(0) > 128 ||
-        !valid(query, static_cast<int>(query.size(0)), 64) ||
-        !valid(key, static_cast<int>(query.size(0)), 4) ||
-        !valid(value, static_cast<int>(query.size(0)), 4) ||
-        !valid(output, static_cast<int>(query.size(0)), 64))
-        TVM_FFI_THROW(ValueError) << "minimax_m3 causal attention shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, query.device().device_id));
-    causal_attention<<<dim3(static_cast<unsigned>(query.size(0)), 64), 128, 0, stream>>>(
-        data(query), data(key), data(value), data(output));
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 causal attention launch failed: " << cudaGetErrorString(error);
 }
 // Pinned sgl-deep-gemm 0.2.7 NVFP4 pre-dispatch: per-token outer
 // multiplier, FP8 per-16 scale, then FP4 codes. The outer multiplier remains
@@ -312,23 +182,6 @@ __global__ void nv_input_quantize(const float* input, float* encoded, float* out
         outer[row * width + column] = multiplier;
     }
 }
-void nv_input(tvm::ffi::TensorView input, tvm::ffi::TensorView encoded,
-              tvm::ffi::TensorView outer) {
-    for (const auto& tensor : {input, encoded, outer})
-        check_float(tensor, input.device().device_id);
-    if (input.ndim() != 2 || input.size(0) < 1 || input.size(0) > 128 || input.size(1) != 6144 ||
-        encoded.ndim() != 2 || outer.ndim() != 2 || encoded.size(0) != input.size(0) ||
-        outer.size(0) != input.size(0) || encoded.size(1) != 6144 || outer.size(1) != 6144)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 NVFP4 input quantization shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, input.device().device_id));
-    nv_input_quantize<<<static_cast<unsigned>(input.size(0)), 256, 0, stream>>>(
-        data(input), data(encoded), data(outer), 6144);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 NVFP4 input quantization launch failed: " << cudaGetErrorString(error);
-}
 __global__ void rotary_position(const float* input, const float* cosine, const float* sine,
                                 float* output, int heads, std::size_t count) {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -350,38 +203,286 @@ __global__ void rotary_position(const float* input, const float* cosine, const f
                                        : __dadd_rn(__dmul_rn(right, c), __dmul_rn(left, s));
     output[index] = __bfloat162float(__float2bfloat16_rn(__double2float_rn(rotated)));
 }
-void rope(tvm::ffi::TensorView input, tvm::ffi::TensorView cosine, tvm::ffi::TensorView sine,
-          tvm::ffi::TensorView output) {
-    for (const auto& tensor : {input, cosine, sine, output})
-        check_float(tensor, input.device().device_id);
-    if (input.ndim() != 3 || input.size(0) < 1 || input.size(0) > 128 ||
-        (input.size(1) != 4 && input.size(1) != 64) || input.size(2) != 128 || output.ndim() != 3 ||
-        output.size(0) != input.size(0) || output.size(1) != input.size(1) ||
-        output.size(2) != 128 || cosine.ndim() != 2 || sine.ndim() != 2 ||
-        cosine.size(0) < input.size(0) || cosine.size(0) > 128 || sine.size(0) != cosine.size(0) ||
-        cosine.size(1) != 32 || sine.size(1) != 32)
-        TVM_FFI_THROW(ValueError) << "minimax_m3 rotary position shape mismatch";
-    const auto stream =
-        reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, input.device().device_id));
-    const auto count = static_cast<std::size_t>(input.numel());
-    rotary_position<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        data(input), data(cosine), data(sine), data(output), static_cast<int>(input.size(1)),
-        count);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess)
-        TVM_FFI_THROW(RuntimeError)
-            << "minimax_m3 rotary position launch failed: " << cudaGetErrorString(error);
+
+constexpr char kPluginName[] = "MiniMaxM3Precision";
+constexpr char kPluginVersion[] = "1";
+
+// These values are serialized and are also used by precision.py.
+enum class Operation : int32_t {
+    kNorm = 0,
+    kMerge = 1,
+    kScores = 2,
+    kAttention = 3,
+    kNvInput = 4,
+    kRope = 5,
+    kWeights = 6,
+};
+
+bool matches(const nvinfer1::Dims& dims, std::initializer_list<int64_t> expected) noexcept {
+    return dims.nbDims == static_cast<int>(expected.size()) &&
+           std::equal(expected.begin(), expected.end(), dims.d);
 }
+
+bool float_linear(const nvinfer1::PluginTensorDesc& tensor) noexcept {
+    return tensor.type == nvinfer1::DataType::kFLOAT &&
+           tensor.format == nvinfer1::TensorFormat::kLINEAR;
+}
+
+class PrecisionPlugin final : public nvinfer1::IPluginV3,
+                              public nvinfer1::IPluginV3OneCore,
+                              public nvinfer1::IPluginV3OneBuild,
+                              public nvinfer1::IPluginV3OneRuntime {
+  public:
+    explicit PrecisionPlugin(int32_t operation) noexcept : operation_(operation) {}
+
+    const char* getPluginName() const noexcept override { return kPluginName; }
+    const char* getPluginVersion() const noexcept override { return kPluginVersion; }
+    const char* getPluginNamespace() const noexcept override { return ""; }
+
+    nvinfer1::IPluginCapability*
+    getCapabilityInterface(nvinfer1::PluginCapabilityType type) noexcept override {
+        switch (type) {
+        case nvinfer1::PluginCapabilityType::kCORE:
+            return static_cast<nvinfer1::IPluginV3OneCore*>(this);
+        case nvinfer1::PluginCapabilityType::kBUILD:
+            return static_cast<nvinfer1::IPluginV3OneBuild*>(this);
+        case nvinfer1::PluginCapabilityType::kRUNTIME:
+            return static_cast<nvinfer1::IPluginV3OneRuntime*>(this);
+        }
+        return nullptr;
+    }
+
+    PrecisionPlugin* clone() noexcept override {
+        return new (std::nothrow) PrecisionPlugin(operation_);
+    }
+
+    nvinfer1::IPluginV3* attachToContext(nvinfer1::IPluginResourceContext*) noexcept override {
+        return clone();
+    }
+
+    int32_t getNbOutputs() const noexcept override {
+        return operation() == Operation::kNvInput ? 2 : 1;
+    }
+
+    int32_t getOutputDataTypes(nvinfer1::DataType* outputs, int32_t output_count,
+                               const nvinfer1::DataType* inputs,
+                               int32_t count) const noexcept override {
+        if (!inputs || !outputs || count != input_count() || output_count != getNbOutputs())
+            return -1;
+        if (!std::all_of(inputs, inputs + count,
+                         [](auto dtype) { return dtype == nvinfer1::DataType::kFLOAT; }))
+            return -1;
+        std::fill_n(outputs, output_count, nvinfer1::DataType::kFLOAT);
+        return 0;
+    }
+
+    int32_t getOutputShapes(const nvinfer1::DimsExprs* inputs, int32_t count,
+                            const nvinfer1::DimsExprs*, int32_t shape_count,
+                            nvinfer1::DimsExprs* outputs, int32_t output_count,
+                            nvinfer1::IExprBuilder&) noexcept override {
+        if (!inputs || !outputs || count != input_count() || shape_count != 0 ||
+            output_count != getNbOutputs() || inputs[0].nbDims < 2 || inputs[0].nbDims > 3)
+            return -1;
+        std::fill_n(outputs, output_count, inputs[0]);
+        if (operation() == Operation::kScores) {
+            if (inputs[0].nbDims != 2 || inputs[1].nbDims != 2)
+                return -1;
+            outputs[0].d[1] = inputs[1].d[0];
+        }
+        return 0;
+    }
+
+    bool supportsFormatCombination(int32_t index, const nvinfer1::DynamicPluginTensorDesc* tensors,
+                                   int32_t count, int32_t output_count) noexcept override {
+        return tensors && count == input_count() && output_count == getNbOutputs() && index >= 0 &&
+               index < count + output_count && float_linear(tensors[index].desc);
+    }
+
+    int32_t configurePlugin(const nvinfer1::DynamicPluginTensorDesc* inputs, int32_t count,
+                            const nvinfer1::DynamicPluginTensorDesc* outputs,
+                            int32_t output_count) noexcept override {
+        if (!inputs || !outputs || count != input_count() || output_count != getNbOutputs())
+            return -1;
+        return 0;
+    }
+
+    int32_t onShapeChange(const nvinfer1::PluginTensorDesc* inputs, int32_t count,
+                          const nvinfer1::PluginTensorDesc* outputs,
+                          int32_t output_count) noexcept override {
+        if (!inputs || !outputs || count != input_count() || output_count != getNbOutputs() ||
+            !std::all_of(inputs, inputs + count, float_linear) ||
+            !std::all_of(outputs, outputs + output_count, float_linear))
+            return -1;
+        return valid_shapes(inputs, outputs) ? 0 : -1;
+    }
+
+    int32_t enqueue(const nvinfer1::PluginTensorDesc* input_desc,
+                    const nvinfer1::PluginTensorDesc* output_desc, const void* const* inputs,
+                    void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        if (onShapeChange(input_desc, input_count(), output_desc, getNbOutputs()) != 0 || !inputs ||
+            !outputs || !std::all_of(inputs, inputs + input_count(), nonnull) ||
+            !std::all_of(outputs, outputs + getNbOutputs(), nonnull))
+            return -1;
+
+        const auto& shape = input_desc[0].dims;
+        const auto rows = static_cast<int>(shape.d[0]);
+        const auto input = [inputs](int index) { return static_cast<const float*>(inputs[index]); };
+        auto* output = static_cast<float*>(outputs[0]);
+        switch (operation()) {
+        case Operation::kNorm:
+            gemma_norm<<<static_cast<unsigned>(shape.nbDims == 3 ? rows * shape.d[1] : rows), 256,
+                         0, stream>>>(input(0), input(1), output,
+                                      static_cast<int>(shape.d[shape.nbDims - 1]));
+            break;
+        case Operation::kMerge: {
+            const int size = rows * 6144;
+            merge_experts<<<(size + 255) / 256, 256, 0, stream>>>(input(0), input(1), input(2),
+                                                                  input(3), output, size);
+            break;
+        }
+        case Operation::kScores:
+            router_scores<<<dim3(rows, 128), 256, 0, stream>>>(input(0), input(1), output);
+            break;
+        case Operation::kAttention:
+            causal_attention<<<dim3(rows, 64), 128, 0, stream>>>(input(0), input(1), input(2),
+                                                                 output);
+            break;
+        case Operation::kNvInput:
+            nv_input_quantize<<<rows, 256, 0, stream>>>(input(0), output,
+                                                        static_cast<float*>(outputs[1]), 6144);
+            break;
+        case Operation::kRope: {
+            const int heads = static_cast<int>(shape.d[1]);
+            const int size = rows * heads * 128;
+            rotary_position<<<(size + 255) / 256, 256, 0, stream>>>(input(0), input(1), input(2),
+                                                                    output, heads, size);
+            break;
+        }
+        case Operation::kWeights:
+            router_weights<<<1, 128, 0, stream>>>(input(0), output, rows);
+            break;
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
+    const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept override {
+        return &fields_;
+    }
+
+  private:
+    static bool nonnull(const void* pointer) noexcept { return pointer != nullptr; }
+
+    Operation operation() const noexcept { return static_cast<Operation>(operation_); }
+
+    int input_count() const noexcept {
+        switch (operation()) {
+        case Operation::kNorm:
+        case Operation::kScores:
+            return 2;
+        case Operation::kMerge:
+            return 4;
+        case Operation::kAttention:
+        case Operation::kRope:
+            return 3;
+        case Operation::kNvInput:
+        case Operation::kWeights:
+            return 1;
+        }
+        return 0;
+    }
+
+    bool valid_shapes(const nvinfer1::PluginTensorDesc* inputs,
+                      const nvinfer1::PluginTensorDesc* outputs) const noexcept {
+        const auto& shape = inputs[0].dims;
+        if (shape.nbDims < 2 || shape.nbDims > 3 || shape.d[0] < 1 || shape.d[0] > 128)
+            return false;
+        const auto rows = shape.d[0];
+        const auto& result = outputs[0].dims;
+        switch (operation()) {
+        case Operation::kNorm: {
+            const auto width = shape.d[shape.nbDims - 1];
+            if ((width != 128 && width != 6144) || !matches(inputs[1].dims, {width}))
+                return false;
+            if (shape.nbDims == 2)
+                return matches(result, {rows, width});
+            const auto heads = shape.d[1];
+            return heads > 0 && heads <= std::numeric_limits<int>::max() / rows &&
+                   matches(result, {rows, heads, width});
+        }
+        case Operation::kMerge:
+            return matches(shape, {rows, 6144}) && matches(inputs[1].dims, {rows, 6144}) &&
+                   matches(inputs[2].dims, {rows, 4, 6144}) && matches(inputs[3].dims, {rows, 4}) &&
+                   matches(result, {rows, 6144});
+        case Operation::kScores:
+            return matches(shape, {rows, 6144}) && matches(inputs[1].dims, {128, 6144}) &&
+                   matches(result, {rows, 128});
+        case Operation::kAttention:
+            return matches(shape, {rows, 64, 128}) && matches(inputs[1].dims, {rows, 4, 128}) &&
+                   matches(inputs[2].dims, {rows, 4, 128}) && matches(result, {rows, 64, 128});
+        case Operation::kNvInput:
+            return matches(shape, {rows, 6144}) && matches(result, {rows, 6144}) &&
+                   matches(outputs[1].dims, {rows, 6144});
+        case Operation::kRope: {
+            const auto heads = shape.d[1];
+            const auto positions = inputs[1].dims.d[0];
+            return (heads == 4 || heads == 64) && matches(shape, {rows, heads, 128}) &&
+                   positions >= rows && positions <= 128 &&
+                   matches(inputs[1].dims, {positions, 32}) &&
+                   matches(inputs[2].dims, {positions, 32}) && matches(result, {rows, heads, 128});
+        }
+        case Operation::kWeights:
+            return matches(shape, {rows, 4}) && matches(result, {rows, 4});
+        }
+        return false;
+    }
+
+    const int32_t operation_;
+    const nvinfer1::PluginField field_{"operation", &operation_, nvinfer1::PluginFieldType::kINT32,
+                                       1};
+    const nvinfer1::PluginFieldCollection fields_{1, &field_};
+};
+
+class PrecisionCreator final : public nvinfer1::IPluginCreatorV3One {
+  public:
+    const char* getPluginName() const noexcept override { return kPluginName; }
+    const char* getPluginVersion() const noexcept override { return kPluginVersion; }
+    const char* getPluginNamespace() const noexcept override { return ""; }
+    const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override { return &fields_; }
+
+    nvinfer1::IPluginV3* createPlugin(const char*, const nvinfer1::PluginFieldCollection* fields,
+                                      nvinfer1::TensorRTPhase) noexcept override {
+        if (!fields || fields->nbFields != 1 || !fields->fields)
+            return nullptr;
+        const auto& field = fields->fields[0];
+        if (!field.name || std::strcmp(field.name, "operation") != 0 || !field.data ||
+            field.type != nvinfer1::PluginFieldType::kINT32 || field.length != 1)
+            return nullptr;
+        int32_t operation;
+        std::memcpy(&operation, field.data, sizeof(operation));
+        if (operation < static_cast<int32_t>(Operation::kNorm) ||
+            operation > static_cast<int32_t>(Operation::kWeights))
+            return nullptr;
+        return new (std::nothrow) PrecisionPlugin(operation);
+    }
+
+  private:
+    const nvinfer1::PluginField field_{"operation", nullptr, nvinfer1::PluginFieldType::kINT32, 1};
+    const nvinfer1::PluginFieldCollection fields_{1, &field_};
+};
 } // namespace
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, run);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(merge, merge);
-
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(scores, scores);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(routing_weights, routing_weights);
-
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(attention, attention);
-
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(nv_input, nv_input);
-
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(rope, rope);
+extern "C" const char* trtmc_minimax_m3_initialize_precision() noexcept {
+    static PrecisionCreator creator;
+    static std::mutex mutex;
+    try {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto* registry = getPluginRegistry();
+        if (registry && (registry->getCreator(kPluginName, kPluginVersion, "") ||
+                         registry->registerCreator(creator, "") ||
+                         registry->getCreator(kPluginName, kPluginVersion, "")))
+            return nullptr;
+    } catch (...) {
+        return "MiniMax M3 TensorRT plugin registration failed";
+    }
+    return "MiniMax M3 TensorRT plugin registration failed";
+}

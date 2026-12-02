@@ -9,39 +9,10 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
-#if TRTMC_MINIMAX_M3_HAS_PRECISION
-#include "trtmc/byok.h"
-
-#include <dlfcn.h>
-#include <filesystem>
-#include <mutex>
-#endif
+extern "C" const char* trtmc_minimax_m3_initialize_precision() noexcept;
 
 namespace trtmc::minimax_m3 {
 namespace {
-void load_precision() {
-#if TRTMC_MINIMAX_M3_HAS_PRECISION
-    static std::once_flag once;
-    std::call_once(once, [] {
-        static const int location_anchor = 0;
-        Dl_info location{};
-        if (!dladdr(&location_anchor, &location) || !location.dli_fname)
-            throw std::runtime_error("minimax_m3 cannot locate its precision module");
-        const auto library = std::filesystem::canonical(location.dli_fname).parent_path() /
-                             "libtrtmc_minimax_m3_precision.so";
-        trtmc::load_byok_kernel(library.string(), "run", "minimax_m3.gemma_norm");
-        trtmc::load_byok_kernel(library.string(), "merge", "minimax_m3.moe_merge");
-        trtmc::load_byok_kernel(library.string(), "scores", "minimax_m3.router_scores");
-        trtmc::load_byok_kernel(library.string(), "attention", "minimax_m3.causal_attention");
-        trtmc::load_byok_kernel(library.string(), "nv_input", "minimax_m3.nv_input");
-        trtmc::load_byok_kernel(library.string(), "rope", "minimax_m3.rope");
-        trtmc::load_byok_kernel(library.string(), "routing_weights", "minimax_m3.router_weights");
-    });
-#else
-    throw std::runtime_error(
-        "minimax_m3 precision module requires a native build with BYOK enabled");
-#endif
-}
 const internal::ConfigField fields[] = {
     {"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{int64_t{2}},
      "Maximum greedy continuation tokens; prefix and output must fit the bundle capacity."}};
@@ -76,10 +47,12 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend) : weights_(reader) {
         config.at("precision") != "bf16" || config.at("hidden_size") != 6144 ||
         config.at("vocab_size") != 200064 || eos_.empty() ||
         config.value("nvfp4_input_scale", std::string{}) != "per_token" ||
-        config.value("normalization", std::string{}) != "fp64_byok" ||
         config.value("rotary_precision", std::string{}) != "fp64")
         throw std::runtime_error("minimax_m3 bundle contract mismatch");
-    load_precision();
+    if (config.value("normalization", std::string{}) != "fp64_trt_plugin")
+        throw std::runtime_error("minimax_m3 precision plans require a rebuilt bundle");
+    if (const char* error = trtmc_minimax_m3_initialize_precision())
+        throw std::runtime_error(error);
     raw = reader.read_section("tokenizer.json");
     tokenizer_ = CreateBpeTokenizer(raw.data(), raw.size(), false);
     for (const std::string kind :

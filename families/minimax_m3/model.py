@@ -171,7 +171,7 @@ def build(request, writer):
         "runtime.json",
         dict(
             precision=request.precision,
-            normalization="fp64_byok",
+            normalization="fp64_trt_plugin",
             nvfp4_input_scale="per_token",
             rotary_precision="fp64",
             max_sequence_length=capacity,

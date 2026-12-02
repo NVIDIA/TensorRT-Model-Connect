@@ -49,11 +49,7 @@ def test_routing_scores_match_decimal_sigmoid_after_exact_dot():
     def definition(graph):
         hidden = graph.input("hidden", (-1, 6144))
         weight = graph.input("weight", (128, 6144))
-        return {
-            "scores": add_precision_kernel(
-                graph.net, "router_scores", [graph.mm(hidden, weight), hidden, weight]
-            )
-        }
+        return {"scores": add_precision_kernel(graph.net, "router_scores", [hidden, weight])}
 
     runner = Runner(definition)
     hidden = np.ones((1, 6144), np.float32)
