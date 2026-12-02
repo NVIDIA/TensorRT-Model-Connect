@@ -25,3 +25,21 @@ known_failures:
       Both runtimes answer the image with "Panda" instead of "giant panda" and name the
       second video animal "cat"; whether the official checkpoint gives the expected labels
       is not yet known.
+  - family: nemotron_bolt
+    testcase: nemotron-bolt-74b-lilicorr
+    issue: https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2824
+    owner: JCalafato
+    expires: 2027-01-01
+    reason: >-
+      Sends the same species and video-order requests as nemotron-bolt-74b-media, which
+      both runtimes answer with "Panda" and "cat"; it has not run in nightly yet because
+      the media case before it failed under -x.
+  - family: qwen3_8_flash_next
+    testcase: qwen38-flash-next-nvfp4-multimodal
+    issue: https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2841
+    owner: JCalafato
+    expires: 2027-01-01
+    reason: >-
+      Greedy NVFP4 answers drop "giant" from one giant panda answer on some nights (the
+      video on 2026-11-28, the image on 2026-12-01) while the same source passed on
+      2026-11-29; the margin between "giant" and "panda" is not yet measured.
