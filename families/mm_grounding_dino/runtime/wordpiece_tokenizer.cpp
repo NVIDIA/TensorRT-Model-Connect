@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -412,13 +413,11 @@ class WordPieceTokenizer final : public ITokenizer {
 
         validate_model(j);
         parse_model_config(j);
-        if (j.contains("decoder") && !j["decoder"].is_null()) {
-            const auto& decoder = j.at("decoder");
-            if (decoder.value("type", "") != "WordPiece")
-                throw std::runtime_error("Expected a WordPiece decoder");
-            mDecoderPrefix = decoder.value("prefix", "##");
-            mDecoderCleanup = decoder.value("cleanup", true);
-        }
+        const auto& decoder = j.at("decoder");
+        if (!decoder.is_object() || decoder.value("type", "") != "WordPiece")
+            throw std::runtime_error("Expected a WordPiece decoder");
+        mDecoderPrefix = decoder.at("prefix").get<std::string>();
+        mDecoderCleanup = decoder.at("cleanup").get<bool>();
         parse_vocab(j);
         parse_normalizer(j);
         if (j.contains("pre_tokenizer") && !j["pre_tokenizer"].is_null() &&
@@ -447,7 +446,13 @@ class WordPieceTokenizer final : public ITokenizer {
         auto& model = j["model"];
         mUnkToken = model.value("unk_token", "[UNK]");
         mContinuingPrefix = model.value("continuing_subword_prefix", "##");
-        mMaxCharsPerWord = model.value("max_input_chars_per_word", 100);
+        if (model.contains("max_input_chars_per_word")) {
+            const auto& limit = model.at("max_input_chars_per_word");
+            if (!limit.is_number_unsigned() || limit == 0 ||
+                limit.get<std::uint64_t>() > std::numeric_limits<std::int32_t>::max())
+                throw std::runtime_error("Invalid WordPiece input length limit");
+            mMaxCharsPerWord = limit.get<std::int32_t>();
+        }
     }
 
     void parse_vocab(const nlohmann::json& j) {

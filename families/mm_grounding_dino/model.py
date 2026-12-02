@@ -30,7 +30,7 @@ from safetensors import safe_open
 from . import config as config_module, decoder_builder, encoder_builder
 from . import graph as g, position_builder, projection_builder
 from . import query_selection_builder, swin_builder, text_builder
-from .tokenizer import build_wordpiece_tokenizer
+from .tokenizer import build_wordpiece_tokenizer, validate_phrase_tokens
 
 _DEFAULT_IMAGE_SIZE = 800
 # The reference demo keeps boxes above 0.3 and phrases above 0.25.
@@ -212,6 +212,7 @@ def build(request, writer) -> None:
     _validate_checkpoint_weights(weights, cfg)
     embedding_rows = weights["model.text_backbone.embeddings.word_embeddings.weight"].shape[0]
     tokenizer_json = build_wordpiece_tokenizer(model_dir, embedding_rows=embedding_rows)
+    validate_phrase_tokens(tokenizer_json)
 
     writer.set_header(family="mm_grounding_dino", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", build_detector_engine(

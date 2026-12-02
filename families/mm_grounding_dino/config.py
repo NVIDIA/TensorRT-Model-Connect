@@ -48,11 +48,29 @@ def _triple(values, label):
     return [float(value) for value in values]
 
 
+def _read_json(path):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate MM Grounding DINO metadata key: {key}")
+            result[key] = value
+        return result
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def _require_defaults(raw, expected):
+    for key, value in expected.items():
+        if raw.get(key, value) != value:
+            raise ValueError(f"{key} disagrees with the supported Large All topology")
+
+
 def resolve(model_dir: str | Path, *, image_size: int) -> dict:
     path = Path(model_dir) / "config.json"
     if not path.is_file():
         raise FileNotFoundError(f"missing mm_grounding_dino config: {path}")
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = _read_json(path)
+    _require_defaults(raw, {"layer_norm_eps": 1e-5, "decoder_cls_embed_share": False})
 
     if raw.get("model_type") != "mm-grounding-dino":
         raise ValueError("Expected mm-grounding-dino model metadata")
@@ -69,6 +87,7 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
     backbone = raw.get("backbone_config") or {}
     if str(backbone.get("model_type", "swin")) != "swin":
         raise NotImplementedError("mm_grounding_dino supports only the Swin backbone")
+    _require_defaults(backbone, {"layer_norm_eps": 1e-5, "hidden_act": "gelu", "mlp_ratio": 4})
     depths = _positive_ints(backbone["depths"], "depths")
     heads = _positive_ints(backbone["num_heads"], "num_heads")
     out_indices = _positive_ints(backbone["out_indices"], "out_indices")
@@ -80,6 +99,7 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
         raise ValueError("Expected a four-stage Swin pyramid with patch size four")
 
     text = raw.get("text_config") or {}
+    _require_defaults(text, {"layer_norm_eps": 1e-12, "hidden_act": "gelu", "hidden_size": 768})
     if (_positive_int(text.get("num_attention_heads", 12), "num_attention_heads") != 12):
         raise ValueError("Expected twelve BERT attention heads")
     for key, expected in (
@@ -102,15 +122,16 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
     processor = Path(model_dir) / "preprocessor_config.json"
     mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
     if processor.is_file():
-        payload = json.loads(processor.read_text(encoding="utf-8"))
+        payload = _read_json(processor)
+        _require_defaults(payload, {"rescale_factor": 1.0 / 255.0})
         mean = _triple(payload.get("image_mean", mean), "image_mean")
         std = _triple(payload.get("image_std", std), "image_std")
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
             means, deviations = np.asarray([mean, std], dtype=np.float32)
-            endpoints = (np.array([[0.0], [1.0]]) - means) / deviations
+            endpoints = (np.array([[0.0], [1.0]], dtype=np.float32) - means) / deviations
         if not np.isfinite(means).all():
             raise ValueError("image_mean must be finite in FP32")
-        if not np.isfinite(deviations).all() or (deviations <= 0).any() or not (np.abs(endpoints) <= np.finfo(np.float32).max).all():
+        if not np.isfinite(deviations).all() or (deviations <= 0).any() or not np.isfinite(endpoints).all():
             raise ValueError("image_std must give finite FP32 normalization")
         if payload.get("do_normalize", True) is not True:
             raise NotImplementedError("mm_grounding_dino requires a normalising preprocessor")

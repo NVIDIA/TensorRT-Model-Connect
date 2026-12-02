@@ -65,11 +65,12 @@ MMGroundingDinoRuntimeConfig parse_config(const std::vector<char>& data) {
     config.box_threshold = finite_float(json.at("box_threshold"), "box_threshold");
     config.text_threshold = finite_float(json.at("text_threshold"), "text_threshold");
     for (std::size_t i = 0; i < config.preprocess.image_std.size(); ++i) {
-        const double deviation = config.preprocess.image_std[i];
-        const double mean = config.preprocess.image_mean[i];
-        const double limit = std::numeric_limits<float>::max();
-        if (deviation <= 0.0 || std::abs(mean) / deviation > limit ||
-            std::abs(1.0 - mean) / deviation > limit)
+        const float deviation = config.preprocess.image_std[i];
+        const float mean = config.preprocess.image_mean[i];
+        const float low = 0.0F - mean;
+        const float high = 1.0F - mean;
+        if (deviation <= 0.0F || !std::isfinite(low / deviation) ||
+            !std::isfinite(high / deviation))
             throw std::runtime_error("MM Grounding DINO image_std must give finite normalization");
     }
     if (config.max_text_len < 4 || config.d_model % 2 != 0 || config.box_threshold < 0.0F ||

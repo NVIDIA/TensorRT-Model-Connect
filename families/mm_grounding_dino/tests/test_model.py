@@ -196,3 +196,12 @@ def test_checkpoint_override_evidence_marks_revision_unverified(tmp_path, monkey
     directory, evidence = _model_dir({"hf_id": "example/model", "hf_revision": "pinned"})
     assert directory == tmp_path
     assert evidence == {"source": "local_override", "directory": str(tmp_path), "revision": "unverified"}
+
+
+
+def test_duplicate_checkpoint_setting_is_rejected(tmp_path):
+    checkpoint = _model_dir(tmp_path)
+    path = checkpoint / "config.json"
+    path.write_text(path.read_text().replace('{"model_type"', '{"max_text_len": 4, "model_type"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate.*max_text_len"):
+        config_module.resolve(checkpoint, image_size=800)

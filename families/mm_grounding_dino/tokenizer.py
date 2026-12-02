@@ -23,3 +23,11 @@ def build_wordpiece_tokenizer(model_dir: Path, *, embedding_rows: int | None = N
         if base.get(token["content"]) != token["id"]:
             raise ValueError("An added MM Grounding DINO token disagrees with the base vocabulary")
     return serialized.encode("utf-8")
+
+
+
+def validate_phrase_tokens(serialized: bytes) -> None:
+    vocab = json.loads(serialized)["model"]["vocab"]
+    expected = {"[CLS]": 101, "[SEP]": 102, ".": 1012, "?": 1029}
+    if any(vocab.get(token) != token_id for token, token_id in expected.items()):
+        raise ValueError("MM Grounding DINO vocabulary uses unexpected phrase delimiter IDs")

@@ -6,7 +6,7 @@ import json
 import pytest
 from tokenizers import Tokenizer
 
-from families.mm_grounding_dino.tokenizer import build_wordpiece_tokenizer
+from families.mm_grounding_dino.tokenizer import build_wordpiece_tokenizer, validate_phrase_tokens
 
 
 def test_tokenizer_is_constructed_from_the_local_bert_vocab(tmp_path):
@@ -36,3 +36,12 @@ def test_added_id_must_have_a_matching_base_vocabulary_entry(tmp_path, monkeypat
 
     with pytest.raises(ValueError, match="base vocabulary"):
         build_wordpiece_tokenizer(tmp_path, embedding_rows=32)
+
+
+
+def test_phrase_delimiter_ids_match_native_masking():
+    vocab = {"[CLS]": 101, "[SEP]": 102, ".": 1012, "?": 1029}
+    validate_phrase_tokens(json.dumps({"model": {"vocab": vocab}}).encode())
+    vocab["."] = 3
+    with pytest.raises(ValueError, match="delimiter IDs"):
+        validate_phrase_tokens(json.dumps({"model": {"vocab": vocab}}).encode())

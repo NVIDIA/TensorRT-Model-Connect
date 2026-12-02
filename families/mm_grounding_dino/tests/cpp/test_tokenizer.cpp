@@ -14,6 +14,7 @@
 
 int main() {
     const std::string config = R"({
+        "decoder": {"type":"WordPiece", "prefix":"##", "cleanup":true},
         "normalizer": {"type":"BertNormalizer", "lowercase":true},
         "model": {"type":"WordPiece", "vocab":{
             "[PAD]":0, "[UNK]":1, "[CLS]":2, "[SEP]":3, "[MASK]":4,
@@ -43,6 +44,14 @@ int main() {
             return true;
         }
     };
+    auto missing_decoder = config;
+    const auto decoder_key = missing_decoder.find("\"decoder\"");
+    const auto decoder_end = missing_decoder.find('}', decoder_key);
+    missing_decoder.erase(decoder_key, decoder_end - decoder_key + 2);
+    if (!rejected(missing_decoder)) {
+        std::fputs("A missing WordPiece decoder was accepted\n", stderr);
+        return EXIT_FAILURE;
+    }
     for (const auto& invalid : {std::string{"\"car\":5"}, std::string{"\"car\":6.5"}}) {
         auto changed = config;
         changed.replace(changed.find("\"car\":6"), 7, invalid);
