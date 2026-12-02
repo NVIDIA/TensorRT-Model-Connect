@@ -83,8 +83,7 @@ def _protect_cache_directories(root):
             path.chmod(0o755)
 
 
-@pytest.mark.parametrize("deduplicated", [False, True])
-def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
+def _link_corpus_blob(corpus, tmp_path, deduplicated):
     source_file = corpus / "tokenizers/punkt_tab.zip"
     contents = b"approx\n"
     assert source_file.read_bytes() != contents
@@ -102,12 +101,30 @@ def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicat
     source_file.unlink()
     source_file.symlink_to(model_blob)
     _protect_cache_directories(tmp_path)
+    return source_file, contents
+
+
+@pytest.mark.parametrize("deduplicated", [False, True])
+def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
+    source_file, contents = _link_corpus_blob(corpus, tmp_path, deduplicated)
 
     with reference_nltk.private_corpus(corpus) as staged:
         copy = staged / source_file.relative_to(corpus)
         assert copy.read_bytes() == contents
         assert not copy.is_symlink()
         assert copy.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize(
+    ("deduplicated", "directory"), [(False, "model/blobs"), (True, "blobs/shard")]
+)
+def test_group_writable_blob_directory_is_rejected(corpus, tmp_path, deduplicated, directory):
+    _link_corpus_blob(corpus, tmp_path, deduplicated)
+    (tmp_path / directory).chmod(0o775)
+
+    with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("A group-writable blob directory became trusted")
 
 
 def test_nonregular_corpus_entry_is_rejected(corpus):
