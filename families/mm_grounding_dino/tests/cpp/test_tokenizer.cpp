@@ -1,0 +1,29 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "families/mm_grounding_dino/runtime/tokenizer.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+int main() {
+    const std::string config = R"({
+        "normalizer": {"type":"BertNormalizer", "lowercase":true},
+        "model": {"type":"WordPiece", "vocab":{
+            "[PAD]":0, "[UNK]":1, "[CLS]":2, "[SEP]":3, "[MASK]":4,
+            "cafe":5, "car":6, "—":7, "ς":8, "σ":9
+        }}
+    })";
+    auto tokenizer = trtmc::CreateMMGroundingDinoTokenizer(config.data(), config.size(), true);
+    const std::vector<std::int32_t> expected{2, 5, 7, 6, 9, 3};
+    if (tokenizer->encode("CAFĒ—c\u200Dar Σ") != expected) {
+        std::fputs("WordPiece Unicode normalization differs from BertNormalizer\n", stderr);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

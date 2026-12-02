@@ -1,0 +1,150 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build-side unit tests for mm_grounding_dino: config, request contract, prompt derivation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from families.mm_grounding_dino import config as config_module
+from families.mm_grounding_dino import model as model_module
+from families.mm_grounding_dino import text_builder
+
+_MINIMAL = {
+    "model_type": "mm-grounding-dino",
+    "architectures": ["MMGroundingDinoForObjectDetection"],
+    "two_stage": True,
+    "embedding_init_target": True,
+    "d_model": 256,
+    "num_feature_levels": 5,
+    "positional_embedding_temperature": 20,
+    "decoder_bbox_embed_share": False,
+    "backbone_config": {
+        "model_type": "swin", "depths": [2, 2, 18, 2],
+        "num_heads": [6, 12, 24, 48], "out_indices": [1, 2, 3, 4],
+        "patch_size": 4, "window_size": 12,
+    },
+    "text_config": {"num_hidden_layers": 12, "num_attention_heads": 12},
+    "num_queries": 900,
+    "max_text_len": 256,
+}
+
+
+def _model_dir(tmp_path: Path, **overrides) -> Path:
+    raw = json.loads(json.dumps(_MINIMAL))
+    raw.update(overrides)
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"two_stage": False},
+        {"embedding_init_target": False},
+        {"position_embedding_type": "learned"},
+        {"activation_function": "gelu"},
+        {"backbone_config": {"model_type": "resnet"}},
+    ],
+)
+def test_resolve_rejects_unsupported_checkpoints(tmp_path: Path, overrides: dict) -> None:
+    with pytest.raises(NotImplementedError):
+        config_module.resolve(_model_dir(tmp_path, **overrides), image_size=800)
+
+
+class _Request:
+    def __init__(self, **kwargs):
+        self.model_dir = kwargs.pop("model_dir", ".")
+        self.task = kwargs.pop("task", "image_text_to_boxes")
+        self.backend = kwargs.pop("backend", "trt")
+        self.precision = kwargs.pop("precision", "fp32")
+        self.dynamic_kv_cache = False
+        self.max_batch_size = 1
+        self.tensor_parallel_size = 1
+        self.context_parallel_size = 1
+        self.video_num_frames = None
+        self.max_sequence_length = None
+        self.quantization = None
+        self.fp32_layers = ()
+        self.mtp_seq_len = None
+        self.image_height = 800
+        self.image_width = 800
+        self.verbose = False
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"task": "object_detection"}, ValueError),
+        ({"backend": "onnx"}, ValueError),
+        ({"backend": "trt_rtx"}, ValueError),
+        ({"precision": "int8"}, ValueError),
+        ({"precision": "fp16"}, ValueError),
+        ({"precision": "bf16"}, ValueError),
+        ({"max_batch_size": 4}, NotImplementedError),
+        ({"tensor_parallel_size": 2}, NotImplementedError),
+        ({"context_parallel_size": 2}, NotImplementedError),
+        ({"video_num_frames": 8}, NotImplementedError),
+        ({"quantization": "fp8"}, NotImplementedError),
+        ({"fp32_layers": (1,)}, NotImplementedError),
+        ({"mtp_seq_len": 2}, NotImplementedError),
+        ({"dynamic_kv_cache": True}, NotImplementedError),
+        ({"image_height": 800, "image_width": 1333}, NotImplementedError),
+        ({"image_height": 801, "image_width": 801}, ValueError),
+        ({"image_height": 64, "image_width": 64}, ValueError),
+    ],
+)
+def test_build_rejects_unsupported_requests(tmp_path, overrides: dict, error: type) -> None:
+    with pytest.raises(error):
+        model_module.build(_Request(model_dir=_model_dir(tmp_path), **overrides), writer=None)
+
+
+def test_phrase_structure_matches_the_reference() -> None:
+    # [CLS] a cat . a remote control . [SEP]
+    ids = [101, 1037, 4937, 1012, 1037, 6556, 2491, 1012, 102]
+    block, positions = text_builder.block_masks_and_positions(ids)
+    assert positions.tolist() == [0, 0, 1, 0, 0, 1, 2, 0, 0]
+    # Inside a phrase, yes; across phrases, no; special tokens stand alone.
+    assert block[1][2] and block[2][1]
+    assert not block[1][5] and not block[5][1]
+    assert block[0].tolist() == [True] + [False] * 8
+    assert block[8].tolist() == [False] * 8 + [True]
+
+
+def test_padding_is_masked_and_the_diagonal_survives() -> None:
+    ids = [101, 1037, 4937, 1012, 102]
+    block, _ = text_builder.block_masks_and_positions(ids)
+    padded = np.zeros((8, 8), dtype=bool)
+    padded[:5, :5] = block
+    attention = np.array([1, 1, 1, 1, 1, 0, 0, 0])
+    additive = text_builder.self_attention_mask(padded, attention)
+    assert additive.shape == (1, 8, 8)
+    # A fully masked softmax row is NaN; every row keeps its own diagonal.
+    assert np.all(np.diagonal(additive[0]) == 0.0)
+    assert additive[0][0][5] < 0.0 and additive[0][5][0] < 0.0
+    keys = text_builder.key_mask(attention)
+    assert keys.shape == (1, 1, 8)
+    assert np.all(keys[0, 0, :5] == 0.0) and np.all(keys[0, 0, 5:] < 0.0)
+
+
+def test_decoder_uses_the_weight_set_for_each_layer(monkeypatch) -> None:
+    from families.mm_grounding_dino import decoder_builder
+
+    monkeypatch.setattr(decoder_builder.g, "add_linear", lambda _, x, weight, bias, dtype: x * weight + bias)
+    config = {"decoder_bbox_embed_share": False, "box_head_layers": 1}
+    weights = {
+        "bbox_embed.0.layers.0.weight": 2.0,
+        "bbox_embed.0.layers.0.bias": -1.0,
+        "model.decoder.bbox_embed.5.layers.0.weight": 4.0,
+        "model.decoder.bbox_embed.5.layers.0.bias": 0.5,
+    }
+
+    assert decoder_builder._box_delta(None, 3.0, weights, config, 0, np.float32) == 5.0
+    assert decoder_builder._box_delta(None, 3.0, weights, config, 5, np.float32) == 12.5
