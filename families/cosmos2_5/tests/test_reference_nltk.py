@@ -76,7 +76,8 @@ def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
 @pytest.mark.parametrize("deduplicated", [False, True])
 def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
     source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
-    contents = source_file.read_bytes()
+    contents = b"approx\n"
+    assert source_file.read_bytes() != contents
     model_blob = tmp_path / "model" / "blobs" / "punkt"
     model_blob.parent.mkdir()
     if deduplicated:
@@ -114,3 +115,20 @@ def test_oversized_corpus_entry_is_rejected(corpus):
     with pytest.raises(ValueError, match="too large"):
         with reference_nltk.private_corpus(corpus):
             pytest.fail("An oversized corpus file became available")
+
+
+@pytest.mark.parametrize("destination", ["outside.txt", "unrelated-model/blobs/punkt"])
+def test_model_blob_link_cannot_escape_to_unrelated_files(corpus, tmp_path, destination):
+    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    outside = tmp_path / destination
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_bytes(b"unexpected\n")
+    link = tmp_path / "model" / "blobs" / "punkt"
+    link.parent.mkdir()
+    link.symlink_to(outside)
+    source_file.unlink()
+    source_file.symlink_to(link)
+
+    with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("An unrelated file became available as corpus data")
