@@ -68,10 +68,17 @@ class Model final : public internal::IModel, public internal::IImageToMetricGeom
         input.data = pixels.data();
         input.shape = kPixels;
         input.dtype = DType::kFloat32;
-        const std::lock_guard<std::mutex> lock(mutex_);
-        const auto outputs = engine_->forward({{"pixel_values", input}});
-        return metric_geometry(output(outputs, "inverse_depth", kDepth), kInputSide,
-                               *output(outputs, "field_of_view", kFov), request.image.height,
+        std::vector<float> inverse_depth(static_cast<std::size_t>(kInputSide) * kInputSide);
+        float fov;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            const auto outputs = engine_->forward({{"pixel_values", input}});
+            // The backend reuses its output buffers on the next forward pass.
+            std::copy_n(output(outputs, "inverse_depth", kDepth), inverse_depth.size(),
+                        inverse_depth.data());
+            fov = *output(outputs, "field_of_view", kFov);
+        }
+        return metric_geometry(inverse_depth.data(), kInputSide, fov, request.image.height,
                                request.image.width);
     }
 

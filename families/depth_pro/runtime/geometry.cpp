@@ -19,14 +19,17 @@ struct Sample {
     double fraction;
 };
 
+Sample sample_at(std::uint32_t src, double scale, std::uint32_t index) {
+    const auto position = std::clamp(scale * (index + 0.5) - 0.5, 0.0, double(src - 1));
+    const auto first = static_cast<std::uint32_t>(position);
+    return {first, std::min(first + 1, src - 1), position - first};
+}
+
 std::vector<Sample> sampling(std::uint32_t src, std::uint32_t dst) {
     std::vector<Sample> result(dst);
     const auto scale = static_cast<double>(src) / dst;
-    for (std::uint32_t index = 0; index < dst; ++index) {
-        const auto position = std::clamp(scale * (index + 0.5) - 0.5, 0.0, double(src - 1));
-        const auto left = static_cast<std::uint32_t>(position);
-        result[index] = {left, std::min(left + 1, src - 1), position - left};
-    }
+    for (std::uint32_t index = 0; index < dst; ++index)
+        result[index] = sample_at(src, scale, index);
     return result;
 }
 
@@ -123,20 +126,22 @@ internal::MetricGeometryResult metric_geometry(const float* inverse_depth, int s
     result.depth.resize(count);
     result.points.resize(3 * count);
     result.valid.resize(count, 1);
-    const auto ys = sampling(side, height);
-    const auto xs = sampling(side, width);
+    const auto vertical_scale = static_cast<double>(side) / height;
+    const auto horizontal_scale = static_cast<double>(side) / width;
     const auto pixel = [&](std::uint32_t y, std::uint32_t x) {
         return static_cast<double>(inverse_depth[static_cast<std::size_t>(y) * side + x]);
     };
 
     for (std::uint32_t y = 0; y < height; ++y) {
+        const auto sy = sample_at(side, vertical_scale, y);
         const double camera_y = (static_cast<double>(y) / height - 0.5) / fy;
         for (std::uint32_t x = 0; x < width; ++x) {
             const double camera_x = (static_cast<double>(x) / width - 0.5) / fx;
             const auto i = static_cast<std::size_t>(y) * width + x;
             // Interpolation and positive scale commute. Calibrating in double
             // after interpolation avoids overflowing a finite FP32 map.
-            const double value = sample(pixel, ys[y], xs[x]) * calibration;
+            const auto sx = sample_at(side, horizontal_scale, x);
+            const double value = sample(pixel, sy, sx) * calibration;
             const double z = 1.0 / std::clamp(value, 1e-4, 1e4);
             result.depth[i] = static_cast<float>(z);
             result.points[3 * i] = static_cast<float>(camera_x * z);

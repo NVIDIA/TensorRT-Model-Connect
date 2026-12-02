@@ -5,12 +5,36 @@
 
 #include "families/depth_pro/runtime/geometry.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <stdexcept>
+
+namespace {
+
+std::size_t largest_allocation = 0;
+
+} // namespace
+
+// This test executable measures allocations made by the geometry call.
+void* operator new(std::size_t size) {
+    largest_allocation = std::max(largest_allocation, size);
+    if (void* p = std::malloc(size == 0 ? 1 : size))
+        return p;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
 
 namespace {
 
@@ -44,6 +68,20 @@ int main() {
     near(geometry.points.at(1), -0.25F, 1e-7F);
     near(geometry.points.at(2), 0.5F, 1e-7F);
     near(geometry.points.at(3), 0.0F, 1e-7F);
+
+    largest_allocation = 0;
+    const auto panorama = depth_pro::metric_geometry(inverse.data(), 2, 90.0F, 1, 4096);
+    if (largest_allocation > panorama.points.size() * sizeof(float))
+        throw std::runtime_error("Panorama allocated a destination-axis sampling table");
+    near(panorama.depth.front(), 0.5F, 1e-7F);
+    near(panorama.depth.back(), 1.0F / 6.0F, 1e-7F);
+    const std::array<float, 4> vertical{1, 1, 3, 3};
+    largest_allocation = 0;
+    const auto strip = depth_pro::metric_geometry(vertical.data(), 2, 90.0F, 4096, 1);
+    if (largest_allocation > strip.points.size() * sizeof(float))
+        throw std::runtime_error("Vertical strip allocated a destination-axis sampling table");
+    near(strip.depth.front(), 0.5F, 1e-7F);
+    near(strip.depth.back(), 1.0F / 6.0F, 1e-7F);
 
     // A low-precision (FP16) inverse depth would round these samples to zero
     // before the FOV scale can bring them above the lower depth clamp.
