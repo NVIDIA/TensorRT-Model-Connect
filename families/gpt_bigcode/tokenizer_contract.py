@@ -13,7 +13,10 @@ def _byte_alphabet() -> tuple[str, ...]:
 
 
 def load_tokenizer(data: bytes) -> dict:
-    return parse_json_object(data, "tokenizer.json")
+    # Preserve the lexical distinction so unsigned ID checks match the native and reference parsers.
+    return parse_json_object(
+        data, "tokenizer.json", parse_int=lambda raw: -0.0 if raw == "-0" else int(raw)
+    )
 
 
 def _check_pipeline(document: dict, model: dict) -> None:

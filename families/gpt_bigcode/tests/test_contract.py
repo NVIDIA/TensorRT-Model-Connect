@@ -151,3 +151,46 @@ def test_model_config_cannot_hide_non_default_decoding_with_a_generation_file():
     generation = {"_from_model_config": True, "eos_token_id": 0}
     with pytest.raises(ValueError, match="repetition_penalty"):
         parse_config(raw, generation)
+
+
+@pytest.mark.parametrize("target", ["vocab", "added_tokens"])
+def test_tokenizer_signed_zero_is_rejected_before_bundle_build(target):
+    import json
+
+    from families.gpt_bigcode.tokenizer_contract import (
+        _byte_alphabet,
+        check_tokenizer,
+        load_tokenizer,
+    )
+
+    vocab = dict(zip(_byte_alphabet(), range(1, 257), strict=True))
+    vocab["<stop>"] = 0
+    document = {
+        "version": "1.0",
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Digits", "individual_digits": True},
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": True},
+            ],
+        },
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "added_tokens": [
+            {
+                "id": 0,
+                "content": "<stop>",
+                "special": True,
+                "lstrip": False,
+                "rstrip": False,
+                "single_word": False,
+                "normalized": False,
+            }
+        ],
+    }
+    check_tokenizer(load_tokenizer(json.dumps(document).encode()), len(vocab))
+    field = '"<stop>": 0' if target == "vocab" else '"id": 0'
+    raw = json.dumps(document).replace(field, field[:-1] + "-0").encode()
+    message = "contiguous vocabulary IDs" if target == "vocab" else "literal vocabulary specials"
+    with pytest.raises(ValueError, match=message):
+        check_tokenizer(load_tokenizer(raw), len(vocab))

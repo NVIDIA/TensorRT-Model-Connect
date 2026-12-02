@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import json
 import math
 from dataclasses import dataclass
@@ -195,7 +197,9 @@ def parse_config(raw: dict, generation: dict | None) -> GPTBigCodeConfig:
     )
 
 
-def parse_json_object(data: bytes | str, name: str) -> dict:
+def parse_json_object(
+    data: bytes | str, name: str, *, parse_int: Callable[[str], int | float] = int
+) -> dict:
     """One standard JSON object of valid Unicode text: a repeated key, which the parser would
     silently collapse, NaN or Infinity, which are not JSON, a number past the double range and a
     lone surrogate are refused."""
@@ -218,7 +222,7 @@ def parse_json_object(data: bytes | str, name: str) -> dict:
             data = data.decode("utf-8")
         except UnicodeDecodeError as error:
             raise ValueError(f"GPTBigCode {name} is not UTF-8 text") from error
-    value = json.loads(data, object_pairs_hook=unique, parse_constant=standard)
+    value = json.loads(data, object_pairs_hook=unique, parse_constant=standard, parse_int=parse_int)
     if not isinstance(value, dict):
         raise ValueError(f"GPTBigCode {name} must contain one JSON object")
     pending: list[object] = [value]

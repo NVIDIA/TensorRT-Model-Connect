@@ -96,6 +96,18 @@ void test_tokenizer() {
             "other supplementary letters keep all bytes");
     require(sparse_tokenizer.encode("񀀀", 3) == Ids{128, 128, 128},
             "BPE with no unknown token drops an unavailable leading byte");
+    auto signed_zero = document.dump();
+    const std::string zero_entry = R"("Ā":0)";
+    const auto zero_pos = signed_zero.find(zero_entry);
+    require(zero_pos != std::string::npos, "fixture has a serialized zero vocabulary ID");
+    signed_zero.insert(zero_pos + zero_entry.size() - 1, "-");
+    rejects([&] { Tokenizer invalid(signed_zero); },
+            "signed zero is not an unsigned vocabulary ID");
+    for (const auto& id : {json(-1), json(0.0), json(std::numeric_limits<uint64_t>::max())}) {
+        auto invalid_id = document;
+        invalid_id["model"]["vocab"]["Ā"] = id;
+        rejects([&] { Tokenizer invalid(invalid_id.dump()); }, "invalid vocabulary ID");
+    }
     auto duplicate = document;
     duplicate["model"]["vocab"]["12"] = 49;
     rejects([&] { Tokenizer invalid(duplicate.dump()); }, "duplicate vocabulary ID");
@@ -122,6 +134,11 @@ void test_sampler() {
     for (int i = 0; i < 128; ++i)
         saw_last |= full.sample({0.0F, 0.0F, 0.0F, 0.0F}) == 3;
     require(saw_last, "top_k=0 includes the entire vocabulary");
+
+    Sampler combined(SamplingParams{1.0, 0, 0.7, 0.3, 7});
+    for (int i = 0; i < 128; ++i)
+        require(combined.sample({0.0F, -1.0F, -2.0F}) == 0,
+                "top_p uses the mass retained by min_p");
 }
 
 void probe(const char* path) {

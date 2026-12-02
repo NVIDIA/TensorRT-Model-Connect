@@ -71,7 +71,7 @@ std::int32_t Sampler::sample(const std::vector<float>& logits) {
             ++keep;
     }
     if (params_.top_p < 1.0) {
-        const double total = std::accumulate(weights.begin(), weights.end(), 0.0);
+        const double total = std::accumulate(weights.begin(), weights.begin() + keep, 0.0);
         double cumulative = 0.0;
         std::int32_t nucleus = 0;
         while (nucleus < keep) {
