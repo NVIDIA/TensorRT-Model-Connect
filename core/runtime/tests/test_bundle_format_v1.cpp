@@ -83,6 +83,29 @@ void test_copy_section(const std::filesystem::path& directory) {
     check(fails("data", output), "stream copy detects truncation after validation");
 }
 
+void test_replaced_bundle(const std::filesystem::path& directory) {
+    const auto path = directory / "published.bundle";
+    const auto replacement = directory / "replacement.bundle";
+    const std::string header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{"data":{"offset":0,"length":4}}})";
+    write_bundle(path, header, "old!");
+    const auto open_reader = [&] {
+        const trtmc::BundleReader reader(path.string());
+        return trtmc::BundleReader(reader);
+    };
+    const auto existing = open_reader();
+    write_bundle(replacement, header, "new!");
+    std::filesystem::rename(replacement, path);
+
+    const auto range = existing.read_section_range("data", 0, 3);
+    check(std::string(range.begin(), range.end()) == "old", "open reader keeps original range");
+    std::ostringstream original;
+    existing.copy_section("data", original);
+    check(original.str() == "old!", "open reader streams original file");
+    const auto current = open_reader().read_section("data");
+    check(std::string(current.begin(), current.end()) == "new!", "new reader sees replacement");
+}
+
 } // namespace
 
 int main() {
@@ -162,6 +185,7 @@ int main() {
     check(read_throws(out_of_bounds), "out of bounds section rejected");
 
     test_copy_section(directory);
+    test_replaced_bundle(directory);
     std::filesystem::remove_all(directory);
     std::cerr << (failures == 0 ? "ALL PASSED\n" : "SOME FAILED\n");
     return failures;

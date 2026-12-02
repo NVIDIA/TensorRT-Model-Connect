@@ -6,11 +6,14 @@
 
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 int main(int argc, char** argv) {
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return 2;
     try {
+        const auto max_tokens =
+            argc == 4 ? std::stoul(argv[3]) : std::numeric_limits<std::size_t>::max();
         std::ifstream input(argv[1], std::ios::binary);
         std::string raw((std::istreambuf_iterator<char>(input)), {});
         auto tokenizer = trtmc::CreateBpeTokenizer(raw.data(), raw.size(), false);
@@ -19,8 +22,9 @@ int main(int argc, char** argv) {
         requests >> samples;
         nlohmann::json result = nlohmann::json::array();
         for (const auto& sample : samples) {
-            auto ids = sample.is_array() ? sample.get<std::vector<int32_t>>()
-                                         : tokenizer->encode(sample.get<std::string>());
+            auto ids = sample.is_array()
+                           ? sample.get<std::vector<int32_t>>()
+                           : tokenizer->encode(sample.get_ref<const std::string&>(), max_tokens);
             result.push_back({{"ids", ids}, {"decoded", tokenizer->decode(ids)}});
         }
         std::cout << result.dump() << '\n';

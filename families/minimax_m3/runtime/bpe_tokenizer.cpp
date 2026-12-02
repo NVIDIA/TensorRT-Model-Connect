@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <array>
 #include <climits>
-#include <limits>
+#include <functional>
 #include <nlohmann/json.hpp>
+#include <queue>
 #include <stdexcept>
 #include <unicode/normalizer2.h>
 #include <unicode/regex.h>
+#include <unicode/stringpiece.h>
 #include <unicode/unistr.h>
 #include <unicode/utf8.h>
 #include <unordered_map>
@@ -19,6 +21,15 @@
 
 namespace trtmc {
 namespace {
+// Canonically equivalent strings have the same NFD code-point count. A
+// canonical decomposition has at most four code points, and each source
+// code point takes at most four UTF-8 bytes.
+constexpr std::size_t kRawBytesPerNormalizedByte = 16;
+
+[[noreturn]] void prefix_too_long() {
+    throw std::invalid_argument("minimax_m3 prefix and requested output must fit bundle capacity");
+}
+
 std::string utf8(UChar32 point) {
     char buffer[4];
     int32_t size = 0;
@@ -48,6 +59,10 @@ class Tokenizer final : public ITokenizer {
             const int id = item.value();
             vocabulary_[item.key()] = id;
             pieces_[id] = item.key();
+            // The ByteLevel alphabet maps each source byte to one code point.
+            const auto byte_count = std::count_if(item.key().begin(), item.key().end(),
+                                                  [](unsigned char c) { return !U8_IS_TRAIL(c); });
+            max_piece_bytes_ = std::max(max_piece_bytes_, static_cast<std::size_t>(byte_count));
         }
         int rank = 0;
         for (const auto& merge : config.at("model").at("merges")) {
@@ -73,6 +88,7 @@ class Tokenizer final : public ITokenizer {
             if (text.empty())
                 throw std::runtime_error("empty MiniMax added-token content");
             const int id = token.at("id");
+            max_piece_bytes_ = std::max(max_piece_bytes_, text.size());
             added_.emplace_back(text, id);
             pieces_[id] = text;
             vocabulary_[text] = id;
@@ -92,28 +108,35 @@ class Tokenizer final : public ITokenizer {
         if (U_FAILURE(status) || !pattern_)
             throw std::runtime_error("invalid MiniMax tokenizer regex");
     }
-    std::vector<int32_t> encode(const std::string& text) const override {
+    std::vector<int32_t> encode(std::string_view text, std::size_t max_tokens) const override {
         if (text.size() > INT_MAX)
             throw std::invalid_argument("MiniMax tokenizer input is too large");
+        if (!text.empty() &&
+            (text.size() - 1) / kRawBytesPerNormalizedByte / max_piece_bytes_ >= max_tokens)
+            prefix_too_long();
         std::vector<int32_t> result;
         std::size_t position = 0;
         while (position < text.size()) {
-            std::size_t found = std::string::npos;
+            if (result.size() == max_tokens)
+                prefix_too_long();
+            std::size_t found = std::string_view::npos;
             const std::pair<std::string, int>* token = nullptr;
             for (const auto& item : added_) {
                 auto at = text.find(item.first, position);
-                if (at != std::string::npos &&
+                if (at != std::string_view::npos &&
                     (at < found ||
                      (at == found && token && item.first.size() > token->first.size()))) {
                     found = at;
                     token = &item;
                 }
             }
-            const auto end = found == std::string::npos ? text.size() : found;
+            const auto end = found == std::string_view::npos ? text.size() : found;
             if (end > position)
-                encode_plain(text.substr(position, end - position), result);
+                encode_plain(text.substr(position, end - position), result, max_tokens);
             if (!token)
                 break;
+            if (result.size() == max_tokens)
+                prefix_too_long();
             result.push_back(token->second);
             position = found + token->first.size();
         }
@@ -154,11 +177,79 @@ class Tokenizer final : public ITokenizer {
     std::string token_for_id(int32_t id) const override { return pieces_.at(id); }
 
   private:
-    void encode_plain(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_piece(std::string_view bytes, std::vector<int32_t>& result,
+                      std::size_t max_tokens) const {
+        struct Symbol {
+            std::string text;
+            std::size_t previous;
+            std::size_t next;
+        };
+        const auto end = bytes.size();
+        std::vector<Symbol> symbols;
+        symbols.reserve(end);
+        for (std::size_t i = 0; i < end; ++i)
+            symbols.push_back(
+                {bytes_[static_cast<unsigned char>(bytes[i])], i ? i - 1 : end, i + 1});
+
+        // Rank first, then the leftmost occurrence, as in the checkpoint BPE.
+        using Candidate = std::pair<int, std::size_t>;
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> queue;
+        const auto rank = [&](std::size_t left) {
+            const auto& symbol = symbols[left];
+            return ranks_.find(symbol.text + '\0' + symbols[symbol.next].text);
+        };
+        const auto consider = [&](std::size_t left) {
+            if (left != end && symbols[left].next != end) {
+                const auto it = rank(left);
+                if (it != ranks_.end())
+                    queue.emplace(it->second, left);
+            }
+        };
+        for (std::size_t i = 0; i < end; ++i)
+            consider(i);
+        while (!queue.empty()) {
+            const auto [expected_rank, left] = queue.top();
+            queue.pop();
+            auto& symbol = symbols[left];
+            if (symbol.text.empty() || symbol.next == end)
+                continue;
+            const auto it = rank(left);
+            if (it == ranks_.end() || it->second != expected_rank)
+                continue;
+            auto& right = symbols[symbol.next];
+            symbol.text += right.text;
+            right.text.clear();
+            symbol.next = right.next;
+            if (symbol.next != end)
+                symbols[symbol.next].previous = left;
+            consider(symbol.previous);
+            consider(left);
+        }
+        for (const auto& symbol : symbols) {
+            if (symbol.text.empty())
+                continue;
+            if (result.size() == max_tokens)
+                prefix_too_long();
+            result.push_back(vocabulary_.at(symbol.text));
+        }
+    }
+
+    void encode_plain(std::string_view text, std::vector<int32_t>& result,
+                      std::size_t max_tokens) const {
         UErrorCode status = U_ZERO_ERROR;
         const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+        if (U_FAILURE(status) || !nfc)
+            throw std::runtime_error("MiniMax tokenizer initialization failed");
         icu::UnicodeString normalized;
-        nfc->normalize(icu::UnicodeString::fromUTF8(text), normalized, status);
+        nfc->normalize(icu::UnicodeString::fromUTF8(icu::StringPiece(text.data(), text.size())),
+                       normalized, status);
+        if (U_FAILURE(status))
+            throw std::runtime_error("MiniMax tokenizer normalization failed");
+        std::string normalized_bytes;
+        normalized.toUTF8String(normalized_bytes);
+        if (!normalized_bytes.empty() &&
+            (normalized_bytes.size() - 1) / max_piece_bytes_ >= max_tokens - result.size())
+            prefix_too_long();
         std::unique_ptr<icu::RegexMatcher> matcher(pattern_->matcher(normalized, status));
         if (U_FAILURE(status) || !matcher)
             throw std::runtime_error("MiniMax tokenizer normalization failed");
@@ -170,26 +261,7 @@ class Tokenizer final : public ITokenizer {
             consumed = end;
             std::string bytes;
             normalized.tempSubStringBetween(start, end).toUTF8String(bytes);
-            std::vector<std::string> parts;
-            for (unsigned char byte : bytes)
-                parts.push_back(bytes_[byte]);
-            while (parts.size() > 1) {
-                std::size_t selected = parts.size();
-                int best = std::numeric_limits<int>::max();
-                for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
-                    auto it = ranks_.find(parts[i] + std::string(1, '\0') + parts[i + 1]);
-                    if (it != ranks_.end() && it->second < best) {
-                        best = it->second;
-                        selected = i;
-                    }
-                }
-                if (selected == parts.size())
-                    break;
-                parts[selected] += parts[selected + 1];
-                parts.erase(parts.begin() + selected + 1);
-            }
-            for (const auto& part : parts)
-                result.push_back(vocabulary_.at(part));
+            encode_piece(bytes, result, max_tokens);
         }
         if (U_FAILURE(status) || consumed != normalized.length())
             throw std::runtime_error("MiniMax tokenizer regex failed");
@@ -201,6 +273,7 @@ class Tokenizer final : public ITokenizer {
     std::unordered_set<int> special_;
     std::vector<std::pair<std::string, int>> added_;
     std::unique_ptr<icu::RegexPattern> pattern_;
+    std::size_t max_piece_bytes_ = 1;
 };
 } // namespace
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* data, std::size_t size,
