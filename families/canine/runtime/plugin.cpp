@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
 namespace trtmc::canine {
 namespace {
@@ -71,8 +72,11 @@ class Model final : public internal::IModel,
         internal::TokenFeaturesResult result;
         result.features = {forward(ids, false), ids.size(), kHiddenWidth};
         result.tokens.reserve(ids.size());
-        for (std::size_t i = 0; i < ids.size(); ++i)
-            result.tokens.push_back({ids[i], 0, i});
+        const bool framed = std::holds_alternative<std::string_view>(request.text);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const bool inserted = framed && (i == 0 || i == ids.size() - 1);
+            result.tokens.push_back({ids[i], inserted ? -1 : 0, i});
+        }
         return result;
     }
 

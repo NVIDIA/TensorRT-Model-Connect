@@ -10,7 +10,8 @@ Requests shorter than four positions are padded internally and return only real
 positions.
 
 ```bash
-python -m tensorrt_model_connect build google/canine-c --output canine-c.bundle
+python -m tensorrt_model_connect build google/canine-c \
+    --revision dc0eaffdff3fa9161613311c7096eeb3e133ee19 --output canine-c.bundle
 trtmc encode canine-c.bundle --task text_to_token_features --text 'Café and 東京'
 trtmc encode canine-c.bundle --task text_to_pooled_features --text 'Café and 東京'
 ```

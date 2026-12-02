@@ -15,23 +15,23 @@ from tensorrt_model_connect import BuildRequest
 
 
 @pytest.mark.parametrize(
-    "options",
+    ("options", "error"),
     [
-        {"precision": "fp16"},
-        {"precision": "bf16"},
-        {"max_sequence_length": 3},
-        {"max_sequence_length": 2049},
-        {"max_batch_size": 2},
-        {"tensor_parallel_size": 2},
-        {"context_parallel_size": 2},
-        {"quantization": "fp8"},
+        ({"precision": "fp16"}, "requires the trt backend and FP32 precision"),
+        ({"precision": "bf16"}, "requires the trt backend and FP32 precision"),
+        ({"max_sequence_length": 3}, "sequence length must be between 4 and 2048"),
+        ({"max_sequence_length": 2049}, "sequence length must be between 4 and 2048"),
+        ({"max_batch_size": 2}, "requires batch, tensor and context parallel sizes of one"),
+        ({"tensor_parallel_size": 2}, "requires batch, tensor and context parallel sizes of one"),
+        ({"context_parallel_size": 2}, "requires batch, tensor and context parallel sizes of one"),
+        ({"quantization": "fp8"}, "does not support quantization or per-layer precision"),
     ],
 )
-def test_rejects_unsupported_build_modes(tmp_path, options):
+def test_rejects_unsupported_build_modes(tmp_path, options, error):
     request = BuildRequest(
         tmp_path, tmp_path / "out.bundle", "canine", "text_to_token_features", "fp32"
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=error):
         model.build(replace(request, **options), None)
 
 

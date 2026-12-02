@@ -95,7 +95,7 @@ def bundle(request, tmp_path_factory):
     return path
 
 
-def _native_features(bundle_path, prompt, task):
+def _native_features(bundle_path, task, *source):
     binary = _required_path("TRTMC_BINARY")
     runtime_root = _required_path("TRTMC_RUNTIME_ROOT")
     result = subprocess.run(
@@ -107,8 +107,7 @@ def _native_features(bundle_path, prompt, task):
             str(runtime_root),
             "--task",
             task,
-            "--text",
-            prompt,
+            *source,
         ],
         check=True,
         text=True,
@@ -216,12 +215,25 @@ def test_reference_e2e(case_name, request, tmp_path):
         with torch.inference_mode():
             expected = model(**inputs)
     with evidence_stage("native"):
-        native_tokens = _native_features(bundle_path, prompt, TOKEN_TASK)
-        native_pool = _native_features(bundle_path, prompt, POOL_TASK)
+        native_tokens = _native_features(bundle_path, TOKEN_TASK, "--text", prompt)
+        native_pool = _native_features(bundle_path, POOL_TASK, "--text", prompt)
+        if case_name == "canine-c-short-pooler":
+            native_raw = _native_features(
+                bundle_path, TOKEN_TASK, "--token-ids", json.dumps(token_ids)
+            )
+            assert [token["token_id"] for token in native_raw["tokens"]] == token_ids
+            assert [token["input_index"] for token in native_raw["tokens"]] == [0] * valid_length
+            assert native_raw["values"] == native_tokens["values"]
+            record_evidence("pretokenized_input", {"token_ids": token_ids})
     assert native_tokens["task"] == TOKEN_TASK
     assert native_tokens["shape"] == [valid_length, 768]
     native_ids = [token["token_id"] for token in native_tokens["tokens"]]
     assert native_ids == token_ids
+    assert [token["input_index"] for token in native_tokens["tokens"]] == [
+        -1,
+        *([0] * (valid_length - 2)),
+        -1,
+    ]
     assert [token["token_index"] for token in native_tokens["tokens"]] == list(range(valid_length))
     assert native_pool["task"] == POOL_TASK
     assert native_pool["pooling"] == "cls" and native_pool["normalization"] == "none"
