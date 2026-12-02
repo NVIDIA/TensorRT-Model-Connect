@@ -734,7 +734,9 @@ jobs:
     needs: authorize
     if: ${{ needs.authorize.outputs.reuse_stable_cpu != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
+    env:
+      CPP_BUILD_TIMEOUT: 60m
     permissions:
       contents: read
     steps:
