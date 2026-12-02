@@ -27,7 +27,6 @@ _DTYPES = {
 }
 _INDEX = "model.safetensors.index.json"
 _SINGLE = "model.safetensors"
-_FP16_MAX = float(np.finfo(np.float16).max)
 # The safetensors reference implementation refuses headers above 100 MB.
 _MAX_HEADER_BYTES = 100_000_000
 
@@ -55,9 +54,11 @@ def engine_array(values: np.ndarray, precision: str) -> np.ndarray:
     if precision == "fp32":
         return values
     if precision == "fp16":
-        if values.size and float(np.abs(values).max()) > _FP16_MAX:
+        with np.errstate(over="ignore"):
+            rounded = values.astype(np.float16)
+        if not np.isfinite(rounded).all():
             raise ValueError("a weight exceeds the float16 range; build with precision bf16 or fp32")
-        return values.astype(np.float16)
+        return rounded
     if precision == "bf16":
         bits = float32_to_bfloat16_bits(values)
         if np.any((bits & np.uint16(0x7F80)) == np.uint16(0x7F80)):

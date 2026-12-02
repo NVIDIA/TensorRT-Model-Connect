@@ -10,8 +10,8 @@ import math
 import struct
 from dataclasses import dataclass
 
-ARCHITECTURE = "Qwen2AudioForConditionalGeneration"
-MODEL_TYPE = "qwen2_audio"
+from .support import ARCHITECTURE, MODEL_TYPE
+
 # Kernel width of both encoder convolutions.
 CONV_KERNEL = 3
 # Whisper-style front end of the checkpoint's WhisperFeatureExtractor.
@@ -183,12 +183,15 @@ def parse_config(raw: dict) -> Qwen2AudioConfig:
     _optional(text, "head_dim", width // heads, "decoder head_dim must equal hidden_size / num_attention_heads")
     layers = _integer({"num_hidden_layers": 32, **text}, "num_hidden_layers", "text_config", MAX_LAYERS)
     _optional(text, "layer_types", ["full_attention"] * layers, "only full attention layers are supported")
+    kv_heads = text.get("num_key_value_heads", 32)
+    if kv_heads is None:
+        kv_heads = heads
     text_config = TextConfig(
         hidden_size=width,
         intermediate_size=_integer(text, "intermediate_size", "text_config"),
         num_hidden_layers=layers,
         num_attention_heads=heads,
-        num_key_value_heads=_integer({"num_key_value_heads": 32, **text},
+        num_key_value_heads=_integer({"num_key_value_heads": kv_heads},
                                      "num_key_value_heads", "text_config"),
         head_dim=width // heads,
         vocab_size=_integer(text, "vocab_size", "text_config", MAX_WIDTH * 8),

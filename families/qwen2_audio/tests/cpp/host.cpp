@@ -109,6 +109,16 @@ void audio_and_prompt(const Json& fixture) {
                     "mel feature differs from Transformers");
 }
 
+void fft_lengths() {
+    FrontendConfig config;
+    validate_frontend(config, std::vector<float>(201 * config.num_mel_bins));
+    config.n_fft = 14;
+    const std::vector<float> filters(8 * config.num_mel_bins);
+    rejects([&] { validate_frontend(config, filters); },
+            "frontend accepted an unsupported FFT length");
+    rejects([&] { Fft fft(config.n_fft); }, "FFT accepted an unsupported length");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -119,6 +129,7 @@ int main(int argc, char** argv) {
         file >> fixture;
         tokenizer_parity(fixture);
         audio_and_prompt(fixture);
+        fft_lengths();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

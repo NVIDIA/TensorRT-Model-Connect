@@ -17,3 +17,15 @@ def test_qwen2_audio_owns_audio_conditioned_text():
 def test_text_only_qwen2_does_not_resolve_to_the_audio_family():
     config = {"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"]}
     assert describe(ModelMetadata(config=config, model_index={})) is None
+
+
+def test_discovery_matches_the_builder_checkpoint_identity():
+    architecture = "Qwen2AudioForConditionalGeneration"
+    for config in (
+        {"model_type": "qwen2_audio", "architectures": ["Qwen2ForCausalLM"]},
+        {"model_type": "qwen2", "architectures": [architecture]},
+        {"model_type": "qwen2_audio", "architectures": architecture},
+        {"model_type": "qwen2_audio", "architectures": [architecture, "Qwen2ForCausalLM"]},
+        {"model_type": "qwen2_audio"},
+    ):
+        assert describe(ModelMetadata(config=config, model_index={})) is None, config

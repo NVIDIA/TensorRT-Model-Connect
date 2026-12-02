@@ -22,6 +22,17 @@ std::size_t smallest_factor(std::size_t size) {
     return size;
 }
 
+bool is_supported_fft_length(std::int32_t length) {
+    if (length <= 0)
+        return false;
+    auto remainder = static_cast<std::size_t>(length);
+    for (std::size_t factor : {2U, 3U, 5U}) {
+        while (remainder % factor == 0)
+            remainder /= factor;
+    }
+    return remainder == 1;
+}
+
 // Nonzero bin range of every mel filter; a Slaney bank overlaps only neighbours.
 struct SparseFilters {
     std::vector<std::int32_t> first, last;
@@ -46,7 +57,7 @@ SparseFilters sparse_filters(const std::vector<float>& filters, std::int32_t bin
 } // namespace
 
 void validate_frontend(const FrontendConfig& config, const std::vector<float>& filters) {
-    if (config.n_fft <= 0 || config.n_fft % 2 != 0 || config.hop_length <= 0 ||
+    if (!is_supported_fft_length(config.n_fft) || config.n_fft % 2 != 0 || config.hop_length <= 0 ||
         config.num_mel_bins <= 0 || config.chunk_samples <= config.n_fft ||
         config.chunk_samples % config.hop_length != 0 ||
         config.chunk_samples / config.hop_length != config.mel_frames_per_chunk)
@@ -61,15 +72,8 @@ void validate_frontend(const FrontendConfig& config, const std::vector<float>& f
 }
 
 Fft::Fft(std::int32_t length) : length_(length) {
-    if (length <= 0)
-        throw std::invalid_argument("FFT length must be positive");
-    auto remainder = static_cast<std::size_t>(length);
-    for (std::size_t factor : {2U, 3U, 5U}) {
-        while (remainder % factor == 0)
-            remainder /= factor;
-    }
-    if (remainder != 1)
-        throw std::invalid_argument("FFT length must factor into 2, 3 and 5");
+    if (!is_supported_fft_length(length))
+        throw std::invalid_argument("FFT length must be positive and factor into 2, 3 and 5");
     twiddles_.resize(static_cast<std::size_t>(length));
     for (std::size_t index = 0; index < twiddles_.size(); ++index)
         twiddles_[index] = std::polar(1.0, -2.0 * kPi * static_cast<double>(index) / length);

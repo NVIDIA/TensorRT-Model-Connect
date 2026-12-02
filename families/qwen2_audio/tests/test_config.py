@@ -85,3 +85,24 @@ def test_bundle_builder_rejects_non_integer_capacity(tmp_path, capacity):
                            family="qwen2_audio", task="audio_text_to_text", precision="bf16", max_sequence_length=capacity)
     with pytest.raises(ValueError, match="max_sequence_length must be an integer"):
         build(request, object())
+
+
+def test_explicit_null_kv_heads_uses_attention_head_count():
+    raw = checkpoint_config()
+    raw["text_config"]["num_attention_heads"] = 16
+    raw["text_config"]["num_key_value_heads"] = None
+    assert parse_config(raw).text.num_key_value_heads == 16
+
+
+def test_fp16_storage_checks_the_rounded_value():
+    import numpy as np
+
+    from families.qwen2_audio.checkpoint import engine_array
+
+    values = np.array([-65519.0, 65505.0], dtype=np.float32)
+    rounded = engine_array(values, "fp16")
+    assert rounded.dtype == np.float16
+    assert rounded.tolist() == [-65504.0, 65504.0]
+    for value in (-65520.0, 65520.0):
+        with pytest.raises(ValueError, match="float16 range"):
+            engine_array(np.array([value], dtype=np.float32), "fp16")
