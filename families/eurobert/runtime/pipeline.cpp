@@ -44,20 +44,27 @@ std::vector<internal::TaskInstance> TokenClassifier::task_bindings() {
     return {internal::bind<internal::ITextToHeadScores>(*this)};
 }
 
+void TokenClassifier::validate_length(std::size_t length) const {
+    if (length == 0)
+        throw std::invalid_argument("eurobert input has no tokens");
+    if (length > static_cast<std::uint64_t>(config_.max_sequence_length))
+        throw std::invalid_argument("eurobert input has " + std::to_string(length) +
+                                    " tokens; this bundle accepts at most " +
+                                    std::to_string(config_.max_sequence_length));
+}
+
 std::vector<std::int32_t> TokenClassifier::resolve_ids(const internal::TextSource& source) const {
     std::vector<std::int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&source)) {
         ids = encode_(*text);
+        validate_length(ids.size());
     } else {
         const auto given = std::get<Span<const std::int32_t>>(source);
+        validate_length(given.size());
+        if (!given.data())
+            throw std::invalid_argument("eurobert requires storage for explicit token IDs");
         ids.assign(given.begin(), given.end());
     }
-    if (ids.empty())
-        throw std::invalid_argument("eurobert input has no tokens");
-    if (ids.size() > static_cast<std::uint64_t>(config_.max_sequence_length))
-        throw std::invalid_argument("eurobert input has " + std::to_string(ids.size()) +
-                                    " tokens; this bundle accepts at most " +
-                                    std::to_string(config_.max_sequence_length));
     for (const auto id : ids)
         if (id < 0 || id >= config_.vocab_size)
             throw std::invalid_argument("eurobert token ID is outside the vocabulary");

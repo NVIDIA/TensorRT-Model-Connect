@@ -390,7 +390,9 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
             in_vocab != tokenizer.mVocab.end() ? in_vocab->second : next_added_id++;
         if (id != expected)
             unsupported("added token ids do not follow the vocabulary");
-        tokenizer.mAddedTokens.push_back({content, id, added.value("lstrip", false)});
+        const bool strip_left = added.value("lstrip", false);
+        tokenizer.mAddedTokens.push_back({content, id, strip_left});
+        tokenizer.mHasLeftStripTokens |= strip_left;
         tokenizer.mMaxInputBytesPerToken =
             std::max(tokenizer.mMaxInputBytesPerToken, content.size());
     }
@@ -484,9 +486,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
         if (minimum >= limit - ids.size())
             throw std::invalid_argument("eurobert: text byte length cannot fit in the token limit");
     };
-    if (std::none_of(mAddedTokens.begin(), mAddedTokens.end(), [&](const auto& token) {
-            return token.strip_left && text.find(token.content) != std::string_view::npos;
-        }))
+    if (!mHasLeftStripTokens)
         require_budget(text.size(), mMaxInputBytesPerToken);
 
     std::size_t segment_begin = 0;

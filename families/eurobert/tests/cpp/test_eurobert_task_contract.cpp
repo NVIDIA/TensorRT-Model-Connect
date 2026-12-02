@@ -174,6 +174,17 @@ void task_contract() {
     }
     rejects<std::invalid_argument>([&] { task->run({Span<const std::int32_t>{}}, {}); },
                                    "no token ids");
+    const auto before_oversize = observed->calls;
+    try {
+        task->run({Span<const std::int32_t>(nullptr, 5)}, {});
+        throw std::runtime_error("oversized token span accepted");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()).find("accepts at most 4") != std::string_view::npos,
+              "an oversized span is rejected by length without accessing storage");
+    }
+    rejects<std::invalid_argument>([&] { task->run({Span<const std::int32_t>(nullptr, 1)}, {}); },
+                                   "null token storage");
+    check(observed->calls == before_oversize, "rejected explicit ids never reach the engine");
     ConfigEntry entry{"window", std::int64_t(1)};
     rejects<ConfigError>([&] { task->run({std::string_view("text")}, {&entry, 1}); },
                          "a configuration value");
@@ -350,6 +361,13 @@ void tokenizer_contract() {
     check(stripping_tokenizer.encode(std::string(2 * 1024 * 1024, ' ') + "<|mask|>", 2) ==
               std::vector<std::int32_t>({257, 256}),
           "the byte budget preserves whitespace removed by a mask token");
+    try {
+        stripping_tokenizer.encode(std::string("\xff") + std::string(8192, '!'), 4);
+        throw std::runtime_error("invalid UTF-8 accepted");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()).find("UTF-8") != std::string_view::npos,
+              "stripping mode rejects a malformed prefix before scanning the rest");
+    }
     try {
         stripping_tokenizer.encode(std::string(2 * 1024 * 1024, '!') + "<|mask|>", 4);
         throw std::runtime_error("oversized BPE piece accepted");

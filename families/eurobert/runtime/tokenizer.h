@@ -47,6 +47,7 @@ class Tokenizer {
     std::size_t mMaxInputBytesPerToken{1};
     std::int32_t mEos{0};
     bool mHasWhitespacePrefixedTokens{false};
+    bool mHasLeftStripTokens{false};
 };
 
 } // namespace trtmc::eurobert

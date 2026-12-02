@@ -37,6 +37,7 @@ class TokenClassifier final : public internal::IModel, public internal::ITextToH
                                    internal::ConfigView config) override;
 
   private:
+    void validate_length(std::size_t length) const;
     std::vector<std::int32_t> resolve_ids(const internal::TextSource& source) const;
 
     std::unique_ptr<ITrtModule> engine_;
