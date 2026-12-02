@@ -1367,6 +1367,72 @@ def test_only_complete_pipeline_publishes_stable_and_dev_results(
         assert int((tmp_path / "counter").read_text()) == (2 if queued_first else 1)
 
 
+def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
+    """A transient API error while observing the run must not publish a failure."""
+    fake = tmp_path / "gh"
+    fake.write_text(
+        "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
+        "if any(a.startswith('/repos/') and '/actions/runs/' in a for a in sys.argv):\n"
+        " counter=Path(os.environ['COUNTER'])\n"
+        " count=int(counter.read_text())+1 if counter.exists() else 1\n"
+        " counter.write_text(str(count))\n"
+        " if count==1:\n"
+        "  print('gh: Server Error (HTTP 502)', file=sys.stderr); sys.exit(1)\n"
+        " print(os.environ['RUN'])\n"
+        "else: Path(os.environ['CALLS']).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    fake.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    sleep.chmod(0o755)
+    head, merge = "a" * 40, "b" * 40
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _workflow_step_script(
+                "community-ci.yml", "dispatch", "Publish the complete workflow conclusion"
+            ),
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PIPELINE_RUN_ID": "42",
+            "CI_BRANCH": "main",
+            "LANE": "stable",
+            "PR_NUMBER": "17",
+            "HEAD_SHA": head,
+            "STATUS_CONTEXT": "Stable Community CI",
+            "SOURCE_SNAPSHOT": json.dumps({"merge_sha": merge}),
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "example/source",
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "CALLS": str(tmp_path / "calls"),
+            "COUNTER": str(tmp_path / "counter"),
+            "RUN": json.dumps(
+                {
+                    "path": ".github/workflows/community-ci.yml",
+                    "event": "workflow_dispatch",
+                    "head_branch": "main",
+                    "display_title": f"Stable Community CI · PR #17 · head {head} · merge {merge}",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "observation is unavailable" in result.stdout
+    assert int((tmp_path / "counter").read_text()) == 2
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert "state=success" in calls
+    assert "context=Stable Community CI" in calls
+    assert (tmp_path / "output").read_text() == "reported=true\n"
+
+
 @pytest.mark.parametrize("ready_after", [1, 2, 7])
 def test_pr_trigger_waits_for_github_merge_generation_with_a_bounded_retry(tmp_path, ready_after):
     head, base, merge, tree = (value * 40 for value in "abcd")
