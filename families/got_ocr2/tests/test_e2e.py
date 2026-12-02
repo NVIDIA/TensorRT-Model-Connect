@@ -103,6 +103,21 @@ def _expected(checkpoint, image, manifest, case):
     return reference
 
 
+def _record_comparison(label, native_path, reference_path, native, reference, case=None):
+    agreement = int(native["token_ids"] == reference["token_ids"] and native["text"] == reference["text"])
+    checks = [{"name": "exact_transcript_and_tokens", "label": "Exact transcript and token agreement",
+               "scope": "independent_reference", "actual": agreement, "operator": "==", "expected": 1,
+               "passed": agreement == 1}]
+    if case is not None:
+        visible = _normalize_transcript(reference["text"]) == _normalize_transcript(case["reference_transcript"])
+        checks.append({"name": "manifest_transcript", "label": "Reference transcript matches visible invoice text",
+                       "scope": "contract", "actual": visible, "operator": "==", "expected": True, "passed": visible})
+    record_evidence("reference_comparison", {
+        "label": label, "scope": "independent_reference", "enforced": True,
+        "native": native_path, "reference": reference_path, "checks": checks,
+    })
+
+
 @pytest.mark.gpu
 @pytest.mark.trt
 @pytest.mark.e2e
@@ -139,13 +154,7 @@ def test_got_ocr2_e2e(case_name, tmp_path, request):
         record_evidence("native", native)
         assert native["token_ids"] == reference["token_ids"]
         assert native["text"] == reference["text"]
-        record_evidence("reference_comparison", {
-            "label": "GOT-OCR 2.0 transcript and complete continuation",
-            "scope": "independent_reference", "enforced": True,
-            "native": native_path, "reference": reference_path,
-            "checks": [{"name": "exact_transcript_and_tokens", "label": "Exact transcript and token agreement",
-                        "scope": "independent_reference", "actual": 1, "operator": "==", "expected": 1, "passed": True}],
-        })
+        _record_comparison("CLI", native_path, reference_path, native, reference, case)
         for api in ("c", "cpp"):
             executable = native_build / f"test_got_ocr2_sdk_{api}"
             assert executable.is_file()
@@ -155,6 +164,7 @@ def test_got_ocr2_e2e(case_name, tmp_path, request):
             record_evidence(f"sdk_{api}", actual)
             assert actual["token_ids"] == reference["token_ids"]
             assert actual["text"] == reference["text"]
+            _record_comparison(f"SDK {api}", output, reference_path, actual, reference)
             assert actual["result_retained_after_model_release"] is True
             if api == "cpp":
                 assert actual["repeat_matches"] is True and actual["rejection_recovery"] is True

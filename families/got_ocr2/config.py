@@ -107,3 +107,49 @@ def processor_config(config):
     if type(factor) not in (int, float) or not 0 < factor <= 1 or not math.isclose(factor, 1 / 255, rel_tol=1e-8):
         raise ValueError("GOT-OCR 2.0 requires byte-range image rescaling")
     return {"image_mean": mean, "image_std": std, "rescale_factor": factor}
+
+
+def generation_config(config):
+    """Validate that the checkpoint requests the runtime's fixed greedy policy."""
+    token = 151643
+    supported = {
+        "_from_model_config": True, "bos_token_id": token, "eos_token_id": token, "pad_token_id": token,
+        "do_sample": False, "num_beams": 1, "use_cache": True,
+    }
+    extra = config.keys() - supported.keys() - {"transformers_version"}
+    if extra:
+        raise ValueError(f"GOT-OCR 2.0 has unsupported generation options {sorted(extra)}")
+    if "transformers_version" in config and (not isinstance(config["transformers_version"], str)
+                                             or not config["transformers_version"]):
+        raise ValueError("GOT-OCR 2.0 generation configuration has an invalid Transformers version")
+    _check(config, supported)
+
+
+def tokenizer_config(config, vocabulary_size):
+    """Validate the layout consumed by the native ByteLevel output decoder."""
+    model, decoder, added = (config.get(key) for key in ("model", "decoder", "added_tokens"))
+    if not isinstance(model, dict) or model.get("type") != "BPE" or not isinstance(decoder, dict):
+        raise ValueError("GOT-OCR 2.0 requires a BPE ByteLevel tokenizer")
+    vocab = model.get("vocab")
+    if decoder.get("type") != "ByteLevel" or not isinstance(vocab, dict) or not isinstance(added, list):
+        raise ValueError("GOT-OCR 2.0 requires a BPE ByteLevel tokenizer")
+    size = len(vocab)
+    if size + len(added) != vocabulary_size:
+        raise ValueError("GOT-OCR 2.0 requires the complete embedding vocabulary")
+    direct = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    symbols = {chr(code) for code in (*direct, *range(256, 512 - len(direct)))}
+    if (any(not token or not symbols.issuperset(token) or type(index) is not int for token, index in vocab.items())
+            or set(vocab.values()) != set(range(size))):
+        raise ValueError("GOT-OCR 2.0 ByteLevel symbols or base token IDs are invalid")
+    seen = set()
+    for token in added:
+        if not isinstance(token, dict) or token.get("special") is not True:
+            raise ValueError("GOT-OCR 2.0 requires special added tokens")
+        for key in ("id", "content"):
+            if key not in token:
+                raise ValueError(f"GOT-OCR 2.0 added token lacks {key}")
+        index, content = token["id"], token["content"]
+        if (type(index) is not int or not size <= index < vocabulary_size or index in seen
+                or not isinstance(content, str) or not content):
+            raise ValueError("GOT-OCR 2.0 added token ID or text is invalid")
+        seen.add(index)

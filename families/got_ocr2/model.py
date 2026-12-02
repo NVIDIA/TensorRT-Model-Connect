@@ -5,7 +5,8 @@
 
 from pathlib import Path
 
-from .config import IMAGE_TOKENS, MAX_CAPACITY, TEXT, model_config, processor_config, read_config
+from .config import (IMAGE_TOKENS, MAX_CAPACITY, TEXT, generation_config, model_config,
+                     processor_config, read_config, tokenizer_config)
 
 PROMPT_PREFIX = (
     "<|im_start|>system\nYou should follow the instructions carefully and explain your answers in detail."
@@ -19,6 +20,7 @@ def prompt_tokens(tokenizer_path, image_id):
     """Tokenize the complete prompt before splitting at its image positions."""
     from tokenizers import Tokenizer
 
+    tokenizer_config(read_config(tokenizer_path), TEXT["vocab_size"])
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     ids = tokenizer.encode(PROMPT_PREFIX + IMAGE_PLACEHOLDER * IMAGE_TOKENS + PROMPT_SUFFIX,
                            add_special_tokens=False).ids
@@ -38,10 +40,7 @@ def runtime_config(directory, capacity):
     """Resolve the native bundle contract before creating any engine."""
     model = model_config(read_config(directory / "config.json"))
     image = processor_config(read_config(directory / "preprocessor_config.json"))
-    generation = read_config(directory / "generation_config.json")
-    if "eos_token_id" in generation and (type(generation["eos_token_id"]) is not int
-                                         or generation["eos_token_id"] != 151643):
-        raise ValueError("GOT-OCR 2.0 generation configuration has an incompatible EOS token")
+    generation_config(read_config(directory / "generation_config.json"))
     prefix, suffix, stop = prompt_tokens(directory / "tokenizer.json", model["image_token_id"])
     length = len(prefix) + IMAGE_TOKENS + len(suffix)
     if type(capacity) is not int or not length < capacity <= MAX_CAPACITY:
