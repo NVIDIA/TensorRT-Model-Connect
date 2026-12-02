@@ -77,6 +77,12 @@ def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
             pytest.fail("An out-of-cache corpus file became available")
 
 
+def _protect_cache_directories(root):
+    for path in root.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o755)
+
+
 @pytest.mark.parametrize("deduplicated", [False, True])
 def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
     source_file = corpus / "tokenizers/punkt_tab.zip"
@@ -95,6 +101,7 @@ def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicat
         model_blob.chmod(0o644)
     source_file.unlink()
     source_file.symlink_to(model_blob)
+    _protect_cache_directories(tmp_path)
 
     with reference_nltk.private_corpus(corpus) as staged:
         copy = staged / source_file.relative_to(corpus)
@@ -134,6 +141,7 @@ def test_model_blob_link_cannot_escape_to_unrelated_files(corpus, tmp_path, dest
     link.symlink_to(outside)
     source_file.unlink()
     source_file.symlink_to(link)
+    _protect_cache_directories(tmp_path)
 
     with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
         with reference_nltk.private_corpus(corpus):
@@ -148,3 +156,17 @@ def test_archive_writable_by_other_accounts_is_rejected(corpus, mode):
     with pytest.raises(ValueError, match="Corpus archive is writable by other accounts"):
         with reference_nltk.private_corpus(corpus):
             pytest.fail("A writable archive became trusted corpus data")
+
+
+def test_shared_snapshot_cannot_redirect_to_a_different_owned_blob(corpus, tmp_path):
+    source_file = corpus / "tokenizers/punkt_tab.zip"
+    model_blob = tmp_path / "model" / "blobs" / "unrelated"
+    model_blob.parent.mkdir()
+    model_blob.write_bytes(b"unexpected\n")
+    model_blob.chmod(0o444)
+    source_file.unlink()
+    source_file.symlink_to(model_blob)
+
+    with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("A shared directory redirected the corpus to another blob")

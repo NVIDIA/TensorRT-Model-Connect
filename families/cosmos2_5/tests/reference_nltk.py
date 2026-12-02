@@ -13,21 +13,35 @@ _CORPUS_FILES = ("tokenizers/punkt_tab.zip", "corpora/wordnet.zip")
 _MAX_CORPUS_FILE_BYTES = 16 * 1024 * 1024
 
 
-def _hub_blob(entry, resolved, snapshot):
+def _private_parents(path, root, owner):
+    for directory in (path.parent, *path.parent.parents):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+            return False
+        if directory == root:
+            return True
+    return False
+
+
+def _hub_blob(entry, resolved, snapshot, owner):
     if snapshot.parent.name != "snapshots" or not entry.is_symlink():
         return False
     repo_cache = snapshot.parents[1]
+    hub_cache = repo_cache.parent
     model_blobs = repo_cache / "blobs"
     link = Path(os.path.abspath(entry.parent / entry.readlink()))
-    # The Hub may deduplicate a model blob into the shared blob store.
-    return link.parent == model_blobs and (
-        resolved.parent == model_blobs or resolved.is_relative_to(repo_cache.parent / "blobs")
+    # A shared directory must not be able to redirect a corpus link to another blob.
+    # Private Hub caches may deduplicate a model blob into the shared blob store.
+    return (
+        link.parent == model_blobs
+        and (resolved.parent == model_blobs or resolved.is_relative_to(hub_cache / "blobs"))
+        and all(_private_parents(path, hub_cache, owner) for path in (entry, link, resolved))
     )
 
 
 @contextmanager
 def private_corpus(source):
-    snapshot = source.parents[1].resolve(strict=True)
+    snapshot = source.parents[1].absolute()
     owner = snapshot.stat().st_uid
     source_root = snapshot / "blocklist" / "nltk_data"
     with TemporaryDirectory(prefix="cosmos-reference-nltk-") as directory:
@@ -36,9 +50,7 @@ def private_corpus(source):
             relative = Path(filename)
             entry = source_root / relative
             resolved = entry.resolve(strict=True)
-            if not resolved.is_relative_to(source_root) and not _hub_blob(
-                entry, resolved, snapshot
-            ):
+            if resolved != entry and not _hub_blob(entry, resolved, snapshot, owner):
                 raise ValueError(f"Corpus file escapes the guardrail snapshot: {filename}")
             fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as file:
