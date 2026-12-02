@@ -1,0 +1,286 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "families/bridgetower/runtime/image_preprocess.h"
+#include "families/bridgetower/runtime/normalize.h"
+#include "families/bridgetower/runtime/tokenizer.h"
+
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check(bool condition, const std::string& message) {
+    if (!condition) {
+        throw std::runtime_error("test_bridgetower_runtime FAILED: " + message);
+    }
+}
+
+template <typename Fn>
+void expect_throws(Fn&& fn, const std::string& message) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    check(threw, "expected exception: " + message);
+}
+
+std::vector<float> make_lcg_image(std::int32_t h, std::int32_t w, std::uint32_t seed) {
+    std::uint32_t state = seed;
+    std::vector<float> pixels(static_cast<std::size_t>(h) * static_cast<std::size_t>(w) * 3U);
+    for (float& value : pixels) {
+        state = state * 1664525U + 1013904223U;
+        value = static_cast<float>((state >> 24U) & 0xFFU) / 255.0F;
+    }
+    return pixels;
+}
+
+void test_image_preprocess_golden(const std::string& golden_path) {
+    std::ifstream in(golden_path);
+    check(static_cast<bool>(in), "failed to open golden json: " + golden_path);
+    const auto doc = nlohmann::json::parse(in);
+    for (const auto& entry : doc.at("cases")) {
+        const auto name = entry.at("name").get<std::string>();
+        const auto h = entry.at("height").get<std::int32_t>();
+        const auto w = entry.at("width").get<std::int32_t>();
+        const auto seed = entry.at("seed").get<std::uint32_t>();
+        trtmc::bridgetower::PreprocessConfig cfg;
+        cfg.shortest_edge = entry.at("shortest_edge").get<std::int32_t>();
+        cfg.crop_size = entry.at("crop_size").get<std::int32_t>();
+        cfg.size_divisor = entry.at("size_divisor").get<std::int32_t>();
+        const auto pixels = make_lcg_image(h, w, seed);
+        const auto actual = trtmc::bridgetower::preprocess_image(pixels.data(), h, w, cfg);
+        const std::size_t plane =
+            static_cast<std::size_t>(cfg.crop_size) * static_cast<std::size_t>(cfg.crop_size);
+        check(actual.size() == 3U * plane, name + " output size mismatch");
+        float worst = 0.0F;
+        for (const auto& sample : entry.at("samples")) {
+            const auto c = sample.at(0).get<std::size_t>();
+            const auto y = sample.at(1).get<std::size_t>();
+            const auto x = sample.at(2).get<std::size_t>();
+            const auto expected = sample.at(3).get<float>();
+            const float got = actual[c * plane + y * static_cast<std::size_t>(cfg.crop_size) + x];
+            check(std::isfinite(got) && std::isfinite(expected), name + " non-finite pixel sample");
+            const float diff = std::abs(got - expected);
+            check(std::isfinite(diff), name + " non-finite pixel difference");
+            worst = std::max(worst, diff);
+        }
+        check(worst <= 1e-6F, name + " pixel mismatch: max abs diff = " + std::to_string(worst));
+    }
+
+    // Reject NaN/Inf pixel inputs and invalid configs.
+    auto bad_img = make_lcg_image(32, 32, 1U);
+    bad_img[5] = std::numeric_limits<float>::quiet_NaN();
+    trtmc::bridgetower::PreprocessConfig cfg;
+    expect_throws([&] { trtmc::bridgetower::preprocess_image(bad_img.data(), 32, 32, cfg); },
+                  "NaN image sample");
+    bad_img[5] = std::numeric_limits<float>::infinity();
+    expect_throws([&] { trtmc::bridgetower::preprocess_image(bad_img.data(), 32, 32, cfg); },
+                  "Inf image sample");
+    bad_img[5] = -0.01F;
+    expect_throws([&] { trtmc::bridgetower::preprocess_image(bad_img.data(), 32, 32, cfg); },
+                  "negative image sample");
+    bad_img[5] = 1.01F;
+    expect_throws([&] { trtmc::bridgetower::preprocess_image(bad_img.data(), 32, 32, cfg); },
+                  "above-1 image sample");
+    auto bad_cfg = cfg;
+    bad_cfg.resample = 2;
+    auto ok_img = make_lcg_image(32, 32, 2U);
+    expect_throws([&] { trtmc::bridgetower::preprocess_image(ok_img.data(), 32, 32, bad_cfg); },
+                  "non-bicubic resample");
+}
+
+std::string utf8_from_cp(std::uint32_t cp) {
+    std::string out;
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+    return out;
+}
+
+nlohmann::json make_minimal_tokenizer_json() {
+    nlohmann::json vocab = nlohmann::json::object();
+    vocab["<s>"] = 0;
+    vocab["<pad>"] = 1;
+    vocab["</s>"] = 2;
+    vocab["<unk>"] = 3;
+    std::int32_t next_id = 4;
+    int extra = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool literal = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+        const std::uint32_t cp = static_cast<std::uint32_t>(literal ? b : extra++);
+        vocab[utf8_from_cp(cp)] = next_id++;
+    }
+    vocab["ca"] = next_id++;
+    vocab["cat"] = next_id++;
+    const std::string g_space = utf8_from_cp(288U); // Ġ
+    vocab[g_space + "c"] = next_id++;
+    vocab[g_space + "ca"] = next_id++;
+    vocab[g_space + "car"] = next_id++;
+    const std::int32_t mask_id = next_id++;
+    vocab["<mask>"] = mask_id;
+
+    return {
+        {"version", "1.0"},
+        {"truncation", nullptr},
+        {"padding", nullptr},
+        {"normalizer", nullptr},
+        {"pre_tokenizer",
+         {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"trim_offsets", true}}},
+        {"post_processor",
+         {{"type", "RobertaProcessing"},
+          {"cls", {"<s>", 0}},
+          {"sep", {"</s>", 2}},
+          {"trim_offsets", true},
+          {"add_prefix_space", false}}},
+        {"decoder", {{"type", "ByteLevel"}, {"add_prefix_space", true}, {"trim_offsets", true}}},
+        {"added_tokens",
+         {{{"id", 0},
+           {"special", true},
+           {"content", "<s>"},
+           {"single_word", false},
+           {"lstrip", false},
+           {"rstrip", false},
+           {"normalized", true}},
+          {{"id", 1},
+           {"special", true},
+           {"content", "<pad>"},
+           {"single_word", false},
+           {"lstrip", false},
+           {"rstrip", false},
+           {"normalized", true}},
+          {{"id", 2},
+           {"special", true},
+           {"content", "</s>"},
+           {"single_word", false},
+           {"lstrip", false},
+           {"rstrip", false},
+           {"normalized", true}},
+          {{"id", 3},
+           {"special", true},
+           {"content", "<unk>"},
+           {"single_word", false},
+           {"lstrip", false},
+           {"rstrip", false},
+           {"normalized", true}},
+          {{"id", mask_id},
+           {"special", true},
+           {"content", "<mask>"},
+           {"single_word", false},
+           {"lstrip", true},
+           {"rstrip", false},
+           {"normalized", true}}}},
+        {"model",
+         {{"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"continuing_subword_prefix", nullptr},
+          {"end_of_word_suffix", nullptr},
+          {"fuse_unk", false},
+          {"vocab", vocab},
+          {"merges", {g_space + " c", g_space + "c a", g_space + "ca r", "c a", "ca t"}}}},
+    };
+}
+
+void test_tokenizer_and_position_ids() {
+    const auto doc = make_minimal_tokenizer_json();
+    const trtmc::bridgetower::Tokenizer tok(doc.dump());
+    check(tok.cls_id() == 0 && tok.sep_id() == 2, "cls/sep ids");
+
+    // Empty text -> [<s>, </s>]
+    const auto empty_ids = tok.encode("", 16);
+    check(empty_ids == std::vector<std::int32_t>({0, 2}), "empty text encoding");
+
+    // Regular BPE merge: "cat car" -> [<s>, "cat", "Ġcar", </s>]
+    const auto cat_car = tok.encode("cat car", 16);
+    const auto cat_id = doc.at("model").at("vocab").at("cat").get<std::int32_t>();
+    const auto gcar_id =
+        doc.at("model").at("vocab").at(utf8_from_cp(288U) + "car").get<std::int32_t>();
+    check(cat_car == std::vector<std::int32_t>({0, cat_id, gcar_id, 2}), "cat car BPE merges");
+
+    // lstrip on <mask>: "cat   <mask> car" consumes whitespace before <mask>.
+    const auto mask_id = doc.at("model").at("vocab").at("<mask>").get<std::int32_t>();
+    const auto masked = tok.encode("cat   <mask> car", 16);
+    check(masked == std::vector<std::int32_t>({0, cat_id, mask_id, gcar_id, 2}),
+          "lstrip whitespace before <mask>");
+
+    // Regression: 65,536 leading spaces absorbed by lstrip on <mask> need only 3 tokens.
+    const std::string long_ws_mask = std::string(65536U, ' ') + "<mask>";
+    const auto long_ws_ids = tok.encode(long_ws_mask, 3);
+    check(long_ws_ids == std::vector<std::int32_t>({0, mask_id, 2}),
+          "lstrip long whitespace before <mask> fits 3-token budget");
+
+    // Budget exceeded throws cleanly.
+    expect_throws([&] { tok.encode("cat car", 3); }, "exceeds max_tokens");
+
+    // Malformed UTF-8 throws cleanly.
+    const std::string bad_utf8("\xC3\x28", 2);
+    expect_throws([&] { tok.encode(bad_utf8, 16); }, "malformed UTF-8");
+
+    // Duplicate JSON key throws cleanly.
+    expect_throws(
+        [&] { trtmc::bridgetower::Tokenizer("{\"version\":\"1.0\",\"version\":\"1.0\"}"); },
+        "duplicate JSON key");
+
+    // Mixed string/pair merges rejected.
+    auto bad_merges = doc;
+    bad_merges["model"]["merges"].push_back(nlohmann::json::array({"a", "b"}));
+    expect_throws([&] { trtmc::bridgetower::Tokenizer(bad_merges.dump()); }, "mixed merges");
+
+    // RoBERTa position IDs: non-pad tokens increment from pad_id + 1; pad stays pad_id.
+    const auto pos = trtmc::bridgetower::make_position_ids({0, 10, 1, 20, 2}, 1);
+    check(pos == std::vector<std::int32_t>({2, 3, 1, 4, 5}), "RoBERTa position_ids");
+}
+
+void test_l2_normalize_precision() {
+    // Regression test: naive float32 squaring overflows at 1e20 (1e40 > FLT_MAX) and underflows
+    // at 1e-30 (1e-60 == 0 in float32). Scaled FP64 normalization handles both accurately.
+    const std::vector<float> huge = {3.0e20F, 4.0e20F};
+    const auto norm_huge = trtmc::bridgetower::l2_normalize_fp64(huge.data(), huge.size());
+    check(std::abs(norm_huge[0] - 0.6F) <= 1e-6F && std::abs(norm_huge[1] - 0.8F) <= 1e-6F,
+          "l2_normalize huge values");
+
+    const std::vector<float> tiny = {3.0e-30F, 4.0e-30F};
+    const auto norm_tiny = trtmc::bridgetower::l2_normalize_fp64(tiny.data(), tiny.size());
+    check(std::abs(norm_tiny[0] - 0.6F) <= 1e-6F && std::abs(norm_tiny[1] - 0.8F) <= 1e-6F,
+          "l2_normalize tiny values");
+
+    const std::vector<float> zero = {0.0F, 0.0F};
+    expect_throws([&] { trtmc::bridgetower::l2_normalize_fp64(zero.data(), zero.size()); },
+                  "zero norm rejected");
+    const std::vector<float> nonfinite = {1.0F, std::numeric_limits<float>::quiet_NaN()};
+    expect_throws(
+        [&] { trtmc::bridgetower::l2_normalize_fp64(nonfinite.data(), nonfinite.size()); },
+        "NaN embedding rejected");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::cerr << "Usage: " << argv[0] << " PILLOW_BICUBIC_GOLDEN_JSON\n";
+        return 2;
+    }
+    try {
+        test_image_preprocess_golden(argv[1]);
+        test_tokenizer_and_position_ids();
+        test_l2_normalize_precision();
+        std::cout << "test_bridgetower_runtime PASSED\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
