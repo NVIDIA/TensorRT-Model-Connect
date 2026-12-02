@@ -48,4 +48,13 @@ def test_large_hidden_states_at_both_profile_bounds():
             ).logits[:, -1]
         actual = engine_logits(plan, ids)
         assert actual.shape == (1, config.vocabulary)
-        torch.testing.assert_close(actual, expected, atol=3e-4, rtol=2e-4)
+        # Account for FP32 rounding at the scale of the high-magnitude logits.
+        # The FP16-square negative control above overflows before this comparison.
+        atol, rtol = 3e-4, 2e-4
+        error = (actual - expected).abs()
+        ratio = (error / (atol + rtol * expected.abs())).max().item()
+        print(
+            f"FP32 prefix length {len(ids)}: max absolute error {error.max().item():.7g}, "
+            f"max tolerance ratio {ratio:.7g}"
+        )
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,7 +30,8 @@ using internal::ConfigKind;
 using internal::ITextContinuation;
 
 const ConfigField kFields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::int64_t{32}, "Maximum greedy continuation length"},
+    {"max_new_tokens", ConfigKind::I64, std::nullopt,
+     "Maximum greedy continuation length, capped at 32 and the remaining context by default"},
 };
 
 double elapsed_ms(Clock::time_point start, Clock::time_point end) {
@@ -99,10 +101,11 @@ class Model final : public internal::IModel, public ITextContinuation {
                    internal::ConfigView supplied) override {
         const auto start = Clock::now();
         internal::validate_config(kFields, supplied);
-        const auto count = *internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
-        if (count < 0 || count >= config_.context)
+        const auto requested =
+            internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
+        if (requested && (*requested < 0 || *requested >= config_.context))
             throw internal::ConfigError("MPT max_new_tokens must be less than the context length");
-        const auto budget = static_cast<std::size_t>(config_.context - count);
+        const auto budget = static_cast<std::size_t>(config_.context - requested.value_or(0));
         std::vector<std::int32_t> ids;
         if (const auto* prompt = std::get_if<std::string_view>(&request.prefix)) {
             ids = tokenizer_->encode(*prompt, budget);
@@ -117,6 +120,9 @@ class Model final : public internal::IModel, public ITextContinuation {
         }
         if (ids.empty())
             throw std::invalid_argument("MPT requires a non-empty prefix");
+        const auto remaining = static_cast<std::size_t>(config_.context) - ids.size();
+        const auto count =
+            requested ? static_cast<std::size_t>(*requested) : std::min<std::size_t>(32, remaining);
         if (count == 0)
             return {};
 
@@ -125,7 +131,7 @@ class Model final : public internal::IModel, public ITextContinuation {
         auto token = greedy(ids);
         const auto decode_start = Clock::now();
         std::vector<std::int32_t> generated{token};
-        while (token != config_.eos && generated.size() < static_cast<std::size_t>(count)) {
+        while (token != config_.eos && generated.size() < count) {
             ids.push_back(token);
             token = greedy(ids);
             generated.push_back(token);

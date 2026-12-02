@@ -134,6 +134,63 @@ def _native_logits(bundle, prompt_ids):
     return engine_logits(plan, prompt_ids)
 
 
+def _check_continuation_defaults(directory, main_bundle, prompt, prompt_ids, model, tmp_path):
+    context = 16
+    bundle = tmp_path / "short-context.bundle"
+    build(
+        BuildRequest(
+            model_dir=directory,
+            output_path=bundle,
+            family="mpt",
+            task="text_continuation",
+            precision="fp32",
+            max_sequence_length=context,
+        )
+    )
+    command = [
+        os.environ["TRTMC_BINARY"],
+        "run",
+        str(bundle),
+        "--runtime-root",
+        os.environ["TRTMC_RUNTIME_ROOT"],
+        "--prompt",
+        prompt,
+    ]
+    count = context - len(prompt_ids)
+    assert 0 < count < 32
+    automatic = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    assert automatic.returncode == 0, automatic.stderr
+    reference_ids = greedy(model, prompt_ids, count)
+    assert len(reference_ids) == count
+    assert json.loads(automatic.stdout)["token_ids"] == reference_ids
+
+    main_command = command.copy()
+    main_command[2] = str(main_bundle)
+    main_default = subprocess.run(main_command, capture_output=True, text=True, timeout=180)
+    assert main_default.returncode == 0, main_default.stderr
+    main_reference = greedy(model, prompt_ids, 32)
+    assert len(main_reference) == 32
+    assert json.loads(main_default.stdout)["token_ids"] == main_reference
+
+    zero = subprocess.run(
+        [*command, "--max-new-tokens", "0"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert zero.returncode == 0, zero.stderr
+    assert json.loads(zero.stdout)["token_ids"] == []
+
+    overflow = subprocess.run(
+        [*command, "--max-new-tokens", str(count + 1)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert overflow.returncode != 0
+    assert f"MPT prompt has more than {len(prompt_ids) - 1} tokens" in overflow.stderr
+
+
 @pytest.mark.trt
 @pytest.mark.parametrize("case_name", _CASES)
 def test_e2e(case_name, request, tmp_path):
@@ -188,6 +245,8 @@ def test_e2e(case_name, request, tmp_path):
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
     assert native_ids == reference_ids
     assert native_text == reference_text
+    if case_name == "mpt-tiny-random-english":
+        _check_continuation_defaults(directory, bundle, prompt, prompt_ids, model, tmp_path)
 
     # Token agreement alone is weak for random tied embeddings, which can
     # repeatedly select the last prompt token. Compare the whole logits row.
