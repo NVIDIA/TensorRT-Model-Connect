@@ -543,7 +543,7 @@ def _dialogue_turns(
 ) -> tuple[tuple[str, str], int]:
     assert len(words) >= 2, "Whisper did not find both dialogue turns"
     # Find the word split with the fewest transcript edits across both lines.
-    # The timestamp gap at that split gives the corresponding waveform boundary.
+    # Among equally good splits, prefer the largest measured pause.
     tokens = [word["text"].strip() for word in words]
     lengths = [len(_normalized(line).split()) for line in lines]
     candidates = []
@@ -553,8 +553,14 @@ def _dialogue_turns(
             round(_edit_distance(text, line) * length)
             for text, line, length in zip(texts, lines, lengths, strict=True)
         )
-        candidates.append((edits, index, texts))
-    _, index, texts = min(candidates)
+        end, start = words[index - 1]["timestamp"][1], words[index]["timestamp"][0]
+        pause = (
+            start - end
+            if end is not None and start is not None and np.isfinite([end, start]).all()
+            else -np.inf
+        )
+        candidates.append((edits, -pause, index, texts))
+    _, _, index, texts = min(candidates)
     end, start = words[index - 1]["timestamp"][1], words[index]["timestamp"][0]
     assert end is not None and start is not None and np.isfinite([end, start]).all(), (
         "Whisper did not timestamp the dialogue turn boundary"
@@ -562,6 +568,20 @@ def _dialogue_turns(
     boundary = round((end + start) * 0.5 * 24000)
     assert 0 < boundary < samples, "dialogue turn boundary is outside the waveform"
     return texts, boundary
+
+
+@pytest.mark.parametrize(
+    ("filler", "expected", "seconds"),
+    [(True, "Welcome um", 1.0), (False, "Welcome", 0.7)],
+)
+def test_dialogue_turn_boundary_uses_pause_for_equal_edits(filler, expected, seconds) -> None:
+    words = [{"text": "Welcome", "timestamp": (0.0, 0.4)}]
+    if filler:
+        words.append({"text": "um", "timestamp": (0.5, 0.6)})
+    words.append({"text": "Thanks", "timestamp": (1.4 if filler else 1.0, 1.6)})
+    texts, boundary = _dialogue_turns(words, ("Welcome", "Thanks"), 48000)
+    assert texts == (expected, "Thanks")
+    assert boundary == round(seconds * 24000)
 
 
 def _dialogue_checks(
@@ -866,6 +886,7 @@ def _assert_contract(
             "checks": checks + dialogue_checks,
         },
     )
+    record_evidence("compare", report)
     assert rms >= thresholds["min_rms"], _report_json(report)
     if precision == "fp32":
         assert native.size == expected.size, f"frame counts differ: {_report_json(report)}"
@@ -1163,6 +1184,9 @@ def test_dialogue_checks_the_second_speaker_in_every_synthesis(
             check["name"] for check in evidence["reference_comparison"]["checks"] if not check["passed"]
         ]
         assert failures == ["Transformers fp32 turn boundary"]
+        details = evidence["compare"]["dialogue"]["syntheses"]
+        assert "Whisper did not find both dialogue turns" in details["Transformers fp32"]["error"]
+        assert set(details["Native"]["pitch_hz"]) == {1, 2}
     else:
         # The identical prefix, length, expected words and comparable RMS all pass.
         check = "word edit distance" if fault == "transcript" else "voice"
@@ -1515,7 +1539,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", reference_record)
     with evidence_stage("compare"):
         thresholds = record_evidence("thresholds", _thresholds(case_name))
-        report = _assert_contract(
+        _assert_contract(
             native,
             references,
             case["text"],
@@ -1525,6 +1549,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             truncated=bool(case.get("truncated", False)),
             prompt_pitch_hz=prompt_pitch_hz if dialogue else None,
         )
-    record_evidence("compare", report)
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)
