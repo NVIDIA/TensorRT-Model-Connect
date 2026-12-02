@@ -63,6 +63,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
+- `families/mm_grounding_dino/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
 - `families/molmo2/tests/data/test_img.jpeg`
 - `families/oneformer/tests/data/test_img.jpeg`
