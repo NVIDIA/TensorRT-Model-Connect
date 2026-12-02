@@ -17,7 +17,7 @@ int main() {
         "normalizer": {"type":"BertNormalizer", "lowercase":true},
         "model": {"type":"WordPiece", "vocab":{
             "[PAD]":0, "[UNK]":1, "[CLS]":2, "[SEP]":3, "[MASK]":4,
-            "cafe":5, "car":6, "—":7, "ς":8, "σ":9
+            "cafe":5, "car":6, "—":7, "ς":8, "σ":9, "##ing":10, ",":11
         }}
     })";
     auto tokenizer = trtmc::CreateMMGroundingDinoTokenizer(config.data(), config.size(), true);
@@ -29,6 +29,10 @@ int main() {
     if (tokenizer->encode("car\xC3"
                           "—cafe") != std::vector<std::int32_t>{2, 6, 7, 5, 3}) {
         std::fputs("Malformed UTF-8 consumed a valid punctuation token\n", stderr);
+        return EXIT_FAILURE;
+    }
+    if (tokenizer->decode({10}) != "##ing" || tokenizer->decode({6, 10, 11, 5}) != "caring, cafe") {
+        std::fputs("WordPiece label decoding differs from the reference\n", stderr);
         return EXIT_FAILURE;
     }
     const auto rejected = [](const std::string& invalid) {

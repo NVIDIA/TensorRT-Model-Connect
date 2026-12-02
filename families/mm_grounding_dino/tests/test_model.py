@@ -170,3 +170,29 @@ def test_preprocessor_rejects_unusable_standard_deviation(tmp_path, bad_std):
     )
     with pytest.raises(ValueError, match="image_std"):
         config_module.resolve(checkpoint, image_size=800)
+
+
+
+def test_prompt_capacity_must_fit_framing_and_a_phrase(tmp_path):
+    with pytest.raises(ValueError, match="max_text_len"):
+        config_module.resolve(_model_dir(tmp_path, max_text_len=3), image_size=800)
+
+
+def test_normalization_rejects_value_outside_fp32_before_rounding(tmp_path):
+    checkpoint = _model_dir(tmp_path)
+    (checkpoint / "preprocessor_config.json").write_text(
+        json.dumps({"image_mean": [3.4028235e38, 0, 0], "image_std": [2, 2, 2]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="image_mean"):
+        config_module.resolve(checkpoint, image_size=800)
+
+
+
+def test_checkpoint_override_evidence_marks_revision_unverified(tmp_path, monkeypatch):
+    from families.mm_grounding_dino.tests.test_e2e import _model_dir
+
+    monkeypatch.setenv("TRTMC_MM_GROUNDING_DINO_MODEL_DIR", str(tmp_path))
+    directory, evidence = _model_dir({"hf_id": "example/model", "hf_revision": "pinned"})
+    assert directory == tmp_path
+    assert evidence == {"source": "local_override", "directory": str(tmp_path), "revision": "unverified"}

@@ -13,7 +13,8 @@
 namespace trtmc {
 namespace {
 
-// Half-pixel centred bilinear sampling, matching the reference resize.
+// Half-pixel bilinear sampling in normalized RGB. Downsampling uses a fixed
+// four-pixel footprint. The parity testcase supplies a pre-sized image.
 float sample_bilinear(const float* pixels, std::int32_t height, std::int32_t width,
                       std::int32_t channels, std::int32_t channel, float y, float x) {
     const float clamped_y = std::min(std::max(y, 0.0F), static_cast<float>(height - 1));

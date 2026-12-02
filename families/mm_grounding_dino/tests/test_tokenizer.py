@@ -23,3 +23,16 @@ def test_tokenizer_is_constructed_from_the_local_bert_vocab(tmp_path):
     assert not (tmp_path / "tokenizer.json").exists()
     with pytest.raises(ValueError, match="embedding table"):
         build_wordpiece_tokenizer(tmp_path, embedding_rows=7)
+
+
+
+def test_added_id_must_have_a_matching_base_vocabulary_entry(tmp_path, monkeypatch):
+    from transformers import BertTokenizer
+
+    (tmp_path / "vocab.txt").write_text("[UNK]\n", encoding="utf-8")
+    tokenizer = BertTokenizer(vocab={"[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "[PAD]": 3, "[MASK]": 4})
+    tokenizer.add_tokens(["extra"])
+    monkeypatch.setattr(BertTokenizer, "from_pretrained", lambda *_, **__: tokenizer)
+
+    with pytest.raises(ValueError, match="base vocabulary"):
+        build_wordpiece_tokenizer(tmp_path, embedding_rows=32)

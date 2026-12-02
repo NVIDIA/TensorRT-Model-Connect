@@ -100,10 +100,11 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def _model_dir(manifest: dict) -> Path:
+def _model_dir(manifest: dict) -> tuple[Path, dict]:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
     if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+        directory = _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+        return directory, {"source": "local_override", "directory": str(directory), "revision": "unverified"}
     from huggingface_hub import snapshot_download
 
     try:
@@ -114,7 +115,7 @@ def _model_dir(manifest: dict) -> Path:
         raise AssertionError(
             f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
         ) from error
-    return Path(snapshot)
+    return Path(snapshot), {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
 
 
 def _runtime() -> tuple[Path, Path]:
@@ -384,7 +385,7 @@ def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_sco
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
-    model_dir = _model_dir(manifest)
+    model_dir, checkpoint = _model_dir(manifest)
     binary, runtime_root = _runtime()
     image = tmp_path / "detector-input.png"
     _prepare_image(_asset(case["test_image"]), image, manifest)
@@ -392,7 +393,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         "image": image, "prompt": case["prompt"],
         "box_threshold": case["box_threshold"], "text_threshold": case["text_threshold"],
     })
-    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]})
+    record_evidence("checkpoint", checkpoint)
 
     bundle = tmp_path / manifest["bundle"]
     _build(model_dir, bundle, manifest)

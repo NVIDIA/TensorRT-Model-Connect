@@ -42,8 +42,9 @@ def _positive_ints(values, label):
 def _triple(values, label):
     if not isinstance(values, list) or len(values) != 3:
         raise ValueError(f"{label} must have three entries")
-    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
-        raise ValueError(f"{label} must contain finite numbers")
+    limit = float(np.finfo(np.float32).max)
+    if any(type(value) not in (int, float) or not -limit <= value <= limit for value in values):
+        raise ValueError(f"{label} must contain finite numbers in FP32 range")
     return [float(value) for value in values]
 
 
@@ -106,13 +107,18 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
         std = _triple(payload.get("image_std", std), "image_std")
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
             means, deviations = np.asarray([mean, std], dtype=np.float32)
-            endpoints = (np.array([[0.0], [1.0]], dtype=np.float32) - means) / deviations
+            endpoints = (np.array([[0.0], [1.0]]) - means) / deviations
         if not np.isfinite(means).all():
             raise ValueError("image_mean must be finite in FP32")
-        if not np.isfinite(deviations).all() or (deviations <= 0).any() or not np.isfinite(endpoints).all():
+        if not np.isfinite(deviations).all() or (deviations <= 0).any() or not (np.abs(endpoints) <= np.finfo(np.float32).max).all():
             raise ValueError("image_std must give finite FP32 normalization")
         if payload.get("do_normalize", True) is not True:
             raise NotImplementedError("mm_grounding_dino requires a normalising preprocessor")
+
+    max_text_len = _positive_int(raw.get("max_text_len", 256), "max_text_len")
+    # CLS, a prompt token, its delimiter, and SEP.
+    if max_text_len < 4:
+        raise ValueError("max_text_len must fit a framed prompt")
 
     return {
         "image_size": int(image_size),
@@ -142,7 +148,7 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
         "fusion_attention_heads": 4,
         "text_enhancer_heads": 4,
         "num_queries": _positive_int(raw.get("num_queries", 900), "num_queries"),
-        "max_text_len": _positive_int(raw.get("max_text_len", 256), "max_text_len"),
+        "max_text_len": max_text_len,
         # The box head is a fixed three-layer MLP, not a config field.
         "box_head_layers": 3,
         "image_mean": mean,

@@ -72,8 +72,9 @@ MMGroundingDinoRuntimeConfig parse_config(const std::vector<char>& data) {
             std::abs(1.0 - mean) / deviation > limit)
             throw std::runtime_error("MM Grounding DINO image_std must give finite normalization");
     }
-    if (config.d_model % 2 != 0 || config.box_threshold < 0.0F || config.box_threshold > 1.0F ||
-        config.text_threshold < 0.0F || config.text_threshold > 1.0F) {
+    if (config.max_text_len < 4 || config.d_model % 2 != 0 || config.box_threshold < 0.0F ||
+        config.box_threshold > 1.0F || config.text_threshold < 0.0F ||
+        config.text_threshold > 1.0F) {
         throw std::runtime_error(
             "mm_grounding_dino runtime.json does not match its runtime contract");
     }

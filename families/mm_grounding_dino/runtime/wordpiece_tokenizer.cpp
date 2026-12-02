@@ -18,6 +18,7 @@
 #include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace trtmc {
@@ -266,6 +267,7 @@ class WordPieceTokenizer final : public ITokenizer {
 
     std::string decode(const std::vector<int32_t>& ids) const override {
         std::string result;
+        bool first = true;
         for (int32_t id : ids) {
             if (mDecodeSkipIds.count(id))
                 continue;
@@ -273,14 +275,15 @@ class WordPieceTokenizer final : public ITokenizer {
             if (token.empty())
                 continue;
 
-            if (token.size() >= mContinuingPrefix.size() &&
-                token.compare(0, mContinuingPrefix.size(), mContinuingPrefix) == 0) {
-                result += token.substr(mContinuingPrefix.size());
-            } else {
-                if (!result.empty())
-                    result += ' ';
-                result += token;
+            if (!first && token.compare(0, mDecoderPrefix.size(), mDecoderPrefix) == 0) {
+                token.erase(0, mDecoderPrefix.size());
+            } else if (!first) {
+                token.insert(0, 1, ' ');
             }
+            if (mDecoderCleanup)
+                cleanup_wordpiece(token);
+            result += token;
+            first = false;
         }
         return result;
     }
@@ -299,6 +302,22 @@ class WordPieceTokenizer final : public ITokenizer {
 
   private:
     WordPieceTokenizer() = default;
+
+    static void cleanup_wordpiece(std::string& token) {
+        // The Hugging Face WordPiece decoder cleans each fragment before joining.
+        constexpr std::pair<std::string_view, std::string_view> replacements[] = {
+            {" .", "."},   {" ?", "?"},     {" !", "!"},     {" ,", ","},
+            {" ' ", "'"},  {" n't", "n't"}, {" 'm", "'m"},   {" do not", " don't"},
+            {" 's", "'s"}, {" 've", "'ve"}, {" 're", "'re"},
+        };
+        for (const auto& [source, target] : replacements) {
+            std::size_t offset = 0;
+            while ((offset = token.find(source, offset)) != std::string::npos) {
+                token.replace(offset, source.size(), target);
+                offset += target.size();
+            }
+        }
+    }
 
     // ─── Greedy longest-match WordPiece encoding ───
 
@@ -393,6 +412,13 @@ class WordPieceTokenizer final : public ITokenizer {
 
         validate_model(j);
         parse_model_config(j);
+        if (j.contains("decoder") && !j["decoder"].is_null()) {
+            const auto& decoder = j.at("decoder");
+            if (decoder.value("type", "") != "WordPiece")
+                throw std::runtime_error("Expected a WordPiece decoder");
+            mDecoderPrefix = decoder.value("prefix", "##");
+            mDecoderCleanup = decoder.value("cleanup", true);
+        }
         parse_vocab(j);
         parse_normalizer(j);
         if (j.contains("pre_tokenizer") && !j["pre_tokenizer"].is_null() &&
@@ -562,6 +588,8 @@ class WordPieceTokenizer final : public ITokenizer {
 
     std::string mUnkToken = "[UNK]";
     std::string mContinuingPrefix = "##";
+    std::string mDecoderPrefix = "##";
+    bool mDecoderCleanup = true;
     int32_t mMaxCharsPerWord = 100;
     bool mAddSpecialTokens = true;
 
