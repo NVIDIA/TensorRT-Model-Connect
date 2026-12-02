@@ -96,8 +96,8 @@ class Model final : public internal::IModel,
             throw internal::ConfigError("BigBird does not take runtime configuration");
         const auto length = request.token_ids.size();
         const auto rows = request.prediction_positions.size();
-        if (length == 0 || length > static_cast<std::size_t>(limit_) || rows == 0 ||
-            rows > length ||
+        const auto limit = static_cast<std::size_t>(limit_);
+        if (length == 0 || length > limit || rows == 0 || rows > limit ||
             (request.segment_ids.size() != 0 && request.segment_ids.size() != length) ||
             (request.attention_mask.size() != 0 && request.attention_mask.size() != length))
             throw std::invalid_argument("Invalid BigBird request dimensions");

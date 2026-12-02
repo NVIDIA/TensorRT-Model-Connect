@@ -136,6 +136,11 @@ def _case_input(case_name, tokenizer):
     assert len(positions) == (2 if repeats else 1) and segments[positions[-1]] == 1
     if repeats:
         assert 64 <= positions[0] < len(ids) - 64
+    else:
+        # The projection profile limits output rows independently of input
+        # length. Repeating the mask crosses the sequence-length boundary
+        # without changing the text or the token each row should predict.
+        positions *= len(ids) + 1
     return {
         "prompt": f"{context} [SEP] {question}",
         "token_ids": ids,
