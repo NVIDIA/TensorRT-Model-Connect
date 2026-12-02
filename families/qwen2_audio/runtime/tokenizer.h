@@ -31,6 +31,6 @@ class ITokenizer {
 // vocabulary.
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
                                                std::size_t tokenizer_json_size,
-                                               bool add_special_tokens, std::int32_t vocab_limit);
+                                               std::int32_t vocab_limit);
 
 } // namespace trtmc::qwen2_audio

@@ -76,7 +76,7 @@ Qwen2AudioPipeline::Qwen2AudioPipeline(const FamilyContext& context)
       embeddings_(require_section(context.reader, "embed_tokens.bin")),
       mel_filters_(read_filters(context.reader)) {
     const auto tokenizer = require_section(context.reader, "tokenizer.json");
-    tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false,
+    tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(),
                                     static_cast<std::int32_t>(config_.vocab_size));
     if (tokenizer_->id_for_token("<|AUDIO|>") != config_.audio_token_id)
         throw std::invalid_argument(

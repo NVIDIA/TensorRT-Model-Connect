@@ -36,7 +36,7 @@ void rejects(F test, const char* message) {
 
 std::unique_ptr<ITokenizer> load_tokenizer(const Json& data) {
     auto json = data.dump();
-    return CreateBpeTokenizer(json.data(), json.size(), false, 512);
+    return CreateBpeTokenizer(json.data(), json.size(), 512);
 }
 
 void tokenizer_parity(const Json& fixture) {
@@ -58,11 +58,26 @@ void tokenizer_parity(const Json& fixture) {
     bad = fixture.at("tokenizer");
     bad["model"]["vocab"]["z"] = 499;
     rejects([&] { load_tokenizer(bad); }, "accepted sparse vocabulary");
+    const auto& layout = fixture.at("tokenizer");
+    auto check_layout = [&layout](const char* field, const Json& value) {
+        auto unsupported = layout;
+        unsupported[field] = value;
+        rejects([&] { load_tokenizer(unsupported); }, field);
+    };
+    check_layout("normalizer", nullptr);
+    check_layout("normalizer", {{"type", "Sequence"}, {"normalizers", Json::array()}});
+    check_layout("pre_tokenizer", {{"type", "Metaspace"}});
+    check_layout("decoder", {{"type", "Metaspace"}});
+    check_layout("post_processor", {{"type", "TemplateProcessing"}});
+    bad = layout;
+    bad["model"]["fuse_unk"] = true;
+    rejects([&] { load_tokenizer(bad); }, "accepted an unsupported fuse_unk setting");
+
     auto duplicate = fixture.at("tokenizer").dump();
     const auto vocab = duplicate.find("\"vocab\":{");
     require(vocab != std::string::npos, "missing vocabulary fixture");
     duplicate.insert(vocab + 9, "\"a\":64,");
-    rejects([&] { CreateBpeTokenizer(duplicate.data(), duplicate.size(), false, 512); },
+    rejects([&] { CreateBpeTokenizer(duplicate.data(), duplicate.size(), 512); },
             "accepted a duplicate vocabulary key");
 }
 
