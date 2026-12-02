@@ -124,6 +124,31 @@ def test_html_escapes_observations_and_never_executes_active_artifacts(tmp_path:
     assert "fetch(" not in report
 
 
+def test_report_writes_lone_surrogates_as_visible_escapes(tmp_path: Path) -> None:
+    from tools.e2e_report import main as render_main
+
+    case = tmp_path / "artifacts" / "example-case"
+    case.mkdir(parents=True)
+    text = "caf\u00e9 \u4e2d\u6587 \U0001f600 lone surrogate: \ud800"
+    evidence = {
+        "schema_version": 1,
+        "family": "example",
+        "case": "example-case",
+        "status": "passed",
+        "native": {"text": text},
+    }
+    # json.dumps escapes the surrogate; json.loads in the report restores it.
+    (case / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+    output = tmp_path / "report.html"
+
+    assert render_main([str(tmp_path / "artifacts"), "-o", str(output)]) == 0
+
+    report = output.read_text(encoding="utf-8")
+    assert "caf\u00e9 \u4e2d\u6587 \U0001f600" in report
+    assert "lone surrogate: \\ud800" in report
+    assert "\ud800" not in report
+
+
 def test_json_bound_preserves_failed_check_before_passed_details(
     tmp_path: Path, monkeypatch
 ) -> None:
