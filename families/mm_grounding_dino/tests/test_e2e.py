@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from families.mm_grounding_dino.reference.checkpoint import restore_decoder_heads
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, record_evidence
 
@@ -227,7 +228,9 @@ def _official_reference(model_dir: Path, image_path: Path, case: dict) -> list[d
     processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
     model = MMGroundingDinoForObjectDetection.from_pretrained(
         str(model_dir), local_files_only=True
-    ).eval().to("cuda")
+    )
+    restore_decoder_heads(model, model_dir)
+    model.eval().to("cuda")
     model.config.disable_custom_kernels = True
     encoding = processor(
         images=image, text=str(case["prompt"]), return_tensors="pt", do_resize=False
