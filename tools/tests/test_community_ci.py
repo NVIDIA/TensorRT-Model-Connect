@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 import yaml
 
 from tools import community_ci, legal_headers
+from tools.ci.docker_image import toolchain_identity
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -695,6 +697,47 @@ def test_cpu_image_installs_the_same_pinned_community_requirements() -> None:
     assert "requirements/*" in dockerignore
     assert "!requirements/base.txt" in dockerignore
     assert "!requirements/community-ci.txt" not in dockerignore
+
+
+def _single(pattern: str, text: str, name: str) -> str:
+    values = set(re.findall(pattern, text, re.MULTILINE))
+    assert len(values) == 1, f"{name}: expected one value, found {sorted(values)}"
+    return values.pop()
+
+
+def test_cpu_image_matches_the_gating_image_toolchain() -> None:
+    """Community CPU runs the same C++ and Python units as the internal gating image.
+
+    Internal premerge relies on this gate for the units, so both images must
+    compile against the same CUDA, TensorRT, PyTorch and OpenCV.
+    """
+    gating = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    cpu = (REPO_ROOT / "Dockerfile.community-cpu").read_text(encoding="utf-8")
+    identity = toolchain_identity(REPO_ROOT)
+
+    tensorrt = _single(r"^ARG TENSORRT_VERSION=(\S+)$", cpu, "CPU TensorRT")
+    assert identity["dockerfile_tensorrt"] == [tensorrt]
+    assert _single(r"^ARG TENSORRT_APT_VERSION=(\S+)$", cpu, "CPU TensorRT apt") == _single(
+        r'"libnvinfer11=([^"]+)"', gating, "gating TensorRT apt"
+    )
+
+    cuda_image = r"nvidia/cuda:(\d+\.\d+\.\d+)-\w+-(ubuntu[\d.]+)@sha256:"
+    assert re.findall(cuda_image, cpu) == re.findall(cuda_image, gating)
+    assert len(re.findall(cuda_image, cpu)) == 1
+    (cuda,) = identity["cuda"]
+    versioned_cuda_packages = re.findall(r"^\s+[a-z][\w.-]*?-(\d+-\d+) \\$", cpu, re.MULTILINE)
+    assert versioned_cuda_packages
+    assert set(versioned_cuda_packages) == {cuda.replace(".", "-")}
+
+    assert _single(r"^ARG TORCH_VERSION=(\S+)$", cpu, "CPU torch") == _single(
+        r'"torch==([^"]+)"', gating, "gating torch"
+    )
+    for pin in (r"transformers==([\d.]+)", r"^ENV TORCH_CUDA_ARCH_LIST=(\S+)$"):
+        assert _single(pin, cpu, pin) == _single(pin, gating, pin)
+
+    opencv = set(re.findall(r"\blibopencv-[\w-]+-dev\b", gating))
+    assert opencv
+    assert opencv <= set(re.findall(r"\blibopencv-[\w-]+-dev\b", cpu))
 
 
 def test_gpu_image_verifies_the_native_byok_dependency() -> None:
