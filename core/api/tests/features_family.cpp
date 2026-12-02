@@ -707,6 +707,35 @@ class DocumentFeaturesFixture final : public IModel, public IDocumentWordsToToke
     std::string mode_;
 };
 
+class EntityRelationFixture final : public IModel, public ITextEntityPairToRelationScores {
+  public:
+    explicit EntityRelationFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextEntityPairToRelationScores>(*this)};
+    }
+    LabelScoresResult run(const TextEntityPairToRelationScoresRequest& input,
+                          ConfigView config) override {
+        validate_config({}, config);
+        LabelScoresResult result;
+        result.scores = {-1,
+                         2,
+                         static_cast<float>(input.subject.begin),
+                         static_cast<float>(input.subject.end),
+                         static_cast<float>(input.object.begin),
+                         static_cast<float>(input.object.end)};
+        result.labels = {"unrelated",   "knows",        "subject_begin",
+                         "subject_end", "object_begin", "object_end"};
+        result.kind = ScoreKind::Logit;
+        if (mode_ == "entity_bad_labels")
+            result.labels.clear();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class MissingFixture final : public IModel {
   public:
     const char* task() const noexcept override { return "missing"; }
@@ -805,6 +834,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
 
     if (context.reader.info().task.rfind("document_", 0) == 0)
         return new DocumentFeaturesFixture(context.reader.info().task);
+
+    if (context.reader.info().task.rfind("entity_", 0) == 0)
+        return new EntityRelationFixture(context.reader.info().task);
     if (context.reader.info().task == "missing")
         return new MissingFixture;
     if (context.reader.info().task.rfind("relevance_video", 0) == 0)

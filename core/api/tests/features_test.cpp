@@ -6,6 +6,7 @@
 #include "trtmc/features.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -248,6 +249,60 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
               result.tokens().empty(),
           "document result retains feature and token ownership across moves");
     std::filesystem::remove(path);
+}
+
+void entity_relations(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "entity_relations.bundle";
+    bundle(path, "entity_relations");
+    const TextEntityPairToRelationScoresRequest input{"Éva met Zoë.", {0, 4}, {9, 13}};
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<TextEntityPairToRelationScores>();
+    auto result =
+        Model::load(path.string(), options).task<TextEntityPairToRelationScores>().run(input);
+    constexpr std::array labels{"unrelated",   "knows",        "subject_begin",
+                                "subject_end", "object_begin", "object_end"};
+    constexpr std::array scores{-1.0F, 2.0F, 0.0F, 4.0F, 9.0F, 13.0F};
+    const auto matches = [&](const auto& output, const std::array<float, 6>& expected) {
+        const auto returned_labels = output.labels();
+        const auto returned_scores = output.scores();
+        return std::equal(labels.begin(), labels.end(), returned_labels.begin(),
+                          returned_labels.end()) &&
+               std::equal(expected.begin(), expected.end(), returned_scores.begin(),
+                          returned_scores.end()) &&
+               output.kind() == TRTMC_SCORE_LOGIT;
+    };
+    check(matches(result, scores),
+          "entity relation scores retain named classes, raw logits and UTF-8 byte roles");
+    auto swapped = input;
+    std::swap(swapped.subject, swapped.object);
+    const auto reversed = task.run(swapped);
+    check(matches(reversed, {-1.0F, 2.0F, 9.0F, 13.0F, 0.0F, 4.0F}),
+          "subject and object roles survive reversed text order");
+    check(model.tasks().size() == 1 && !model.supports<TextPairToPretrainingRelationScores>(),
+          "entity relations are independent of document pair pretraining scores");
+    auto bad = input;
+    bad.subject.begin = 1;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "entity span splitting UTF-8 rejected");
+    bad = input;
+    bad.object.end = 100;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "out-of-range entity span rejected");
+    bad = input;
+    bad.object = {3, 7};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "overlapping entity spans rejected");
+    rejects([&] { task.run(input, {{"threshold", 0.5}}); }, TRTMC_INVALID_CONFIG,
+            "undeclared relation control rejected");
+    const auto broken = root / "entity_bad_labels.bundle";
+    bundle(broken, "entity_bad_labels");
+    rejects(
+        [&] {
+            Model::load(broken.string(), options).task<TextEntityPairToRelationScores>().run(input);
+        },
+        TRTMC_INTERNAL_ERROR, "entity relation output requires complete label identity");
+    auto moved = std::move(result);
+    check(matches(moved, scores), "entity relation result retains owned labels and scores");
+    std::filesystem::remove(path);
+    std::filesystem::remove(broken);
 }
 
 template <class Function>
@@ -729,6 +784,8 @@ int main(int argc, char** argv) {
         spectral_features(root, options);
 
         document_features(root, options);
+
+        entity_relations(root, options);
         global_pooled_contracts(root, options);
         for (const std::string mode :
              {"all", "none", "missing", "bad_shape", "bad_count", "missing_pooler",

@@ -545,6 +545,26 @@ const trtmc_document_words_to_token_features_api_v1 document_features_api{
     document_features_run,
     result_view<DocumentTokenFeaturesStorage, trtmc_document_token_features_view_v1>};
 
+internal::TextEntityPairToRelationScoresRequest
+convert(const trtmc_text_entity_pair_to_relation_scores_request_v1& input) {
+    const auto text = string_view(input.text);
+    const auto span = [&](const trtmc_entity_byte_span_v1& value) {
+        require(value.begin < value.end && value.end <= text.size(),
+                "entity byte span is empty or out of range");
+        const auto boundary = [&](uint64_t offset) {
+            return offset == text.size() ||
+                   (static_cast<unsigned char>(text[offset]) & 0xC0) != 0x80;
+        };
+        require(boundary(value.begin) && boundary(value.end),
+                "entity byte span splits a UTF-8 code point");
+        return internal::EntityByteSpan{value.begin, value.end};
+    };
+    const auto subject = span(input.subject), object = span(input.object);
+    require(subject.end <= object.begin || object.end <= subject.begin,
+            "entity spans must be disjoint");
+    return {text, subject, object};
+}
+
 template <class Interface, class Request, class Storage>
 trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
                             const trtmc_config_view_v1* config, trtmc_result** out,
@@ -566,6 +586,12 @@ trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
                            "pretraining relation scores require explicit relation labels");
         if constexpr (std::is_same_v<Interface, internal::IImageToClassScores>)
             require_class_identity(result);
+        if constexpr (std::is_same_v<Interface, internal::ITextEntityPairToRelationScores>) {
+            result_require(!result.scores.empty() && result.labels.size() == result.scores.size(),
+                           "entity relation scores require one explicit label per score");
+            for (const auto& label : result.labels)
+                result_require(!label.empty(), "entity relation labels must be nonempty");
+        }
         *out = make_result<Storage>(std::move(result));
     });
 }
@@ -1052,6 +1078,12 @@ const trtmc_spatial_features_to_class_scores_api_v1 spatial_features_api = {
     {1, 0, sizeof(spatial_features_api)}, run, view};
 static_assert(offsetof(trtmc_spatial_features_to_class_scores_api_v1, header) == 0);
 
+const trtmc_text_entity_pair_to_relation_scores_api_v1 entity_relation_api{
+    {1, 0, sizeof(entity_relation_api)},
+    run<internal::ITextEntityPairToRelationScores,
+        trtmc_text_entity_pair_to_relation_scores_request_v1, LabelScoresStorage>,
+    label_scores_result_view};
+
 const TaskBinding bindings[] = {
     {internal::ISpatialFeaturesToClassScores::kTask, 1, 0, &spatial_features_api.header},
     {internal::IVideoToTokenFeatures::kTask, 1, 0, &video_to_token_features_api.header},
@@ -1080,6 +1112,7 @@ const TaskBinding bindings[] = {
     {internal::IMaskedTextToTokenScores::kTask, 1, 0, &masked_text_to_token_scores_api.header},
     {internal::ITextPairToPretrainingRelationScores::kTask, 1, 0,
      &text_pair_to_pretraining_relation_scores_api.header},
+    {internal::ITextEntityPairToRelationScores::kTask, 1, 0, &entity_relation_api.header},
     {internal::ITextToReplacedTokenScores::kTask, 1, 0, &text_to_replaced_token_scores_api.header},
     {internal::ITextPredictionPositionsToTokenScores::kTask, 1, 0,
      &text_prediction_positions_to_token_scores_api.header},
