@@ -96,16 +96,19 @@ def test_dlrmv3_e2e(case_name, dlrm_root, dlrm_bridge_root, tmp_path):
         errors, agreement, overlap = [], [], []
         seeds = [*range(42, 50), *range(142, 158), *range(242, 258)]
         for seed in seeds:
+            record_evidence("native", {})
+            record_evidence("reference", {})
             inputs = example_inputs(c, b, seed=seed)
             record_evidence("inputs", {
                 "operation": "rank candidates", "seed": seed,
                 "history_lengths": inputs["history_lengths"], "num_candidates": inputs["num_candidates"],
                 "first_candidate_embedding_prefix": inputs["candidate_item_embeddings"][:, 0, :8],
             })
-            expected, actual = oracle.score(inputs), task.score(inputs)
-            record_evidence("native", {"seed": seed, "scores": actual["scores"]})
+            expected = oracle.score(inputs)
             record_evidence("reference", {"seed": seed, "mode": "FP64 checkpoint reference",
                                           "scores": expected["scores"]})
+            actual = task.score(inputs)
+            record_evidence("native", {"seed": seed, "scores": actual["scores"]})
             gate = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
                 "threshold_overrides"
             ]
