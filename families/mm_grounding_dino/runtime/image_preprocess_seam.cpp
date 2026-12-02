@@ -54,20 +54,16 @@ preprocess_mm_grounding_dino_image(const float* pixels, std::int32_t image_heigh
     for (std::int32_t channel = 0; channel < kChannels; ++channel) {
         const float mean = config.image_mean[static_cast<std::size_t>(channel)];
         const float deviation = config.image_std[static_cast<std::size_t>(channel)];
-        if (deviation == 0.0F)
-            throw std::invalid_argument("mm_grounding_dino image_std must be non-zero");
+        if (!std::isfinite(deviation) || deviation <= 0.0F)
+            throw std::invalid_argument("mm_grounding_dino image_std must be positive and finite");
         for (std::int32_t row = 0; row < out_h; ++row) {
             const float y = (static_cast<float>(row) + 0.5F) * scale_y - 0.5F;
             for (std::int32_t column = 0; column < out_w; ++column) {
                 const float x = (static_cast<float>(column) + 0.5F) * scale_x - 0.5F;
                 const float value =
                     sample_bilinear(pixels, image_height, image_width, kChannels, channel, y, x);
-                // The reference resizes in 8-bit and only then converts to
-                // float, so the rounding is part of the contract.
-                const float quantised =
-                    std::min(255.0F, std::max(0.0F, std::round(value * 255.0F))) / 255.0F;
                 out[(static_cast<std::size_t>(channel) * out_h + row) * out_w + column] =
-                    (quantised - mean) / deviation;
+                    (value - mean) / deviation;
             }
         }
     }

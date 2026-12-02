@@ -8,6 +8,7 @@
 // to itself scored 0.84 at the first text layer. These cases pin the exact
 // pattern measured from the reference for "a cat. a remote control.".
 
+#include "families/mm_grounding_dino/runtime/image_preprocess_seam.h"
 #include "families/mm_grounding_dino/runtime/text_inputs.h"
 
 #include <cmath>
@@ -87,6 +88,19 @@ void test_sine_positions_interleave() {
           "the first frequency is the raw angle");
 }
 
+void test_resize_preserves_float32_pixel_values() {
+    const float pixels[] = {0.125F, 0.25F, 0.625F, 0.375F, 0.75F, 0.875F};
+    trtmc::MMGroundingDinoPreprocessConfig config;
+    config.input_image_h = 1;
+    config.input_image_w = 1;
+    config.image_mean = {0.125F, 0.25F, 0.5F};
+    config.image_std = {0.5F, 0.25F, 0.25F};
+    const auto actual = trtmc::preprocess_mm_grounding_dino_image(pixels, 1, 2, config);
+    check(actual.size() == 3, "one normalized sample per RGB channel");
+    check(actual == std::vector<float>{0.25F, 1.0F, 1.0F},
+          "bilinear resize and normalization preserve fractional RGB values");
+}
+
 void test_rejects_an_overlong_prompt() {
     bool threw = false;
     try {
@@ -105,6 +119,7 @@ int main() {
     test_padding_is_masked_but_never_fully();
     test_sine_positions_interleave();
     test_rejects_an_overlong_prompt();
+    test_resize_preserves_float32_pixel_values();
     if (failures != 0) {
         std::fprintf(stderr, "%d mm_grounding_dino text-input checks failed\n", failures);
         return EXIT_FAILURE;
