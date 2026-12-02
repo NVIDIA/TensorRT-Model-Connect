@@ -19,18 +19,30 @@ _CORPUS_FILES = (
 _MAX_CORPUS_FILE_BYTES = 16 * 1024 * 1024
 
 
+def _hub_blob(entry, resolved, snapshot):
+    if snapshot.parent.name != "snapshots" or not entry.is_symlink():
+        return False
+    repo_cache = snapshot.parents[1]
+    model_blobs = repo_cache / "blobs"
+    link = Path(os.path.abspath(entry.parent / entry.readlink()))
+    # The Hub may deduplicate a model blob into the shared blob store.
+    return link.parent == model_blobs and (
+        resolved.parent == model_blobs or resolved.is_relative_to(repo_cache.parent / "blobs")
+    )
+
+
 @contextmanager
 def private_corpus(source):
     snapshot = source.parents[1].resolve(strict=True)
     source_root = snapshot / "blocklist" / "nltk_data"
-    cache_blobs = snapshot.parents[1] / "blobs" if snapshot.parent.name == "snapshots" else None
     with TemporaryDirectory(prefix="cosmos-reference-nltk-") as directory:
         root = Path(directory)
         for filename in _CORPUS_FILES:
             relative = Path(filename)
-            resolved = (source_root / relative).resolve(strict=True)
-            if not resolved.is_relative_to(source_root) and (
-                cache_blobs is None or resolved.parent != cache_blobs
+            entry = source_root / relative
+            resolved = entry.resolve(strict=True)
+            if not resolved.is_relative_to(source_root) and not _hub_blob(
+                entry, resolved, snapshot
             ):
                 raise ValueError(f"Corpus file escapes the guardrail snapshot: {filename}")
             fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

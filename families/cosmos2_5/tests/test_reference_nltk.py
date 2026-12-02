@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -11,7 +12,7 @@ from . import reference_nltk
 
 @pytest.fixture
 def corpus(tmp_path):
-    source = tmp_path / "snapshot" / "blocklist" / "nltk_data"
+    source = tmp_path / "model" / "snapshots" / "revision" / "blocklist" / "nltk_data"
     punkt = source / "tokenizers" / "punkt_tab" / "english"
     punkt.mkdir(parents=True)
     for filename in (
@@ -70,3 +71,46 @@ def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
     with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
         with reference_nltk.private_corpus(corpus):
             pytest.fail("An out-of-cache corpus file became available")
+
+
+@pytest.mark.parametrize("deduplicated", [False, True])
+def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
+    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    contents = source_file.read_bytes()
+    model_blob = tmp_path / "model" / "blobs" / "punkt"
+    model_blob.parent.mkdir()
+    if deduplicated:
+        shared_blob = tmp_path / "blobs" / "shard" / "punkt"
+        shared_blob.parent.mkdir(parents=True)
+        shared_blob.write_bytes(contents)
+        model_blob.symlink_to(shared_blob)
+    else:
+        model_blob.write_bytes(contents)
+    source_file.unlink()
+    source_file.symlink_to(model_blob)
+
+    with reference_nltk.private_corpus(corpus) as staged:
+        copy = staged / source_file.relative_to(corpus)
+        assert copy.read_bytes() == contents
+        assert not copy.is_symlink()
+        assert copy.stat().st_nlink == 1
+
+
+def test_nonregular_corpus_entry_is_rejected(corpus):
+    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file.unlink()
+    os.mkfifo(source_file)
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("A FIFO became available as corpus data")
+
+
+def test_oversized_corpus_entry_is_rejected(corpus):
+    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    with source_file.open("wb") as file:
+        file.truncate(reference_nltk._MAX_CORPUS_FILE_BYTES + 1)
+
+    with pytest.raises(ValueError, match="too large"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("An oversized corpus file became available")
