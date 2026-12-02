@@ -70,14 +70,25 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     assert case["max_new_tokens"] == 1
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    # The logits consumer is used only by this test, so build it before the bundle.
+    # Build both consumers before the bundle so the case can run directly from a fresh build tree.
     logits_binary = native_build / "test_minimax_m2_logits"
+    sdk_binary = native_build / "test_minimax_m2_sdk_cpp"
     subprocess.run(
-        ["cmake", "--build", str(native_build), "--parallel", "2", "--target", logits_binary.name],
+        [
+            "cmake",
+            "--build",
+            str(native_build),
+            "--parallel",
+            "2",
+            "--target",
+            logits_binary.name,
+            sdk_binary.name,
+        ],
         check=True,
         timeout=600,
     )
     assert logits_binary.is_file(), "native logits consumer was not built"
+    assert sdk_binary.is_file(), "native SDK consumer was not built"
     directory = Path(
         os.environ.get("TRTMC_MINIMAX_M2_MODEL_DIR")
         or snapshot_download(
@@ -138,7 +149,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     assert maximum <= case["max_abs_logits"]
     assert int(actual.argmax()) == next_token
     completed = subprocess.run(
-        [str(native_build / "test_minimax_m2_sdk_cpp"), str(bundle), str(runtime), case["prompt"]],
+        [str(sdk_binary), str(bundle), str(runtime), case["prompt"]],
         check=True,
         capture_output=True,
         text=True,
