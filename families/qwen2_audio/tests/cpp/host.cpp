@@ -34,9 +34,9 @@ void rejects(F test, const char* message) {
     throw std::runtime_error(message);
 }
 
-std::unique_ptr<ITokenizer> load_tokenizer(const Json& data) {
+std::unique_ptr<ITokenizer> load_tokenizer(const Json& data, std::int32_t vocab_limit = 512) {
     auto json = data.dump();
-    return CreateBpeTokenizer(json.data(), json.size(), 512);
+    return CreateBpeTokenizer(json.data(), json.size(), vocab_limit);
 }
 
 void tokenizer_parity(const Json& fixture) {
@@ -59,6 +59,16 @@ void tokenizer_parity(const Json& fixture) {
     bad["model"]["vocab"]["z"] = 499;
     rejects([&] { load_tokenizer(bad); }, "accepted sparse vocabulary");
     const auto& layout = fixture.at("tokenizer");
+    // The fixture's added tokens are ordered by ID. Exercise the last ID with
+    // the exact capacity and with a capacity that excludes only that token.
+    const auto& last_added = layout.at("added_tokens").back();
+    const auto last_id = last_added.at("id").get<std::int32_t>();
+    const auto exact_fit = load_tokenizer(layout, last_id + 1);
+    require(exact_fit->id_for_token(last_added.at("content").get<std::string>()) == last_id,
+            "last added token must fit at the exclusive bound minus one");
+    rejects([&] { load_tokenizer(layout, last_id); },
+            "accepted an added token at the exclusive vocabulary bound");
+
     auto check_layout = [&layout](const char* field, const Json& value) {
         auto unsupported = layout;
         unsupported[field] = value;
