@@ -273,8 +273,7 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return inter_area / union_area if union_area > 0.0 else 0.0
 
 
-# FP32 on one B200 matched four boxes at IoU 1.0000 (rounded), with score
-# error about 0.0001. Each of the four matched scores has its own bound.
+# Compare the worst matched box and score across all detections.
 _MIN_IOU = 0.90
 _MAX_SCORE_ERROR = 0.02
 

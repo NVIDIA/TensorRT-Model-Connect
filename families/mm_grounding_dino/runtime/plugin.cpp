@@ -131,6 +131,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
                                               /*add_special_tokens=*/true);
     if (!tokenizer)
         throw std::runtime_error("mm_grounding_dino tokenizer failed to load");
+    if (tokenizer->id_for_token("[CLS]") != 101 || tokenizer->id_for_token("[SEP]") != 102 ||
+        tokenizer->id_for_token(".") != 1012 || tokenizer->id_for_token("?") != 1029)
+        throw std::runtime_error("Unexpected MM Grounding DINO phrase delimiter IDs");
     auto engine = trtmc::mm_grounding_dino::load_engine(context.backend, plan);
     trtmc::mm_grounding_dino::validate_bindings(*engine, config);
     return new trtmc::MMGroundingDinoPipeline(

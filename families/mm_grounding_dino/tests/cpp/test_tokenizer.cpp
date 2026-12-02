@@ -62,6 +62,7 @@ int main() {
     }
     for (const auto* extra :
          {R"(,"added_tokens":[{"id":6,"content":"cafe","special":true}])",
+          R"(,"added_tokens":[{"id":6,"special":true}])",
           R"(,"post_processor":{"type":"BertProcessing","cls":["[CLS]",101.5]})"}) {
         auto changed = config;
         changed.insert(changed.rfind('}'), extra);

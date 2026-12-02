@@ -76,11 +76,21 @@ def _validate_checkpoint_weights(weights, cfg):
     expected_shapes = {
         "model.query_position_embeddings.weight": (cfg["num_queries"], width),
         "model.level_embed": (cfg["num_feature_levels"], width),
+        "model.text_projection.weight": (width, 768),
     }
+    for stage, depth in enumerate(cfg["swin"]["depths"]):
+        channels = 192 * 2**stage
+        for block in range(depth):
+            prefix = f"{swin_builder.SWIN_PREFIX}.encoder.layers.{stage}.blocks.{block}"
+            expected_shapes[f"{prefix}.intermediate.dense.weight"] = (4 * channels, channels)
     for name, expected in expected_shapes.items():
         if weights[name].shape != expected:
             raise ValueError(f"{name} shape disagrees with MM Grounding DINO config")
-    positions = weights["model.text_backbone.embeddings.position_embeddings.weight"]
+    embeddings = "model.text_backbone.embeddings"
+    for table in ("position_embeddings", "word_embeddings"):
+        if weights[f"{embeddings}.{table}.weight"].shape[1:] != (768,):
+            raise ValueError(f"MM Grounding DINO {table} must be 768 channels")
+    positions = weights[f"{embeddings}.position_embeddings.weight"]
     if cfg["max_text_len"] > positions.shape[0]:
         raise ValueError("MM Grounding DINO prompt capacity exceeds the text position table")
 

@@ -61,7 +61,8 @@ def _read_json(path):
 
 def _require_defaults(raw, expected):
     for key, value in expected.items():
-        if raw.get(key, value) != value:
+        actual = raw.get(key, value)
+        if type(actual) is not type(value) or actual != value:
             raise ValueError(f"{key} disagrees with the supported Large All topology")
 
 
@@ -133,6 +134,8 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
             raise ValueError("image_mean must be finite in FP32")
         if not np.isfinite(deviations).all() or (deviations <= 0).any() or not np.isfinite(endpoints).all():
             raise ValueError("image_std must give finite FP32 normalization")
+        if payload.get("do_rescale", True) is not True:
+            raise NotImplementedError("mm_grounding_dino requires rescaling source RGB")
         if payload.get("do_normalize", True) is not True:
             raise NotImplementedError("mm_grounding_dino requires a normalising preprocessor")
 

@@ -491,7 +491,7 @@ class WordPieceTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
+            std::string content = tok.at("content").get<std::string>();
             const auto& encoded_id = tok.at("id");
             if (!encoded_id.is_number_unsigned() ||
                 encoded_id.get<std::uint64_t>() >= mIdToToken.size())

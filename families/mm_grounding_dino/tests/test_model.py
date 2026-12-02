@@ -156,6 +156,7 @@ def test_decoder_uses_the_weight_set_for_each_layer(monkeypatch) -> None:
     {"encoder_layers": 6.5},
     {"max_text_len": None},
     {"decoder_attention_heads": 4, "decoder_n_points": 8},
+    {"decoder_cls_embed_share": 0},
 ])
 def test_config_rejects_coerced_checkpoint_values(tmp_path, overrides):
     with pytest.raises(ValueError):
@@ -181,10 +182,10 @@ def test_prompt_capacity_must_fit_framing_and_a_phrase(tmp_path):
 def test_normalization_rejects_value_outside_fp32_before_rounding(tmp_path):
     checkpoint = _model_dir(tmp_path)
     (checkpoint / "preprocessor_config.json").write_text(
-        json.dumps({"image_mean": [3.4028235e38, 0, 0], "image_std": [2, 2, 2]}),
+        json.dumps({"image_mean": [3.40282347e38, 0, 0], "image_std": [2, 2, 2]}),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="image_mean"):
+    with pytest.raises(ValueError, match="image_mean.*FP32 range"):
         config_module.resolve(checkpoint, image_size=800)
 
 
