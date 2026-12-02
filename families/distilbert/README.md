@@ -6,6 +6,22 @@ This family builds DistilBERT encoders as one TensorRT engine for the
 window is static (512 tokens by default). The manifests build fp16, bf16 and
 fp32 with tensor parallelism (4 GPUs).
 
+## Native WordPiece lowercase
+
+The native tokenizer applies Unicode scalar lowercase mappings, including the
+two-codepoint expansion of dotted I, before the existing accent-stripping stage.
+For `distilbert/distilbert-base-uncased` revision
+`12040accade4e8a0f71eabdb258fecc2e7e948be`, `МОСКВА`, `ΑΘΗΝΑ` and `İSTANBUL`
+previously produced UNK instead of the reference token IDs.
+
+`tests/generate_wordpiece_lowercase.py` reproduces the compact, family-owned
+mapping ranges with Tokenizers 0.23.3. Other versions and changed expansion
+rules are refused. The Unicode notice is installed with this family.
+`distilbert_wordpiece_lowercase` covers disabled lowercase, dotted I with and
+without accent stripping, ASCII and special framing through the public factory.
+This does not complete the existing NFD/accent tables or qualify every tokenizer
+profile, GPU model quality, memory, throughput or latency.
+
 ## Quantization
 
 `--precision fp16 --quantization fp8` quantizes the original checkpoint at build
