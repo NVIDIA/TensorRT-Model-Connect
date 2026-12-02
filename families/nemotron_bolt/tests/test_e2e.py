@@ -76,9 +76,13 @@ def _prepare_requests(manifest, case, directory):
                 ImageOps.pad(rgb, (512, 512), method=Image.Resampling.LANCZOS, color="black"),
             )
 
+    # Bolt pairs adjacent frames and reserves the first pair's visual tokens.
+    # At 70% pruning, a four-frame clip cannot retain any tokens from the second
+    # pair. Eight pairs give the transition to the other animal a token budget.
+    sequence = ("red_panda",) * 8 + ("giant_panda",) * 8
     video = {
-        "frames": [frames[k] for k in ("red_panda", "red_panda", "giant_panda", "giant_panda")],
-        "timestamps": [0.0, 1.0, 2.0, 3.0],
+        "frames": [frames[name] for name in sequence],
+        "timestamps": [float(index) for index in range(len(sequence))],
     }
     for request in requests:
         if request["id"] == "species":

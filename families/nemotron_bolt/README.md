@@ -26,7 +26,11 @@ Use `--task text_generation` when no visual encoder is needed. Both recipes use 
 
 ## Validation boundary
 
-The ordinary and paired builds ran through both native and Edge. All four returned the exact first ten primes; the two seeded requests on each paired route produced identical token IDs. The premerge case covers the ordinary prime-list request, not visual quality. The separately selectable media and LiLiCorr cases check the full common names and the order of the animals. The same image and video requests executed through Model Connect and the released Edge runtime: both returned an underspecified image label and misidentified the second animal in the video. Those routes remain executable; this does **not** establish visual accuracy. Component comparisons and a single exact text answer do not qualify other prompts, modalities or hardware.
+The ordinary and LiLiCorr builds ran through both native and Edge. All four returned the exact first ten primes; the two seeded requests on each paired route produced identical token IDs. Premerge checks the ordinary prime-list request, not visual accuracy.
+
+The nightly media and LiLiCorr cases require `giant panda` for the still image and `red panda, giant panda` in that order for the video. The image prompt asks for the full two-word common name without naming either animal. The video uses eight red-panda frames followed by eight giant-panda frames at one frame per second. Bolt groups frames in pairs: with four frames and the checkpoint's 70% pruning rate, the first pair consumes the entire visual-token budget. The second animal is then absent from the decoder's input.
+
+On the original inputs, the [official checkpoint and Model Connect](https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2824) both answered `Panda` and `red panda, cat`. On the revised inputs, the official checkpoint and both native Model Connect builds gave the two exact labels. Substituting a red panda for the still image gave `Red panda` on the official checkpoint and the ordinary native bundle. The Edge route has not been revalidated on the revised inputs. These checks exercise the named fixtures, not general visual accuracy.
 
 ## Third-party material
 

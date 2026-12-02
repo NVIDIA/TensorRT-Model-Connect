@@ -37,7 +37,7 @@
       "requests": [
         {
           "id": "species",
-          "prompt": "What species of bear is in this image? Give the common name only.",
+          "prompt": "What animal is shown in this image? Give its full two-word common name only.",
           "max_new_tokens": 96,
           "expected": "giant panda"
         },
@@ -61,7 +61,7 @@
         },
         {
           "id": "species",
-          "prompt": "What species of bear is in this image? Give the common name only.",
+          "prompt": "What animal is shown in this image? Give its full two-word common name only.",
           "max_new_tokens": 96,
           "expected": "giant panda"
         },
