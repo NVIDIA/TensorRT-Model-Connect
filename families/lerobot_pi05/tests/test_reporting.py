@@ -26,16 +26,16 @@ def _run_control(monkeypatch, tmp_path, scenario):
     for image in ("image.png", "wrist_image.png"):
         (frame / image).write_bytes(png)
     actions = np.ones((e2e.CHUNK, e2e.ACTION_DIM), dtype="<f4")
-    case["inputs"] = {"frame": "frame", "noise": "noise.f32",
+    case["inputs"] = {**case["inputs"], "frame": "frame", "noise": "noise.f32",
                       "reference_fp32": "reference_fp32.f32", "reference_bf16": "reference_bf16.f32"}
-    actions.tofile(tmp_path / "noise.f32")
+    np.ones((e2e.CHUNK, 32), dtype="<f4").tofile(tmp_path / "noise.f32")
     for key in ("reference_fp32", "reference_bf16"):
         values = actions + 1 if scenario == key + "_mismatch" else actions
         values.tofile(tmp_path / case["inputs"][key])
     monkeypatch.setattr(e2e, "TEST_ROOT", tmp_path)
     monkeypatch.setitem(e2e.CASES, name, (manifest, case))
     monkeypatch.setattr(e2e, "_qualification_binary", lambda: (tmp_path / "binary", tmp_path))
-    summary = {"rows": e2e.CHUNK, "columns": e2e.ACTION_DIM, "wall_ms": [1.], "load_ms": 1.,
+    summary = {"rows": e2e.CHUNK, "columns": e2e.ACTION_DIM, "wall_ms": [1.] * 20, "load_ms": 1.,
                "rejections": [{"case": key, "code": "invalid_argument", "message": value}
                               for key, value in e2e.EXPECTED_REJECTIONS.items()]}
     commands, calls = [], []

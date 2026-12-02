@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "table_transformer"
 TASKS = frozenset({"image_to_boxes"})
@@ -377,13 +378,16 @@ def _assert_preprocessing(model_dir: Path, image: Path, work: Path) -> float:
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     """Verify end-to-end detection output against official PyTorch reference and SDK consumers."""
     _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case, "image": _asset(case["test_image"])})
     model_dir = _model_dir(manifest)
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
     _build(model_dir, bundle, manifest)
     preprocess_error = _assert_preprocessing(model_dir, _asset(case["test_image"]), tmp_path)
     actual = _native(binary, runtime_root, bundle, case)
+    record_evidence("native", actual)
     expected = _official_reference(model_dir, case)
+    record_evidence("reference", {"detections": expected})
     from PIL import Image, ImageOps
 
     with Image.open(_asset(case["test_image"])) as image:
@@ -395,6 +399,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     for index, sdk in enumerate(
         _sdk_detections(runtime_root, bundle, _asset(case["test_image"]), tmp_path)
     ):
+        record_evidence("native", {"interface": ("c_sdk", "cpp_sdk")[index], **sdk})
         evidence[("c_sdk", "cpp_sdk")[index]] = _assert_parity(sdk, expected, image_shape)
 
     # The same bundle must accept images outside the original single fixture's
@@ -408,12 +413,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             path = tmp_path / f"{name}.png"
             variant.save(path)
             variant_case = {**case, "test_image": str(path)}
+            record_evidence("inputs", {"variant": name, "image": path})
+            record_evidence("native", {})
+            record_evidence("reference", {})
             _assert_preprocessing(model_dir, path, tmp_path)
-            evidence[name] = _assert_parity(
-                _native(binary, runtime_root, bundle, variant_case),
-                _official_reference(model_dir, variant_case),
-                (variant.height, variant.width),
-            )
+            variant_native = _native(binary, runtime_root, bundle, variant_case)
+            record_evidence("native", variant_native)
+            variant_reference = _official_reference(model_dir, variant_case)
+            record_evidence("reference", {"detections": variant_reference})
+            evidence[name] = _assert_parity(variant_native, variant_reference, (variant.height, variant.width))
 
     evidence.update(
         {
@@ -424,4 +432,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         }
     )
     (tmp_path / "parity.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    record_evidence("metrics", evidence)
     print(json.dumps(evidence, sort_keys=True))

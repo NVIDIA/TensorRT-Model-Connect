@@ -346,11 +346,13 @@ def test_e2e(tmp_path: Path, bundles: dict, case_name: str) -> None:
     model_dir = _model_dir(manifest)
     record_evidence("inputs", {"manifest": manifest, "case": case})
     wav, samples = _case_audio(model_dir, case, tmp_path / "audio")
+    record_evidence("inputs", {"audio": wav})
     bundle = _bundle(bundles, model_dir, manifest)
     versions = record_evidence("environment", _versions())
     print(f"{FAMILY} environment: {json.dumps(versions)}")
     with evidence_stage("native"):
         native = {"cli": _native_cli(binary, runtime_root, bundle, wav, case)}
+        record_evidence("native", native["cli"])
         for language, consumer in consumers.items():
             native[f"sdk_{language}"] = _native_sdk(consumer, runtime_root, bundle, samples, case, tmp_path)
     refused = bundles.setdefault("refusals checked", set())
@@ -373,6 +375,7 @@ def test_e2e(tmp_path: Path, bundles: dict, case_name: str) -> None:
         return
     with evidence_stage("reference"):
         reference = _official_reference(model_dir, samples, case)
+    record_evidence("reference", reference)
     record_evidence("results", {"native": native, "reference": reference})
     for label, result in native.items():
         _assert_parity(result, reference, label)

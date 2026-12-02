@@ -367,7 +367,9 @@ def test_groot_bundle_matches_the_lerobot_reference_e2e(case_name: str, bundles,
     if "checkpoint_subdir" in manifest:
         # This is a different checkpoint from LeRobot. Its independently generated Isaac FP32
         # reference does not depend on which backend the builder chose.
-        primary = _metrics(actions, _reference(case, "reference_fp32"))
+        reference_fp32 = _reference(case, "reference_fp32")
+        record_evidence("reference", {"name": "Isaac FP32", "values": reference_fp32})
+        primary = _metrics(actions, reference_fp32)
         record_evidence("isaac_reference", primary)
         assert primary["max_abs"] <= limits["max_abs_vs_fp32"], primary
         assert primary["cosine"] >= limits["cosine_vs_fp32_min"], primary

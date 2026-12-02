@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "clap"
 TASKS = frozenset({"text_to_embedding"})
@@ -189,6 +190,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from transformers import AutoTokenizer, ClapModel
 
     _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     directory = _model_dir(manifest)
     binary, runtime_root = _runtime()
     tokenizer = AutoTokenizer.from_pretrained(directory)
@@ -236,12 +238,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     cosine_floor = float(case.get("cosine_floor", 0.99999))
     vectors = []
     for text in case["inputs"]:
+        record_evidence("inputs", {"text": text})
+        record_evidence("native", None)
+        record_evidence("reference", None)
         inputs = tokenizer(text, return_tensors="pt").to("cuda")
         with torch.no_grad():
             expected = reference.get_text_features(**inputs).pooler_output[0].cpu().numpy()
+        record_evidence("reference", {"values": expected})
         payload = _run_json(
             binary, runtime_root, bundle, case, "embed", "--task", manifest["task"], "--text", text
         )
+        record_evidence("native", payload)
         assert payload["pooling"] == "cls_pooler_mlp" and payload["normalization"] == "l2"
         assert payload["embedding_space"] == ""
         actual = np.asarray(payload["values"], dtype=np.float32)

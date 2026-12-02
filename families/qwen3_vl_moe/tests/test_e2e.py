@@ -16,6 +16,7 @@ import subprocess
 import shutil
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 from families.qwen3_vl_moe.tests.native_tools import native_tool
 
@@ -261,6 +262,8 @@ def test_official_checkpoint_e2e(case_name, artifacts):
     bundle, binary, runtime, references = artifacts
     case = CASES[case_name]
     image_path, expected, ids, input_tokens = references[case_name]
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "image": image_path, "prompt": case["prompt"]})
+    record_evidence("reference", {"text": expected, "token_ids": ids, "input_tokens": input_tokens})
     command = [
         str(binary),
         "run",
@@ -298,9 +301,11 @@ def test_official_checkpoint_e2e(case_name, artifacts):
                 payloads.append(value)
     assert len(payloads) == 1, completed.stdout[-1000:]
     actual = payloads[0]
+    record_evidence("native", actual)
     assert actual["text"].strip() and actual["token_ids"]
     canonical_actual, canonical_expected = _canonical_vl_answers(actual["text"], expected)
     distance = _edit_distance(canonical_actual, canonical_expected)
+    record_evidence("metrics", {"normalized_edit_distance": distance})
     print(
         json.dumps(
             {

@@ -282,6 +282,7 @@ def _ned(a, b):
 def test_e2e(case_name, request, tmp_path):
     manifest, case = CASES[case_name]
     _selected(request.config, manifest, case)
+    record_evidence("inputs", {"manifest": manifest, "case": case, "image": ROOT / case["test_image"], "requests": REQUESTS})
     assert case["reference_backend"] == "hf_transformers"
     assert case["reference_precision"] == "fp32"
     assert case["oracle"] in {"token_exact", "teacher_forced_near_tie"}
@@ -306,6 +307,7 @@ def test_e2e(case_name, request, tmp_path):
         completed = _run([runner, bundle, runtime, source, destination], env)
         record_evidence("native", {"stdout": completed.stdout, "stderr": completed.stderr})
     actual = json.loads(destination.read_text())
+    record_evidence("native", {"results": actual})
     assert len(actual) == len(REQUESTS)
     with evidence_stage("reference"):
         reference = _reference(checkpoint, images, actual)
