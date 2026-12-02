@@ -1,0 +1,27 @@
+{
+  "name": "lilt-roberta-en-base",
+  "hf_id": "SCUT-DLVCLab/lilt-roberta-en-base",
+  "hf_revision": "96328faae824978e47bd0e8ea09f66b85efda5f5",
+  "family": "lilt",
+  "bundle": "lilt-roberta-en-base.bundle",
+  "task": "document_words_to_token_features",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "lilt-roberta-en-base-invoice",
+      "premerge": true,
+      "document": "invoice",
+      "max_abs_error": 0.001,
+      "min_cosine": 0.99999
+    },
+    {
+      "name": "lilt-roberta-en-base-packing-slip",
+      "premerge": true,
+      "document": "packing-slip",
+      "max_abs_error": 0.001,
+      "min_cosine": 0.99999
+    }
+  ]
+}
