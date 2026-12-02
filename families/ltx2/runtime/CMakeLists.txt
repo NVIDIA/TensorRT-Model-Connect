@@ -36,6 +36,10 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_ltx2_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(test_ltx2_tokenizer PRIVATE nlohmann_json::nlohmann_json)
   set_target_properties(test_ltx2_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  # The checkpoint E2E invokes the tokenizer helper alongside the SDK consumers.
+  foreach(language IN ITEMS c cpp)
+    add_dependencies(test_ltx2_sdk_${language} test_ltx2_tokenizer)
+  endforeach()
   add_executable(test_ltx2_component_probe ../tests/component_probe.cpp)
   target_include_directories(test_ltx2_component_probe PRIVATE
     ${PROJECT_SOURCE_DIR}/core/runtime/include)
