@@ -76,9 +76,13 @@ def _prepare_requests(manifest, case, directory):
                 ImageOps.pad(rgb, (512, 512), method=Image.Resampling.LANCZOS, color="black"),
             )
 
+    # Bolt pairs adjacent frames and reserves the first pair's visual tokens.
+    # At 70% pruning, a four-frame clip cannot retain any tokens from the second
+    # pair. Eight pairs give the transition to the other animal a token budget.
+    sequence = ("red_panda",) * 8 + ("giant_panda",) * 8
     video = {
-        "frames": [frames[k] for k in ("red_panda", "red_panda", "giant_panda", "giant_panda")],
-        "timestamps": [0.0, 1.0, 2.0, 3.0],
+        "frames": [frames[name] for name in sequence],
+        "timestamps": [float(index) for index in range(len(sequence))],
     }
     for request in requests:
         if request["id"] == "species":
@@ -119,12 +123,14 @@ def built_bundle(tmp_path_factory):
 
     def prepare(manifest, case):
         nonlocal current_key, bundle
-        draft = case.get("companion", {})
+        draft_id = case.get("companion")
+        revisions = {dep["repo_id"]: dep["revision"] for dep in manifest.get("hf_dependencies", [])}
+        draft_revision = revisions[draft_id] if draft_id is not None else None
         key = (
             manifest["hf_id"],
             manifest["hf_revision"],
-            draft.get("hf_id"),
-            draft.get("hf_revision"),
+            draft_id,
+            draft_revision,
             manifest["task"],
             manifest["precision"],
             manifest["max_sequence_length"],
@@ -136,8 +142,8 @@ def built_bundle(tmp_path_factory):
             with evidence_stage("checkpoint"):
                 checkpoint = _snapshot(manifest["hf_id"], manifest["hf_revision"])
                 pair = []
-                if draft:
-                    local = _snapshot(draft["hf_id"], draft["hf_revision"])
+                if draft_id is not None:
+                    local = _snapshot(draft_id, draft_revision)
                     pair = ["--execution-variant", "lilicorr", "--companion", f"draft={local}"]
             bundle = tmp_path_factory.mktemp("bolt") / manifest["bundle"]
             with evidence_stage("build"):
