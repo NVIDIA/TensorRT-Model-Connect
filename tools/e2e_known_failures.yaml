@@ -15,4 +15,13 @@
 #     reason: <what fails and why it is not fixed yet>
 
 schema_version: 1
-known_failures: []
+known_failures:
+  - family: nemotron_bolt
+    testcase: nemotron-bolt-74b-media
+    issue: https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2824
+    owner: JCalafato
+    expires: 2027-01-01
+    reason: >-
+      Both runtimes answer the image with "Panda" instead of "giant panda" and name the
+      second video animal "cat"; whether the official checkpoint gives the expected labels
+      is not yet known.
