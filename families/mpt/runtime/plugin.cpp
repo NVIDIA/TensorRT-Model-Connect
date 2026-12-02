@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/mpt/runtime/decoder.h"
 #include "families/mpt/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
 #include "trtmc/internal/model.h"
@@ -89,7 +90,7 @@ class Model final : public internal::IModel, public ITextContinuation {
   public:
     Model(std::unique_ptr<ITrtModule> engine, std::unique_ptr<Tokenizer> tokenizer,
           RuntimeConfig config)
-        : engine_(std::move(engine)), tokenizer_(std::move(tokenizer)), config_(config) {}
+        : decoder_(std::move(engine)), tokenizer_(std::move(tokenizer)), config_(config) {}
 
     const char* task() const noexcept override { return ITextContinuation::kTask.data(); }
 
@@ -145,10 +146,7 @@ class Model final : public internal::IModel, public ITextContinuation {
 
   private:
     std::int32_t greedy(std::vector<std::int32_t>& ids) {
-        const auto outputs = engine_->forward({
-            {"token_ids",
-             Tensor{ids.data(), {static_cast<std::int64_t>(ids.size())}, DType::kInt32}},
-        });
+        const auto outputs = decoder_.forward(ids);
         const auto found = outputs.find("logits");
         if (found == outputs.end() || !found->second.data ||
             found->second.dtype != DType::kFloat32 ||
@@ -165,7 +163,7 @@ class Model final : public internal::IModel, public ITextContinuation {
         return token;
     }
 
-    std::unique_ptr<ITrtModule> engine_;
+    Decoder<ITrtModule> decoder_;
     std::unique_ptr<Tokenizer> tokenizer_;
     RuntimeConfig config_;
     std::mutex mutex_;

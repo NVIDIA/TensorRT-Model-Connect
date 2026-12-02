@@ -20,6 +20,10 @@ install(TARGETS trtmc_model_mpt LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES ../UNICODE_LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/mpt)
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_mpt_decoder ${PROJECT_SOURCE_DIR}/families/mpt/tests/cpp/test_decoder.cpp)
+  target_include_directories(test_mpt_decoder PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_compile_options(test_mpt_decoder PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME test_mpt_decoder COMMAND test_mpt_decoder)
   add_executable(mpt_tokenizer_probe
     ${PROJECT_SOURCE_DIR}/families/mpt/tests/cpp/tokenizer_probe.cpp
     tokenizer.cpp

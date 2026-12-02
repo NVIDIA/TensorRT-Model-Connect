@@ -9,6 +9,7 @@ from tools.variant_coverage import covers_variant
 from families.mpt.config import MptConfig, weight_shapes
 from families.mpt.graph import build_engine
 from families.mpt.tests.engine import engine_logits
+from families.mpt.tests.reference import logit_control
 
 
 @pytest.mark.trt
@@ -48,6 +49,8 @@ def test_large_hidden_states_at_both_profile_bounds():
             ).logits[:, -1]
         actual = engine_logits(plan, ids)
         assert actual.shape == (1, config.vocabulary)
+        # B200 calibration across these two prefixes: max absolute errors
+        # 3.06e-5 and 6.11e-5, with tolerance ratios below 0.0031 and 0.0122.
         # Account for FP32 rounding at the scale of the high-magnitude logits.
         # The FP16-square negative control above overflows before this comparison.
         atol, rtol = 3e-4, 2e-4
@@ -58,3 +61,7 @@ def test_large_hidden_states_at_both_profile_bounds():
             f"max tolerance ratio {ratio:.7g}"
         )
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+        if len(ids) == config.context:
+            _, wrong = logit_control(model, ids)
+            with pytest.raises(AssertionError):
+                torch.testing.assert_close(actual, wrong, atol=atol, rtol=rtol)
