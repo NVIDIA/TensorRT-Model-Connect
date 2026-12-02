@@ -41,7 +41,10 @@ def _hub_blob(entry, resolved, snapshot, owner):
 
 @contextmanager
 def private_corpus(source):
-    snapshot = source.parents[1].absolute()
+    revision_dir = source.parents[1]
+    snapshot = revision_dir.parent.resolve(strict=True) / revision_dir.name
+    if snapshot.is_symlink():
+        raise ValueError("Guardrail snapshot revision must be a directory")
     owner = snapshot.stat().st_uid
     source_root = snapshot / "blocklist" / "nltk_data"
     with TemporaryDirectory(prefix="cosmos-reference-nltk-") as directory:

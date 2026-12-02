@@ -34,7 +34,7 @@ def corpus(tmp_path):
     return source
 
 
-def test_nltk_reads_private_corpus_from_group_writable_snapshot(corpus, monkeypatch):
+def test_nltk_reads_private_corpus_from_group_writable_flat_snapshot(corpus, monkeypatch):
     nltk = pytest.importorskip("nltk", minversion="3.10.4")
     original_paths = [str(corpus)]
     monkeypatch.setattr(nltk.data, "path", original_paths)
@@ -170,3 +170,13 @@ def test_shared_snapshot_cannot_redirect_to_a_different_owned_blob(corpus, tmp_p
     with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
         with reference_nltk.private_corpus(corpus):
             pytest.fail("A shared directory redirected the corpus to another blob")
+
+
+def test_cache_root_alias_does_not_change_snapshot_identity(corpus, tmp_path):
+    alias = tmp_path / "cache-alias"
+    alias.symlink_to(tmp_path / "model", target_is_directory=True)
+    aliased_corpus = alias / corpus.relative_to(tmp_path / "model")
+
+    with reference_nltk.private_corpus(aliased_corpus) as staged:
+        relative = "tokenizers/punkt_tab.zip"
+        assert (staged / relative).read_bytes() == (corpus / relative).read_bytes()
