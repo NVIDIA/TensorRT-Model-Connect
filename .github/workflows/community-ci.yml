@@ -347,7 +347,11 @@ jobs:
           fi
           deadline=$((SECONDS + 18000))
           while [ "$SECONDS" -lt "$deadline" ]; do
-            run="$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$PIPELINE_RUN_ID")"
+            if ! run="$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$PIPELINE_RUN_ID")"; then
+              echo "::warning::Community CI observation is unavailable; the existing run is still authoritative."
+              sleep 30
+              continue
+            fi
             if [ "$(jq -r '.status' <<< "$run")" = completed ]; then
               # GitHub may return a placeholder title while a newly dispatched
               # run is initializing. Verify identity before publishing its result.
@@ -589,9 +593,9 @@ jobs:
     name: Community CPU / Unit / C++ and Python
     needs: authorize
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 120
     env:
-      CPP_BUILD_TIMEOUT: 45m
+      CPP_BUILD_TIMEOUT: 60m
     permissions:
       contents: read
     steps:
