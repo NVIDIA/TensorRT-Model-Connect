@@ -144,6 +144,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
             family=_FAMILY,
             task=_TASK,
             precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
             max_sequence_length=manifest["max_sequence_length"],
         )
     )
@@ -429,6 +430,7 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
 
 
 def test_cases_cover_the_contract() -> None:
+    assert _MANIFEST["tensor_parallel_size"] == 1
     assert len(_CASES) == len(_MANIFEST["testcases"]) == 4
     assert any(case.get("prefix_tokens") == 31 for _, case in _CASES.values())
     assert any(case.get("followup_prompt") for _, case in _CASES.values())

@@ -6,6 +6,7 @@
   "family": "gpt_bigcode",
   "task": "text_continuation",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "max_sequence_length": 2048,
   "testcases": [
     {
