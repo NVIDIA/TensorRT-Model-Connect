@@ -69,6 +69,15 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
 
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     assert case["max_new_tokens"] == 1
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    # The logits consumer is used only by this test, so build it before the bundle.
+    logits_binary = native_build / "test_minimax_m2_logits"
+    subprocess.run(
+        ["cmake", "--build", str(native_build), "--parallel", "2", "--target", logits_binary.name],
+        check=True,
+        timeout=600,
+    )
+    assert logits_binary.is_file(), "native logits consumer was not built"
     directory = Path(
         os.environ.get("TRTMC_MINIMAX_M2_MODEL_DIR")
         or snapshot_download(
@@ -76,7 +85,6 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
         )
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     artifacts = Path(os.environ.get("TRTMC_E2E_ARTIFACT_DIR", tmp_path)) / FAMILY / case_name
     artifacts.mkdir(parents=True, exist_ok=True)
     # Large bundles use local scratch selected by the caller; reports stay small.
@@ -99,7 +107,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     with (artifacts / "native.log").open("w") as stream:
         subprocess.run(
             [
-                str(native_build / "test_minimax_m2_logits"),
+                str(logits_binary),
                 str(bundle),
                 str(runtime),
                 json.dumps(token_ids),
