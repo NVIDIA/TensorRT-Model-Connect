@@ -13,19 +13,23 @@ from . import reference_nltk
 @pytest.fixture
 def corpus(tmp_path):
     source = tmp_path / "model" / "snapshots" / "revision" / "blocklist" / "nltk_data"
-    punkt = source / "tokenizers" / "punkt_tab" / "english"
-    punkt.mkdir(parents=True)
-    for filename in (
-        "abbrev_types.txt",
-        "collocations.tab",
-        "ortho_context.tab",
-        "sent_starters.txt",
-    ):
-        (punkt / filename).write_bytes(b"")
+    punkt = source / "tokenizers" / "punkt_tab.zip"
+    punkt.parent.mkdir(parents=True)
+    with ZipFile(punkt, "w") as archive:
+        archive.writestr("punkt_tab/english/", b"")
+        for filename in (
+            "abbrev_types.txt",
+            "collocations.tab",
+            "ortho_context.tab",
+            "sent_starters.txt",
+        ):
+            archive.writestr(f"punkt_tab/english/{filename}", b"")
     wordnet = source / "corpora" / "wordnet.zip"
     wordnet.parent.mkdir()
     with ZipFile(wordnet, "w") as archive:
         archive.writestr("wordnet/index.noun", "robot n 1 0 1 0 00000001\n")
+    for archive_path in (punkt, wordnet):
+        archive_path.chmod(0o644)
     source.chmod(0o775)
     return source
 
@@ -62,7 +66,7 @@ def test_nltk_reads_private_corpus_from_group_writable_snapshot(corpus, monkeypa
 
 
 def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
-    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file = corpus / "tokenizers/punkt_tab.zip"
     outside = tmp_path / "outside.txt"
     outside.write_bytes(source_file.read_bytes())
     source_file.unlink()
@@ -75,7 +79,7 @@ def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
 
 @pytest.mark.parametrize("deduplicated", [False, True])
 def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicated):
-    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file = corpus / "tokenizers/punkt_tab.zip"
     contents = b"approx\n"
     assert source_file.read_bytes() != contents
     model_blob = tmp_path / "model" / "blobs" / "punkt"
@@ -84,9 +88,11 @@ def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicat
         shared_blob = tmp_path / "blobs" / "shard" / "punkt"
         shared_blob.parent.mkdir(parents=True)
         shared_blob.write_bytes(contents)
+        shared_blob.chmod(0o644)
         model_blob.symlink_to(shared_blob)
     else:
         model_blob.write_bytes(contents)
+        model_blob.chmod(0o644)
     source_file.unlink()
     source_file.symlink_to(model_blob)
 
@@ -98,7 +104,7 @@ def test_hub_blob_links_are_staged_as_private_files(corpus, tmp_path, deduplicat
 
 
 def test_nonregular_corpus_entry_is_rejected(corpus):
-    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file = corpus / "tokenizers/punkt_tab.zip"
     source_file.unlink()
     os.mkfifo(source_file)
 
@@ -108,7 +114,7 @@ def test_nonregular_corpus_entry_is_rejected(corpus):
 
 
 def test_oversized_corpus_entry_is_rejected(corpus):
-    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file = corpus / "tokenizers/punkt_tab.zip"
     with source_file.open("wb") as file:
         file.truncate(reference_nltk._MAX_CORPUS_FILE_BYTES + 1)
 
@@ -119,7 +125,7 @@ def test_oversized_corpus_entry_is_rejected(corpus):
 
 @pytest.mark.parametrize("destination", ["outside.txt", "unrelated-model/blobs/punkt"])
 def test_model_blob_link_cannot_escape_to_unrelated_files(corpus, tmp_path, destination):
-    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    source_file = corpus / "tokenizers/punkt_tab.zip"
     outside = tmp_path / destination
     outside.parent.mkdir(parents=True, exist_ok=True)
     outside.write_bytes(b"unexpected\n")
@@ -132,3 +138,13 @@ def test_model_blob_link_cannot_escape_to_unrelated_files(corpus, tmp_path, dest
     with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
         with reference_nltk.private_corpus(corpus):
             pytest.fail("An unrelated file became available as corpus data")
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o666])
+def test_archive_writable_by_other_accounts_is_rejected(corpus, mode):
+    wordnet = corpus / "corpora/wordnet.zip"
+    wordnet.chmod(mode)
+
+    with pytest.raises(ValueError, match="Corpus archive is writable by other accounts"):
+        with reference_nltk.private_corpus(corpus):
+            pytest.fail("A writable archive became trusted corpus data")

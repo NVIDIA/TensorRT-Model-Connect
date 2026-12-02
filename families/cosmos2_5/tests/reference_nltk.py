@@ -8,14 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-# English Punkt tables and WordNet are the blocklist's offline resources.
-_CORPUS_FILES = (
-    "tokenizers/punkt_tab/english/abbrev_types.txt",
-    "tokenizers/punkt_tab/english/collocations.tab",
-    "tokenizers/punkt_tab/english/ortho_context.tab",
-    "tokenizers/punkt_tab/english/sent_starters.txt",
-    "corpora/wordnet.zip",
-)
+# Use the protected Hub archives even when the snapshot directories are shared.
+_CORPUS_FILES = ("tokenizers/punkt_tab.zip", "corpora/wordnet.zip")
 _MAX_CORPUS_FILE_BYTES = 16 * 1024 * 1024
 
 
@@ -34,6 +28,7 @@ def _hub_blob(entry, resolved, snapshot):
 @contextmanager
 def private_corpus(source):
     snapshot = source.parents[1].resolve(strict=True)
+    owner = snapshot.stat().st_uid
     source_root = snapshot / "blocklist" / "nltk_data"
     with TemporaryDirectory(prefix="cosmos-reference-nltk-") as directory:
         root = Path(directory)
@@ -47,8 +42,11 @@ def private_corpus(source):
                 raise ValueError(f"Corpus file escapes the guardrail snapshot: {filename}")
             fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as file:
-                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f"Corpus file is not a regular file: {filename}")
+                if info.st_uid != owner or info.st_mode & 0o022:
+                    raise ValueError(f"Corpus archive is writable by other accounts: {filename}")
                 data = file.read(_MAX_CORPUS_FILE_BYTES + 1)
             if len(data) > _MAX_CORPUS_FILE_BYTES:
                 raise ValueError(f"Corpus file is too large: {filename}")
