@@ -3,6 +3,12 @@
   "family": "nemotron_bolt",
   "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB",
   "hf_revision": "e0590ed2f3a564fd99725d9d891cb09deb7cc201",
+  "hf_dependencies": [
+    {
+      "repo_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr",
+      "revision": "449d24140160b8e51871bfc0f0a7338abf640aa1"
+    }
+  ],
   "bundle": "bolt.bundle",
   "task": "vision_language_generation",
   "precision": "bf16",
