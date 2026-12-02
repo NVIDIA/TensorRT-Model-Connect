@@ -128,7 +128,7 @@ def test_e2e(case_name, manifest, case, pytestconfig, tmp_path):
     requests.write_text(json.dumps(prepared))
     record_evidence("inputs", {"requests": prepared})
     record_evidence("reference", {
-        "mode": "manifest_expected_answers", "answers": [
+        "mode": "contract_only", "oracle": "Expected answers declared in the family manifest", "answers": [
             {"id": row["id"], "text": row["expected"]} for row in case["requests"]
         ],
     })
