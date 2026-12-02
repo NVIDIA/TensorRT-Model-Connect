@@ -301,7 +301,7 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
             f"{route} CTC transcript and token IDs", output, oracle,
             [{"name": "transcript", "scope": "independent_reference", "actual": output["text"],
               "operator": "==", "expected": reference_text, "passed": True},
-             {"name": "CTC token IDs match", "scope": "independent_reference",
-              "actual": [int(token) for token in output["token_ids"]] == reference_ids,
-              "operator": "==", "expected": True, "passed": True}],
+             {"name": "CTC token ID sequence", "scope": "independent_reference",
+              "actual": json.dumps([int(token) for token in output["token_ids"]]),
+              "operator": "==", "expected": json.dumps(reference_ids), "passed": True}],
         )

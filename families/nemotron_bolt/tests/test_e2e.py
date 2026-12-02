@@ -203,7 +203,7 @@ def test_e2e(manifest, case, case_name, pytestconfig, tmp_path, built_bundle):
     prepared = _prepare_requests(manifest, case, tmp_path)
     record_evidence("inputs", {"case_name": case_name, "requests": prepared})
     record_evidence("reference", {
-        "mode": "manifest_golden_answers",
+        "mode": "contract_only", "oracle": "Expected answers declared in the family manifest",
         "answers": [{"id": item["id"], "text": item["expected"]} for item in case["requests"]],
     })
     requests.write_text(json.dumps(prepared))

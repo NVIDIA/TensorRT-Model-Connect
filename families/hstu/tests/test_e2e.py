@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 import numpy as np
 import pytest
-from tools.e2e_evidence import mark_loaded, record_evidence, record_reference_comparison
+from tools.e2e_evidence import evidence_enabled, mark_loaded, record_evidence, record_reference_comparison
 from tools.variant_coverage import covers_variant
 from families.hstu.config import Config
 from families.hstu.checkpoint import load_weights
@@ -129,12 +129,15 @@ def test_dlrmv3_e2e(case_name, dlrm_root, dlrm_bridge_root, tmp_path):
             overlap.extend(
                 len(set(left) & set(right)) / k for left, right in zip(expected_top, actual_top)
             )
-        record_reference_comparison(
-            f"Ranking scores for seed {seed}", {"scores": actual["scores"]}, {"scores": expected["scores"]},
-            [{"name": "all scores within the existing absolute and relative tolerances",
-              "scope": "independent_reference", "actual": True, "operator": "==", "expected": True,
-              "passed": True}],
-        )
+        if evidence_enabled():
+            allowance = gate["score_atol"] + gate["score_rtol"] * np.abs(expected["scores"])
+            excess = float(np.max(np.abs(actual["scores"] - expected["scores"]) - allowance))
+            record_reference_comparison(
+                f"Ranking scores for seed {seeds[-1]}",
+                {"scores": actual["scores"]}, {"scores": expected["scores"]},
+                [{"name": "largest error minus the allclose allowance", "scope": "independent_reference",
+                  "actual": excess, "operator": "<=", "expected": 0, "passed": excess <= 0}],
+            )
         groups = []
         for begin, end in ((0, 8), (8, 24), (24, 40)):
             top1 = float(np.mean(agreement[begin:end]))
