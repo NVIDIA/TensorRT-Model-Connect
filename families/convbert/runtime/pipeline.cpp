@@ -110,8 +110,10 @@ std::vector<std::int32_t> EncoderPipeline::resolve_ids(const internal::TextSourc
 std::pair<std::vector<float>, std::int32_t>
 EncoderPipeline::run_encoder(const std::vector<std::int32_t>& input_ids) const {
     const auto n = input_ids.size();
+    // Reject empty token sequences (e.g. empty caller-supplied token spans); empty
+    // UTF-8 text retains FramedTokenizer behavior of adding CLS/SEP tokens.
     if (n == 0)
-        throw std::invalid_argument("EncoderPipeline: text produced no tokens");
+        throw std::invalid_argument("EncoderPipeline: token sequence must not be empty");
     const auto capacity = input_capacity(*encoder_);
     if (n > capacity)
         throw std::invalid_argument("EncoderPipeline: input exceeds engine capacity");

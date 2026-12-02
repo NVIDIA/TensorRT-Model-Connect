@@ -13,12 +13,20 @@ from types import SimpleNamespace
 import pytest
 
 
+_SENTINEL = object()
+_PREVIOUS_TRT = sys.modules.get("tensorrt", _SENTINEL)
 try:
-    import tensorrt  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["tensorrt"] = SimpleNamespace()
+    try:
+        import tensorrt  # noqa: F401
+    except ModuleNotFoundError:
+        sys.modules["tensorrt"] = SimpleNamespace()
+    from families.convbert import model  # noqa: E402
+finally:
+    if _PREVIOUS_TRT is _SENTINEL:
+        sys.modules.pop("tensorrt", None)
+    else:
+        sys.modules["tensorrt"] = _PREVIOUS_TRT
 
-from families.convbert import model  # noqa: E402
 from tensorrt_model_connect import BuildRequest  # noqa: E402
 
 

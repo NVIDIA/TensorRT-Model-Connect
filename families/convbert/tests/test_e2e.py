@@ -296,8 +296,18 @@ def _assert_parity(actual, expected, manifest: dict, case: dict, thresholds: dic
     assert _cosine(actual["values"], expected["values"]) >= max(float(configured), 0.8)
 
 
-def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict, expected_dim: int) -> None:
+def _assert_sdk_consumers(
+    runtime_root: Path,
+    bundle: Path,
+    case: dict,
+    expected_values: list[float],
+    thresholds: dict,
+) -> None:
     native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    configured = thresholds.get(
+        "contract_cosine_threshold", thresholds.get("cls_embedding_cosine", 0.8)
+    )
+    min_cosine = max(float(configured), 0.8)
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ":".join(
         value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
@@ -320,8 +330,9 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict, expected
         record_evidence(f"sdk_{language}", actual)
         assert actual["task"] == "text_to_pooled_features"
         assert actual["pooling"] == "cls" and actual["normalization"] == "none"
-        assert actual["dim"] == len(actual["values"]) == expected_dim
+        assert actual["dim"] == len(actual["values"]) == len(expected_values)
         assert all(math.isfinite(value) for value in actual["values"])
+        assert _cosine(actual["values"], expected_values) >= min_cosine
         outputs.append(actual)
     assert outputs[0] == outputs[1]
 
@@ -341,8 +352,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case, tmp_path)
     record_evidence("reference", expected)
+    thresholds = record_evidence("thresholds", _thresholds(case_name))
     with evidence_stage("compare"):
-        _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+        _assert_parity(actual, expected, manifest, case, thresholds)
     if int(manifest["tensor_parallel_size"]) == 1:
         with evidence_stage("sdk"):
-            _assert_sdk_consumers(runtime_root, bundle, case, int(actual["dim"]))
+            _assert_sdk_consumers(runtime_root, bundle, case, actual["values"], thresholds)
