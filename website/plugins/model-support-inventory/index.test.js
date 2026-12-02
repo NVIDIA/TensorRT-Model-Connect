@@ -190,6 +190,7 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
     'pose_hypotheses_crops_to_refined_poses',
     'batch_series_to_point_forecast',
     'recurrent_tokens_to_logits',
+    'text_entity_pair_to_relation_scores',
     'text_to_audio_video',
   ]) addTaskManifest(root, task);
   const inventory = collectModelSupportInventory(root);
