@@ -39,9 +39,29 @@ def execute(kind, values):
             assert int(status) == 0
             pointers.append(pointer)
             assert context.set_tensor_address(name, pointer)
-        assert int(cuda.cudaMemcpy(pointers[0], values.ctypes.data, values.nbytes, 1)[0]) == 0
+        assert (
+            int(
+                cuda.cudaMemcpy(
+                    pointers[0],
+                    values.ctypes.data,
+                    values.nbytes,
+                    cuda.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                )[0]
+            )
+            == 0
+        )
         assert context.execute_async_v3(0)
-        assert int(cuda.cudaMemcpy(actual.ctypes.data, pointers[1], actual.nbytes, 2)[0]) == 0
+        assert (
+            int(
+                cuda.cudaMemcpy(
+                    actual.ctypes.data,
+                    pointers[1],
+                    actual.nbytes,
+                    cuda.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                )[0]
+            )
+            == 0
+        )
         return actual
     finally:
         free_statuses = [int(cuda.cudaFree(pointer)[0]) for pointer in pointers]

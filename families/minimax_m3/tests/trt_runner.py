@@ -49,12 +49,29 @@ class Runner:
                 pointers[name] = pointer
                 assert self.context.set_tensor_address(name, pointer)
                 if name in inputs:
-                    assert int(cuda.cudaMemcpy(pointer, value.ctypes.data, value.nbytes, 1)[0]) == 0
+                    assert (
+                        int(
+                            cuda.cudaMemcpy(
+                                pointer,
+                                value.ctypes.data,
+                                value.nbytes,
+                                cuda.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                            )[0]
+                        )
+                        == 0
+                    )
             assert self.context.execute_async_v3(0)
             for name, value in arrays.items():
                 if name not in inputs:
                     assert (
-                        int(cuda.cudaMemcpy(value.ctypes.data, pointers[name], value.nbytes, 2)[0])
+                        int(
+                            cuda.cudaMemcpy(
+                                value.ctypes.data,
+                                pointers[name],
+                                value.nbytes,
+                                cuda.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                            )[0]
+                        )
                         == 0
                     )
             return {k: v for k, v in arrays.items() if k not in inputs}

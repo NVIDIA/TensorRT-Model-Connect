@@ -53,10 +53,28 @@ def test_bf16_normalization_precision(width, heads):
             pointers[name] = pointer
             assert context.set_tensor_address(name, pointer)
             if name != "result":
-                assert int(cuda.cudaMemcpy(pointer, value.ctypes.data, value.nbytes, 1)[0]) == 0
+                assert (
+                    int(
+                        cuda.cudaMemcpy(
+                            pointer,
+                            value.ctypes.data,
+                            value.nbytes,
+                            cuda.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                        )[0]
+                    )
+                    == 0
+                )
         assert context.execute_async_v3(0)
         assert (
-            int(cuda.cudaMemcpy(actual.ctypes.data, pointers["result"], actual.nbytes, 2)[0]) == 0
+            int(
+                cuda.cudaMemcpy(
+                    actual.ctypes.data,
+                    pointers["result"],
+                    actual.nbytes,
+                    cuda.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                )[0]
+            )
+            == 0
         )
         np.testing.assert_array_equal(actual, expected)
     finally:
