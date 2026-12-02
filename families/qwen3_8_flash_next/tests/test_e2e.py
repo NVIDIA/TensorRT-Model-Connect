@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 _FAMILY = "qwen3_8_flash_next"
 _MANIFEST_DIR = Path(__file__).parent / "manifests"
@@ -22,7 +22,7 @@ def _cases():
         assert manifest["family"] == _FAMILY
         assert manifest["tensor_parallel_size"] == 1
         for case in manifest["testcases"]:
-            yield pytest.param(manifest, case, id=case["name"])
+            yield pytest.param(case["name"], manifest, case, id=case["name"])
 
 
 def _selected(config, manifest, case):
@@ -53,6 +53,14 @@ def _prepare_requests(manifest, case, directory):
     def raw(name, image):
         path = directory / (name + ".rgb")
         path.write_bytes(image.tobytes())
+        if evidence_enabled():
+            preview = directory / (name + ".png")
+            try:
+                image.save(preview)
+            except OSError as error:
+                record_evidence("media_preview_error", {"name": name, "error": str(error)})
+            else:
+                record_evidence("inputs", {name: preview})
         return {"path": str(path), "height": image.height, "width": image.width}
 
     for asset in manifest["external_files"]:
@@ -90,10 +98,11 @@ def _check_answers(expected, actual):
         )
 
 
-@pytest.mark.parametrize(("manifest", "case"), list(_cases()))
-def test_e2e(manifest, case, pytestconfig, tmp_path):
+@pytest.mark.parametrize(("case_name", "manifest", "case"), list(_cases()))
+def test_e2e(case_name, manifest, case, pytestconfig, tmp_path):
     if not _selected(pytestconfig, manifest, case):
         pytest.skip("select the released checkpoint E2E explicitly or set TRTMC_E2E=1")
+    record_evidence("inputs", {"case_name": case_name, "manifest": manifest, "case": case})
     if case.get("component") is not None:
         assert case["component"] == "packed_lexical_rows"
         from families.qwen3_8_flash_next.tests.lexical_stage import check_packed_rows
@@ -115,7 +124,14 @@ def test_e2e(manifest, case, pytestconfig, tmp_path):
     assert consumer.is_file(), consumer
     assert (runtime_root / f"libtrtmc_model_{manifest['family']}.so").is_file(), runtime_root
     requests = tmp_path / "requests.json"
-    requests.write_text(json.dumps(_prepare_requests(manifest, case, tmp_path)))
+    prepared = _prepare_requests(manifest, case, tmp_path)
+    requests.write_text(json.dumps(prepared))
+    record_evidence("inputs", {"requests": prepared})
+    record_evidence("reference", {
+        "mode": "manifest_expected_answers", "answers": [
+            {"id": row["id"], "text": row["expected"]} for row in case["requests"]
+        ],
+    })
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("checkpoint"):
         checkpoint = snapshot_download(
@@ -150,4 +166,5 @@ def test_e2e(manifest, case, pytestconfig, tmp_path):
         subprocess.run([consumer, bundle, runtime_root, requests, answers], check=True)
     with evidence_stage("quality"):
         actual = record_evidence("answers", json.loads(answers.read_text()))
+        record_evidence("native", {"answers": actual})
         _check_answers(case["requests"], actual)

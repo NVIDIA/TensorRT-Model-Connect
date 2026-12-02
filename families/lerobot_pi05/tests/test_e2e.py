@@ -315,8 +315,7 @@ def _run_native(binary: Path, root: Path, bundle: Path, manifest: dict, case: di
     frame = _asset(case, "frame")
     observation = json.loads((frame / "observation.json").read_text(encoding="utf-8"))
     record_evidence("inputs", {
-        "observation": observation, "camera": frame / "image.png",
-        "wrist_camera": frame / "wrist_image.png", "frame": frame,
+        "observation": observation, "frame": frame,
         "prompt": observation["task"], "comparison_variant": "primary",
     })
     state = tmp_path / "state.f32"
@@ -324,6 +323,7 @@ def _run_native(binary: Path, root: Path, bundle: Path, manifest: dict, case: di
     output = tmp_path / "actions.f32"
     shape = case["inputs"].get("action_shape", [CHUNK, ACTION_DIM])
     cameras = _camera_inputs(manifest, case, frame, tmp_path)
+    record_evidence("inputs", {"cameras": cameras})
     if "noise_seed" in case["inputs"]:
         noise = tmp_path / "noise.f32"
         rng = np.random.default_rng(case["inputs"]["noise_seed"])
@@ -337,7 +337,7 @@ def _run_native(binary: Path, root: Path, bundle: Path, manifest: dict, case: di
         draw = np.fromfile(noise, dtype="<f4").reshape(CHUNK, 32)
         noise = tmp_path / "noise.f32"
         draw[:rows].tofile(noise)
-    record_evidence("inputs", {"cameras": cameras, "noise": noise})
+    record_evidence("inputs", {"noise": noise})
     assert noise.stat().st_size == shape[0] * 32 * 4
     if "action_shape" not in case["inputs"]:
         assert tuple(cameras) == CAMERAS
