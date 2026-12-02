@@ -1,0 +1,25 @@
+{
+  "name": "t5gemma-2b-2b-ul2-it",
+  "family": "t5gemma",
+  "hf_id": "google/t5gemma-2b-2b-ul2-it",
+  "hf_revision": "6a196a58ce2786cd139a1217a85d1f7b9984e330",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "bundle": "t5gemma-2b-2b-ul2-it.bundle",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "t5gemma-2b-translate",
+      "premerge": true,
+      "source_file": "translate.txt",
+      "max_new_tokens": 32
+    },
+    {
+      "name": "t5gemma-2b-summarize",
+      "premerge": true,
+      "source_file": "summarize.txt",
+      "max_new_tokens": 48
+    }
+  ]
+}
