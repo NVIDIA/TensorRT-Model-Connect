@@ -29,5 +29,7 @@ if(TRTMC_BUILD_TESTS)
   set_target_properties(test_t5gemma_tokenizer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
+  add_test(NAME t5gemma_tokenizer COMMAND test_t5gemma_tokenizer --self-test)
+  set_tests_properties(t5gemma_tokenizer PROPERTIES LABELS cpu)
   add_dependencies(trtmc_model_t5gemma test_t5gemma_tokenizer)
 endif()

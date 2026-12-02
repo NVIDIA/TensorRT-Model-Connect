@@ -149,12 +149,12 @@ def test_native_rejects_invalid_added_ids_and_merges(token_json, tmp_path, inval
     assert message in result.stderr
 
 
-def _run_tokenizer_profile(token_json, tmp_path, inputs):
+def _run_tokenizer_profile(token_json, tmp_path, inputs, *, vocab_suffix=""):
     path = tmp_path / "tokenizer.json"
     path.write_text(json.dumps(token_json), encoding="utf-8")
     binary = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve() / "test_t5gemma_tokenizer"
     return subprocess.run(
-        [str(binary), str(path), str(len(token_json["model"]["vocab"]))],
+        [str(binary), str(path), f"{len(token_json['model']['vocab'])}{vocab_suffix}"],
         input=json.dumps(inputs),
         capture_output=True,
         encoding="utf-8",
@@ -191,3 +191,21 @@ def test_repeated_added_token_keeps_special_filtering(token_json, tmp_path):
     reference = Tokenizer.from_str(json.dumps(token_json))
     assert reference.decode([0]) == ""
     assert json.loads(result.stdout) == [{"ids": [0], "text": reference.decode([0])}]
+
+
+@pytest.mark.trt
+@pytest.mark.parametrize(
+    ("inputs", "vocab_suffix", "message"),
+    [
+        (["a"], "junk", "vocabulary size"),
+        ({"entry": "a"}, "", "input must be a JSON array"),
+        ([[0.5]], "", "invalid token ID"),
+        ([[2**32]], "", "invalid token ID"),
+    ],
+)
+def test_native_consumer_rejects_malformed_arguments(
+    token_json, tmp_path, inputs, vocab_suffix, message
+):
+    result = _run_tokenizer_profile(token_json, tmp_path, inputs, vocab_suffix=vocab_suffix)
+    assert result.returncode != 0
+    assert message in result.stderr
