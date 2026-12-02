@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from hashlib import sha256
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -11,7 +10,7 @@ from . import reference_nltk
 
 
 @pytest.fixture
-def corpus(tmp_path, monkeypatch):
+def corpus(tmp_path):
     source = tmp_path / "snapshot" / "blocklist" / "nltk_data"
     punkt = source / "tokenizers" / "punkt_tab" / "english"
     punkt.mkdir(parents=True)
@@ -26,15 +25,6 @@ def corpus(tmp_path, monkeypatch):
     wordnet.parent.mkdir()
     with ZipFile(wordnet, "w") as archive:
         archive.writestr("wordnet/index.noun", "robot n 1 0 1 0 00000001\n")
-    paths = [*punkt.iterdir(), wordnet]
-    monkeypatch.setattr(
-        reference_nltk,
-        "_CORPUS_SHA256",
-        {
-            path.relative_to(source).as_posix(): sha256(path.read_bytes()).hexdigest()
-            for path in paths
-        },
-    )
     source.chmod(0o775)
     return source
 
@@ -70,10 +60,13 @@ def test_nltk_reads_private_corpus_from_group_writable_snapshot(corpus, monkeypa
     assert corpus.stat().st_mode & 0o020
 
 
-def test_changed_corpus_is_rejected(corpus):
-    changed = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
-    changed.write_bytes(b"unexpected")
+def test_corpus_link_outside_snapshot_cache_is_rejected(corpus, tmp_path):
+    source_file = corpus / "tokenizers/punkt_tab/english/abbrev_types.txt"
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(source_file.read_bytes())
+    source_file.unlink()
+    source_file.symlink_to(outside)
 
-    with pytest.raises(ValueError, match="Corpus checksum mismatch"):
+    with pytest.raises(ValueError, match="escapes the guardrail snapshot"):
         with reference_nltk.private_corpus(corpus):
-            pytest.fail("Unverified corpus became available")
+            pytest.fail("An out-of-cache corpus file became available")

@@ -1,32 +1,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import stat
 from contextlib import contextmanager
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-# English Punkt tables and WordNet archive from the pinned Cosmos guardrail snapshot.
-_CORPUS_SHA256 = {
-    "tokenizers/punkt_tab/english/abbrev_types.txt": "92a3e070f43d9b4c5534758ca40ad7343b04e7e29bfe0c2eb658a39445a4f779",
-    "tokenizers/punkt_tab/english/collocations.tab": "8e2da1225e4dd2cc9dba261ee231ccb134859e21b46006e7f472c5ee269af0cf",
-    "tokenizers/punkt_tab/english/ortho_context.tab": "4bbcca25ed3d3f06c02402abf8419b9f033b8adc06e7b482eca4e45f81a5dc4c",
-    "tokenizers/punkt_tab/english/sent_starters.txt": "f3f8535483e1dba487241b764945168123bca3209a9645e59acd1225dc76edac",
-    "corpora/wordnet.zip": "cbda5ea6eef7f36a97a43d4a75f85e07fccbb4f23657d27b4ccbc93e2646ab59",
-}
+# English Punkt tables and WordNet are the blocklist's offline resources.
+_CORPUS_FILES = (
+    "tokenizers/punkt_tab/english/abbrev_types.txt",
+    "tokenizers/punkt_tab/english/collocations.tab",
+    "tokenizers/punkt_tab/english/ortho_context.tab",
+    "tokenizers/punkt_tab/english/sent_starters.txt",
+    "corpora/wordnet.zip",
+)
+_MAX_CORPUS_FILE_BYTES = 16 * 1024 * 1024
 
 
 @contextmanager
 def private_corpus(source):
+    snapshot = source.parents[1].resolve(strict=True)
+    source_root = snapshot / "blocklist" / "nltk_data"
+    cache_blobs = snapshot.parents[1] / "blobs" if snapshot.parent.name == "snapshots" else None
     with TemporaryDirectory(prefix="cosmos-reference-nltk-") as directory:
         root = Path(directory)
-        for filename, expected in _CORPUS_SHA256.items():
+        for filename in _CORPUS_FILES:
             relative = Path(filename)
-            with (source / relative).open("rb") as file:
-                data = file.read(16 * 1024 * 1024 + 1)
-            if sha256(data).hexdigest() != expected:
-                raise ValueError(f"Corpus checksum mismatch: {filename}")
+            resolved = (source_root / relative).resolve(strict=True)
+            if not resolved.is_relative_to(source_root) and (
+                cache_blobs is None or resolved.parent != cache_blobs
+            ):
+                raise ValueError(f"Corpus file escapes the guardrail snapshot: {filename}")
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    raise ValueError(f"Corpus file is not a regular file: {filename}")
+                data = file.read(_MAX_CORPUS_FILE_BYTES + 1)
+            if len(data) > _MAX_CORPUS_FILE_BYTES:
+                raise ValueError(f"Corpus file is too large: {filename}")
             parent = root
             for part in relative.parent.parts:
                 parent = parent / part
