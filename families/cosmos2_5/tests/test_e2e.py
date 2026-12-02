@@ -13,6 +13,8 @@ import pytest
 from tensorrt_model_connect.build import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
+from .reference_nltk import guardrail_corpus
+
 
 _FAMILY = "cosmos2_5"
 _MANIFEST_ROOT = Path(__file__).parent / "manifests"
@@ -339,8 +341,20 @@ def test_e2e(case_name, tmp_path, monkeypatch):
     assert np.isfinite(native).all()
     assert native.min() >= 0.0 and native.max() <= 1.0
     with evidence_stage("reference"):
+        from cosmos_guardrail import cosmos_guardrail as checker_module
+
         gc.collect()
-        reference = _reference_for_request(checkpoint, input_frames, case, monkeypatch, manifest)
+        guardrail = next(
+            dep
+            for dep in manifest["hf_dependencies"]
+            if dep["repo_id"] == checker_module.COSMOS_GUARDRAIL_CHECKPOINT
+        )
+        snapshot = snapshot_download(**guardrail, local_files_only=True)
+        corpus = Path(snapshot) / "blocklist" / "nltk_data"
+        with guardrail_corpus(checker_module, corpus, monkeypatch):
+            reference = _reference_for_request(
+                checkpoint, input_frames, case, monkeypatch, manifest
+            )
     assert reference.shape == shape
     assert np.isfinite(reference).all()
     native_path = tmp_path / "native.gif"
