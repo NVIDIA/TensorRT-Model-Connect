@@ -67,6 +67,11 @@ def _selected_cases(config) -> tuple[list[str], bool]:
         testcase_match = not testcase_filters or name in testcase_filters
         if model_match and testcase_match:
             selected.append(name)
+    local_collection = all(
+        Path(arg.split("::", 1)[0]).resolve().is_relative_to(TEST_ROOT) for arg in config.args
+    )
+    if not selected and (local_collection or FAMILY in model_filters):
+        raise pytest.UsageError(f"No {FAMILY} testcase matched the explicit E2E selectors")
     return (sorted(selected), True)
 
 
@@ -266,11 +271,14 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return inter_area / union_area if union_area > 0.0 else 0.0
 
 
+# FP32 on one B200 matched four boxes at IoU 1.0000 (rounded), with score
+# error about 0.0001. The control that incorrectly ties decoder heads had
+# a best IoU of 0.12 for the highest-scored native box.
 _MIN_IOU = 0.90
 _MAX_SCORE_ERROR = 0.02
 
 
-def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], float, float]:
+def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], float, float, int]:
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     labels = actual.get("labels", [])
@@ -303,6 +311,7 @@ def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], floa
     matched: set[int] = set()
     worst_iou = 1.0
     worst_score = 0.0
+    matching_labels = 0
     for detection in native:
         best_match = None
         best_iou = 0.0
@@ -320,7 +329,8 @@ def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], floa
             f"native box={detection['box']} does not overlap "
             f"reference box={reference[best_match]['box']}"
         )
-        assert detection["label"].strip() == reference[best_match]["label"].strip(), (
+        labels_match = detection["label"].strip() == reference[best_match]["label"].strip()
+        assert labels_match, (
             f"phrase mismatch: native={detection['label']!r} "
             f"reference={reference[best_match]['label']!r}"
         )
@@ -328,15 +338,16 @@ def _assert_parity(actual: dict, expected: list[dict]) -> tuple[list[dict], floa
         worst_iou = min(worst_iou, best_iou)
         worst_score = max(worst_score, abs(detection["score"] - reference[best_match]["score"]))
         matched.add(best_match)
+        matching_labels += int(labels_match)
     print(
         f"{FAMILY} parity: {len(native)} detections, worst IoU {worst_iou:.4f}, "
         f"worst score delta {worst_score:.4f}"
     )
 
-    return native, worst_iou, worst_score
+    return native, worst_iou, worst_score, matching_labels
 
 
-def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_score):
+def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_score, matching_labels):
     from PIL import Image, ImageDraw
 
     views = []
@@ -361,8 +372,11 @@ def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_sco
         ("detection_count", "Detection count", len(actual), "==", len(expected)),
         ("min_iou", "Minimum matched box IoU", worst_iou, ">=", _MIN_IOU),
         ("max_score_delta", "Maximum matched score error", worst_score, "<=", _MAX_SCORE_ERROR),
-        ("labels", "Exact matched labels", len(actual), "==", len(expected)),
+        ("labels", "Exact matched labels", matching_labels, "==", len(expected)),
     ]
+    import operator
+
+    compare = {"==": operator.eq, ">=": operator.ge, "<=": operator.le}
     record_evidence("reference_comparison", {
         "label": "Grounded detection",
         "scope": scope,
@@ -371,7 +385,7 @@ def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_sco
         "reference": overlays["reference"],
         "checks": [
             {"name": name, "label": label, "scope": scope, "actual": measured,
-             "operator": op, "expected": limit, "passed": True}
+             "operator": op, "expected": limit, "passed": compare[op](measured, limit)}
             for name, label, measured, op, limit in checks
         ],
     })
@@ -390,6 +404,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case, image)
     expected = _official_reference(model_dir, image, case)
-    detections, iou, error = _assert_parity(actual, expected)
+    detections, iou, error, matching_labels = _assert_parity(actual, expected)
     if evidence_enabled():
-        _record_outputs(tmp_path, image, detections, expected, iou, error)
+        _record_outputs(tmp_path, image, detections, expected, iou, error, matching_labels)

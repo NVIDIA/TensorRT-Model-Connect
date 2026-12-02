@@ -3,6 +3,7 @@
 
 import json
 
+import pytest
 from tokenizers import Tokenizer
 
 from families.mm_grounding_dino.tokenizer import build_wordpiece_tokenizer
@@ -20,3 +21,5 @@ def test_tokenizer_is_constructed_from_the_local_bert_vocab(tmp_path):
     assert Tokenizer.from_str(result).encode("CAFÉ car.").ids == [2, 5, 6, 7, 3]
     assert json.loads(result)["model"]["vocab"]["car"] == 6
     assert not (tmp_path / "tokenizer.json").exists()
+    with pytest.raises(ValueError, match="embedding table"):
+        build_wordpiece_tokenizer(tmp_path, embedding_rows=7)

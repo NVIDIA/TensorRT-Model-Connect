@@ -15,6 +15,7 @@
 #include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -25,34 +26,9 @@ namespace {
 // ─── UTF-8 helpers ───
 
 inline char32_t utf8_to_char32(const std::string& s, size_t& pos) {
-    unsigned char c = static_cast<unsigned char>(s[pos]);
-    if (c < 0x80) {
-        ++pos;
-        return static_cast<char32_t>(c);
-    }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x1F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F);
-        pos += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F);
-        pos += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3F);
-        pos += 4;
-        return cp;
-    }
-    ++pos;
-    return 0xFFFD;
+    UChar32 cp;
+    U8_NEXT(s.data(), pos, s.size(), cp);
+    return cp < 0 ? 0xFFFD : static_cast<char32_t>(cp);
 }
 
 inline std::string char32_to_utf8(char32_t cp) {
@@ -422,6 +398,8 @@ class WordPieceTokenizer final : public ITokenizer {
         parse_added_tokens(j);
         resolve_special_ids();
         parse_post_processor(j);
+        if (mUnkId < 0 || mClsId < 0 || mSepId < 0)
+            throw std::runtime_error("WordPiece requires UNK, CLS and SEP tokens");
     }
 
     static void validate_model(const nlohmann::json& j) {
@@ -446,12 +424,14 @@ class WordPieceTokenizer final : public ITokenizer {
         size_t vocab_size = vocab_obj.size();
         mIdToToken.resize(vocab_size);
 
-        for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mIdToToken[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+        for (const auto& [token, id] : vocab_obj.items()) {
+            if (token.empty() || !id.is_number_unsigned() || id.get<std::uint64_t>() >= vocab_size)
+                throw std::runtime_error("WordPiece vocabulary id is out of range");
+            const auto token_id = id.get<std::int32_t>();
+            if (!mIdToToken[token_id].empty())
+                throw std::runtime_error("Duplicate WordPiece vocabulary id");
+            mIdToToken[token_id] = token;
+            mTokenToId[token] = token_id;
         }
     }
 
@@ -500,15 +480,13 @@ class WordPieceTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mIdToToken.size()) {
-                mIdToToken.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mIdToToken[id] = content;
-                mTokenToId[content] = id;
-            }
+            const auto& encoded_id = tok.at("id");
+            if (!encoded_id.is_number_unsigned() ||
+                encoded_id.get<std::uint64_t>() >= mIdToToken.size())
+                throw std::runtime_error("Added token id is outside the WordPiece vocabulary");
+            const auto id = encoded_id.get<std::int32_t>();
+            if (mIdToToken[id] != content)
+                throw std::runtime_error("Added token id disagrees with the WordPiece vocabulary");
 
             if (tok.value("special", false)) {
                 mSpecialIds.insert(id);

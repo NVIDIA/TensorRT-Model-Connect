@@ -149,8 +149,14 @@ MMGroundingDinoPipeline::run(const internal::ImageTextToBoxesRequest& request,
         // Only the prompt's own tokens count; the padded tail is masked in the
         // graph and carries no label.
         float best = 0.0F;
-        for (std::int32_t t = 0; t < text.real_length; ++t)
+        for (std::int32_t t = 0; t < text.real_length; ++t) {
+            if (!std::isfinite(row[t]))
+                throw std::runtime_error("Non-finite MM Grounding DINO token score");
             best = std::max(best, sigmoid(row[t]));
+        }
+        const float* box = boxes + static_cast<std::size_t>(q) * 4;
+        if (!std::all_of(box, box + 4, [](float value) { return std::isfinite(value); }))
+            throw std::runtime_error("Non-finite MM Grounding DINO box coordinate");
         if (best <= box_threshold)
             continue;
 
@@ -165,7 +171,6 @@ MMGroundingDinoPipeline::run(const internal::ImageTextToBoxesRequest& request,
                 phrase.push_back(token);
         }
 
-        const float* box = boxes + static_cast<std::size_t>(q) * 4;
         const float cx = box[0];
         const float cy = box[1];
         const float bw = box[2];

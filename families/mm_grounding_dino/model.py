@@ -67,6 +67,34 @@ def _load_weights(model_dir: Path) -> dict:
     return weights
 
 
+def _validate_checkpoint_weights(weights, cfg):
+    width = cfg["d_model"]
+    expected_shapes = {
+        "model.query_position_embeddings.weight": (cfg["num_queries"], width),
+        "model.level_embed": (cfg["num_feature_levels"], width),
+    }
+    for name, expected in expected_shapes.items():
+        if weights[name].shape != expected:
+            raise ValueError(f"{name} shape disagrees with MM Grounding DINO config")
+    positions = weights["model.text_backbone.embeddings.position_embeddings.weight"]
+    if cfg["max_text_len"] > positions.shape[0]:
+        raise ValueError("MM Grounding DINO prompt capacity exceeds the text position table")
+
+    layer_counts = {
+        "model.encoder.layers.": cfg["encoder_layers"],
+        "model.decoder.layers.": cfg["decoder_layers"],
+        "model.text_backbone.encoder.layer.": cfg["text"]["num_hidden_layers"],
+        **{
+            f"{swin_builder.SWIN_PREFIX}.encoder.layers.{stage}.blocks.": depth
+            for stage, depth in enumerate(cfg["swin"]["depths"])
+        },
+    }
+    for prefix, count in layer_counts.items():
+        layers = {key[len(prefix):].split(".", 1)[0] for key in weights if key.startswith(prefix)}
+        if len(layers) != count or layers != {str(i) for i in range(count)}:
+            raise ValueError(f"{prefix} layer count disagrees with MM Grounding DINO config")
+
+
 def build_detector_engine(weights, cfg, *, verbose=False) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -176,8 +204,10 @@ def build(request, writer) -> None:
                 "mm_grounding_dino prompt length is fixed at the checkpoint's max_text_len")
     if sum(h * w for h, w in cfg["shapes"]) < cfg["num_queries"]:
         raise ValueError("MM Grounding DINO input size has fewer feature tokens than queries")
-    tokenizer_json = build_wordpiece_tokenizer(model_dir)
     weights = _load_weights(model_dir)
+    _validate_checkpoint_weights(weights, cfg)
+    embedding_rows = weights["model.text_backbone.embeddings.word_embeddings.weight"].shape[0]
+    tokenizer_json = build_wordpiece_tokenizer(model_dir, embedding_rows=embedding_rows)
 
     writer.set_header(family="mm_grounding_dino", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", build_detector_engine(

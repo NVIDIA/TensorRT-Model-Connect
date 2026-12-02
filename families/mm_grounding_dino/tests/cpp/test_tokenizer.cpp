@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,21 @@ int main() {
     if (tokenizer->encode("CAFĒ—c\u200Dar Σ") != expected) {
         std::fputs("WordPiece Unicode normalization differs from BertNormalizer\n", stderr);
         return EXIT_FAILURE;
+    }
+    if (tokenizer->encode("car\xC3"
+                          "—cafe") != std::vector<std::int32_t>{2, 6, 7, 5, 3}) {
+        std::fputs("Malformed UTF-8 consumed a valid punctuation token\n", stderr);
+        return EXIT_FAILURE;
+    }
+    for (const auto& invalid : {std::string{"\"car\":5"}, std::string{"\"car\":6.5"}}) {
+        auto changed = config;
+        changed.replace(changed.find("\"car\":6"), 7, invalid);
+        try {
+            trtmc::CreateMMGroundingDinoTokenizer(changed.data(), changed.size(), true);
+            std::fputs("An invalid WordPiece id was accepted\n", stderr);
+            return EXIT_FAILURE;
+        } catch (const std::exception&) {
+        }
     }
     return EXIT_SUCCESS;
 }

@@ -12,6 +12,7 @@ declares one input size and the runtime resizes to it.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 _BACKBONE_STRIDES = (4, 8, 16, 32)
@@ -24,9 +25,24 @@ def feature_shapes(image_size: int) -> list[tuple[int, int]]:
     return [*shapes, ((height + 1) // 2, (width + 1) // 2)]
 
 
-def _value(raw: dict, key: str, default):
-    value = raw.get(key)
-    return default if value is None else value
+def _positive_int(value, label):
+    if type(value) is not int or not 0 < value <= 2**31 - 1:
+        raise ValueError(f"{label} must be a positive 32-bit integer")
+    return value
+
+
+def _positive_ints(values, label):
+    if not isinstance(values, list):
+        raise ValueError(f"{label} must be an array")
+    return [_positive_int(value, label) for value in values]
+
+
+def _triple(values, label):
+    if not isinstance(values, list) or len(values) != 3:
+        raise ValueError(f"{label} must have three entries")
+    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+        raise ValueError(f"{label} must contain finite numbers")
+    return [float(value) for value in values]
 
 
 def resolve(model_dir: str | Path, *, image_size: int) -> dict:
@@ -37,11 +53,11 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
 
     if raw.get("model_type") != "mm-grounding-dino":
         raise ValueError("Expected mm-grounding-dino model metadata")
-    if not raw.get("two_stage", True):
+    if raw.get("two_stage", True) is not True:
         raise NotImplementedError("mm_grounding_dino supports only two-stage checkpoints")
     if raw.get("position_embedding_type", "sine") != "sine":
         raise NotImplementedError("mm_grounding_dino supports only sine position embeddings")
-    if not raw.get("embedding_init_target", True):
+    if raw.get("embedding_init_target", True) is not True:
         raise NotImplementedError(
             "mm_grounding_dino expects the learned query table, not gathered proposals")
     if str(raw.get("activation_function", "relu")) != "relu":
@@ -50,56 +66,65 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict:
     backbone = raw.get("backbone_config") or {}
     if str(backbone.get("model_type", "swin")) != "swin":
         raise NotImplementedError("mm_grounding_dino supports only the Swin backbone")
-    depths = [int(v) for v in backbone["depths"]]
-    heads = [int(v) for v in backbone["num_heads"]]
-    out_indices = [int(v) for v in backbone["out_indices"]]
-    patch_size = int(backbone["patch_size"])
+    depths = _positive_ints(backbone["depths"], "depths")
+    heads = _positive_ints(backbone["num_heads"], "num_heads")
+    out_indices = _positive_ints(backbone["out_indices"], "out_indices")
+    patch_size = _positive_int(backbone["patch_size"], "patch_size")
     if len(depths) != 4 or len(heads) != 4 or out_indices != [1, 2, 3, 4] or patch_size != 4:
         raise ValueError("Expected a four-stage Swin pyramid with patch size four")
 
     text = raw.get("text_config") or {}
-    levels = int(raw["num_feature_levels"])
-    if levels != 5 or int(raw["d_model"]) != 256:
+    levels = _positive_int(raw["num_feature_levels"], "num_feature_levels")
+    if levels != 5 or _positive_int(raw["d_model"], "d_model") != 256:
         raise ValueError("Expected five 256-channel detector feature levels")
+
+    shared_bbox = raw["decoder_bbox_embed_share"]
+    if type(shared_bbox) is not bool:
+        raise ValueError("decoder_bbox_embed_share must be a boolean")
+    temperature = raw["positional_embedding_temperature"]
+    if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("positional_embedding_temperature must be positive and finite")
 
     processor = Path(model_dir) / "preprocessor_config.json"
     mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
     if processor.is_file():
         payload = json.loads(processor.read_text(encoding="utf-8"))
-        mean = [float(v) for v in payload.get("image_mean", mean)]
-        std = [float(v) for v in payload.get("image_std", std)]
-        if not payload.get("do_normalize", True):
+        mean = _triple(payload.get("image_mean", mean), "image_mean")
+        std = _triple(payload.get("image_std", std), "image_std")
+        if any(value <= 0 for value in std):
+            raise ValueError("image_std must contain positive numbers")
+        if payload.get("do_normalize", True) is not True:
             raise NotImplementedError("mm_grounding_dino requires a normalising preprocessor")
 
     return {
         "image_size": int(image_size),
         "num_feature_levels": levels,
         "shapes": feature_shapes(image_size),
-        "position_temperature": float(raw["positional_embedding_temperature"]),
-        "decoder_bbox_embed_share": bool(raw["decoder_bbox_embed_share"]),
+        "position_temperature": float(temperature),
+        "decoder_bbox_embed_share": shared_bbox,
         "swin": {
             "patch_size": patch_size,
-            "window_size": int(backbone["window_size"]),
+            "window_size": _positive_int(backbone["window_size"], "window_size"),
             "depths": depths,
             "num_heads": heads,
             "out_indices": out_indices,
         },
         "text": {
-            "num_hidden_layers": int(_value(text, "num_hidden_layers", 12)),
-            "num_attention_heads": int(_value(text, "num_attention_heads", 12)),
+            "num_hidden_layers": _positive_int(text.get("num_hidden_layers", 12), "num_hidden_layers"),
+            "num_attention_heads": _positive_int(text.get("num_attention_heads", 12), "num_attention_heads"),
         },
-        "d_model": int(raw.get("d_model", 256)),
-        "encoder_layers": int(raw.get("encoder_layers", 6)),
-        "encoder_attention_heads": int(raw.get("encoder_attention_heads", 8)),
-        "encoder_n_points": int(raw.get("encoder_n_points", 4)),
-        "decoder_layers": int(raw.get("decoder_layers", 6)),
-        "decoder_attention_heads": int(raw.get("decoder_attention_heads", 8)),
-        "decoder_n_points": int(raw.get("decoder_n_points", 4)),
+        "d_model": _positive_int(raw.get("d_model", 256), "d_model"),
+        "encoder_layers": _positive_int(raw.get("encoder_layers", 6), "encoder_layers"),
+        "encoder_attention_heads": _positive_int(raw.get("encoder_attention_heads", 8), "encoder_attention_heads"),
+        "encoder_n_points": _positive_int(raw.get("encoder_n_points", 4), "encoder_n_points"),
+        "decoder_layers": _positive_int(raw.get("decoder_layers", 6), "decoder_layers"),
+        "decoder_attention_heads": _positive_int(raw.get("decoder_attention_heads", 8), "decoder_attention_heads"),
+        "decoder_n_points": _positive_int(raw.get("decoder_n_points", 4), "decoder_n_points"),
         # Both fusion blocks run four heads; the field is not in the config.
         "fusion_attention_heads": 4,
         "text_enhancer_heads": 4,
-        "num_queries": int(raw.get("num_queries", 900)),
-        "max_text_len": int(raw.get("max_text_len", 256)),
+        "num_queries": _positive_int(raw.get("num_queries", 900), "num_queries"),
+        "max_text_len": _positive_int(raw.get("max_text_len", 256), "max_text_len"),
         # The box head is a fixed three-layer MLP, not a config field.
         "box_head_layers": 3,
         "image_mean": mean,

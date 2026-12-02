@@ -8,6 +8,8 @@
 #include "trtmc/runtime/trt_backend.h"
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -24,33 +26,74 @@ std::vector<char> require_section(const BundleReader& bundle, const char* name) 
     return bundle.read_section(name);
 }
 
+std::int32_t positive_dimension(const nlohmann::json& json, const char* name) {
+    const auto& value = json.at(name);
+    if (!value.is_number_unsigned() || value == 0 ||
+        value.get<std::uint64_t>() > std::numeric_limits<std::int32_t>::max()) {
+        throw std::runtime_error(std::string("Invalid MM Grounding DINO dimension: ") + name);
+    }
+    return value.get<std::int32_t>();
+}
+
+float finite_float(const nlohmann::json& value, const char* name) {
+    if (!value.is_number() || !std::isfinite(value.get<float>()))
+        throw std::runtime_error(std::string("Invalid MM Grounding DINO number: ") + name);
+    return value.get<float>();
+}
+
 std::array<float, 3> triple(const nlohmann::json& json, const char* name) {
-    const auto values = json.at(name).get<std::vector<float>>();
-    if (values.size() != 3)
-        throw std::runtime_error(std::string("mm_grounding_dino runtime.json has invalid ") + name);
-    return {values[0], values[1], values[2]};
+    const auto& values = json.at(name);
+    if (!values.is_array() || values.size() != 3)
+        throw std::runtime_error(std::string("Invalid MM Grounding DINO RGB values: ") + name);
+    return {finite_float(values[0], name), finite_float(values[1], name),
+            finite_float(values[2], name)};
 }
 
 MMGroundingDinoRuntimeConfig parse_config(const std::vector<char>& data) {
     const auto json = nlohmann::json::parse(data.begin(), data.end());
     MMGroundingDinoRuntimeConfig config;
-    config.preprocess.input_image_h = json.at("input_image_h").get<std::int32_t>();
-    config.preprocess.input_image_w = json.at("input_image_w").get<std::int32_t>();
+    config.preprocess.input_image_h = positive_dimension(json, "input_image_h");
+    config.preprocess.input_image_w = positive_dimension(json, "input_image_w");
     config.preprocess.image_mean = triple(json, "image_mean");
     config.preprocess.image_std = triple(json, "image_std");
-    config.max_text_len = json.at("max_text_len").get<std::int32_t>();
-    config.num_queries = json.at("num_queries").get<std::int32_t>();
-    config.d_model = json.at("d_model").get<std::int32_t>();
-    config.box_threshold = json.at("box_threshold").get<float>();
-    config.text_threshold = json.at("text_threshold").get<float>();
-    if (config.preprocess.input_image_h <= 0 || config.preprocess.input_image_w <= 0 ||
-        config.max_text_len <= 0 || config.num_queries <= 0 || config.d_model <= 0 ||
-        config.d_model % 2 != 0 || config.box_threshold < 0.0F || config.box_threshold > 1.0F ||
+    config.max_text_len = positive_dimension(json, "max_text_len");
+    config.num_queries = positive_dimension(json, "num_queries");
+    config.d_model = positive_dimension(json, "d_model");
+    config.box_threshold = finite_float(json.at("box_threshold"), "box_threshold");
+    config.text_threshold = finite_float(json.at("text_threshold"), "text_threshold");
+    for (const auto deviation : config.preprocess.image_std) {
+        if (deviation <= 0.0F)
+            throw std::runtime_error("MM Grounding DINO image_std must be positive");
+    }
+    if (config.d_model % 2 != 0 || config.box_threshold < 0.0F || config.box_threshold > 1.0F ||
         config.text_threshold < 0.0F || config.text_threshold > 1.0F) {
         throw std::runtime_error(
             "mm_grounding_dino runtime.json does not match its runtime contract");
     }
     return config;
+}
+
+void validate_bindings(const ITrtModule& engine, const MMGroundingDinoRuntimeConfig& config) {
+    const auto check = [&engine](const char* name, DType dtype,
+                                 const std::vector<std::int64_t>& shape, bool input) {
+        const bool exists = input ? engine.has_input(name) : engine.has_output(name);
+        if (!exists || engine.tensor_dtype(name) != dtype || engine.tensor_shape(name) != shape)
+            throw std::runtime_error(std::string("Invalid MM Grounding DINO binding: ") + name);
+    };
+    if (engine.input_info().size() != 7 || engine.output_info().size() != 2)
+        throw std::runtime_error("Invalid MM Grounding DINO binding count");
+
+    const auto length = config.max_text_len;
+    const auto floats = DType::kFloat32;
+    check("pixel_values", floats,
+          {1, 3, config.preprocess.input_image_h, config.preprocess.input_image_w}, true);
+    for (const auto* name : {"input_ids", "token_type_ids", "position_ids"})
+        check(name, DType::kInt32, {length}, true);
+    check("text_self_attention_mask", floats, {1, length, length}, true);
+    check("text_key_mask", floats, {1, 1, length}, true);
+    check("text_position_embedding", floats, {1, length, config.d_model}, true);
+    check("logits", floats, {1, config.num_queries, length}, false);
+    check("pred_boxes", floats, {1, config.num_queries, 4}, false);
 }
 
 std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<char>& plan) {
@@ -80,6 +123,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (!tokenizer)
         throw std::runtime_error("mm_grounding_dino tokenizer failed to load");
     auto engine = trtmc::mm_grounding_dino::load_engine(context.backend, plan);
+    trtmc::mm_grounding_dino::validate_bindings(*engine, config);
     return new trtmc::MMGroundingDinoPipeline(
         std::move(engine), std::shared_ptr<trtmc::ITokenizer>(std::move(tokenizer)),
         std::move(config));
