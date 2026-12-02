@@ -197,3 +197,30 @@ def test_cache_root_alias_does_not_change_snapshot_identity(corpus, tmp_path):
     with reference_nltk.private_corpus(aliased_corpus) as staged:
         relative = "tokenizers/punkt_tab.zip"
         assert (staged / relative).read_bytes() == (corpus / relative).read_bytes()
+
+
+def test_flat_archive_open_keeps_original_directory_when_entry_is_replaced(
+    corpus, tmp_path, monkeypatch
+):
+    tokenizers = corpus / "tokenizers"
+    original = (tokenizers / "punkt_tab.zip").read_bytes()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    replacement_file = replacement / "punkt_tab.zip"
+    replacement_file.write_bytes(b"unexpected")
+    replacement_file.chmod(0o444)
+    original_open = os.open
+    replaced = False
+
+    def open_during_rename(path, *args, **kwargs):
+        nonlocal replaced
+        if not replaced and str(path).endswith("punkt_tab.zip"):
+            replaced = True
+            tokenizers.rename(corpus / "old-tokenizers")
+            tokenizers.symlink_to(replacement, target_is_directory=True)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(reference_nltk.os, "open", open_during_rename)
+    with reference_nltk.private_corpus(corpus) as staged:
+        assert replaced
+        assert (staged / "tokenizers/punkt_tab.zip").read_bytes() == original

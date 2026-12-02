@@ -3,7 +3,7 @@
 
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -39,6 +39,20 @@ def _hub_blob(entry, resolved, snapshot, owner):
     )
 
 
+_ARCHIVE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def _open_flat_archive(snapshot, relative):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    with ExitStack() as directories:
+        parent = os.open(snapshot, flags)
+        directories.callback(os.close, parent)
+        for component in ("blocklist", "nltk_data", *relative.parent.parts):
+            parent = os.open(component, flags, dir_fd=parent)
+            directories.callback(os.close, parent)
+        return os.open(relative.name, _ARCHIVE_FLAGS, dir_fd=parent)
+
+
 @contextmanager
 def private_corpus(source):
     revision_dir = source.parents[1]
@@ -53,9 +67,12 @@ def private_corpus(source):
             relative = Path(filename)
             entry = source_root / relative
             resolved = entry.resolve(strict=True)
-            if resolved != entry and not _hub_blob(entry, resolved, snapshot, owner):
+            if resolved == entry:
+                fd = _open_flat_archive(snapshot, relative)
+            elif _hub_blob(entry, resolved, snapshot, owner):
+                fd = os.open(resolved, _ARCHIVE_FLAGS)
+            else:
                 raise ValueError(f"Corpus file escapes the guardrail snapshot: {filename}")
-            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as file:
                 info = os.fstat(file.fileno())
                 if not stat.S_ISREG(info.st_mode):
