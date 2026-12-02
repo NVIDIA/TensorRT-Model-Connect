@@ -37,7 +37,7 @@ import pytest
 
 from families.smolvlm.tests.oracle import first_divergence, reference_disagreements
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 ROOT = Path(__file__).resolve().parent
 FAMILY = "smolvlm"
@@ -136,6 +136,18 @@ def _images(directory: Path, photo_path: str) -> dict:
         raw = directory / f"{name}.rgb"
         np.asarray(picture).tofile(raw)
         images[name] = {"image": picture, "path": str(raw), "height": picture.height, "width": picture.width}
+        if evidence_enabled():
+            preview_path = directory / f"{name}.png"
+            try:
+                preview = picture
+                if max(picture.size) > 1024:
+                    preview = picture.copy()
+                    preview.thumbnail((1024, 1024))
+                preview.save(preview_path)
+            except (OSError, ValueError) as error:
+                record_evidence("media_preview_error", {"name": name, "error": str(error)})
+            else:
+                record_evidence("inputs", {name: preview_path})
     return images
 
 
