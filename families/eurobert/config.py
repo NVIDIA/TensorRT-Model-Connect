@@ -71,6 +71,7 @@ class ModelConfig:
             or data.get("attention_bias", False) is not False
             or data.get("mlp_bias", False) is not False
             or data.get("rope_scaling") is not None
+            or data.get("rope_parameters") is not None
         ):
             raise ValueError("expected bias-free SiLU encoder with standard RoPE")
         mapping = data.get("id2label")

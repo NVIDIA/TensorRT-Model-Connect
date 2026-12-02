@@ -259,9 +259,37 @@ def _check_tokenizer(
     native = [json.loads(line) for line in completed.stdout.splitlines()]
     expected = _reference_ids(model_dir, texts)
     assert len(native) == len(expected)
-    for text, got, want in zip(texts, native, expected):
-        assert got.get("ids") == want, f"native tokenizer differs on {text[:80]!r}: {got}"
+    native_ids = [item["ids"] for item in native]
+    mismatches = sum(got != want for got, want in zip(native_ids, expected, strict=True))
     record_evidence("tokenizer", {"texts": len(texts), "tokens": sum(len(ids) for ids in expected)})
+    if evidence_enabled():
+        native_path = tmp_path / "native_token_ids.npy"
+        reference_path = tmp_path / "reference_token_ids.npy"
+        for path, sequences in ((native_path, native_ids), (reference_path, expected)):
+            np.save(path, np.array([token for ids in sequences for token in ids], dtype=np.int32))
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": "Token IDs across the input and tokenizer probes",
+                "scope": "independent_reference",
+                "enforced": True,
+                "native": native_path,
+                "reference": reference_path,
+                "checks": [
+                    {
+                        "name": "tokenizer_sequence_mismatches",
+                        "label": "Token sequences that differ",
+                        "scope": "independent_reference",
+                        "actual": mismatches,
+                        "operator": "==",
+                        "expected": 0,
+                        "passed": mismatches == 0,
+                    }
+                ],
+            },
+        )
+    for text, got, want in zip(texts, native_ids, expected, strict=True):
+        assert got == want, f"native tokenizer differs on {text[:80]!r}: {got}"
 
 
 def _check_payload(payload: dict, tokens: int, labels: int) -> np.ndarray:

@@ -58,3 +58,35 @@ def test_reject_incompatible_tokenizer(tmp_path, tokenizer_data, patch):
     path.write_text(json.dumps(tokenizer_data), encoding="utf-8")
     with pytest.raises(ValueError, match="invalid EuroBERT tokenizer"):
         load_tokenizer(path, capacity)
+
+
+def test_missing_merge_operand_reports_invalid_input(tmp_path, tokenizer_data):
+    model = tokenizer_data["model"]
+    model["vocab"]["abc"] = 256
+    model["merges"] = [["a", "bc"]]
+    tokenizer_data["added_tokens"][0]["id"] = 257
+    definition = tokenizer_data["post_processor"]["processors"][1]["special_tokens"]
+    definition["<|end_of_text|>"]["ids"] = [257]
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps(tokenizer_data), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"invalid EuroBERT tokenizer:.*bc"):
+        load_tokenizer(path, 258)
+
+
+def test_unicode_generator_emits_family_owned_runs(tmp_path):
+    from families.eurobert.tools.generate_unicode_classes import (
+        LETTER,
+        OTHER,
+        SPACE,
+        classes,
+        render,
+    )
+
+    data = tmp_path / "UnicodeData.txt"
+    props = tmp_path / "PropList.txt"
+    data.write_text("4E00;<CJK Ideograph, First>;Lo\n4E02;<CJK Ideograph, Last>;Lo\n")
+    props.write_text("0009..000D ; White_Space # controls\n")
+    values = classes(data, props)
+    assert values[0x4DFF:0x4E04] == [OTHER, LETTER, LETTER, LETTER, OTHER]
+    assert values[8:15] == [OTHER, SPACE, SPACE, SPACE, SPACE, SPACE, OTHER]
+    assert "namespace trtmc::eurobert::unicode_classes" in render(values)

@@ -308,7 +308,8 @@ void tokenizer_contract() {
     model["merges"] = json::array({json::array({"a", "b"}), json::array({"a", "b"})});
     reject(malformed, "a duplicate merge");
     model["merges"] = json::array({json::array({"a", "bc"})});
-    model["vocab"]["abc"] = 257;
+    model["vocab"].erase("ab");
+    model["vocab"]["abc"] = 256;
     reject(malformed, "a merge whose operand is absent");
 
     const auto tokenizer = Tokenizer::from_json(valid.dump());
@@ -324,18 +325,38 @@ void tokenizer_contract() {
                   std::string_view::npos,
               "oversized input is rejected before decoding");
     }
+    auto whitespace_tokens = valid;
+    whitespace_tokens["added_tokens"].push_back({{"content", " <x>"}, {"id", 257}});
+    whitespace_tokens["added_tokens"].push_back(
+        {{"content", " <y>"}, {"id", 258}, {"lstrip", true}});
+    const auto whitespace_tokenizer = Tokenizer::from_json(whitespace_tokens.dump());
+    check(whitespace_tokenizer.encode("a <x>b", 4) ==
+              std::vector<std::int32_t>({'a', 257, 'b', 256}),
+          "an added token can start with whitespace");
+    check(whitespace_tokenizer.encode("a  <x>", 4) ==
+              std::vector<std::int32_t>({'a', ' ', 257, 256}),
+          "a plain added token retains preceding whitespace");
+    check(whitespace_tokenizer.encode("a  <y>", 3) == std::vector<std::int32_t>({'a', 258, 256}),
+          "a whitespace-prefixed token can strip a preceding space");
+    check(whitespace_tokenizer.encode(std::string(2 * 1024 * 1024, ' ') + "<y>", 2) ==
+              std::vector<std::int32_t>({258, 256}),
+          "whitespace-prefixed tokens preserve bounded scanning");
+    check(whitespace_tokenizer.encode("a b", 4) == std::vector<std::int32_t>({'a', ' ', 'b', 256}),
+          "unmatched whitespace is still encoded by BPE");
+
     auto with_mask = valid;
     with_mask["added_tokens"].push_back({{"content", "<|mask|>"}, {"id", 257}, {"lstrip", true}});
     const auto stripping_tokenizer = Tokenizer::from_json(with_mask.dump());
-    check(stripping_tokenizer.encode(std::string(8192, ' ') + "<|mask|>", 2) ==
+    check(stripping_tokenizer.encode(std::string(2 * 1024 * 1024, ' ') + "<|mask|>", 2) ==
               std::vector<std::int32_t>({257, 256}),
           "the byte budget preserves whitespace removed by a mask token");
     try {
-        stripping_tokenizer.encode(std::string(8192, '!') + "<|mask|>", 4);
+        stripping_tokenizer.encode(std::string(2 * 1024 * 1024, '!') + "<|mask|>", 4);
         throw std::runtime_error("oversized BPE piece accepted");
     } catch (const std::invalid_argument& error) {
-        check(std::string_view(error.what()).find("piece cannot fit") != std::string_view::npos,
-              "oversized BPE piece is rejected before merging");
+        check(std::string_view(error.what()).find("text byte length cannot fit") !=
+                  std::string_view::npos,
+              "oversized BPE input is rejected before splitting");
     }
 }
 

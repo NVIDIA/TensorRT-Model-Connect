@@ -23,7 +23,7 @@ def load_tokenizer(path: Path, vocab_size: int) -> bytes:
         raw = json.loads(payload)
         model = raw["model"]
         # HF validates the BPE format. Check the subset the native implementation accepts.
-        tokenizer = Tokenizer.from_str(payload.decode("utf-8"))
+        tokenizer = Tokenizer.from_buffer(payload)
         pre = raw["pre_tokenizer"]
         split, byte_level = pre["pretokenizers"]
         if (

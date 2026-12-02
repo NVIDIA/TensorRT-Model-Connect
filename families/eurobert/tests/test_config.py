@@ -49,6 +49,7 @@ def test_label_order(tmp_path, config):
         ("attention_bias", True),
         ("num_key_value_heads", 1),
         ("rope_scaling", {"rope_type": "dynamic"}),
+        ("rope_parameters", {"rope_type": "default", "rope_theta": 10000.0}),
         ("rms_norm_eps", float("nan")),
         ("rms_norm_eps", 1e-50),
         ("rms_norm_eps", 1e-39),

@@ -54,47 +54,51 @@ std::uint8_t class_of(char32_t cp) {
 }
 
 // Strict UTF-8 decoding: rejects overlong forms, surrogates and values above U+10FFFF.
+char32_t decode_codepoint(std::string_view text, std::size_t& i) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    std::size_t length = 0;
+    char32_t cp = 0;
+    char32_t minimum = 0;
+    if (b0 < 0x80) {
+        length = 1;
+        cp = b0;
+    } else if ((b0 & 0xE0) == 0xC0) {
+        length = 2;
+        cp = b0 & 0x1F;
+        minimum = 0x80;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        length = 3;
+        cp = b0 & 0x0F;
+        minimum = 0x800;
+    } else if ((b0 & 0xF8) == 0xF0) {
+        length = 4;
+        cp = b0 & 0x07;
+        minimum = 0x10000;
+    } else {
+        invalid_utf8();
+    }
+    if (i + length > text.size())
+        invalid_utf8();
+    for (std::size_t k = 1; k < length; ++k) {
+        const auto b = static_cast<unsigned char>(text[i + k]);
+        if ((b & 0xC0) != 0x80)
+            invalid_utf8();
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        invalid_utf8();
+    i += length;
+    return cp;
+}
+
 void decode_utf8(std::string_view text, std::vector<char32_t>& cps,
                  std::vector<std::size_t>& offsets) {
     cps.clear();
     offsets.clear();
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const auto b0 = static_cast<unsigned char>(text[i]);
-        std::size_t length = 0;
-        char32_t cp = 0;
-        char32_t minimum = 0;
-        if (b0 < 0x80) {
-            length = 1;
-            cp = b0;
-        } else if ((b0 & 0xE0) == 0xC0) {
-            length = 2;
-            cp = b0 & 0x1F;
-            minimum = 0x80;
-        } else if ((b0 & 0xF0) == 0xE0) {
-            length = 3;
-            cp = b0 & 0x0F;
-            minimum = 0x800;
-        } else if ((b0 & 0xF8) == 0xF0) {
-            length = 4;
-            cp = b0 & 0x07;
-            minimum = 0x10000;
-        } else {
-            invalid_utf8();
-        }
-        if (i + length > text.size())
-            invalid_utf8();
-        for (std::size_t k = 1; k < length; ++k) {
-            const auto b = static_cast<unsigned char>(text[i + k]);
-            if ((b & 0xC0) != 0x80)
-                invalid_utf8();
-            cp = (cp << 6) | (b & 0x3F);
-        }
-        if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
-            invalid_utf8();
-        cps.push_back(cp);
-        offsets.push_back(i);
-        i += length;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        offsets.push_back(offset);
+        cps.push_back(decode_codepoint(text, offset));
     }
     offsets.push_back(text.size());
 }
@@ -379,6 +383,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         std::vector<char32_t> code_points;
         std::vector<std::size_t> byte_offsets;
         decode_utf8(content, code_points, byte_offsets);
+        tokenizer.mHasWhitespacePrefixedTokens |= class_of(code_points.front()) == kSpace;
         const auto id = token_id(added.at("id"));
         const auto in_vocab = tokenizer.mVocab.find(content);
         const std::int64_t expected =
@@ -473,45 +478,52 @@ void Tokenizer::encode_segment(std::string_view segment, std::vector<std::int32_
 }
 
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t limit) const {
-    const auto min_tokens =
-        text.size() / mMaxInputBytesPerToken + (text.size() % mMaxInputBytesPerToken != 0);
-    if (min_tokens >= limit &&
-        std::none_of(mAddedTokens.begin(), mAddedTokens.end(), [&](const auto& token) {
+    std::vector<std::int32_t> ids;
+    const auto require_budget = [&](std::size_t bytes, std::size_t bytes_per_token) {
+        const auto minimum = bytes / bytes_per_token + (bytes % bytes_per_token != 0);
+        if (minimum >= limit - ids.size())
+            throw std::invalid_argument("eurobert: text byte length cannot fit in the token limit");
+    };
+    if (std::none_of(mAddedTokens.begin(), mAddedTokens.end(), [&](const auto& token) {
             return token.strip_left && text.find(token.content) != std::string_view::npos;
         }))
-        throw std::invalid_argument("eurobert: text byte length cannot fit in the token limit");
-    std::vector<char32_t> cps;
-    std::vector<std::size_t> offsets;
-    decode_utf8(text, cps, offsets); // rejects malformed input before any added-token match
-    std::vector<std::int32_t> ids;
+        require_budget(text.size(), mMaxInputBytesPerToken);
+
     std::size_t segment_begin = 0;
+    std::size_t whitespace_begin = 0;
     std::size_t pos = 0;
-    while (pos < cps.size()) {
+    const auto emit_segment = [&](std::size_t end) {
+        const auto bytes = end - segment_begin;
+        if (bytes != 0) {
+            require_budget(bytes, mMaxTokenBytes);
+            encode_segment(text.substr(segment_begin, bytes), ids, limit);
+        }
+    };
+    while (pos < text.size()) {
         const AddedToken* match = nullptr;
+        const auto cp_begin = pos;
+        const auto cp = decode_codepoint(text, pos);
+        const bool whitespace = class_of(cp) == kSpace;
+        if (whitespace && !mHasWhitespacePrefixedTokens)
+            continue;
         for (const auto& token : mAddedTokens) {
             if ((!match || token.content.size() > match->content.size()) &&
-                text.compare(offsets[pos], token.content.size(), token.content) == 0)
+                text.compare(cp_begin, token.content.size(), token.content) == 0)
                 match = &token;
         }
-        if (!match) {
-            ++pos;
-            continue;
+        if (match) {
+            emit_segment(match->strip_left ? whitespace_begin : cp_begin);
+            append_id(ids, match->id, limit);
+            pos = cp_begin + match->content.size();
+            segment_begin = pos;
+        } else {
+            if (whitespace)
+                continue;
+            require_budget(pos - segment_begin, mMaxTokenBytes);
         }
-        std::size_t start = pos;
-        if (match->strip_left) {
-            while (start > 0 && offsets[start - 1] >= segment_begin &&
-                   class_of(cps[start - 1]) == kSpace)
-                --start;
-        }
-        if (offsets[start] > segment_begin)
-            encode_segment(text.substr(segment_begin, offsets[start] - segment_begin), ids, limit);
-        append_id(ids, match->id, limit);
-        segment_begin = offsets[pos] + match->content.size();
-        while (offsets[pos] < segment_begin)
-            ++pos;
+        whitespace_begin = pos;
     }
-    if (segment_begin < text.size())
-        encode_segment(text.substr(segment_begin), ids, limit);
+    emit_segment(text.size());
     append_id(ids, mEos, limit);
     return ids;
 }
