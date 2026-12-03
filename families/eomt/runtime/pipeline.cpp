@@ -18,6 +18,9 @@ namespace {
 
 constexpr const char* kInput = "pixel_values";
 constexpr const char* kOutput = "semantic_scores";
+// Bounds host-side input copies and per-pixel class interpolation work under the model mutex.
+constexpr std::uint32_t kMaxImageDimension = 16384;
+constexpr std::uint64_t kMaxImagePixels = 64ULL * 1024 * 1024;
 
 using Json = nlohmann::json;
 
@@ -102,11 +105,11 @@ std::vector<std::string> class_names(const Json& json) {
 
 std::vector<std::uint8_t> rgb8(const internal::ImageView& image) {
     if (image.data == nullptr || image.channels != 3 || image.height == 0 || image.width == 0 ||
-        image.height > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
-        image.width > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
-        static_cast<std::uint64_t>(image.height) >
-            std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float))
-        throw std::invalid_argument("EoMT requires a nonempty contiguous RGB image");
+        image.height > kMaxImageDimension || image.width > kMaxImageDimension ||
+        static_cast<std::uint64_t>(image.height) * static_cast<std::uint64_t>(image.width) >
+            kMaxImagePixels)
+        throw std::invalid_argument(
+            "EoMT requires a nonempty contiguous RGB image within 16384 per side and 64M pixels");
     const auto count = static_cast<std::size_t>(image.height) * image.width * 3;
     if (image.format == internal::ImageFormat::UInt8) {
         if (image.byte_size != count)
@@ -207,6 +210,8 @@ EomtSemanticSegmentation::run(const internal::ImageToSemanticSegmentationRequest
         found->second.dtype != DType::kFloat32 || found->second.shape != expected)
         throw std::runtime_error("EoMT engine returned no complete float32 semantic scores");
 
+    // Crop do_pad=True bottom/right padding before resizing to the original image dimensions,
+    // matching EomtImageProcessorFast.unpad_image (see families/eomt/README.md).
     internal::SemanticSegmentationResult result;
     result.labels =
         unpad_resize_argmax(static_cast<const float*>(found->second.data), classes,

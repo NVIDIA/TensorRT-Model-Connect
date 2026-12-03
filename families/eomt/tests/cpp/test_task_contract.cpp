@@ -240,6 +240,20 @@ void test_invalid_inputs_and_outputs() {
     invalid = input;
     invalid.image.width = 0;
     rejects<std::invalid_argument>([&] { model.run(invalid, {}); }, "reject empty image");
+    invalid = input;
+    invalid.image.height = 16385;
+    invalid.image.width = 1;
+    invalid.image.byte_size =
+        static_cast<std::uint64_t>(invalid.image.height) * invalid.image.width * 3 * sizeof(float);
+    rejects<std::invalid_argument>([&] { model.run(invalid, {}); },
+                                   "reject dimension exceeding 16384");
+    invalid = input;
+    invalid.image.height = 8193;
+    invalid.image.width = 8193;
+    invalid.image.byte_size =
+        static_cast<std::uint64_t>(invalid.image.height) * invalid.image.width * 3 * sizeof(float);
+    rejects<std::invalid_argument>([&] { model.run(invalid, {}); },
+                                   "reject pixel count exceeding 64M");
     pixels[5] = 1.5F;
     rejects<std::invalid_argument>([&] { model.run(input, {}); }, "reject values above one");
     pixels[5] = std::nanf("");

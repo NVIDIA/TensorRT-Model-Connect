@@ -25,7 +25,21 @@ and `id2label` class names from `config.json`. `vocabulary_id` is empty, no igno
 label is claimed, and score maps are omitted because semantic scores summed over queries are
 neither logits nor calibrated probabilities. There are no runtime Config fields.
 
-See `ASSET_LICENSES.md` for test-fixture asset terms and `NOTICE` for adapted resampling code.
+Inputs are contiguous RGB images (uint8 or float32 in `[0, 1]`) up to `16384` pixels per side and
+`64M` total pixels (`67,108,864`).
+
+**Non-square padded inputs (intentional deviation from Transformers v5.2.0
+`post_process_semantic_segmentation`)**: Because `tue-mps/coco_panoptic_eomt_large_640` sets
+`do_pad=True` (bottom-right zero padding to `640 x 640` before normalization), Transformers
+v5.2.0's `EomtImageProcessorFast.post_process_semantic_segmentation` resizes the full padded
+`640 x 640` score canvas back to `(orig_h, orig_w)` without cropping the padding, which vertically
+or horizontally distorts non-square masks. This family crops `semantic_scores` to the unpadded
+resized extent before bilinearly resizing to `(orig_h, orig_w)`, matching
+`EomtImageProcessorFast.unpad_image` (used by `post_process_panoptic_segmentation` and
+`post_process_instance_segmentation`). On square images there is no padding and both paths are
+identical; the E2E oracle tests this unpadded behavior directly.
+
+See [ASSET_LICENSES.md](../../ASSET_LICENSES.md) for test-fixture asset terms and `NOTICE` for adapted resampling code.
 
 ## Supported checkpoints
 
