@@ -16,5 +16,18 @@ int main() {
         } catch (const std::invalid_argument&) {
         }
     }
+    const auto escaped = parse_unique_json(R"({"value":"\u0000"})");
+    if (escaped.at("value").get<std::string>() != std::string(1, '\0'))
+        return 1;
+    for (const std::string suffix : {"", "invalid"}) {
+        std::string malformed = R"({"eos":1})";
+        malformed.push_back('\0');
+        malformed += suffix;
+        try {
+            (void)parse_unique_json(malformed);
+            return 1;
+        } catch (const std::invalid_argument&) {
+        }
+    }
     return 0;
 }

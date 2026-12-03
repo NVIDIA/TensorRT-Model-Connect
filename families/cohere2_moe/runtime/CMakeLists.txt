@@ -23,6 +23,12 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_cohere2_moe_unique_json PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(test_cohere2_moe_unique_json PRIVATE nlohmann_json::nlohmann_json)
   add_test(NAME test_cohere2_moe_unique_json COMMAND test_cohere2_moe_unique_json)
+  add_executable(test_cohere2_moe_tokenizer
+    ${PROJECT_SOURCE_DIR}/families/cohere2_moe/tests/cpp/test_tokenizer.cpp tokenizer.cpp)
+  target_include_directories(test_cohere2_moe_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_cohere2_moe_tokenizer PRIVATE
+    nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
+  add_test(NAME test_cohere2_moe_tokenizer COMMAND test_cohere2_moe_tokenizer)
   add_executable(cohere2_moe_tokenizer_probe
     ${PROJECT_SOURCE_DIR}/families/cohere2_moe/tests/cpp/tokenizer_probe.cpp tokenizer.cpp)
   target_include_directories(cohere2_moe_tokenizer_probe PRIVATE ${PROJECT_SOURCE_DIR})

@@ -14,6 +14,8 @@
 namespace trtmc::cohere2_moe {
 
 inline nlohmann::json parse_unique_json(std::string_view serialized) {
+    if (serialized.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("raw NUL in Cohere2 MoE JSON");
     using Json = nlohmann::json;
     using Event = Json::parse_event_t;
     std::vector<std::unordered_set<std::string>> keys;

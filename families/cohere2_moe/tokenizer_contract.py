@@ -26,6 +26,11 @@ MAX_TOKEN_BYTES = 2048
 MAX_TABLE_BYTES = 64 << 20
 
 
+def _matches_json(actual, expected):
+    # Python equality coalesces bool, int and float, unlike the tokenizer schema.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def _require_structure(root):
     if root.get("version", "1.0") != "1.0":
         raise ValueError("Cohere2 MoE requires tokenizer version 1.0")
@@ -52,7 +57,9 @@ def _require_structure(root):
         or root["normalizer"] is not None
         or root.get("padding") is not None
         or root.get("truncation") is not None
-        or root.get("pre_tokenizer") != {"type": "Sequence", "pretokenizers": splits}
+        or not _matches_json(
+            root.get("pre_tokenizer"), {"type": "Sequence", "pretokenizers": splits}
+        )
         or not isinstance(decoder, dict)
         or decoder.get("type") != "ByteLevel"
     ):
@@ -156,19 +163,15 @@ def _require_bos(root, added, bos):
     if not isinstance(post, dict) or not isinstance(post.get("special_tokens"), dict):
         raise ValueError("invalid tokenizer post-processor")
     token = "<BOS_TOKEN>"
+    template = [
+        {"SpecialToken": {"id": token, "type_id": 0}},
+        {"Sequence": {"id": "A", "type_id": 0}},
+    ]
+    special = {"id": token, "ids": [bos], "tokens": [token]}
     if (
         post.get("type") != "TemplateProcessing"
-        or post.get("single")
-        != [
-            {"SpecialToken": {"id": token, "type_id": 0}},
-            {"Sequence": {"id": "A", "type_id": 0}},
-        ]
-        or post.get("special_tokens", {}).get(token)
-        != {
-            "id": token,
-            "ids": [bos],
-            "tokens": [token],
-        }
+        or not _matches_json(post.get("single"), template)
+        or not _matches_json(post["special_tokens"].get(token), special)
         or added.get(token) != [bos, True]
     ):
         raise ValueError("tokenizer single-sequence template must prepend the declared BOS")

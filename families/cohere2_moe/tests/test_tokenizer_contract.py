@@ -121,3 +121,24 @@ def test_rejects_unsupported_tokenizer_version(tokenizer, tmp_path):
     tokenizer["version"] = "2.0"
     with pytest.raises(ValueError, match="version 1.0"):
         _load(tokenizer, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("split", "key", "value"),
+    [(0, "invert", 0), (2, "add_prefix_space", 0), (2, "trim_offsets", 1), (2, "use_regex", 0)],
+)
+def test_rejects_numeric_pre_tokenizer_flags(tokenizer, tmp_path, split, key, value):
+    tokenizer["pre_tokenizer"]["pretokenizers"][split][key] = value
+    with pytest.raises(ValueError, match="preprocessing"):
+        _load(tokenizer, tmp_path)
+
+
+@pytest.mark.parametrize("field", ["type_id", "ids"])
+def test_rejects_noninteger_bos_template_fields(tokenizer, tmp_path, field):
+    post = tokenizer["post_processor"]
+    if field == "type_id":
+        post["single"][0]["SpecialToken"]["type_id"] = False
+    else:
+        post["special_tokens"]["<BOS_TOKEN>"]["ids"] = [256.0]
+    with pytest.raises(ValueError, match="template"):
+        _load(tokenizer, tmp_path)

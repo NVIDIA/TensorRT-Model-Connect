@@ -37,6 +37,32 @@ std::string utf8(const icu::UnicodeString& text) {
     return encoded;
 }
 
+std::string decode_added_bytes(const std::string& text) {
+    // The ByteLevel alphabet assigns printable bytes to themselves and gives
+    // the remaining bytes consecutive code points starting at U+0100.
+    static const auto byte_values = [] {
+        std::unordered_map<UChar32, char> values;
+        UChar32 escaped = 0x100;
+        for (int byte = 0; byte < 256; ++byte) {
+            const bool direct =
+                (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+            values.emplace(direct ? byte : escaped++, static_cast<char>(byte));
+        }
+        return values;
+    }();
+    std::string result;
+    const auto size = static_cast<std::int32_t>(text.size());
+    for (std::int32_t pos = 0; pos < size;) {
+        UChar32 point;
+        U8_NEXT(text.data(), pos, size, point);
+        const auto it = byte_values.find(point);
+        if (it == byte_values.end())
+            return text;
+        result.push_back(it->second);
+    }
+    return result;
+}
+
 void push(std::vector<std::int32_t>& result, std::size_t limit, std::int32_t id) {
     if (result.size() == limit)
         throw std::invalid_argument("Cohere2 MoE prefix exceeds its token budget");
@@ -155,7 +181,8 @@ struct Tokenizer::Tables {
             if (text.empty() || text.size() > 512 || !decode[id].empty() ||
                 !ids.insert(id).second || !added.emplace(text, Added{id, skip}).second)
                 throw std::invalid_argument("repeated or invalid Cohere2 MoE added token");
-            decode[id] = text;
+            decode[id] = skip ? text : decode_added_bytes(text);
+            longest_token_bytes = std::max(longest_token_bytes, text.size());
             if (skip)
                 special.insert(id);
         }

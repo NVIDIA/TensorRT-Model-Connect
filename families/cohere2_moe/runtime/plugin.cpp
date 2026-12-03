@@ -83,7 +83,8 @@ class LayerCache {
 };
 
 const internal::ConfigField kGenerationFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{32}, "Maximum generated tokens"},
+    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+     "Maximum generated tokens (default: up to 32 within the profile)"},
     {"temperature", internal::ConfigKind::F64, 1.0, "Zero selects greedy decoding"},
     {"top_k", internal::ConfigKind::I64, std::int64_t{1}, "This bundle supports greedy decoding"},
     {"do_sample", internal::ConfigKind::Bool, false, "Must be false"},
@@ -121,10 +122,9 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     TextResult run(const internal::TextContinuationRequest& request,
                    internal::ConfigView supplied) override {
         internal::validate_config(kGenerationFields, supplied);
-        const auto max_new =
-            *internal::config_get<std::int64_t>(supplied, kGenerationFields, "max_new_tokens");
-        if (max_new < 1 || max_new >= cfg_.length)
-            throw std::invalid_argument("Cohere2 MoE generation length exceeds its profile");
+        const auto requested =
+            internal::config_get<std::int64_t>(supplied, kGenerationFields, "max_new_tokens");
+        const auto budget = prefix_budget(cfg_.length, requested);
         const auto top_k =
             *internal::config_get<std::int64_t>(supplied, kGenerationFields, "top_k");
         const auto temperature =
@@ -134,8 +134,8 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             (top_k != 1 && temperature != 0))
             throw std::invalid_argument("Cohere2 MoE supports greedy decoding only");
 
-        const auto budget = static_cast<std::size_t>(cfg_.length - max_new);
         const auto prefix = prefix_tokens(request.prefix, budget);
+        const auto max_new = generation_limit(cfg_.length, prefix.size(), requested);
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& cache : caches_)
             cache.reset();
