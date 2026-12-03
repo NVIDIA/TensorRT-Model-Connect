@@ -59,6 +59,7 @@ def _plan(trt, builder, weights, populate, *, dynamic=False):
 
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
+    config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     populate(Graph(network, weights))
