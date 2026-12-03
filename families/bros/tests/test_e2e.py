@@ -41,14 +41,15 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_BROS_MODEL_DIR"):
-        return Path(path)
+        return Path(path), None
     from huggingface_hub import snapshot_download
 
-    return Path(
+    path = Path(
         snapshot_download(
             repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
+    return path, MANIFEST["hf_revision"]
 
 
 def fixtures(root):
@@ -183,7 +184,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
-    root = checkpoint()
+    root, revision = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     command = ["cmake", "--build", str(native_build), "--target", "bros_e2e"]
@@ -197,7 +198,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
     record_evidence(
         "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
+        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"] if revision else None,
+             hf_revision=revision, revision_verified=revision is not None,
+             provenance="hub_snapshot" if revision else "unverified_local_override"),
     )
     with evidence_stage("reference"):
         expected = reference(root, requests, tmp_path)
@@ -219,7 +222,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     path.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [str(native_build / "bros_e2e"), str(bundle), str(runtime), str(path)]
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+        native_env = os.environ.copy()
+        native_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            part for part in (str(runtime), native_env.get("LD_LIBRARY_PATH")) if part
+        )
+        libraries = ("libtrtmc_runtime.so", "libtrtmc_core.so")
+        linkage = subprocess.run(
+            ["ldd", command[0]], check=True, capture_output=True, text=True, env=native_env, timeout=30
+        ).stdout
+        loaded = {}
+        for line in linkage.splitlines():
+            name, separator, target = line.strip().partition(" => ")
+            if separator and name in libraries:
+                loaded[name] = Path(target.rsplit(" (", 1)[0]).resolve()
+        for name in libraries:
+            expected_library = runtime / name
+            assert expected_library.is_file() and loaded.get(name) == expected_library.resolve(), (
+                name, loaded.get(name), expected_library
+            )
+        record_evidence("native_libraries", {name: str(path) for name, path in loaded.items()})
+        completed = subprocess.run(
+            command, check=True, text=True, capture_output=True, env=native_env, timeout=300
+        )
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
     assert len(actual) == len(expected) and actual[0] == actual[-1]

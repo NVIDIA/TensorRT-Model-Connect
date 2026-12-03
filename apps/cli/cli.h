@@ -27,7 +27,6 @@ enum class CommandKind {
     kInspect,
     kRun,
     kEncode,
-    kEncodeDocument,
     kEmbed,
     kRerank,
     kClassify,
@@ -54,6 +53,7 @@ enum class CommandKind {
     kForecast,
     kControl,
     kGenerateWorld,
+    kEncodeDocument,
 };
 
 struct Command {

@@ -72,17 +72,16 @@ class Graph:
     def mul(self, x, y):
         return self.binary(x, y, trt.ElementWiseOperation.PROD)
 
-    def linear(self, x, name):
+    def linear(self, x, name, *, bias=True):
         w = self.weight(name + ".weight")
+        offset = self.weight(name + ".bias") if bias else None
         rank = len(x.shape)
         rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
         ).get_output(0)
-        if name + ".bias" in self.w:
-            y = self.add(
-                y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
-            )
+        if offset is not None:
+            y = self.add(y, self.constant(offset.reshape((1,) * (rank - 1) + (-1,))))
         return y
 
     def norm(self, x, name):
@@ -136,6 +135,7 @@ class Graph:
         projected = self.linear(
             self.reshape(concat.get_output(0), (cap * cap, self.c["dim_bbox_sinusoid_emb_2d"])),
             "bbox_embeddings.bbox_projection",
+            bias=False,
         )
         return self.reshape(
             projected, (1, cap, cap, self.c["hidden_size"] // self.c["num_attention_heads"])

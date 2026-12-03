@@ -883,10 +883,16 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kEncodeDocument: {
-        std::ifstream file(require_option(command, "--input"));
-        if (!file)
+        auto& encoder = require_interface<IDocumentEncoding>(task);
+        constexpr std::streamoff kMaxDocumentBytes = 1024 * 1024;
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxDocumentBytes)
+            throw std::invalid_argument("document JSON must be nonempty and at most 1 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
             throw std::invalid_argument("cannot read document JSON");
-        const auto input = nlohmann::json::parse(file);
+        const auto input = nlohmann::json::parse(bytes);
         auto integers = [&](const char* name, bool required) {
             std::vector<std::int32_t> values;
             if (!input.contains(name) && !required)
@@ -918,7 +924,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                     "boxes must contain exactly four coordinates per rectangle");
             request.boxes.push_back(box.get<std::array<float, 4>>());
         }
-        const auto result = require_interface<IDocumentEncoding>(task).encode(request);
+        const auto result = encoder.encode(request);
         require_finite(result.token_features, "document token features");
         require_finite(result.pooled_features, "document pooled features");
         write_json(output, {{"token_features", result.token_features},
