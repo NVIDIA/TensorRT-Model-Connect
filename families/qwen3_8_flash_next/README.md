@@ -51,12 +51,17 @@ primes, the species in a still image, and the first and last species in a video.
 Each response must match the reference after case folding and trimming outer
 whitespace. The evidence records which route was actually built.
 
-An earlier resident Edge run matched all three references. In the latest native
-run, text and image matched, but the ordered-video answer was “red panda, panda”
-instead of “red panda, giant panda”. An earlier native run matched all three.
-Row-cached Edge also missed the second species name; the shared symptom does
-not establish a common cause. Native and row-cached Edge remain executable,
-but neither is qualified for ordered video.
+The media requests ask for full two-word common names. With the previous
+wording, the released NVFP4 checkpoint answered “panda” on the still and gave
+equal scores to “giant” and “panda” after “red panda,” on the video. The current
+wording keeps the same images, video frames, and exact species labels. See
+[issue #2841](https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2841)
+for the reference and native comparisons.
+
+An earlier resident Edge run matched all three original references. Row-cached
+Edge missed the second species name in the original video. The native and
+official checkpoint comparisons do not qualify either Edge mode on the
+revised requests.
 
 The native lexical-stage check exercises the production packed-table graph
 against an independent E4M3FN reference with one and three token rows.
