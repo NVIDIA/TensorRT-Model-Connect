@@ -23,8 +23,11 @@ class Pipeline final : public internal::IModel, public internal::ITextToSpeech {
     internal::AudioResult run(const internal::TextToSpeechRequest&, internal::ConfigView) override;
 
   private:
+    TensorMap forward(ITrtModule& module, const TensorMap& inputs);
+
     std::unique_ptr<ITrtModule> conditioning_, synthesis_;
     Tokenizer tokenizer_;
     Config config_;
+    bool stream_failed_{};
 };
 } // namespace trtmc::vits

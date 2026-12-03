@@ -59,8 +59,26 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextToSpeech>(*this, fields())};
 }
 
+TensorMap Pipeline::forward(ITrtModule& module, const TensorMap& inputs) {
+    try {
+        return module.forward(inputs);
+    } catch (...) {
+        // An enqueue failure can leave earlier uploads pending on the module's stream.
+        // Drain them while the request still owns the host buffers.
+        try {
+            module.sync();
+        } catch (...) {
+            stream_failed_ = true;
+            throw;
+        }
+        throw;
+    }
+}
+
 internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request,
                                     internal::ConfigView supplied) {
+    if (stream_failed_)
+        throw std::runtime_error("vits TensorRT stream failed to synchronize");
     internal::validate_config(fields(), supplied);
     const auto seed = internal::config_get<std::int64_t>(supplied, fields(), "seed").value();
     if (seed < 0)
@@ -81,11 +99,12 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
         noise[capacity + i] = unpadded_noise[count + i];
     }
     ids.resize(capacity, 0);
-    const auto encoded = conditioning_->forward({
-        {"input_ids", tensor(ids.data(), {1, capacity}, DType::kInt32)},
-        {"input_mask", tensor(mask.data(), {1, 1, capacity})},
-        {"duration_noise", tensor(noise.data(), {1, 2, capacity})},
-    });
+    const auto encoded =
+        forward(*conditioning_, {
+                                    {"input_ids", tensor(ids.data(), {1, capacity}, DType::kInt32)},
+                                    {"input_mask", tensor(mask.data(), {1, 1, capacity})},
+                                    {"duration_noise", tensor(noise.data(), {1, 2, capacity})},
+                                });
     const auto durations = output(encoded, "durations", {1, 1, capacity});
     const auto width = config_.flow_size;
     const auto means = output(encoded, "prior_means", {1, width, capacity});
@@ -116,12 +135,13 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     }
     auto acoustic_noise = random.transposed_normal(width, frames);
     std::vector<float> output_mask(frames, 1);
-    const auto decoded = synthesis_->forward({
-        {"means", tensor(expanded_means.data(), {1, width, frames})},
-        {"logs", tensor(expanded_logs.data(), {1, width, frames})},
-        {"noise", tensor(acoustic_noise.data(), {1, width, frames})},
-        {"output_mask", tensor(output_mask.data(), {1, 1, frames})},
-    });
+    const auto decoded =
+        forward(*synthesis_, {
+                                 {"means", tensor(expanded_means.data(), {1, width, frames})},
+                                 {"logs", tensor(expanded_logs.data(), {1, width, frames})},
+                                 {"noise", tensor(acoustic_noise.data(), {1, width, frames})},
+                                 {"output_mask", tensor(output_mask.data(), {1, 1, frames})},
+                             });
     internal::AudioResult result;
     result.samples = output(decoded, "waveform", {1, 1, frames * config_.upsample_factor});
     result.sample_rate = config_.sample_rate;
