@@ -257,6 +257,33 @@ def _official_reference(model_dir: Path, case: dict) -> tuple[str, list[int]]:
     return (text, collapsed)
 
 
+def _edit_distance(left: list, right: list) -> int:
+    row = list(range(len(right) + 1))
+    for i, item in enumerate(left, 1):
+        diagonal, row[0] = row[0], i
+        for j, other in enumerate(right, 1):
+            diagonal, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diagonal + (item != other))
+    return row[-1]
+
+
+def _assert_word_error_bound(native: dict, reference_text: str, case: dict) -> None:
+    """Bound for builds that do not promise the exact reference transcript (FP8).
+
+    The word error rate against the reference transcript must stay at or under
+    ``max_word_error_rate``; a build with broken FP8 activation scales loses most words.
+    """
+    text = str(native["text"]).strip()
+    expected = reference_text.strip()
+    assert expected, "the reference produced an empty transcript, so the gate proves nothing"
+    words = expected.split()
+    rate = _edit_distance(text.split(), words) / len(words)
+    limit = float(case["max_word_error_rate"])
+    print(f"wav2vec2 word error rate {rate:.4f} (limit {limit}): native={text!r}")
+    assert rate <= limit, (
+        f"word error rate {rate:.4f} above {limit}: native={text!r} reference={expected!r}"
+    )
+
+
 def _assert_parity(native: dict, reference_text: str, reference_ids: list[int]) -> None:
     text = str(native["text"]).strip()
     expected = reference_text.strip()
@@ -291,4 +318,7 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
 
     native = _native(binary, runtime_root, bundle, case)
     reference_text, reference_ids = _official_reference(model_dir, case)
+    if "max_word_error_rate" in case:
+        _assert_word_error_bound(native, reference_text, case)
+        return
     _assert_parity(native, reference_text, reference_ids)
