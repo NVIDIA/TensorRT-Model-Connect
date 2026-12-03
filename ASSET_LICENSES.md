@@ -107,6 +107,7 @@ and saved losslessly as PNG (its pixels equal Pillow's decode of the
 
 Byte-identical copies of that PNG are stored at:
 
+- `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
