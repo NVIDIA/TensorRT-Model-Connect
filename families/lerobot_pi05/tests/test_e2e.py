@@ -8,7 +8,7 @@ The two LIBERO profiles use the same weights but different preprocessing and hor
 
 from __future__ import annotations
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 
 import json
 import os
@@ -246,11 +246,11 @@ def _qualification_binary() -> tuple[Path, Path]:
 def _asset(case: dict, name: str) -> Path:
     path = TEST_ROOT / case["inputs"][name]
     assert path.exists(), path
-    record_evidence("inputs", {name: path})
     return path
 
 
 def _reference(case: dict, name: str) -> np.ndarray:
+    """Read reference values without selecting the report's comparison."""
     return np.fromfile(_asset(case, name), dtype="<f4").reshape(case["inputs"].get("action_shape", [CHUNK, ACTION_DIM]))
 
 
@@ -310,13 +310,20 @@ def _camera_inputs(manifest: dict, case: dict, frame: Path, tmp_path: Path) -> d
 
 
 def _run_native(binary: Path, root: Path, bundle: Path, manifest: dict, case: dict, tmp_path: Path) -> tuple[np.ndarray, dict]:
+    record_evidence("native", {})
+    record_evidence("reference", {})
     frame = _asset(case, "frame")
     observation = json.loads((frame / "observation.json").read_text(encoding="utf-8"))
+    record_evidence("inputs", {
+        "observation": observation, "frame": frame,
+        "prompt": observation["task"], "comparison_variant": "primary",
+    })
     state = tmp_path / "state.f32"
     np.asarray(observation["state"], dtype="<f4").tofile(state)
     output = tmp_path / "actions.f32"
     shape = case["inputs"].get("action_shape", [CHUNK, ACTION_DIM])
     cameras = _camera_inputs(manifest, case, frame, tmp_path)
+    record_evidence("inputs", {"cameras": cameras})
     if "noise_seed" in case["inputs"]:
         noise = tmp_path / "noise.f32"
         rng = np.random.default_rng(case["inputs"]["noise_seed"])
@@ -330,6 +337,7 @@ def _run_native(binary: Path, root: Path, bundle: Path, manifest: dict, case: di
         draw = np.fromfile(noise, dtype="<f4").reshape(CHUNK, 32)
         noise = tmp_path / "noise.f32"
         draw[:rows].tofile(noise)
+    record_evidence("inputs", {"noise": noise})
     assert noise.stat().st_size == shape[0] * 32 * 4
     if "action_shape" not in case["inputs"]:
         assert tuple(cameras) == CAMERAS
@@ -374,22 +382,33 @@ EXPECTED_REJECTIONS = {
 
 def test_pi05_bundle_matches_the_lerobot_reference_e2e(case_name: str, bundles, tmp_path) -> None:
     manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     limits = json.loads((THRESHOLD_ROOT / f"{case_name}.json").read_text(encoding="utf-8"))[
         "threshold_overrides"
     ]
+    record_evidence("thresholds", limits)
     bundle = bundles(manifest)
     with evidence_stage("native_build"):
         binary, root = _qualification_binary()
     with evidence_stage("native"):
         actions, summary = _run_native(binary, root, bundle, manifest, case, tmp_path)
+    record_evidence("native", {"values": actions, "summary": summary})
 
     shape = case["inputs"].get("action_shape", [CHUNK, ACTION_DIM])
     assert [summary["rows"], summary["columns"]] == shape
     assert len(summary["wall_ms"]) == 20
     assert np.isfinite(actions).all()
-    vs_fp32 = _metrics(actions, _reference(case, "reference_fp32"))
-    vs_bf16 = (_metrics(actions, _reference(case, "reference_bf16"))
-               if "reference_bf16" in case["inputs"] else None)
+    record_evidence("reference", {})
+    reference_fp32 = _reference(case, "reference_fp32")
+    record_evidence("reference", {"name": "reference_fp32", "precision": "fp32", "values": reference_fp32})
+    vs_fp32 = _metrics(actions, reference_fp32)
+    vs_bf16 = None
+    if "reference_bf16" in case["inputs"]:
+        record_evidence("reference", {})
+        reference_bf16 = _reference(case, "reference_bf16")
+        record_evidence("reference", {"name": "reference_bf16", "precision": "bf16", "values": reference_bf16})
+        vs_bf16 = _metrics(actions, reference_bf16)
     p95 = float(np.percentile(summary["wall_ms"], 95))
     record_evidence(
         "metrics",
@@ -398,11 +417,23 @@ def test_pi05_bundle_matches_the_lerobot_reference_e2e(case_name: str, bundles, 
          "precision": manifest["precision"]},
     )
 
+    record_evidence("reference", {"name": "reference_fp32", "precision": "fp32", "values": reference_fp32})
     assert vs_fp32["max_abs"] <= limits["max_abs_vs_fp32"], vs_fp32
     assert vs_fp32["mean_abs"] <= limits["mean_abs_vs_fp32"], vs_fp32
     assert vs_fp32["cosine"] >= limits["cosine_vs_fp32_min"], vs_fp32
     if "max_abs_vs_bf16" in limits:
+        record_evidence("reference", {"name": "reference_bf16", "precision": "bf16", "values": reference_bf16})
         assert vs_bf16["max_abs"] <= limits["max_abs_vs_bf16"], vs_bf16
+    record_evidence("reference", {"name": "reference_fp32", "precision": "fp32", "values": reference_fp32})
+    record_reference_comparison(
+        "Action chunk against the recorded fp32 reference", {"values": actions}, {"values": reference_fp32},
+        [{"name": "max_abs", "scope": "independent_reference", "actual": vs_fp32["max_abs"],
+          "operator": "<=", "expected": limits["max_abs_vs_fp32"], "passed": True},
+         {"name": "mean_abs", "scope": "independent_reference", "actual": vs_fp32["mean_abs"],
+          "operator": "<=", "expected": limits["mean_abs_vs_fp32"], "passed": True},
+         {"name": "cosine", "scope": "independent_reference", "actual": vs_fp32["cosine"],
+          "operator": ">=", "expected": limits["cosine_vs_fp32_min"], "passed": True}],
+    )
     assert p95 <= limits["chunk_inference_p95_ms"], p95
 
     rejections = {item["case"]: item for item in summary["rejections"]}

@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 import numpy as np
 import pytest
-from tools.e2e_evidence import mark_loaded, record_evidence
+from tools.e2e_evidence import evidence_enabled, mark_loaded, record_evidence, record_reference_comparison
 from tools.variant_coverage import covers_variant
 from families.hstu.config import Config
 from families.hstu.checkpoint import load_weights
@@ -27,7 +27,7 @@ CASES = {
 
 
 def pytest_generate_tests(metafunc):
-    if "dlrm_case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     selected = set(",".join(metafunc.config.getoption("--e2e-model")).split(",")) - {""}
     cases = set(",".join(metafunc.config.getoption("--e2e-testcase")).split(",")) - {""}
@@ -46,7 +46,7 @@ def pytest_generate_tests(metafunc):
     ]
     enabled = bool(selected or cases or os.environ.get("HSTU_E2E_ROOT"))
     metafunc.parametrize(
-        "dlrm_case",
+        "case_name",
         [
             name
             if enabled
@@ -59,8 +59,8 @@ def pytest_generate_tests(metafunc):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="bf16")
-def test_dlrmv3_e2e(dlrm_case, dlrm_root, dlrm_bridge_root, tmp_path):
-    manifest, case = CASES[dlrm_case]
+def test_dlrmv3_e2e(case_name, dlrm_root, dlrm_bridge_root, tmp_path):
+    manifest, case = CASES[case_name]
     root = dlrm_root
     directory = root / f"dlrmv3-{case['profile']}-{manifest['precision']}"
     runtime = os.environ["TRTMC_RUNTIME_ROOT"]
@@ -96,9 +96,20 @@ def test_dlrmv3_e2e(dlrm_case, dlrm_root, dlrm_bridge_root, tmp_path):
         errors, agreement, overlap = [], [], []
         seeds = [*range(42, 50), *range(142, 158), *range(242, 258)]
         for seed in seeds:
+            record_evidence("native", {})
+            record_evidence("reference", {})
             inputs = example_inputs(c, b, seed=seed)
-            expected, actual = oracle.score(inputs), task.score(inputs)
-            gate = json.loads((ROOT / "thresholds" / f"{dlrm_case}.json").read_text())[
+            record_evidence("inputs", {
+                "operation": "rank candidates", "seed": seed,
+                "history_lengths": inputs["history_lengths"], "num_candidates": inputs["num_candidates"],
+                "first_candidate_embedding_prefix": inputs["candidate_item_embeddings"][:, 0, :8],
+            })
+            expected = oracle.score(inputs)
+            record_evidence("reference", {"seed": seed, "mode": "FP64 checkpoint reference",
+                                          "scores": expected["scores"]})
+            actual = task.score(inputs)
+            record_evidence("native", {"seed": seed, "scores": actual["scores"]})
+            gate = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
                 "threshold_overrides"
             ]
             np.testing.assert_allclose(
@@ -121,6 +132,15 @@ def test_dlrmv3_e2e(dlrm_case, dlrm_root, dlrm_bridge_root, tmp_path):
             overlap.extend(
                 len(set(left) & set(right)) / k for left, right in zip(expected_top, actual_top)
             )
+        if evidence_enabled():
+            allowance = gate["score_atol"] + gate["score_rtol"] * np.abs(expected["scores"])
+            excess = float(np.max(np.abs(actual["scores"] - expected["scores"]) - allowance))
+            record_reference_comparison(
+                f"Ranking scores for seed {seeds[-1]}",
+                {"scores": actual["scores"]}, {"scores": expected["scores"]},
+                [{"name": "largest error minus the allclose allowance", "scope": "independent_reference",
+                  "actual": excess, "operator": "<=", "expected": 0, "passed": excess <= 0}],
+            )
         groups = []
         for begin, end in ((0, 8), (8, 24), (24, 40)):
             top1 = float(np.mean(agreement[begin:end]))
@@ -130,6 +150,7 @@ def test_dlrmv3_e2e(dlrm_case, dlrm_root, dlrm_bridge_root, tmp_path):
             groups.append(
                 dict(seeds=seeds[begin:end], top1=top1, top10=top10, max_abs=max(errors[begin:end]))
             )
+        record_evidence("thresholds", gate)
         timestamp_errors = []
         for timestamp in (1700009984, 206587478016, 2**40):
             boundary = example_inputs(c, b, seed=42)
@@ -191,7 +212,7 @@ def test_dlrmv3_e2e(dlrm_case, dlrm_root, dlrm_bridge_root, tmp_path):
     record_evidence(
         "correctness",
         dict(
-            case=dlrm_case,
+            case=case_name,
             max_abs_score_error=max(errors),
             top1_agreement=float(np.mean(agreement)),
             top10_overlap=float(np.mean(overlap)),
