@@ -21,8 +21,20 @@ _ERNIE = family_support(
 )
 
 
+def is_ernie_model_config(config: dict[str, object]) -> bool:
+    """Return True when config declares the canonical ERNIE base encoder identity."""
+    if config.get("model_type") != "ernie":
+        return False
+    architectures = config.get("architectures")
+    return (
+        isinstance(architectures, list)
+        and all(isinstance(item, str) for item in architectures)
+        and "ErnieModel" in architectures
+    )
+
+
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
     """Match only ERNIE base encoder checkpoints."""
-    if metadata.model_type.lower() != "ernie":
+    if not is_ernie_model_config(metadata.config):
         return None
     return _ERNIE(metadata)

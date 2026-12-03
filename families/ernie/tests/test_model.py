@@ -295,6 +295,18 @@ def test_tokenizer_validation_handles_sparse_ids_and_rejects_bad_contracts():
     with pytest.raises(ValueError, match="TemplateProcessing"):
         model._validate_tokenizer_json(multi_op_pp, vocab_size=32)
 
+    empty_key_pp = _base_tokenizer()
+    empty_key_pp["post_processor"]["single"][0]["SpecialToken"]["id"] = ""
+    empty_key_pp["post_processor"]["special_tokens"][""] = {"id": "", "ids": [1], "tokens": [""]}
+    with pytest.raises(ValueError, match="TemplateProcessing"):
+        model._validate_tokenizer_json(empty_key_pp, vocab_size=32)
+
+    added_only_unk = _base_tokenizer()
+    del added_only_unk["model"]["vocab"]["[UNK]"]
+    added_only_unk["added_tokens"][3]["id"] = len(added_only_unk["model"]["vocab"])
+    with pytest.raises(ValueError, match="unk_token"):
+        model._validate_tokenizer_json(added_only_unk, vocab_size=32)
+
     bad_added_seq = _base_tokenizer()
     bad_added_seq["added_tokens"].append(
         {
@@ -358,6 +370,83 @@ def test_weight_store_supports_ernie_prefix_and_rejects_mixed(tmp_path):
     with ExitStack() as stack:
         with pytest.raises(ValueError, match="mixes"):
             model._WeightStore.open(stack, tmp_path)
+
+
+def test_weight_store_enforces_sharded_index_mapping(tmp_path):
+    save_file({"other.weight": np.ones((4, 8), dtype=np.float32)}, tmp_path / "shard_a.safetensors")
+    save_file(
+        {"embeddings.word_embeddings.weight": np.ones((4, 8), dtype=np.float32)},
+        tmp_path / "shard_b.safetensors",
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embeddings.word_embeddings.weight": "shard_b.safetensors",
+                    "other.weight": "shard_a.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with ExitStack() as stack:
+        store = model._WeightStore.open(stack, tmp_path)
+        assert store.read_fp32("embeddings.word_embeddings.weight", (4, 8)).shape == (4, 8)
+
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "embeddings.word_embeddings.weight": "shard_a.safetensors",
+                    "other.weight": "shard_b.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with ExitStack() as stack:
+        with pytest.raises(ValueError, match="does not contain it"):
+            model._WeightStore.open(stack, tmp_path)
+
+
+def test_build_packages_exact_validated_tokenizer_bytes(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps(_base_config()), encoding="utf-8")
+    tok_path = tmp_path / "tokenizer.json"
+    original_bytes = json.dumps(_base_tokenizer()).encode("utf-8")
+    tok_path.write_bytes(original_bytes)
+    save_file(
+        {"embeddings.word_embeddings.weight": np.zeros((32, 16), dtype=np.float32)},
+        tmp_path / "model.safetensors",
+    )
+
+    def _mutate_during_engine_build(cfg, weights, max_length, verbose):
+        mutated = _base_tokenizer()
+        mutated["post_processor"]["special_tokens"]["[CLS]"]["ids"] = [5]
+        tok_path.write_bytes(json.dumps(mutated).encode("utf-8"))
+        return b"fake-plan"
+
+    monkeypatch.setattr(model, "_build_engine", _mutate_during_engine_build)
+
+    class _Recorder:
+        def __init__(self):
+            self.sections: dict[str, object] = {}
+
+        def set_header(self, **kwargs):
+            pass
+
+        def add_bytes(self, name, data):
+            self.sections[name] = data
+
+        def add_json(self, name, data):
+            self.sections[name] = data
+
+    writer = _Recorder()
+    req = BuildRequest(
+        tmp_path, tmp_path / "out.bundle", "ernie", "text_to_embedding", "fp32", max_sequence_length=16
+    )
+    model.build(req, writer)
+    assert writer.sections["tokenizer.json"] == original_bytes
+    assert writer.sections["runtime.json"]["cls_token_id"] == 1
 
 
 @pytest.mark.gpu

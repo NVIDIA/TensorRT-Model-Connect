@@ -3,7 +3,7 @@
 
 """Dependency-free support resolution tests for the ERNIE family."""
 
-from families.ernie.support import TASKS, describe
+from families.ernie.support import describe
 from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 
@@ -12,7 +12,11 @@ def test_ernie_model_resolves_to_single_owner():
     support = describe(metadata)
     assert support is not None
     assert support.default_task == "text_to_embedding"
-    assert support.tasks == TASKS
+    assert support.tasks == (
+        "text_to_embedding",
+        "text_to_pooled_features",
+        "text_to_token_features",
+    )
     assert support.default_precision == "fp32"
     family, resolved = resolve_family(metadata)
     assert family == "ernie"
@@ -24,6 +28,8 @@ def test_ernie_rejects_other_heads_and_model_types():
         {"model_type": "ernie", "architectures": ["ErnieForSequenceClassification"]},
         {"model_type": "ernie", "architectures": ["ErnieForMaskedLM"]},
         {"model_type": "ernie", "architectures": []},
+        {"model_type": "ernie", "architectures": "ErnieModel"},
+        {"model_type": "ernie", "architecture": "ErnieModel"},
         {"model_type": "bert", "architectures": ["ErnieModel"]},
         {"model_type": "ernie4_5_moe", "architectures": ["Ernie4_5_MoeForCausalLM"]},
     ):

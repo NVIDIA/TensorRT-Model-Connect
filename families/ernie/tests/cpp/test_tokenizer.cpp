@@ -124,6 +124,16 @@ void test_basic_cjk_subwords_and_specials() {
     // U+F900 (CJK Compatibility Ideograph) decomposes via NFD to U+8C48 (豈).
     require(tok->encode("\xef\xa4\x80", 16) == std::vector<std::int32_t>({1, 30, 2}),
             "CJK compatibility ideograph U+F900 must NFD-decompose to U+8C48");
+    // U+2B820 stays attached to surrounding letters (not CJK in tokenizers 0.22.2),
+    // while U+2B920 is split as a CJK character.
+    require(tok->encode("a\xf0\xab\xa0\xa0"
+                        "a",
+                        16) == std::vector<std::int32_t>({1, 39979, 2}),
+            "U+2B820 must not split surrounding letters");
+    require(tok->encode("a\xf0\xab\xa4\xa0"
+                        "a",
+                        16) == std::vector<std::int32_t>({1, 28, 39979, 28, 2}),
+            "U+2B920 must split as CJK around surrounding letters");
     require(tok->encode("hello\tworld\n\r\xe2\x80\x8b\xef\xbb\xbf{", 16) ==
                 std::vector<std::int32_t>({1, 26, 27, 12085, 2}),
             "clean_text must convert whitespace and drop control chars; sparse id 12085 works");
@@ -234,6 +244,27 @@ void test_validation_rejects_bad_tokenizer_json() {
     huge_word_limit["model"]["max_input_chars_per_word"] = 1025;
     require_throws([&] { (void)load_json(huge_word_limit); },
                    "max_input_chars_per_word > 1024 must fail");
+
+    auto added_only_unk = base_tokenizer_json();
+    added_only_unk["model"]["vocab"] = {{"[PAD]", 0}, {"[CLS]", 1}, {"[SEP]", 2}, {"[MASK]", 3}};
+    added_only_unk["added_tokens"][4]["id"] = 4;
+    bool caught_missing_unk = false;
+    try {
+        (void)load_json(added_only_unk);
+    } catch (const std::invalid_argument& ex) {
+        caught_missing_unk =
+            std::string(ex.what()).find("unk_token is missing from vocab") != std::string::npos;
+    }
+    require(caught_missing_unk, "added-only unk_token must fail with missing-unk error");
+
+    const std::string dup_key_json = R"({"version":"1.0","version":"1.0"})";
+    bool caught_dup_key = false;
+    try {
+        (void)WordPieceTokenizer::load(dup_key_json.data(), dup_key_json.size(), 40000);
+    } catch (const std::invalid_argument& ex) {
+        caught_dup_key = std::string(ex.what()).find("duplicate key") != std::string::npos;
+    }
+    require(caught_dup_key, "duplicate JSON keys in tokenizer.json must be rejected");
 }
 
 } // namespace

@@ -128,7 +128,7 @@ constexpr std::array<UnicodeRange, 8> kCjkRanges{{
     {0x20000, 0x2A6DF},
     {0x2A700, 0x2B73F},
     {0x2B740, 0x2B81F},
-    {0x2B820, 0x2CEAF},
+    {0x2B920, 0x2CEAF},
     {0x2F800, 0x2FA1F},
 }};
 
@@ -309,6 +309,42 @@ parse_post_processor(const nlohmann::json& root,
     throw std::invalid_argument("ERNIE tokenizer requires TemplateProcessing or BertProcessing");
 }
 
+struct DuplicateKeyChecker : nlohmann::json::json_sax_t {
+    std::vector<std::unordered_set<std::string>> scopes;
+    bool duplicate_found{false};
+    std::string duplicate_key;
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override {
+        scopes.emplace_back();
+        return true;
+    }
+    bool key(string_t& val) override {
+        if (!scopes.empty() && !scopes.back().insert(val).second) {
+            duplicate_found = true;
+            duplicate_key = val;
+            return false;
+        }
+        return true;
+    }
+    bool end_object() override {
+        if (!scopes.empty())
+            scopes.pop_back();
+        return true;
+    }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
+        return false;
+    }
+};
+
 } // namespace
 
 std::shared_ptr<const WordPieceTokenizer> WordPieceTokenizer::load(const char* json_data,
@@ -318,6 +354,14 @@ std::shared_ptr<const WordPieceTokenizer> WordPieceTokenizer::load(const char* j
         throw std::invalid_argument("ERNIE tokenizer.json must be non-empty");
     if (model_vocab_size <= 0)
         throw std::invalid_argument("ERNIE model_vocab_size must be positive");
+
+    DuplicateKeyChecker dup_checker;
+    if (!nlohmann::json::sax_parse(json_data, json_data + json_size, &dup_checker)) {
+        if (dup_checker.duplicate_found)
+            throw std::invalid_argument("ERNIE tokenizer.json contains duplicate key: " +
+                                        dup_checker.duplicate_key);
+        throw std::invalid_argument("Failed to parse ERNIE tokenizer.json");
+    }
 
     nlohmann::json root;
     try {
@@ -425,8 +469,8 @@ std::shared_ptr<const WordPieceTokenizer> WordPieceTokenizer::load(const char* j
         }
     }
 
-    const auto unk_it = all_tokens.find(unk_token);
-    if (unk_it == all_tokens.end())
+    const auto unk_it = tok->token_to_id_.find(unk_token);
+    if (unk_it == tok->token_to_id_.end())
         throw std::invalid_argument("ERNIE WordPiece unk_token is missing from vocab");
     tok->unk_id_ = unk_it->second;
 

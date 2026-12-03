@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .support import TASKS
+from .support import TASKS, is_ernie_model_config
 
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
@@ -154,15 +154,11 @@ def _validate_sentence_transformer_metadata(
 
 def _read_config(model_dir: Path) -> ErnieConfig:
     config = _load_json_object(model_dir / "config.json", "config.json")
-    if config.get("model_type") != "ernie":
-        raise ValueError(f"ERNIE requires model_type='ernie', got {config.get('model_type')!r}")
-    architectures = config.get("architectures")
-    if (
-        not isinstance(architectures, list)
-        or not all(isinstance(item, str) for item in architectures)
-        or "ErnieModel" not in architectures
-    ):
-        raise ValueError(f"ERNIE requires architectures containing 'ErnieModel', got {architectures!r}")
+    if not is_ernie_model_config(config):
+        raise ValueError(
+            "ERNIE requires model_type='ernie' and architectures list containing 'ErnieModel', "
+            f"got model_type={config.get('model_type')!r}, architectures={config.get('architectures')!r}"
+        )
     if config.get("hidden_act") != "gelu":
         raise ValueError(f"ERNIE requires hidden_act='gelu', got {config.get('hidden_act')!r}")
     if config.get("position_embedding_type", "absolute") != "absolute":
@@ -245,7 +241,9 @@ def _validate_post_processor(
             or type(sep_spec.get("type_id")) is not int
             or sep_spec.get("type_id") != 0
             or not isinstance(cls_spec.get("id"), str)
+            or not cls_spec["id"]
             or not isinstance(sep_spec.get("id"), str)
+            or not sep_spec["id"]
         ):
             raise ValueError("ERNIE TemplateProcessing single template does not match [CLS] A [SEP]")
         ids_out: list[int] = []
@@ -337,11 +335,15 @@ def _validate_tokenizer_json(tokenizer: dict[str, object], vocab_size: int) -> t
         seen_ids.add(token_id)
         vocab[token] = token_id
 
+    if unk_token not in vocab:
+        raise ValueError(f"ERNIE WordPiece unk_token {unk_token!r} is missing from vocab")
+
     added = tokenizer.get("added_tokens")
     if added is None:
         added = []
     if not isinstance(added, list):
         raise ValueError("ERNIE tokenizer.json added_tokens must be a list")
+    all_tokens = dict(vocab)
     seen_added: set[str] = set()
     next_added_id = len(vocab)
     for entry in added:
@@ -373,14 +375,11 @@ def _validate_tokenizer_json(tokenizer: dict[str, object], vocab_size: int) -> t
                     f"ERNIE added token {content!r} must have sequential id {next_added_id}, "
                     f"got {token_id}"
                 )
-            vocab[content] = token_id
+            all_tokens[content] = token_id
             seen_ids.add(token_id)
             next_added_id += 1
 
-    if unk_token not in vocab:
-        raise ValueError(f"ERNIE WordPiece unk_token {unk_token!r} is missing from vocab")
-
-    return _validate_post_processor(tokenizer.get("post_processor"), vocab, vocab_size)
+    return _validate_post_processor(tokenizer.get("post_processor"), all_tokens, vocab_size)
 
 
 class _WeightStore:
@@ -397,35 +396,45 @@ class _WeightStore:
 
         index_path = model_dir / "model.safetensors.index.json"
         single_path = model_dir / "model.safetensors"
-        shard_paths: list[Path]
+        handles = []
+        raw_map: dict[str, tuple[object, str]] = {}
         if index_path.is_file():
             index = _load_json_object(index_path, "model.safetensors.index.json")
             weight_map = index.get("weight_map")
             if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError("ERNIE safetensors index weight_map must be a non-empty object")
-            shard_names = sorted(set(weight_map.values()))
-            shard_paths = []
-            for name in shard_names:
-                if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
-                    raise ValueError(f"ERNIE safetensors shard name is invalid: {name!r}")
-                shard = model_dir / name
-                if not shard.is_file():
-                    raise ValueError(f"ERNIE safetensors shard is missing: {shard}")
-                shard_paths.append(shard)
+            shard_handles: dict[str, tuple[object, set[str]]] = {}
+            for key, shard_name in weight_map.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(f"ERNIE safetensors index tensor key is invalid: {key!r}")
+                if (
+                    not isinstance(shard_name, str)
+                    or not shard_name
+                    or Path(shard_name).is_absolute()
+                    or ".." in Path(shard_name).parts
+                ):
+                    raise ValueError(f"ERNIE safetensors shard name is invalid: {shard_name!r}")
+                if shard_name not in shard_handles:
+                    shard = model_dir / shard_name
+                    if not shard.is_file():
+                        raise ValueError(f"ERNIE safetensors shard is missing: {shard}")
+                    handle = stack.enter_context(safe_open(shard, framework="np"))
+                    handles.append(handle)
+                    shard_handles[shard_name] = (handle, set(handle.keys()))
+                handle, available_keys = shard_handles[shard_name]
+                if key not in available_keys:
+                    raise ValueError(
+                        f"ERNIE safetensors index maps {key!r} to {shard_name!r}, "
+                        "but that shard does not contain it"
+                    )
+                raw_map[key] = (handle, key)
         elif single_path.is_file():
-            shard_paths = [single_path]
-        else:
-            raise ValueError(f"ERNIE checkpoint lacks model.safetensors in {model_dir}")
-
-        handles = []
-        raw_map: dict[str, tuple[object, str]] = {}
-        for shard in shard_paths:
-            handle = stack.enter_context(safe_open(shard, framework="np"))
+            handle = stack.enter_context(safe_open(single_path, framework="np"))
             handles.append(handle)
             for key in handle.keys():
-                if key in raw_map:
-                    raise ValueError(f"ERNIE checkpoint has duplicate tensor key: {key}")
                 raw_map[key] = (handle, key)
+        else:
+            raise ValueError(f"ERNIE checkpoint lacks model.safetensors in {model_dir}")
 
         has_plain = "embeddings.word_embeddings.weight" in raw_map
         has_prefixed = "ernie.embeddings.word_embeddings.weight" in raw_map
@@ -646,9 +655,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         )
 
     tokenizer_path = model_dir / "tokenizer.json"
-    tokenizer_json = _load_json_object(tokenizer_path, "tokenizer.json")
-    cls_token_id, sep_token_id = _validate_tokenizer_json(tokenizer_json, cfg.vocab_size)
+    if not tokenizer_path.is_file():
+        raise ValueError(f"ERNIE checkpoint lacks tokenizer.json: {tokenizer_path}")
     tokenizer_bytes = tokenizer_path.read_bytes()
+    tokenizer_json = json.loads(
+        tokenizer_bytes.decode("utf-8"), object_pairs_hook=_unique_fields
+    )
+    if not isinstance(tokenizer_json, dict):
+        raise ValueError("ERNIE tokenizer.json must be a JSON object")
+    cls_token_id, sep_token_id = _validate_tokenizer_json(tokenizer_json, cfg.vocab_size)
 
     with ExitStack() as stack:
         weights = _WeightStore.open(stack, model_dir)

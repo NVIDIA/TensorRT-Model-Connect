@@ -19,8 +19,7 @@ One FP32 bundle serves all three semantic Tasks:
 ## Usage
 
 ```bash
-python3 -m tensorrt_model_connect.build \
-  --model-dir /path/to/text2vec-base-chinese-paraphrase \
+python3 -m tensorrt_model_connect build /path/to/text2vec-base-chinese-paraphrase \
   --output text2vec-ernie.bundle \
   --family ernie \
   --task text_to_embedding \
