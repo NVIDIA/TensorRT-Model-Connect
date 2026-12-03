@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 void require(bool valid, const char* message) {
@@ -60,13 +61,18 @@ void submission_contract() {
     for (const bool fail_sync : {false, true}) {
         SubmissionState state;
         auto module = std::make_unique<FailedModule>(state, fail_sync);
-        bool original = false;
+        bool reload_required = false;
         try {
             trtmc::got_ocr2::submit(module, 0);
+        } catch (const std::runtime_error& error) {
+            const std::string_view message(error.what());
+            reload_required = message.find("reload") != message.npos &&
+                              message.find("backend submission failed") != message.npos;
         } catch (const std::invalid_argument&) {
-            original = true;
+            throw std::runtime_error("Backend submission failure was reported as invalid input");
         }
-        require(original, "Submission error was replaced by cleanup error");
+        require(reload_required,
+                "Submission failure did not preserve the diagnostic and reload requirement");
         require(state.drained, "Failed submission did not attempt to drain its stream");
         require(state.destroyed && !module, "Failed module remains available for reuse");
     }

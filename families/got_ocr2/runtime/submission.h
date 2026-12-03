@@ -5,6 +5,8 @@
 #pragma once
 
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace trtmc::got_ocr2 {
 
@@ -20,7 +22,14 @@ auto submit(std::unique_ptr<Module>& module, const Inputs& inputs) {
             // Retire the failed context and preserve the original submission exception.
         }
         module.reset();
-        throw;
+        try {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            // Shape errors raised by the backend may follow a partial submission.
+            throw std::runtime_error(
+                std::string("GOT-OCR 2.0 TensorRT submission failed; reload the model: ") +
+                error.what());
+        }
     }
 }
 
