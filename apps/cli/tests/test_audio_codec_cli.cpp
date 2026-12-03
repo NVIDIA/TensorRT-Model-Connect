@@ -60,6 +60,18 @@ int main(int argc, char** argv) {
         check(encode.kind == trtmc::cli::CommandKind::kEncodeAudio, "encode command parsed incorrectly");
         check(trtmc::cli::dispatch(encode, codec, stream) == 0 && codec.captured == samples,
               "encode did not preserve interleaved PCM");
+        if (std::filesystem::exists("/dev/full")) {
+            auto full = encode;
+            full.options.at("--output") = "/dev/full";
+            std::ostringstream response;
+            bool write_failed = false;
+            try {
+                (void)trtmc::cli::dispatch(full, codec, response);
+            } catch (const std::runtime_error& error) {
+                write_failed = std::string_view(error.what()).starts_with("unable to write codec output:");
+            }
+            check(write_failed && response.str().empty(), "codec accepted a failed buffered write");
+        }
         auto decode = parse({"trtmc", "decode-audio", "fixture.bundle", "--input", json_path.string(),
                              "--output", output.string()});
         check(trtmc::cli::dispatch(decode, codec, stream) == 0, "decode command failed");
