@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -9,16 +10,29 @@ from families.longcat_image import model
 from families.longcat_image.tests.test_e2e import CASES, _require_selection
 
 
-@pytest.mark.parametrize("field,value", [("rescale_factor", 0.01), ("resample", 2)])
-def test_checkpoint_preprocessing_rejects_mismatched_pixel_math(monkeypatch, field, value):
+@pytest.mark.parametrize(
+    "relative_path,field,value",
+    [
+        ("text_processor/preprocessor_config.json", "rescale_factor", 0.01),
+        ("text_processor/preprocessor_config.json", "resample", 2),
+        ("tokenizer/tokenizer_config.json", "padding_side", "left"),
+        ("tokenizer/tokenizer_config.json", "pad_token", "<|im_end|>"),
+    ],
+)
+def test_checkpoint_rejects_unsupported_preprocessing(tmp_path, monkeypatch, relative_path, field, value):
+    check_json = model._checked_json
+    dest = tmp_path / relative_path
+    dest.parent.mkdir(parents=True)
+
     def check(root, path, expected, defaults=None):
-        if path == "text_processor/preprocessor_config.json":
-            assert field in expected
-            assert expected[field] != value
-            assert defaults[field] == expected[field]
+        if path == relative_path:
+            dest.write_text(json.dumps(expected | {field: value}), encoding="utf-8")
+            return check_json(root, path, expected, defaults)
+        return None
 
     monkeypatch.setattr(model, "_checked_json", check)
-    model._validate_checkpoint(None)
+    with pytest.raises(ValueError, match=f"unsupported {field}"):
+        model._validate_checkpoint(tmp_path)
 
 
 def test_testcase_owned_by_other_family_is_skipped():
@@ -69,20 +83,6 @@ def test_tokenizer_requires_complete_byte_alphabet():
 
     with pytest.raises(ValueError, match="ByteLevel vocabulary"):
         check_tokenizer_ids({"model": {"vocab": {"A": 0}}}, 152064)
-
-
-def test_required_tokenizer_padding_settings_are_checked(monkeypatch):
-    checked = []
-
-    def check(_root, path, expected, defaults=None):
-        if path == "tokenizer/tokenizer_config.json":
-            checked.append(path)
-            assert expected["padding_side"] == defaults["padding_side"] == "right"
-            assert expected["pad_token"] == "<|endoftext|>"
-
-    monkeypatch.setattr(model, "_checked_json", check)
-    model._validate_checkpoint(None)
-    assert checked
 
 
 def test_nested_duplicate_checkpoint_keys_are_rejected(tmp_path):
