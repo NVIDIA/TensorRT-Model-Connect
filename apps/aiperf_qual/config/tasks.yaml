@@ -386,6 +386,13 @@ tasks:
   text_image_to_relevance:
     absolute: [imagenette_zero_shot]
     performance: {output_grader: parity_numeric}
+  text_video_to_relevance:
+    absolute: [{name: imagenette_zero_shot, letterbox: {image: [224, 224]}, request: {num_frames: 32}}]
+    performance: {output_grader: parity_numeric}
+  video_to_token_features:
+    performance: {output_grader: parity_vector}
+  text_prediction_positions_to_token_scores:
+    performance: {output_grader: parity_numeric}
   masked_text_to_token_scores:
     absolute: [token_score_parity]
     performance: {output_grader: parity_numeric}

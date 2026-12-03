@@ -130,6 +130,9 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "robot_control": ("control", 2, 10),
     "audio_to_class_scores": ("classify_audio", 50, 500),
     "text_image_to_relevance": ("relevance", 50, 500),
+    "text_video_to_relevance": ("video_relevance", 10, 100),
+    "video_to_token_features": ("encode_video", 10, 100),
+    "text_prediction_positions_to_token_scores": ("masked_positions", 10, 100),
     "masked_text_to_token_scores": ("token_scores", 50, 500),
     "monocular_depth": ("depth", 50, 500),
     "points_to_semantic_segmentation": ("segment_points", 50, 500),
@@ -154,7 +157,8 @@ _SEMANTIC_REMAINING = frozenset({
     "image_text_to_boxes",
     "stereo_images_to_disparity", "text_to_pooled_features", "text_to_token_features",
     "text_to_embedding", "text_query_documents_to_relevance", "image_state_to_action_chunk",
-    "text_to_head_scores",
+    "text_to_head_scores", "video_to_token_features", "text_video_to_relevance",
+    "text_prediction_positions_to_token_scores",
 })
 
 
@@ -762,6 +766,30 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
         if _explicit(case, "role") is not _MISSING:
             raise BenchmarkError("head scores do not accept an embedding role")
         return _text_source_request(case, root)
+    if task == "text_prediction_positions_to_token_scores":
+        for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions"):
+            if key not in case:
+                raise BenchmarkError(f"text_prediction_positions_to_token_scores requires {key}")
+        req: dict[str, Any] = {
+            "token_ids": list(case["token_ids"]),
+            "attention_mask": list(case["attention_mask"]),
+            "segment_ids": list(case["segment_ids"]),
+            "prediction_positions": list(case["prediction_positions"]),
+        }
+        if "blocked_attention" in case:
+            req["blocked_attention"] = list(case["blocked_attention"])
+        return req
+    if task in {"video_to_token_features", "text_video_to_relevance"}:
+        req = {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
+        if task == "text_video_to_relevance":
+            candidates = _explicit(case, "queries", "candidates")
+            if not isinstance(candidates, list) or not candidates:
+                raise BenchmarkError("text_video_to_relevance requires queries or candidates")
+            req["queries"] = [str(item) for item in candidates]
+            req["num_frames"] = int(case.get("num_frames", 32))
+        else:
+            req["num_frames"] = int(case.get("num_frames", 64))
+        return req
     if task in {"text_to_pooled_features", "text_to_token_features", "text_to_embedding"}:
         if task == "text_to_embedding":
             if _explicit(case, "token_ids") is not _MISSING:

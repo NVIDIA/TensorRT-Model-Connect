@@ -80,6 +80,9 @@ def _generated_media_metrics(
 _OPERATIONS = (
     OperationSpec(name="classify_audio", rate_metrics=(RateMetric("classified_clips", "clips_per_s"),)),
     OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
+    OperationSpec(name="video_relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
+    OperationSpec(name="encode_video", rate_metrics=(RateMetric("encoded_videos", "videos_per_s"),)),
+    OperationSpec(name="masked_positions", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
     OperationSpec(name="token_scores", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
     OperationSpec(name="control_chunk", rate_metrics=(RateMetric("action_values", "action_values_per_s"),)),
     OperationSpec(name="segment_points", rate_metrics=(RateMetric("segmented_points", "points_per_s"),)),

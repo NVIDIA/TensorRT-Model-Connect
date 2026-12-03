@@ -1907,6 +1907,132 @@ void check_batch_size(const Json& request, std::size_t count) {
         throw std::invalid_argument("batch_size must equal the actual request count");
 }
 
+Json run_encode_video(const trtmc::Model& model, const Json& request, const Timing& timing,
+                      const std::string& task_id) {
+    if (task_id != trtmc::VideoToTokenFeatures::kTask)
+        throw std::invalid_argument("encode_video requires VideoToTokenFeatures");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::VideoToTokenFeatures>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"image_path", "frame_paths", "num_frames", "batch_size"});
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{64});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoInput video;
+            video.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                video.frames.push_back(sdk_image_view(frame));
+            return task.run({std::move(video)}, config);
+        },
+        [](const trtmc::VideoTokenFeaturesResult& result) {
+            const auto matrix = result.features();
+            return Json{{"encoded_videos", 1},
+                        {"values", json_values(matrix.values)},
+                        {"shape", {matrix.rows, matrix.columns}}};
+        });
+}
+
+Json run_video_relevance(const trtmc::Model& model, const Json& request, const Timing& timing,
+                         const std::string& task_id) {
+    if (task_id != trtmc::TextVideoToRelevance::kTask)
+        throw std::invalid_argument("video_relevance requires TextVideoToRelevance");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::TextVideoToRelevance>(model, task_id);
+    const auto config = sdk_config(
+        request, task.config_fields(),
+        {"image_path", "frame_paths", "num_frames", "queries", "candidates", "batch_size"});
+    const auto queries = request.contains("queries")
+                             ? request.at("queries").get<std::vector<std::string>>()
+                             : request.at("candidates").get<std::vector<std::string>>();
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{32});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoInput video;
+            video.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                video.frames.push_back(sdk_image_view(frame));
+            return task.run({std::move(video), queries}, config);
+        },
+        [&](const trtmc::VideoRelevanceResult& result) {
+            const auto scores = result.scores();
+            Json output{{"scored_pairs", scores.size()},
+                        {"scores", json_values(scores)},
+                        {"queries", queries},
+                        {"top_class", -1}};
+            if (!scores.empty())
+                output["top_class"] =
+                    std::max_element(scores.begin(), scores.end()) - scores.begin();
+            return output;
+        });
+}
+
+Json run_masked_positions(const trtmc::Model& model, const Json& request, const Timing& timing,
+                          const std::string& task_id) {
+    if (task_id != trtmc::TextPredictionPositionsToTokenScores::kTask)
+        throw std::invalid_argument(
+            "masked_positions requires TextPredictionPositionsToTokenScores");
+    check_batch_size(request, 1);
+    const auto task =
+        task_for_operation<trtmc::TextPredictionPositionsToTokenScores>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"token_ids", "attention_mask", "segment_ids",
+                                    "blocked_attention", "prediction_positions", "batch_size"});
+    trtmc::TextPredictionPositionsToTokenScoresRequest input{
+        request.at("token_ids").get<std::vector<std::int64_t>>(),
+        request.at("attention_mask").get<std::vector<std::uint8_t>>(),
+        request.at("segment_ids").get<std::vector<std::int64_t>>(),
+        request.value("blocked_attention", std::vector<std::uint8_t>{}),
+        request.at("prediction_positions").get<std::vector<std::uint64_t>>()};
+    return measure(
+        timing, [&]() { return task.run(input, config); },
+        [](const trtmc::VocabularyScoresResult& result) {
+            const auto matrix = result.logits();
+            return Json{{"scored_sequences", 1},
+                        {"logits", json_values(matrix.values)},
+                        {"logits_shape", {matrix.rows, matrix.columns}}};
+        });
+}
+
 Json run_classify(const trtmc::Model& model, const Json& request, const Timing& timing,
                   const std::string& task_id) {
     if (task_id != trtmc::ImageToClassScores::kTask)
@@ -4392,6 +4518,12 @@ Session open_session(const Json& request) {
                 selected = trtmc::ImageToBoxes::kTask;
             else if (operation == "detect_prompted")
                 selected = trtmc::ImageTextToBoxes::kTask;
+            else if (operation == "encode_video")
+                selected = trtmc::VideoToTokenFeatures::kTask;
+            else if (operation == "video_relevance")
+                selected = trtmc::TextVideoToRelevance::kTask;
+            else if (operation == "masked_positions")
+                selected = trtmc::TextPredictionPositionsToTokenScores::kTask;
             else if (operation == "predict_structure")
                 selected = trtmc::MolecularDocumentToStructure::kTask;
             else if (operation == "control_queue")
@@ -4455,6 +4587,12 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_disparity(model, operation_request, timing, selected);
         else if (operation == "classify")
             measured = run_classify(model, operation_request, timing, selected);
+        else if (operation == "encode_video")
+            measured = run_encode_video(model, operation_request, timing, selected);
+        else if (operation == "video_relevance")
+            measured = run_video_relevance(model, operation_request, timing, selected);
+        else if (operation == "masked_positions")
+            measured = run_masked_positions(model, operation_request, timing, selected);
         else if (operation == "classify_audio")
             measured = run_classify_audio(model, operation_request, timing, selected);
         else if (operation == "relevance")
