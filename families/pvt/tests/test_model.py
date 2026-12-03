@@ -14,7 +14,8 @@ def test_class_token_stage_retains_its_full_sequence():
               "depths": [2,2,2,2], "num_attention_heads": [1,2,5,8],
               "sequence_reduction_ratios": [8,4,2,1], "patch_sizes": [4,2,2,2],
               "strides": [4,2,2,2], "mlp_ratios": [8,8,4,4]}
-    validate_config(config)
+    assert validate_config(config)["layer_norm_eps"] == 1e-6
+    assert validate_config({**config, "layer_norm_eps": 1e-5})["layer_norm_eps"] == 1e-5
     with pytest.raises(ValueError, match="class-token"):
         validate_config({**config, "sequence_reduction_ratios": [8,4,2,2]})
 

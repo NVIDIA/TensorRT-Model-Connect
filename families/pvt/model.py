@@ -13,7 +13,14 @@ from safetensors.numpy import load_file
 import tensorrt as trt
 
 
+_NORMALIZATION_DEFAULTS = {
+    "image_mean": [0.485, 0.456, 0.406],
+    "image_std": [0.229, 0.224, 0.225],
+}
+
+
 def validate_config(config):
+    config = {"image_size": 224, "layer_norm_eps": 1e-6, **config}
     if config.get("model_type") != "pvt":
         raise ValueError("pvt requires model_type=pvt")
     if config.get("num_channels", 3) != 3 or config.get("hidden_act", "gelu") != "gelu":
@@ -181,22 +188,39 @@ def build(request, writer):
     if request.image_height not in (None, size) or request.image_width not in (None, size):
         raise ValueError("pvt image dimensions are fixed by the checkpoint")
     processor = json.loads((root / "preprocessor_config.json").read_text())
+    resize = processor.get("size")
+    if resize is None:
+        resize = [224, 224]
+    elif type(resize) is int:
+        resize = [resize, resize]
+    elif isinstance(resize, dict) and set(resize) == {"height", "width"}:
+        resize = [resize["height"], resize["width"]]
+    if resize != [size, size] or any(type(side) is not int for side in resize):
+        raise ValueError("pvt processor resize target must match the engine image size")
     if not all(processor.get(name, True) for name in ("do_resize", "do_rescale", "do_normalize")):
         raise NotImplementedError("pvt requires resize, rescale, and normalization")
     if processor.get("rescale_factor", 1 / 255) != 1 / 255 or processor.get("resample", 3) not in (2, 3):
         raise NotImplementedError("pvt unsupported image rescaling or resampling")
     normalization = {}
-    for name in ("image_mean", "image_std"):
-        value = processor[name]
+    fp32_limit = float(np.finfo(np.float32).max)
+    for name, default in _NORMALIZATION_DEFAULTS.items():
+        value = processor.get(name)
+        if value is None:
+            value = default
         values = [value] * 3 if type(value) in (int, float) else value
         if (
             not isinstance(values, list)
             or len(values) != 3
-            or any(type(channel) not in (int, float) or not np.isfinite(channel) for channel in values)
-            or (name == "image_std" and min(values) <= 0)
+            or any(
+                type(channel) not in (int, float) or not -fp32_limit <= channel <= fp32_limit
+                for channel in values
+            )
         ):
             raise ValueError(f"pvt requires valid {name} for three channels")
-        normalization[name] = values
+        converted = np.asarray(values, dtype=np.float32)
+        if name == "image_std" and np.any(converted <= 0):
+            raise ValueError("pvt requires positive FP32 image_std in every channel")
+        normalization[name] = converted.tolist()
     weights = load_file(str(root / "model.safetensors"))
     writer.set_header(family="pvt", task=request.task, backend=request.backend)
     writer.add_bytes("classifier.plan", compile_engine(config, weights, request.verbose))

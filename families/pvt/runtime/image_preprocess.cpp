@@ -169,6 +169,9 @@ std::vector<float> preprocess_pvt_image(const float* image_pixels, std::int32_t 
                                         const PvtPreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("pvt source image must be non-empty");
+    if (image_height > 8192 || image_width > 8192 ||
+        static_cast<std::int64_t>(image_height) * image_width > 16777216)
+        throw std::invalid_argument("pvt source image dimensions exceed the preprocessing limit");
     validate(config);
 
     // Straight to the target in both axes. There is no shortest-edge rule and
