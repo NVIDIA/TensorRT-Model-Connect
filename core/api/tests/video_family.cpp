@@ -14,6 +14,7 @@
 namespace {
 using namespace trtmc;
 using namespace trtmc::internal;
+using trtmc::internal::VideoResult;
 std::atomic<int> batch_calls{0}, single_calls{0}, batch_items_executed{0};
 
 // A protocol fixture: no TensorRT model, image-quality or timing-performance claim.
