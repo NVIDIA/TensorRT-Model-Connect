@@ -5,6 +5,7 @@
 #include "families/vits/runtime/pipeline.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
+
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -29,6 +30,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     auto conditioning = load("conditioning.plan");
     auto synthesis = load("synthesis.plan");
     const auto vocab = nlohmann::json::parse(context.reader.read_section("tokenizer.json"));
-    return new trtmc::vits::Pipeline(std::move(conditioning), std::move(synthesis),
-        trtmc::vits::Tokenizer(vocab.get<std::unordered_map<std::string, std::int32_t>>(), config.token_capacity), config);
+    return new trtmc::vits::Pipeline(
+        std::move(conditioning), std::move(synthesis),
+        trtmc::vits::Tokenizer(vocab.get<std::unordered_map<std::string, std::int32_t>>(),
+                               config.token_capacity),
+        config);
 }

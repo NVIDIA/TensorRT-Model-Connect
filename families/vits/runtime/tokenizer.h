@@ -14,6 +14,7 @@ class Tokenizer {
   public:
     Tokenizer(std::unordered_map<std::string, std::int32_t> vocab, std::int32_t capacity);
     std::vector<std::int32_t> encode(std::string_view text) const;
+
   private:
     std::unordered_map<std::string, std::int32_t> vocab_;
     std::int32_t capacity_;

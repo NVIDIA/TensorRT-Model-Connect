@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/vits/runtime/tokenizer.h"
-#include <unicode/locid.h>
-#include <unicode/unistr.h>
+
 #include <limits>
 #include <stdexcept>
+#include <unicode/locid.h>
+#include <unicode/unistr.h>
 
 namespace trtmc::vits {
 Tokenizer::Tokenizer(std::unordered_map<std::string, std::int32_t> vocab, std::int32_t capacity)
@@ -35,7 +36,8 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
             ids.push_back(0);
             in_segment = false;
         } else {
-            if (!in_segment) ids.push_back(0);
+            if (!in_segment)
+                ids.push_back(0);
             ids.push_back(id);
             ids.push_back(0);
             in_segment = true;
@@ -49,21 +51,25 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
         icu::UnicodeString lower(codepoint);
         std::string original;
         lower.toUTF8String(original);
-        if (!vocab_.count(original)) lower.toLower(icu::Locale::getRoot());
+        if (!vocab_.count(original))
+            lower.toLower(icu::Locale::getRoot());
         for (int32_t j = 0; j < lower.length();) {
             const auto normalized = lower.char32At(j);
             j += U16_LENGTH(normalized);
             std::string piece;
             icu::UnicodeString(normalized).toUTF8String(piece);
             const auto found = vocab_.find(piece);
-            if (found == vocab_.end()) continue;
+            if (found == vocab_.end())
+                continue;
             if (found->second == space) {
-                if (!ids.empty()) ++pending_spaces;
+                if (!ids.empty())
+                    ++pending_spaces;
                 continue;
             }
             if (pending_spaces > static_cast<std::size_t>(capacity_))
                 throw std::invalid_argument("vits text exceeds the bundle token capacity");
-            for (std::size_t pending = 0; pending < pending_spaces; ++pending) emit(space);
+            for (std::size_t pending = 0; pending < pending_spaces; ++pending)
+                emit(space);
             pending_spaces = 0;
             emit(found->second);
         }

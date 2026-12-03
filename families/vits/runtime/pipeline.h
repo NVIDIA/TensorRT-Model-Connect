@@ -21,6 +21,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToSpeech {
     const char* task() const noexcept override { return internal::ITextToSpeech::kTask.data(); }
     std::vector<internal::TaskInstance> task_bindings() override;
     internal::AudioResult run(const internal::TextToSpeechRequest&, internal::ConfigView) override;
+
   private:
     std::unique_ptr<ITrtModule> conditioning_, synthesis_;
     Tokenizer tokenizer_;

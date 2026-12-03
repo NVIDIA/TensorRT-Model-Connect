@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/vits/runtime/pipeline.h"
+
 #include "families/vits/runtime/noise.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -15,10 +17,16 @@ const internal::ConfigField kFields[] = {
     {"seed", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{0}},
      "Nonnegative seed for the request-local CPU normal stream."},
 };
-Span<const internal::ConfigField> fields() { return {kFields, 1}; }
+Span<const internal::ConfigField> fields() {
+    return {kFields, 1};
+}
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
-    Tensor value; value.data = data; value.shape = std::move(shape); value.dtype = dtype; return value;
+    Tensor value;
+    value.data = data;
+    value.shape = std::move(shape);
+    value.dtype = dtype;
+    return value;
 }
 
 std::vector<float> output(const TensorMap& outputs, const std::string& name,
@@ -42,7 +50,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> conditioning, std::unique_ptr<ITr
     if (!conditioning_ || !conditioning_->ok() || !synthesis_ || !synthesis_->ok() ||
         config_.token_capacity < 3 || config_.flow_size <= 0 || config_.max_frames <= 0 ||
         config_.upsample_factor <= 0 || config_.sample_rate <= 0 ||
-        static_cast<std::int64_t>(config_.max_frames) * config_.upsample_factor > std::numeric_limits<std::int32_t>::max())
+        static_cast<std::int64_t>(config_.max_frames) * config_.upsample_factor >
+            std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument("vits invalid engine or synthesis geometry");
 }
 
@@ -50,14 +59,17 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextToSpeech>(*this, fields())};
 }
 
-internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request, internal::ConfigView supplied) {
+internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request,
+                                    internal::ConfigView supplied) {
     internal::validate_config(fields(), supplied);
     const auto seed = internal::config_get<std::int64_t>(supplied, fields(), "seed").value();
-    if (seed < 0) throw std::invalid_argument("vits seed must be nonnegative");
+    if (seed < 0)
+        throw std::invalid_argument("vits seed must be nonnegative");
     if (request.language && *request.language != "eng" && *request.language != "en")
         throw std::invalid_argument("vits selected checkpoint supports English speech");
     auto ids = tokenizer_.encode(request.text);
-    if (ids.empty()) throw std::invalid_argument("vits requires nonempty normalized text");
+    if (ids.empty())
+        throw std::invalid_argument("vits requires nonempty normalized text");
     const auto count = ids.size();
     const auto capacity = config_.token_capacity;
     Noise random(static_cast<std::uint64_t>(seed));
@@ -80,11 +92,14 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     const auto logs = output(encoded, "prior_logs", {1, width, capacity});
     std::int64_t frames = 0;
     for (std::size_t i = 0; i < count; ++i) {
-        if (durations[i] < 0 || durations[i] > config_.max_frames || std::floor(durations[i]) != durations[i])
-            throw std::invalid_argument("vits predicted duration exceeds the bundle frame capacity");
+        if (durations[i] < 0 || durations[i] > config_.max_frames ||
+            std::floor(durations[i]) != durations[i])
+            throw std::invalid_argument(
+                "vits predicted duration exceeds the bundle frame capacity");
         frames += static_cast<std::int64_t>(durations[i]);
         if (frames > config_.max_frames)
-            throw std::invalid_argument("vits predicted duration exceeds the bundle frame capacity");
+            throw std::invalid_argument(
+                "vits predicted duration exceeds the bundle frame capacity");
     }
     frames = std::max<std::int64_t>(frames, 1);
     std::vector<float> expanded_means(width * frames), expanded_logs(width * frames);
@@ -92,8 +107,10 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
         std::int64_t position = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto duration = static_cast<std::int64_t>(durations[i]);
-            std::fill_n(expanded_means.begin() + channel * frames + position, duration, means[channel * capacity + i]);
-            std::fill_n(expanded_logs.begin() + channel * frames + position, duration, logs[channel * capacity + i]);
+            std::fill_n(expanded_means.begin() + channel * frames + position, duration,
+                        means[channel * capacity + i]);
+            std::fill_n(expanded_logs.begin() + channel * frames + position, duration,
+                        logs[channel * capacity + i]);
             position += duration;
         }
     }
@@ -107,7 +124,8 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     });
     internal::AudioResult result;
     result.samples = output(decoded, "waveform", {1, 1, frames * config_.upsample_factor});
-    result.sample_rate = config_.sample_rate; result.channels = 1;
+    result.sample_rate = config_.sample_rate;
+    result.channels = 1;
     return result;
 }
 } // namespace trtmc::vits
