@@ -14,7 +14,7 @@ Tokenizer::Tokenizer(std::unordered_map<std::string, std::int32_t> vocab, std::i
     : vocab_(std::move(vocab)), capacity_(capacity) {
     const auto pad = vocab_.find("k");
     if (capacity_ < 3 || vocab_.size() != 38 || pad == vocab_.end() || pad->second != 0 ||
-        !vocab_.contains(" "))
+        vocab_.count(" ") == 0)
         throw std::invalid_argument("vits requires the English MMS character vocabulary");
     for (const auto& [piece, id] : vocab_)
         if (piece.empty() || id < 0 || id >= 38)
