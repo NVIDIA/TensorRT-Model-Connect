@@ -17,9 +17,14 @@ from families.longcat_image.tests.test_e2e import CASES, _require_selection
         ("text_processor/preprocessor_config.json", "resample", 2),
         ("tokenizer/tokenizer_config.json", "padding_side", "left"),
         ("tokenizer/tokenizer_config.json", "pad_token", "<|im_end|>"),
+        ("text_encoder/config.json", "rope_scaling", {
+            "type": "mrope", "mrope_section": [16, 24, 24], "rope_type": "linear", "factor": 2.0,
+        }),
+        ("text_encoder/config.json", "rope_parameters", {"rope_type": "linear", "factor": 2.0}),
+        ("text_encoder/config.json", "text_config", {"rope_theta": 250_000.0}),
     ],
 )
-def test_checkpoint_rejects_unsupported_preprocessing(tmp_path, monkeypatch, relative_path, field, value):
+def test_checkpoint_rejects_unsupported_input_settings(tmp_path, monkeypatch, relative_path, field, value):
     check_json = model._checked_json
     dest = tmp_path / relative_path
     dest.parent.mkdir(parents=True)

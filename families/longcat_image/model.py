@@ -23,7 +23,7 @@ def _same(actual, expected):
     if isinstance(expected, list):
         return len(actual) == len(expected) and all(_same(a, b) for a, b in zip(actual, expected, strict=True))
     if isinstance(expected, dict):
-        return all(k in actual and _same(actual[k], v) for k, v in expected.items())
+        return actual.keys() == expected.keys() and all(_same(actual[k], v) for k, v in expected.items())
     return actual == expected
 
 
@@ -68,11 +68,12 @@ def _validate_checkpoint(root):
         "rope_theta": 1_000_000.0, "use_sliding_window": False, "vocab_size": 152064,
         "image_token_id": 151655, "vision_start_token_id": 151652,
         "rope_scaling": {"type": "mrope", "mrope_section": [16, 24, 24]},
+        "rope_parameters": None, "text_config": None,
         "vision_config": {
             "depth": 32, "hidden_act": "silu", "hidden_size": 1280, "intermediate_size": 3420,
             "num_heads": 16, "in_chans": 3, "out_hidden_size": 3584, "patch_size": 14,
             "spatial_merge_size": 2, "spatial_patch_size": 14, "window_size": 112,
-            "fullatt_block_indexes": [7, 15, 23, 31], "temporal_patch_size": 2,
+            "fullatt_block_indexes": [7, 15, 23, 31], "temporal_patch_size": 2, "tokens_per_second": 2,
         },
     })
     _checked_json(root, "vae/config.json", {
