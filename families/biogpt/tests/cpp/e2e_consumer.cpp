@@ -5,6 +5,7 @@
 
 #include "families/biogpt/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -46,7 +47,7 @@ int main(int argc, char** argv) {
         bool rejected = false;
         try {
             task->generate("overflow", overflow);
-        } catch (const std::invalid_argument&) {
+        } catch (const trtmc::internal::ConfigError&) {
             rejected = true;
         }
         if (!rejected)

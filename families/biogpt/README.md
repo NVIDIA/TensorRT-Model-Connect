@@ -18,9 +18,11 @@ Unicode word BPE, special tokens, and Moses detokenization. The builder stores
 the upstream Sacremoses character tables, expressions, and abbreviation lists
 as bundle data. The runtime requires ICU and has no Python dependency.
 
-Install the family `requirements.txt` and `tests/requirements.txt`. Configure
-the native build with `TRTMC_BUILD_TESTS=ON` and use the pinned checkpoint from
-the local Hub cache or set `TRTMC_BIOGPT_MODEL_DIR` to its directory.
+Install the family `requirements.txt`, `tests/requirements.txt`, and the ICU
+development package with the `uc` and `i18n` components (`libicu-dev` on
+Ubuntu). Configure the native build with `TRTMC_BUILD_TESTS=ON` and use the
+pinned checkpoint from the local Hub cache or set `TRTMC_BIOGPT_MODEL_DIR` to
+its directory.
 
 ```bash
 cmake --build build --target trtmc trtmc_backend_trt trtmc_model_biogpt biogpt_e2e biogpt_tokenizer

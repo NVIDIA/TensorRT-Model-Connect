@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import json
+from unittest.mock import Mock
+
 import pytest
 
 from families.biogpt.model import load_weights, required_shapes, validate_config
@@ -41,3 +44,31 @@ def test_decoder_geometry_rejects_incompatible_heads_and_activation():
     config.update(num_attention_heads=4, hidden_act="relu")
     with pytest.raises(ValueError, match="GELU"):
         validate_config(config)
+
+
+@pytest.mark.parametrize("capacity", [1, 2, 33])
+def test_builder_validates_cache_bounds(tmp_path, monkeypatch, capacity):
+    from tensorrt_model_connect import BuildRequest
+    from transformers import BioGptConfig
+    from families.biogpt import model
+
+    config = BioGptConfig(max_position_embeddings=32).to_dict()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = Mock(return_value={})
+    compile_engine = Mock(return_value=b"decoder")
+    monkeypatch.setattr(model, "load_weights", weights)
+    monkeypatch.setattr(model, "compile_engine", compile_engine)
+    monkeypatch.setattr(model, "tokenizer_spec", lambda _: {})
+    request = BuildRequest(
+        tmp_path, tmp_path / "model.bundle", "biogpt", "text_generation", "fp32",
+        max_sequence_length=capacity,
+    )
+    writer = Mock()
+    if capacity == 2:
+        model.build(request, writer)
+        assert compile_engine.call_args.args[2] == 2
+        assert writer.add_json.call_args.args[1]["max_sequence_length"] == 2
+    else:
+        with pytest.raises(ValueError, match="cache capacity"):
+            model.build(request, writer)
+        weights.assert_not_called()

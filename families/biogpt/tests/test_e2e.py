@@ -118,6 +118,9 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
         " A\tB\n\nC / 42! 😀",
         "No. 12 vs. Nos. 4 and 5.",
         "<s>Hello</s><unk><pad>",
+        "<s><s><pad></s><unk>",
+        "Three...dots and text....here",
+        "Finish with many dots" + "." * 128,
         "1980's isn't ordinary.",
         "",
     ]
@@ -125,7 +128,8 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     path = tmp_path / "tokenizer-texts.json"
     path.write_text(json.dumps(texts, ensure_ascii=False))
     encoded = tmp_path / "initialized-tokenizer.json"
-    encoded.write_text(json.dumps(tokenizer_spec(model_dir)))
+    spec = tokenizer_spec(model_dir)
+    encoded.write_text(json.dumps(spec))
     result = subprocess.run(
         [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
         check=True,
@@ -143,6 +147,32 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
         for text in texts
     ]
     assert json.loads(result.stdout) == expected
+
+    # Use explicit word boundaries so the spacing isolates Moses's CJK predicate.
+    endpoint, _ = spec["cjk_ranges"][1]
+    boundary, first, second = map(chr, range(endpoint, endpoint + 3))
+    spec["vocab"] = {
+        "<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3,
+        boundary + "</w>": 4, first + "</w>": 5, second + "</w>": 6,
+    }
+    encoded.write_text(json.dumps(spec))
+    path.write_text(json.dumps([[4, 5], [5, 6]]))
+    result = subprocess.run(
+        [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
+        check=True, text=True, capture_output=True, timeout=60,
+    )
+    assert [item["text"] for item in json.loads(result.stdout)] == [
+        f"{boundary} {first}", first + second,
+    ]
+    malformed_ranges = list(spec["cjk_ranges"])
+    malformed_ranges[1] = [endpoint]
+    spec["cjk_ranges"] = malformed_ranges
+    encoded.write_text(json.dumps(spec))
+    result = subprocess.run(
+        [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
+        text=True, capture_output=True, timeout=60,
+    )
+    assert result.returncode == 1 and "CJK range requires two integer endpoints" in result.stderr
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):

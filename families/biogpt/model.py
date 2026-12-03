@@ -265,8 +265,8 @@ def build(request, writer):
     config = validate_config(json.loads((root / "config.json").read_text()))
     # Leave room for both prompt tokens and the public 128-token generation default.
     capacity = request.max_sequence_length if request.max_sequence_length is not None else 256
-    if not 1 <= capacity <= config["max_position_embeddings"]:
-        raise ValueError("biogpt cache capacity exceeds the checkpoint positions")
+    if not 2 <= capacity <= config["max_position_embeddings"]:
+        raise ValueError("biogpt cache capacity requires 2 to max_position_embeddings positions")
     weights = load_weights(root, config)
     plan = compile_engine(config, weights, capacity, request.verbose)
     writer.set_header(family="biogpt", task=request.task, backend=request.backend)

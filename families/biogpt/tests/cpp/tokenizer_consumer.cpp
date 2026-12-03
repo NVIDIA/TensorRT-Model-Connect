@@ -22,7 +22,8 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(texts);
         nlohmann::json output = nlohmann::json::array();
         for (const auto& text : requests) {
-            const auto ids = tokenizer->encode(text.get<std::string>());
+            const auto ids = text.is_array() ? text.get<std::vector<int32_t>>()
+                                             : tokenizer->encode(text.get<std::string>());
             output.push_back({{"ids", ids}, {"text", tokenizer->decode(ids)}});
         }
         std::cout << output.dump() << '\n';

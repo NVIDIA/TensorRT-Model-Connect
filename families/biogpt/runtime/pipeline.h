@@ -34,6 +34,7 @@ class Pipeline final : public ITextGeneration {
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;
+    bool stream_failed_{};
 };
 
 } // namespace trtmc::biogpt

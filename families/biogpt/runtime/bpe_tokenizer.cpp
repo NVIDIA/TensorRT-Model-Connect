@@ -5,6 +5,7 @@
 #include "families/biogpt/runtime/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -80,6 +81,67 @@ void replace_literal(std::string& value, const std::string& from, const std::str
     }
 }
 
+constexpr std::string_view kDot = "DOT";
+constexpr std::string_view kDotMulti = "DOTMULTI";
+
+std::string replace_multidots(const std::string& text) {
+    std::string result;
+    // The first Moses substitution consumes the character immediately after a final dot.
+    auto consumed = std::string::npos;
+    for (std::size_t i = 0; i < text.size();) {
+        // A literal DOTMULTI followed by one dot is also interpreted by Moses.
+        const auto after_marker = i + kDotMulti.size();
+        if (after_marker < text.size() && text[after_marker] == '.' &&
+            (after_marker + 1 == text.size() || text[after_marker + 1] != '.') &&
+            text.compare(i, kDotMulti.size(), kDotMulti) == 0) {
+            result += "DOTDOTMULTI";
+            const auto start = i;
+            i = after_marker + 1;
+            if (start != consumed && i < text.size()) {
+                result += ' ';
+                consumed = i;
+            }
+            continue;
+        }
+        if (text[i] != '.' || i + 1 == text.size() || text[i + 1] != '.') {
+            result += text[i++];
+            continue;
+        }
+        result += ' ';
+        const auto start = i++;
+        do {
+            result += kDot;
+            ++i;
+        } while (i < text.size() && text[i] == '.');
+        result += kDotMulti;
+        if (i < text.size()) {
+            result += ' ';
+            if (i - start == 2)
+                consumed = i;
+        }
+    }
+    return result;
+}
+
+std::string restore_multidots(const std::string& text) {
+    constexpr std::string_view suffix = "MULTI";
+    std::string result;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto begin = i;
+        while (text.compare(i, kDot.size(), kDot) == 0)
+            i += kDot.size();
+        if (i == begin) {
+            result += text[i++];
+        } else if (text.compare(i, suffix.size(), suffix) == 0) {
+            result.append((i - begin) / kDot.size(), '.');
+            i += suffix.size();
+        } else {
+            result.append(text, begin, i - begin);
+        }
+    }
+    return result;
+}
+
 class Rule {
   public:
     Rule(const std::string& expression, const std::string& replacement) {
@@ -129,6 +191,8 @@ class Rule {
         UErrorCode status = U_ZERO_ERROR;
         const auto text = unicode(input);
         std::unique_ptr<icu::RegexMatcher> matcher(pattern_->matcher(text, status));
+        if (U_FAILURE(status) || !matcher)
+            throw std::runtime_error("biogpt Moses replacement failed");
         const auto result = matcher->replaceAll(replacement_, status);
         if (U_FAILURE(status))
             throw std::runtime_error("biogpt Moses replacement failed");
@@ -138,6 +202,8 @@ class Rule {
         UErrorCode status = U_ZERO_ERROR;
         const auto text = unicode(input);
         std::unique_ptr<icu::RegexMatcher> matcher(pattern_->matcher(text, status));
+        if (U_FAILURE(status) || !matcher)
+            throw std::runtime_error("biogpt Moses match failed");
         const bool result = matcher->find(status);
         if (U_FAILURE(status))
             throw std::runtime_error("biogpt Moses match failed");
@@ -181,33 +247,50 @@ class Tokenizer final : public ITokenizer {
             prefixes_.insert(prefix.get<std::string>());
         for (const auto& prefix : spec.at("numeric_prefixes"))
             numeric_.insert(prefix.get<std::string>());
-        cjk_ = spec.at("cjk_ranges").get<decltype(cjk_)>();
+        const auto& ranges = spec.at("cjk_ranges");
+        if (!ranges.is_array())
+            throw std::invalid_argument("biogpt invalid CJK ranges");
+        for (const auto& range : ranges) {
+            if (!range.is_array() || range.size() != 2 || !range[0].is_number_integer() ||
+                !range[1].is_number_integer())
+                throw std::invalid_argument("biogpt CJK range requires two integer endpoints");
+            const auto first = range[0].get<std::uint64_t>();
+            const auto last = range[1].get<std::uint64_t>();
+            if (first >= last || last > 0x10ffff ||
+                (!cjk_.empty() && first < static_cast<std::uint64_t>(cjk_.back()[1])))
+                throw std::invalid_argument("biogpt CJK ranges must be ordered Unicode intervals");
+            cjk_.push_back({static_cast<UChar32>(first), static_cast<UChar32>(last)});
+        }
     }
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> ids;
         if (add_special_)
             ids.push_back(vocab_.at("</s>"));
-        std::size_t cursor = 0;
-        while (cursor < text.size()) {
-            auto at = std::string::npos;
-            std::string special;
-            for (const auto* piece : {"<s>", "<pad>", "</s>", "<unk>"}) {
-                const auto found = text.find(piece, cursor);
-                if (found < at) {
-                    at = found;
-                    special = piece;
-                }
-            }
-            const auto end = at == std::string::npos ? text.size() : at;
-            for (const auto& word : moses(text.substr(cursor, end - cursor)))
+        auto encode_span = [&](std::size_t start, std::size_t end) {
+            if (start == end)
+                return;
+            for (const auto& word : moses(text.substr(start, end - start)))
                 for (const auto& piece : bpe(word))
                     ids.push_back(id_for_token(piece));
-            if (at == std::string::npos)
-                break;
-            ids.push_back(vocab_.at(special));
-            cursor = at + special.size();
+        };
+        std::size_t start = 0;
+        for (auto pos = text.find('<'); pos != std::string::npos; pos = text.find('<', pos)) {
+            const std::string_view tail(text.data() + pos, text.size() - pos);
+            const auto special = std::find_if(kSpecialTokens.begin(), kSpecialTokens.end(),
+                                              [&](const std::string_view token) {
+                                                  return tail.substr(0, token.size()) == token;
+                                              });
+            if (special == kSpecialTokens.end()) {
+                ++pos;
+                continue;
+            }
+            encode_span(start, pos);
+            ids.push_back(vocab_.at(std::string(*special)));
+            pos += special->size();
+            start = pos;
         }
+        encode_span(start, text.size());
         return ids;
     }
 
@@ -286,9 +369,15 @@ class Tokenizer final : public ITokenizer {
     }
 
   private:
+    static constexpr std::array<std::string_view, 4> kSpecialTokens{"<s>", "<pad>", "</s>",
+                                                                    "<unk>"};
+
     bool is_cjk(UChar32 c) const {
-        return std::any_of(cjk_.begin(), cjk_.end(),
-                           [c](const auto& range) { return c >= range[0] && c <= range[1]; });
+        for (const auto& [start, end] : cjk_) {
+            if (c < end)
+                return c > start;
+        }
+        return false;
     }
     std::vector<std::string> moses(std::string text) const {
         auto apply = [&](const char* name) { text = rules_.at(name).apply(text); };
@@ -297,11 +386,7 @@ class Tokenizer final : public ITokenizer {
         text = join(split(text));
         apply("PAD_NOT_ISALNUM");
         apply("AGGRESSIVE_HYPHEN_SPLIT");
-        text = Rule("\\.([.]+)", " DOTMULTI\\1").apply(text);
-        while (text.find("DOTMULTI.") != std::string::npos) {
-            text = Rule("DOTMULTI\\.([^\\.])", "DOTDOTMULTI \\1").apply(text);
-            replace_literal(text, "DOTMULTI.", "DOTDOTMULTI");
-        }
+        text = replace_multidots(text);
         apply("COMMA_SEPARATE_1");
         apply("COMMA_SEPARATE_2");
         apply("COMMA_SEPARATE_3");
@@ -327,9 +412,7 @@ class Tokenizer final : public ITokenizer {
         }
         text = join(split(join(words)));
         apply("TRAILING_DOT_APOSTROPHE");
-        while (text.find("DOTDOTMULTI") != std::string::npos)
-            replace_literal(text, "DOTDOTMULTI", "DOTMULTI.");
-        replace_literal(text, "DOTMULTI", ".");
+        text = restore_multidots(text);
         for (const auto& rule : escape_)
             text = rule.apply(text);
         return split(text);
@@ -377,7 +460,7 @@ class Tokenizer final : public ITokenizer {
     std::vector<Rule> apostrophes_, escape_, unescape_;
     std::unordered_set<UChar32> alpha_, lower_, detok_alpha_;
     std::unordered_set<std::string> prefixes_, numeric_;
-    std::vector<std::vector<int32_t>> cjk_;
+    std::vector<std::array<UChar32, 2>> cjk_;
     Rule currency_, punct_, quote_;
 };
 } // namespace
