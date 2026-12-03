@@ -336,6 +336,13 @@ MiniMaxH3DenoiserConfig load_denoiser_config(const nlohmann::json& config) {
     MiniMaxH3DenoiserConfig result;
     result.sampler = parse_minimax_h3_sampler(config.value("sampler", std::string("distilled")));
     result.first_block_cache = config.value("first_block_cache", true);
+    if (config.contains("denoiser_residual_layout")) {
+        if (config.at("denoiser_residual_layout") != "fp32_v1" ||
+            config.value("engine_backend", std::string{}) != "trt" ||
+            result.sampler != MiniMaxH3Sampler::kTurboEuler)
+            throw std::invalid_argument("Unsupported MiniMax-H3 denoiser residual layout");
+        result.fp32_residual = true;
+    }
     result.text_encoder_sections =
         load_plan_sections(config, "text_encoder_sections", "text_encoder_plan");
     result.adaln_precompute_sections =

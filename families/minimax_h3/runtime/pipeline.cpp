@@ -887,9 +887,9 @@ bool device_tensors_ready(std::initializer_list<const DeviceTensor*> tensors) {
 }
 
 bool cache_tensors_fit(std::initializer_list<const DeviceTensor*> tensors,
-                       std::size_t required_bytes) {
+                       std::size_t required_bytes, DType dtype = DType::kBFloat16) {
     for (const auto* tensor : tensors) {
-        if (tensor == nullptr || !tensor->ok() || tensor->dtype() != DType::kBFloat16 ||
+        if (tensor == nullptr || !tensor->ok() || tensor->dtype() != dtype ||
             tensor->nbytes() < required_bytes)
             return false;
     }
@@ -1396,7 +1396,8 @@ struct MiniMaxH3Pipeline::ResidentState {
 
     void release_denoiser_stage(bool preserve_video_rows);
     void release_vae_stage();
-    bool denoiser_is_resident(int32_t profile_index, std::size_t cache_bytes) const;
+    bool denoiser_is_resident(int32_t profile_index, std::size_t cache_bytes,
+                              DType residual_dtype) const;
     void load_first_block_cache_denoiser(const MiniMaxH3ModuleLoader& loader, cudaStream_t stream,
                                          const MiniMaxH3Geometry& geometry, int32_t profile_index,
                                          const MiniMaxH3DenoiserConfig& config);
@@ -1565,13 +1566,15 @@ void MiniMaxH3Pipeline::ResidentState::load_modulations(const MiniMaxH3Schedule&
 }
 
 bool MiniMaxH3Pipeline::ResidentState::denoiser_is_resident(int32_t profile_index,
-                                                            std::size_t cache_bytes) const {
+                                                            std::size_t cache_bytes,
+                                                            DType residual_dtype) const {
     return denoiser_profile_index == profile_index && denoiser_head != nullptr &&
            denoiser_tail != nullptr && denoiser_finish != nullptr &&
            cache_tensors_fit({head_hidden.get(), head_residual.get(), previous_head_residual.get(),
                               tail_residual.get()},
-                             cache_bytes) &&
-           (!denoiser_tail_second || cache_tensors_fit({tail_intermediate.get()}, cache_bytes)) &&
+                             cache_bytes, residual_dtype) &&
+           (!denoiser_tail_second ||
+            cache_tensors_fit({tail_intermediate.get()}, cache_bytes, residual_dtype)) &&
            device_tensors_ready(
                {video_rows.get(), audio_rows.get(), video_velocity.get(), audio_velocity.get()});
 }
@@ -1579,9 +1582,11 @@ bool MiniMaxH3Pipeline::ResidentState::denoiser_is_resident(int32_t profile_inde
 void MiniMaxH3Pipeline::ResidentState::load_first_block_cache_denoiser(
     const MiniMaxH3ModuleLoader& loader, cudaStream_t stream, const MiniMaxH3Geometry& geometry,
     int32_t profile_index, const MiniMaxH3DenoiserConfig& config) {
+    const auto residual_dtype = config.fp32_residual ? DType::kFloat32 : DType::kBFloat16;
     const auto profile_count = config.optimization_profile_count;
     const bool split_tail = config.denoiser_tail_sections.size() == 2;
-    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry);
+    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry) /
+                                    sizeof(uint16_t) * dtype_size(residual_dtype);
     const int64_t sequence_rows =
         static_cast<int64_t>(text_rows) + geometry.audio_rows + geometry.video_rows;
     const int64_t profile_sequence_rows = max_packed_rows(geometry);
@@ -1590,17 +1595,17 @@ void MiniMaxH3Pipeline::ResidentState::load_first_block_cache_denoiser(
     std::cerr << "[minimax-h3] denoiser optimization_profile=" << profile_index << '/'
               << profile_count << " packed_rows=" << profile_sequence_rows << '\n';
 
-    DeviceTensor new_head_hidden({sequence_rows, kHidden}, DType::kBFloat16, stream);
-    DeviceTensor new_head_residual({sequence_rows, kHidden}, DType::kBFloat16, stream);
-    DeviceTensor new_previous_head_residual({sequence_rows, kHidden}, DType::kBFloat16, stream);
-    DeviceTensor new_tail_residual({sequence_rows, kHidden}, DType::kBFloat16, stream);
+    DeviceTensor new_head_hidden({sequence_rows, kHidden}, residual_dtype, stream);
+    DeviceTensor new_head_residual({sequence_rows, kHidden}, residual_dtype, stream);
+    DeviceTensor new_previous_head_residual({sequence_rows, kHidden}, residual_dtype, stream);
+    DeviceTensor new_tail_residual({sequence_rows, kHidden}, residual_dtype, stream);
     DeviceTensor new_video_rows({profile_video_rows, kPatchDim}, DType::kFloat32, stream);
     DeviceTensor new_audio_rows({profile_audio_rows, kAudioChannels}, DType::kFloat32, stream);
     DeviceTensor new_video_velocity({profile_video_rows, kPatchDim}, DType::kFloat32, stream);
     DeviceTensor new_audio_velocity({profile_audio_rows, kAudioChannels}, DType::kFloat32, stream);
     if (!cache_tensors_fit(
             {&new_head_hidden, &new_head_residual, &new_previous_head_residual, &new_tail_residual},
-            cache_bytes) ||
+            cache_bytes, residual_dtype) ||
         !device_tensors_ready(
             {&new_video_rows, &new_audio_rows, &new_video_velocity, &new_audio_velocity}))
         throw std::runtime_error("MiniMax-H3 failed to allocate FirstBlockCache buffers");
@@ -1613,8 +1618,8 @@ void MiniMaxH3Pipeline::ResidentState::load_first_block_cache_denoiser(
     std::unique_ptr<DeviceTensor> resident_intermediate;
     if (split_tail) {
         resident_intermediate = std::make_unique<DeviceTensor>(
-            std::vector<int64_t>{sequence_rows, kHidden}, DType::kBFloat16, stream);
-        if (!cache_tensors_fit({resident_intermediate.get()}, cache_bytes))
+            std::vector<int64_t>{sequence_rows, kHidden}, residual_dtype, stream);
+        if (!cache_tensors_fit({resident_intermediate.get()}, cache_bytes, residual_dtype))
             throw std::runtime_error("MiniMax-H3 failed to allocate the split-tail intermediate");
     }
     auto resident_video_rows = std::make_unique<DeviceTensor>(std::move(new_video_rows));
@@ -1647,16 +1652,16 @@ void MiniMaxH3Pipeline::ResidentState::load_first_block_cache_denoiser(
     finish->set_timing_label("denoiser_finish_plan");
 
     bind_external_dynamic_output_checked(*head, "head_hidden", resident_head_hidden->data(),
-                                         DType::kBFloat16, {profile_sequence_rows, kHidden});
+                                         residual_dtype, {profile_sequence_rows, kHidden});
     bind_external_dynamic_output_checked(*head, "head_residual", resident_head_residual->data(),
-                                         DType::kBFloat16, {profile_sequence_rows, kHidden});
+                                         residual_dtype, {profile_sequence_rows, kHidden});
     bind_external_dynamic_output_checked(*tail, "tail_residual",
                                          split_tail ? resident_intermediate->data()
                                                     : resident_tail_residual->data(),
-                                         DType::kBFloat16, {profile_sequence_rows, kHidden});
+                                         residual_dtype, {profile_sequence_rows, kHidden});
     if (second_tail)
         bind_external_dynamic_output_checked(*second_tail, "tail_residual",
-                                             resident_tail_residual->data(), DType::kBFloat16,
+                                             resident_tail_residual->data(), residual_dtype,
                                              {profile_sequence_rows, kHidden});
     bind_external_dynamic_output_checked(*finish, "video_velocity", resident_video_velocity->data(),
                                          DType::kFloat32, {profile_video_rows, kPatchDim});
@@ -1683,7 +1688,8 @@ void MiniMaxH3Pipeline::ResidentState::load_first_block_cache_denoiser(
               << " requested_cache_bytes=" << cache_bytes * 4U
               << " tail_intermediate_bytes=" << (split_tail ? cache_bytes : 0U)
               << " profile_max_cache_bytes="
-              << static_cast<std::size_t>(profile_sequence_rows) * kHidden * sizeof(uint16_t) * 4U
+              << static_cast<std::size_t>(profile_sequence_rows) * kHidden *
+                     dtype_size(residual_dtype) * 4U
               << '\n';
 }
 
@@ -1691,12 +1697,15 @@ void MiniMaxH3Pipeline::ResidentState::bind_first_block_cache_shapes(
     const MiniMaxH3Geometry& geometry) {
     if (!denoiser_head || !denoiser_tail || !denoiser_finish)
         throw std::logic_error("MiniMax-H3 split denoiser is not loaded");
-    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry);
+    const auto residual_dtype = head_hidden->dtype();
+    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry) /
+                                    sizeof(uint16_t) * dtype_size(residual_dtype);
     if (!cache_tensors_fit({head_hidden.get(), head_residual.get(), previous_head_residual.get(),
                             tail_residual.get()},
-                           cache_bytes))
+                           cache_bytes, residual_dtype))
         throw std::logic_error("MiniMax-H3 cache buffers are smaller than the current request");
-    if (denoiser_tail_second && !cache_tensors_fit({tail_intermediate.get()}, cache_bytes))
+    if (denoiser_tail_second &&
+        !cache_tensors_fit({tail_intermediate.get()}, cache_bytes, residual_dtype))
         throw std::logic_error("MiniMax-H3 split-tail intermediate is smaller than this request");
     const int64_t sequence_rows =
         static_cast<int64_t>(text_rows) + geometry.audio_rows + geometry.video_rows;
@@ -1705,7 +1714,7 @@ void MiniMaxH3Pipeline::ResidentState::bind_first_block_cache_shapes(
     const int64_t profile_video_rows = max_video_rows(geometry);
     const int64_t profile_audio_rows = max_audio_rows(geometry);
     bind_external_dynamic_input_checked(*denoiser_head, "previous_head_residual",
-                                        previous_head_residual->data(), DType::kBFloat16,
+                                        previous_head_residual->data(), residual_dtype,
                                         {sequence_rows, kHidden}, {profile_sequence_rows, kHidden},
                                         denoiser_profile_index, profile_count);
     bind_external_dynamic_input_checked(*denoiser_head, "video_hidden_states", video_rows->data(),
@@ -1717,20 +1726,20 @@ void MiniMaxH3Pipeline::ResidentState::bind_first_block_cache_shapes(
                                         {profile_audio_rows, kAudioChannels},
                                         denoiser_profile_index, profile_count);
     bind_external_dynamic_input_checked(*denoiser_tail, "head_hidden", head_hidden->data(),
-                                        DType::kBFloat16, {sequence_rows, kHidden},
+                                        residual_dtype, {sequence_rows, kHidden},
                                         {profile_sequence_rows, kHidden}, denoiser_profile_index,
                                         profile_count);
     if (denoiser_tail_second)
         bind_external_dynamic_input_checked(
-            *denoiser_tail_second, "head_hidden", tail_intermediate->data(), DType::kBFloat16,
+            *denoiser_tail_second, "head_hidden", tail_intermediate->data(), residual_dtype,
             {sequence_rows, kHidden}, {profile_sequence_rows, kHidden}, denoiser_profile_index,
             profile_count);
     bind_external_dynamic_input_checked(*denoiser_finish, "head_hidden", head_hidden->data(),
-                                        DType::kBFloat16, {sequence_rows, kHidden},
+                                        residual_dtype, {sequence_rows, kHidden},
                                         {profile_sequence_rows, kHidden}, denoiser_profile_index,
                                         profile_count);
     bind_external_dynamic_input_checked(*denoiser_finish, "tail_residual", tail_residual->data(),
-                                        DType::kBFloat16, {sequence_rows, kHidden},
+                                        residual_dtype, {sequence_rows, kHidden},
                                         {profile_sequence_rows, kHidden}, denoiser_profile_index,
                                         profile_count);
     bind_external_dynamic_input_checked(*denoiser_finish, "video_hidden_states", video_rows->data(),
@@ -1753,10 +1762,13 @@ bool MiniMaxH3Pipeline::ResidentState::prepare_denoiser(const MiniMaxH3ModuleLoa
     release_vae_stage();
     const int32_t profile_index = select_minimax_h3_denoiser_profile(
         config.optimization_profile_count, text_rows, geometry, config.optimization_profile_layout);
+    const auto residual_dtype = config.fp32_residual ? DType::kFloat32 : DType::kBFloat16;
     const bool same_shape = denoiser_geometry.video_rows == geometry.video_rows &&
                             denoiser_geometry.audio_rows == geometry.audio_rows;
-    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry);
-    const bool resident_hit = same_shape && denoiser_is_resident(profile_index, cache_bytes);
+    const std::size_t cache_bytes = minimax_h3_cache_tensor_bytes(text_rows, geometry) /
+                                    sizeof(uint16_t) * dtype_size(residual_dtype);
+    const bool resident_hit =
+        same_shape && denoiser_is_resident(profile_index, cache_bytes, residual_dtype);
     if (!resident_hit)
         release_denoiser_stage(/*preserve_video_rows=*/false);
     if (resident_hit) {
@@ -1796,7 +1808,7 @@ DenoiserStats MiniMaxH3Pipeline::ResidentState::run_denoiser(
         denoiser_tail_second->reset_execution_context();
     finish.reset_execution_context();
     const std::size_t sequence_bytes =
-        static_cast<std::size_t>(sequence_rows) * kHidden * sizeof(uint16_t);
+        static_cast<std::size_t>(sequence_rows) * kHidden * dtype_size(head_hidden->dtype());
     const std::size_t video_bytes = video_rows_host.size() * sizeof(float);
     const std::size_t audio_bytes = audio_rows_host.size() * sizeof(float);
     if (cudaMemsetAsync(previous_head_residual->data(), 0, sequence_bytes, stream) != cudaSuccess)

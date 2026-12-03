@@ -135,9 +135,13 @@ def _profile():
     return replace(SOL_ENGINE_1344X768_124_TO_345F, first_block_cache=True)
 
 
-def _selected_profile(turbo: bool):
+def _selected_profile(turbo: bool, backend: str = "trt_rtx"):
     # Split graph ABI is retained even when Turbo executes every tail.
-    return replace(TURBO_124_TO_362F, first_block_cache=True) if turbo else _profile()
+    return (
+        replace(TURBO_124_TO_362F, first_block_cache=True, fp32_residual=backend == "trt")
+        if turbo
+        else _profile()
+    )
 
 
 def _component_workspace_bytes(component: str, *, ref2va: bool) -> int:
@@ -429,7 +433,7 @@ def _runtime_config(
     runtime_defaults: dict[str, int | float] | None = None,
 ) -> dict[str, object]:
     turbo = turbo_identity is not None
-    profile = _selected_profile(turbo)
+    profile = _selected_profile(turbo, backend)
     rates = audio_vae_config.get("decoder_rates")
     latent_mean = audio_vae_config.get("latents_mean")
     latent_std = audio_vae_config.get("latents_std")
@@ -484,6 +488,7 @@ def _runtime_config(
         "checkpoint_revision": (auxiliary_checkpoint or {}).get("revision"),
         "precision": "bf16",
         "engine_backend": backend,
+        **({"denoiser_residual_layout": "fp32_v1"} if profile.fp32_residual else {}),
         "trt_version": trt_version,
         "trt_abi": trt_abi,
         **extra,
@@ -800,10 +805,10 @@ def build_staged_bundle(
         "trt_version": version,
         "trt_abi": abi,
         "builder_source": _builder_source_identity(),
-        "profile": asdict(_selected_profile(turbo)),
+        "profile": asdict(_selected_profile(turbo, backend)),
         # The enclosing public profile alone does not identify the ordered
         # optimization profiles serialized into the three denoiser plans.
-        "denoiser_profiles": [asdict(_selected_profile(turbo))],
+        "denoiser_profiles": [asdict(_selected_profile(turbo, backend))],
         "workspace_limits": _workspace_limits(
             components,
             ref2va=transformer_ref_identity is not None or turbo_ref_identity is not None,
@@ -1122,7 +1127,7 @@ def _build_component(
             return load_selected_quantized_text_weights(quantized_text_encoder_path, keys)
         return numpy_state(load_selected_component_state_dict(model / "text_encoder", keys))
 
-    profile = _selected_profile(turbo)
+    profile = _selected_profile(turbo, backend)
 
     dense_default_workspace_components = {
         component_name

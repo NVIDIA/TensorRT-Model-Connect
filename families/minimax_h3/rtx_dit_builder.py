@@ -199,9 +199,12 @@ def _slice_modulation(network, selected, index: int, width: int):
 def _per_head_norm(network, tensor, weight, profile: MiniMaxH3Config, rows: int):
     reshape = network.add_shuffle(tensor)
     reshape.reshape_dims = (-1, profile.num_heads, profile.head_dim)
-    normalized = op.rms_norm(
-        network, reshape.get_output(0), weight, profile.head_dim, profile.norm_eps
-    )
+    value = reshape.get_output(0)
+    # The Turbo author's CUDA autocast RMSNorm returns FP32. Keep that result
+    # through rotate-half, then round Q/K to the SDPA input dtype.
+    if profile.fp32_residual:
+        value = op.cast(network, value, trt.float32)
+    normalized = op.rms_norm(network, value, weight, profile.head_dim, profile.norm_eps)
     flatten = network.add_shuffle(normalized)
     flatten.reshape_dims = (rows, profile.attention_size)
     return flatten.get_output(0)
@@ -292,8 +295,8 @@ def _attention_block(
         )
         attended = op.native_attention(
             network,
-            q,
-            k,
+            op.cast(network, q, v.dtype) if profile.fp32_residual else q,
+            op.cast(network, k, v.dtype) if profile.fp32_residual else k,
             v,
             heads=profile.num_heads,
             head_dim=profile.head_dim,
@@ -302,8 +305,8 @@ def _attention_block(
     else:
         attended = _native_attention(
             network,
-            q,
-            k,
+            op.cast(network, q, v.dtype) if profile.fp32_residual else q,
+            op.cast(network, k, v.dtype) if profile.fp32_residual else k,
             v,
             rows=rows,
             profile=profile,
@@ -361,7 +364,7 @@ def _refine_text(
         hidden = network.add_elementwise(hidden, update, trt.ElementWiseOperation.SUM).get_output(0)
     return op.rms_norm(
         network,
-        hidden,
+        op.cast(network, hidden, trt.float32) if profile.fp32_residual else hidden,
         weights["token_refiner.final_norm.weight"],
         profile.hidden_size,
         profile.norm_eps,
@@ -395,6 +398,11 @@ def _packed_hidden(
         network, video, weights["proj_in.weight"], weights["proj_in.bias"], bf16=False
     )
     video_hidden = op.cast(network, video_hidden, trt.bfloat16)
+    # The author concatenates BF16 media projections with the token refiner's
+    # FP32 RMSNorm result. This promotes the joint residual stream to FP32.
+    if profile.fp32_residual:
+        audio_hidden = op.cast(network, audio_hidden, trt.float32)
+        video_hidden = op.cast(network, video_hidden, trt.float32)
     packed = network.add_concatenation((text_hidden, audio_hidden, video_hidden))
     packed.axis = 0
     return packed.get_output(0)
@@ -440,7 +448,9 @@ def _transformer_block(
         sin=sin,
         consume_weights=consume_weights,
     )
-    hidden = op.gated_residual(network, hidden, update, gate_msa)
+    hidden = op.gated_residual(
+        network, hidden, update, gate_msa, fp32_residual=profile.fp32_residual
+    )
 
     normalized = op.rms_norm(
         network,
@@ -457,7 +467,7 @@ def _transformer_block(
         weights[f"{prefix}.ff.net.2.weight"],
         profile.ffn_dim,
     )
-    return op.gated_residual(network, hidden, update, gate_mlp)
+    return op.gated_residual(network, hidden, update, gate_mlp, fp32_residual=profile.fp32_residual)
 
 
 def _final_hidden(network, hidden, timestep_indices, final_modulation, weights, profile):
@@ -467,7 +477,20 @@ def _final_hidden(network, hidden, timestep_indices, final_modulation, weights, 
     hidden = op.rms_norm(
         network, hidden, weights["norm_out.norm.weight"], profile.hidden_size, profile.norm_eps
     )
-    hidden = op.modulate(network, hidden, final_shift, final_scale)
+    if profile.fp32_residual:
+        # The author adds one to the final BF16 scale before the FP32 multiply.
+        one = op.cast(
+            network, op.constant(network, np.ones((1, 1), dtype=np.float32)), trt.bfloat16
+        )
+        gain = network.add_elementwise(final_scale, one, trt.ElementWiseOperation.SUM).get_output(0)
+        hidden = network.add_elementwise(
+            hidden, op.cast(network, gain, trt.float32), trt.ElementWiseOperation.PROD
+        ).get_output(0)
+        hidden = network.add_elementwise(
+            hidden, op.cast(network, final_shift, trt.float32), trt.ElementWiseOperation.SUM
+        ).get_output(0)
+    else:
+        hidden = op.modulate(network, hidden, final_shift, final_scale)
     return op.cast(network, hidden, trt.float32)
 
 
@@ -652,7 +675,9 @@ def build_dit_head_engine(
         (profile.adaln_table_rows, 6, profile.hidden_size),
     )
     previous_head_residual = network.add_input(
-        "previous_head_residual", trt.bfloat16, (-1, profile.hidden_size)
+        "previous_head_residual",
+        trt.float32 if profile.fp32_residual else trt.bfloat16,
+        (-1, profile.hidden_size),
     )
     _add_first_block_cache_profiles(
         builder,
@@ -769,7 +794,11 @@ def build_dit_tail_engine(
     logger, builder, network, config = _native_builder(
         verbose, workspace_bytes, weight_streaming=weight_streaming
     )
-    head_hidden = network.add_input("head_hidden", trt.bfloat16, (-1, profile.hidden_size))
+    head_hidden = network.add_input(
+        "head_hidden",
+        trt.float32 if profile.fp32_residual else trt.bfloat16,
+        (-1, profile.hidden_size),
+    )
     positions = network.add_input("position_ids", trt.float32, (-1, 3))
     adaln_indices = network.add_input("adaln_indices", trt.int32, (-1,))
     _add_first_block_cache_profiles(
@@ -852,8 +881,16 @@ def build_dit_finish_engine(
     logger, builder, network, config = _native_builder(
         verbose, workspace_bytes, weight_streaming=weight_streaming
     )
-    head_hidden = network.add_input("head_hidden", trt.bfloat16, (-1, profile.hidden_size))
-    tail_residual = network.add_input("tail_residual", trt.bfloat16, (-1, profile.hidden_size))
+    head_hidden = network.add_input(
+        "head_hidden",
+        trt.float32 if profile.fp32_residual else trt.bfloat16,
+        (-1, profile.hidden_size),
+    )
+    tail_residual = network.add_input(
+        "tail_residual",
+        trt.float32 if profile.fp32_residual else trt.bfloat16,
+        (-1, profile.hidden_size),
+    )
     timestep_indices = network.add_input("timestep_indices", trt.int32, (-1,))
     video = network.add_input("video_hidden_states", trt.float32, (-1, profile.video_patch_dim))
     audio = network.add_input("audio_hidden_states", trt.float32, (-1, profile.audio_in_channels))

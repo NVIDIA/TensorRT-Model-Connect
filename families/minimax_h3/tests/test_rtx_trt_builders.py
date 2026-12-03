@@ -308,7 +308,8 @@ def test_split_builders_require_explicit_first_block_cache_profile() -> None:
 
 
 @pytest.mark.gpu
-def test_tiny_native_h3_graphs_serialize() -> None:
+@pytest.mark.parametrize("fp32_residual", (False, True))
+def test_tiny_native_h3_graphs_serialize(fp32_residual) -> None:
     profile = MiniMaxH3Config(
         hidden_size=8,
         num_layers=1,
@@ -342,7 +343,13 @@ def test_tiny_native_h3_graphs_serialize() -> None:
     weights = _weights(profile)
     assert build_adaln_precompute_engine(weights, profile, workspace_bytes=1 << 30)
 
-    split_profile = replace(profile, num_layers=2, first_block_cache=True)
+    split_profile = replace(
+        profile,
+        num_layers=2,
+        first_block_cache=True,
+        turbo=fp32_residual,
+        fp32_residual=fp32_residual,
+    )
     split_weights = _weights(split_profile)
     head_plan = build_dit_head_engine(split_weights, split_profile, workspace_bytes=1 << 30)
     tail_plan = build_dit_tail_engine(split_weights, split_profile, workspace_bytes=1 << 30)
@@ -365,6 +372,12 @@ def test_tiny_native_h3_graphs_serialize() -> None:
             if engine.get_tensor_mode(engine.get_tensor_name(index)) == trt.TensorIOMode.OUTPUT
         }
         assert outputs == expected_outputs
+        # The split plans must agree on the physical buffers owned by the C++ pipeline.
+        for name in ("previous_head_residual", "head_hidden", "head_residual", "tail_residual"):
+            if name in {engine.get_tensor_name(i) for i in range(engine.num_io_tensors)}:
+                assert engine.get_tensor_dtype(name) == (
+                    trt.float32 if fp32_residual else trt.bfloat16
+                )
 
 
 @pytest.mark.gpu

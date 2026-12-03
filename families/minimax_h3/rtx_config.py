@@ -136,6 +136,7 @@ class MiniMaxH3Config:
     context_parallel_size: int = 1
     first_block_cache: bool = True
     turbo: bool = False
+    fp32_residual: bool = False
 
     @property
     def sequence_length(self) -> int:

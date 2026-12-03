@@ -611,7 +611,9 @@ def modulate(network, normalized, shift, scale):
     return network.add_elementwise(value, shift, trt.ElementWiseOperation.SUM).get_output(0)
 
 
-def gated_residual(network, residual, update, gate):
+def gated_residual(network, residual, update, gate, *, fp32_residual=False):
+    if fp32_residual:
+        update = cast(network, update, trt.float32)
     gate = cast(network, gate, update.dtype)
     update = network.add_elementwise(update, gate, trt.ElementWiseOperation.PROD).get_output(0)
     # Preserve PyTorch's BF16 product rounding before the residual sum. The

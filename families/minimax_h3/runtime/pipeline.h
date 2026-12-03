@@ -103,6 +103,8 @@ struct MiniMaxH3DenoiserConfig {
     std::vector<std::string> text_encoder_sections{"text_encoder_plan"};
     std::vector<std::string> adaln_precompute_sections{"adaln_precompute_plan"};
     std::vector<std::string> denoiser_tail_sections{"denoiser_tail_plan"};
+    // Bundles without denoiser_residual_layout use the original BF16 split plan ABI.
+    bool fp32_residual{false};
 };
 
 void validate_minimax_h3_sampler_config(const MiniMaxH3DenoiserConfig& config);
