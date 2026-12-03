@@ -193,17 +193,22 @@ def _comparison(native, reference, offset):
         _check("score_max_error", "Maximum score error on shared pairs", error, "<=", 0.02),
         _check("matching_count", "Independent shared matches", len(common), ">=", 20),
         _check(
-            "geometry_error", "Median error from the known translation", geometry_error, "<=", 2.0
+            "geometry_error",
+            "Median error from the known translation",
+            geometry_error,
+            "<=",
+            2.0,
+            scope="contract",
         ),
     ]
 
 
-def _check(name, label, actual, operator, expected):
+def _check(name, label, actual, operator, expected, *, scope="independent_reference"):
     passed = actual >= expected if operator == ">=" else actual <= expected
     return {
         "name": name,
         "label": label,
-        "scope": "independent_reference",
+        "scope": scope,
         "actual": float(actual),
         "operator": operator,
         "expected": expected,

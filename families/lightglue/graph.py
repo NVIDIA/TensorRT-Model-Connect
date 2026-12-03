@@ -181,6 +181,8 @@ def matching_layer(graph, index):
     for side in ("first", "second"):
         descriptors = graph.net.add_input(f"{side}_descriptors", trt.float32, (-1, DESCRIPTOR_SIZE))
         coordinates = graph.net.add_input(f"{side}_coordinates", trt.float32, (-1, 2))
+        descriptors.set_dimension_name(0, f"{side}_points")
+        coordinates.set_dimension_name(0, f"{side}_points")
         rotary = _rotary_features(graph, coordinates)
         inputs.append(_attention_block(graph, descriptors, descriptors, f"{layer}.self", rotary))
     first, second = inputs
@@ -207,6 +209,10 @@ def assignment(graph):
     second = graph.net.add_input("second_projected", trt.float32, (-1, DESCRIPTOR_SIZE))
     first_confidence = graph.net.add_input("first_matchability", trt.float32, (-1, 1))
     second_confidence = graph.net.add_input("second_matchability", trt.float32, (-1, 1))
+    for tensor in (first, first_confidence):
+        tensor.set_dimension_name(0, "first_points")
+    for tensor in (second, second_confidence):
+        tensor.set_dimension_name(0, "second_points")
     scale = graph.constant(np.full((1, 1), DESCRIPTOR_SIZE**-0.25))
     similarity = graph.matmul(
         graph.mul(first, scale), graph.mul(second, scale), transpose_right=True

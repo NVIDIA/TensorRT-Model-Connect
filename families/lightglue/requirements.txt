@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Independent checkpoint reference and image processor.
-torch==2.12.0
-torchvision==0.27.0
+# The reference uses the pinned PyTorch already installed by the project image.
 transformers==5.2.0
 tokenizers==0.22.2
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
 Pillow==13.0.0

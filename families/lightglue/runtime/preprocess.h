@@ -19,10 +19,11 @@ inline constexpr int kMaxSourceSide = 4096;
 
 struct Filter {
     int start;
-    std::vector<float> weights;
+    std::vector<double> weights;
 };
 
-inline std::vector<Filter> bilinear_filters(int length, int output_length) {
+inline std::vector<Filter> bilinear_filters(int length, int output_length, bool byte) {
+    constexpr double coefficient_scale = 1 << 22;
     const double step = static_cast<double>(length) / output_length;
     const double support = std::max(step, 1.0);
     std::vector<Filter> filters;
@@ -35,21 +36,20 @@ inline std::vector<Filter> bilinear_filters(int length, int output_length) {
         auto& filter = filters.emplace_back(Filter{start, {}});
         for (int index = start; index < end; ++index) {
             const double weight = std::max(0.0, 1 - std::abs(index - center) / support);
-            filter.weights.push_back(static_cast<float>(weight));
+            filter.weights.push_back(weight);
             total += weight;
         }
-        for (auto& weight : filter.weights)
-            weight = static_cast<float>(weight / total);
+        for (auto& weight : filter.weights) {
+            weight /= total;
+            if (byte)
+                weight = std::floor(weight * coefficient_scale + 0.5) / coefficient_scale;
+        }
     }
     return filters;
 }
 
-inline float round_byte(float value) {
-    const auto base = std::floor(value);
-    const auto remainder = value - base;
-    if (remainder > 0.5F || (remainder == 0.5F && std::fmod(base, 2.0F) != 0))
-        return base + 1.0F;
-    return base;
+inline float round_byte(double value) {
+    return static_cast<float>(std::clamp(std::floor(value + 0.5), 0.0, 255.0));
 }
 
 inline std::vector<float> grayscale(const internal::ImageView& image) {
@@ -74,40 +74,52 @@ inline std::vector<float> grayscale(const internal::ImageView& image) {
         return value;
     };
 
-    const auto horizontal = bilinear_filters(static_cast<int>(image.width), kWidth);
-    const auto vertical = bilinear_filters(static_cast<int>(image.height), kHeight);
+    const auto horizontal = bilinear_filters(static_cast<int>(image.width), kWidth, is_byte);
+    const auto vertical = bilinear_filters(static_cast<int>(image.height), kHeight, is_byte);
     std::vector<float> rows(static_cast<std::size_t>(image.height) * kWidth * 3);
     for (std::size_t y = 0; y < image.height; ++y) {
         for (int x = 0; x < kWidth; ++x) {
             const auto& filter = horizontal[x];
+            double rgb[3]{};
             for (std::size_t i = 0; i < filter.weights.size(); ++i) {
                 const auto source = (y * image.width + filter.start + i) * 3;
                 for (std::size_t channel = 0; channel < 3; ++channel)
-                    rows[(y * kWidth + x) * 3 + channel] +=
-                        pixel(source + channel) * filter.weights[i];
+                    rgb[channel] += pixel(source + channel) * filter.weights[i];
             }
+            for (std::size_t channel = 0; channel < 3; ++channel)
+                rows[(y * kWidth + x) * 3 + channel] =
+                    is_byte ? round_byte(rgb[channel]) : static_cast<float>(rgb[channel]);
         }
     }
 
-    std::vector<float> result(kHeight * kWidth);
+    struct Rgb {
+        float red, green, blue;
+    };
+    std::vector<Rgb> resized(kHeight * kWidth);
+    bool all_gray = true;
     for (int y = 0; y < kHeight; ++y) {
         const auto& filter = vertical[y];
         for (int x = 0; x < kWidth; ++x) {
-            float rgb[3]{};
+            double rgb[3]{};
             for (std::size_t i = 0; i < filter.weights.size(); ++i) {
                 const auto source = ((filter.start + i) * kWidth + x) * 3;
                 for (std::size_t channel = 0; channel < 3; ++channel)
                     rgb[channel] += rows[source + channel] * filter.weights[i];
             }
-            if (is_byte) {
-                for (auto& channel : rgb)
-                    channel = round_byte(channel) * (1.0F / 255.0F);
-            }
-            result[y * kWidth + x] = rgb[0] == rgb[1] && rgb[0] == rgb[2]
-                                         ? rgb[0]
-                                         : 0.2989F * rgb[0] + 0.587F * rgb[1] + 0.114F * rgb[2];
+            const auto cast = [is_byte](double value) {
+                return static_cast<float>(is_byte ? round_byte(value) / 255.0 : value);
+            };
+            const Rgb pixel{cast(rgb[0]), cast(rgb[1]), cast(rgb[2])};
+            resized[y * kWidth + x] = pixel;
+            all_gray = all_gray && pixel.red == pixel.green && pixel.red == pixel.blue;
         }
     }
+    std::vector<float> result;
+    result.reserve(resized.size());
+    for (const auto& pixel : resized)
+        result.push_back(all_gray
+                             ? pixel.red
+                             : 0.2989F * pixel.red + 0.587F * pixel.green + 0.114F * pixel.blue);
     return result;
 }
 } // namespace trtmc::lightglue

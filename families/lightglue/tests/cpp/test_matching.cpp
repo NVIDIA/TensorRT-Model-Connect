@@ -16,8 +16,16 @@ int main() {
     const auto resized = grayscale({rgb.data(), rgb.size(), 1, 2, 3, ImageFormat::UInt8});
     if (resized.size() != kHeight * kWidth || std::abs(resized.front() - 0.2989F) > 1e-6F ||
         std::abs(resized.back() - 0.587F) > 1e-6F || round_byte(3.5F) != 4 ||
-        round_byte(4.5F) != 4) {
+        round_byte(4.5F) != 5) {
         std::cerr << "RGB resize or grayscale conversion is incorrect\n";
+        return 1;
+    }
+    const std::array<unsigned char, 6> mixed{128, 128, 128, 255, 0, 0};
+    const auto mixed_gray = grayscale({mixed.data(), mixed.size(), 1, 2, 3, ImageFormat::UInt8});
+    const auto expected_gray = (128.0F / 255.0F) * (0.2989F + 0.587F + 0.114F);
+    if (std::abs(mixed_gray.front() - expected_gray) > 1e-6F) {
+        std::cerr
+            << "A gray pixel in a color image did not use the reference grayscale transform\n";
         return 1;
     }
     const float nan = std::numeric_limits<float>::quiet_NaN();
