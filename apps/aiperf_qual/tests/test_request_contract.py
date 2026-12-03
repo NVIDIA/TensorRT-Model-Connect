@@ -47,6 +47,23 @@ def test_a_control_the_configuration_sets_to_null_is_one_the_model_does_not_take
                        "width": 1024}
 
 
+def test_image_edit_task_sdk_profile_uses_image_edit_defaults(monkeypatch):
+    from trtmc_aiperf_qual import models
+    from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
+
+    root = Path(__file__).resolve().parents[3]
+    environment = Environment({"repo": str(root), "bundle_root": "/tmp/bundles"})
+    model = resolve_model("marigold-iid-appearance-v1-1", environment)
+    assert model["operation"] == "generate_image"
+    assert model["reference"]["precision"] == "bf16"
+
+    entry = next(entry for entry in catalog_profiles(root) if entry.name == model["catalog_profile"])
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
+    profile, = catalog(root)
+    assert profile.source == EXCLUSIONS_SOURCE
+    assert "intrinsic-map" in profile.excluded
+
+
 def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out():
     """An image profile with a configuration of its own states every control the pipeline would otherwise choose.
     A catalog profile without one that leaves a control unstated is left out with the controls it leaves, so a
