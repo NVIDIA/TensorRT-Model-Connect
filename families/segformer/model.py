@@ -58,6 +58,7 @@ from .checkpoint_mapper import (
 from . import graph_ops
 from .parallel import normalize_parallel_config
 from .segformer_tp_builder import build_segformer_tp_engine
+from .quantization import calibrate_segformer, configure_fp8_build
 
 
 def _resolve_image_size(model_dir: str) -> int:
@@ -293,6 +294,7 @@ class _SegformerModel:
         network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
         trt_config = builder.create_builder_config()
         trt_config.builder_optimization_level = 1
+        configure_fp8_build(trt_config, quant_ctx)
 
         def _mark_debug(tensor, name):
             """Mark a tensor as debug output (identity to avoid aliasing)."""
@@ -303,6 +305,16 @@ class _SegformerModel:
             out = cast.get_output(0)
             out.name = name
             network.mark_output(out)
+
+        def _linear(inp, module, n_in, n_out, weight_key, quantized_input=None, part=0):
+            """``inp @ weight``: an FP8 GEMM for a calibrated module, else the fp16/fp32 matmul."""
+            if quant_ctx is not None and quant_ctx.should_quantize(module):
+                if quantized_input is None:
+                    quantized_input = quant_ctx.quantize_input(network, inp, module)
+                return quant_ctx.matmul(network, quantized_input, module, part)
+            return graph_ops.add_matmul_rhs_constant(
+                network, inp, n_in, n_out, weights[weight_key], dtype=work_np_dtype
+            )
 
         # Input: [1, 3, H, W]
         pixel_values = network.add_input("pixel_values", trt.float32, (1, 3, H_in, W_in))
@@ -437,38 +449,26 @@ class _SegformerModel:
                 attn_scale = 1.0 / np.sqrt(max(head_dim, 1))
 
                 # Q from normed [seq_len, hidden]
-                q = graph_ops.add_matmul_rhs_constant(
-                    network,
-                    normed,
-                    hidden,
-                    hidden,
-                    weights[f"{w_prefix}.attn.q.weight"],
-                    dtype=work_np_dtype,
+                q = _linear(
+                    normed, f"{w_prefix}.attn.q", hidden, hidden, f"{w_prefix}.attn.q.weight"
                 )
                 q = graph_ops.add_bias_sum(
                     network, q, hidden, weights[f"{w_prefix}.attn.q.bias"], dtype=work_np_dtype
                 )
 
                 # K, V from kv_input [kv_seq_len, hidden]
-                k = graph_ops.add_matmul_rhs_constant(
-                    network,
-                    kv_input,
-                    hidden,
-                    hidden,
-                    weights[f"{w_prefix}.attn.k.weight"],
-                    dtype=work_np_dtype,
+                kv_name = f"{w_prefix}.attn.kv"
+                # k and v read the same input: one Quantize/Dequantize, two FP8 weights.
+                kv_q = (
+                    quant_ctx.quantize_input(network, kv_input, kv_name)
+                    if quant_ctx is not None and quant_ctx.should_quantize(kv_name)
+                    else None
                 )
+                k = _linear(kv_input, kv_name, hidden, hidden, f"{w_prefix}.attn.k.weight", kv_q, 0)
                 k = graph_ops.add_bias_sum(
                     network, k, hidden, weights[f"{w_prefix}.attn.k.bias"], dtype=work_np_dtype
                 )
-                v = graph_ops.add_matmul_rhs_constant(
-                    network,
-                    kv_input,
-                    hidden,
-                    hidden,
-                    weights[f"{w_prefix}.attn.v.weight"],
-                    dtype=work_np_dtype,
-                )
+                v = _linear(kv_input, kv_name, hidden, hidden, f"{w_prefix}.attn.v.weight", kv_q, 1)
                 v = graph_ops.add_bias_sum(
                     network, v, hidden, weights[f"{w_prefix}.attn.v.bias"], dtype=work_np_dtype
                 )
@@ -486,13 +486,8 @@ class _SegformerModel:
                 )
 
                 # Output projection
-                attn_out = graph_ops.add_matmul_rhs_constant(
-                    network,
-                    ctx_flat,
-                    hidden,
-                    hidden,
-                    weights[f"{w_prefix}.attn.o.weight"],
-                    dtype=work_np_dtype,
+                attn_out = _linear(
+                    ctx_flat, f"{w_prefix}.attn.o", hidden, hidden, f"{w_prefix}.attn.o.weight"
                 )
                 attn_out = graph_ops.add_bias_sum(
                     network,
@@ -514,13 +509,8 @@ class _SegformerModel:
                 )
 
                 # FC1: [seq, hidden] -> [seq, ffn_hidden]
-                fc1 = graph_ops.add_matmul_rhs_constant(
-                    network,
-                    normed2,
-                    hidden,
-                    ffn_hidden,
-                    weights[f"{w_prefix}.mlp.fc1.weight"],
-                    dtype=work_np_dtype,
+                fc1 = _linear(
+                    normed2, f"{w_prefix}.mlp.fc1", hidden, ffn_hidden, f"{w_prefix}.mlp.fc1.weight"
                 )
                 fc1 = graph_ops.add_bias_sum(
                     network,
@@ -560,13 +550,12 @@ class _SegformerModel:
                 )
 
                 # FC2: [seq, ffn_hidden] -> [seq, hidden]
-                fc2 = graph_ops.add_matmul_rhs_constant(
-                    network,
+                fc2 = _linear(
                     gelu_out,
+                    f"{w_prefix}.mlp.fc2",
                     ffn_hidden,
                     hidden,
-                    weights[f"{w_prefix}.mlp.fc2.weight"],
-                    dtype=work_np_dtype,
+                    f"{w_prefix}.mlp.fc2.weight",
                 )
                 fc2 = graph_ops.add_bias_sum(
                     network, fc2, hidden, weights[f"{w_prefix}.mlp.fc2.bias"], dtype=work_np_dtype
@@ -778,8 +767,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError(f"SegFormer does not support model_type={config.model_type!r}")
     precision = str(request.precision).lower()
     max_sequence_length = _positive_int(request.max_sequence_length or 1, "max_sequence_length")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("SegFormer does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"SegFormer supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("SegFormer does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -788,8 +779,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )
     parallel.validate()
+    if request.quantization == "fp8" and parallel.enabled:
+        raise NotImplementedError("SegFormer FP8 does not support tensor parallelism")
     model = _SegformerModel()
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        # The projections are quantized from the original checkpoint; only the Q/DQ constants
+        # of quantized projections are new.
+        if "quantization_config" in config.raw:
+            raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
+        quant_ctx = calibrate_segformer(config.raw, weights, "fp8", precision=precision)
     writer.set_header(family="segformer", task=request.task, backend=request.backend)
     if parallel.enabled:
         for rank in range(parallel.tp_size):
@@ -809,7 +809,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             weights,
             max_sequence_length,
             precision=precision,
-            quant_ctx=None,
+            quant_ctx=quant_ctx,
             verbose=bool(request.verbose),
             parallel_config=parallel,
         )
