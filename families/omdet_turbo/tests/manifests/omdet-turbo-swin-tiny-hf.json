@@ -1,0 +1,22 @@
+{
+  "name": "omdet-turbo-swin-tiny-hf",
+  "hf_id": "omlab/omdet-turbo-swin-tiny-hf",
+  "hf_revision": "0baefcd002897ce30b1f5e840591fe0e7b99d3fb",
+  "bundle": "omdet-turbo-swin-tiny-hf.bundle",
+  "family": "omdet_turbo",
+  "task": "image_text_to_boxes",
+  "precision": "fp32",
+  "image_height": 640,
+  "image_width": 640,
+  "testcases": [
+    {
+      "name": "omdet-turbo-swin-tiny-hf",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "prompt": "car, mountain, sky, ocean",
+      "score_threshold": 0.3,
+      "nms_threshold": 0.5
+    }
+  ],
+  "tensor_parallel_size": 1
+}
