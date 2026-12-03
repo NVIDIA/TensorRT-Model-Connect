@@ -239,7 +239,6 @@ std::string bert_lowercase(const std::string& text) {
 
 std::string bert_strip_accents(const std::string& text) {
     std::string result;
-    result.reserve(text.size());
     std::vector<DecomposedCharacter> decomposed;
     decomposed.reserve(4);
     // Note (Jiaxin Deng): Packing the scalar and class halves retained-run scratch storage.
