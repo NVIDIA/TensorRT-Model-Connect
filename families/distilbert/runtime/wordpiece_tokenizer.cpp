@@ -5,6 +5,7 @@
 
 #include "families/distilbert/runtime/tokenizer.h"
 #include "families/distilbert/runtime/wordpiece_lowercase.h"
+#include "families/distilbert/runtime/wordpiece_unicode.h"
 
 #include <algorithm>
 #include <cassert>
@@ -127,51 +128,46 @@ inline bool is_cjk_char(char32_t cp) {
     return in_ranges(cp, kCjkRanges, sizeof(kCjkRanges) / sizeof(kCjkRanges[0]));
 }
 
-constexpr UnicodeRange kMnRanges[] = {
-    {0x0300, 0x036F}, // Combining Diacritical Marks
-    {0x1AB0, 0x1AFF}, // Extended
-    {0x1DC0, 0x1DFF}, // Supplement
-    {0x20D0, 0x20FF}, // For Symbols
-    {0xFE20, 0xFE2F}, // Combining Half Marks
-};
-
-inline bool is_mn_category(char32_t cp) {
-    return in_ranges(cp, kMnRanges, sizeof(kMnRanges) / sizeof(kMnRanges[0]));
+template <size_t N>
+unsigned char unicode_range_value(char32_t cp,
+                                  const distilbert_wordpiece_unicode::Range (&ranges)[N]) {
+    auto it =
+        std::upper_bound(std::begin(ranges), std::end(ranges), cp,
+                         [](char32_t value, const auto& range) { return value < range.first; });
+    if (it == std::begin(ranges))
+        return 0;
+    --it;
+    return cp <= it->last ? it->value : 0;
 }
 
-// Simple NFD decomposition for common accented Latin characters
-inline void nfd_decompose(char32_t cp, std::vector<char32_t>& out) {
-    // Pre-composed Latin letters → base + combining mark
-    // This covers the most common accented characters
-    struct Decomposition {
-        char32_t composed;
-        char32_t base;
-        char32_t mark;
+struct DecomposedCharacter {
+    char32_t codepoint;
+    unsigned char order;
+};
+
+void nfd_decompose(char32_t cp, std::vector<DecomposedCharacter>& out) {
+    auto append = [&](char32_t value) {
+        out.push_back(
+            {value, unicode_range_value(value, distilbert_wordpiece_unicode::kCombiningClasses)});
     };
-    static const Decomposition kDecomps[] = {
-        {0xC0, 'A', 0x0300}, {0xC1, 'A', 0x0301}, {0xC2, 'A', 0x0302}, {0xC3, 'A', 0x0303},
-        {0xC4, 'A', 0x0308}, {0xC5, 'A', 0x030A}, {0xC7, 'C', 0x0327}, {0xC8, 'E', 0x0300},
-        {0xC9, 'E', 0x0301}, {0xCA, 'E', 0x0302}, {0xCB, 'E', 0x0308}, {0xCC, 'I', 0x0300},
-        {0xCD, 'I', 0x0301}, {0xCE, 'I', 0x0302}, {0xCF, 'I', 0x0308}, {0xD1, 'N', 0x0303},
-        {0xD2, 'O', 0x0300}, {0xD3, 'O', 0x0301}, {0xD4, 'O', 0x0302}, {0xD5, 'O', 0x0303},
-        {0xD6, 'O', 0x0308}, {0xD9, 'U', 0x0300}, {0xDA, 'U', 0x0301}, {0xDB, 'U', 0x0302},
-        {0xDC, 'U', 0x0308}, {0xDD, 'Y', 0x0301}, {0xE0, 'a', 0x0300}, {0xE1, 'a', 0x0301},
-        {0xE2, 'a', 0x0302}, {0xE3, 'a', 0x0303}, {0xE4, 'a', 0x0308}, {0xE5, 'a', 0x030A},
-        {0xE7, 'c', 0x0327}, {0xE8, 'e', 0x0300}, {0xE9, 'e', 0x0301}, {0xEA, 'e', 0x0302},
-        {0xEB, 'e', 0x0308}, {0xEC, 'i', 0x0300}, {0xED, 'i', 0x0301}, {0xEE, 'i', 0x0302},
-        {0xEF, 'i', 0x0308}, {0xF1, 'n', 0x0303}, {0xF2, 'o', 0x0300}, {0xF3, 'o', 0x0301},
-        {0xF4, 'o', 0x0302}, {0xF5, 'o', 0x0303}, {0xF6, 'o', 0x0308}, {0xF9, 'u', 0x0300},
-        {0xFA, 'u', 0x0301}, {0xFB, 'u', 0x0302}, {0xFC, 'u', 0x0308}, {0xFD, 'y', 0x0301},
-        {0xFF, 'y', 0x0308},
-    };
-    for (const auto& d : kDecomps) {
-        if (cp == d.composed) {
-            out.push_back(d.base);
-            out.push_back(d.mark);
-            return;
-        }
+    if (cp >= 0xAC00 && cp <= 0xD7A3) {
+        const auto syllable = cp - 0xAC00;
+        append(0x1100 + syllable / 588);
+        append(0x1161 + (syllable % 588) / 28);
+        if (syllable % 28 != 0)
+            append(0x11A7 + syllable % 28);
+        return;
     }
-    out.push_back(cp);
+    const auto& mappings = distilbert_wordpiece_unicode::kDecompositions;
+    auto it =
+        std::lower_bound(std::begin(mappings), std::end(mappings), cp,
+                         [](const auto& entry, char32_t value) { return entry.codepoint < value; });
+    if (it != std::end(mappings) && it->codepoint == cp) {
+        for (unsigned char i = 0; i < it->size; ++i)
+            append(it->values[i]);
+    } else {
+        append(cp);
+    }
 }
 
 inline char32_t to_lower(char32_t cp) {
@@ -242,18 +238,27 @@ std::string bert_lowercase(const std::string& text) {
 }
 
 std::string bert_strip_accents(const std::string& text) {
-    // NFD decompose, then remove Mn category characters
-    std::string result;
+    std::vector<DecomposedCharacter> decomposed;
+    decomposed.reserve(text.size());
     size_t pos = 0;
-    while (pos < text.size()) {
-        char32_t cp = utf8_to_char32(text, pos);
-        std::vector<char32_t> decomposed;
-        nfd_decompose(cp, decomposed);
-        for (char32_t dcp : decomposed) {
-            if (!is_mn_category(dcp)) {
-                result += char32_to_utf8(dcp);
-            }
+    while (pos < text.size())
+        nfd_decompose(utf8_to_char32(text, pos), decomposed);
+
+    size_t start = 0;
+    for (size_t i = 0; i <= decomposed.size(); ++i) {
+        if (i == decomposed.size() || decomposed[i].order == 0) {
+            std::stable_sort(decomposed.begin() + start, decomposed.begin() + i,
+                             [](const auto& a, const auto& b) { return a.order < b.order; });
+            start = i + 1;
         }
+    }
+
+    std::string result;
+    result.reserve(text.size());
+    for (const auto& character : decomposed) {
+        if (!unicode_range_value(character.codepoint,
+                                 distilbert_wordpiece_unicode::kNonspacingMarks))
+            result += char32_to_utf8(character.codepoint);
     }
     return result;
 }

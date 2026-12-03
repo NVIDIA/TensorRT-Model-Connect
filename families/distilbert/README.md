@@ -19,8 +19,17 @@ mapping ranges with Tokenizers 0.23.3. Other versions and changed expansion
 rules are refused. The Unicode notice is installed with this family.
 `distilbert_wordpiece_lowercase` covers disabled lowercase, dotted I with and
 without accent stripping, ASCII and special framing through the public factory.
-This does not complete the existing NFD/accent tables or qualify every tokenizer
-profile, GPU model quality, memory, throughput or latency.
+Accent stripping uses family-owned canonical decomposition and combining-class
+data from Unicode 9.0, with nonspacing-mark categories from Unicode 8.0, matching
+the pinned reference. Hangul decomposition is algorithmic; retained marks are
+stably ordered before stripping. `tests/generate_wordpiece_unicode.py` verifies
+the official source hashes and reproduces the tables. The
+`distilbert_wordpiece_accents` CPU target covers recursive accents, Hangul,
+category-version boundaries, long combining runs and disabled stripping.
+
+These checks do not qualify every clean-text or pretokenizer profile, malformed
+UTF-8, GPU model quality, memory, throughput or latency. Rebuild the native family
+library to apply corrected token IDs to existing bundles.
 
 ## Quantization
 

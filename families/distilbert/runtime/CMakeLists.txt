@@ -40,6 +40,16 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/UNICODE-LICENSE.txt
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_distilbert_wordpiece_accents
+    ${PROJECT_SOURCE_DIR}/families/distilbert/tests/cpp/test_wordpiece_accents.cpp
+    wordpiece_tokenizer.cpp
+  )
+  target_include_directories(test_distilbert_wordpiece_accents PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_distilbert_wordpiece_accents PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_distilbert_wordpiece_accents PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME distilbert_wordpiece_accents COMMAND test_distilbert_wordpiece_accents)
+  set_tests_properties(distilbert_wordpiece_accents PROPERTIES LABELS "cpu")
+
   add_executable(test_distilbert_wordpiece_lowercase
     ${PROJECT_SOURCE_DIR}/families/distilbert/tests/cpp/test_wordpiece_lowercase.cpp
     wordpiece_tokenizer.cpp
