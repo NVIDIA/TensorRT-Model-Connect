@@ -156,9 +156,18 @@ def _empty_conditioning(model_dir):
     ids = tokenizer("", padding="do_not_pad", truncation=True, return_tensors="pt").input_ids
     if tuple(ids.shape) != (1, 2):
         raise ValueError("Marigold requires two tokens for the empty condition")
-    encoder = CLIPTextModel.from_pretrained(
-        model_dir / "text_encoder", local_files_only=True, use_safetensors=True, dtype=torch.float32
-    ).eval()
+    encoder, loading = CLIPTextModel.from_pretrained(
+        model_dir / "text_encoder", local_files_only=True, use_safetensors=True, dtype=torch.float32,
+        output_loading_info=True,
+    )
+    # The original checkpoint stores a position-index buffer that CLIP now creates itself.
+    unexpected = set(loading.get("unexpected_keys", ())) - {"text_model.embeddings.position_ids"}
+    errors = {
+        key: loading[key] for key in ("missing_keys", "mismatched_keys", "error_msgs") if loading.get(key)
+    }
+    if unexpected or errors:
+        raise ValueError(f"Invalid Marigold CLIP checkpoint: unexpected={sorted(unexpected)}, {errors}")
+    encoder.eval()
     with torch.inference_mode():
         embedding = encoder(ids).last_hidden_state.numpy()
     if embedding.shape != (1, 2, 1024) or not torch.isfinite(torch.from_numpy(embedding)).all():
@@ -232,6 +241,12 @@ def build(request, writer):
     if describe(metadata) is None:
         raise ValueError("Expected a Marigold Intrinsics appearance checkpoint")
     unet_config = _check_config(model_dir / "unet" / "config.json", _UNET_CONFIG)
+    # Diffusers defaults the middle block to unit residual scale.
+    mid_block_scale = unet_config.get("mid_block_scale_factor", 1)
+    if type(mid_block_scale) not in (int, float) or mid_block_scale != 1:
+        raise ValueError("Unsupported Marigold option mid_block_scale_factor in config.json")
+    if unet_config.get("encoder_hid_dim") is not None:
+        raise ValueError("Unsupported Marigold option encoder_hid_dim in config.json")
     vae_config = _check_config(model_dir / "vae" / "config.json", _VAE_CONFIG)
     _check_config(model_dir / "scheduler" / "scheduler_config.json", _DDIM_CONFIG)
     from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
