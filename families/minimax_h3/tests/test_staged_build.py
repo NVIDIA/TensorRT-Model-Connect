@@ -336,6 +336,57 @@ def test_staged_build_publishes_current_sections_and_runtime_json(
     assert second.is_file()
 
 
+@pytest.mark.parametrize("damage", ["truncated", "deleted", "replaced", "incomplete", "healthy"])
+def test_resume_only_reuses_completed_unchanged_plans(tmp_path: Path, monkeypatch, damage):
+    model = _model(tmp_path)
+    plans = tmp_path / "plans"
+    target, filename, section = staged_build._COMPONENTS[1]
+    calls: list[str] = []
+    interrupt = damage == "incomplete"
+
+    def build(component, _model, plan, **_options):
+        calls.append(component)
+        plan.write_bytes(component.encode())
+        if interrupt and component == target:
+            raise RuntimeError("worker interrupted after writing the plan")
+
+    monkeypatch.setattr(staged_build, "_run_component", build)
+    monkeypatch.setattr(staged_build.trt_compat, "tensorrt_version", lambda: "11.4")
+    monkeypatch.setattr(staged_build.trt_compat, "tensorrt_abi", lambda _: "11.4")
+    first = _writer(tmp_path / "first.bundle")
+    if interrupt:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            staged_build.build_staged_bundle(model, first, plans_dir=plans)
+        first.abort()
+        assert filename not in json.loads((plans / "completed_plans.json").read_text())
+    else:
+        staged_build.build_staged_bundle(model, first, plans_dir=plans)
+        first.finish()
+
+    plan = plans / filename
+    if damage == "truncated":
+        plan.write_bytes(b"x")
+    elif damage == "deleted":
+        plan.unlink()
+    elif damage == "replaced":
+        old = plan.stat()
+        replacement = plans / "replacement.plan"
+        replacement.write_bytes(b"x" * old.st_size)
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        os.replace(replacement, plan)
+    calls.clear()
+    interrupt = False
+    second_path = tmp_path / "second.bundle"
+    second = _writer(second_path)
+    staged_build.build_staged_bundle(model, second, plans_dir=plans)
+    second.finish()
+    if damage == "incomplete":
+        assert calls == [c for c, _, _ in staged_build._COMPONENTS[1:]]
+    else:
+        assert calls == ([] if damage == "healthy" else [target])
+    assert _read_bundle(second_path)[1][section] == target.encode()
+
+
 def test_staged_component_contract_includes_ref_and_super_resolution_sections() -> None:
     components = (
         *staged_build._COMPONENTS,

@@ -9,9 +9,11 @@ import argparse
 from dataclasses import asdict, replace
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Sequence
 
 from tensorrt_model_connect.bundle_writer import BundleWriter
@@ -198,6 +200,24 @@ def _source_file_receipt(path: Path) -> dict[str, int]:
         "mtime_ns": info.st_mtime_ns,
         "ctime_ns": info.st_ctime_ns,
     }
+
+
+def _write_json_atomic(path: Path, value: dict) -> None:
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2)
+            stream.write("\n")
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _completed_plan_matches(plan: Path, record: object) -> bool:
+    if not isinstance(record, dict) or not plan.is_file():
+        return False
+    current = _source_file_receipt(plan)
+    return current["bytes"] > 0 and current == record
 
 
 def _component_source_receipts(root: Path) -> dict[str, dict[str, int]]:
@@ -760,7 +780,7 @@ def build_staged_bundle(
     if quantized_transformer_identity is None and not turbo:
         checkpoint_components.append("transformer")
     state = {
-        "format": 2,
+        "format": 3,
         "engine_backend": backend,
         "trt_version": version,
         "trt_abi": abi,
@@ -850,11 +870,19 @@ def build_staged_bundle(
     elif any((plans / filename).exists() for _component, filename, _section in components):
         raise ValueError("MiniMax-H3 staged plan directory is missing build_state.json")
     else:
-        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(state_path, state)
 
+    completions_path = plans / "completed_plans.json"
+    completions = (
+        json.loads(completions_path.read_text(encoding="utf-8"))
+        if completions_path.exists()
+        else {}
+    )
+    if not isinstance(completions, dict):
+        raise ValueError("Invalid MiniMax-H3 completed plan records")
     for component, filename, _section in components:
         plan = plans / filename
-        if plan.is_file() and plan.stat().st_size > 0:
+        if _completed_plan_matches(plan, completions.get(filename)):
             continue
         options: dict[str, object] = {
             "backend": backend,
@@ -886,9 +914,17 @@ def build_staged_bundle(
             options["super_resolution_model"] = super_resolution_model_path
             options["super_resolution_weak_model"] = super_resolution_weak_model_path
         _run_component(component, model, plan, **options)
+        record = _source_file_receipt(plan)
+        if record["bytes"] <= 0:
+            raise RuntimeError(f"MiniMax-H3 worker produced an empty plan: {filename}")
+        completions[filename] = record
+        _write_json_atomic(completions_path, completions)
 
     for _component, filename, section in components:
-        _write_plan_section(writer, section, plans / filename)
+        plan = plans / filename
+        _write_plan_section(writer, section, plan)
+        if not _completed_plan_matches(plan, completions[filename]):
+            raise RuntimeError(f"MiniMax-H3 completed plan changed before packing: {filename}")
     writer.add_bytes("tokenizer.json", tokenizer.read_bytes())
     writer.add_json(
         "runtime.json",
