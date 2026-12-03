@@ -116,7 +116,7 @@ class FuyuConfig:
             eos=_integer(root, "eos_token_id", 2, 1, vocab - 1),
             image_id=_integer(root, "image_token_id", 71011, 1, vocab - 1),
             eps=_positive(settings, "layer_norm_eps", 1e-5, 1e-30, 1.0),
-            theta=_positive(settings, "rope_theta", 25000.0, 1.0, 1e12),
+            theta=_positive(settings, "rope_theta", 10000.0, 1.0, 1e12),
             rotary_width=rotary_width,
         )
 
@@ -146,7 +146,8 @@ def processor_shape(root: dict, patch_size: int) -> tuple[int, int]:
     width = _integer(root, "target_width", 1920, patch_size, 1920)
     if "size" in root and root["size"] != {"height": height, "width": width}:
         raise ValueError("Fuyu processor size differs from the target dimensions")
-    if "patch_size" in root and root["patch_size"] != {"height": patch_size, "width": patch_size}:
+    processor_patch = root.get("patch_size", {"height": 30, "width": 30})
+    if processor_patch != {"height": patch_size, "width": patch_size}:
         raise ValueError("Fuyu processor patch size differs from the model")
     if height % patch_size or width % patch_size:
         raise ValueError("Fuyu processor target dimensions must be a multiple of patch_size")

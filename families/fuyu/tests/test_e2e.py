@@ -6,7 +6,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
 from PIL import Image, ImageDraw, ImageFont
@@ -49,21 +48,6 @@ def pytest_generate_tests(metafunc):
     elif cases and not models and not selected:
         selected = [None]
     metafunc.parametrize("case_name", selected)
-
-
-def _check_case_selection(case_name, request):
-    cases = _selection(request.config, "--e2e-testcase")
-    if cases and not _models(request.config):
-        collected = {
-            item.callspec.params.get("case_name")
-            for item in request.session.items
-            if hasattr(item, "callspec")
-            and re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
-        }
-        if unmatched := cases - collected:
-            pytest.fail(f"Fuyu E2E selection matched no testcase: {sorted(unmatched)}")
-    if case_name is None:
-        pytest.skip("The selection belongs to another collected family")
 
 
 @pytest.fixture(scope="session")
@@ -147,7 +131,8 @@ def _image(path):
 @pytest.mark.gpu
 @pytest.mark.trt
 def test_e2e(case_name, request, tmp_path):
-    _check_case_selection(case_name, request)
+    if case_name is None:
+        pytest.skip("The selection belongs to another collected family")
     case = CASES[case_name]
     checkpoint = request.getfixturevalue("checkpoint")
     bundle = request.getfixturevalue("bundle")

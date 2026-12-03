@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from families.fuyu.config import FuyuConfig, read_json, validate_generation_config
+from families.fuyu.config import FuyuConfig, processor_shape, read_json, validate_generation_config
 
 
 def checkpoint_config():
@@ -79,3 +79,17 @@ def test_generation_config_rejects_options_native_cannot_honor():
         validate_generation_config({"do_sample": True}, config)
     with pytest.raises(ValueError, match="eos_token_id"):
         validate_generation_config({"eos_token_id": 2}, config)
+
+
+def test_rope_theta_matches_reference_default_and_explicit_checkpoint_value():
+    raw = checkpoint_config()
+    assert FuyuConfig.from_json(raw).theta == 25000.0
+    del raw["rope_theta"]
+    assert FuyuConfig.from_json(raw).theta == 10000.0
+
+
+def test_processor_patch_size_defaults_independently_of_the_model():
+    assert processor_shape({}, 30) == (1080, 1920)
+    with pytest.raises(ValueError, match="processor patch size"):
+        processor_shape({}, 2)
+    assert processor_shape({"patch_size": {"height": 2, "width": 2}}, 2) == (1080, 1920)

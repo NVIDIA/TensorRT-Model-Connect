@@ -25,16 +25,17 @@ def test_ocr_accepts_exact_word_or_sentence():
     _assert_semantic_answer("stop", 'The word "STOP" is written on the sign.')
 
 
-def test_unknown_testcase_fails_with_comment_only_models_file(tmp_path):
+@pytest.mark.parametrize("markers", ["gpu or trt", "not gpu and not trt"])
+def test_unknown_testcase_fails_with_comment_only_models_file(tmp_path, markers):
     model_file = tmp_path / "selection.txt"
     model_file.write_text("# no model filter\n", encoding="utf-8")
     result = subprocess.run(
         [sys.executable, "-m", "pytest", str(Path(__file__).with_name("test_e2e.py")),
-         "--e2e-models-file", str(model_file), "--e2e-testcase", "unknown-testcase", "-q"],
+         "--e2e-models-file", str(model_file), "--e2e-testcase", "unknown-testcase", "-m", markers, "-q"],
         text=True, capture_output=True, timeout=60,
     )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "Fuyu E2E selection matched no testcase" in result.stdout
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "Fuyu E2E selection matched no testcase" in result.stderr
 
 
 def test_tokenizer_rejects_unknown_format_version(tmp_path):
