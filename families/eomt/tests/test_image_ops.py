@@ -189,3 +189,54 @@ def test_unpad_resize_argmax_matches_torch(
     decided = (top2[0] - top2[1]).numpy() > 1e-5
     assert decided.mean() > 0.99
     assert np.array_equal(actual[decided], expected[decided])
+
+
+def test_unpad_matches_fast_processor_unpad_and_square_semantic_postprocess(tmp_path: Path) -> None:
+    import torch
+    from transformers import EomtImageProcessorFast
+
+    processor = EomtImageProcessorFast(
+        size={"shortest_edge": 16, "longest_edge": 16}, do_pad=True, do_split_image=False
+    )
+    classes, score_h, score_w = 5, 16, 16
+    scores = np.random.default_rng(77).random((classes, score_h, score_w), dtype=np.float32)
+    scores[0, 10:, :] = 100.0
+    scores.tofile(tmp_path / "scores.f32")
+
+    # Non-square (10x16): matches processor.unpad_image(), excluding poisoned padded rows 10..15.
+    _run(
+        "argmax",
+        tmp_path / "scores.f32",
+        classes,
+        score_h,
+        score_w,
+        10,
+        16,
+        10,
+        16,
+        tmp_path / "ns.i32",
+    )
+    actual_ns = np.fromfile(tmp_path / "ns.i32", dtype=np.int32).reshape(10, 16)
+    expected_ns = (
+        processor.unpad_image(torch.from_numpy(scores)[None], [(10, 16)], processor.size)[0]
+        .argmax(dim=0)
+        .numpy()
+    )
+    assert np.array_equal(actual_ns, expected_ns)
+
+    # Square (16x16): no padding, identical to resizing full canvas as post_process_semantic_segmentation.
+    _run(
+        "argmax",
+        tmp_path / "scores.f32",
+        classes,
+        score_h,
+        score_w,
+        16,
+        16,
+        16,
+        16,
+        tmp_path / "sq.i32",
+    )
+    actual_sq = np.fromfile(tmp_path / "sq.i32", dtype=np.int32).reshape(16, 16)
+    expected_sq = torch.from_numpy(scores).argmax(dim=0).numpy()
+    assert np.array_equal(actual_sq, expected_sq)
