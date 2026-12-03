@@ -6,10 +6,10 @@ from pathlib import Path
 
 from .config import Config
 from .graph import encode
-from .weights import load_weights
+from .weights import load_weights, tensor_names
 
 
-def build_engine(config, weights, capacity, precision, verbose=False):
+def build_engine(config, weights, capacity, precision, verbose=False, quant=None):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -18,6 +18,9 @@ def build_engine(config, weights, capacity, precision, verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 1
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keeps per-layer tactic names in the plan so the FP8 lowering can be inspected.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     profile = builder.create_optimization_profile()
     for name in ("token_id", "position_id"):
         profile.set_shape(name, (2,), (min(128, capacity),), (capacity,))
@@ -25,7 +28,7 @@ def build_engine(config, weights, capacity, precision, verbose=False):
     tokens = network.add_input("token_id", trt.int32, (-1,))
     positions = network.add_input("position_id", trt.int32, (-1,))
     dtype = trt.bfloat16 if precision == "bf16" else trt.float32
-    output = encode(network, tokens, positions, config, weights, dtype, capacity)
+    output = encode(network, tokens, positions, config, weights, dtype, capacity, quant)
     output.name = "hidden_states"
     network.mark_output(output)
     plan = builder.build_serialized_network(network, settings)
@@ -49,16 +52,17 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise ValueError("EmbeddingGemma2 requires TP1, CP1 and batch size 1")
-    if (
-        request.fp32_layers
-        or request.quantization not in {None, "none"}
-        or any(
-            value is not None
-            for value in (request.image_height, request.image_width, request.video_num_frames)
-        )
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization not in {None, "fp8"}:
+        raise ValueError("EmbeddingGemma2 supports quantization=fp8 only")
+    if quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("EmbeddingGemma2 quantization=fp8 requires bf16 precision")
+    if request.fp32_layers or any(
+        value is not None
+        for value in (request.image_height, request.image_width, request.video_num_frames)
     ):
         raise ValueError(
-            "EmbeddingGemma2 text embeddings do not support multimodal, cache or quantized build options"
+            "EmbeddingGemma2 text embeddings do not support multimodal or fp32_layers build options"
         )
     directory = Path(request.model_dir)
     raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
@@ -74,7 +78,12 @@ def build(request, writer):
         )
     tokenizer = (directory / "tokenizer.json").read_bytes()
     weights = load_weights(directory, config)
-    plan = build_engine(config, weights, capacity, request.precision, request.verbose)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import create_context
+
+        quant = create_context(raw, config, weights, tensor_names(directory))
+    plan = build_engine(config, weights, capacity, request.precision, request.verbose, quant)
     writer.set_header(family="embeddinggemma2", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)

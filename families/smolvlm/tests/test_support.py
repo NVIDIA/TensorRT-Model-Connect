@@ -15,7 +15,7 @@ def test_smolvlm2_checkpoint_resolves_to_this_family():
     assert name == "smolvlm"
     assert support.default_task == "images_text_to_text"
     assert support.tasks == ("images_text_to_text",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_idefics3_checkpoints_are_not_claimed():

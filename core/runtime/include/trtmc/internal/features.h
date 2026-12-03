@@ -142,6 +142,20 @@ struct DocumentRelevanceResult {
     std::vector<float> scores; // One per input document, retaining its order.
     ScoreKind kind{ScoreKind::Unbounded};
 };
+struct TextVideoToRelevanceRequest {
+    VideoView video;
+    Span<const std::string_view> candidates;
+};
+
+class ITextVideoToRelevance {
+  public:
+    using TaskInterface = ITextVideoToRelevance;
+    static constexpr std::string_view kTask = "text_video_to_relevance";
+    virtual ~ITextVideoToRelevance() = default;
+    // One finite logit per candidate, retaining the input order and duplicates.
+    virtual std::vector<float> run(const TextVideoToRelevanceRequest&, ConfigView) = 0;
+};
+
 struct TextQueryDocumentsToRelevanceRequest {
     std::string_view query;
     Span<const std::string_view> documents;
@@ -624,6 +638,23 @@ class IDocumentWordsToTokenFeatures {
     virtual ~IDocumentWordsToTokenFeatures() = default;
     virtual DocumentTokenFeaturesResult run(const DocumentWordsToTokenFeaturesRequest&,
                                             ConfigView) = 0;
+};
+
+// End-exclusive UTF-8 byte offsets. Subject and object are ordered semantic
+// roles, even when the object precedes the subject in the text.
+struct EntityByteSpan {
+    uint64_t begin{0}, end{0};
+};
+struct TextEntityPairToRelationScoresRequest {
+    std::string_view text;
+    EntityByteSpan subject, object;
+};
+class ITextEntityPairToRelationScores {
+  public:
+    using TaskInterface = ITextEntityPairToRelationScores;
+    static constexpr std::string_view kTask = "text_entity_pair_to_relation_scores";
+    virtual ~ITextEntityPairToRelationScores() = default;
+    virtual LabelScoresResult run(const TextEntityPairToRelationScoresRequest&, ConfigView) = 0;
 };
 
 } // namespace trtmc::internal

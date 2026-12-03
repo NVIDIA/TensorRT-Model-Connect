@@ -49,6 +49,8 @@ DType TrtModuleImpl::from_trt_dtype(nvinfer1::DataType dt) {
         return DType::kBFloat16;
     case nvinfer1::DataType::kINT32:
         return DType::kInt32;
+    case nvinfer1::DataType::kINT64:
+        return DType::kInt64;
     case nvinfer1::DataType::kINT8:
         return DType::kInt8;
     case nvinfer1::DataType::kFP8:
@@ -158,6 +160,23 @@ void TrtModuleImpl::discover_tensor_aliases(nvinfer1::ICudaEngine* engine) {
     }
 }
 
+nvinfer1::Dims TrtModuleImpl::initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                            const std::string& name) const {
+    auto dims = engine->getTensorShape(name.c_str());
+    if (dims_are_dynamic(dims)) {
+        if (engine->getTensorIOMode(name.c_str()) != nvinfer1::TensorIOMode::kINPUT)
+            throw std::invalid_argument("dynamic output prebinding is unsupported: " + name);
+        if (profile_idx_ < 0 || engine->getNbOptimizationProfiles() <= profile_idx_)
+            throw std::invalid_argument("dynamic tensor has no selected optimization profile: " +
+                                        name);
+        dims =
+            engine->getProfileShape(name.c_str(), profile_idx_, nvinfer1::OptProfileSelector::kMAX);
+        if (!dims_are_resolved(dims))
+            throw std::invalid_argument("prebinding requires a bounded input profile: " + name);
+    }
+    return dims;
+}
+
 void TrtModuleImpl::validate_initial_external_bindings(
     nvinfer1::ICudaEngine* engine, const std::vector<ModuleExternalBinding>& external_bindings) {
     for (const auto& binding : external_bindings) {
@@ -190,18 +209,13 @@ void TrtModuleImpl::validate_initial_external_binding_identity(
 std::size_t
 TrtModuleImpl::initial_external_binding_required_bytes(nvinfer1::ICudaEngine* engine,
                                                        const ModuleExternalBinding& binding) const {
-    auto dims = engine->getTensorShape(binding.tensor_name.c_str());
-    const bool is_input =
-        engine->getTensorIOMode(binding.tensor_name.c_str()) == nvinfer1::TensorIOMode::kINPUT;
-    if (dims_are_dynamic(dims) && is_input) {
-        if (profile_idx_ < 0 || engine->getNbOptimizationProfiles() <= profile_idx_)
-            throw std::invalid_argument("dynamic tensor '" + binding.tensor_name +
-                                        "' has no selected optimization profile");
-        dims = engine->getProfileShape(binding.tensor_name.c_str(), profile_idx_,
-                                       nvinfer1::OptProfileSelector::kMAX);
-    }
-    if (dims_are_dynamic(dims))
+    const auto declared = engine->getTensorShape(binding.tensor_name.c_str());
+    // A serial context validates the output at its profile maximum after all input shapes
+    // have been set. All other contexts retain the standard static-output rule.
+    if (activation_arena_ && dims_are_dynamic(declared) &&
+        engine->getTensorIOMode(binding.tensor_name.c_str()) == nvinfer1::TensorIOMode::kOUTPUT)
         return 0;
+    const auto dims = initial_external_binding_dims(engine, binding.tensor_name);
     std::vector<int64_t> shape;
     return compute_alloc_bytes(
         dims, from_trt_dtype(engine->getTensorDataType(binding.tensor_name.c_str())), shape);
@@ -336,6 +350,10 @@ void TrtModuleImpl::set_timing_label(std::string label) {
 }
 
 // --- Buffer allocation helpers ---
+
+bool TrtModuleImpl::dims_are_resolved(const nvinfer1::Dims& dims) {
+    return dims.nbDims >= 0 && !dims_are_dynamic(dims);
+}
 
 bool TrtModuleImpl::dims_are_dynamic(const nvinfer1::Dims& dims) {
     for (int32_t d = 0; d < dims.nbDims; ++d)
@@ -577,6 +595,8 @@ void TrtModuleImpl::allocate_single_output(nvinfer1::ICudaEngine* engine, const 
     nvinfer1::Dims out_dims = has_dynamic_shapes_ ? ctx_->getTensorShape(name.c_str())
                                                   : engine->getTensorShape(name.c_str());
 
+    if (initial_external_bindings_.count(name) && !dims_are_resolved(out_dims))
+        throw std::invalid_argument("prebinding requires a bounded output profile: " + name);
     std::vector<int64_t> shape;
     std::size_t nbytes = compute_alloc_bytes(out_dims, dtype, shape);
 
@@ -596,7 +616,7 @@ void TrtModuleImpl::allocate_single_output(nvinfer1::ICudaEngine* engine, const 
     // Data-dependent outputs retain their existing allocation policy.
     entry.lazy_output = activation_arena_ && !backend_managed_cuda_graph_ &&
                         dims_are_dynamic(engine->getTensorShape(name.c_str())) &&
-                        out_dims.nbDims >= 0 && !dims_are_dynamic(out_dims);
+                        dims_are_resolved(out_dims);
     assign_initial_output_storage(name, entry);
 
     if (entry.d_ptr)
@@ -617,7 +637,7 @@ void TrtModuleImpl::ensure_output_buffers() {
 
 void TrtModuleImpl::ensure_output_buffer(const std::string& name, BufferEntry& entry) {
     const auto dims = ctx_->getTensorShape(name.c_str());
-    if (dims.nbDims < 0 || dims_are_dynamic(dims))
+    if (!dims_are_resolved(dims))
         throw std::runtime_error("TensorRT output shape is unresolved for '" + name + "'");
     std::vector<int64_t> runtime_shape;
     const auto required_bytes = compute_alloc_bytes(dims, entry.dtype, runtime_shape);
@@ -787,7 +807,11 @@ TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
         auto& staging = host_output_staging_[name];
         if (entry.lazy_output)
             staging.resize(runtime_nbytes);
-        cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
+        const auto status =
+            cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess)
+            throw std::runtime_error("TensorRT output transfer failed for " + name + ": " +
+                                     cudaGetErrorString(status));
 
         Tensor t;
         t.data = staging.data();

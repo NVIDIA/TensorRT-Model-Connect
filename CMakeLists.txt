@@ -182,6 +182,7 @@ add_library(trtmc_c SHARED
   core/api/runtime/action.cpp
   core/api/runtime/recurrent.cpp
   core/api/runtime/structure.cpp
+  core/api/runtime/ranking.cpp
 )
 add_library(trtmc::c ALIAS trtmc_c)
 target_include_directories(trtmc_c
@@ -783,6 +784,20 @@ if(TRTMC_BUILD_TESTS)
   add_dependencies(test_cli trtmc_test_default_runtime_root)
   add_test(NAME family_loader COMMAND test_family_loader "${_trtmc_test_runtime_root}")
 
+  if(TRTMC_BUILD_BACKEND_TRT)
+    add_executable(test_trt_backend_without_cuda core/runtime/tests/test_trt_backend_without_cuda.cpp)
+    target_include_directories(test_trt_backend_without_cuda PRIVATE
+      ${PROJECT_SOURCE_DIR}/core/runtime/include
+    )
+    target_include_directories(test_trt_backend_without_cuda SYSTEM PRIVATE
+      ${CUDAToolkit_INCLUDE_DIRS}
+    )
+    target_link_libraries(test_trt_backend_without_cuda PRIVATE trtmc_backend_trt)
+    target_compile_options(test_trt_backend_without_cuda PRIVATE ${TRTMC_CXX_WARNINGS} "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror>")
+    add_test(NAME trt_backend_without_cuda COMMAND test_trt_backend_without_cuda)
+    set_tests_properties(trt_backend_without_cuda PROPERTIES LABELS cpu)
+  endif()
+
   set(_trtmc_api_test_runtime_root "${CMAKE_BINARY_DIR}/tests/api-runtime")
   add_library(trtmc_api_test_backend SHARED core/runtime/tests/fake_backend.cpp)
   target_include_directories(trtmc_api_test_backend PRIVATE
@@ -826,7 +841,7 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME sdk_cli_e2e COMMAND test_sdk_cli "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_cli_e2e PROPERTIES LABELS "cpu;e2e")
 
-  foreach(_trtmc_fixture IN ITEMS text image image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud)
+  foreach(_trtmc_fixture IN ITEMS text image image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud ranking)
     add_library(trtmc_api_test_${_trtmc_fixture}_family SHARED
       core/api/tests/${_trtmc_fixture}_family.cpp
     )
@@ -962,7 +977,7 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME sdk_language_cli_e2e COMMAND test_sdk_language_cli "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_language_cli_e2e PROPERTIES LABELS "cpu;e2e")
 
-  foreach(_trtmc_group IN ITEMS image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud)
+  foreach(_trtmc_group IN ITEMS image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud ranking)
     add_executable(test_${_trtmc_group}_c_api core/api/tests/${_trtmc_group}_c_test.c)
     add_executable(test_${_trtmc_group}_cpp_api core/api/tests/${_trtmc_group}_test.cpp)
     foreach(_trtmc_language IN ITEMS c cpp)
@@ -1096,6 +1111,10 @@ if(TRTMC_BUILD_TESTS)
     ${TRTMC_CUDART_LIBRARY}
   )
   target_compile_options(test_trt_module_dynamic_input PRIVATE ${TRTMC_CXX_WARNINGS})
+  target_link_libraries(test_trt_module_dynamic_input PRIVATE ${CMAKE_DL_LIBS})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_trt_module_dynamic_input PRIVATE "-Wl,--export-dynamic-symbol=cudaMemcpy")
+  endif()
   add_test(NAME trt_module_dynamic_input COMMAND test_trt_module_dynamic_input)
   set_tests_properties(trt_module_dynamic_input PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
   endif()

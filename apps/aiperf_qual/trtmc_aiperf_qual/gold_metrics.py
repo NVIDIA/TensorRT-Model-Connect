@@ -15,7 +15,7 @@ import json
 import math
 import os
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -592,6 +592,20 @@ def audio_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] 
     return match, reason
 
 
+def text_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] | None,
+                gate: Mapping[str, Any]) -> tuple[bool | None, str]:
+    """Generated text (a caption) against the native text: the character edit distance over the longer text
+    (case and whitespace folded, the plugins' ``parity_edit_distance``) at most ``max_distance``. An empty native
+    text is no evidence."""
+    from trtmc_aiperf_plugins.accuracy import normalized_edit_distance
+
+    mine, theirs = _text(candidate), _text(native)
+    if not theirs.strip():
+        return None, "no native text"
+    distance = normalized_edit_distance(mine, theirs)
+    return distance <= float(gate.get("max_distance", 0.0)), f"edit distance {distance:.3f}: {mine[:80]!r} vs {theirs[:80]!r}"
+
+
 @lru_cache(maxsize=None)
 def _family_checker(entrypoint: str) -> Callable:
     module, separator, name = entrypoint.partition(":")
@@ -616,7 +630,7 @@ PARITY: dict[str, Callable[..., tuple[bool | None, str]]] = {"family_parity": fa
                                                       "geometry_parity": geometry_parity,
                                                       "action_parity": action_parity, "disparity_parity": disparity_parity,
                                                       "audio_parity": audio_parity, "structure_parity": structure_parity,
-                                                      "pose_parity": pose_parity}
+                                                      "pose_parity": pose_parity, "text_parity": text_parity}
 # Parity metrics that read the output files the servers write (their artifacts are kept).
 ARTIFACT_METRICS = {"geometry_parity", "disparity_parity", "structure_parity"}
 
@@ -774,11 +788,18 @@ def mean_percent(units: Sequence[float]) -> float:
 
 def point_forecast(observation: Mapping[str, Any] | None, length: int) -> list[float]:
     """The point forecast of an output with ``length`` values: the values themselves, or the median
-    row of a quantile forecast ([1, quantiles, horizon], e.g. Chronos-Bolt's nine)."""
+    quantile of a quantile forecast: the ``series_to_quantile_forecast`` Task's [quantile, horizon, channel]
+    (the 0.5 level, else the middle one), or a pipeline's [1, quantiles, horizon] (e.g. Chronos-Bolt's nine)."""
     values = [float(value) for value in (observation or {}).get("values") or []]
     if len(values) == length:
         return values
     shape = (observation or {}).get("shape") or []
+    if list((observation or {}).get("axes") or []) == ["quantile", "horizon", "channel"]:
+        if len(shape) != 3 or shape[1] * shape[2] != length or len(values) != shape[0] * length:
+            return []
+        levels = [float(level) for level in (observation or {}).get("quantile_levels") or []]
+        middle = levels.index(0.5) if 0.5 in levels else shape[0] // 2
+        return values[middle * length:(middle + 1) * length]
     if len(shape) == 3 and len(values) == shape[1] * shape[2] and shape[2] == length:
         middle = shape[1] // 2
         return values[middle * length:(middle + 1) * length]
@@ -826,7 +847,8 @@ def chrf(units: Sequence[Sequence[float]]) -> float:
     return _chrf_metric()._compute_score_from_stats([sum(column) for column in zip(*units)]).score
 
 
-def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[int, Any]) -> list[float]:
+def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[int, Any], *,
+                   foreground_threshold: float = 0.0) -> list[float]:
     """Per object: the IoU of the highest-scoring predicted mask (``masks``: num_masks x H x W logits or
     0/1, ``iou_scores``) with the gold object mask (a polygon on the image)."""
     import numpy as np
@@ -845,7 +867,7 @@ def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[
             continue
         scores = list(observation.get("iou_scores") or [0.0] * count)[:count]
         best = int(np.argmax(scores)) if scores else 0
-        predicted = values.reshape(count, height, width)[best] > 0
+        predicted = values.reshape(count, height, width)[best] > foreground_threshold
         if predicted.shape != gold.shape:
             rows = np.arange(gold.shape[0]) * height // gold.shape[0]
             columns = np.arange(gold.shape[1]) * width // gold.shape[1]
@@ -1090,7 +1112,8 @@ def _value_answer(problem: Mapping[str, Any], observation: Mapping[str, Any]) ->
 # output that does not is a missing answer (an error), never scored as zeros or an empty prediction.
 ANSWERS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], bool]] = {
     "chrf": _text_answer, "wer": _text_answer, "cer": _text_answer, "coco_map": _detections_answer, "forecast_mse": _forecast_answer,
-    "miou": _label_map_answer, "point_miou": _point_labels_answer, "mask_iou": _masks_answer, "precomputed_mean": _value_answer,
+    "miou": _label_map_answer, "point_miou": _point_labels_answer, "mask_iou": _masks_answer,
+    "probability_mask_iou": _masks_answer, "precomputed_mean": _value_answer,
     "sts_spearman": _vector_answer, "rerank_ndcg": _scores_answer, "retrieval_ndcg": _vector_answer,
     "retrieval_ndcg10": _vector_answer}
 
@@ -1109,6 +1132,8 @@ CORPUS: dict[str, tuple[Callable, Callable, bool]] = {"chrf": (translation_units
                                                       "miou": (miou_units, miou, True),
                                                       "point_miou": (point_miou_units, miou, True),
                                                       "mask_iou": (mask_iou_units, mean_percent, True),
+                                                      "probability_mask_iou": (partial(mask_iou_units, foreground_threshold=0.5),
+                                                                               mean_percent, True),
                                                       "precomputed_mean": (precomputed_units, mean, True),
                                                       "wer": (wer_units, wer, False),
                                                       "cer": (cer_units, wer, False),  # the same error rate

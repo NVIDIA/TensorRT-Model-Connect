@@ -272,6 +272,12 @@ struct RelevanceStorage final : ResultStorage {
     }
     trtmc_relevance_view_v1 view{};
 };
+struct VideoRelevanceStorage final : ResultStorage {
+    explicit VideoRelevanceStorage(std::vector<float> scores)
+        : scores(std::move(scores)), view{this->scores.data(), this->scores.size()} {}
+    std::vector<float> scores;
+    trtmc_f32_view view;
+};
 struct DocumentRelevanceStorage final : ResultStorage {
     explicit DocumentRelevanceStorage(internal::DocumentRelevanceResult result)
         : value(std::move(result)) {
@@ -539,6 +545,26 @@ const trtmc_document_words_to_token_features_api_v1 document_features_api{
     document_features_run,
     result_view<DocumentTokenFeaturesStorage, trtmc_document_token_features_view_v1>};
 
+internal::TextEntityPairToRelationScoresRequest
+convert(const trtmc_text_entity_pair_to_relation_scores_request_v1& input) {
+    const auto text = string_view(input.text);
+    const auto span = [&](const trtmc_entity_byte_span_v1& value) {
+        require(value.begin < value.end && value.end <= text.size(),
+                "entity byte span is empty or out of range");
+        const auto boundary = [&](uint64_t offset) {
+            return offset == text.size() ||
+                   (static_cast<unsigned char>(text[offset]) & 0xC0) != 0x80;
+        };
+        require(boundary(value.begin) && boundary(value.end),
+                "entity byte span splits a UTF-8 code point");
+        return internal::EntityByteSpan{value.begin, value.end};
+    };
+    const auto subject = span(input.subject), object = span(input.object);
+    require(subject.end <= object.begin || object.end <= subject.begin,
+            "entity spans must be disjoint");
+    return {text, subject, object};
+}
+
 template <class Interface, class Request, class Storage>
 trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
                             const trtmc_config_view_v1* config, trtmc_result** out,
@@ -560,6 +586,12 @@ trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
                            "pretraining relation scores require explicit relation labels");
         if constexpr (std::is_same_v<Interface, internal::IImageToClassScores>)
             require_class_identity(result);
+        if constexpr (std::is_same_v<Interface, internal::ITextEntityPairToRelationScores>) {
+            result_require(!result.scores.empty() && result.labels.size() == result.scores.size(),
+                           "entity relation scores require one explicit label per score");
+            for (const auto& label : result.labels)
+                result_require(!label.empty(), "entity relation labels must be nonempty");
+        }
         *out = make_result<Storage>(std::move(result));
     });
 }
@@ -728,6 +760,46 @@ const trtmc_image_to_class_scores_api_v1 image_to_class_scores_api = {
     run<internal::IImageToClassScores, trtmc_image_to_class_scores_request_v1, LabelScoresStorage>,
     label_scores_result_view};
 static_assert(offsetof(trtmc_image_to_class_scores_api_v1, header) == 0);
+
+trtmc_status TRTMC_CALL video_relevance_run(trtmc_model* model,
+                                            const trtmc_text_video_to_relevance_request_v1* input,
+                                            const trtmc_config_view_v1* config, trtmc_result** out,
+                                            trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(input && out, "video relevance request and output are required");
+        const auto source = checked_span(input->candidates.data, input->candidates.size);
+        require(!source.empty(), "video relevance requires at least one candidate");
+        std::vector<internal::ImageView> frames;
+        const auto video = video_input(input->video, frames);
+        std::vector<std::string_view> candidates;
+        candidates.reserve(source.size());
+        for (const auto candidate : source)
+            candidates.push_back(string_view(candidate));
+        const internal::TextVideoToRelevanceRequest request{video,
+                                                            {candidates.data(), candidates.size()}};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family = require_interface<internal::ITextVideoToRelevance>(
+            model, internal::ITextVideoToRelevance::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::ITextVideoToRelevance>(),
+                             options.view());
+        auto scores = family.run(request, options.view());
+        result_require(scores.size() == candidates.size(),
+                       "video relevance score count differs from candidate count");
+        for (const float score : scores)
+            result_require(std::isfinite(score), "video relevance score is nonfinite");
+        *out = make_result<VideoRelevanceStorage>(std::move(scores));
+    });
+}
+
+const trtmc_text_video_to_relevance_api_v1 text_video_to_relevance_api = {
+    {1, 0, sizeof(trtmc_text_video_to_relevance_api_v1)},
+    video_relevance_run,
+    result_view<VideoRelevanceStorage, trtmc_f32_view>};
+static_assert(offsetof(trtmc_text_video_to_relevance_api_v1, header) == 0);
 
 trtmc_status TRTMC_CALL query_documents_run(
     trtmc_model* model, const trtmc_text_query_documents_to_relevance_request_v1* input,
@@ -1006,6 +1078,12 @@ const trtmc_spatial_features_to_class_scores_api_v1 spatial_features_api = {
     {1, 0, sizeof(spatial_features_api)}, run, view};
 static_assert(offsetof(trtmc_spatial_features_to_class_scores_api_v1, header) == 0);
 
+const trtmc_text_entity_pair_to_relation_scores_api_v1 entity_relation_api{
+    {1, 0, sizeof(entity_relation_api)},
+    run<internal::ITextEntityPairToRelationScores,
+        trtmc_text_entity_pair_to_relation_scores_request_v1, LabelScoresStorage>,
+    label_scores_result_view};
+
 const TaskBinding bindings[] = {
     {internal::ISpatialFeaturesToClassScores::kTask, 1, 0, &spatial_features_api.header},
     {internal::IVideoToTokenFeatures::kTask, 1, 0, &video_to_token_features_api.header},
@@ -1034,6 +1112,7 @@ const TaskBinding bindings[] = {
     {internal::IMaskedTextToTokenScores::kTask, 1, 0, &masked_text_to_token_scores_api.header},
     {internal::ITextPairToPretrainingRelationScores::kTask, 1, 0,
      &text_pair_to_pretraining_relation_scores_api.header},
+    {internal::ITextEntityPairToRelationScores::kTask, 1, 0, &entity_relation_api.header},
     {internal::ITextToReplacedTokenScores::kTask, 1, 0, &text_to_replaced_token_scores_api.header},
     {internal::ITextPredictionPositionsToTokenScores::kTask, 1, 0,
      &text_prediction_positions_to_token_scores_api.header},
@@ -1044,6 +1123,7 @@ const TaskBinding bindings[] = {
     {internal::IImageTextToEmbedding::kTask, 1, 0, &image_text_to_embedding_api.header},
     {internal::IPointsToEmbedding::kTask, 1, 0, &points_to_embedding_api.header},
     {internal::ITextPairToRelevance::kTask, 1, 0, &text_pair_to_relevance_api.header},
+    {internal::ITextVideoToRelevance::kTask, 1, 0, &text_video_to_relevance_api.header},
     {internal::ITextImageToRelevance::kTask, 1, 0, &text_image_to_relevance_api.header},
     {internal::ITextImageTextToRelevance::kTask, 1, 0, &text_image_text_to_relevance_api.header},
     {internal::IImageToClassScores::kTask, 1, 0, &image_to_class_scores_api.header},

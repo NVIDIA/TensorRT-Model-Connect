@@ -57,6 +57,21 @@ and 261 s, a Chinese clip, an output limit and a forced language. For the 23 s c
 tokens) takes 11 ms and each generated token about 2 ms; the front end and encoder are reported separately as
 `setup_ms`.
 
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantization. The 0.6B
+decoder (28 layers, width 1024: about 0.44B parameters in its projections plus
+a 0.16B tied embedding) generates one token per step at batch 1, and each
+generated token takes about 2 ms (above). Reading all BF16 decoder weights
+once (about 1.2 GB) takes about 0.15 ms at B200 memory bandwidth (estimate,
+8 TB/s), so decode is bound by kernel launches and small GEMMs, not by weight
+reads: FP8 projections could save at most a few percent of a step, and NVFP4
+less on top. The audio encoder (18 layers, width 896) runs before decoding
+(up to 64 s of audio per launch) and is reported in `setup_ms`. The closest measured precedent: the `qwen`
+family ships FP8 on Qwen3-0.6B for `up_proj` only, and on Qwen3-0.6B NVFP4
+gave no clear decode gain over FP8 (0.96x to 1.05x) with more KL (see
+`families/qwen/README.md`). Not measured on GPU for this family.
+
 ## Not built
 
 - The forced-aligner head (`Qwen3ASRForTokenClassification`) and word timestamps.

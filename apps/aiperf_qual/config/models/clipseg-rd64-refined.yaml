@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/clipseg/reference/adapter.py
+
+# CLIPSeg returns foreground probabilities. Score the same RefCOCO dataset
+# at the probability threshold, keeping the benchmark's IoU margin.
+absolute: [{name: sam3_text, metric: probability_mask_iou}]

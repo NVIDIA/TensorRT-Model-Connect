@@ -12,6 +12,17 @@ const test = require('node:test');
 const modelSupportInventoryPlugin = require('./index');
 const {collectModelSupportInventory} = modelSupportInventoryPlugin;
 
+test('structured ranking exposes a local recipe without unsupported CLI or HF claims', context => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'structured_ranking');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'structured_ranking');
+  assert.equal(recipe.label, 'Structured ranking');
+  assert.equal(recipe.recipeCount, 1);
+  assert.deepEqual(recipe.families[0].cliCommands, []);
+  assert.equal(recipe.hfUrl, null);
+});
+
 test('head-score recipes are discovered without hidden or vocabulary claims', () => {
   const root = repository();
   addTaskManifest(root, 'text_to_head_scores');
@@ -179,6 +190,7 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
     'pose_hypotheses_crops_to_refined_poses',
     'batch_series_to_point_forecast',
     'recurrent_tokens_to_logits',
+    'text_entity_pair_to_relation_scores',
     'text_to_audio_video',
   ]) addTaskManifest(root, task);
   const inventory = collectModelSupportInventory(root);

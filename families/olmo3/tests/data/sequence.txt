@@ -1,0 +1,1 @@
+What comes next in the sequence 2, 4, 6, 8? Reply with only the next two integers, separated by a comma.

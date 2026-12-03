@@ -171,6 +171,20 @@ typedef struct {
     uint64_t count;
     uint32_t kind;
 } trtmc_document_relevance_view_v1;
+/* One clip and a nonempty list of candidate texts. Candidates may repeat.
+ * The result owns one finite float32 logit per candidate, in request order. */
+typedef struct {
+    trtmc_video_view_v1 video;
+    trtmc_strings_view candidates;
+} trtmc_text_video_to_relevance_request_v1;
+#define TRTMC_TASK_TEXT_VIDEO_TO_RELEVANCE "text_video_to_relevance"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_text_video_to_relevance_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_f32_view*, trtmc_error**);
+} trtmc_text_video_to_relevance_api_v1;
+
 typedef struct {
     trtmc_string_view query;
     trtmc_strings_view documents;
@@ -714,6 +728,25 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
                                           trtmc_document_token_features_view_v1*, trtmc_error**);
 } trtmc_document_words_to_token_features_api_v1;
+
+/* End-exclusive UTF-8 byte offsets into the supplied text. Entity spans are
+ * nonempty, disjoint and retain subject/object roles regardless of text order. */
+typedef struct {
+    uint64_t begin, end;
+} trtmc_entity_byte_span_v1;
+typedef struct {
+    trtmc_string_view text;
+    trtmc_entity_byte_span_v1 subject, object;
+} trtmc_text_entity_pair_to_relation_scores_request_v1;
+#define TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES "text_entity_pair_to_relation_scores"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*,
+                                  const trtmc_text_entity_pair_to_relation_scores_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_label_scores_view_v1*,
+                                          trtmc_error**);
+} trtmc_text_entity_pair_to_relation_scores_api_v1;
 
 #ifdef __cplusplus
 }

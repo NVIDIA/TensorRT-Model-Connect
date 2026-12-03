@@ -432,6 +432,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/include/trtmc/internal/perception.h",
         "core/runtime/include/trtmc/internal/point_cloud.h",
         "core/runtime/include/trtmc/internal/recurrent.h",
+        "core/runtime/include/trtmc/internal/ranking.h",
         "core/runtime/include/trtmc/internal/scores.h",
         "core/runtime/include/trtmc/internal/speech.h",
         "core/runtime/include/trtmc/internal/stream.h",
@@ -457,6 +458,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/tests/test_internal_config.cpp",
         "core/runtime/tests/test_runtime_cache_persistence.cpp",
         "core/runtime/tests/test_task_api.cpp",
+        "core/runtime/tests/test_trt_backend_without_cuda.cpp",
         "core/runtime/tests/test_trt_module_dynamic_input.cpp",
     }
     expected_api = {
@@ -509,7 +511,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
     for group in (
         "audio", "features", "numeric", "stream", "video", "perception",
         "language", "tracking", "speech", "action", "recurrent", "structure",
-        "point_cloud",
+        "point_cloud", "ranking",
     ):
         expected_api.update(
             {
@@ -532,6 +534,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/legal_header_exceptions.toml",
         "tools/legal_headers.py",
         "tools/model_ci.py",
+        "tools/nightly_waive_list.json",
         "tools/model_benchmark.py",
         "tools/pr_metadata.py",
         "tools/test_impact.py",
@@ -561,6 +564,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/tests/test_family_impact.py",
         "tools/tests/test_merge_ready_slack_alert.py",
         "tools/tests/test_new_ci.py",
+        "tools/tests/test_nightly_waive_list.py",
         "tools/tests/test_model_benchmark.py",
         "tools/tests/test_pr_metadata.py",
         "tools/tests/test_process_github_files.py",
@@ -1074,7 +1078,7 @@ def test_dependency_declarations_are_thin_and_family_owned() -> None:
         "serve",
         "test",
     }
-    assert 'edgellm = ["tensorrt-edgellm==0.11.0"]' in optional
+    assert 'edgellm = ["tensorrt-edgellm==0.12.0"]' in optional
 
     requirements = sorted(FAMILIES.glob("*/requirements.txt")) + sorted(
         FAMILIES.glob("*/tests/requirements.txt")

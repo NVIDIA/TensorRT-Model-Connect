@@ -138,6 +138,8 @@ class TrtModuleImpl final : public ITrtModule {
     void cleanup_failed_initialization() noexcept;
     void allocate_buffers(nvinfer1::ICudaEngine* engine);
     void discover_tensor_aliases(nvinfer1::ICudaEngine* engine);
+    nvinfer1::Dims initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                 const std::string& name) const;
     void
     validate_initial_external_bindings(nvinfer1::ICudaEngine* engine,
                                        const std::vector<ModuleExternalBinding>& external_bindings);
@@ -190,6 +192,7 @@ class TrtModuleImpl final : public ITrtModule {
     void record_timed_enqueue();
     bool bind_tensor_address(const std::string& name, const BufferEntry& entry);
     bool attach_distributed_communicator();
+    static bool dims_are_resolved(const nvinfer1::Dims& dims);
     static bool dims_are_dynamic(const nvinfer1::Dims& dims);
     static std::vector<int64_t> dims_to_shape(const nvinfer1::Dims& dims);
     static std::size_t compute_alloc_bytes(const nvinfer1::Dims& dims, DType dtype,

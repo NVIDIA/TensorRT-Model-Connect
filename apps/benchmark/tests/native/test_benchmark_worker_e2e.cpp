@@ -423,6 +423,15 @@ int main(int argc, char** argv) {
         sdk["request"] = text_request.at("request");
         for (const auto* id : {"text_continuation", "conditional_text_generation"}) {
             write_bundle(bundle_path, id, "text_fixture");
+            sdk["request"] = {{"prompt", "Hello"}, {"use_chat_template", false}};
+            check(
+                invoke().at("output_summary").at("text").get<std::string>().find("Hello") !=
+                    std::string::npos,
+                "the completions route can pass a raw prompt to a Task without a template option");
+            sdk["request"]["use_chat_template"] = true;
+            check(invoke(false).at("error").get<std::string>().find("use_chat_template") !=
+                      std::string::npos,
+                  "a template request still fails when the Task has no template option");
             sdk["request"] = {{"token_ids", {7, 9}}, {"config", {{"suffix", "done"}}}};
             const auto tokens = invoke().at("output_summary").at("text").get<std::string>();
             check(tokens.find("tokens:7:9done") != std::string::npos,

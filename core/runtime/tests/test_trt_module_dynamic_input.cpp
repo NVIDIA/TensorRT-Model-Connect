@@ -9,15 +9,35 @@
 
 #include <NvInfer.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <filesystem>
 #include <fstream>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+
+#if defined(__linux__)
+namespace {
+std::atomic<bool> reject_next_download{false};
+}
+
+// Inject a transfer failure at the real backend's CUDA boundary.
+extern "C" cudaError_t CUDARTAPI cudaMemcpy(void* destination, const void* source,
+                                            std::size_t bytes, cudaMemcpyKind kind) {
+    if (kind == cudaMemcpyDeviceToHost && reject_next_download.exchange(false))
+        return cudaErrorInvalidValue;
+    using Copy = cudaError_t(CUDARTAPI*)(void*, const void*, std::size_t, cudaMemcpyKind);
+    static const auto copy = reinterpret_cast<Copy>(dlsym(RTLD_NEXT, "cudaMemcpy"));
+    return copy ? copy(destination, source, bytes, kind) : cudaErrorUnknown;
+}
+#endif
 
 namespace trtmc {
 
@@ -243,6 +263,41 @@ void test_external_dynamic_input_stays_external(nvinfer1::ICudaEngine& engine,
         (void)module.forward({{"input", trtmc::Tensor{values, {2}, trtmc::DType::kFloat32}}});
         check(module.device_ptr("input") == external,
               "forward preserves the pre-bound dynamic input buffer");
+    }
+    cudaFree(external);
+}
+
+void test_constructor_prebinding_uses_dynamic_profile_capacity(nvinfer1::ICudaEngine& engine,
+                                                               cudaStream_t stream) {
+    void* external = nullptr;
+    check(cudaMalloc(&external, 4 * sizeof(float)) == cudaSuccess, "allocate profile-max buffer");
+    if (!external)
+        return;
+    {
+        std::vector<trtmc::ModuleExternalBinding> bindings{{"input", external, 4 * sizeof(float)}};
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream, 0, nullptr,
+                                    bindings);
+        check(module.ok(), "bounded dynamic input accepts profile-max prebinding");
+        float values[] = {3.0F, 4.0F};
+        const auto output =
+            module.forward({{"input", trtmc::Tensor{values, {2}, trtmc::DType::kFloat32}}});
+        check(module.device_ptr("input") == external,
+              "dynamic prebinding retains borrowed storage");
+        const auto* data = static_cast<const float*>(output.at("output").data);
+        check(data[0] == 3.0F && data[1] == 4.0F, "prebound dynamic input executes correctly");
+    }
+    {
+        std::vector<trtmc::ModuleExternalBinding> bindings{{"input", external, 3 * sizeof(float)}};
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream, 0, nullptr,
+                                    bindings);
+        check(!module.ok(),
+              "reject prebinding smaller than maximum profile even for a short request");
+    }
+    {
+        std::vector<trtmc::ModuleExternalBinding> bindings{{"output", external, 4 * sizeof(float)}};
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream, 0, nullptr,
+                                    bindings);
+        check(!module.ok(), "dynamic output prebinding remains unsupported");
     }
     cudaFree(external);
 }
@@ -524,6 +579,14 @@ void test_serial_external_output_stays_external(nvinfer1::ICudaEngine& engine,
     }
     check(cudaMemset(external, 0, 4 * sizeof(float)) == cudaSuccess,
           "destroying a serial module does not free externally owned output memory");
+    {
+        auto arena = std::make_shared<RecordingActivationArena>();
+        const std::vector<trtmc::ModuleExternalBinding> bindings{
+            {"output", external, 3 * sizeof(float)}};
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream, 0, nullptr,
+                                    bindings, false, arena);
+        check(!module.ok(), "serial dynamic output requires capacity for the profile maximum");
+    }
     cudaFree(external);
 }
 
@@ -674,6 +737,35 @@ void test_real_rtx_activation_arena(cudaStream_t stream) {
     }
 }
 
+#if defined(__linux__)
+void test_failed_download_never_returns_previous_output(nvinfer1::ICudaEngine& engine,
+                                                        cudaStream_t stream) {
+    for (bool graph : {false, true}) {
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream);
+        if (graph)
+            module.enable_cuda_graph();
+        float first[] = {1, 2, 3, 4}, next[] = {5, 6, 7, 8};
+        (void)module.forward({{"input", trtmc::Tensor{first, {4}, trtmc::DType::kFloat32}}});
+        reject_next_download = true;
+        bool rejected = false;
+        try {
+            (void)module.forward({{"input", trtmc::Tensor{next, {4}, trtmc::DType::kFloat32}}});
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).find("output transfer failed for output") !=
+                       std::string::npos;
+        }
+        check(!reject_next_download, "download failure injection reached CUDA copy");
+        reject_next_download = false;
+        check(rejected, "failed download throws instead of returning stale output");
+        const auto result =
+            module.forward({{"input", trtmc::Tensor{next, {4}, trtmc::DType::kFloat32}}});
+        const auto* values = static_cast<const float*>(result.at("output").data);
+        check(result.at("output").numel() == 4 && values[0] == 5 && values[3] == 8,
+              "successful request after failed download returns current output");
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -691,7 +783,12 @@ int main() {
     if (cudaStreamCreate(&stream) != cudaSuccess)
         return 1;
     test_constructor_rejects_vectorized_fp8(stream);
+    check(trtmc::dtype_size(trtmc::DType::kInt64) == 8, "INT64 uses eight-byte storage");
+    check(trtmc::TrtModuleImplTestPeer::from_trt_dtype(nvinfer1::DataType::kINT64) ==
+              trtmc::DType::kInt64,
+          "INT64 TensorRT mapping");
     test_first_forward_allocates_unbound_dynamic_input(*engine, stream);
+    test_constructor_prebinding_uses_dynamic_profile_capacity(*engine, stream);
     test_external_dynamic_input_stays_external(*engine, stream);
     test_backend_managed_graph_does_not_enable_nested_capture(*engine, stream);
     test_rejected_shape_fails_without_poisoning_the_next_request(*engine, stream);
@@ -703,6 +800,9 @@ int main() {
     test_serial_external_input_stays_external(*engine, stream);
     test_serial_external_output_stays_external(*engine, stream);
     test_real_rtx_activation_arena(stream);
+#if defined(__linux__)
+    test_failed_download_never_returns_previous_output(*static_engine, stream);
+#endif
     cudaStreamDestroy(stream);
     return failures;
 }

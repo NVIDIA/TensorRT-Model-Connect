@@ -8,5 +8,5 @@ describe = family_support(
     model_types=("qwen2_5_omni",),
     tasks=("text_continuation",),
     default_task="text_continuation",
-    default_precision="fp32",
+    default_precision="fp16",
 )

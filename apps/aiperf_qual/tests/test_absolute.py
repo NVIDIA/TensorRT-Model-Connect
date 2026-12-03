@@ -295,6 +295,12 @@ def test_forecasts_are_scored_on_the_point_or_median_quantile_forecast():
     assert gold_metrics.point_forecast({"values": [1.0, 2.0]}, 2) == [1.0, 2.0]
     quantiles = {"values": [0, 0, 1, 2, 9, 9], "shape": [1, 3, 2]}  # median row: [1, 2]
     assert gold_metrics.point_forecast(quantiles, 2) == [1.0, 2.0]
+    # the Task's [quantile, horizon, channel]: the 0.5 level's [horizon, channel] values
+    task = {"values": [0, 0, 7, 7, 1, 2, 9, 9], "shape": [4, 2, 1], "axes": ["quantile", "horizon", "channel"],
+            "quantile_levels": [0.1, 0.2, 0.5, 0.9]}
+    assert gold_metrics.point_forecast(task, 2) == [1.0, 2.0]
+    assert gold_metrics.point_forecast({**task, "quantile_levels": []}, 2) == [1.0, 2.0]  # the middle level
+    assert gold_metrics.point_forecast({**task, "shape": [4, 3, 1]}, 2) == []
     gold = {"values": [1.0, 4.0], "mean": [0.0], "std": [1.0]}
     units = gold_metrics.forecast_units([{"gold": gold}], {0: {"values": [1.0, 2.0]}})
     assert units == [(4.0, 2.0)] and gold_metrics.mse(units) == 2.0
@@ -385,6 +391,18 @@ def test_prompted_masks_are_scored_against_the_object_polygon():
     units = gold_metrics.mask_iou_units([{"gold": gold}], {0: best_second})
     assert units[0] == pytest.approx(polygon_mask(polygon, size).sum() / (5 * 4))
     assert gold_metrics.mask_iou_units([{"gold": gold}], {}) == [0.0]
+
+
+def test_prompted_mask_probabilities_use_the_half_probability_threshold():
+    from trtmc_aiperf_qual import gold_metrics
+    from trtmc_aiperf_qual.suites import polygon_mask
+
+    polygon, size = [0, 0, 3, 0, 3, 3, 0, 3], [8, 4]
+    mask = polygon_mask(polygon, size)
+    options = {"height": 4, "width": 8, "masks": [0.9 if pixel else 0.1 for pixel in mask.flat]}
+    problems = [{"gold": {"polygon": polygon, "image_size": size}}]
+    units, _, _ = gold_metrics.CORPUS["probability_mask_iou"]
+    assert units(problems, {0: options}) == [1.0]
 
 
 def test_geneval_runs_only_for_the_image_families():

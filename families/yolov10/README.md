@@ -4,91 +4,99 @@ This family builds YOLOv10 detectors (`jameslahm/yolov10n`, `yolov10s`,
 `yolov10x`) for `image_to_boxes` as one end-to-end TensorRT engine: 640 x 640
 input, batch 1, fp16 or fp32 (the manifests use fp16). The one-to-one head emits
 one box per object, so decode and top-k run in the engine and no non-max
-suppression is needed. The family has no quantized build.
+suppression is needed. `--quantization fp8` builds an FP8 engine for
+`yolov10x` (see below); the default stays unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the convolutions was built and measured on TensorRT
-11.4 (and 11.1) for `jameslahm/yolov10x`. It is not shipped: the plan is 43%
-smaller, but latency stays at the fp16 level (0.98x to 1.02x at batch 1) and COCO
-AP drops by 0.3 point. On yolov10n and yolov10s FP8 is slower than fp16. This
-section records the recipe, the method and the numbers, so that the study does
-not have to be repeated. The FP8 code was not merged; this family has no FP8
-build.
+`--quantization fp8` (with the default fp16 precision) quantizes the
+convolutions of `jameslahm/yolov10x` to FP8. The default build is unchanged
+(`--quantization none`). FP8 makes the plan 43% smaller at the fp16 latency
+and lowers COCO AP by 0.3 point. yolov10n and yolov10s have no FP8 scales and
+raise: FP8 is slower than fp16 for them (0.93x / 0.97x) and loses 0.35 to 0.9
+AP point.
 
-### Summary and decision
+### Summary
 
-| Item | fp16 (manifest) | FP8 (fp16 engine) | FP8 vs fp16 |
+| Item | fp16 (default) | FP8 | FP8 vs fp16 |
 |---|---|---|---|
-| yolov10x latency, batch 1, B200 / B300 (TensorRT 11.4) | 1.406 / 1.323 ms | 1.377 / 1.319 ms | 1.02x / 1.00x |
-| yolov10x latency, batch 8, B200 / B300 (TensorRT 11.4) | 4.059 / 3.815 ms | 4.077 / 3.861 ms | 1.00x / 0.99x |
-| yolov10x plan size | 61.9 MiB | 35.5 MiB | -43% |
-| yolov10x COCO AP, B200 / B300 (PyTorch fp32 0.5731) | 0.5730 / 0.5734 | 0.5697 / 0.5701 | -0.3 point |
-| yolov10n / yolov10s latency, batch 1, B200 | - | - | 0.93x / 0.97x |
-| Non-finite outputs | 0 | 0 | none |
+| yolov10x latency, batch 1, B200 / B300 (TensorRT 11.4) | 1.412 / 1.327 ms | 1.381 / 1.326 ms | 1.02x / 1.00x |
+| yolov10x bundle size | 61.9 MiB | 35.4 MiB | -43% |
+| yolov10x COCO AP, B200 / B300 (PyTorch fp32 0.5731) | 0.5731 / 0.5731 | 0.5697 / 0.5701 | -0.3 point |
+| Detections vs PyTorch at score 0.25 (prec / rec) | 0.998 / 1.000 | 0.977 / 0.959 | 2% of the detections change |
+| Non-finite outputs (500 images, 20 stress inputs) | 0 | 0 | none |
 
-Decision: do not ship FP8 for YOLOv10.
+Why there is no speedup: the FP8 convolutions are about 11% faster than the
+fp16 ones, but the bias, SiLU and the Quantize of the next convolution are not
+fused into the FP8 convolution. They run as separate pointwise kernels (62 in
+the fp16 plan, 104 in the FP8 plan) and take the gain back. The depthwise
+convolutions (about a sixth of the time) have no FP8 kernel and stay fp16.
 
-- Speed: the FP8 convolutions are about 11% faster than the fp16 ones, but the
-  bias, SiLU and the Quantize of the next convolution are not fused into the FP8
-  convolution. They run as separate pointwise kernels (62 in the fp16 plan, 104
-  in the FP8 plan) and take the gain back.
-- The depthwise convolutions (about a sixth of the time) have no FP8 kernel and
-  stay fp16.
-- Smaller models: yolov10n and yolov10s are slower in FP8 and lose 0.35 to 0.9
-  AP point.
-- The only gain is plan size (27 MiB less for yolov10x).
-
-### Recipe that was measured
+### Recipe
 
 No FP8 or NVFP4 checkpoint of any YOLO detector exists on the Hub, and no
 official quantization config exists for one. The recipe follows the convolution
 guidance used for the `stable_diffusion` FP8 build: quantize the convolutions,
 keep the input convolution. Each quantized convolution is built as
 `input -> Quantize -> Dequantize(fp16) -> Convolution(+bias)`, with the kernel
-`FP8 constant -> Dequantize(fp16, axis 0)`.
+`FP8 constant -> Dequantize(fp16, axis 0)`. FP8 weights are made at build time
+and never stored.
 
 | Choice | Decision |
 |---|---|
 | Quantized (108 of 173 convolutions in yolov10x) | every dense convolution whose input and output channels are multiples of 16: Conv blocks, C2f, bottleneck 3x3, CIB 1x1, SCDown `cv1`, SPPF, PSA `cv1`, `cv2`, `attn.qkv`, `attn.proj`, `ffn`, head dense steps and the final box and class convolutions |
 | fp16 | stem `model.0` (3 input channels), all 64 depthwise convolutions (CIB, SCDown `cv2`, PSA `attn.pe`, class branch), attention matmuls and softmax, DFL decode and top-k |
 | Weight scale | per output channel, amax / 448 of the batch-norm-folded kernel, at build time |
-| Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the family's PyTorch reference, 256 letterboxed COCO 2017 validation images |
-| Outlier rule | a scale above 20x the median of its kind (1x1 or spatial) stays fp16; measured: no outlier (largest input amax 164, median 14.5) |
+| Activation scale | static, per tensor, from `fp8_activation_scales.json`; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the family's PyTorch reference, COCO 2017 validation images 0 to 255 of `detection-datasets/coco`, letterboxed like the runtime |
+| Outlier rule | a scale above 20x the median of its kind (1x1 or spatial) stays fp16 (`null` in the file); measured: no outlier (largest input amax 164, median 14.5) |
 | Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
+| Scale key | model config (architecture, classes, input size) plus two weight sums, so other weights or input sizes raise instead of using wrong scales |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+To support another model config, run
+`python -m families.yolov10.calibrate_fp8_scales fetch --out <dir>` and then
+`calibrate --model-dir <checkpoint> --images <dir>`, and add the printed table
+to `fp8_activation_scales.json`.
 
 ### Method
 
 - GPUs: B200 and B300, one GPU per job; TensorRT 11.4.0.106 (target) and
   11.1.0.106.
 - Quality: COCO 2017 validation images 300 to 799 of `detection-datasets/coco`
-  (500 held out; 0 to 255 are the calibration set), letterboxed like the
+  (500 held out, disjoint from the 256 calibration images), letterboxed like the
   runtime. AP is `pycocotools` COCO AP (IoU 0.50 to 0.95) of the 300 detections
   per image, comparable only inside these tables. Agreement: detections at score
   0.25 matched to the PyTorch fp32 detections (same class, IoU at least 0.5).
 - Non-finite scan: the 500 images and 20 stress inputs (noise, constants).
-- Speed: CUDA graph replay, median of 9 interleaved rounds. Batch 8 is a scratch
-  build (the family builds batch 1 only).
+- Speed: CUDA graph replay, median of 9 interleaved rounds of 200 calls. Batch 8
+  is a scratch build (the family builds batch 1 only).
+- E2E: the `yolov10x-fp8` premerge case builds the FP8 bundle and runs the
+  native runtime and both SDK consumers. Each detection must match a PyTorch
+  detection of the same class with box IoU at least 0.97 and score error at most
+  0.012; detections within 0.05 of the 0.25 threshold may appear or vanish.
+  The calibrated build has IoU 0.996 and score error 0.005; builds with the
+  activation scales multiplied by 0.1 or 0.3 fail (missed detection, score error
+  0.023); x3 scales pass (over-scaling only loses resolution near zero).
 
 ### Results
 
 Speed and size, yolov10x (x is fp16 time over FP8 time):
 
-| GPU | TensorRT | fp32 ms | fp16 ms | FP8 ms | x batch 1 | x batch 8 | plan MiB fp16 to FP8 |
+| GPU | TensorRT | fp32 ms | fp16 ms (default) | FP8 ms | x batch 1 | x batch 8 | plan MiB fp16 to FP8 |
 |---|---|---|---|---|---|---|---|
-| B200 | 11.4 | 2.021 | 1.406 | 1.377 | 1.02 | 1.00 | 61.9 to 35.5 |
-| B300 | 11.4 | 1.927 | 1.323 | 1.319 | 1.00 | 0.99 | 62.0 to 35.5 |
-| B200 | 11.1 | 2.015 | 1.412 | 1.385 | 1.02 | 1.03 | 61.6 to 35.1 |
-| B300 | 11.1 | 1.919 | 1.305 | 1.329 | 0.98 | 1.02 | 61.7 to 35.2 |
+| B200 | 11.4 | 2.022 | 1.412 | 1.381 | 1.02 | 0.99 | 62.0 to 35.5 |
+| B300 | 11.4 | 1.931 | 1.327 | 1.326 | 1.00 | 0.99 | 62.0 to 35.5 |
+| B200 | 11.1 | 2.025 | 1.402 | 1.386 | 1.01 | 1.02 | 61.6 to 35.1 |
+| B300 | 11.1 | 1.912 | 1.305 | 1.333 | 0.98 | 1.02 | 61.7 to 35.2 |
 
-Quality, yolov10x, B200 (B300 in brackets where it differs; TensorRT 11.1 gives
-the same numbers as 11.4):
+Quality, yolov10x, TensorRT 11.4 (11.1 gives the same numbers):
 
-| Engine | AP | AP50 | prec / rec vs PyTorch | box IoU | score error |
+| Engine | AP B200 / B300 | AP50 B200 / B300 | prec / rec vs PyTorch | box IoU | score error |
 |---|---|---|---|---|---|
 | PyTorch fp32 | 0.5731 | 0.7334 | - | - | - |
-| fp16 engine | 0.5730 (0.5734) | 0.7337 | 0.999 / 0.999 (0.998 / 0.998) | 0.995 | 0.0010 |
-| FP8 engine | 0.5697 (0.5701) | 0.7302 (0.7294) | 0.977 / 0.959 (0.977 / 0.958) | 0.983 | 0.024 |
+| fp32 engine | 0.5730 | 0.7334 | 1.000 / 0.999 | 1.000 | 0.0006 |
+| fp16 engine (default) | 0.5731 / 0.5731 | 0.7338 / 0.7337 | 0.998 / 1.000 | 0.995 | 0.0008 |
+| FP8 engine | 0.5697 / 0.5701 | 0.7302 / 0.7294 | 0.977 / 0.959 | 0.983 | 0.024 |
 
 Kernel time per group, yolov10x, batch 1, B200, TensorRT 11.4 (layer profiler,
 ms (count)):
@@ -102,10 +110,7 @@ ms (count)):
 | other | 0.326 | 0.175 |
 | sum | 3.09 | 3.15 |
 
-B300 shows the same picture (sum 3.02 fp16, 3.12 FP8).
-
-Variants (TensorRT 11.4, B200 speed vs fp16; one separate job, so the AP of the
-first row differs slightly from the table above):
+Variants measured earlier (TensorRT 11.4, B200 speed vs fp16):
 
 | Variant | x batch 1 / batch 8 | plan MiB | AP B200 / B300 |
 |---|---|---|---|
@@ -130,7 +135,7 @@ matmuls of the model (the PSA attention) are a negligible share of the time.
 |---|---|
 | FP8 attention matmuls, percentile or entropy calibration | not measured |
 | A SiLU form that TensorRT might fuse into the FP8 convolution epilogue | not measured |
-| Full 5000-image COCO validation, H100, native runtime with an FP8 bundle | not measured |
+| Full 5000-image COCO validation, H100 | not measured |
 
 ### When to revisit
 

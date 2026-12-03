@@ -707,11 +707,71 @@ class DocumentFeaturesFixture final : public IModel, public IDocumentWordsToToke
     std::string mode_;
 };
 
+class EntityRelationFixture final : public IModel, public ITextEntityPairToRelationScores {
+  public:
+    explicit EntityRelationFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextEntityPairToRelationScores>(*this)};
+    }
+    LabelScoresResult run(const TextEntityPairToRelationScoresRequest& input,
+                          ConfigView config) override {
+        validate_config({}, config);
+        LabelScoresResult result;
+        result.scores = {-1,
+                         2,
+                         static_cast<float>(input.subject.begin),
+                         static_cast<float>(input.subject.end),
+                         static_cast<float>(input.object.begin),
+                         static_cast<float>(input.object.end)};
+        result.labels = {"unrelated",   "knows",        "subject_begin",
+                         "subject_end", "object_begin", "object_end"};
+        result.kind = ScoreKind::Logit;
+        if (mode_ == "entity_bad_labels")
+            result.labels.clear();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class MissingFixture final : public IModel {
   public:
     const char* task() const noexcept override { return "missing"; }
     std::vector<TaskInstance> task_bindings() override { return {}; }
 };
+class VideoRelevanceFixture final : public IModel, public ITextVideoToRelevance {
+  public:
+    explicit VideoRelevanceFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextVideoToRelevance>(*this)};
+    }
+    std::vector<float> run(const TextVideoToRelevanceRequest& input, ConfigView config) override {
+        validate_config({}, config);
+        const auto& video = input.video;
+        if (video.frames.size() != 2 || video.timestamps_seconds.size() != 2 ||
+            video.timestamps_seconds[0] != 2 || video.timestamps_seconds[1] != 2.5 ||
+            video.frames[0].format != ImageFormat::Float32 ||
+            video.frames[1].format != ImageFormat::Float32 ||
+            static_cast<const float*>(video.frames[0].data)[0] != 0.25F)
+            throw std::runtime_error("fixture did not receive the expected ordered clip");
+        const float offset = static_cast<const float*>(video.frames[1].data)[0];
+        std::vector<float> scores;
+        for (const auto candidate : input.candidates)
+            scores.push_back(static_cast<float>(candidate.size()) + offset);
+        if (mode_ == "relevance_video_short")
+            scores.pop_back();
+        if (mode_ == "relevance_video_nan")
+            scores.back() = std::numeric_limits<float>::quiet_NaN();
+        return scores;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class VideoFeaturesFixture final : public IModel, public IVideoToTokenFeatures {
   public:
     explicit VideoFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
@@ -774,8 +834,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
 
     if (context.reader.info().task.rfind("document_", 0) == 0)
         return new DocumentFeaturesFixture(context.reader.info().task);
+
+    if (context.reader.info().task.rfind("entity_", 0) == 0)
+        return new EntityRelationFixture(context.reader.info().task);
     if (context.reader.info().task == "missing")
         return new MissingFixture;
+    if (context.reader.info().task.rfind("relevance_video", 0) == 0)
+        return new VideoRelevanceFixture(context.reader.info().task);
     if (context.reader.info().task.rfind("video_", 0) == 0)
         return new VideoFeaturesFixture(context.reader.info().task);
     return new FeaturesFixture(context.reader.info().task);

@@ -10,6 +10,8 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, FineGrainedFP8Config
 
+TOP_K = 5
+
 
 def main():
     directory, case_path, output_path = map(Path, sys.argv[1:])
@@ -47,11 +49,27 @@ def main():
         inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
         with torch.no_grad():
             generated = reference.generate(
-                **inputs, do_sample=False, max_new_tokens=case["max_new_tokens"]
+                **inputs,
+                do_sample=False,
+                max_new_tokens=case["max_new_tokens"],
+                output_logits=True,
+                return_dict_in_generate=True,
             )
-        ids = generated[0, inputs["input_ids"].shape[1] :].tolist()
-        expected.append({"token_ids": ids, "text": tokenizer.decode(ids, skip_special_tokens=True)})
-        print(f"Official Kolibri1: {expected[-1]!r}", flush=True)
+        ids = generated.sequences[0, inputs["input_ids"].shape[1] :].tolist()
+        # The best logits of every step, so the test can tell a near-tie from a real difference.
+        top = [torch.topk(step[0].float(), TOP_K) for step in generated.logits[: len(ids)]]
+        expected.append(
+            {
+                "token_ids": ids,
+                "text": tokenizer.decode(ids, skip_special_tokens=True),
+                "top_logits": [
+                    {"ids": item.indices.tolist(), "values": item.values.tolist()} for item in top
+                ],
+            }
+        )
+        print(
+            f"Official Kolibri1: {expected[-1]['token_ids']!r} {expected[-1]['text']!r}", flush=True
+        )
     output_path.write_text(json.dumps(expected))
 
 

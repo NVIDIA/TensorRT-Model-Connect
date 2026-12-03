@@ -59,6 +59,22 @@ attention layer at the build precision. A BF16 bundle may pick a runner-up token
 where the FP32 reference's top two logits are within one BF16 spacing, as the
 official BF16 pipeline also does.
 
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantization. The decoder
+is Qwen3 0.6B (28 layers, width 1024: about 0.44B parameters in its
+projections plus a 0.16B tied embedding) and generates one token per step at
+batch 1 (512 and 1,024 new tokens in the E2E cases); the Whisper encoder runs
+once per 30 s window. The same decoder size in `qwen3_asr` takes about 2 ms
+per generated token on GB200 (see `families/qwen3_asr/README.md`). Reading all
+BF16 decoder weights once (about 1.2 GB) takes about 0.15 ms at B200 memory
+bandwidth (estimate, 8 TB/s), so decode is bound by kernel launches and small
+GEMMs, not by weight reads: FP8 projections could save at most a few percent
+of a step, and NVFP4 less on top. The closest measured precedent: the `qwen`
+family ships FP8 on Qwen3-0.6B for `up_proj` only, and on Qwen3-0.6B NVFP4
+gave no clear decode gain over FP8 (0.96x to 1.05x) with more KL (see
+`families/qwen/README.md`). Not measured on GPU for this family.
+
 ## Not covered
 
 Custom instructions and hotword hints, sampling, batching, streaming, and the
