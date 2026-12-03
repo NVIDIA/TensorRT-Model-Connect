@@ -1151,6 +1151,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         std::ofstream file(path);
         if (!file) throw std::runtime_error("unable to open codec output: " + path);
         file << encoded.dump() << '\n';
+        file.close();
         if (!file) throw std::runtime_error("unable to write codec output: " + path);
         write_json(output, {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
         return EXIT_SUCCESS;
