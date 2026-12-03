@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/joyimage/runtime/nfc.h"
 #include "families/joyimage/runtime/tokenizer.h"
 #include "families/joyimage/runtime/unicode_categories.h"
 
@@ -660,12 +661,20 @@ class BpeTokenizer final : public ITokenizer {
                 result.push_back(bos_id);
         }
 
-        auto segments = split_added_tokens(text);
+        const auto segments = split_added_tokens(text, mRawAddedTokens);
         for (const auto& seg : segments) {
-            if (seg.added_id >= 0)
+            if (seg.added_id >= 0) {
                 result.push_back(seg.added_id);
-            else
-                encode_segment(seg.text, result);
+                continue;
+            }
+            const auto normalized =
+                split_added_tokens(normalize_nfc(seg.text), mNormalizedAddedTokens);
+            for (const auto& item : normalized) {
+                if (item.added_id >= 0)
+                    result.push_back(item.added_id);
+                else
+                    encode_segment(item.text, result);
+            }
         }
 
         if (mAddSpecialTokens) {
@@ -743,10 +752,13 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
-    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
+    using AddedTokens = std::vector<std::pair<std::string, int32_t>>;
+
+    static std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos,
+                                                               const AddedTokens& patterns) {
         int32_t best_id = -1;
         size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
+        for (const auto& [content, id] : patterns) {
             if (pos + content.size() <= text.size() && content.size() > best_len &&
                 text.compare(pos, content.size(), content) == 0) {
                 best_id = id;
@@ -756,15 +768,16 @@ class BpeTokenizer final : public ITokenizer {
         return {best_id, best_len};
     }
 
-    std::vector<Segment> split_added_tokens(const std::string& text) const {
+    static std::vector<Segment> split_added_tokens(const std::string& text,
+                                                   const AddedTokens& patterns) {
         std::vector<Segment> segments;
-        if (mAddedTokenPatterns.empty()) {
+        if (patterns.empty()) {
             segments.push_back({text, -1});
             return segments;
         }
         size_t pos = 0;
         while (pos < text.size()) {
-            auto [best_id, best_len] = find_longest_added_token(text, pos);
+            auto [best_id, best_len] = find_longest_added_token(text, pos, patterns);
             if (best_id >= 0) {
                 segments.push_back({text.substr(pos, best_len), best_id});
                 pos += best_len;
@@ -1263,21 +1276,21 @@ class BpeTokenizer final : public ITokenizer {
             mTokenToId[content] = id;
 
             const auto special_it = tok.find("special");
-            if (special_it != tok.end() && special_it->is_boolean() && special_it->get<bool>()) {
+            const bool special =
+                special_it != tok.end() && special_it->is_boolean() && special_it->get<bool>();
+            if (special) {
                 mSpecialTokens[content] = id;
                 mSpecialIds.insert(id);
                 if (is_eos_content(content))
                     mEosId = id;
             }
-            // All added tokens (special and non-special) participate in pre-split
-            // matching during encode, matching HuggingFace's AddedToken behavior.
-            // The special flag only controls decode filtering (mSpecialIds) and
-            // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            // Raw entries are isolated before NFC so adjacent combining marks
+            // cannot change their literal spelling.
+            if (tok.value("normalized", !special))
+                mNormalizedAddedTokens.emplace_back(normalize_nfc(content), id);
+            else
+                mRawAddedTokens.emplace_back(content, id);
         }
-        // Sort by length descending for longest-match-first
-        std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1705,7 +1718,8 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    AddedTokens mRawAddedTokens;
+    AddedTokens mNormalizedAddedTokens;
 
     bool mAddSpecialTokens = false;
     std::int32_t mTokenIdLimit = 0; // ids the model takes: [0, mTokenIdLimit)

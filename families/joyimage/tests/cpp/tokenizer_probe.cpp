@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "families/joyimage/runtime/nfc.h"
 #include "families/joyimage/runtime/tokenizer.h"
 
 #include <fstream>
@@ -28,7 +27,7 @@ int main(int argc, char** argv) {
         const auto prompts = nlohmann::json::parse(std::cin).get<std::vector<std::string>>();
         auto result = nlohmann::json::array();
         for (const auto& prompt : prompts)
-            result.push_back(tokenizer->encode(trtmc::joyimage::normalize_nfc(prompt)));
+            result.push_back(tokenizer->encode(prompt));
         std::cout << result.dump() << '\n';
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

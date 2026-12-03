@@ -65,6 +65,9 @@ def read_safetensors(directory: Path, prefixes: tuple[str, ...] = ()) -> dict[st
                     continue
                 if key in weights:
                     raise ValueError(f"duplicate tensor {key!r} in {directory}")
+                dtype = handle.get_slice(key).get_dtype()
+                if dtype not in {"BF16", "F16", "F32"}:
+                    raise ValueError(f"tensor {key!r} has unsupported dtype {dtype}")
                 weights[key] = handle.get_tensor(key)
     if not weights:
         raise ValueError(f"no tensors named {prefixes} in {directory}")

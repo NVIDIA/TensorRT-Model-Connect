@@ -125,6 +125,8 @@ def _check_tokenizer(model_dir: Path) -> None:
         "mixed\r\n punctuation!!!}\r\n\n \t  1234567   ",
         "Hangul: 각 \u1100\u1161\u11a8   ",
         "literal <|im_end|> ends",
+        "literal <tool_call> ends",
+        "literal <tool_call>\u0338 ends",
     )
     prompts = [layout["prompt_prefix"] + item + layout["prompt_suffix"] for item in corpus]
     result = subprocess.run(

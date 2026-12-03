@@ -8,6 +8,57 @@ import pytest
 pytestmark = [pytest.mark.trt, pytest.mark.gpu]
 
 
+def test_null_denoiser_output_channels_use_input_channels(tmp_path):
+    import json
+
+    from families.joyimage.dit import load_config
+
+    config = {
+        "_class_name": "JoyImageEditTransformer3DModel",
+        "patch_size": [1, 2, 2],
+        "rope_type": "rope",
+        "in_channels": 16,
+        "out_channels": None,
+        "hidden_size": 8,
+        "num_attention_heads": 1,
+        "rope_dim_list": [2, 2, 4],
+        "text_dim": 8,
+        "mlp_width_ratio": 2.0,
+        "num_layers": 1,
+        "theta": 1000,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert load_config(tmp_path).channels == 16
+
+
+def test_fp32_vision_graph_preserves_position_table(monkeypatch):
+    from families.joyimage import trt_ops as ops, vision
+
+    config = vision.VisionConfig(1, 1, 2, 4, 4, 8, 1, 0, 4, ())
+    value = 1.00390625
+    weights = {
+        "model.visual.patch_embed.proj.weight": np.zeros((4, 3, 2, 1, 1), dtype=np.float32),
+        "model.visual.patch_embed.proj.bias": np.zeros(4, dtype=np.float32),
+        "model.visual.pos_embed.weight": np.full((4, 4), value, dtype=np.float32),
+    }
+    monkeypatch.setattr(vision, "read_safetensors", lambda *_: weights)
+    monkeypatch.setattr(vision, "_merger", lambda _, x, *args, **kwargs: x)
+    interpolate = vision._interpolate
+
+    def verify_position(table, *args):
+        result = interpolate(table, *args)
+        assert result.dtype == np.float32
+        np.testing.assert_array_equal(result, np.full((4, 4), value, dtype=np.float32))
+        return result
+
+    monkeypatch.setattr(vision, "_interpolate", verify_position)
+    graph = ops.create_graph(
+        verbose=False, workspace_bytes=64 << 20, optimization_level=3, compute=ops.FP32
+    )
+    image = graph.network.add_input("image", ops.FP32, (1, 3, 2, 2))
+    vision.build_layers(graph, image, None, config)
+
+
 def _run(graph_fn, values):
     import tensorrt as trt
     import torch

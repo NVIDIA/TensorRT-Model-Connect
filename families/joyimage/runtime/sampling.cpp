@@ -14,7 +14,8 @@ namespace trtmc::joyimage {
 namespace {
 
 double shifted(double sigma, double factor) {
-    return factor * sigma / (1.0 + (factor - 1.0) * sigma);
+    const auto numerator = factor * sigma;
+    return numerator / ((1.0 - sigma) + numerator);
 }
 
 double uniform(std::uint64_t& state) {
@@ -37,11 +38,13 @@ std::vector<float> flow_sigmas(int steps, int train_steps, double shift) {
     std::vector<float> result(static_cast<std::size_t>(steps) + 1, 0.0F);
     const auto intervals = static_cast<double>(std::max(1, steps - 1));
     for (int i = 0; i < steps; ++i) {
-        const auto sigma = 1.0 + (min_sigma - 1.0) * (static_cast<double>(i) / intervals);
+        const auto fraction = static_cast<double>(i) / intervals;
+        const auto sigma = (1.0 - fraction) + min_sigma * fraction;
         result[static_cast<std::size_t>(i)] = static_cast<float>(shifted(sigma, shift));
-        if (i > 0 &&
-            !(result[static_cast<std::size_t>(i)] < result[static_cast<std::size_t>(i - 1)]))
-            throw std::invalid_argument("JoyImage FlowMatch sigmas must strictly decrease");
+        const auto stored = result[static_cast<std::size_t>(i)];
+        if (i == 0 ? stored != 1.0F
+                   : !(stored > 0 && stored < result[static_cast<std::size_t>(i - 1)]))
+            throw std::invalid_argument("JoyImage FlowMatch sigmas must decrease from one to zero");
     }
     return result;
 }

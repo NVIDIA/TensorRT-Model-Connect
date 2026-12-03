@@ -72,6 +72,8 @@ void test_shifted_schedule() {
           "invalid shift of the training sigma endpoint");
     check(flow_sigmas(1, 1000, 1.5) == std::vector<float>{1.0F, 0.0F},
           "a one-step schedule must run from one to zero");
+    check(flow_sigmas(1, 1000, 1e-20) == std::vector<float>{1.0F, 0.0F},
+          "small shift must preserve the one-step endpoints");
     bool rejected = false;
     try {
         (void)flow_sigmas(1001, 1000, 1.5);
