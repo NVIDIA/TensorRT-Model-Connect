@@ -1,0 +1,19 @@
+{
+  "name": "neucodec",
+  "hf_id": "neuphonic/neucodec",
+  "hf_revision": "a940021324df13a07f44185f0a17c6dac3698179",
+  "family": "neucodec",
+  "bundle": "neucodec.bundle",
+  "task": "audio_codebook_tokens_to_audio",
+  "precision": "fp32",
+  "max_sequence_length": 50,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "neucodec-decode-fp32",
+      "premerge": true,
+      "max_abs_error": 0.0001,
+      "min_snr_db": 60
+    }
+  ]
+}

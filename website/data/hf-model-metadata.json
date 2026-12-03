@@ -1711,6 +1711,17 @@
         "EsmcForMaskedLM"
       ],
       "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "neuphonic/neucodec",
+      "revision": "a940021324df13a07f44185f0a17c6dac3698179",
+      "revision_source": "declared",
+      "metadata_file": "config.json",
+      "model_type": "neucodec",
+      "architectures": [
+        "NeuCodecModel"
+      ],
+      "architecture_source": "config.architectures"
     }
   ]
 }
