@@ -18,6 +18,16 @@ def test_rejects_mismatched_flow_and_speaker_geometry():
         validate_config(config)
 
 
+def test_rejects_empty_vocoder_residual_blocks():
+    from transformers import VitsConfig
+
+    config = VitsConfig().to_dict()
+    validate_config(config)
+    config.update(resblock_kernel_sizes=[], resblock_dilation_sizes=[])
+    with pytest.raises(ValueError, match="at least one vocoder residual block"):
+        validate_config(config)
+
+
 def test_rejects_unavailable_text_normalization(tmp_path):
     config = {
         "language": "eng",
@@ -38,10 +48,12 @@ def test_rejects_unavailable_text_normalization(tmp_path):
         tokenizer_vocabulary(tmp_path)
 
     path.write_text(json.dumps(config))
-    vocab["@"] = vocab.pop(" ")
-    (tmp_path / "vocab.json").write_text(json.dumps(vocab))
-    with pytest.raises(ValueError, match="invalid English MMS vocabulary"):
-        tokenizer_vocabulary(tmp_path)
+    for missing, replacement in ((" ", "@"), ("piece2", "")):
+        invalid = dict(vocab)
+        invalid[replacement] = invalid.pop(missing)
+        (tmp_path / "vocab.json").write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match="invalid English MMS vocabulary"):
+            tokenizer_vocabulary(tmp_path)
 
 
 def test_missing_checkpoint_tensor_cannot_become_initialized_weights(tmp_path):

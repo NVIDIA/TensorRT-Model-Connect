@@ -6,8 +6,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace trtmc::vits {
@@ -40,11 +42,16 @@ class Noise {
     }
 
     std::vector<float> transposed_normal(std::size_t channels, std::size_t frames) {
+        if (channels == 0 || frames == 0)
+            return {};
+        if (frames > std::numeric_limits<std::size_t>::max() / channels)
+            throw std::length_error("vits transposed noise sample count overflows");
+        const auto count = channels * frames;
         if (channels == 1 || frames == 1)
-            return normal(channels * frames);
+            return normal(count);
         // randn_like preserves the expanded prior's transposed (frame, channel)
         // storage. The CPU noncontiguous path uses scalar double normal pairs.
-        std::vector<float> result(channels * frames);
+        std::vector<float> result(count);
         for (std::size_t frame = 0; frame < frames; ++frame)
             for (std::size_t channel = 0; channel < channels; ++channel)
                 result[channel * frames + frame] = scalar();

@@ -109,8 +109,29 @@ def check_vits_stages(tmp_path):
             torch.testing.assert_close(
                 actual["durations"][..., :count], torch.ceil(torch.exp(durations)), rtol=0, atol=0
             )
+        # At 32 the old upper-knot epsilon rounds away in float32.
+        spline_config = dict(config.to_dict(), duration_predictor_tail_bound=32.0)
+        builder = trt.Builder(logger)
+        network = builder.create_network(0)
+        options = builder.create_builder_config()
+        options.clear_flag(trt.BuilderFlag.TF32)
+        spline = owned.Graph(network, spline_config, {}, 5)
+        inputs = network.add_input("inputs", trt.float32, (1, 1, 5))
+        parameters = network.add_input("parameters", trt.float32, (1, 11, 5))
+        spline.output(spline.spline_inverse(inputs, parameters), "result")
+        plan = builder.build_serialized_network(network, options)
+        assert plan is not None
+        engine = runtime.deserialize_cuda_engine(plan)
+        assert engine is not None
+        endpoints = torch.tensor([[[-33.0, -32.0, 0.0, 32.0, 33.0]]])
+        result = run(
+            (engine, engine.create_execution_context()),
+            {"inputs": endpoints, "parameters": torch.zeros(1, 11, 5)},
+        )
+        torch.testing.assert_close(result["result"], endpoints, rtol=0, atol=0)
+
         synthesis = make("synthesis")
-        for count in (3, 13, 26):
+        for count in (1, 3, 13, 26, 1024):
             torch.manual_seed(417)
             means = torch.randn(1, 8, count)
             logs = torch.randn(1, 8, count) * 0.15

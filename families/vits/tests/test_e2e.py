@@ -81,6 +81,14 @@ def _native_helpers(root, runtime, tmp_path):
     )
     tokenizer = VitsTokenizer.from_pretrained(root, trust_remote_code=False)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
+    overflow = subprocess.run(
+        [str(runtime / "vits_noise"), "0", "--audio", "1", str(2**63), "2"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert overflow.returncode == 1
+    assert "transposed noise sample count overflows" in overflow.stderr
     counts = [1, 2, 9, 16, 17, 31, 32, 33, 148, 383, 10000, 2, 192 * 157]
     for seed in (0, 555, 2027, 2**32 + 555):
         result = subprocess.run(

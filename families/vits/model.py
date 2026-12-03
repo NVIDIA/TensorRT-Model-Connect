@@ -286,15 +286,15 @@ class Graph:
         widths = self.sub(self.columns(cumwidths, 1, bins), self.columns(cumwidths, 0, bins))
         heights = self.sub(self.columns(cumheights, 1, bins), self.columns(cumheights, 0, bins))
         original = self.reshape(inputs, (length, 1))
-        safe = self.binary(
-            self.binary(original, -tail, trt.ElementWiseOperation.MAX),
-            tail,
-            trt.ElementWiseOperation.MIN,
+        inside = self.binary(
+            self.binary(original, -tail, trt.ElementWiseOperation.GREATER),
+            self.binary(original, tail, trt.ElementWiseOperation.LESS),
+            trt.ElementWiseOperation.AND,
         )
+        # Evaluate the inverse at the first valid knot for identity-tail inputs.
+        safe = self.n.add_select(inside, original, lower).get_output(0)
         lows = self.columns(cumheights, 0, bins)
-        high_offsets = np.zeros((1, bins), np.float32)
-        high_offsets[0, -1] = 1e-6
-        highs = self.add(self.columns(cumheights, 1, bins), self.constant(high_offsets))
+        highs = self.columns(cumheights, 1, bins)
         above = self.unary(
             self.binary(safe, lows, trt.ElementWiseOperation.LESS), trt.UnaryOperation.NOT
         )
@@ -329,10 +329,7 @@ class Graph:
             ),
         )
         output = self.add(self.mul(root, width), start_x)
-        outside_low = self.binary(original, -tail, trt.ElementWiseOperation.LESS)
-        outside_high = self.binary(original, tail, trt.ElementWiseOperation.GREATER)
-        outside = self.binary(outside_low, outside_high, trt.ElementWiseOperation.OR)
-        output = self.n.add_select(outside, original, output).get_output(0)
+        output = self.n.add_select(inside, output, original).get_output(0)
         return self.reshape(output, (1, 1, length))
 
     def duration_predictor(self, hidden, mask, noise):
@@ -561,6 +558,8 @@ def validate_config(config):
     for rate, kernel in zip(config["upsample_rates"], config["upsample_kernel_sizes"]):
         if rate <= 0 or kernel < rate or (kernel - rate) % 2:
             raise ValueError("vits invalid transpose-convolution geometry")
+    if not config["resblock_kernel_sizes"]:
+        raise ValueError("vits requires at least one vocoder residual block")
     if len(config["resblock_kernel_sizes"]) != len(config["resblock_dilation_sizes"]):
         raise ValueError("vits mismatched vocoder residual blocks")
     if any(kernel <= 0 or kernel % 2 != 1 for kernel in config["resblock_kernel_sizes"]):
@@ -582,7 +581,10 @@ def tokenizer_vocabulary(root):
         raise ValueError("vits requires the published English MMS character normalization")
     vocab = json.loads((root / "vocab.json").read_text())
     if (
-        len(vocab) != 38
+        not isinstance(vocab, dict)
+        or len(vocab) != 38
+        or "" in vocab
+        or any(type(token_id) is not int for token_id in vocab.values())
         or set(vocab.values()) != set(range(38))
         or vocab.get("k") != 0
         or " " not in vocab
