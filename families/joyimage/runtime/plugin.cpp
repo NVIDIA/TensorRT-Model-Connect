@@ -83,7 +83,8 @@ std::vector<float> latent_statistics(const Json& array, int channels, bool posit
     values.reserve(array.size());
     for (const auto& item : array) {
         const auto value = bf16(static_cast<float>(number(item)));
-        if (!std::isfinite(value) || (positive && !(value > 0)))
+        if (!std::isfinite(value) ||
+            (positive && (!(value > 0) || !std::isfinite(bf16(1.0F / value)))))
             throw std::runtime_error("invalid JoyImage bundle latent statistics");
         values.push_back(value);
     }
@@ -326,6 +327,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesTextToIm
             const auto std = bf16(std::exp(logvar * 0.5F));
             const auto sample = bf16(moments[i] + bf16(std * bf16(noise[i])));
             noise[i] = bf16(bf16(sample - settings_.means[c]) / settings_.stds[c]);
+            if (!std::isfinite(noise[i]))
+                throw std::runtime_error("JoyImage reference latents overflow BF16 normalization");
         }
         return noise;
     }

@@ -59,6 +59,57 @@ def test_fp32_vision_graph_preserves_position_table(monkeypatch):
     vision.build_layers(graph, image, None, config)
 
 
+def test_qwen_text_config_rejects_epsilon_below_fp32_normal_range(tmp_path):
+    import json
+
+    from families.joyimage.text import load_config
+
+    text = {
+        "hidden_act": "silu",
+        "rope_scaling": {
+            "rope_type": "default",
+            "mrope_interleaved": True,
+            "mrope_section": [2, 2, 2],
+        },
+        "vocab_size": 32,
+        "hidden_size": 12,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 12,
+        "intermediate_size": 16,
+        "rope_theta": 1000,
+        "rms_norm_eps": 1e-50,
+    }
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_vl", "text_config": text})
+    )
+    with pytest.raises(ValueError, match="rms_norm_eps"):
+        load_config(tmp_path)
+
+
+def test_wan_config_rejects_overflowing_reciprocal_latent_std(tmp_path):
+    import json
+
+    from families.joyimage.vae import load_config
+
+    config = {
+        "_class_name": "AutoencoderKLWan",
+        "in_channels": 3,
+        "out_channels": 3,
+        "z_dim": 1,
+        "latents_mean": [0.0],
+        "latents_std": [1e-40],
+        "dim_mult": [1],
+        "scale_factor_spatial": 1,
+        "base_dim": 4,
+        "num_res_blocks": 1,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="latent statistics"):
+        load_config(tmp_path)
+
+
 def _run(graph_fn, values):
     import tensorrt as trt
     import torch
