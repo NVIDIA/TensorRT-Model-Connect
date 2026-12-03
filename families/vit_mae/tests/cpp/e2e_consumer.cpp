@@ -33,11 +33,23 @@ int main(int argc, char** argv) {
         preprocess.image_std = metadata.at("image_std").get<std::vector<float>>();
         preprocess.resample =
             static_cast<trtmc::VitMaeResample>(metadata.at("resample").get<int>());
+        const auto dimension = [](const nlohmann::json& value) {
+            if (!value.is_number_integer())
+                throw std::invalid_argument("ViT-MAE fixture dimensions must be integers");
+            const auto size = value.get<std::uint64_t>();
+            if (size == 0 || size > std::numeric_limits<std::int32_t>::max())
+                throw std::invalid_argument("ViT-MAE fixture dimension is out of range");
+            return static_cast<std::uint32_t>(size);
+        };
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             auto pixels = request.at("pixels").get<std::vector<float>>();
-            const auto height = request.at("height").get<std::uint32_t>();
-            const auto width = request.at("width").get<std::uint32_t>();
+            const auto height = dimension(request.at("height"));
+            const auto width = dimension(request.at("width"));
+            if (height > std::numeric_limits<std::size_t>::max() / width / 3U ||
+                pixels.size() != static_cast<std::size_t>(height) * width * 3U)
+                throw std::invalid_argument(
+                    "ViT-MAE fixture pixel count disagrees with its dimensions");
             const auto normalized =
                 trtmc::preprocess_vit_mae_image(pixels.data(), height, width, preprocess);
             std::ofstream boundary(std::string(argv[4]) + "/pixels-" +
@@ -84,7 +96,10 @@ int main(int argc, char** argv) {
             bool rejected = false;
             try {
                 task.run({image}, config);
-            } catch (const trtmc::Error&) {
+            } catch (const trtmc::Error& error) {
+                const auto expected = mode == 3 ? TRTMC_INVALID_CONFIG : TRTMC_INVALID_ARGUMENT;
+                if (error.code() != expected)
+                    throw;
                 rejected = true;
             }
             if (!rejected)

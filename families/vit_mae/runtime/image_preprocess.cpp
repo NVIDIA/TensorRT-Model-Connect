@@ -64,10 +64,9 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
     for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first =
-            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
-        const auto end =
-            std::min<std::int32_t>(input_size, static_cast<std::int32_t>(center + support + 0.5));
+        const auto first = static_cast<std::int32_t>(std::max(0.0, center - support + 0.5));
+        const auto end = static_cast<std::int32_t>(
+            std::min(static_cast<double>(input_size), center + support + 0.5));
         if (end <= first)
             throw std::runtime_error("vit_mae Pillow resize produced empty support");
 
@@ -98,7 +97,7 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
+std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
                                const PillowSpan& span) {
     std::int64_t sum = kPillowRounding;
     for (std::size_t index = 0; index < span.weights.size(); ++index) {
@@ -111,92 +110,71 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h,
-                                           std::int32_t input_w, std::int32_t output_h,
-                                           std::int32_t output_w, VitMaeResample resample) {
+std::vector<std::uint8_t> resize_axis(const std::vector<std::uint8_t>& source, std::int32_t input_h,
+                                      std::int32_t input_w, std::int32_t output_size,
+                                      VitMaeResample resample, bool vertical) {
+    const auto plan = make_pillow_plan(vertical ? input_h : input_w, output_size, resample);
+    const auto output_h = vertical ? output_size : input_h;
+    const auto output_w = vertical ? input_w : output_size;
+    const auto stride = vertical ? static_cast<std::size_t>(input_w) * 3U : 3U;
+    std::vector<std::uint8_t> result(static_cast<std::size_t>(output_h) * output_w * 3U);
+    for (std::int32_t y = 0; y < output_h; ++y) {
+        for (std::int32_t x = 0; x < output_w; ++x) {
+            const auto& span = plan[vertical ? y : x];
+            const auto offset = vertical ? static_cast<std::size_t>(x) * 3U
+                                         : static_cast<std::size_t>(y) * input_w * 3U;
+            const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U;
+            for (std::size_t channel = 0; channel < 3; ++channel)
+                result[target + channel] =
+                    apply_pillow_span(source.data() + offset + channel, stride, span);
+        }
+    }
+    return result;
+}
+
+std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_h,
+                                        std::int32_t input_w, std::int32_t output_h,
+                                        std::int32_t output_w, VitMaeResample resample) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
     });
-
-    const auto horizontal_plan = make_pillow_plan(input_w, output_w, resample);
-    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y) {
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            const auto& span = horizontal_plan[static_cast<std::size_t>(x)];
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(y) * input_w * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                horizontal[target] = apply_pillow_span(input.data() + source_offset, 3, span);
-            }
-        }
-    }
-
-    const auto vertical_plan = make_pillow_plan(input_h, output_h, resample);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y) {
-        const auto& span = vertical_plan[static_cast<std::size_t>(y)];
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, output_w * 3, span)) /
-                                 255.0F;
-            }
-        }
-    }
-    return output;
-}
-
-std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std::int32_t input_w,
-                                 std::int32_t output_h, std::int32_t output_w,
-                                 VitMaeResample resample) {
-    // Pillow's resampler chooses the first axis from the shrink in each
-    // dimension. The intermediate image uses bytes, so pass order changes
-    // rounding even though the underlying filter is separable.
+    // Pillow rounds each pass to bytes, so its choice of the first axis matters.
     const auto shrink_y = static_cast<std::int64_t>(input_h) - output_h;
     const auto shrink_x = static_cast<std::int64_t>(input_w) - output_w;
-    if (shrink_y <= 0 || shrink_y <= 2 * shrink_x)
-        return resize_horizontal_first(source, input_h, input_w, output_h, output_w, resample);
-    std::vector<float> transposed(static_cast<std::size_t>(input_h) * input_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y)
-        for (std::int32_t x = 0; x < input_w; ++x)
-            for (std::int32_t channel = 0; channel < 3; ++channel)
-                transposed[(static_cast<std::size_t>(x) * input_h + y) * 3U + channel] =
-                    source[(static_cast<std::size_t>(y) * input_w + x) * 3U + channel];
-    const auto resized =
-        resize_horizontal_first(transposed.data(), input_w, input_h, output_w, output_h, resample);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y)
-        for (std::int32_t x = 0; x < output_w; ++x)
-            for (std::int32_t channel = 0; channel < 3; ++channel)
-                output[(static_cast<std::size_t>(y) * output_w + x) * 3U + channel] =
-                    resized[(static_cast<std::size_t>(x) * output_h + y) * 3U + channel];
-    return output;
+    if (shrink_y <= 0 || shrink_y <= 2 * shrink_x) {
+        const auto horizontal = resize_axis(input, input_h, input_w, output_w, resample, false);
+        return resize_axis(horizontal, input_h, output_w, output_h, resample, true);
+    }
+    const auto vertical = resize_axis(input, input_h, input_w, output_h, resample, true);
+    return resize_axis(vertical, output_h, input_w, output_w, resample, false);
 }
 
-void validate(const VitMaePreprocessConfig& config) {
+} // namespace
+
+void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config) {
     if (config.input_image_h <= 0 || config.input_image_w <= 0)
         throw std::invalid_argument("vit_mae input dimensions must be positive");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("vit_mae image mean/std must contain three channels");
+    for (float value : config.image_mean) {
+        if (!std::isfinite(value))
+            throw std::invalid_argument("vit_mae image mean must be finite");
+    }
     for (float value : config.image_std) {
-        if (value == 0.0F)
-            throw std::invalid_argument("vit_mae image std must be non-zero");
+        if (!std::isfinite(value) || value == 0.0F)
+            throw std::invalid_argument("vit_mae image std must be finite and nonzero");
     }
     if (config.resample != VitMaeResample::kBilinear && config.resample != VitMaeResample::kBicubic)
         throw std::invalid_argument("vit_mae supports bilinear and bicubic resize only");
 }
-
-} // namespace
 
 std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int32_t image_height,
                                             std::int32_t image_width,
                                             const VitMaePreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("vit_mae source image must be non-empty");
-    validate(config);
+    validate_vit_mae_preprocess(config);
 
     // Straight to the target in both axes. There is no shortest-edge rule and
     // no crop to follow it: every pixel of the original is represented,
@@ -209,11 +187,12 @@ std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int3
     std::vector<float> pixel_values(3U * plane);
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source = static_cast<std::size_t>((y * config.input_image_w + x) * 3);
+            const auto source = (static_cast<std::size_t>(y) * config.input_image_w + x) * 3U;
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +
-                             x] = (resized[source + channel] - config.image_mean[channel]) /
+                             x] = (static_cast<float>(resized[source + channel]) / 255.0F -
+                                   config.image_mean[channel]) /
                                   config.image_std[channel];
             }
         }

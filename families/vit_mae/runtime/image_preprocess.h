@@ -21,6 +21,8 @@ struct VitMaePreprocessConfig {
     std::vector<float> image_std{0.5F, 0.5F, 0.5F};
 };
 
+void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config);
+
 // ViT-MAE squashes the whole image onto the square: no aspect-ratio preservation
 // and no centre crop. Exposed so the unit test can pin both the framing and
 // the choice of filter without running an engine.

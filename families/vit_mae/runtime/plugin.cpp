@@ -24,7 +24,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     };
     const auto data = section("runtime.json");
     const auto json = nlohmann::json::parse(data.begin(), data.end());
-    if (json.at("schema_version").get<int>() != 1)
+    const auto& version = json.at("schema_version");
+    if (!version.is_number_integer() || version != 1)
         throw std::invalid_argument("vit_mae unsupported runtime schema");
     mae::Config config;
     config.preprocess.input_image_h = config.preprocess.input_image_w = json.at("image_size");
@@ -35,6 +36,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.patches = json.at("patches");
     config.kept = json.at("kept");
     config.hidden_size = json.at("hidden_size");
+    trtmc::validate_vit_mae_preprocess(config.preprocess);
     const auto plan = section("model.plan");
     return new mae::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
                              std::move(config));

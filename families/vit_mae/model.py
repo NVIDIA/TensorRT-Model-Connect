@@ -151,6 +151,24 @@ def compile_engine(config, weights, verbose=False):
     return bytes(plan)
 
 
+def _normalization(processor, name):
+    raw = processor.get(name)
+    if raw is None:
+        raw = 0.5
+    values = [raw] * 3 if type(raw) in (int, float) else raw
+    fp32_max = float(np.finfo(np.float32).max)
+    if (
+        not isinstance(values, list) or len(values) != 3
+        or any(type(value) not in (int, float) or not abs(value) <= fp32_max for value in values)
+    ):
+        raise ValueError(f"vit_mae processor {name} requires three finite float32 channels")
+    with np.errstate(under="ignore"):
+        channels = np.asarray(values, dtype=np.float32)
+    if name == "image_std" and (channels == 0).any():
+        raise ValueError("vit_mae processor image_std must be nonzero in float32")
+    return channels.tolist()
+
+
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("vit_mae does not support dynamic_kv_cache")
@@ -175,12 +193,20 @@ def build(request, writer):
         raise NotImplementedError("vit_mae requires its bilinear resize and channel normalization")
     if processor.get("do_rescale", True) is not True or processor.get("rescale_factor", 1 / 255) != 1 / 255:
         raise NotImplementedError("vit_mae requires rescaling pixels by 1/255")
-    size = processor.get("size", config["image_size"])
-    size = size if isinstance(size, int) else size.get("height")
-    if size != config["image_size"]:
+    size = processor.get("size")
+    if size is None:
+        size = 224
+    if type(size) is int:
+        size = {"height": size, "width": size}
+    if not isinstance(size, dict) or any(
+        type(size.get(axis)) is not int or size[axis] != config["image_size"]
+        for axis in ("height", "width")
+    ):
         raise ValueError("vit_mae processor size disagrees with checkpoint patches")
+    mean = _normalization(processor, "image_mean")
+    std = _normalization(processor, "image_std")
     writer.set_header(family="vit_mae", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", compile_engine(config, load_weights(root, config), request.verbose))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["image_size"],
         "patch_size": config["patch_size"], "patches": patches, "kept": kept, "hidden_size": config["hidden_size"],
-        "image_mean": processor["image_mean"], "image_std": processor["image_std"], "resample": 2})
+        "image_mean": mean, "image_std": std, "resample": 2})
