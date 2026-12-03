@@ -57,17 +57,16 @@ class Graph:
         c = self.constant(np.full((1,) * len(x.shape), value, np.float32))
         return self.n.add_elementwise(x, c, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, *, bias=True):
         w = self.weight(name + ".weight")
+        offset = self.weight(name + ".bias") if bias else None
         rank = len(x.shape)
         rhs = self.constant(w.T.reshape((1,) * (rank - 2) + tuple(w.T.shape)))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
         ).get_output(0)
-        if name + ".bias" in self.w:
-            y = self.add(
-                y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
-            )
+        if offset is not None:
+            y = self.add(y, self.constant(offset.reshape((1,) * (rank - 1) + (-1,))))
         return y
 
     def norm(self, x, name):
@@ -93,7 +92,9 @@ class Graph:
         dim = channels // heads
         q, k, v = [
             self.reshape(
-                self.linear(x, name + ".attention." + part), (1, tokens, heads, dim), (0, 2, 1, 3)
+                self.linear(x, name + ".attention." + part, bias=self.c["qkv_bias"]),
+                (1, tokens, heads, dim),
+                (0, 2, 1, 3),
             )
             for part in ("query", "key", "value")
         ]
