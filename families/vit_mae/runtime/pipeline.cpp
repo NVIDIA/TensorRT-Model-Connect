@@ -25,13 +25,13 @@ Span<const internal::ConfigField> fields() {
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> module, Config config)
     : module_(std::move(module)), config_(std::move(config)) {
+    validate_vit_mae_preprocess(config_.preprocess);
     const auto size = config_.preprocess.input_image_h;
     if (!module_ || !module_->ok() || size <= 0 || config_.preprocess.input_image_w != size ||
         config_.patch_size <= 0 || size % config_.patch_size || config_.patches <= 0 ||
         static_cast<std::int64_t>(size / config_.patch_size) * (size / config_.patch_size) !=
             config_.patches ||
-        config_.hidden_size <= 0 || config_.kept <= 0 || config_.kept > config_.patches ||
-        config_.preprocess.resample != VitMaeResample::kBilinear)
+        config_.hidden_size <= 0 || config_.kept <= 0 || config_.kept > config_.patches)
         throw std::invalid_argument("vit_mae invalid masked encoder geometry");
 }
 

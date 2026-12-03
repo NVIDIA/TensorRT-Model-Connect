@@ -12,6 +12,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 
 int main(int argc, char** argv) {
     try {
@@ -33,6 +34,17 @@ int main(int argc, char** argv) {
         preprocess.image_std = metadata.at("image_std").get<std::vector<float>>();
         preprocess.resample =
             static_cast<trtmc::VitMaeResample>(metadata.at("resample").get<int>());
+        auto bicubic = preprocess;
+        bicubic.resample = trtmc::VitMaeResample::kBicubic;
+        bool rejected_bicubic = false;
+        try {
+            trtmc::validate_vit_mae_preprocess(bicubic);
+        } catch (const std::invalid_argument& error) {
+            rejected_bicubic =
+                std::string_view(error.what()) == "vit_mae resample must be bilinear (2)";
+        }
+        if (!rejected_bicubic)
+            throw std::runtime_error("ViT-MAE accepted bicubic bundle metadata");
         const auto dimension = [](const nlohmann::json& value) {
             if (!value.is_number_integer())
                 throw std::invalid_argument("ViT-MAE fixture dimensions must be integers");

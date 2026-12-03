@@ -20,9 +20,6 @@ namespace {
 // Pillow's resampler, reproduced coefficient for coefficient. The reference
 // processor resamples with PIL, and a float resize or a differently
 // normalised kernel lands a few least-significant bits away on every pixel.
-//
-// The processor selects bilinear or bicubic interpolation. Their kernels
-// and support radii feed the same separable coefficient calculation.
 constexpr std::int32_t kPillowPrecisionBits = 22;
 constexpr std::int64_t kPillowScale = std::int64_t{1} << kPillowPrecisionBits;
 constexpr std::int64_t kPillowRounding = std::int64_t{1} << (kPillowPrecisionBits - 1);
@@ -37,36 +34,16 @@ double pillow_bilinear(double value) {
     return value < 1.0 ? 1.0 - value : 0.0;
 }
 
-double pillow_bicubic(double value) {
-    constexpr double kA = -0.5;
-    value = std::abs(value);
-    if (value < 1.0)
-        return ((kA + 2.0) * value - (kA + 3.0)) * value * value + 1.0;
-    if (value < 2.0)
-        return ((kA * value - 5.0 * kA) * value + 8.0 * kA) * value - 4.0 * kA;
-    return 0.0;
-}
-
-double filter_support(VitMaeResample resample) {
-    return resample == VitMaeResample::kBicubic ? 2.0 : 1.0;
-}
-
-double apply_filter(VitMaeResample resample, double value) {
-    return resample == VitMaeResample::kBicubic ? pillow_bicubic(value) : pillow_bilinear(value);
-}
-
-std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size,
-                                         VitMaeResample resample) {
+std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size) {
     const double scale = static_cast<double>(input_size) / output_size;
     const double filter_scale = std::max(scale, 1.0);
-    const double support = filter_support(resample) * filter_scale;
     const double inverse_filter_scale = 1.0 / filter_scale;
     std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
     for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first = static_cast<std::int32_t>(std::max(0.0, center - support + 0.5));
+        const auto first = static_cast<std::int32_t>(std::max(0.0, center - filter_scale + 0.5));
         const auto end = static_cast<std::int32_t>(
-            std::min(static_cast<double>(input_size), center + support + 0.5));
+            std::min(static_cast<double>(input_size), center + filter_scale + 0.5));
         if (end <= first)
             throw std::runtime_error("vit_mae Pillow resize produced empty support");
 
@@ -75,8 +52,8 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
         std::vector<double> floating(static_cast<std::size_t>(end - first));
         double total = 0.0;
         for (std::int32_t index = first; index < end; ++index) {
-            const double weight = apply_filter(
-                resample, (static_cast<double>(index) - center + 0.5) * inverse_filter_scale);
+            const double weight =
+                pillow_bilinear((static_cast<double>(index) - center + 0.5) * inverse_filter_scale);
             floating[static_cast<std::size_t>(index - first)] = weight;
             total += weight;
         }
@@ -112,8 +89,8 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
 
 std::vector<std::uint8_t> resize_axis(const std::vector<std::uint8_t>& source, std::int32_t input_h,
                                       std::int32_t input_w, std::int32_t output_size,
-                                      VitMaeResample resample, bool vertical) {
-    const auto plan = make_pillow_plan(vertical ? input_h : input_w, output_size, resample);
+                                      bool vertical) {
+    const auto plan = make_pillow_plan(vertical ? input_h : input_w, output_size);
     const auto output_h = vertical ? output_size : input_h;
     const auto output_w = vertical ? input_w : output_size;
     const auto stride = vertical ? static_cast<std::size_t>(input_w) * 3U : 3U;
@@ -134,7 +111,7 @@ std::vector<std::uint8_t> resize_axis(const std::vector<std::uint8_t>& source, s
 
 std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_h,
                                         std::int32_t input_w, std::int32_t output_h,
-                                        std::int32_t output_w, VitMaeResample resample) {
+                                        std::int32_t output_w) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
@@ -143,11 +120,11 @@ std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_
     const auto shrink_y = static_cast<std::int64_t>(input_h) - output_h;
     const auto shrink_x = static_cast<std::int64_t>(input_w) - output_w;
     if (shrink_y <= 0 || shrink_y <= 2 * shrink_x) {
-        const auto horizontal = resize_axis(input, input_h, input_w, output_w, resample, false);
-        return resize_axis(horizontal, input_h, output_w, output_h, resample, true);
+        const auto horizontal = resize_axis(input, input_h, input_w, output_w, false);
+        return resize_axis(horizontal, input_h, output_w, output_h, true);
     }
-    const auto vertical = resize_axis(input, input_h, input_w, output_h, resample, true);
-    return resize_axis(vertical, output_h, input_w, output_w, resample, false);
+    const auto vertical = resize_axis(input, input_h, input_w, output_h, true);
+    return resize_axis(vertical, output_h, input_w, output_w, false);
 }
 
 } // namespace
@@ -168,8 +145,8 @@ void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config) {
             throw std::invalid_argument(
                 "vit_mae normalization must cover the pixel range in float32");
     }
-    if (config.resample != VitMaeResample::kBilinear && config.resample != VitMaeResample::kBicubic)
-        throw std::invalid_argument("vit_mae supports bilinear and bicubic resize only");
+    if (config.resample != VitMaeResample::kBilinear)
+        throw std::invalid_argument("vit_mae resample must be bilinear (2)");
 }
 
 std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int32_t image_height,
@@ -184,7 +161,7 @@ std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int3
     // squashed. Preserving the aspect ratio here would feed the tower a
     // different image than the reference saw.
     const auto resized = resize_pillow(image_pixels, image_height, image_width,
-                                       config.input_image_h, config.input_image_w, config.resample);
+                                       config.input_image_h, config.input_image_w);
 
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> pixel_values(3U * plane);
