@@ -7,8 +7,8 @@ a 256-position default cache, and raw greedy generation. This leaves room
 for an input prompt with the public request default of 128 new tokens.
 Prompts are limited to 64 KiB of UTF-8 input before Moses and BPE processing.
 The tokenized prompt and requested generation must also fit the bundle cache.
-The decoder uses a non-blocking CUDA stream. Synchronous token uploads and
-logit downloads use the calling thread’s default stream.
+A non-blocking CUDA stream orders decoder work, token uploads, and logit
+downloads. Each Task reuses pinned staging after the stream confirms completion.
 
 The decoder preserves scaled token embeddings, learned positions with the
 published two-position offset, pre-normalized attention and feed-forward

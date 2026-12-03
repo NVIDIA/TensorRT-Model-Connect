@@ -9,12 +9,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 
 namespace trtmc::biogpt {
 namespace {
 
 constexpr std::size_t kMaxPromptBytes = 64 * 1024;
+
+struct DecoderInputs {
+    std::int32_t token;
+    std::int32_t position;
+};
+static_assert(sizeof(DecoderInputs) % alignof(float) == 0);
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess)
@@ -41,11 +48,22 @@ struct CacheBinding {
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
                    Config config)
     : decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)), config_(config) {
-    if (!decoder_ || !decoder_->ok() || !tokenizer_ || config_.vocab_size <= 0 ||
-        config_.num_layers <= 0 || config_.kv_width <= 0 || config_.max_sequence_length <= 0 ||
-        config_.bos_token_id < 0 || config_.bos_token_id >= config_.vocab_size ||
-        config_.eos_token_id < 0 || config_.eos_token_id >= config_.vocab_size)
+    if (!decoder_ || !decoder_->ok() || !decoder_->stream() || !tokenizer_ ||
+        config_.vocab_size <= 0 || config_.num_layers <= 0 || config_.kv_width <= 0 ||
+        config_.max_sequence_length <= 0 || config_.bos_token_id < 0 ||
+        config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 ||
+        config_.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("biogpt invalid decoder or cache geometry");
+    const auto bytes =
+        sizeof(DecoderInputs) + static_cast<std::size_t>(config_.vocab_size) * sizeof(float);
+    check_cuda(cudaMallocHost(&host_io_, bytes), "allocate pinned decoder staging");
+}
+
+Pipeline::~Pipeline() {
+    // A failed drain leaves us without a completion guarantee. Keep the bounded
+    // CUDA allocation alive in that case instead of freeing buffers in flight.
+    if (!stream_failed_ || cudaStreamSynchronize(decoder_->stream()) == cudaSuccess)
+        cudaFreeHost(host_io_);
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
@@ -95,7 +113,10 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         }
     }
 
-    std::vector<float> logits(config_.vocab_size);
+    auto& host_inputs = *static_cast<DecoderInputs*>(host_io_);
+    auto* logits =
+        reinterpret_cast<float*>(static_cast<std::byte*>(host_io_) + sizeof(DecoderInputs));
+    const auto logits_count = static_cast<std::size_t>(config_.vocab_size);
     std::int32_t position = 0;
     auto step = [&](std::int32_t token, bool read_logits) {
         try {
@@ -104,13 +125,14 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                     check_cuda(cudaMemsetAsync(binding.past, 0, cache_bytes, stream),
                                "reset KV cache");
             }
-            // Complete the per-thread uploads before submitting decoder work.
-            check_cuda(cudaMemcpy(token_input, &token, sizeof(token), cudaMemcpyHostToDevice),
+            host_inputs = {token, position};
+            check_cuda(cudaMemcpyAsync(token_input, &host_inputs.token, sizeof(host_inputs.token),
+                                       cudaMemcpyHostToDevice, stream),
                        "upload token");
-            check_cuda(
-                cudaMemcpy(position_input, &position, sizeof(position), cudaMemcpyHostToDevice),
-                "upload position");
-            check_cuda(cudaStreamSynchronize(cudaStreamPerThread), "finish decoder input uploads");
+            check_cuda(cudaMemcpyAsync(position_input, &host_inputs.position,
+                                       sizeof(host_inputs.position), cudaMemcpyHostToDevice,
+                                       stream),
+                       "upload position");
             decoder_->forward_device_async({});
             // Only the row at this position differs from the past cache input.
             const auto offset = static_cast<std::size_t>(position) * width;
@@ -119,20 +141,20 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                                            width * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "update KV cache row");
             }
-            decoder_->sync();
             if (read_logits) {
-                check_cuda(cudaMemcpy(logits.data(), logits_output, logits.size() * sizeof(float),
-                                      cudaMemcpyDeviceToHost),
+                check_cuda(cudaMemcpyAsync(logits, logits_output, logits_count * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream),
                            "download logits");
             }
+            // The stream completes both copies before host access or staging reuse.
+            decoder_->sync();
         } catch (...) {
-            // Only device-owned cache buffers can have outstanding decoder work.
             stream_failed_ = true;
             decoder_->sync();
             stream_failed_ = false;
             throw;
         }
-        if (read_logits && !std::all_of(logits.begin(), logits.end(),
+        if (read_logits && !std::all_of(logits, logits + logits_count,
                                         [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("biogpt nonfinite engine output: logits");
         ++position;
@@ -141,8 +163,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         step(ids[i], i + 1 == ids.size());
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
-        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
-                                                    logits.begin());
+        const auto next =
+            static_cast<std::int32_t>(std::max_element(logits, logits + logits_count) - logits);
         result.token_ids.push_back(next);
         if (next == eos)
             break;

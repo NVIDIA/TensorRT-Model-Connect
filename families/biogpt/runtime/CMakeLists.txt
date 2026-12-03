@@ -7,8 +7,6 @@ add_library(trtmc_model_biogpt SHARED pipeline.cpp plugin.cpp bpe_tokenizer.cpp)
 target_include_directories(trtmc_model_biogpt PRIVATE
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
 target_include_directories(trtmc_model_biogpt SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
-# Synchronous host copies run on the calling thread's stream.
-target_compile_definitions(trtmc_model_biogpt PRIVATE CUDA_API_PER_THREAD_DEFAULT_STREAM=1)
 target_link_libraries(trtmc_model_biogpt PRIVATE
   trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n ${TRTMC_CUDART_LIBRARY})
 target_compile_options(trtmc_model_biogpt PRIVATE -Wall -Wextra -Wpedantic)
