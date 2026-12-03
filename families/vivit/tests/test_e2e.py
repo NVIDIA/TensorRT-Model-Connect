@@ -115,6 +115,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "vivit_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_vivit.so").is_file()
     video = clips()
@@ -162,7 +168,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     path = tmp_path / "requests.json"
     path.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "vivit_e2e"), str(bundle), str(runtime), str(path), str(tmp_path)]
+        command = [str(native_build / "vivit_e2e"), str(bundle), str(runtime), str(path), str(tmp_path)]
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -186,7 +192,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert abs(observed["top_score"] - wanted["top_score"]) <= case["max_probability_abs_error"]
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            binary,
             "classify-video",
             str(bundle),
             "--runtime-root",
