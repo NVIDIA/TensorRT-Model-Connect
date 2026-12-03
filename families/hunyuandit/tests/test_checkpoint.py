@@ -21,7 +21,14 @@ def test_config_rejects_missing_and_mistyped_values():
     verify_config("transformer", {"learn_sigma": True}, {"learn_sigma": True})
 
 
-def test_snapshot_rejects_wrong_embedding_shape_and_dtype(tmp_path):
+@pytest.mark.parametrize(
+    ("shape", "dtype"),
+    [
+        pytest.param((4, 4, 2, 1), "float32", id="shape"),
+        pytest.param((4, 4, 1, 1), "float16", id="dtype"),
+    ],
+)
+def test_snapshot_rejects_wrong_weight_header(tmp_path, shape, dtype):
     from contextlib import ExitStack
 
     import numpy as np
@@ -29,14 +36,17 @@ def test_snapshot_rejects_wrong_embedding_shape_and_dtype(tmp_path):
 
     from families.hunyuandit.checkpoint import ComponentWeights
 
-    model = tmp_path / "text_encoder"
+    model = tmp_path / "vae"
     model.mkdir()
     save_file(
-        {"embeddings.word_embeddings.weight": np.zeros((2, 2), dtype=np.float16)},
-        model / "model.safetensors",
+        {"post_quant_conv.weight": np.zeros(shape, dtype=dtype)},
+        model / "diffusion_pytorch_model.safetensors",
     )
-    with ExitStack() as stack, pytest.raises(ValueError, match="expected F32"):
-        ComponentWeights(stack, tmp_path, "text_encoder")
+    with (
+        ExitStack() as stack,
+        pytest.raises(ValueError, match=r"vae/post_quant_conv\.weight: expected F32"),
+    ):
+        ComponentWeights(stack, tmp_path, "vae")
 
 
 def test_vae_mid_block_attention_must_be_enabled():
