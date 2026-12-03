@@ -69,3 +69,56 @@ def test_safetensors_header_rejects_a_wrong_layout(tmp_path, name, shape, messag
     save_file({name: np.zeros(shape, dtype=np.float32)}, path)
     with pytest.raises(ValueError, match=message):
         _weights(path, {"weight": (2, 3)})
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("mid_block_scale_factor", 2.0),
+    ("mid_block_scale_factor", True),
+    ("mid_block_scale_factor", None),
+    ("encoder_hid_dim", 1024),
+])
+def test_native_unet_rejects_unsupported_config(tmp_path, field, value):
+    import json
+
+    from families.marigold.model import _UNET_CONFIG
+    from families.marigold.support import _APPEARANCE
+
+    (tmp_path / "model_index.json").write_text(json.dumps({
+        "_class_name": "MarigoldIntrinsicsPipeline", "prediction_type": "intrinsics",
+        "target_properties": _APPEARANCE,
+    }), encoding="utf-8")
+    (tmp_path / "unet").mkdir()
+    (tmp_path / "unet" / "config.json").write_text(
+        json.dumps({**_UNET_CONFIG, field: value}), encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=field):
+        build(BuildRequest(
+            model_dir=tmp_path, output_path=tmp_path / "unused.bundle",
+            family="marigold", task="images_text_to_image_edit", precision="fp32",
+        ))
+
+
+@pytest.mark.parametrize("missing_embedding", [False, True])
+def test_clip_conditioning_requires_checkpoint_embeddings(tmp_path, missing_embedding):
+    import torch
+    from safetensors.torch import load_file, save_file
+    from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer
+
+    from families.marigold.model import _empty_conditioning
+
+    CLIPTokenizer(vocab={"<|startoftext|>": 0, "<|endoftext|>": 1}).save_pretrained(tmp_path / "tokenizer")
+    config = CLIPTextConfig(
+        vocab_size=2, hidden_size=1024, intermediate_size=16, num_hidden_layers=0,
+        num_attention_heads=16, max_position_embeddings=4, bos_token_id=0, eos_token_id=1, pad_token_id=1,
+    )
+    directory = tmp_path / "text_encoder"
+    CLIPTextModel(config).save_pretrained(directory)
+    if missing_embedding:
+        path = directory / "model.safetensors"
+        weights = load_file(path)
+        del weights["text_model.embeddings.token_embedding.weight"]
+        save_file(weights, path)
+        with pytest.raises(ValueError, match=r"text_model\.embeddings\.token_embedding\.weight"):
+            _empty_conditioning(tmp_path)
+    else:
+        assert torch.isfinite(torch.from_numpy(_empty_conditioning(tmp_path))).all()
