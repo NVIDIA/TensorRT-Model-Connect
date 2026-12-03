@@ -70,7 +70,7 @@ def fixtures():
     return images + [images[0].copy()]
 
 
-def check_preprocessing(root, runtime, tmp_path):
+def check_preprocessing(root, native_build, tmp_path):
     import torch
     from transformers import ZoeDepthImageProcessor
 
@@ -81,7 +81,7 @@ def check_preprocessing(root, runtime, tmp_path):
         output = tmp_path / f"pre-result-{i}.f32"
         subprocess.run(
             [
-                str(runtime / "zoedepth_preprocess"),
+                str(native_build / "zoedepth_preprocess"),
                 "pre",
                 str(source),
                 *map(str, image.shape[:2]),
@@ -101,7 +101,7 @@ def check_preprocessing(root, runtime, tmp_path):
         output = tmp_path / f"post-result-{i}.f32"
         subprocess.run(
             [
-                str(runtime / "zoedepth_preprocess"),
+                str(native_build / "zoedepth_preprocess"),
                 "post",
                 str(tmp_path / "post-source.f32"),
                 *map(str, size),
@@ -179,9 +179,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages(tmp_path)
     root, revision = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "zoedepth_preprocess", "zoedepth_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
     assert resolve_family(load_model_metadata(root))[0] == "zoedepth"
     assert (runtime / "libtrtmc_model_zoedepth.so").is_file()
-    check_preprocessing(root, runtime, tmp_path)
+    check_preprocessing(root, native_build, tmp_path)
     images = fixtures()
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -230,7 +236,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [
-            str(runtime / "zoedepth_e2e"),
+            str(native_build / "zoedepth_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -258,7 +264,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            binary,
             "depth",
             str(bundle),
             "--runtime-root",
