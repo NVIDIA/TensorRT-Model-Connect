@@ -173,6 +173,8 @@ def build(request, writer):
     processor = json.loads((root / "preprocessor_config.json").read_text())
     if not processor.get("do_resize", True) or not processor.get("do_normalize", True) or processor.get("resample", 2) != 2:
         raise NotImplementedError("vit_mae requires its bilinear resize and channel normalization")
+    if processor.get("do_rescale", True) is not True or processor.get("rescale_factor", 1 / 255) != 1 / 255:
+        raise NotImplementedError("vit_mae requires rescaling pixels by 1/255")
     size = processor.get("size", config["image_size"])
     size = size if isinstance(size, int) else size.get("height")
     if size != config["image_size"]:

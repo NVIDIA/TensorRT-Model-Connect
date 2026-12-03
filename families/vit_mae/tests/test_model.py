@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -40,3 +41,14 @@ def test_unsupported_profiles_fail_before_weights(tmp_path):
                    {"max_sequence_length": 128}, {"image_height": 448}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
+
+
+@pytest.mark.parametrize("processor", [{"do_rescale": False}, {"rescale_factor": 0.5}])
+def test_rejects_incompatible_rescaling_before_loading_weights(tmp_path, processor):
+    from transformers import ViTMAEConfig
+
+    ViTMAEConfig().save_pretrained(tmp_path)
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "vit_mae", "image_to_token_features", "fp32")
+    with pytest.raises(NotImplementedError, match="rescaling pixels"):
+        build(request, None)
