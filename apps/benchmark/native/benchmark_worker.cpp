@@ -1947,6 +1947,146 @@ Json run_classify(const trtmc::Model& model, const Json& request, const Timing& 
         });
 }
 
+Json run_diarize(const trtmc::Model& model, const Json& request, const Timing& timing,
+                 const std::string& task_id) {
+    if (task_id != trtmc::AudioToTimedLabels::kTask)
+        throw std::invalid_argument("diarize requires AudioToTimedLabels");
+    const auto task = task_for_operation<trtmc::AudioToTimedLabels>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"audio_path"});
+    const auto path = request.at("audio_path").get<std::string>();
+    std::optional<trtmc::cli::io::LoadedAudio> cached;
+    if (!timing.asset_loading_included)
+        cached = trtmc::cli::io::read_wav_interleaved(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<trtmc::cli::io::LoadedAudio> loaded;
+            if (!cached)
+                loaded = trtmc::cli::io::read_wav_interleaved(path);
+            return task.run({audio_view(cached ? *cached : *loaded)}, config);
+        },
+        [](const trtmc::TimedLabelsResult& result) {
+            auto labels = Json::array();
+            for (auto label : result.labels())
+                labels.push_back(std::string(label));
+            auto intervals = Json::array();
+            for (const auto& item : result.intervals())
+                intervals.push_back({{"start_seconds", item.start_seconds},
+                                     {"end_seconds", item.end_seconds},
+                                     {"label", item.label}});
+            const auto scores = result.frame_scores();
+            return Json{{"diarized_clips", 1},
+                        {"labels", std::move(labels)},
+                        {"intervals", std::move(intervals)},
+                        {"values", json_values(scores.values)},
+                        {"shape", {scores.rows, scores.columns}}};
+        });
+}
+
+Json run_vocode(const trtmc::Model& model, const Json& request, const Timing& timing,
+                const std::string& task_id) {
+    if (task_id != trtmc::SpectrogramToAudio::kTask)
+        throw std::invalid_argument("vocode requires SpectrogramToAudio");
+    const auto task = task_for_operation<trtmc::SpectrogramToAudio>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"spectrogram_path", "frames", "mel_bins", "_artifact_prefix"});
+    const auto path = request.at("spectrogram_path").get<std::string>();
+    const auto frames = request.at("frames").get<std::uint64_t>();
+    const auto mel_bins = request.value("mel_bins", std::uint64_t{80});
+    auto write_audio = audio_artifact_writer(request);
+    std::optional<std::vector<float>> cached;
+    if (!timing.asset_loading_included)
+        cached = read_float32(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<float>> loaded;
+            if (!cached)
+                loaded = read_float32(path);
+            const auto& values = cached ? *cached : *loaded;
+            if (values.size() != frames * mel_bins)
+                throw std::invalid_argument(
+                    "spectrogram_path length does not match frames*mel_bins");
+            return task.run({{{values.data(), values.size()}, frames, mel_bins}}, config);
+        },
+        [&](const trtmc::AudioGenerationResult& result) {
+            auto output = audio_observation(result);
+            output["audio_artifact"] =
+                write_audio(result.samples(), result.sample_rate(), result.channels());
+            return output;
+        });
+}
+
+Json run_matte(const trtmc::Model& model, const Json& request, const Timing& timing,
+               const std::string& task_id) {
+    if (task_id != trtmc::ImageTrimapToAlpha::kTask)
+        throw std::invalid_argument("matte requires ImageTrimapToAlpha");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::ImageTrimapToAlpha>(model, task_id);
+    const auto config =
+        sdk_config(request, task.config_fields(), {"image_path", "trimap_path", "batch_size"});
+    const auto path = request.at("image_path").get<std::string>();
+    auto make_trimap = [&](std::uint32_t height, std::uint32_t width) -> std::vector<std::uint8_t> {
+        if (request.contains("trimap_path")) {
+            const auto trimap_img = read_image(request.at("trimap_path").get<std::string>());
+            if (static_cast<std::uint32_t>(trimap_img.height) != height ||
+                static_cast<std::uint32_t>(trimap_img.width) != width)
+                throw std::invalid_argument("trimap dimensions must match image dimensions");
+            std::vector<std::uint8_t> states(static_cast<std::size_t>(height) * width, 1U);
+            for (std::size_t i = 0; i < states.size(); ++i) {
+                const float px = trimap_img.pixels[i * 3U];
+                states[i] = px < 0.25F ? 0U : (px > 0.75F ? 2U : 1U);
+            }
+            return states;
+        }
+        // Deterministic default trimap matching families/vitmatte/tests/test_e2e.py: top band
+        // background (0), central foreground box (2), unknown border (1).
+        std::vector<std::uint8_t> states(static_cast<std::size_t>(height) * width, 1U);
+        const auto bg_rows = height / 8U;
+        for (std::uint32_t r = 0; r < bg_rows; ++r)
+            std::fill_n(states.data() + static_cast<std::size_t>(r) * width, width,
+                        std::uint8_t{0});
+        const auto fg_r0 = (height * 3U) / 8U, fg_r1 = (height * 5U) / 8U;
+        const auto fg_c0 = (width * 3U) / 8U, fg_c1 = (width * 5U) / 8U;
+        for (std::uint32_t r = fg_r0; r < fg_r1; ++r)
+            std::fill_n(states.data() + static_cast<std::size_t>(r) * width + fg_c0, fg_c1 - fg_c0,
+                        std::uint8_t{2});
+        return states;
+    };
+    std::optional<Image> cached;
+    std::vector<std::uint8_t> cached_trimap;
+    if (!timing.asset_loading_included) {
+        cached = read_image(path);
+        cached_trimap = make_trimap(static_cast<std::uint32_t>(cached->height),
+                                    static_cast<std::uint32_t>(cached->width));
+    }
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            std::vector<std::uint8_t> loaded_trimap;
+            if (!cached) {
+                loaded = read_image(path);
+                loaded_trimap = make_trimap(static_cast<std::uint32_t>(loaded->height),
+                                            static_cast<std::uint32_t>(loaded->width));
+            }
+            const Image& image = cached ? *cached : *loaded;
+            const auto& trimap = cached ? cached_trimap : loaded_trimap;
+            return task.run({sdk_image_view(image),
+                             {{trimap.data(), trimap.size()},
+                              static_cast<std::uint32_t>(image.height),
+                              static_cast<std::uint32_t>(image.width)}},
+                            config);
+        },
+        [](const trtmc::AlphaMatteResult& result) {
+            const auto& view = result.view().alpha;
+            return Json{{"matted_images", 1},
+                        {"height", view.rows},
+                        {"width", view.columns},
+                        {"values", json_values(view.data, view.count)}};
+        });
+}
+
 Json run_classify_audio(const trtmc::Model& model, const Json& request, const Timing& timing,
                         const std::string& task_id) {
     if (task_id != trtmc::AudioToClassScores::kTask)
@@ -4296,7 +4436,7 @@ Json run_solve(const trtmc::Model& model, const Json& request, const Timing& tim
 void inject_artifact_paths(const std::string& operation, Json& operation_request,
                            const std::string& output_path) {
     if (operation == "generate_audio" || operation == "speak" || operation == "generate_image" ||
-        operation == "speech_dialogue") {
+        operation == "speech_dialogue" || operation == "vocode") {
         std::filesystem::path artifact(output_path);
         artifact.replace_extension(operation == "generate_image" ? ".image" : ".audio");
         operation_request["_artifact_prefix"] = artifact.string();
@@ -4392,6 +4532,12 @@ Session open_session(const Json& request) {
                 selected = trtmc::ImageToBoxes::kTask;
             else if (operation == "detect_prompted")
                 selected = trtmc::ImageTextToBoxes::kTask;
+            else if (operation == "diarize")
+                selected = trtmc::AudioToTimedLabels::kTask;
+            else if (operation == "vocode")
+                selected = trtmc::SpectrogramToAudio::kTask;
+            else if (operation == "matte")
+                selected = trtmc::ImageTrimapToAlpha::kTask;
             else if (operation == "predict_structure")
                 selected = trtmc::MolecularDocumentToStructure::kTask;
             else if (operation == "control_queue")
@@ -4457,6 +4603,12 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_classify(model, operation_request, timing, selected);
         else if (operation == "classify_audio")
             measured = run_classify_audio(model, operation_request, timing, selected);
+        else if (operation == "diarize")
+            measured = run_diarize(model, operation_request, timing, selected);
+        else if (operation == "vocode")
+            measured = run_vocode(model, operation_request, timing, selected);
+        else if (operation == "matte")
+            measured = run_matte(model, operation_request, timing, selected);
         else if (operation == "relevance")
             measured = run_relevance(model, operation_request, timing, selected);
         else if (operation == "token_scores")

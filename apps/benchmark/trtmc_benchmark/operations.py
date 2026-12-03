@@ -79,6 +79,15 @@ def _generated_media_metrics(
 
 _OPERATIONS = (
     OperationSpec(name="classify_audio", rate_metrics=(RateMetric("classified_clips", "clips_per_s"),)),
+    OperationSpec(name="diarize", rate_metrics=(RateMetric("diarized_clips", "clips_per_s"),)),
+    OperationSpec(name="matte", rate_metrics=(RateMetric("matted_images", "images_per_s"),)),
+    OperationSpec(
+        name="vocode",
+        rate_metrics=(
+            RateMetric("output_audio_seconds", "audio_seconds_per_s", inverse_result_name="realtime_factor"),
+            RateMetric("output_samples", "audio_samples_per_s"),
+        ),
+    ),
     OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="token_scores", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
     OperationSpec(name="control_chunk", rate_metrics=(RateMetric("action_values", "action_values_per_s"),)),

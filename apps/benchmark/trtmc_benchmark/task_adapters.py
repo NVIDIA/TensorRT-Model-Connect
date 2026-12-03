@@ -129,6 +129,9 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "time_series_forecast": ("solve", 50, 500),
     "robot_control": ("control", 2, 10),
     "audio_to_class_scores": ("classify_audio", 50, 500),
+    "audio_to_timed_labels": ("diarize", 1, 10),
+    "image_trimap_to_alpha": ("matte", 10, 100),
+    "spectrogram_to_audio": ("vocode", 10, 100),
     "text_image_to_relevance": ("relevance", 50, 500),
     "masked_text_to_token_scores": ("token_scores", 50, 500),
     "monocular_depth": ("depth", 50, 500),
@@ -151,7 +154,7 @@ _SEMANTIC_REMAINING = frozenset({
     "image_text_action_to_video", "image_to_class_scores", "image_to_token_and_pooled_features",
     "image_to_token_features", "image_to_pooled_features", "image_to_spatial_features",
     "image_to_semantic_segmentation", "image_points_to_masks", "image_text_to_instance_masks",
-    "image_text_to_boxes",
+    "image_text_to_boxes", "image_trimap_to_alpha",
     "stereo_images_to_disparity", "text_to_pooled_features", "text_to_token_features",
     "text_to_embedding", "text_query_documents_to_relevance", "image_state_to_action_chunk",
     "text_to_head_scores",
@@ -322,8 +325,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         elif any(_explicit(case, name) is not _MISSING for name in tool_fields):
             raise BenchmarkError("tool definitions and preset replies require tool_speech_dialogue")
         return request
-    if task == "audio_to_class_scores":
+    if task in {"audio_to_class_scores", "audio_to_timed_labels"}:
         return {"audio_path": _semantic_asset(case, root, "audio_path", "audio", "test_input_audio")}
+    if task == "spectrogram_to_audio":
+        return {
+            "spectrogram_path": _semantic_asset(case, root, "spectrogram_path", "spectrogram"),
+            "frames": int(case.get("frames", 64)),
+            "mel_bins": int(case.get("mel_bins", 80)),
+        }
     if task == "text_image_to_relevance":
         # Every query of the case against the one image: a zero-shot choice scores one image against each class.
         queries = _explicit(case, "queries")

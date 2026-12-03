@@ -69,3 +69,25 @@ def test_mask_conversion_judges_every_pair_and_keeps_native_failures_as_errors()
     assert result["failures"][0]["sample_id"] == "second"
     missing = {"observations": {"greedy": {0: mask([0, 1, 1, 0])}}, "exit": {}}
     assert absolute.judge(item, problems, native, missing)["status"] == "error"
+
+
+def test_diarization_matting_and_vocoder_tasks_are_ready_and_executable():
+    from trtmc_aiperf_qual import matrix, models, selection
+
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    env = Environment({"repo": str(REPOSITORY)})
+    expected = {
+        "nemotron-3-diarization": "families/nemotron3_diarization/reference/adapter.py",
+        "vitmatte-small-composition-1k": "families/vitmatte/reference/adapter.py",
+        "speecht5-hifigan": "families/speecht5_hifigan/reference/adapter.py",
+    }
+    for profile, adapter in expected.items():
+        assert profile in catalog and catalog[profile].excluded is None, profile
+        entry = matrix.row(env, profile)
+        assert entry["executable"], (profile, entry["problem"])
+        assert entry["native_path"] == adapter
+
+    diar = models.resolve_model("nemotron-3-diarization", env)
+    assert diar["reference"]["requirements"] == "families/nemotron3_diarization/requirements.txt"
+    voc = models.resolve_model("speecht5-hifigan", env)
+    assert voc["absolute"][0]["suite_definition"]["source"]["module"] == "families/speecht5_hifigan/reference/inputs.py"

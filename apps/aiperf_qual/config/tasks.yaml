@@ -383,6 +383,12 @@ tasks:
   audio_to_class_scores:
     absolute: [audioset]
     performance: {output_grader: parity_top1}
+  audio_to_timed_labels:
+    performance: {output_grader: parity_vector}
+  spectrogram_to_audio:
+    performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  image_trimap_to_alpha:
+    performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
   text_image_to_relevance:
     absolute: [imagenette_zero_shot]
     performance: {output_grader: parity_numeric}
