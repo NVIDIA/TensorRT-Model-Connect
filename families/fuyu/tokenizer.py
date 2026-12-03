@@ -5,6 +5,8 @@
 
 import math
 
+from tokenizers import Tokenizer
+
 from .config import read_json
 
 _SPACE = "\u2581"
@@ -28,6 +30,12 @@ _DECODER = {
 
 def tokenizer_asset(path, config):
     raw = read_json(path)
+    if raw.get("version") != "1.0":
+        raise ValueError("Unsupported Fuyu tokenizer version")
+    try:
+        Tokenizer.from_file(str(path))
+    except Exception as error:
+        raise ValueError("Invalid Fuyu tokenizer schema") from error
     if (
         raw.get("normalizer") != _NORMALIZER
         or raw.get("decoder") != _DECODER

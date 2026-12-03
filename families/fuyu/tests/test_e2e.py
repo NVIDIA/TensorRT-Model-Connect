@@ -24,14 +24,19 @@ def _selection(config, flag):
     return {name.strip() for value in config.getoption(flag) for name in value.split(",") if name.strip()}
 
 
-def pytest_generate_tests(metafunc):
-    if "case_name" not in metafunc.fixturenames:
-        return
-    config = metafunc.config
+def _models(config):
     models = _selection(config, "--e2e-model")
     if selection_file := config.getoption("--e2e-models-file"):
         models.update(line.strip() for line in Path(selection_file).read_text().splitlines()
                       if line.strip() and not line.lstrip().startswith("#"))
+    return models
+
+
+def pytest_generate_tests(metafunc):
+    if "case_name" not in metafunc.fixturenames:
+        return
+    config = metafunc.config
+    models = _models(config)
     cases = _selection(config, "--e2e-testcase")
     family_selected = bool(models & {FAMILY, MANIFEST["name"]})
     selected = [name for name in CASES if (not models or family_selected or name in models)
@@ -48,9 +53,7 @@ def pytest_generate_tests(metafunc):
 
 def _check_case_selection(case_name, request):
     cases = _selection(request.config, "--e2e-testcase")
-    if cases and not (
-        _selection(request.config, "--e2e-model") or request.config.getoption("--e2e-models-file")
-    ):
+    if cases and not _models(request.config):
         collected = {
             item.callspec.params.get("case_name")
             for item in request.session.items
@@ -173,9 +176,14 @@ def test_e2e(case_name, request, tmp_path):
     assert 0 < len(native_ids) <= case["max_new_tokens"]
     assert native_ids == reference_ids
     assert native_text == reference_text
-    assert native_text.strip()
-    word = case["expected_word"]
-    allowed = {word, "the word stop is written on the sign"} if word == "stop" else {
-        "red", "the sign is red", "it is red",
+    for answer in (native_text, reference_text):
+        _assert_semantic_answer(case["expected_word"], answer)
+
+
+def _assert_semantic_answer(expected_word, answer):
+    allowed = {
+        "stop": {'stop', 'stop.', 'the word "stop" is written on the sign.'},
+        "red": {'red', 'red.', 'the sign is red.', 'it is red.'},
     }
-    assert " ".join(re.findall(r"[a-z]+", native_text.splitlines()[0].lower())) in allowed
+    normalized = " ".join(answer.casefold().split())
+    assert normalized in allowed[expected_word], f"Unexpected Fuyu answer: {answer!r}"
