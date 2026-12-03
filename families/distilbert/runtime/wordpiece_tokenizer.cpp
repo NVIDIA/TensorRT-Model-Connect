@@ -255,8 +255,15 @@ std::string bert_strip_accents(const std::string& text) {
     };
     size_t pos = 0;
     while (pos < text.size()) {
+        const char32_t cp = utf8_to_char32(text, pos);
+        if (cp < 0x80) {
+            if (!pending.empty())
+                flush();
+            result.push_back(static_cast<char>(cp));
+            continue;
+        }
         decomposed.clear();
-        nfd_decompose(utf8_to_char32(text, pos), decomposed);
+        nfd_decompose(cp, decomposed);
         for (const auto& character : decomposed) {
             // Note (Jiaxin Deng): Removed class-zero marks still terminate the previous run.
             if (character.order == 0)

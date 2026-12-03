@@ -45,6 +45,17 @@ int main() {
         {"post_processor",
          {{"type", "BertProcessing"}, {"cls", {"[CLS]", 1}}, {"sep", {"[SEP]", 2}}}}};
     int failures = 0;
+    std::string retained;
+    std::string ordered = "a";
+    for (int i = 0; i < 4000; ++i) {
+        retained += u8"\U0001e944\U0001e945\U0001e94a";
+        ordered += u8"\U0001e94a";
+    }
+    for (int i = 0; i < 4000; ++i)
+        ordered += u8"\U0001e944\U0001e945";
+    config["model"]["vocab"][ordered] = 19;
+    config["model"]["vocab"][ordered + "b"] = 20;
+    config["model"]["max_input_chars_per_word"] = 12003;
     auto check = [&](const std::string& text, std::vector<int32_t> expected, bool framed) {
         const auto data = config.dump();
         const auto tokenizer = trtmc::CreateWordPieceTokenizer(data.data(), data.size(), framed);
@@ -74,6 +85,8 @@ int main() {
         for (int i = 0; i < 4000; ++i)
             marks += u8"\u0315\u0321";
         check("a" + marks + u8"\U0001e944\U0001e94a", {13}, framed);
+        check("a" + retained, {19}, framed);
+        check("a" + retained + "b", {20}, framed);
         check(u8"a\U0001e944\u034f\U0001e94a", {18}, framed);
         config["normalizer"]["lowercase"] = false;
         check(u8"İ", {17}, framed);
