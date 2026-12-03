@@ -25,9 +25,9 @@ int main(int argc, char** argv) {
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
         const auto config_data = bundle.read_section("runtime.json");
-        const auto config = nlohmann::json::parse(config_data.begin(), config_data.end());
+        const auto bundle_config = nlohmann::json::parse(config_data.begin(), config_data.end());
         auto tokenizer = trtmc::pegasus::CreateUnigramTokenizer(
-            data.data(), data.size(), config.at("vocab_size").get<std::int32_t>(), false);
+            data.data(), data.size(), bundle_config.at("vocab_size").get<std::int32_t>(), false);
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             trtmc::TextGenerationConfig config;
