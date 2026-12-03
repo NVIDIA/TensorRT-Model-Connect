@@ -309,8 +309,14 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
         SUB = "SUB"
         PROD = "PROD"
         DIV = "DIV"
+        MAX = "MAX"
+        MIN = "MIN"
+        POW = "POW"
         GREATER = "GREATER"
         AVG = "AVG"
+        ABS = "ABS"
+        LOG = "LOG"
+        FLOOR = "FLOOR"
         SQRT = "SQRT"
         ERF = "ERF"
         SIGMOID = "SIGMOID"
@@ -360,7 +366,9 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
                 np.dtype(np.int32): _FakeDataType.INT32,
                 np.dtype(np.int64): _FakeDataType.INT64,
             }[weights.dtype]
-            return self._add("const", [], shape, dtype)
+            layer = self._add("const", [], shape, dtype)
+            layer.const_value = np.array(weights, copy=True).reshape(shape)
+            return layer
 
         def add_cast(self, tensor, dtype):
             return self._add("cast", [tensor], tensor.shape, dtype)
@@ -408,7 +416,10 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
             return self._add(f"ew:{op}", [a, b], shape, out_dtype)
 
         def add_reduce(self, x, op, axes, keep_dims=True):
-            return self._add(f"reduce:{op}", [x], x.shape, x.dtype)
+            layer = self._add(f"reduce:{op}", [x], x.shape, x.dtype)
+            layer.axes = axes
+            layer.keep_dims = keep_dims
+            return layer
 
         def add_unary(self, x, op):
             return self._add(f"unary:{op}", [x], x.shape, x.dtype)
@@ -508,6 +519,148 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
                     for tag in ("itc_image_head", "itc_text_head", "itc_cross_modal_head", "itm_score")
                 ):
                     assert layer.get_output(0).dtype == _FakeDataType.FLOAT, layer.name
+
+        # Numerically execute the emitted _layernorm_fp32 graph in float32 on large-magnitude
+        # CLS rows ([2^64, -2^64, 0, ...]), constant rows, and tiny rows to prove squares never
+        # overflow FP32 and epsilon behavior is preserved.
+        ln_net = _RecordingNetwork()
+        ln_in = ln_net.add_input("x", _FakeDataType.FLOAT, (1, 1, 64))
+        ln_w = np.ones(64, dtype=np.float32)
+        ln_b = np.linspace(-0.25, 0.25, 64, dtype=np.float32)
+        ln_out = bt_graph._layernorm_fp32(ln_net, ln_in, ln_w, ln_b, 1e-5, [], "test_ln")
+
+        def _run_ln_graph(net_obj, inp_tensor, out_tensor, x_val: np.ndarray) -> np.ndarray:
+            env = {inp_tensor: x_val.astype(np.float32)}
+            for layer in net_obj.layers:
+                if layer.kind == "const":
+                    val = layer.const_value.astype(np.float32)
+                elif layer.kind == "cast":
+                    val = env[layer.inputs[0]].astype(np.float32)
+                elif layer.kind == "ew:SUM":
+                    val = (env[layer.inputs[0]] + env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:SUB":
+                    val = (env[layer.inputs[0]] - env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:PROD":
+                    val = (env[layer.inputs[0]] * env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:DIV":
+                    val = (env[layer.inputs[0]] / env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:MAX":
+                    val = np.maximum(env[layer.inputs[0]], env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:MIN":
+                    val = np.minimum(env[layer.inputs[0]], env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:POW":
+                    val = np.power(env[layer.inputs[0]], env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "unary:ABS":
+                    val = np.abs(env[layer.inputs[0]]).astype(np.float32)
+                elif layer.kind == "unary:LOG":
+                    val = np.log(env[layer.inputs[0]]).astype(np.float32)
+                elif layer.kind == "unary:FLOOR":
+                    val = np.floor(env[layer.inputs[0]]).astype(np.float32)
+                elif layer.kind == "unary:SQRT":
+                    val = np.sqrt(env[layer.inputs[0]]).astype(np.float32)
+                elif layer.kind == "reduce:AVG":
+                    val = env[layer.inputs[0]].mean(axis=-1, keepdims=True, dtype=np.float32)
+                elif layer.kind == "reduce:MAX":
+                    val = env[layer.inputs[0]].max(axis=-1, keepdims=True).astype(np.float32)
+                elif layer.kind == "reduce:MIN":
+                    val = env[layer.inputs[0]].min(axis=-1, keepdims=True).astype(np.float32)
+                else:
+                    raise AssertionError(f"unexpected LayerNorm op {layer.kind}")
+                env[layer.get_output(0)] = val
+            return env[out_tensor]
+
+        def _eval_ln(x_val: np.ndarray) -> np.ndarray:
+            return _run_ln_graph(ln_net, ln_in, ln_out, x_val)
+
+        # 1. Large-magnitude CLS row: (2^64)^2 = 2^128 overflows FP32 without row scaling.
+        large = np.zeros((1, 1, 64), dtype=np.float32)
+        large[0, 0, 0] = np.float32(2.0**64)
+        large[0, 0, 1] = np.float32(-(2.0**64))
+        got_large = _eval_ln(large)
+        expected_large = ln_b.copy()
+        expected_large[0] += float(np.sqrt(32.0))
+        expected_large[1] -= float(np.sqrt(32.0))
+        assert np.all(np.isfinite(got_large))
+        assert np.allclose(got_large[0, 0], expected_large, rtol=1e-6, atol=1e-6)
+
+        # 2. Asymmetric near-FLT_MAX row (16 * 3e38 and 48 * -3e38): unscaled x - mean = 4.5e38
+        #    overflows FP32 to Inf/NaN, while pre-scaled LayerNorm matches FP64 reference.
+        asym = np.full((1, 1, 64), -3.0e38, dtype=np.float32)
+        asym[0, 0, :16] = np.float32(3.0e38)
+        got_asym = _eval_ln(asym)
+        asym64 = asym.astype(np.float64)
+        asym_diff = asym64 - asym64.mean(axis=-1, keepdims=True)
+        ref_asym = asym_diff / np.sqrt((asym_diff * asym_diff).mean(axis=-1, keepdims=True) + 1e-5) + ln_b
+        assert np.all(np.isfinite(got_asym))
+        assert np.allclose(got_asym[0, 0], ref_asym[0, 0], rtol=1e-5, atol=1e-5)
+
+        # 3. Constant rows (both normal and near-FLT_MAX) return exact bias with no 0/0 NaN.
+        for cval in (5.0, 3.0e38):
+            const_row = np.full((1, 1, 64), cval, dtype=np.float32)
+            got_const = _eval_ln(const_row)
+            assert np.all(np.isfinite(got_const))
+            assert np.allclose(got_const[0, 0], ln_b, atol=1e-7)
+
+        # 4. Tiny row where eps=1e-5 dominates variance matches float64 reference.
+        tiny_row = np.zeros((1, 1, 64), dtype=np.float32)
+        tiny_row[0, 0, 0] = 1e-4
+        tiny_row[0, 0, 1] = -1e-4
+        got_tiny = _eval_ln(tiny_row)
+        tiny64 = tiny_row.astype(np.float64)
+        diff64 = tiny64 - tiny64.mean(axis=-1, keepdims=True)
+        ref_tiny = diff64 / np.sqrt((diff64 * diff64).mean(axis=-1, keepdims=True) + 1e-5) + ln_b
+        assert np.allclose(got_tiny[0, 0], ref_tiny[0, 0], rtol=1e-5, atol=1e-6)
+
+        # 5. Large eps=2^126 with row_scale=2^80 and 1-ULP separation (2^56): (eps / s) / s = 2^-34
+        #    stays representable while min-shifting keeps the 1-ULP mean exact in FP32.
+        big_eps = float(2.0**126)
+        ln_net2 = _RecordingNetwork()
+        ln_in2 = ln_net2.add_input("x", _FakeDataType.FLOAT, (1, 1, 64))
+        ln_out2 = bt_graph._layernorm_fp32(ln_net2, ln_in2, ln_w, np.zeros(64, dtype=np.float32), big_eps, [], "ln2")
+        hi = np.float32(2.0**80)
+        lo = np.float32(2.0**80 - 2.0**56)
+        alt = np.where(np.arange(64) % 2 == 0, hi, lo).reshape(1, 1, 64).astype(np.float32)
+        got_alt = _run_ln_graph(ln_net2, ln_in2, ln_out2, alt)
+        alt64 = alt.astype(np.float64)
+        alt_diff = alt64 - alt64.mean(axis=-1, keepdims=True)
+        ref_alt = alt_diff / np.sqrt((alt_diff * alt_diff).mean(axis=-1, keepdims=True) + big_eps)
+        assert np.all(np.isfinite(got_alt))
+        assert np.allclose(got_alt[0, 0], ref_alt[0, 0], rtol=1e-5, atol=1e-6)
+
+        # 6. Near-constant non-power-of-two row (3145728.0 / 3145727.5): power-of-two scaling
+        #    preserves exact mantissa bits and symmetric +/-0.99992 normalization against FP64.
+        near_const = np.where(
+            np.arange(64) % 2 == 0, np.float32(3145728.0), np.float32(3145727.5)
+        ).reshape(1, 1, 64)
+        ln_net3 = _RecordingNetwork()
+        ln_in3 = ln_net3.add_input("x", _FakeDataType.FLOAT, (1, 1, 64))
+        ln_out3 = bt_graph._layernorm_fp32(
+            ln_net3, ln_in3, ln_w, np.zeros(64, dtype=np.float32), 1e-5, [], "ln3"
+        )
+        got_nc = _run_ln_graph(ln_net3, ln_in3, ln_out3, near_const)
+        nc64 = near_const.astype(np.float64)
+        nc_diff = nc64 - nc64.mean(axis=-1, keepdims=True)
+        ref_nc = nc_diff / np.sqrt((nc_diff * nc_diff).mean(axis=-1, keepdims=True) + 1e-5)
+        assert np.all(np.isfinite(got_nc))
+        assert np.allclose(got_nc[0, 0], ref_nc[0, 0], rtol=1e-5, atol=1e-5)
+
+        # 7. Subnormal-variance tiny row (+/-2e-23 with eps=1e-45): upward power-of-two scaling
+        #    keeps squared differences normal and matches FP64 reference.
+        tiny_eps = float(np.float32(1.0e-45))
+        ln_net4 = _RecordingNetwork()
+        ln_in4 = ln_net4.add_input("x", _FakeDataType.FLOAT, (1, 1, 64))
+        ln_out4 = bt_graph._layernorm_fp32(
+            ln_net4, ln_in4, ln_w, np.zeros(64, dtype=np.float32), tiny_eps, [], "ln4"
+        )
+        sub_row = np.where(
+            np.arange(64) % 2 == 0, np.float32(2.0e-23), np.float32(-2.0e-23)
+        ).reshape(1, 1, 64)
+        got_sub = _run_ln_graph(ln_net4, ln_in4, ln_out4, sub_row)
+        sub64 = sub_row.astype(np.float64)
+        sub_diff = sub64 - sub64.mean(axis=-1, keepdims=True)
+        ref_sub = sub_diff / np.sqrt((sub_diff * sub_diff).mean(axis=-1, keepdims=True) + tiny_eps)
+        assert np.all(np.isfinite(got_sub))
+        assert np.allclose(got_sub[0, 0], ref_sub[0, 0], rtol=1e-5, atol=1e-5)
     finally:
         if had_graph_mod and orig_graph_mod is not None:
             sys.modules["families.bridgetower.graph"] = orig_graph_mod

@@ -15,8 +15,10 @@ serves up to four semantic Tasks depending on the heads present in the checkpoin
 - `text_to_embedding`: L2-normalized uni-modal text contrastive embedding (`itc_text_head`)
 
 Supported precision: `fp32` (native checkpoint precision, with strongly-typed FP32 graphs,
-pre-scaled attention, NaN-safe boolean attention masking, and scaled FP64 L2 normalization in the
-C++ runtime).
+row-scaled overflow-safe LayerNorm, pre-scaled attention, NaN-safe boolean attention masking, and
+scaled FP64 L2 normalization in the C++ runtime). Image inputs follow the decoded RGB8 contract:
+float32 samples in `[0, 1]` are rounded to the nearest 8-bit byte before Pillow 13.0.0 bicubic
+resampling.
 
 ## Quickstart
 

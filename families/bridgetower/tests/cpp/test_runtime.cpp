@@ -25,14 +25,20 @@ void check(bool condition, const std::string& message) {
 }
 
 template <typename Fn>
-void expect_throws(Fn&& fn, const std::string& message) {
+void expect_throws(Fn&& fn, const std::string& message, const std::string& expected_substr = "") {
     bool threw = false;
+    std::string caught;
     try {
         fn();
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
         threw = true;
+        caught = error.what();
     }
     check(threw, "expected exception: " + message);
+    if (!expected_substr.empty()) {
+        check(caught.find(expected_substr) != std::string::npos,
+              message + " threw unexpected message: " + caught);
+    }
 }
 
 std::vector<float> make_lcg_image(std::int32_t h, std::int32_t w, std::uint32_t seed) {
@@ -223,25 +229,123 @@ void test_tokenizer_and_position_ids() {
           "lstrip long whitespace before <mask> fits 3-token budget");
 
     // Budget exceeded throws cleanly.
-    expect_throws([&] { tok.encode("cat car", 3); }, "exceeds max_tokens");
+    expect_throws([&] { tok.encode("cat car", 3); }, "exceeds max_tokens", "max_sequence_length");
 
     // Malformed UTF-8 throws cleanly.
     const std::string bad_utf8("\xC3\x28", 2);
-    expect_throws([&] { tok.encode(bad_utf8, 16); }, "malformed UTF-8");
+    expect_throws([&] { tok.encode(bad_utf8, 16); }, "malformed UTF-8", "UTF-8");
 
-    // Duplicate JSON key throws cleanly.
-    expect_throws(
-        [&] { trtmc::bridgetower::Tokenizer("{\"version\":\"1.0\",\"version\":\"1.0\"}"); },
-        "duplicate JSON key");
+    // Leftmost-longest literal added token wins BEFORE lstrip expands whitespace.
+    auto competing_doc = doc;
+    const auto space_m_id = static_cast<std::int32_t>(competing_doc["model"]["vocab"].size());
+    competing_doc["model"]["vocab"][" <m"] = space_m_id;
+    competing_doc["added_tokens"].push_back({{"id", space_m_id},
+                                             {"special", true},
+                                             {"content", " <m"},
+                                             {"single_word", false},
+                                             {"lstrip", false},
+                                             {"rstrip", false},
+                                             {"normalized", true}});
+    const trtmc::bridgetower::Tokenizer competing_tok(competing_doc.dump());
+    const auto competing_ids = competing_tok.encode(" <mask>", 16);
+    check(competing_ids.size() >= 3 && competing_ids[0] == 0 && competing_ids[1] == space_m_id &&
+              competing_ids.back() == 2,
+          "leftmost literal added token ' <m' must win over lstrip '<mask>'");
 
-    // Mixed string/pair merges rejected.
+    // Non-normalized added tokens are extracted before normalized ones (even when shorter).
+    auto norm_doc = doc;
+    const auto non_norm_id = static_cast<std::int32_t>(norm_doc["model"]["vocab"].size());
+    norm_doc["model"]["vocab"]["<m"] = non_norm_id;
+    norm_doc["added_tokens"].push_back({{"id", non_norm_id},
+                                        {"special", true},
+                                        {"content", "<m"},
+                                        {"single_word", false},
+                                        {"lstrip", false},
+                                        {"rstrip", false},
+                                        {"normalized", false}});
+    const trtmc::bridgetower::Tokenizer norm_tok(norm_doc.dump());
+    const auto norm_ids = norm_tok.encode("<mask>", 16);
+    check(norm_ids.size() >= 3 && norm_ids[0] == 0 && norm_ids[1] == non_norm_id &&
+              norm_ids.back() == 2,
+          "non-normalized added token '<m' must be extracted before normalized '<mask>'");
+
+    // rstrip on an earlier added token must not consume leading space of a later literal token.
+    auto rstrip_doc = doc;
+    const auto tok_a_id = static_cast<std::int32_t>(rstrip_doc["model"]["vocab"].size());
+    const auto tok_b_id = tok_a_id + 1;
+    rstrip_doc["model"]["vocab"]["<a>"] = tok_a_id;
+    rstrip_doc["model"]["vocab"][" <b>"] = tok_b_id;
+    rstrip_doc["added_tokens"].push_back({{"id", tok_a_id},
+                                          {"special", true},
+                                          {"content", "<a>"},
+                                          {"single_word", false},
+                                          {"lstrip", false},
+                                          {"rstrip", true},
+                                          {"normalized", true}});
+    rstrip_doc["added_tokens"].push_back({{"id", tok_b_id},
+                                          {"special", true},
+                                          {"content", " <b>"},
+                                          {"single_word", false},
+                                          {"lstrip", false},
+                                          {"rstrip", false},
+                                          {"normalized", true}});
+    const trtmc::bridgetower::Tokenizer rstrip_tok(rstrip_doc.dump());
+    check(rstrip_tok.encode("<a> <b>", 16) == std::vector<std::int32_t>({0, tok_a_id, tok_b_id, 2}),
+          "rstrip must not consume space owned by subsequent literal added token ' <b>'");
+
+    // Duplicate JSON key on an otherwise-valid tokenizer document throws duplicate-key error.
+    const std::string valid_dump = doc.dump();
+    check(!valid_dump.empty() && valid_dump[0] == '{', "valid dump starts with {");
+    const std::string dup_dump = "{\"version\":\"1.0\"," + valid_dump.substr(1);
+    expect_throws([&] { (void)trtmc::bridgetower::Tokenizer{dup_dump}; }, "duplicate JSON key",
+                  "duplicate JSON key");
+
+    // Mixed string/pair merges on an otherwise-valid tokenizer document throws mixed-format error.
     auto bad_merges = doc;
-    bad_merges["model"]["merges"].push_back(nlohmann::json::array({"a", "b"}));
-    expect_throws([&] { trtmc::bridgetower::Tokenizer(bad_merges.dump()); }, "mixed merges");
+    bad_merges["model"]["merges"][0] = nlohmann::json::array({utf8_from_cp(288U), "c"});
+    expect_throws([&] { trtmc::bridgetower::Tokenizer(bad_merges.dump()); }, "mixed merges",
+                  "mixes");
 
     // RoBERTa position IDs: non-pad tokens increment from pad_id + 1; pad stays pad_id.
     const auto pos = trtmc::bridgetower::make_position_ids({0, 10, 1, 20, 2}, 1);
     check(pos == std::vector<std::int32_t>({2, 3, 1, 4, 5}), "RoBERTa position_ids");
+}
+
+void test_image_preprocess_rgb8_rounding_contract() {
+    // Decoded RGB8 contract: nearest-byte rounding preserves every decoded k/255.0F byte level
+    // and maps off-grid 0.5F to byte 128 (matching the 128/255.0F RGB8 control, not 127/255.0F).
+    trtmc::bridgetower::PreprocessConfig cfg;
+    cfg.shortest_edge = 16;
+    cfg.crop_size = 16;
+    cfg.size_divisor = 1;
+    cfg.rescale_factor = 1.0F / 255.0F;
+    cfg.image_mean = {0.0F, 0.0F, 0.0F};
+    cfg.image_std = {1.0F, 1.0F, 1.0F};
+
+    // 1. All 256 decoded RGB8 levels k/255.0F round-trip exactly without truncation loss.
+    std::vector<float> ramp(16U * 16U * 3U, 0.0F);
+    for (std::size_t k = 0; k < 256U; ++k) {
+        const float v = static_cast<float>(k) / 255.0F;
+        ramp[k * 3U + 0U] = v;
+        ramp[k * 3U + 1U] = v;
+        ramp[k * 3U + 2U] = v;
+    }
+    const auto ramp_out = trtmc::bridgetower::preprocess_image(ramp.data(), 16, 16, cfg);
+    for (std::size_t k = 0; k < 256U; ++k) {
+        const float expected = static_cast<float>(k) / 255.0F;
+        check(std::abs(ramp_out[k] - expected) <= 1e-6F,
+              "RGB8 level round-trip mismatch at k=" + std::to_string(k));
+    }
+
+    // 2. Off-grid 0.5F matches decoded RGB8 128/255.0F control and differs from 127/255.0F.
+    const std::vector<float> half_img(16U * 16U * 3U, 0.5F);
+    const std::vector<float> ctrl_128(16U * 16U * 3U, 128.0F / 255.0F);
+    const std::vector<float> ctrl_127(16U * 16U * 3U, 127.0F / 255.0F);
+    const auto out_half = trtmc::bridgetower::preprocess_image(half_img.data(), 16, 16, cfg);
+    const auto out_128 = trtmc::bridgetower::preprocess_image(ctrl_128.data(), 16, 16, cfg);
+    const auto out_127 = trtmc::bridgetower::preprocess_image(ctrl_127.data(), 16, 16, cfg);
+    check(std::abs(out_half[0] - out_128[0]) <= 1e-6F, "0.5F must match 128/255 RGB8 control");
+    check(std::abs(out_half[0] - out_127[0]) > 1e-3F, "0.5F must differ from 127/255 truncation");
 }
 
 void test_l2_normalize_precision() {
@@ -275,6 +379,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_image_preprocess_golden(argv[1]);
+        test_image_preprocess_rgb8_rounding_contract();
         test_tokenizer_and_position_ids();
         test_l2_normalize_precision();
         std::cout << "test_bridgetower_runtime PASSED\n";

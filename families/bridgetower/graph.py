@@ -104,14 +104,80 @@ def _layernorm_fp32(
     keepalive: list[np.ndarray],
     name: str,
 ) -> trt.ITensor:
-    # Always compute LayerNorm mean, variance, and affine transform in FP32 to prevent FP16
-    # square/variance overflow on large residual activations (up to ~133 in ViT blocks).
+    # Scale each row by an exact power of two
+    #   s = 2^clamp(floor(log2(max(max_abs(x), sqrt(eps)))), -126, 127)
+    # BEFORE computing mean, centered differences, and variance. Flooring at sqrt(eps) keeps
+    # (eps / s) / s <= 4 (no overflow), scaling down prevents large-input overflow, scaling up
+    # prevents subnormal variance underflow on tiny inputs, and power-of-two scaling plus
+    # min-shifting eliminates mantissa cancellation on near-constant and constant rows.
     x32 = _cast(network, x, trt.DataType.FLOAT, f"{name}.to_fp32")
     rank = len(x32.shape)
     last_axis_mask = 1 << (rank - 1)
-    mean = network.add_reduce(x32, trt.ReduceOperation.AVG, last_axis_mask, keep_dims=True)
+    abs_x = network.add_unary(x32, trt.UnaryOperation.ABS)
+    abs_x.name = f"{name}.abs_x"
+    max_abs = network.add_reduce(abs_x.get_output(0), trt.ReduceOperation.MAX, last_axis_mask, keep_dims=True)
+    max_abs.name = f"{name}.max_abs"
+    scale_floor = max(math.sqrt(float(np.float32(eps))), float(np.ldexp(1.0, -126)))
+    floor_const = _const(
+        network,
+        np.full((1,) * rank, scale_floor, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.scale_floor",
+    )
+    clamped_max = network.add_elementwise(max_abs.get_output(0), floor_const, trt.ElementWiseOperation.MAX)
+    clamped_max.name = f"{name}.clamped_max"
+    ln_max = network.add_unary(clamped_max.get_output(0), trt.UnaryOperation.LOG)
+    ln_max.name = f"{name}.ln_max"
+    inv_ln2 = _const(
+        network,
+        np.full((1,) * rank, 1.0 / math.log(2.0), dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.inv_ln2",
+    )
+    log2_est = network.add_elementwise(ln_max.get_output(0), inv_ln2, trt.ElementWiseOperation.PROD)
+    log2_est.name = f"{name}.log2_est"
+    exp_floor = network.add_unary(log2_est.get_output(0), trt.UnaryOperation.FLOOR)
+    exp_floor.name = f"{name}.exp_floor"
+    min_exp_const = _const(
+        network,
+        np.full((1,) * rank, -126.0, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.min_exp",
+    )
+    max_exp_const = _const(
+        network,
+        np.full((1,) * rank, 127.0, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.max_exp",
+    )
+    exp_ge_min = network.add_elementwise(exp_floor.get_output(0), min_exp_const, trt.ElementWiseOperation.MAX)
+    exp_ge_min.name = f"{name}.exp_ge_min"
+    exp_clamped = network.add_elementwise(exp_ge_min.get_output(0), max_exp_const, trt.ElementWiseOperation.MIN)
+    exp_clamped.name = f"{name}.exp_clamped"
+    two_const = _const(
+        network,
+        np.full((1,) * rank, 2.0, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.two",
+    )
+    row_scale = network.add_elementwise(two_const, exp_clamped.get_output(0), trt.ElementWiseOperation.POW)
+    row_scale.name = f"{name}.row_scale"
+    x_scaled = network.add_elementwise(x32, row_scale.get_output(0), trt.ElementWiseOperation.DIV)
+    x_scaled.name = f"{name}.x_scaled"
+    # Shift by row minimum in the scaled domain so constant rows become exact zero and near-constant
+    # rows avoid catastrophic cancellation during the mean reduction.
+    min_x = network.add_reduce(x_scaled.get_output(0), trt.ReduceOperation.MIN, last_axis_mask, keep_dims=True)
+    min_x.name = f"{name}.min_x"
+    u = network.add_elementwise(x_scaled.get_output(0), min_x.get_output(0), trt.ElementWiseOperation.SUB)
+    u.name = f"{name}.shift_min"
+    mean = network.add_reduce(u.get_output(0), trt.ReduceOperation.AVG, last_axis_mask, keep_dims=True)
     mean.name = f"{name}.mean"
-    diff = network.add_elementwise(x32, mean.get_output(0), trt.ElementWiseOperation.SUB)
+    diff = network.add_elementwise(u.get_output(0), mean.get_output(0), trt.ElementWiseOperation.SUB)
     diff.name = f"{name}.diff"
     sq = network.add_elementwise(diff.get_output(0), diff.get_output(0), trt.ElementWiseOperation.PROD)
     sq.name = f"{name}.sq"
@@ -124,9 +190,24 @@ def _layernorm_fp32(
         keepalive,
         f"{name}.eps",
     )
-    var_eps = network.add_elementwise(var.get_output(0), eps_const, trt.ElementWiseOperation.SUM)
+    eps_over_s = network.add_elementwise(eps_const, row_scale.get_output(0), trt.ElementWiseOperation.DIV)
+    eps_over_s.name = f"{name}.eps_over_scale"
+    scaled_eps = network.add_elementwise(
+        eps_over_s.get_output(0), row_scale.get_output(0), trt.ElementWiseOperation.DIV
+    )
+    scaled_eps.name = f"{name}.scaled_eps"
+    var_eps = network.add_elementwise(var.get_output(0), scaled_eps.get_output(0), trt.ElementWiseOperation.SUM)
     var_eps.name = f"{name}.var_eps"
-    std = network.add_unary(var_eps.get_output(0), trt.UnaryOperation.SQRT)
+    std_raw = network.add_unary(var_eps.get_output(0), trt.UnaryOperation.SQRT)
+    std_raw.name = f"{name}.std_raw"
+    tiny_const = _const(
+        network,
+        np.full((1,) * rank, 1.0e-30, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.std_floor",
+    )
+    std = network.add_elementwise(std_raw.get_output(0), tiny_const, trt.ElementWiseOperation.MAX)
     std.name = f"{name}.std"
     normed = network.add_elementwise(diff.get_output(0), std.get_output(0), trt.ElementWiseOperation.DIV)
     normed.name = f"{name}.div"

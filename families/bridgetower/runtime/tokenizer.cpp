@@ -93,6 +93,7 @@ struct Tokenizer::Impl {
         std::int32_t id;
         bool lstrip;
         bool rstrip;
+        bool normalized;
     };
 
     std::unique_ptr<icu::RegexPattern> pattern;
@@ -100,7 +101,8 @@ struct Tokenizer::Impl {
     std::unordered_map<std::uint64_t, Merge> merges;
     std::unordered_map<std::int32_t, std::string> inverse;
     std::unordered_set<std::int32_t> special_ids;
-    std::vector<AddedToken> added;
+    std::vector<AddedToken> non_normalized_added;
+    std::vector<AddedToken> normalized_added;
     std::size_t max_token_bytes = 1;
     std::array<std::int32_t, 256> byte_id{};
     std::int32_t cls_token_id = 0;
@@ -198,8 +200,13 @@ struct Tokenizer::Impl {
             if (inverse.at(id) != content || !special_ids.insert(id).second) {
                 throw std::invalid_argument("Invalid bridgetower special token ID");
             }
-            added.push_back(
-                {content, id, item.at("lstrip").get<bool>(), item.at("rstrip").get<bool>()});
+            AddedToken parsed{content, id, item.at("lstrip").get<bool>(),
+                              item.at("rstrip").get<bool>(), item.at("normalized").get<bool>()};
+            if (parsed.normalized) {
+                normalized_added.push_back(std::move(parsed));
+            } else {
+                non_normalized_added.push_back(std::move(parsed));
+            }
             max_token_bytes = std::max(max_token_bytes, content.size());
         }
 
@@ -422,6 +429,80 @@ struct Tokenizer::Impl {
             merge_piece(utf8(input.tempSubString(end)), result);
         }
     }
+    template <typename EmitSpan>
+    static void split_added_tokens(std::string_view text, const std::vector<AddedToken>& group,
+                                   Output& result, EmitSpan&& emit_unmatched) {
+        if (text.empty()) {
+            return;
+        }
+        if (group.empty()) {
+            emit_unmatched(text);
+            return;
+        }
+        std::vector<std::size_t> next(group.size());
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            next[i] = text.find(group[i].content);
+        }
+        struct Match {
+            std::size_t lit_start;
+            std::size_t lit_end;
+            std::size_t idx;
+        };
+        const auto find_next = [&](std::size_t search_pos, Match& out) -> bool {
+            if (search_pos >= text.size()) {
+                return false;
+            }
+            std::size_t best_lit = std::string_view::npos;
+            std::size_t best_lit_len = 0;
+            std::size_t best_idx = group.size();
+            for (std::size_t i = 0; i < group.size(); ++i) {
+                if (next[i] != std::string_view::npos && next[i] < search_pos) {
+                    next[i] = text.find(group[i].content, search_pos);
+                }
+                const std::size_t lit = next[i];
+                if (lit == std::string_view::npos) {
+                    continue;
+                }
+                const std::size_t lit_len = group[i].content.size();
+                if (lit < best_lit || (lit == best_lit && lit_len > best_lit_len)) {
+                    best_lit = lit;
+                    best_lit_len = lit_len;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == group.size()) {
+                return false;
+            }
+            out = {best_lit, best_lit + best_lit_len, best_idx};
+            return true;
+        };
+
+        std::size_t offset = 0;
+        Match curr{};
+        bool has_curr = find_next(0, curr);
+        while (has_curr) {
+            Match lookahead{};
+            const bool has_next = find_next(curr.lit_end, lookahead);
+            const auto& chosen = group[curr.idx];
+            const std::size_t start = chosen.lstrip
+                                          ? lstrip_whitespace_start(text, offset, curr.lit_start)
+                                          : curr.lit_start;
+            const std::size_t next_limit = has_next ? lookahead.lit_start : text.size();
+            const std::size_t end =
+                chosen.rstrip ? std::min(rstrip_whitespace_end(text, curr.lit_end), next_limit)
+                              : curr.lit_end;
+            if (start > offset) {
+                emit_unmatched(text.substr(offset, start - offset));
+            }
+            result.push(chosen.id);
+            offset = end;
+            curr = lookahead;
+            has_curr = has_next;
+        }
+        if (offset < text.size()) {
+            emit_unmatched(text.substr(offset));
+        }
+    }
 };
 
 Tokenizer::Tokenizer(std::string_view serialized_json)
@@ -449,45 +530,13 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     Impl::Output result{{}, max_tokens - 1U};
     result.ids.push_back(impl_->cls_token_id);
 
-    const auto& added = impl_->added;
-    std::vector<std::size_t> next(added.size());
-    for (std::size_t i = 0; i < added.size(); ++i) {
-        next[i] = text.find(added[i].content);
-    }
-
-    std::size_t offset = 0;
-    while (offset < text.size()) {
-        std::size_t best_start = std::string_view::npos;
-        std::size_t best_end = 0;
-        std::int32_t best_id = -1;
-        for (std::size_t i = 0; i < added.size(); ++i) {
-            if (next[i] != std::string_view::npos && next[i] < offset) {
-                next[i] = text.find(added[i].content, offset);
-            }
-            const std::size_t lit = next[i];
-            if (lit == std::string_view::npos) {
-                continue;
-            }
-            const std::size_t start =
-                added[i].lstrip ? lstrip_whitespace_start(text, offset, lit) : lit;
-            const std::size_t lit_end = lit + added[i].content.size();
-            const std::size_t end =
-                added[i].rstrip ? rstrip_whitespace_end(text, lit_end) : lit_end;
-            if (start < best_start ||
-                (start == best_start && (end - start) > (best_end - best_start))) {
-                best_start = start;
-                best_end = end;
-                best_id = added[i].id;
-            }
-        }
-        if (best_start == std::string_view::npos) {
-            impl_->encode_ordinary(text.substr(offset), result);
-            break;
-        }
-        impl_->encode_ordinary(text.substr(offset, best_start - offset), result);
-        result.push(best_id);
-        offset = best_end;
-    }
+    // Match Hugging Face tokenizers AddedVocabulary order: extract non-normalized added tokens
+    // first, then normalized added tokens on remaining spans, then ByteLevel BPE on ordinary text.
+    Impl::split_added_tokens(text, impl_->non_normalized_added, result, [&](std::string_view span) {
+        Impl::split_added_tokens(
+            span, impl_->normalized_added, result,
+            [&](std::string_view ordinary) { impl_->encode_ordinary(ordinary, result); });
+    });
 
     result.ids.push_back(impl_->sep_token_id);
     return result.ids;
