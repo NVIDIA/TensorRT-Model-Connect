@@ -143,6 +143,8 @@ int main() {
         for (int i = 0; i < 4000; ++i)
             long_marks += "\u0315\u0321";
         check("hello" + long_marks + "world", {66}, "long descending combining-class run");
+        check("a" + long_marks + "\U0001e944\U0001e94a", {73},
+              "long run keeps retained marks in canonical order");
         // Expected token IDs were checked with Hugging Face tokenizers 0.22.2.
         for (const std::string& control :
              {std::string("\xc2\xad"), std::string("\xd8\x80"), std::string("\xe2\x80\x8b"),
