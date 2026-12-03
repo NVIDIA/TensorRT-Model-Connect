@@ -30,7 +30,8 @@ its directory.
 
 ```bash
 cmake --build build --target trtmc trtmc_backend_trt trtmc_model_biogpt biogpt_e2e biogpt_tokenizer
-export TRTMC_RUNTIME_ROOT="$PWD/build"
+export TRTMC_NATIVE_BUILD_DIR="$PWD/build"
+export TRTMC_RUNTIME_ROOT="$TRTMC_NATIVE_BUILD_DIR"
 export TRTMC_BINARY="$TRTMC_RUNTIME_ROOT/trtmc"
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \

@@ -230,7 +230,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     )
     with evidence_stage("native"):
         command = [str(consumer), str(bundle), str(runtime), str(requests)]
-        result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
+        native_env = os.environ.copy()
+        native_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            part for part in (str(runtime), native_env.get("LD_LIBRARY_PATH")) if part
+        )
+        libraries = ("libtrtmc_runtime.so", "libtrtmc_core.so")
+        linkage = subprocess.run(
+            ["ldd", command[0]], check=True, capture_output=True, text=True, env=native_env, timeout=30
+        ).stdout
+        loaded = {}
+        for line in linkage.splitlines():
+            name, separator, target = line.strip().partition(" => ")
+            if separator and name in libraries:
+                loaded[name] = Path(target.rsplit(" (", 1)[0]).resolve()
+        for name in libraries:
+            expected_library = runtime / name
+            assert expected_library.is_file() and loaded.get(name) == expected_library.resolve(), (
+                name, loaded.get(name), expected_library
+            )
+        record_evidence("native_libraries", {name: str(path) for name, path in loaded.items()})
+        result = subprocess.run(
+            command, check=True, text=True, capture_output=True, env=native_env, timeout=600
+        )
         record_evidence("commands", {"argv": command})
         actual = json.loads(result.stdout.strip().splitlines()[-1])
     record_evidence("native", {"text": actual[0]["text"] if actual else "", "requests": actual})
