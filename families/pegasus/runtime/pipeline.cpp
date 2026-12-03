@@ -5,6 +5,8 @@
 
 #include "families/pegasus/runtime/pipeline.h"
 
+#include "trtmc/internal/config.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +15,8 @@
 
 namespace trtmc::pegasus {
 namespace {
+
+constexpr std::size_t kMaxPromptBytes = 64 * 1024;
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
@@ -61,14 +65,16 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("pegasus supports raw greedy generation");
+        throw internal::ConfigError("pegasus supports raw greedy generation");
     const auto limit =
         request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     if (limit > config_.max_sequence_length)
-        throw std::invalid_argument("pegasus requested tokens exceed cache capacity");
+        throw internal::ConfigError("pegasus requested tokens exceed cache capacity");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size || request.forced_bos_token_id >= config_.vocab_size)
-        throw std::invalid_argument("pegasus generation token ID exceeds vocabulary");
+        throw internal::ConfigError("pegasus generation token ID exceeds vocabulary");
+    if (prompt.size() > kMaxPromptBytes)
+        throw internal::ConfigError("pegasus prompt exceeds the 64 KiB preprocessing limit");
     const auto length = config_.max_sequence_length;
     const auto hidden = config_.hidden_size;
     auto ids = tokenizer_->encode(prompt);

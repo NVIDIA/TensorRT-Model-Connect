@@ -291,15 +291,12 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
         }
 
         // Advance by one UTF-8 codepoint after emitting UNK.
-        size_t char_len = utf8_char_len(text, i);
-        size_t end = i + char_len;
-        if (end <= n) {
-            float new_score = best[i].score + unk_score;
-            if (new_score > best[end].score) {
-                best[end].score = new_score;
-                best[end].token_id = unk_id;
-                best[end].prev_pos = i;
-            }
+        const size_t end = i + std::min(utf8_char_len(text, i), n - i);
+        const float new_score = best[i].score + unk_score;
+        if (new_score > best[end].score) {
+            best[end].score = new_score;
+            best[end].token_id = unk_id;
+            best[end].prev_pos = i;
         }
     }
 
@@ -377,6 +374,8 @@ class UnigramTokenizer final : public ITokenizer {
     }
 
     std::string token_for_id(int32_t id) const override {
+        if (const auto added = mAddedTokens.find(id); added != mAddedTokens.end())
+            return added->second;
         if (id >= 0 && static_cast<size_t>(id) < mIdToToken.size()) {
             return mIdToToken[id];
         }
@@ -556,9 +555,7 @@ class UnigramTokenizer final : public ITokenizer {
             const auto content = tok.at("content").get<std::string>();
             if (content.empty())
                 throw std::runtime_error("Pegasus added token content must be nonempty");
-            if (static_cast<size_t>(tok_id) >= mIdToToken.size())
-                mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
-            mIdToToken[tok_id] = content;
+            mAddedTokens[tok_id] = content;
             mTokenToId[content] = tok_id;
             if (tok.value("special", false))
                 mDecodeSkipIds.insert(tok_id);
@@ -635,6 +632,7 @@ class UnigramTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mIdToToken;
+    std::unordered_map<int32_t, std::string> mAddedTokens;
     std::vector<float> mScores;
     std::unordered_map<std::string, int32_t> mTokenToId;
     std::unordered_set<int32_t> mDecodeSkipIds;

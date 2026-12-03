@@ -27,6 +27,7 @@ int main() {
         tokenizer->id_for_token("</s>") != 1)
         throw std::runtime_error("Pegasus Unigram token IDs or framing changed");
     if (tokenizer->encode("hello😀😀!😀😀") != std::vector<std::int32_t>{3, 2, 5, 2} ||
+        tokenizer->encode("hello\xE2") != std::vector<std::int32_t>{3, 2} ||
         tokenizer->decode({3, 6, 7}) != "helloextra")
         throw std::runtime_error("Pegasus Unigram unknown spans or added tokens changed");
 
@@ -48,5 +49,12 @@ int main() {
     invalid = nlohmann::json::parse(data);
     invalid["pre_tokenizer"]["prepend_scheme"] = "never";
     reject(invalid);
+    auto sparse = nlohmann::json::parse(data);
+    sparse["added_tokens"][3]["id"] = 2147483646;
+    const auto text = sparse.dump();
+    auto sparse_tokenizer =
+        trtmc::pegasus::CreateUnigramTokenizer(text.data(), text.size(), 2147483647, false);
+    if (sparse_tokenizer->token_for_id(2147483646) != "extra")
+        throw std::runtime_error("Pegasus sparse added token was lost");
     return 0;
 }
