@@ -5,6 +5,8 @@ This family builds `microsoft/biogpt` revision
 The selected profile uses FP32, batch size one, tensor parallel size one,
 a 256-position default cache, and raw greedy generation. This leaves room
 for an input prompt with the public request default of 128 new tokens.
+Prompts are limited to 64 KiB of UTF-8 input before Moses and BPE processing.
+The tokenized prompt and requested generation must also fit the bundle cache.
 
 The decoder preserves scaled token embeddings, learned positions with the
 published two-position offset, pre-normalized attention and feed-forward

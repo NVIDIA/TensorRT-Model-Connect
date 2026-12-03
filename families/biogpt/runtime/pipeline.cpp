@@ -14,6 +14,8 @@
 namespace trtmc::biogpt {
 namespace {
 
+constexpr std::size_t kMaxPromptBytes = 64 * 1024;
+
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("biogpt ") + operation + ": " +
@@ -57,6 +59,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     const auto capacity = config_.max_sequence_length;
     if (limit >= capacity)
         throw internal::ConfigError("biogpt request exceeds the bundle cache capacity");
+    if (prompt.size() > kMaxPromptBytes)
+        throw internal::ConfigError("biogpt prompt exceeds the 64 KiB preprocessing limit");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
@@ -100,12 +104,13 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                     check_cuda(cudaMemsetAsync(binding.past, 0, cache_bytes, stream),
                                "reset KV cache");
             }
+            // Complete the default-stream uploads before submitting decoder work.
+            check_cuda(cudaMemcpy(token_input, &token, sizeof(token), cudaMemcpyHostToDevice),
+                       "upload token");
             check_cuda(
-                cudaMemcpyAsync(token_input, &token, sizeof(token), cudaMemcpyHostToDevice, stream),
-                "upload token");
-            check_cuda(cudaMemcpyAsync(position_input, &position, sizeof(position),
-                                       cudaMemcpyHostToDevice, stream),
-                       "upload position");
+                cudaMemcpy(position_input, &position, sizeof(position), cudaMemcpyHostToDevice),
+                "upload position");
+            check_cuda(cudaStreamSynchronize(nullptr), "finish decoder input uploads");
             decoder_->forward_device_async({});
             // Only the row at this position differs from the past cache input.
             const auto offset = static_cast<std::size_t>(position) * width;
@@ -114,15 +119,14 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                                            width * sizeof(float), cudaMemcpyDeviceToDevice, stream),
                            "update KV cache row");
             }
+            decoder_->sync();
             if (read_logits) {
-                check_cuda(cudaMemcpyAsync(logits.data(), logits_output,
-                                           logits.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                           stream),
+                check_cuda(cudaMemcpy(logits.data(), logits_output, logits.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost),
                            "download logits");
             }
-            decoder_->sync();
         } catch (...) {
-            // Keep the host-side token, position, and logits alive until the stream is drained.
+            // Only device-owned cache buffers can have outstanding decoder work.
             stream_failed_ = true;
             decoder_->sync();
             stream_failed_ = false;

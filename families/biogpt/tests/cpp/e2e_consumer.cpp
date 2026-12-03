@@ -12,6 +12,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 
 int main(int argc, char** argv) {
     try {
@@ -55,6 +56,15 @@ int main(int argc, char** argv) {
         const auto& first = requests.at(0);
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");
+        rejected = false;
+        try {
+            task->generate(std::string(64 * 1024 + 1, ' '), config);
+        } catch (const trtmc::internal::ConfigError& error) {
+            rejected = std::string_view(error.what()).find("64 KiB preprocessing limit") !=
+                       std::string_view::npos;
+        }
+        if (!rejected)
+            throw std::runtime_error("BioGPT accepted a prompt beyond the byte limit");
         const auto recovered = task->generate(first.at("prompt"), config);
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("BioGPT request state leaked after rejection");
