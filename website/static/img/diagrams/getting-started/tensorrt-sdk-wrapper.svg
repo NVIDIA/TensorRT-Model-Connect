@@ -1,0 +1,68 @@
+<!-- Generated from the adjacent pinned DOT source by website/scripts/render-diagrams.mjs. -->
+<svg width="375" height="211" role="img" aria-labelledby="getting-started-tensorrt-sdk-wrapper-svg-title getting-started-tensorrt-sdk-wrapper-svg-description" preserveAspectRatio="xMidYMid meet"
+ viewBox="0.00 0.00 375.00 211.00" xmlns="http://www.w3.org/2000/svg">
+<title id="getting-started-tensorrt-sdk-wrapper-svg-title">One Engine API, separate TensorRT builds</title>
+<desc id="getting-started-tensorrt-sdk-wrapper-svg-description">The Model Connect runtime uses the same Engine API in two deployments. One backend wrapper is built against TensorRT 11.0.1 and links to that runtime. Another is built against TensorRT 11.4 and links to the 11.4 runtime.</desc>
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(11.52 199.72)">
+<polygon fill="#fbfcfe" stroke="none" points="-11.52,11.52 -11.52,-199.72 363.28,-199.72 363.28,11.52 -11.52,11.52"/>
+<!-- runtime -->
+<g id="node1" class="node">
+<title>runtime</title>
+<path fill="#ffffff" stroke="#64748b" stroke-width="1.5" d="M269.35,-188.2C269.35,-188.2 81.41,-188.2 81.41,-188.2 75.41,-188.2 69.41,-182.2 69.41,-176.2 69.41,-176.2 69.41,-152.8 69.41,-152.8 69.41,-146.8 75.41,-140.8 81.41,-140.8 81.41,-140.8 269.35,-140.8 269.35,-140.8 275.35,-140.8 281.35,-146.8 281.35,-152.8 281.35,-152.8 281.35,-176.2 281.35,-176.2 281.35,-182.2 275.35,-188.2 269.35,-188.2"/>
+<text xml:space="preserve" text-anchor="start" x="80.93" y="-166.7" font-family="Arial" font-weight="bold" font-size="17.00" fill="#17212b">Model Connect runtime</text>
+<text xml:space="preserve" text-anchor="start" x="135.35" y="-150.6" font-family="Arial" font-size="16.00" fill="#17212b">Engine API</text>
+</g>
+<!-- wrapper_a -->
+<g id="node2" class="node">
+<title>wrapper_a</title>
+<path fill="#eaf5dc" stroke="#568021" stroke-width="1.5" d="M152.76,-117.8C152.76,-117.8 12,-117.8 12,-117.8 6,-117.8 0,-111.8 0,-105.8 0,-105.8 0,-82.4 0,-82.4 0,-76.4 6,-70.4 12,-70.4 12,-70.4 152.76,-70.4 152.76,-70.4 158.76,-70.4 164.76,-76.4 164.76,-82.4 164.76,-82.4 164.76,-105.8 164.76,-105.8 164.76,-111.8 158.76,-117.8 152.76,-117.8"/>
+<text xml:space="preserve" text-anchor="start" x="11.52" y="-96.3" font-family="Arial" font-weight="bold" font-size="17.00" fill="#17212b">Backend wrapper</text>
+<text xml:space="preserve" text-anchor="start" x="31.68" y="-80.2" font-family="Arial" font-size="16.00" fill="#17212b">built for 11.0.1</text>
+</g>
+<!-- runtime&#45;&gt;wrapper_a -->
+<g id="edge1" class="edge">
+<title>runtime&#45;&gt;wrapper_a</title>
+<path fill="none" stroke="#54616d" stroke-width="1.6" d="M143.63,-140.15C136.45,-134.87 128.75,-129.2 121.3,-123.73"/>
+<polygon fill="#54616d" stroke="#54616d" stroke-width="1.6" points="123.02,-121.95 115.93,-119.78 120.12,-125.9 123.02,-121.95"/>
+</g>
+<!-- wrapper_b -->
+<g id="node3" class="node">
+<title>wrapper_b</title>
+<path fill="#eaf5dc" stroke="#568021" stroke-width="1.5" d="M339.76,-117.8C339.76,-117.8 199,-117.8 199,-117.8 193,-117.8 187,-111.8 187,-105.8 187,-105.8 187,-82.4 187,-82.4 187,-76.4 193,-70.4 199,-70.4 199,-70.4 339.76,-70.4 339.76,-70.4 345.76,-70.4 351.76,-76.4 351.76,-82.4 351.76,-82.4 351.76,-105.8 351.76,-105.8 351.76,-111.8 345.76,-117.8 339.76,-117.8"/>
+<text xml:space="preserve" text-anchor="start" x="198.52" y="-96.3" font-family="Arial" font-weight="bold" font-size="17.00" fill="#17212b">Backend wrapper</text>
+<text xml:space="preserve" text-anchor="start" x="225.35" y="-80.2" font-family="Arial" font-size="16.00" fill="#17212b">built for 11.4</text>
+</g>
+<!-- runtime&#45;&gt;wrapper_b -->
+<g id="edge2" class="edge">
+<title>runtime&#45;&gt;wrapper_b</title>
+<path fill="none" stroke="#54616d" stroke-width="1.6" d="M207.47,-140.15C214.73,-134.87 222.52,-129.2 230.04,-123.73"/>
+<polygon fill="#54616d" stroke="#54616d" stroke-width="1.6" points="231.26,-125.87 235.48,-119.77 228.38,-121.91 231.26,-125.87"/>
+</g>
+<!-- sdk_a -->
+<g id="node4" class="node">
+<title>sdk_a</title>
+<path fill="#eff6ff" stroke="#4673a4" stroke-width="1.5" d="M147.56,-47.4C147.56,-47.4 17.2,-47.4 17.2,-47.4 11.2,-47.4 5.2,-41.4 5.2,-35.4 5.2,-35.4 5.2,-12 5.2,-12 5.2,-6 11.2,0 17.2,0 17.2,0 147.56,0 147.56,0 153.56,0 159.56,-6 159.56,-12 159.56,-12 159.56,-35.4 159.56,-35.4 159.56,-41.4 153.56,-47.4 147.56,-47.4"/>
+<text xml:space="preserve" text-anchor="start" x="16.72" y="-25.9" font-family="Arial" font-weight="bold" font-size="17.00" fill="#17212b">TensorRT 11.0.1</text>
+<text xml:space="preserve" text-anchor="start" x="39.69" y="-9.8" font-family="Arial" font-size="16.00" fill="#17212b">libnvinfer.so</text>
+</g>
+<!-- wrapper_a&#45;&gt;sdk_a -->
+<g id="edge3" class="edge">
+<title>wrapper_a&#45;&gt;sdk_a</title>
+<path fill="none" stroke="#54616d" stroke-width="1.6" d="M82.38,-69.94C82.38,-65.82 82.38,-61.46 82.38,-57.13"/>
+<polygon fill="#54616d" stroke="#54616d" stroke-width="1.6" points="84.83,-57.25 82.38,-50.25 79.93,-57.25 84.83,-57.25"/>
+</g>
+<!-- sdk_b -->
+<g id="node5" class="node">
+<title>sdk_b</title>
+<path fill="#eff6ff" stroke="#4673a4" stroke-width="1.5" d="M327.47,-47.4C327.47,-47.4 211.29,-47.4 211.29,-47.4 205.29,-47.4 199.29,-41.4 199.29,-35.4 199.29,-35.4 199.29,-12 199.29,-12 199.29,-6 205.29,0 211.29,0 211.29,0 327.47,0 327.47,0 333.47,0 339.47,-6 339.47,-12 339.47,-12 339.47,-35.4 339.47,-35.4 339.47,-41.4 333.47,-47.4 327.47,-47.4"/>
+<text xml:space="preserve" text-anchor="start" x="210.81" y="-25.9" font-family="Arial" font-weight="bold" font-size="17.00" fill="#17212b">TensorRT 11.4</text>
+<text xml:space="preserve" text-anchor="start" x="226.69" y="-9.8" font-family="Arial" font-size="16.00" fill="#17212b">libnvinfer.so</text>
+</g>
+<!-- wrapper_b&#45;&gt;sdk_b -->
+<g id="edge4" class="edge">
+<title>wrapper_b&#45;&gt;sdk_b</title>
+<path fill="none" stroke="#54616d" stroke-width="1.6" d="M269.38,-69.94C269.38,-65.82 269.38,-61.46 269.38,-57.13"/>
+<polygon fill="#54616d" stroke="#54616d" stroke-width="1.6" points="271.83,-57.25 269.38,-50.25 266.93,-57.25 271.83,-57.25"/>
+</g>
+</g>
+</svg>
