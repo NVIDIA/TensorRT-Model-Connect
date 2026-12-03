@@ -237,6 +237,18 @@ void test_preprocess() {
         expect_throw([&] { preprocess_image(bad_big.data(), 4, 4, cfg); },
                      "out-of-range or NaN pixel rejected (resized)");
     }
+
+    // Oversized image exceeding the 256 MiB resize working-memory budget is rejected before
+    // allocating or reading pixels.
+    PreprocessConfig cfg640;
+    cfg640.input_image_h = 640;
+    cfg640.input_image_w = 640;
+    cfg640.image_mean = {0.0F, 0.0F, 0.0F};
+    cfg640.image_std = {1.0F, 1.0F, 1.0F};
+    cfg640.pixel_scale = 1.0F;
+    const float dummy = 0.0F;
+    expect_throw([&] { preprocess_image(&dummy, 20000, 20000, cfg640); },
+                 "oversized resize working memory rejected before allocation");
 }
 
 void test_postprocess_and_nms() {

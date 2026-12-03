@@ -15,11 +15,32 @@
 namespace trtmc::omdet_turbo {
 namespace {
 
+constexpr std::uint64_t kMaxResizeWorkingBytes = 256ULL * 1024ULL * 1024ULL;
+
 struct ResampleCoeffs {
     std::int32_t ksize{0};
     std::vector<std::int32_t> bounds; // [dst * 2]: (xmin, count)
     std::vector<double> weights;      // [dst * ksize]
 };
+
+std::uint64_t estimate_coeff_bytes(std::int32_t src_size, std::int32_t dst_size) {
+    const double scale = static_cast<double>(src_size) / static_cast<double>(dst_size);
+    const double support = scale > 1.0 ? scale : 1.0;
+    const double ceil_support = std::ceil(support);
+    if (!std::isfinite(ceil_support) ||
+        ceil_support > static_cast<double>((std::numeric_limits<std::int32_t>::max() - 1) / 2)) {
+        throw std::invalid_argument("omdet_turbo bilinear kernel support overflows int32");
+    }
+    const auto ksize = static_cast<std::uint64_t>(static_cast<std::int32_t>(ceil_support) * 2 + 1);
+    const auto dst_u = static_cast<std::uint64_t>(dst_size);
+    if (dst_u > (std::numeric_limits<std::uint64_t>::max() / sizeof(double)) / ksize)
+        throw std::invalid_argument("omdet_turbo bilinear weight table overflows size_t");
+    const std::uint64_t weight_bytes = dst_u * ksize * sizeof(double);
+    const std::uint64_t bound_bytes = dst_u * 2ULL * sizeof(std::int32_t);
+    if (weight_bytes > std::numeric_limits<std::uint64_t>::max() - bound_bytes)
+        throw std::invalid_argument("omdet_turbo bilinear coefficient table overflows size_t");
+    return weight_bytes + bound_bytes;
+}
 
 ResampleCoeffs compute_bilinear_coeffs(std::int32_t src_size, std::int32_t dst_size) {
     const double scale = static_cast<double>(src_size) / static_cast<double>(dst_size);
@@ -88,6 +109,25 @@ std::vector<float> preprocess_image(const float* pixels, std::int32_t image_heig
         if (!std::isfinite(config.image_mean[c]) || !std::isfinite(config.image_std[c]) ||
             config.image_std[c] <= 0.0F) {
             throw std::invalid_argument("omdet_turbo normalization parameters are invalid");
+        }
+    }
+
+    if (image_height != out_h || image_width != out_w) {
+        const std::uint64_t horiz_first_px =
+            static_cast<std::uint64_t>(image_height) * static_cast<std::uint64_t>(out_w);
+        const std::uint64_t vert_first_px =
+            static_cast<std::uint64_t>(out_h) * static_cast<std::uint64_t>(image_width);
+        const std::uint64_t min_tmp_px = std::min(horiz_first_px, vert_first_px);
+        if (min_tmp_px > kMaxResizeWorkingBytes / (3ULL * sizeof(double))) {
+            throw std::invalid_argument(
+                "omdet_turbo resize intermediate buffer exceeds 256 MiB working-memory budget");
+        }
+        const std::uint64_t tmp_bytes = min_tmp_px * 3ULL * sizeof(double);
+        const std::uint64_t horiz_bytes = estimate_coeff_bytes(image_width, out_w);
+        const std::uint64_t vert_bytes = estimate_coeff_bytes(image_height, out_h);
+        if (horiz_bytes > kMaxResizeWorkingBytes || vert_bytes > kMaxResizeWorkingBytes ||
+            horiz_bytes + vert_bytes > kMaxResizeWorkingBytes - tmp_bytes) {
+            throw std::invalid_argument("omdet_turbo resize working memory exceeds 256 MiB budget");
         }
     }
 

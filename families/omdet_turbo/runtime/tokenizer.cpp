@@ -31,7 +31,7 @@ constexpr std::string_view kBosToken = "<|startoftext|>";
 constexpr std::string_view kEosToken = "<|endoftext|>";
 constexpr std::string_view kSuffix = "</w>";
 constexpr std::string_view kSplitPattern =
-    R"(<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+)";
+    R"('s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+)";
 constexpr std::size_t kMaxTokenizerBytes = 8U * 1024U * 1024U;
 constexpr std::size_t kMaxInputBytes = 8192U;
 // Upper bound for a pipeline-generated default task ("Detect <c1>, ..., <c256>.").

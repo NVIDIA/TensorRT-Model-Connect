@@ -185,20 +185,23 @@ postprocess_detections(const float* class_logits, const float* coord_boxes,
     }
 
     // Per-class greedy NMS matching torchvision.ops.batched_nms (before clipping).
+    // Bucket retained boxes by class so candidates only compare against the same class.
     std::vector<Proposal> kept;
     kept.reserve(filtered.size());
+    std::vector<std::vector<std::size_t>> kept_by_class(static_cast<std::size_t>(num_classes));
     for (const auto& cand : filtered) {
+        auto& bucket = kept_by_class[static_cast<std::size_t>(cand.class_idx)];
         bool suppressed = false;
-        for (const auto& prev : kept) {
-            if (prev.class_idx != cand.class_idx)
-                continue;
-            if (box_iou(prev.box, cand.box) > static_cast<double>(nms_threshold)) {
+        for (std::size_t idx : bucket) {
+            if (box_iou(kept[idx].box, cand.box) > static_cast<double>(nms_threshold)) {
                 suppressed = true;
                 break;
             }
         }
-        if (!suppressed)
+        if (!suppressed) {
+            bucket.push_back(kept.size());
             kept.push_back(cand);
+        }
     }
 
     const float max_x = static_cast<float>(image_width);
