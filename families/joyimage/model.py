@@ -83,6 +83,8 @@ _BUCKETS = frozenset(
 
 
 def _scheduler(root: Path) -> tuple[int, float]:
+    from struct import pack, unpack
+
     from .weights import finite_number, positive_int, read_json
 
     cfg = read_json(root / "scheduler" / "scheduler_config.json")
@@ -101,8 +103,21 @@ def _scheduler(root: Path) -> tuple[int, float]:
         raise ValueError("JoyImage requires deterministic FlowMatch Euler with a fixed shift")
     train_steps = positive_int(cfg["num_train_timesteps"], "num_train_timesteps")
     shift = finite_number(cfg["shift"], "shift", positive=True)
-    if train_steps < 2:
+    steps = 40
+    if train_steps < steps:
         raise ValueError("invalid FlowMatch Euler scheduler parameters")
+
+    def shifted(sigma: float) -> float:
+        numerator = shift * sigma
+        return unpack("f", pack("f", numerator / ((1.0 - sigma) + numerator)))[0]
+
+    minimum = shifted(1.0 / train_steps)
+    sigmas = [
+        shifted((1.0 - fraction) + minimum * fraction)
+        for fraction in (i / (steps - 1) for i in range(steps))
+    ]
+    if sigmas[0] != 1.0 or not all(a > b for a, b in zip(sigmas, [*sigmas[1:], 0.0], strict=True)):
+        raise ValueError("default FlowMatch Euler sigmas must decrease from one to zero")
     return train_steps, shift
 
 
@@ -132,6 +147,7 @@ def _validate_tokenizer_model(model: dict, added: list) -> None:
         raise ValueError("JoyImage BPE merge pairs must be unique")
     if not isinstance(added, list) or any(
         not isinstance(token, dict)
+        or type(token.get("normalized", False)) is not bool
         or any(
             token.get(key) is not None and token[key] is not False
             for key in (
@@ -150,6 +166,8 @@ def _prompt_layout(root: Path, image_tokens: int, vocab_size: int, sequence: int
 
     tokenizer_data = (root / "processor" / "tokenizer.json").read_bytes()
     spec = json.loads(tokenizer_data)
+    if spec.get("padding") is not None or spec.get("truncation") is not None:
+        raise ValueError("JoyImage tokenizer must disable padding and truncation")
     byte_level = {
         "type": "ByteLevel",
         "add_prefix_space": False,

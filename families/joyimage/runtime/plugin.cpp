@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "families/joyimage/runtime/nfc.h"
 #include "families/joyimage/runtime/sampling.h"
 #include "families/joyimage/runtime/source_image.h"
 #include "families/joyimage/runtime/tokenizer.h"
@@ -238,7 +237,7 @@ class Pipeline final : public internal::IModel, public internal::IImagesTextToIm
             text.find("<image>") != std::string_view::npos)
             throw std::invalid_argument(
                 "JoyImage prompts cannot contain reserved template markers");
-        auto ids = tokenizer_->encode(settings_.prompt_prefix + normalize_nfc(text) +
+        auto ids = tokenizer_->encode(settings_.prompt_prefix + std::string{text} +
                                       settings_.prompt_suffix);
         const auto marker = std::find(ids.begin(), ids.end(), settings_.image_id);
         if (marker == ids.end() || marker - ids.begin() != settings_.image_start ||

@@ -38,7 +38,8 @@ def load_config(directory: Path) -> DenoiserConfig:
     if raw.get("patch_size") != [1, 2, 2] or raw.get("rope_type") != "rope":
         raise ValueError("JoyImage requires 1x2x2 patches and image-only rotary embeddings")
     channels = positive_int(raw["in_channels"], "in_channels", 128)
-    if positive_int(raw.get("out_channels", channels), "out_channels", 128) != channels:
+    output = raw.get("out_channels")
+    if output is not None and positive_int(output, "out_channels", 128) != channels:
         raise ValueError("JoyImage requires equal input and output latent channels")
     hidden = positive_int(raw["hidden_size"], "hidden_size")
     heads = positive_int(raw["num_attention_heads"], "num_attention_heads")

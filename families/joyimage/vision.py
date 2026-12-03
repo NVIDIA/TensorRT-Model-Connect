@@ -7,7 +7,6 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
@@ -197,7 +196,7 @@ def build_layers(graph, image, directory, config):
     rows = row.transpose(0, 2, 1, 3).ravel()
     cols = col.transpose(0, 2, 1, 3).ravel()
     position = take(weights, "pos_embed.weight", (config.positions, config.hidden))
-    position = _interpolate(position.astype(ml_dtypes.bfloat16), ph, pw, rows, cols)
+    position = _interpolate(ops.compute_array(graph, position), ph, pw, rows, cols)
     x = ops.add(graph, x, ops.constant_compute(graph, position))
     angles = _half_angles(
         rows.astype(np.float32), cols.astype(np.float32), config.hidden // config.heads
