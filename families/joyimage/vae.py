@@ -40,14 +40,16 @@ def load_config(directory: Path) -> VaeConfig:
     latent_channels = positive_int(raw["z_dim"], "z_dim", 128)
     means = tuple(finite_number(x, "latents_mean") for x in raw["latents_mean"])
     stds = tuple(finite_number(x, "latents_std", positive=True) for x in raw["latents_std"])
-    with np.errstate(over="ignore", under="ignore"):
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
         represented_means = ops.bf16_array(np.asarray(means, dtype=np.float32))
         represented_stds = ops.bf16_array(np.asarray(stds, dtype=np.float32))
+        inverse_stds = ops.bf16_array(np.reciprocal(represented_stds.astype(np.float32)))
     if (
         len(means) != latent_channels
         or len(stds) != latent_channels
         or not np.isfinite(represented_means).all()
         or not np.isfinite(represented_stds).all()
+        or not np.isfinite(inverse_stds).all()
         or not (represented_stds > 0).all()
     ):
         raise ValueError("invalid Wan VAE latent statistics")

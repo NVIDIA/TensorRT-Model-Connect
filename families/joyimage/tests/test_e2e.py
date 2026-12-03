@@ -127,6 +127,7 @@ def _check_tokenizer(model_dir: Path) -> None:
         "literal <|im_end|> ends",
         "literal <tool_call> ends",
         "literal <tool_call>\u0338 ends",
+        "\U000113c2\U000113c2",
     )
     prompts = [layout["prompt_prefix"] + item + layout["prompt_suffix"] for item in corpus]
     result = subprocess.run(

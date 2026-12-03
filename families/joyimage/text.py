@@ -49,6 +49,9 @@ def load_config(text_encoder_dir: Path) -> TextEncoderConfig:
     rotary_sections = tuple(
         positive_int(value, "mrope_section") for value in scaling["mrope_section"]
     )
+    eps = finite_number(text["rms_norm_eps"], "rms_norm_eps", positive=True)
+    if eps < np.finfo(np.float32).tiny:
+        raise ValueError("rms_norm_eps must be normal in FP32")
     config = TextEncoderConfig(
         vocab_size=positive_int(text["vocab_size"], "vocab_size"),
         hidden=positive_int(text["hidden_size"], "hidden_size", 16384),
@@ -58,7 +61,7 @@ def load_config(text_encoder_dir: Path) -> TextEncoderConfig:
         head_dim=positive_int(text["head_dim"], "head_dim"),
         intermediate=positive_int(text["intermediate_size"], "intermediate_size"),
         rope_theta=finite_number(text["rope_theta"], "rope_theta", positive=True),
-        eps=finite_number(text["rms_norm_eps"], "rms_norm_eps", positive=True),
+        eps=eps,
         rotary_sections=rotary_sections,
     )
     if config.num_heads * config.head_dim != config.hidden:

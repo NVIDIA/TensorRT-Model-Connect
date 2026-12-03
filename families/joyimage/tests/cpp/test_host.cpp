@@ -30,6 +30,8 @@ void check(bool pass, const char* message) {
 void test_nfc_composes_checkpoint_prompt_text() {
     check(normalize_nfc(u8"cafe\u0301") == u8"café", "NFC did not compose a decomposed prompt");
     check(normalize_nfc(u8"\u1100\u1161\u11a8") == u8"각", "NFC did not compose Hangul");
+    check(normalize_nfc(u8"\U000113C2\U000113C2") == u8"\U000113C2\U000113C2",
+          "NFC must preserve text outside the reference tokenizer's Unicode version");
     check(normalize_nfc(u8"x\u0301\u0323") == u8"x\u0323\u0301",
           "NFC did not order consecutive combining marks");
     bool rejected = false;
