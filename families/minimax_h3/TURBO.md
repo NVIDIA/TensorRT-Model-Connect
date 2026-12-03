@@ -1,6 +1,6 @@
 # MiniMax-H3 Turbo LoRA (experimental)
 
-This opt-in variant builds native TensorRT-RTX graphs with an unmerged,
+This opt-in variant builds native TensorRT or TensorRT-RTX graphs with an unmerged,
 strength-1 Turbo LoRA. Generation runs in ModelConnect C++; Python is used only
 for offline checkpoint preparation and engine construction. The original
 non-Turbo workflows are unchanged.
@@ -9,6 +9,22 @@ The adapter is `larryvrh/MiniMax-H3-Turbo-Lora` v4 step 600. It uses eight
 denoiser evaluations and separate video and audio schedules.
 
 ## Build
+
+For the standard TensorRT BF16 T2VA/FL2VA build, use the original H3
+Diffusers snapshot as the auxiliary checkpoint. The builder resolves the
+pinned Comfy BF16 denoiser, text encoder and Larry v4 adapter listed below.
+
+```bash
+python -m tensorrt_model_connect minimax_h3 build-trt /path/to/h3-snapshot \
+  --turbo --output turbo-bf16.bundle
+trtmc generate-video turbo-bf16.bundle --runtime-root /path/to/runtime \
+  --prompt "A dog running across a field" --width 1344 --height 768 \
+  --num-frames 124 --num-steps 8 --guidance-scale 1 --seed 0 --output frames
+```
+
+The directory output contains RGB frames and a stereo WAV. Build a separate
+ordinary H3 bundle with `build-trt --first-block-cache` to enable cached
+denoising with its original schedule.
 
 Follow the [MiniMax-H3 setup guide](../../website/docs/models-recipes/minimax-h3.md)
 for the native runtime, TensorRT-RTX SDK and auxiliary checkpoint. Use separate

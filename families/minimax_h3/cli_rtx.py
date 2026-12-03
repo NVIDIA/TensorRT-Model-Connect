@@ -17,7 +17,7 @@ from .runtime_config_schema import normalize_build_options
 
 def _build(request: BuildRequest, options: dict) -> int:
     select_backend(request.backend)
-    if request.backend == "trt_rtx":
+    if request.backend == "trt_rtx" or options.get("options", {}).get("turbo"):
         from .rtx_model import build as build_model
     else:
         from .model import build as build_model
@@ -41,7 +41,45 @@ def build_trt(
     first_block_cache: bool = False,
     quantization: str = "none",
     verbose: bool = False,
+    turbo: bool = False,
+    turbo_base_precision: str | None = None,
+    turbo_transformer: Path | None = None,
+    turbo_text_encoder: Path | None = None,
+    turbo_lora: Path | None = None,
+    image_height: int | None = None,
+    image_width: int | None = None,
+    video_num_frames: int | None = None,
 ) -> int:
+    sources = {
+        key: value
+        for key, value in {
+            "turbo_base_precision": turbo_base_precision,
+            "turbo_transformer": turbo_transformer,
+            "turbo_text_encoder": turbo_text_encoder,
+            "turbo_lora": turbo_lora,
+        }.items()
+        if value is not None
+    }
+    if turbo:
+        if (
+            first_block_cache
+            or quantization != "none"
+            or turbo_base_precision not in (None, "bf16")
+        ):
+            raise ValueError("MiniMax-H3 TensorRT Turbo requires BF16 without FirstBlockCache")
+        return _build_staged(
+            backend="trt",
+            model=model,
+            output=output,
+            revision=revision,
+            verbose=verbose,
+            image_height=image_height,
+            image_width=image_width,
+            video_num_frames=video_num_frames,
+            options={"turbo": True, **sources},
+        )
+    if sources:
+        raise ValueError("MiniMax-H3 Turbo checkpoint overrides require --turbo")
     if first_block_cache and quantization != "none":
         raise ValueError("MiniMax-H3 FP8 requires the monolithic denoiser")
     request = BuildRequest(
@@ -52,6 +90,9 @@ def build_trt(
         precision="bf16",
         backend="trt",
         quantization=quantization,
+        image_height=image_height,
+        image_width=image_width,
+        video_num_frames=video_num_frames,
         verbose=verbose,
     )
     return _build(request, {"first_block_cache": first_block_cache})
@@ -82,6 +123,31 @@ def build_rtx(
     verbose: bool = False,
     **options: object,
 ) -> int:
+    return _build_staged(
+        backend="trt_rtx",
+        model=model,
+        output=output,
+        revision=revision,
+        verbose=verbose,
+        image_height=image_height,
+        image_width=image_width,
+        video_num_frames=video_num_frames,
+        options=options,
+    )
+
+
+def _build_staged(
+    *,
+    backend: str,
+    model: str,
+    output: Path,
+    revision: str | None,
+    verbose: bool,
+    image_height: int | None,
+    image_width: int | None,
+    video_num_frames: int | None,
+    options: dict[str, object],
+) -> int:
     normalized = normalize_build_options(
         {key: str(value) if isinstance(value, Path) else value for key, value in options.items()}
     )
@@ -93,7 +159,7 @@ def build_rtx(
         family="minimax_h3",
         task="image_generation",
         precision="bf16",
-        backend="trt_rtx",
+        backend=backend,
         image_height=image_height,
         image_width=image_width,
         video_num_frames=video_num_frames,

@@ -110,3 +110,51 @@ def test_official_rtx_remote_is_resolved_at_exact_revision(monkeypatch, tmp_path
 def test_unversioned_local_directory_cannot_attest_to_requested_revision(tmp_path):
     with pytest.raises(ValueError, match="Cannot verify --revision"):
         cli_rtx._resolve_rtx_checkpoint(str(tmp_path), cli_rtx.CHECKPOINT_REVISION)
+
+
+def test_standard_turbo_dispatches_resolved_checkpoint_to_staged_family(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        cli_rtx,
+        "resolve_model",
+        lambda model, revision: calls.append((model, revision)) or tmp_path,
+    )
+    monkeypatch.setattr(
+        cli_rtx, "_build", lambda request, options: calls.append((request, options)) or 0
+    )
+    assert (
+        main(
+            [
+                "minimax_h3",
+                "build-trt",
+                cli_rtx.CHECKPOINT_REPOSITORY,
+                "--turbo",
+                "-o",
+                str(tmp_path / "out.bundle"),
+                "--turbo-lora",
+                str(tmp_path / "adapter"),
+            ]
+        )
+        == 0
+    )
+    (fetched, (request, options)) = calls
+    assert fetched == (cli_rtx.CHECKPOINT_REPOSITORY, cli_rtx.CHECKPOINT_REVISION)
+    assert request.backend == "trt" and request.quantization is None
+    assert options == {"options": {"turbo": True, "turbo_lora": str(tmp_path / "adapter")}}
+
+
+@pytest.mark.parametrize("extra", [["--first-block-cache"], ["--quantization", "fp8"]])
+def test_standard_turbo_rejects_incompatible_profiles_before_fetch(monkeypatch, tmp_path, extra):
+    monkeypatch.setattr(cli_rtx, "resolve_model", lambda *_: pytest.fail("unexpected download"))
+    with pytest.raises(ValueError, match="requires BF16 without FirstBlockCache"):
+        main(
+            [
+                "minimax_h3",
+                "build-trt",
+                cli_rtx.CHECKPOINT_REPOSITORY,
+                "--turbo",
+                "-o",
+                str(tmp_path / "out"),
+                *extra,
+            ]
+        )

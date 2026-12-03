@@ -377,6 +377,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
             config.value("denoiser_cache_mode", std::string("first_block")) != "first_block") {
             throw std::runtime_error("MiniMax-H3 runtime.json declares an unsupported profile");
         }
+        if (config.contains("engine_backend") &&
+            config.at("engine_backend").get<std::string>() != context.reader.info().backend)
+            throw std::runtime_error("MiniMax-H3 engine backend does not match its bundle header");
         const auto denoiser = load_denoiser_config(config);
         validate_minimax_h3_sampler_config(denoiser);
         const float threshold = config.value("first_block_cache_threshold", 0.08F);

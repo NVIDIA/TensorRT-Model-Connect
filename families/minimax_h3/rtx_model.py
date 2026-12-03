@@ -242,11 +242,12 @@ class MiniMaxH3Plugin:
         *,
         plans_dir: str | Path,
         precision: str,
+        backend: str = "trt_rtx",
         verbose: bool = False,
         parallel_config=None,
         max_batch_size: int = 1,
     ) -> None:
-        """Build a staged RTX bundle without retaining serialized plans in RAM."""
+        """Build each plan in an isolated worker for the requested backend."""
 
         if precision.lower() != "bf16":
             raise ValueError("MiniMax-H3 TensorRT-RTX staged builds require BF16")
@@ -292,7 +293,7 @@ class MiniMaxH3Plugin:
         sources = (
             resolve_turbo_sources(root, raw) if turbo else resolve_quantized_sources(root, raw)
         )
-        staged_options = {"verbose": verbose, **sources}
+        staged_options = {"verbose": verbose, "backend": backend, **sources}
         if turbo:
             staged_options["turbo_base_precision"] = raw.get("turbo_base_precision", "bf16")
         super_resolution_model, super_resolution_weak_model = resolve_super_resolution_sources(raw)
@@ -321,8 +322,8 @@ def build(request: "BuildRequest", writer: "BundleWriter", *, options: dict) -> 
 
     if request.task != "image_generation":
         raise ValueError("minimax_h3 supports only task=image_generation")
-    if request.backend != "trt_rtx":
-        raise ValueError("MiniMax-H3 requires backend=trt_rtx")
+    if request.backend not in {"trt", "trt_rtx"}:
+        raise ValueError("MiniMax-H3 requires backend=trt or trt_rtx")
     if request.precision != "bf16":
         raise ValueError("MiniMax-H3 requires precision=bf16")
     if request.dynamic_kv_cache:
@@ -340,6 +341,12 @@ def build(request: "BuildRequest", writer: "BundleWriter", *, options: dict) -> 
 
     family_options = validate_build_options(options)
     turbo = family_options.get("turbo", False)
+    if request.backend == "trt" and (
+        not turbo
+        or family_options.get("turbo_base_precision", "bf16") != "bf16"
+        or family_options.get("turbo_ref_transformer") is not None
+    ):
+        raise ValueError("Standard TensorRT staged builds require the BF16 Turbo T2VA/FL2VA base")
     if turbo and request.quantization is not None:
         raise ValueError("Select Turbo base precision with minimax_h3.turbo_base_precision")
     if request.quantization not in {None, "int8_tensorwise_convrot"}:
@@ -376,4 +383,5 @@ def build(request: "BuildRequest", writer: "BundleWriter", *, options: dict) -> 
         precision=request.precision,
         verbose=request.verbose,
         max_batch_size=request.max_batch_size,
+        backend=request.backend,
     )

@@ -220,6 +220,7 @@ def _run_component(
     output: Path,
     *,
     verbose: bool,
+    backend: str = "trt_rtx",
     transformer_ref_path: Path | None = None,
     quantized_transformer_path: Path | None = None,
     quantized_ref_transformer_path: Path | None = None,
@@ -237,6 +238,8 @@ def _run_component(
         "-m",
         _MODULE,
         "--child",
+        "--backend",
+        backend,
         "--component",
         component,
         "--model-dir",
@@ -377,6 +380,7 @@ def _runtime_config(
     *,
     trt_version: str,
     trt_abi: str,
+    backend: str = "trt_rtx",
     audio_vae_config: dict,
     components: Sequence[tuple[str, str, str]],
     auxiliary_checkpoint: dict[str, str | None] | None = None,
@@ -444,14 +448,15 @@ def _runtime_config(
         "checkpoint_repository": (auxiliary_checkpoint or {}).get("repository"),
         "checkpoint_revision": (auxiliary_checkpoint or {}).get("revision"),
         "precision": "bf16",
-        "engine_backend": "trt_rtx",
+        "engine_backend": backend,
         "trt_version": trt_version,
         "trt_abi": trt_abi,
         **extra,
-        "runtime_memory": {
-            "mode": "staged",
-            "weight_streaming_budget_bytes": RTX_WEIGHT_STREAMING_BUDGET_BYTES,
-        },
+        "runtime_memory": (
+            {"mode": "staged", "weight_streaming_budget_bytes": RTX_WEIGHT_STREAMING_BUDGET_BYTES}
+            if backend == "trt_rtx"
+            else {"mode": "resident"}
+        ),
         "workspace_limit_bytes": _workspace_limits(components, ref2va=has_ref),
         "bundle_loading": {
             "mode": "staged",
@@ -592,6 +597,7 @@ def build_staged_bundle(
     writer: BundleWriter,
     *,
     plans_dir: str | Path,
+    backend: str = "trt_rtx",
     verbose: bool = False,
     transformer_ref: str | Path | None = None,
     quantized_transformer: str | Path | None = None,
@@ -619,6 +625,12 @@ def build_staged_bundle(
 
     turbo_paths = (turbo_transformer, turbo_lora, turbo_text_encoder)
     turbo = any(path is not None for path in turbo_paths)
+    if backend not in {"trt", "trt_rtx"}:
+        raise ValueError("Unknown MiniMax-H3 staged engine backend")
+    if backend == "trt" and (
+        not turbo or turbo_base_precision != "bf16" or turbo_ref_transformer is not None
+    ):
+        raise ValueError("Standard TensorRT staged builds require the BF16 Turbo T2VA/FL2VA base")
     if turbo_base_precision not in {"bf16", "int8"}:
         raise ValueError("MiniMax-H3 turbo_base_precision must be bf16 or int8")
     if not turbo and turbo_base_precision != "bf16":
@@ -749,6 +761,7 @@ def build_staged_bundle(
         checkpoint_components.append("transformer")
     state = {
         "format": 2,
+        "engine_backend": backend,
         "trt_version": version,
         "trt_abi": abi,
         "builder_source": _builder_source_identity(),
@@ -844,6 +857,7 @@ def build_staged_bundle(
         if plan.is_file() and plan.stat().st_size > 0:
             continue
         options: dict[str, object] = {
+            "backend": backend,
             "verbose": verbose,
             "transformer_ref_path": transformer_ref_path,
         }
@@ -879,6 +893,7 @@ def build_staged_bundle(
     writer.add_json(
         "runtime.json",
         _runtime_config(
+            backend=backend,
             auxiliary_checkpoint=auxiliary_checkpoint,
             trt_version=version,
             trt_abi=abi,
@@ -902,6 +917,7 @@ def _build_component(
     output: Path,
     *,
     verbose: bool,
+    backend: str = "trt_rtx",
     transformer_ref_path: Path | None = None,
     quantized_transformer_path: Path | None = None,
     quantized_ref_transformer_path: Path | None = None,
@@ -914,7 +930,15 @@ def _build_component(
     super_resolution_model: Path | None = None,
     super_resolution_weak_model: Path | None = None,
 ) -> dict[str, int | str]:
-    trt_compat.configure_backend(rtx=True)
+    if backend not in {"trt", "trt_rtx"}:
+        raise ValueError("Unknown MiniMax-H3 staged engine backend")
+    if backend == "trt" and (
+        turbo_lora_path is None
+        or turbo_base_precision != "bf16"
+        or turbo_ref_transformer_path is not None
+    ):
+        raise ValueError("Standard TensorRT staged builds require the BF16 Turbo T2VA/FL2VA base")
+    trt_compat.configure_backend(rtx=backend == "trt_rtx")
     from .checkpoint import (
         load_selected_component_state_dict,
         numpy_state,
@@ -1066,7 +1090,7 @@ def _build_component(
             if profile.first_block_cache and component in dense_default_workspace_components
             else _component_workspace_bytes(component, ref2va=has_ref)
         ),
-        "weight_streaming": True,
+        "weight_streaming": backend == "trt_rtx",
         "output_path": output,
     }
     if component in {item[0] for item in _TURBO_TEXT_COMPONENTS}:
@@ -1302,6 +1326,7 @@ def _build_component(
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--child", action="store_true")
+    parser.add_argument("--backend", choices=("trt", "trt_rtx"), default="trt_rtx")
     parser.add_argument(
         "--component",
         choices=sorted(
@@ -1340,6 +1365,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         Path(args.model_dir),
         Path(args.output),
         verbose=args.verbose,
+        backend=args.backend,
         turbo_base_precision=args.turbo_base_precision,
         turbo_transformer_path=(
             Path(args.turbo_transformer).absolute() if args.turbo_transformer else None

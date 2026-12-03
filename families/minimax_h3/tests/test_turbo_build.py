@@ -69,6 +69,23 @@ def test_runtime_metadata_never_enables_turbo_cache_or_unauthenticated_ref_workf
     )
     original = staged_build._runtime_config(**arguments)
     turbo = staged_build._runtime_config(**arguments, turbo_identity={"lora_strength": 1.0})
+    standard_turbo = staged_build._runtime_config(
+        **arguments, backend="trt", turbo_identity={"lora_strength": 1.0}
+    )
+    assert standard_turbo["engine_backend"] == "trt"
+    assert standard_turbo["runtime_memory"] == {"mode": "resident"}
+    assert turbo["engine_backend"] == "trt_rtx"
+    for field in (
+        "sampler",
+        "scheduler_grid_points",
+        "transformer_forwards",
+        "guidance_scale",
+        "conditioning",
+        "public_workflows",
+        "text_encoder_sections",
+        "denoiser_tail_sections",
+    ):
+        assert standard_turbo[field] == turbo[field]
     assert "sampler" not in original
     assert original["scheduler_grid_points"] == 50
     assert original["transformer_forwards"] == 49

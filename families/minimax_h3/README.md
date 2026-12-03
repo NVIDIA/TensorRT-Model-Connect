@@ -11,7 +11,8 @@ python -m tensorrt_model_connect minimax_h3 build-trt /path/to/checkpoint -o ori
 python -m tensorrt_model_connect minimax_h3 build-trt /path/to/checkpoint -o cached.bundle --first-block-cache
 ```
 
-The TensorRT-RTX audiovisual workflow uses a different checkpoint layout.
+Use `build-trt --turbo` for the eight-step BF16 Turbo LoRA audiovisual workflow.
+The staged audiovisual workflows use a different checkpoint layout.
 See the [RTX recipe](../../website/docs/models-recipes/minimax-h3.md) for the ordinary
 staged build and the [Turbo LoRA recipe](TURBO.md) for the pinned eight-step adapter.
 
