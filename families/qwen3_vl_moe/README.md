@@ -150,9 +150,56 @@ stage and rejects skips through its existing JUnit validator.
 ## Quantization study (not shipped)
 
 FP8 and NVFP4 were built and measured for `Qwen3-VL-30B-A3B-Instruct`. Neither
-meets the rules for a shipped build (faster than BF16 on B200 and B300 for FP8;
-at least 0.8x the FP8 speed on both GPUs and at most about 2x the FP8 loss for
-NVFP4), so the family keeps BF16 only.
+meets the rules for a shipped build (FP8: at least 0.8x of the BF16 speed on
+B200 and B300, no non-finite output; NVFP4: at least 0.8x the FP8 speed on both
+GPUs and at most about 2x the FP8 loss), so the family keeps BF16 only. The
+last FP8 measurement, on the decode and prefill engines described in Prefill
+speed, is first; the earlier study on the single-engine layout follows.
+
+### FP8 on the decode and prefill engines
+
+Recipe: the routed experts and q/k/v of every decoder layer in FP8 (W8A8, the
+recipe below), the rest BF16. The FP8 expert stacks are engine inputs of FP8
+bytes, output-major (`[E, out, in]`, the faster FP8 GEMM for a gathered row),
+stored once and bound by both engines, so the expert memory halves. TensorRT
+cannot gather an FP8 tensor ("has datatype FP8 but is not consumed by ...
+IDequantizeLayer ..."), so the decode engine dequantizes the stack and gathers
+the selected experts (TensorRT fuses the two); the prefill engine dequantizes
+the stack for its batched GEMM. Input scales from max calibration over the 384
+calibration samples (`layer.N.qkv`, the expert input and the largest expert
+down-projection input per layer; no scale above 20x the median of its kind).
+
+Measured with the study harness (decode and prefill engines built by the family
+decoder, BF16 and FP8 in one job per GPU, 512-token cache, TensorRT 11.4, 5
+interleaved rounds, median; request = manifest vehicle prompt, 204 rows, or a
+300-row image and article prompt, then 64 new tokens):
+
+| Item | B200 BF16 | B200 FP8 | B300 BF16 | B300 FP8 |
+|---|---|---|---|---|
+| Decode step | 7.15 ms | 9.36 ms (0.76x) | 6.63 ms | 11.38 ms (0.58x) |
+| Decode step in a CUDA graph | 6.27 ms | 8.45 ms (0.74x) | 5.91 ms | 10.52 ms (0.56x) |
+| 64-row / 512-row prefill chunk | 15.8 / 51.0 ms | 11.2 / 28.1 ms (1.41x / 1.81x) | 15.0 / 42.1 ms | 10.8 / 27.2 ms (1.38x / 1.55x) |
+| Request, 204 rows + 64 tokens | 512 ms | 641 ms (0.80x) | 473 ms | 766 ms (0.62x) |
+| Request, 300 rows + 64 tokens | 527 ms | 654 ms (0.81x) | 491 ms | 777 ms (0.63x) |
+| Expert stacks (device memory) | 54.0 GiB | 27.0 GiB | 54.0 GiB | 27.0 GiB |
+| Decoder plans (each) | 2.88 GiB | 2.41 GiB | 2.88 GiB | 2.41 GiB |
+| KL mean / p99, one-token path | 0.0053 / 0.032 | 0.0100 / 0.080 | 0.0049 / 0.031 | 0.0103 / 0.082 |
+| Top-1, one-token path | 97.6 % | 95.8 % | 97.5 % | 95.9 % |
+| Perplexity (PyTorch BF16 11.20) | 11.22 | 11.26 | 11.19 | 11.30 |
+
+Prefill is 1.4x to 1.8x faster, but a request is decode bound and decode is
+slower on both GPUs: the dequantize-and-gather of the selected FP8 experts runs
+slower than the BF16 gather. A one-projection probe (one decode row, 8 of 128
+experts, 2048 x 768) takes 21 us with BF16 stacks, 57 us with FP8 stacks in the
+checkpoint layout and 31 us with FP8 stacks output-major (B300; B200 21 / 59 us
+for the first two). So FP8 fails the speed rule on B300 (0.62x per request)
+and is at the bar on B200 (0.80x). Quality: no non-finite logit (teacher-forced
+tokens, both manifest cases with the PyTorch answer, greedy runs on black,
+white, noise and 1600x1200 images, 300-row random, highest and repeated token
+ids); the KL roughly doubles. Not shipped.
+
+### Earlier study (single-engine layout)
+
 
 Checkpoints: there is no NVIDIA FP8 or NVFP4 export of this model. Qwen's
 `Qwen3-VL-30B-A3B-Instruct-FP8` uses 128x128 block weight scales and dynamic
