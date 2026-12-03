@@ -3,7 +3,8 @@
 This family builds `microsoft/biogpt` revision
 `eb0d815e95434dc9e3b78f464e52b899bee7d923` for native `ITextGeneration`.
 The selected profile uses FP32, batch size one, tensor parallel size one,
-a 128-position cache, and raw greedy generation.
+a 256-position default cache, and raw greedy generation. This leaves room
+for an input prompt with the public request default of 128 new tokens.
 
 The decoder preserves scaled token embeddings, learned positions with the
 published two-position offset, pre-normalized attention and feed-forward
@@ -17,12 +18,14 @@ Unicode word BPE, special tokens, and Moses detokenization. The builder stores
 the upstream Sacremoses character tables, expressions, and abbreviation lists
 as bundle data. The runtime requires ICU and has no Python dependency.
 
-Install `requirements.txt` and `tests/requirements.txt`. Build
-`trtmc_model_biogpt`, `biogpt_e2e`, and `biogpt_tokenizer`, and set
-`TRTMC_RUNTIME_ROOT` to the build directory. Set `TRTMC_BIOGPT_MODEL_DIR` to the
-pinned local checkpoint.
+Install the family `requirements.txt` and `tests/requirements.txt`. Configure
+the native build with `TRTMC_BUILD_TESTS=ON` and use the pinned checkpoint from
+the local Hub cache or set `TRTMC_BIOGPT_MODEL_DIR` to its directory.
 
 ```bash
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_biogpt biogpt_e2e biogpt_tokenizer
+export TRTMC_RUNTIME_ROOT="$PWD/build"
+export TRTMC_BINARY="$TRTMC_RUNTIME_ROOT/trtmc"
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/biogpt/tests --e2e-model biogpt -q

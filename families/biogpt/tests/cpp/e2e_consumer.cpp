@@ -34,6 +34,11 @@ int main(int argc, char** argv) {
             results.push_back({{"token_ids", result.token_ids}, {"text", result.text},
                                {"source_ids", tokenizer->encode(prompt)}});
         }
+        const auto& prompt = requests.at(0).at("prompt").get_ref<const std::string&>();
+        const auto default_result = task->generate(prompt);
+        if (default_result.token_ids.empty() || default_result.token_ids.size() > 128)
+            throw std::runtime_error("BioGPT default generation produced invalid output");
+
         // An invalid request must leave this same loaded Task usable.
         trtmc::TextGenerationConfig overflow;
         overflow.max_new_tokens = 1000000;

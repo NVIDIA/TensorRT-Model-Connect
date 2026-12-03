@@ -263,7 +263,8 @@ def build(request, writer):
         raise NotImplementedError("biogpt does not support quantization")
     root = Path(request.model_dir)
     config = validate_config(json.loads((root / "config.json").read_text()))
-    capacity = request.max_sequence_length or 128
+    # Leave room for both prompt tokens and the public 128-token generation default.
+    capacity = request.max_sequence_length if request.max_sequence_length is not None else 256
     if not 1 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("biogpt cache capacity exceeds the checkpoint positions")
     weights = load_weights(root, config)

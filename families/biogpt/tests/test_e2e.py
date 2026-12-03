@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/biogpt.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -40,8 +40,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select BioGPT E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -145,7 +145,8 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     assert json.loads(result.stdout) == expected
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     from families.biogpt.tests.decoder_check import check_cached_decoder
 
@@ -184,7 +185,6 @@ def test_official_checkpoint_e2e(case, tmp_path):
                 MANIFEST["family"],
                 MANIFEST["task"],
                 MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
