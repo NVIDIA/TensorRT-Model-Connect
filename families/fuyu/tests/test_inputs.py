@@ -15,8 +15,10 @@ from tokenizers import Tokenizer as ReferenceTokenizer, decoders, models, normal
 @pytest.fixture
 def probe():
     path = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
-    if not path or not (target := Path(path) / "fuyu_input_probe").is_file():
-        pytest.skip("Fuyu native input probe is not built")
+    if not path:
+        pytest.skip("Set TRTMC_NATIVE_BUILD_DIR for Fuyu native input tests")
+    target = Path(path) / "fuyu_input_probe"
+    assert target.is_file(), f"Fuyu native input probe is missing: {target}"
     return target
 
 

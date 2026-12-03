@@ -24,8 +24,10 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/core/api/include
     ${PROJECT_SOURCE_DIR}/core/runtime/include
   )
-  add_dependencies(trtmc_model_fuyu fuyu_input_probe)
   target_link_libraries(fuyu_input_probe PRIVATE nlohmann_json::nlohmann_json)
   target_compile_options(fuyu_input_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(fuyu_input_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_custom_target(test_fuyu_input_probe DEPENDS fuyu_input_probe)
+  add_test(NAME fuyu_input_probe COMMAND fuyu_input_probe --self-test)
+  set_tests_properties(fuyu_input_probe PROPERTIES LABELS "cpu")
 endif()
