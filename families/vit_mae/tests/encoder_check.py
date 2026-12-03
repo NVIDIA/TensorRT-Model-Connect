@@ -4,6 +4,25 @@
 """Check all masked encoder values and visible-patch ordering against upstream."""
 
 
+# Transformers exposes the same encoder weights under newer in-memory names.
+_LAYER_MODULES = {
+    "attention.q_proj": "attention.attention.query",
+    "attention.k_proj": "attention.attention.key",
+    "attention.v_proj": "attention.attention.value",
+    "attention.o_proj": "attention.output.dense",
+    "mlp.fc1": "intermediate.dense",
+    "mlp.fc2": "output.dense",
+}
+
+
+def _checkpoint_key(name):
+    if name.startswith("layers."):
+        _, layer, tail = name.split(".", 2)
+        module, parameter = tail.rsplit(".", 1)
+        name = f"encoder.layer.{layer}.{_LAYER_MODULES.get(module, module)}.{parameter}"
+    return f"vit.{name}"
+
+
 def check_encoder():
     import numpy as np
     import tensorrt as trt
@@ -17,7 +36,7 @@ def check_encoder():
     config = ViTMAEConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=2, intermediate_size=48,
         image_size=16, patch_size=4, mask_ratio=0.75, attn_implementation="eager")
     model = ViTMAEModel(config).eval()
-    weights = {"vit." + name: value.numpy() for name, value in model.state_dict().items()}
+    weights = {_checkpoint_key(name): value.numpy() for name, value in model.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights))
     assert engine is not None

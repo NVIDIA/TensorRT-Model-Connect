@@ -60,7 +60,7 @@ def _reference(model_dir, inputs):
     torch.backends.cudnn.allow_tf32 = False
     processor = AutoImageProcessor.from_pretrained(model_dir, use_fast=False, trust_remote_code=False)
     model = ViTMAEModel.from_pretrained(model_dir, dtype=torch.float32, trust_remote_code=False,
-                                      attn_implementation="eager").cuda().eval()
+                                      attn_implementation="eager", use_kernels=False).cuda().eval()
     patches = (model.config.image_size // model.config.patch_size) ** 2
     grid = model.config.image_size // model.config.patch_size
     expected = []
@@ -94,7 +94,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "vit_mae"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    consumer = runtime / "vit_mae_e2e"
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "vit_mae_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    consumer = native_build / "vit_mae_e2e"
     assert consumer.is_file()
     generator = np.random.default_rng(case["fixture_seed"])
     images = [generator.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
