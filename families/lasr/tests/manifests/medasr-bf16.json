@@ -1,0 +1,17 @@
+{
+  "name": "medasr-bf16",
+  "hf_id": "google/medasr",
+  "hf_revision": "ae1e4845b4b07479735d93e1e591e566435b7104",
+  "bundle": "medasr-bf16.bundle",
+  "family": "lasr",
+  "task": "speech_transcription",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "medasr-bf16-medical",
+      "premerge": true,
+      "checkpoint_audio": "test_audio.wav"
+    }
+  ]
+}
