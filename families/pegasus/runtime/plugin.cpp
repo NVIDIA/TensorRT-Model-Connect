@@ -49,7 +49,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.eos_token_id = json.at("eos_token_id").get<std::int32_t>();
     config.pad_token_id = json.at("pad_token_id").get<std::int32_t>();
     const auto tokenizer_data = pg::section(context.reader, "tokenizer.json");
-    auto tokenizer = pg::CreateUnigramTokenizer(tokenizer_data.data(), tokenizer_data.size(), false);
+    auto tokenizer = pg::CreateUnigramTokenizer(tokenizer_data.data(), tokenizer_data.size(), config.vocab_size, false);
     return new pg::Pipeline(pg::engine(context, "encoder.plan"), pg::engine(context, "decoder.plan"),
                             std::move(tokenizer), config);
 }

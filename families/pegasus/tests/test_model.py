@@ -60,8 +60,14 @@ def test_reject_wrong_geometry_and_position_overflow(tmp_path):
     config = {"model_type": "pegasus", "d_model": 8, "vocab_size": 32, "encoder_layers": 1,
               "decoder_layers": 1, "encoder_attention_heads": 2, "decoder_attention_heads": 2,
               "encoder_ffn_dim": 16, "decoder_ffn_dim": 16, "max_position_embeddings": 8,
-              "activation_function": "relu"}
-    validate_config(config)
+              "activation_function": "relu", "scale_embedding": True}
+    assert validate_config({**config, "eos_token_id": 1})["eos_token_id"] == 1
+    with pytest.raises(NotImplementedError, match="scaled token embeddings"):
+        validate_config({key: value for key, value in config.items() if key != "scale_embedding"})
+    for field in ("decoder_start_token_id", "eos_token_id", "pad_token_id"):
+        for invalid in ([1], True, -1, config["vocab_size"]):
+            with pytest.raises(ValueError, match=field):
+                validate_config({**config, field: invalid})
     with pytest.raises(ValueError, match="heads must divide"):
         validate_config({**config, "encoder_attention_heads": 3})
     (tmp_path / "config.json").write_text(json.dumps(config))

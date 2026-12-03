@@ -41,19 +41,29 @@ def validate_config(config: dict) -> dict:
             raise ValueError(f"pegasus {side} heads must divide d_model")
     if config.get("activation_function", "gelu") != "relu":
         raise NotImplementedError("pegasus currently requires activation_function=relu")
-    if not config.get("scale_embedding", True):
+    if config.get("scale_embedding", False) is not True:
         raise NotImplementedError("pegasus currently requires scaled token embeddings")
+    config = dict(config)
+    for field, default in (("decoder_start_token_id", 0), ("eos_token_id", 1), ("pad_token_id", 0)):
+        token = config.setdefault(field, default)
+        if type(token) is not int or not 0 <= token < min(config["vocab_size"], 2**31):
+            raise ValueError(f"pegasus requires {field} to be an integer in the vocabulary")
     return config
 
 
 def load_weights(model_dir: Path, config: dict) -> dict[str, np.ndarray]:
-    """Read safetensors or the upstream legacy state dictionary without executable pickle."""
+    """Read safetensors or a legacy state dictionary with the patched weights-only loader."""
     safe = model_dir / "model.safetensors"
     if safe.is_file():
         from safetensors.numpy import load_file
         source = load_file(str(safe))
     else:
         import torch
+        from packaging.version import Version
+
+        # GHSA-63cw-57p8-fm3p also affects the weights-only loader.
+        if Version(torch.__version__) < Version("2.10.0"):
+            raise RuntimeError("pegasus legacy checkpoint loading requires torch>=2.10.0")
         source = torch.load(model_dir / "pytorch_model.bin", map_location="cpu", weights_only=True)
     result = {}
     for name, value in source.items():
@@ -256,6 +266,6 @@ def build(request, writer):
     writer.add_json("runtime.json", {
         "schema_version": 1, "hidden_size": config["d_model"], "vocab_size": config["vocab_size"],
         "decoder_layers": config["decoder_layers"], "max_sequence_length": length,
-        "decoder_start_token_id": config.get("decoder_start_token_id", 0),
-        "eos_token_id": config.get("eos_token_id", 1), "pad_token_id": config.get("pad_token_id", 0),
+        "decoder_start_token_id": config["decoder_start_token_id"],
+        "eos_token_id": config["eos_token_id"], "pad_token_id": config["pad_token_id"],
     })
