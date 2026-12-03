@@ -69,3 +69,19 @@ def test_mask_conversion_judges_every_pair_and_keeps_native_failures_as_errors()
     assert result["failures"][0]["sample_id"] == "second"
     missing = {"observations": {"greedy": {0: mask([0, 1, 1, 0])}}, "exit": {}}
     assert absolute.judge(item, problems, native, missing)["status"] == "error"
+
+
+def test_video_text_and_doclayout_tasks_are_ready_and_executable():
+    from trtmc_aiperf_qual import matrix, selection
+
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    env = Environment({"repo": str(REPOSITORY)})
+    expected = {
+        "llava-onevision-qwen2-0.5b-ov-video-fp16": "families/llava_onevision/reference/adapter.py",
+        "pp-doclayout-v3": "families/pp_doclayout_v3/reference/adapter.py",
+    }
+    for profile, adapter in expected.items():
+        assert profile in catalog and catalog[profile].excluded is None, profile
+        entry = matrix.row(env, profile)
+        assert entry["executable"], (profile, entry["problem"])
+        assert entry["native_path"] == adapter

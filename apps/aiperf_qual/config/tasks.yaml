@@ -235,6 +235,10 @@ tasks:
   image_video_text_to_text:
     absolute: [ocrbench]
     performance: {output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
+  # Video and text to text (LLaVA-OneVision video): OCRBench images repeated as 4-frame clips on both sides.
+  video_text_to_text:
+    absolute: [{name: ocrbench, request: {enable_thinking: null, num_frames: 4}}]
+    performance: {output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
 
   classification: &classify
     absolute: [imagenet]
@@ -273,6 +277,8 @@ tasks:
   # Open-vocabulary detection: the profile states coco_prompted with its thresholds (config/models).
   image_text_to_boxes:
     absolute: [coco_prompted]
+    performance: {output_grader: parity_boxes}
+  document_layout:
     performance: {output_grader: parity_boxes}
 
   segmentation:

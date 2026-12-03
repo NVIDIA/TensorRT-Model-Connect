@@ -1044,6 +1044,42 @@ Json run_refine_pose_hypotheses(trtmc::ITask& task, const Json& request, const T
 
 // A bundle with the existing structure_prediction runtime (Boltz-2): the document is the bundle's
 // embedded request or a family-prepared one; the structure and its metadata are written as files.
+Json run_analyze_layout(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& layout = require_interface<trtmc::IDocumentLayout>(task, "IDocumentLayout");
+    const auto path = request.at("image_path").get<std::string>();
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            if (!cached)
+                loaded = read_image(path);
+            const Image& image = cached ? *cached : *loaded;
+            return layout.analyze_layout(image.pixels.data(), image.height, image.width);
+        },
+        [](const trtmc::DocumentLayoutResult& result) {
+            Json boxes = Json::array(), scores = Json::array(), class_ids = Json::array();
+            for (const auto& region : result.regions) {
+                for (const float c :
+                     {region.box.x_min, region.box.y_min, region.box.x_max, region.box.y_max})
+                    boxes.push_back(c);
+                scores.push_back(region.box.score);
+                class_ids.push_back(region.box.class_id);
+            }
+            return Json{{"detected_images", 1},
+                        {"detections", result.regions.size()},
+                        {"boxes", std::move(boxes)},
+                        {"scores", std::move(scores)},
+                        {"class_ids", std::move(class_ids)},
+                        {"coordinates", "xyxy"},
+                        {"units", "pixels"},
+                        {"image_height", result.image_height},
+                        {"image_width", result.image_width}};
+        });
+}
+
 Json run_predict_structure(trtmc::ITask& task, const Json& request, const Timing& timing) {
     auto& predictor = require_interface<trtmc::IStructurePrediction>(task, "IStructurePrediction");
     static const std::unordered_set<std::string> known = {
@@ -4015,6 +4051,56 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
         primary == trtmc::LatentReplayToText::kTask)
         return run_latent_generate(model, request, timing, task_id);
     const std::string prompt = request.at("prompt").get<std::string>();
+    if (primary == trtmc::VideoTextToText::kTask) {
+        const auto task = task_for_operation<trtmc::VideoTextToText>(model, task_id);
+        const auto fields = task.config_fields();
+        const bool templated = std::none_of(fields.begin(), fields.end(), [](const auto& field) {
+            return field.name == "use_chat_template";
+        });
+        if (templated && request.contains("use_chat_template") &&
+            !request.at("use_chat_template").get<bool>())
+            throw std::invalid_argument(
+                "the selected video-text Task always applies its chat template; "
+                "use_chat_template false is not supported");
+        const auto config = templated
+                                ? sdk_config(request, fields,
+                                             {"prompt", "image_path", "frame_paths", "num_frames",
+                                              "use_chat_template"})
+                                : sdk_config(request, fields,
+                                             {"prompt", "image_path", "frame_paths", "num_frames"});
+        const auto load_frames = [&]() -> std::vector<Image> {
+            std::vector<Image> frames;
+            if (request.contains("frame_paths")) {
+                for (const auto& entry : request.at("frame_paths"))
+                    frames.push_back(read_image(entry.get<std::string>()));
+            } else {
+                const auto path = request.at("image_path").get<std::string>();
+                const auto count = request.value("num_frames", std::size_t{4});
+                frames.push_back(read_image(path));
+                frames.resize(count, frames.front());
+            }
+            return frames;
+        };
+        std::optional<std::vector<Image>> cached;
+        if (!timing.asset_loading_included)
+            cached = load_frames();
+        return measure(
+            timing,
+            [&]() {
+                std::optional<std::vector<Image>> loaded;
+                if (!cached)
+                    loaded = load_frames();
+                const auto& frames = cached ? *cached : *loaded;
+                trtmc::VideoInput video;
+                video.frames.reserve(frames.size());
+                for (const auto& frame : frames)
+                    video.frames.push_back(sdk_image_view(frame));
+                return task.run(trtmc::VideoTextToTextRequest::from_parts(
+                                    {std::move(video), trtmc::TextPart{prompt}}),
+                                config);
+            },
+            text_observation);
+    }
     if (request.contains("image_path")) {
         const auto task = task_for_operation<trtmc::ImagesTextToText>(model, task_id);
         const auto fields = task.config_fields();
@@ -4514,6 +4600,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"segment_prompted", run_segment_prompted},
             {"classify", run_classify},
             {"detect", run_detect},
+            {"analyze_layout", run_analyze_layout},
             {"extract_features", run_extract_features},
             {"geometry", run_geometry},
             {"depth", run_depth},
