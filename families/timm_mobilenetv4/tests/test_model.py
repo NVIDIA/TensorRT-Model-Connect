@@ -285,7 +285,7 @@ def test_build_rejects_an_unclaimed_architecture(tmp_path: Path) -> None:
         )
 
 
-def test_build_rejects_quantization(tmp_path: Path) -> None:
+def test_build_rejects_quantization_other_than_fp8(tmp_path: Path) -> None:
     _write_tiny_mnv4(tmp_path)
     with pytest.raises(NotImplementedError, match="quantization"):
         build_family(
@@ -295,7 +295,7 @@ def test_build_rejects_quantization(tmp_path: Path) -> None:
                 family="timm_mobilenetv4",
                 task="image_to_class_scores",
                 precision="fp16",
-                quantization="fp8",
+                quantization="nvfp4",
             ),
             writer=None,
         )

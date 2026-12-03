@@ -213,6 +213,7 @@ def _native(
 
 
 def _official_reference(model_dir: Path, case: dict):
+    """The timm fp32 logits of the case image (TF32 off), as a list."""
     import torch
     import timm
     from PIL import Image
@@ -229,15 +230,32 @@ def _official_reference(model_dir: Path, case: dict):
     model.load_state_dict(load_file(str(model_dir / "model.safetensors")), strict=True)
     model.pretrained_cfg = config["pretrained_cfg"]
     model = model.to("cuda").eval()
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
     transform = create_transform(**resolve_model_data_config(model), is_training=False)
     pixels = transform(image).unsqueeze(0).to("cuda")
     with torch.no_grad():
         logits = model(pixels)
-    return int(logits.argmax(dim=-1).item())
+    return [float(value) for value in logits.float().cpu().reshape(-1)]
 
 
-def _assert_parity(actual, expected) -> None:
+def _logit_cosine(actual: list[float], expected: list[float]) -> float:
+    assert len(actual) == len(expected)
+    dot = sum(a * b for a, b in zip(actual, expected))
+    return dot / (math.sqrt(sum(a * a for a in actual)) * math.sqrt(sum(b * b for b in expected)))
+
+
+def _assert_parity(actual, expected: int, logits: list[float], cosine_floor) -> None:
+    """Top-1 parity; an FP8 case also bounds the cosine of the logits to the timm logits.
+
+    The cosine fails a build whose activation scales are wrong while its top-1 can still
+    match.
+    """
     assert int(actual["top_class"]) == expected
+    if cosine_floor is not None:
+        cosine = _logit_cosine(actual["logits"], logits)
+        record_evidence("compare", {"logit_cosine": cosine})
+        assert cosine >= float(cosine_floor), f"logit cosine {cosine:.6f} < {cosine_floor}"
 
 
 def _assert_sdk_consumers(
@@ -312,7 +330,8 @@ def _assert_semantic_results(
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
-    record_evidence("thresholds", {"top1_match": True})
+    cosine_floor = case.get("logit_cosine_floor")
+    record_evidence("thresholds", {"top1_match": True, "logit_cosine_floor": cosine_floor})
     model_dir = _model_dir(manifest)
     record_evidence(
         "checkpoint",
@@ -330,23 +349,24 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         actual = _native(binary, runtime_root, bundle, case)
     record_evidence("native", actual)
     with evidence_stage("reference"):
-        expected = _official_reference(model_dir, case)
-    record_evidence("reference", expected)
+        logits = _official_reference(model_dir, case)
+        expected = max(range(len(logits)), key=logits.__getitem__)
+    record_evidence("reference", {"top_class": expected, "logits": logits})
     with evidence_stage("compare"):
-        _assert_parity(actual, expected)
+        _assert_parity(actual, expected, logits, cosine_floor)
     with evidence_stage("sdk"):
         _assert_semantic_results(actual, expected, model_dir, runtime_root, bundle, case, tmp_path)
 
 
 def test_official_checkpoint_e2e_invokes_public_sdk_checks(tmp_path: Path, monkeypatch):
-    actual = {"top_class": 0}
+    actual = {"top_class": 0, "logits": [2.0, 1.0]}
     expected = 0
     calls = []
     monkeypatch.setitem(globals(), "_model_dir", lambda manifest: tmp_path)
     monkeypatch.setitem(globals(), "_runtime", lambda: (tmp_path / "trtmc", tmp_path))
     monkeypatch.setitem(globals(), "_build", lambda *args: None)
     monkeypatch.setitem(globals(), "_native", lambda *args: actual)
-    monkeypatch.setitem(globals(), "_official_reference", lambda *args: expected)
+    monkeypatch.setitem(globals(), "_official_reference", lambda *args: [2.0, 1.0])
     monkeypatch.setitem(globals(), "_assert_semantic_results", lambda *args: calls.append(args))
     name = next(iter(CASES))
     _, manifest, case = CASES[name]
