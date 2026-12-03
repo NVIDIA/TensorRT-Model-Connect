@@ -157,6 +157,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/timm_inception_v4/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
   E2E case, chosen for its clear top-1 margin
+- `families/timm_inception_resnet/tests/data/orc_test_img.jpeg` — byte-identical copy of
+  `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
+  E2E case (the shared vehicle photograph is a near-tie for this model)
 - `families/trocr/tests/data/printed_total.png`, `printed_thanks.png`,
   `printed_receipt.png`, `printed_small.png`, `printed_tight.png` and
   `printed_tall.png` — printed text lines written by the checked-in
