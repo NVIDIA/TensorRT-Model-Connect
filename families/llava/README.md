@@ -41,6 +41,17 @@ cmake --build build --target test_llava_kv_cache
 ctest --test-dir build -R '^test_llava_kv_cache_' --output-on-failure
 ```
 
+The FP16 prefill and decode engines are built at TensorRT builder
+optimization level 3, the vision engine at level 1. With TensorRT 11.4 and a
+1,024-token context, level 3 makes the decode step 1.04x (B200) and 1.07x
+(B300) faster, the 596-row prompt 1.01x and 1.03x, and a request (vision,
+prompt, 64 decode steps) 1.03x and 1.06x. KL mean to the transformers FP32
+model is 0.00009 to 0.00010 (level 1: 0.00006 to 0.00030), top-1 0.994 to 0.995.
+Each decoder build takes 5 to 20 s longer. The vision engine stays at level 1:
+level 3 is at most 1.02x faster on its 2.4 ms step. Quantized decoders also
+stay at level 1: an FP8 decode engine built at level 3 returns non-finite
+logits on TensorRT 11.4.
+
 For the official E2E, provide `TRTMC_LLAVA_MODEL_DIR`, `TRTMC_BINARY`, and
 `TRTMC_RUNTIME_ROOT`. Set `TRTMC_REFERENCE_PYTHON` to an independent CUDA
 PyTorch interpreter with Transformers 5.2.0, Pillow, and sentencepiece:
