@@ -244,9 +244,13 @@ MiniMaxH3ModuleLoader make_loader(IBackend& backend, const BundleReader& source,
                 minimax_h3::uses_serial_execution_context(name));
         } else {
             auto plan = require_section(bundle, name);
-            module = bindings.empty() ? backend.create_module(plan.data(), plan.size(), options)
-                                      : backend.create_module_prebound(plan.data(), plan.size(),
-                                                                       options, bindings);
+            // The standard backend resolves dynamic output dimensions while creating its
+            // context. The family validates those dimensions and binds its device buffers
+            // immediately afterwards, before the first forward.
+            if (bindings.empty() || bundle.info().backend == "trt")
+                module = backend.create_module(plan.data(), plan.size(), options);
+            else
+                module = backend.create_module_prebound(plan.data(), plan.size(), options, bindings);
         }
         if (!module || !module->ok())
             throw std::runtime_error("MiniMax-H3 failed to load plan: " + name);
