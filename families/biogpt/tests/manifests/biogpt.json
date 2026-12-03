@@ -6,7 +6,6 @@
   "task": "text_generation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
-  "max_sequence_length": 256,
   "bundle": "biogpt.bundle",
   "testcases": [
     {
