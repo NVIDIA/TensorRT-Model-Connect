@@ -115,7 +115,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     command = ["cmake", "--build", str(native_build), "--target", "vivit_e2e"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": command})

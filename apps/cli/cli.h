@@ -30,7 +30,6 @@ enum class CommandKind {
     kEmbed,
     kRerank,
     kClassify,
-    kClassifyVideo,
     kDetect,
     kLayout,
     kExtractFeatures,
@@ -54,6 +53,7 @@ enum class CommandKind {
     kForecast,
     kControl,
     kGenerateWorld,
+    kClassifyVideo,
 };
 
 struct Command {

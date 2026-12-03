@@ -895,6 +895,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kClassifyVideo: {
+        auto& classifier = require_interface<IVideoClassification>(task);
         if (command.frames.empty())
             throw std::invalid_argument("classify-video requires at least one --frame");
         std::vector<io::LoadedImage> images;
@@ -905,7 +906,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         for (const auto& image : images)
             request.frames.push_back({image.pixels.data(), image.pixels.size(), image.height,
                                       image.width, VideoFrameFormat::kRgbFloat32});
-        const auto result = require_interface<IVideoClassification>(task).classify(request);
+        const auto result = classifier.classify(request);
         require_finite(result.logits, "video classification logits");
         if (!std::isfinite(result.top_score))
             throw std::runtime_error("video classification returned a non-finite top score");
