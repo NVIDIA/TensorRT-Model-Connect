@@ -19,7 +19,7 @@ image resolution, with the upstream bicubic resize and padding removal.
 Inference has no Python or PyTorch dependency.
 
 ```bash
-trtmc build /path/to/zoedepth-nyu-kitti -o model.bundle \
+PYTHONPATH=core/builder:. python -m tensorrt_model_connect build /path/to/zoedepth-nyu-kitti -o model.bundle \
   --family zoedepth --task monocular_depth --precision fp32
 trtmc depth model.bundle --runtime-root /path/to/runtime --image image.png
 ```
@@ -32,8 +32,20 @@ Real checkpoint tests compare every output pixel for multiple images,
 different source resolutions, repeated calls, rejection recovery and CLI
 execution at the manifest's fixed tolerances.
 
+From the repository root, start with the
+[source build environment](../../website/docs/getting-started/source-build.md).
+Install the family build and test dependencies and fetch the pinned snapshot
+before running the offline test.
+
 ```bash
-PYTHONPATH=core/builder:apps/benchmark:. python -m tools.model_ci validate
-PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
+python -m pip install -r families/zoedepth/requirements.txt -r families/zoedepth/tests/requirements.txt
+hf download Intel/zoedepth-nyu-kitti --revision f364d4c7936e91f465abba182208dd68142bf0ca
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_zoedepth zoedepth_preprocess zoedepth_e2e
+export TRTMC_RUNTIME_ROOT="$PWD/build"
+PYTHONPATH=core/builder:apps/benchmark:. HF_HUB_OFFLINE=1 python -m pytest \
   families/zoedepth/tests --e2e-model zoedepth -q
 ```
+
+An explicit `TRTMC_ZOEDEPTH_MODEL_DIR` supports local comparisons. Its
+checkpoint revision is recorded as unverified.

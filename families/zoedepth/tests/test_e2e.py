@@ -44,14 +44,14 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_ZOEDEPTH_MODEL_DIR"):
-        return Path(path)
+        return Path(path), None
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
             repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
-    )
+    ), MANIFEST["hf_revision"]
 
 
 def fixtures():
@@ -154,6 +154,22 @@ def reference(root, images):
     return expected, domains
 
 
+@pytest.fixture(autouse=True)
+def restore_torch_state():
+    import torch
+
+    threads = torch.get_num_threads()
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        with torch.random.fork_rng():
+            yield
+    finally:
+        torch.set_num_threads(threads)
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     from families.zoedepth.tests.math_check import check_stages
@@ -161,7 +177,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages(tmp_path)
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root, revision = checkpoint()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "zoedepth"
     assert (runtime / "libtrtmc_model_zoedepth.so").is_file()
     check_preprocessing(root, runtime, tmp_path)
@@ -171,8 +188,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         "checkpoint",
         {
             "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": MANIFEST["hf_id"] if revision else None,
+            "hf_revision": revision,
+            "revision_verified": revision is not None,
         },
     )
     with evidence_stage("reference"):
@@ -220,12 +238,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
+        actual = [{**item, "file": str(tmp_path / item["file"])} for item in actual]
         record_evidence("commands", {"argv": command})
+        record_evidence("native", actual)
     assert len(actual) == len(expected)
     observed = []
     with evidence_stage("compare"):
         for item, depth in zip(actual, expected):
-            values = np.fromfile(tmp_path / item["file"], np.float32).reshape(
+            values = np.fromfile(item["file"], np.float32).reshape(
                 item["height"], item["width"]
             )
             assert np.isfinite(values).all()
@@ -255,4 +275,3 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             rtol=case["depth_rtol"],
         )
         record_evidence("commands", {"argv": command})
-    record_evidence("native", actual)

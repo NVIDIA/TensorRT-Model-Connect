@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+
+#include <mutex>
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -12,6 +14,7 @@ class Pipeline final : public IMonocularDepth {
     explicit Pipeline(std::unique_ptr<ITrtModule> model);
     MonocularDepthResult estimate_depth(const float*, std::int32_t, std::int32_t) override;
   private:
+    std::mutex execution_;
     std::unique_ptr<ITrtModule> model_;
 };
 } // namespace trtmc::zoedepth

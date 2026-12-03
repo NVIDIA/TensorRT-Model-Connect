@@ -45,14 +45,20 @@ def check_stages(tmp_path):
     )
     config.backbone_config._attn_implementation = "eager"
     model = ZoeDepthForDepthEstimation(config).eval()
+    with torch.no_grad():
+        for name, parameter in model.backbone.named_parameters():
+            if name.endswith(".relative_position_bias_table"):
+                bias = torch.linspace(-0.1, 0.1, parameter.numel())
+                parameter.copy_(bias.reshape_as(parameter))
     image = torch.randn(1, 3, 64, 96)
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
-    for branch in (0, 1):
+    for bias, branch in (([2.0, -2.0], 0), ([-2.0, 2.0], 1), ([0.0, 2**-28], 0)):
         with torch.no_grad():
-            model.metric_head.mlp_classifier.linear2.bias.copy_(
-                torch.tensor([2.0, -2.0]) * (1 if branch == 0 else -1)
-            )
+            classifier = model.metric_head.mlp_classifier.linear2
+            if bias[0] == 0.0:
+                classifier.weight.zero_()
+            classifier.bias.copy_(torch.tensor(bias))
         weights = {
             name: value.detach().numpy().copy() for name, value in model.state_dict().items()
         }
@@ -75,7 +81,13 @@ def check_stages(tmp_path):
             fused, bottleneck = model.neck(taps, 4, 6)
             expected = model(image)
             bottleneck = model.metric_head.conv2(bottleneck)
-        assert expected.domain_logits.argmax(-1).item() == branch
+        votes = expected.domain_logits.softmax(dim=-1)
+        assert votes.argmax(-1).item() == branch
+        if bias[0] == 0.0:
+            torch.testing.assert_close(expected.domain_logits, torch.tensor([bias]), atol=0, rtol=0)
+            torch.testing.assert_close(votes, torch.full_like(votes, 0.5), atol=0, rtol=0)
+        selected = "metric_" + ("nyu" if branch == 0 else "kitti")
+        torch.testing.assert_close(actual["predicted_depth"], actual[selected], atol=0, rtol=0)
         references = {
             "predicted_depth": expected.predicted_depth[:, None],
             "domain_logits": expected.domain_logits,
@@ -83,9 +95,7 @@ def check_stages(tmp_path):
         }
         references.update({f"backbone_{i}": value for i, value in enumerate(taps)})
         references.update({f"fusion_{i}": value for i, value in enumerate(fused)})
-        references["metric_" + ("nyu" if branch == 0 else "kitti")] = expected.predicted_depth[
-            :, None
-        ]
+        references[selected] = expected.predicted_depth[:, None]
         for name, value in references.items():
             print(
                 "zoedepth stage",

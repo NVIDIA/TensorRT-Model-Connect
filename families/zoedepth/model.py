@@ -356,9 +356,11 @@ def network_outputs(g, image, config):
     depths = [
         metric_branch(g, bottleneck, features, last, embeddings, name, config) for name in names
     ]
+    # The reference votes on FP32 softmax probabilities. Equal votes select NYU.
+    votes = g.softmax(logits, 1)
     choose_second = g.binary(
-        g.slice(logits, (0, 1), (1, 1)),
-        g.slice(logits, (0, 0), (1, 1)),
+        g.slice(votes, (0, 1), (1, 1)),
+        g.slice(votes, (0, 0), (1, 1)),
         trt.ElementWiseOperation.GREATER,
     )
     choose_second = g.reshape(choose_second, (1, 1, 1, 1))
@@ -402,6 +404,8 @@ def validate(config, processor):
         or c.get("reshape_hidden_states", True)
     ):
         raise ValueError("unsupported ZoeDepth BEiT embedding or feature topology")
+    if c.get("hidden_act", "gelu") != "gelu":
+        raise ValueError("zoedepth requires GELU in the BEiT backbone")
     if c.get("layer_scale_init_value", 0.1) <= 0 or len(c.get("out_indices", [])) != 4:
         raise ValueError("zoedepth requires four scaled BEiT feature taps")
     if (

@@ -13,6 +13,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> model) : model_(std::move(model))
     if (!model_ || !model_->ok()) throw std::invalid_argument("zoedepth invalid engine");
 }
 MonocularDepthResult Pipeline::estimate_depth(const float* pixels, int height, int width) {
+    const std::lock_guard lock(execution_);
     auto values = preprocess(pixels, height, width);
     Tensor input; input.data = values.data(); input.dtype = DType::kFloat32;
     input.shape = {1, 3, 384, 512};
