@@ -221,7 +221,8 @@ ExaoneModel::ExaoneModel(const BundleReader& reader, IBackend& backend)
         decoder_->tensor_shape("logits") != std::vector<int64_t>{1, c.vocab_size} ||
         !vision_->has_output("image_embeds") ||
         vision_->tensor_dtype("image_embeds") != DType::kBFloat16 ||
-        vision_->tensor_shape("image_embeds") != std::vector<int64_t>{-1, c.hidden_size})
+        vision_->tensor_shape("image_embeds") !=
+            std::vector<int64_t>{maximum / minimum, c.hidden_size})
         throw std::runtime_error("EXAONE 4.5 engine output metadata mismatch");
     cache_ = std::make_unique<KvCache>(c.layers, c.kv_heads, c.head_dim, c.capacity,
                                        DType::kBFloat16, stream);

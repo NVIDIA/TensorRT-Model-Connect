@@ -59,6 +59,7 @@ def _validate_preprocessor(directory, config):
     ):
         raise ValueError("invalid EXAONE image processor pixel budget")
     maximum = min(maximum, _MAX_VISION_PATCHES * config.patch_size**2)
+    maximum -= maximum % unit**2
     if maximum < minimum:
         raise ValueError("EXAONE minimum image size exceeds the native patch budget")
     return minimum, maximum

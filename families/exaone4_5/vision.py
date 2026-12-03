@@ -119,7 +119,7 @@ def build_vision(ck, config, min_patches, max_patches, verbose):
         )
         record_output(network, "image_embeds", hidden)
 
-    optimum = min(max(min_patches, 256), max_patches)
+    optimum = min(max(1, 256 // min_patches) * min_patches, max_patches)
     bounds = (min_patches, optimum, max_patches)
     return build_plan(
         populate,
