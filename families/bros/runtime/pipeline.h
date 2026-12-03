@@ -3,19 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-#include "trtmc/task.h"
 #include "trtmc/runtime/trt_module.h"
+#include "trtmc/task.h"
+
 #include <memory>
 #include <mutex>
 namespace trtmc::bros {
-struct Config { int capacity{128}; int hidden{768}; int vocab{30522}; int types{2}; int pad{0}; };
+struct Config {
+    int capacity{128};
+    int hidden{768};
+    int vocab{30522};
+    int types{2};
+    int pad{0};
+};
 class Pipeline final : public IDocumentEncoding {
- public:
-    Pipeline(std::unique_ptr<ITrtModule> engine,Config config);
+  public:
+    Pipeline(std::unique_ptr<ITrtModule> engine, Config config);
     DocumentEncodingResult encode(const DocumentEncodingRequest& request) override;
- private:
+
+  private:
     std::mutex execution_;
     std::unique_ptr<ITrtModule> engine_;
     Config c_;
 };
-}
+} // namespace trtmc::bros

@@ -100,6 +100,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
+        {"layout", {CommandKind::kLayout, {"--image"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -883,18 +884,23 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kEncodeDocument: {
         std::ifstream file(require_option(command, "--input"));
-        if (!file) throw std::invalid_argument("cannot read document JSON");
+        if (!file)
+            throw std::invalid_argument("cannot read document JSON");
         const auto input = nlohmann::json::parse(file);
         auto integers = [&](const char* name, bool required) {
             std::vector<std::int32_t> values;
-            if (!input.contains(name) && !required) return values;
+            if (!input.contains(name) && !required)
+                return values;
             const auto& array = input.at(name);
-            if (!array.is_array()) throw std::invalid_argument(std::string(name) + " must be an integer array");
+            if (!array.is_array())
+                throw std::invalid_argument(std::string(name) + " must be an integer array");
             for (const auto& value : array) {
                 if (!value.is_number_integer() ||
                     (value.is_number_unsigned() && value.get<std::uint64_t>() > 2147483647ULL) ||
-                    (!value.is_number_unsigned() && (value.get<std::int64_t>() < -2147483648LL || value.get<std::int64_t>() > 2147483647LL)))
-                    throw std::invalid_argument(std::string(name) + " requires signed 32-bit integers");
+                    (!value.is_number_unsigned() && (value.get<std::int64_t>() < -2147483648LL ||
+                                                     value.get<std::int64_t>() > 2147483647LL)))
+                    throw std::invalid_argument(std::string(name) +
+                                                " requires signed 32-bit integers");
                 values.push_back(value.get<std::int32_t>());
             }
             return values;
@@ -908,14 +914,17 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             throw std::invalid_argument("boxes must be an array of rectangles");
         for (const auto& box : boxes) {
             if (!box.is_array() || box.size() != 4)
-                throw std::invalid_argument("boxes must contain exactly four coordinates per rectangle");
+                throw std::invalid_argument(
+                    "boxes must contain exactly four coordinates per rectangle");
             request.boxes.push_back(box.get<std::array<float, 4>>());
         }
         const auto result = require_interface<IDocumentEncoding>(task).encode(request);
         require_finite(result.token_features, "document token features");
         require_finite(result.pooled_features, "document pooled features");
-        write_json(output, {{"token_features", result.token_features}, {"pooled_features", result.pooled_features},
-                            {"tokens", result.tokens}, {"dim", result.dim}});
+        write_json(output, {{"token_features", result.token_features},
+                            {"pooled_features", result.pooled_features},
+                            {"tokens", result.tokens},
+                            {"dim", result.dim}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kClassify: {
@@ -950,6 +959,27 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"boxes", boxes},
                             {"scores", scores},
                             {"classes", classes},
+                            {"image_height", result.image_height},
+                            {"image_width", result.image_width}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kLayout: {
+        const io::LoadedImage image = read_image(require_option(command, "--image"));
+        const auto result = require_interface<IDocumentLayout>(task).analyze_layout(
+            image.pixels.data(), image.height, image.width);
+        nlohmann::json regions = nlohmann::json::array();
+        for (const auto& region : result.regions) {
+            const auto& box = region.box;
+            require_finite({box.x_min, box.y_min, box.x_max, box.y_max, box.score},
+                           "layout region");
+            for (const auto& vertex : region.polygon)
+                require_finite({vertex[0], vertex[1]}, "layout polygon");
+            regions.push_back({{"box", {box.x_min, box.y_min, box.x_max, box.y_max}},
+                               {"score", box.score},
+                               {"class_id", box.class_id},
+                               {"polygon", region.polygon}});
+        }
+        write_json(output, {{"regions", regions},
                             {"image_height", result.image_height},
                             {"image_width", result.image_width}});
         return EXIT_SUCCESS;
@@ -1652,7 +1682,8 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, encode-document, embed, rerank, classify, detect, extract-features,\n"
+              "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
+              "extract-features,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
