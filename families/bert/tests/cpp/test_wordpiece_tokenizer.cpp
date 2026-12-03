@@ -51,6 +51,7 @@ int main() {
           "가나다": 69, "tieng": 70, "viet": 71,
           "hello\u1abfworld": 72, "a\ud83a\udd4a\ud83a\udd44": 73,
           "a\u1df6\ud838\udc16": 74, "a\ud838\udc0a\u07fd": 75,
+          "a\ud83a\udd44\ud83a\udd4a": 86,
           "ɑ": 76, "ɐ": 77, "ʌ": 78, "աբգ": 79, "TIENG": 80, "VIET": 81,
           "tiếng": 82, "việt": 83, "α": 84, "ᾀ": 85
         }
@@ -145,6 +146,8 @@ int main() {
         check("hello" + long_marks + "world", {66}, "long descending combining-class run");
         check("a" + long_marks + "\U0001e944\U0001e94a", {73},
               "long run keeps retained marks in canonical order");
+        check("a\U0001e944\u034f\U0001e94a", {86},
+              "removed class-zero mark still separates combining runs");
         // Expected token IDs were checked with Hugging Face tokenizers 0.22.2.
         for (const std::string& control :
              {std::string("\xc2\xad"), std::string("\xd8\x80"), std::string("\xe2\x80\x8b"),

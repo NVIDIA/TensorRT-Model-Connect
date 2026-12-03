@@ -289,27 +289,40 @@ std::string bert_lowercase(const std::string& text) {
 }
 
 std::string bert_strip_accents(const std::string& text) {
-    std::vector<DecomposedCharacter> decomposed;
-    decomposed.reserve(text.size());
-    size_t pos = 0;
-    while (pos < text.size())
-        nfd_decompose(utf8_to_char32(text, pos), decomposed);
-
-    size_t start = 0;
-    for (size_t i = 0; i <= decomposed.size(); ++i) {
-        if (i == decomposed.size() || decomposed[i].order == 0) {
-            std::stable_sort(decomposed.begin() + start, decomposed.begin() + i,
-                             [](const auto& a, const auto& b) { return a.order < b.order; });
-            start = i + 1;
-        }
-    }
-
     std::string result;
     result.reserve(text.size());
-    for (const auto& character : decomposed) {
-        if (!unicode_range_value(character.codepoint, bert_wordpiece_unicode::kNonspacingMarks))
-            result += char32_to_utf8(character.codepoint);
+    std::vector<DecomposedCharacter> decomposed;
+    decomposed.reserve(4);
+    // Note (Jiaxin Deng): Packing the scalar and class halves retained-run scratch storage.
+    constexpr unsigned int codepoint_bits = 21;
+    constexpr std::uint32_t codepoint_mask = (1U << codepoint_bits) - 1;
+    std::vector<std::uint32_t> pending;
+    auto flush = [&]() {
+        std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+            return (a >> codepoint_bits) < (b >> codepoint_bits);
+        });
+        for (const auto& character : pending)
+            result += char32_to_utf8(character & codepoint_mask);
+        pending.clear();
+    };
+    size_t pos = 0;
+    while (pos < text.size()) {
+        decomposed.clear();
+        nfd_decompose(utf8_to_char32(text, pos), decomposed);
+        for (const auto& character : decomposed) {
+            // Note (Jiaxin Deng): Removed class-zero marks still terminate the previous run.
+            if (character.order == 0)
+                flush();
+            if (unicode_range_value(character.codepoint, bert_wordpiece_unicode::kNonspacingMarks))
+                continue;
+            if (character.order == 0)
+                result += char32_to_utf8(character.codepoint);
+            else
+                pending.push_back((static_cast<std::uint32_t>(character.order) << codepoint_bits) |
+                                  static_cast<std::uint32_t>(character.codepoint));
+        }
     }
+    flush();
     return result;
 }
 
