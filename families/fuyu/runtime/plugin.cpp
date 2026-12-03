@@ -131,8 +131,10 @@ class Pipeline final : public IModel, public IImagesTextToText {
     explicit Pipeline(const FamilyContext& context)
         : config_(parse_config(context.reader)),
           tokenizer_(read_text(context.reader, "tokenizer.json"), config_.vocab, config_.eos) {
-        if (context.reader.info().task != IImagesTextToText::kTask || context.kv_cache_size_bytes)
-            throw std::invalid_argument("Unsupported Fuyu task or KV cache override");
+        if (context.kv_cache_size_bytes != 0)
+            throw std::invalid_argument("fuyu does not support --kv-cache-size");
+        if (context.reader.info().task != IImagesTextToText::kTask)
+            throw std::invalid_argument("Unsupported Fuyu task");
         const auto plan = context.reader.read_section("decoder.plan");
         engine_ = context.backend.create_module(plan.data(), plan.size(), {});
         if (!engine_ || !engine_->ok())

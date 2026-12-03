@@ -19,6 +19,7 @@ class Graph:
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
         self.config = self.builder.create_builder_config()
+        self.config.builder_optimization_level = 3
         self.config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
         self.config.clear_flag(trt.BuilderFlag.TF32)
         self.profile = self.builder.create_optimization_profile()
