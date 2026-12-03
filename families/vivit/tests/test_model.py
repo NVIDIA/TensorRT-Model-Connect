@@ -32,3 +32,12 @@ def test_missing_weight_and_invalid_tubelet():
         Graph(None, {}, {}).weight("vivit.embeddings.cls_token")
     with pytest.raises(ValueError, match="tubelets must divide"):
         validate_config(dict(model_type="vivit", num_frames=31))
+
+
+def test_rejects_nonkinetics_head_before_loading_weights(tmp_path):
+    from transformers import VivitConfig
+
+    VivitConfig(num_labels=2).save_pretrained(tmp_path)
+    request = BuildRequest(tmp_path, tmp_path / "test.bundle", "vivit", "video_classification", "fp32")
+    with pytest.raises(ValueError, match="400-class"):
+        build(request, None)

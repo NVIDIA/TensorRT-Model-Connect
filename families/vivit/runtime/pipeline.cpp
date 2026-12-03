@@ -14,6 +14,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> classifier, std::int32_t classes)
         throw std::invalid_argument("vivit requires a loaded 400-class classifier");
 }
 ClassificationResult Pipeline::classify(const VideoClassificationRequest& request) {
+    const std::lock_guard lock(execution_);
     if (request.frames.size() != 32)
         throw std::invalid_argument("vivit requires exactly 32 ordered RGB frames");
     // Preprocess every frame before execution, so malformed clips never partially run.

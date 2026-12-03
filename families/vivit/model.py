@@ -206,6 +206,8 @@ def build(request, writer):
     c = validate_config(json.loads((root / "config.json").read_text()))
     if c["num_frames"] != 32 or c["image_size"] != 224 or c["tubelet_size"] != [2, 16, 16]:
         raise ValueError("vivit supports 32 frames at 224x224 with 2x16x16 tubelets")
+    if len(c["id2label"]) != 400:
+        raise ValueError("vivit requires the 400-class Kinetics head")
     if (
         request.video_num_frames not in (None, 32)
         or request.image_height not in (None, 224)
@@ -224,6 +226,11 @@ def build(request, writer):
     ):
         raise ValueError("vivit requires the published bilinear resize, crop and offset rescaling")
     import torch
+    from packaging.version import Version
+
+    # GHSA-63cw-57p8-fm3p also affects the weights-only loader.
+    if Version(torch.__version__) < Version("2.10.0"):
+        raise RuntimeError("vivit legacy checkpoint loading requires torch>=2.10.0")
 
     raw = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True)
     weights = {k: v.detach().float().numpy() for k, v in raw.items()}
