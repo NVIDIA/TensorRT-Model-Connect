@@ -99,6 +99,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
+        {"layout", {CommandKind::kLayout, {"--image"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -918,6 +919,27 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"image_width", result.image_width}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kLayout: {
+        const io::LoadedImage image = read_image(require_option(command, "--image"));
+        const auto result = require_interface<IDocumentLayout>(task).analyze_layout(
+            image.pixels.data(), image.height, image.width);
+        nlohmann::json regions = nlohmann::json::array();
+        for (const auto& region : result.regions) {
+            const auto& box = region.box;
+            require_finite({box.x_min, box.y_min, box.x_max, box.y_max, box.score},
+                           "layout region");
+            for (const auto& vertex : region.polygon)
+                require_finite({vertex[0], vertex[1]}, "layout polygon");
+            regions.push_back({{"box", {box.x_min, box.y_min, box.x_max, box.y_max}},
+                               {"score", box.score},
+                               {"class_id", box.class_id},
+                               {"polygon", region.polygon}});
+        }
+        write_json(output, {{"regions", regions},
+                            {"image_height", result.image_height},
+                            {"image_width", result.image_width}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kExtractFeatures: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IImageFeatureExtractor>(task).extract_image_features(
@@ -1143,47 +1165,67 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         auto& codec = require_interface<IAudioCodec>(task);
         const auto audio = io::read_wav_interleaved(require_option(command, "--input"));
         const auto tokens = codec.encode({{audio.samples.data(), audio.samples.size()},
-            audio.sample_rate, audio.channels, int_option(command, "--num-codebooks", 0, 0)});
-        nlohmann::json encoded{{"codes", tokens.codes}, {"codebooks", tokens.codebooks},
-            {"frames", tokens.frames}, {"audio_frames", tokens.audio_frames},
-            {"sample_rate", tokens.sample_rate}, {"channels", tokens.channels}, {"codec_id", tokens.codec_id}};
+                                          audio.sample_rate,
+                                          audio.channels,
+                                          int_option(command, "--num-codebooks", 0, 0)});
+        nlohmann::json encoded{{"codes", tokens.codes},
+                               {"codebooks", tokens.codebooks},
+                               {"frames", tokens.frames},
+                               {"audio_frames", tokens.audio_frames},
+                               {"sample_rate", tokens.sample_rate},
+                               {"channels", tokens.channels},
+                               {"codec_id", tokens.codec_id}};
         const auto path = require_option(command, "--output");
         std::ofstream file(path);
-        if (!file) throw std::runtime_error("unable to open codec output: " + path);
+        if (!file)
+            throw std::runtime_error("unable to open codec output: " + path);
         file << encoded.dump() << '\n';
         file.close();
-        if (!file) throw std::runtime_error("unable to write codec output: " + path);
-        write_json(output, {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
+        if (!file)
+            throw std::runtime_error("unable to write codec output: " + path);
+        write_json(output,
+                   {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDecodeAudio: {
         auto& codec = require_interface<IAudioCodec>(task);
         std::ifstream file(require_option(command, "--input"));
-        if (!file) throw std::runtime_error("unable to open codec input");
+        if (!file)
+            throw std::runtime_error("unable to open codec input");
         const auto json = nlohmann::json::parse(file);
         auto integer = [](const nlohmann::json& value) -> std::int64_t {
-            if (!value.is_number_integer() || (value.is_number_unsigned() &&
-                value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+            if (!value.is_number_integer() ||
+                (value.is_number_unsigned() &&
+                 value.get<std::uint64_t>() >
+                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
                 throw std::invalid_argument("codec metadata requires signed-range integers");
             return value.get<std::int64_t>();
         };
         auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
             const auto number = integer(value);
-            if (number < std::numeric_limits<std::int32_t>::min() || number > std::numeric_limits<std::int32_t>::max())
+            if (number < std::numeric_limits<std::int32_t>::min() ||
+                number > std::numeric_limits<std::int32_t>::max())
                 throw std::invalid_argument("codec integer exceeds int32 range");
             return static_cast<std::int32_t>(number);
         };
         AudioCodecTokens tokens;
-        tokens.codebooks = integer32(json.at("codebooks")); tokens.frames = integer(json.at("frames"));
-        tokens.audio_frames = integer(json.at("audio_frames")); tokens.sample_rate = integer32(json.at("sample_rate"));
-        tokens.channels = integer32(json.at("channels")); tokens.codec_id = json.at("codec_id").get<std::string>();
-        if (!json.at("codes").is_array()) throw std::invalid_argument("codec codes must be an integer array");
-        for (const auto& code : json.at("codes")) tokens.codes.push_back(integer32(code));
+        tokens.codebooks = integer32(json.at("codebooks"));
+        tokens.frames = integer(json.at("frames"));
+        tokens.audio_frames = integer(json.at("audio_frames"));
+        tokens.sample_rate = integer32(json.at("sample_rate"));
+        tokens.channels = integer32(json.at("channels"));
+        tokens.codec_id = json.at("codec_id").get<std::string>();
+        if (!json.at("codes").is_array())
+            throw std::invalid_argument("codec codes must be an integer array");
+        for (const auto& code : json.at("codes"))
+            tokens.codes.push_back(integer32(code));
         const auto audio = codec.decode(tokens);
         const auto path = require_option(command, "--output");
         io::write_wav(audio, path);
-        write_json(output, {{"output", path}, {"sample_rate", audio.sample_rate},
-                            {"channels", audio.num_channels}, {"num_samples", audio.num_samples}});
+        write_json(output, {{"output", path},
+                            {"sample_rate", audio.sample_rate},
+                            {"channels", audio.num_channels},
+                            {"num_samples", audio.num_samples}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kGenerateAudio: {
@@ -1663,7 +1705,7 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, detect, extract-features,\n"
+              "  run, encode, embed, rerank, classify, detect, layout, extract-features,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
