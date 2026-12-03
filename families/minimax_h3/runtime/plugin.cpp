@@ -250,7 +250,8 @@ MiniMaxH3ModuleLoader make_loader(IBackend& backend, const BundleReader& source,
             if (bindings.empty() || bundle.info().backend == "trt")
                 module = backend.create_module(plan.data(), plan.size(), options);
             else
-                module = backend.create_module_prebound(plan.data(), plan.size(), options, bindings);
+                module =
+                    backend.create_module_prebound(plan.data(), plan.size(), options, bindings);
         }
         if (!module || !module->ok())
             throw std::runtime_error("MiniMax-H3 failed to load plan: " + name);
