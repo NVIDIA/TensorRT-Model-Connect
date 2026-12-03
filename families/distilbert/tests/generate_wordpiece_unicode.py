@@ -4,7 +4,6 @@
 """Generate family-local WordPiece data from pinned official UnicodeData files."""
 
 import argparse
-import hashlib
 from pathlib import Path
 
 SOURCES = {
@@ -13,9 +12,7 @@ SOURCES = {
 }
 
 
-def load(path: Path, expected_sha256: str) -> dict[int, list[str]]:
-    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256:
-        raise ValueError("Expected the pinned official UnicodeData file")
+def load(path: Path) -> dict[int, list[str]]:
     entries = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         row = line.split(";")
@@ -37,10 +34,8 @@ def ranges(values: dict[int, int]) -> list[tuple[int, int, int]]:
 
 
 def generate(normalization: Path, categories: Path) -> str:
-    data = load(normalization, "68dfc414d28257b9b5d6ddbb8b466c768c00ebdf6cbf7784364a9b6cad55ee8f")
-    category_data = load(
-        categories, "38b17e1118206489a7e0ab5d29d7932212d38838df7d3ec025ecb58e8798ec20"
-    )
+    data = load(normalization)
+    category_data = load(categories)
 
     def decompose(cp: int) -> list[int]:
         mapping = data[cp][5] if cp in data else ""

@@ -33,7 +33,8 @@ int main() {
             {"i", 14},
             {u8"ΐ", 15},
             {u8"tiếng", 16},
-            {"I", 17}}}}},
+            {"I", 17},
+            {u8"a\U0001e944\U0001e94a", 18}}}}},
         {"normalizer",
          {{"type", "BertNormalizer"},
           {"lowercase", true},
@@ -73,6 +74,7 @@ int main() {
         for (int i = 0; i < 4000; ++i)
             marks += u8"\u0315\u0321";
         check("a" + marks + u8"\U0001e944\U0001e94a", {13}, framed);
+        check(u8"a\U0001e944\u034f\U0001e94a", {18}, framed);
         config["normalizer"]["lowercase"] = false;
         check(u8"İ", {17}, framed);
         config["normalizer"]["strip_accents"] = false;
