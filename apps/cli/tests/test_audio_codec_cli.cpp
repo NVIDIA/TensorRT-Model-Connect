@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
                 (void)trtmc::cli::dispatch(full, codec, response);
             } catch (const std::runtime_error& error) {
                 write_failed =
-                    std::string_view(error.what()).starts_with("unable to write codec output:");
+                    std::string_view(error.what()).find("unable to write codec output:") == 0;
             }
             check(write_failed && response.str().empty(), "codec accepted a failed buffered write");
         }
