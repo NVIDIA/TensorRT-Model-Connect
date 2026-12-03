@@ -88,6 +88,8 @@ def _reference(model_dir, prompts, max_new_tokens):
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    prompts = [*case["prompts"], case["prompts"][0]]
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": prompts[0], "prompts": prompts})
     assert case["reference_precision"] == "fp32"
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "pegasus"
@@ -102,14 +104,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(command, check=True, timeout=1800)
     consumer = native_build / "pegasus_e2e"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
-    record_evidence("reference", expected)
+    record_evidence("reference", {"text": expected[0]["text"], "requests": expected})
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
@@ -123,12 +123,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
         record_evidence("commands", {"argv": command})
         actual = json.loads(result.stdout.strip().splitlines()[-1])
-    record_evidence("native", actual)
+    record_evidence("native", {"text": actual[0]["text"] if actual else "", "requests": actual})
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
         for native, reference in zip(actual, expected):
             assert reference["token_ids"] and reference["text"].strip()
-            assert native == reference
+            assert native.keys() == reference.keys()
+            assert native["source_ids"] == reference["source_ids"]
+            assert native["token_ids"] == reference["token_ids"]
+            assert native["text"] == reference["text"]
         assert actual[0] == actual[2]
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
