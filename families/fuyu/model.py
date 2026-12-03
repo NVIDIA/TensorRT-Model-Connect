@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build a Fuyu bundle from the original BF16 checkpoint."""
+
+from pathlib import Path
+
+from .config import FuyuConfig, processor_shape, read_json
+
+
+def build(request, writer):
+    if request.task != "images_text_to_text" or request.backend != "trt":
+        raise ValueError("Fuyu requires the TensorRT images_text_to_text Task")
+    if request.precision.lower() != "bf16" or request.quantization not in (None, "none"):
+        raise ValueError("Fuyu supports unquantized BF16")
+    for field, default in (
+        ("max_batch_size", 1),
+        ("tensor_parallel_size", 1),
+        ("context_parallel_size", 1),
+        ("dynamic_kv_cache", False),
+        ("image_width", None),
+        ("image_height", None),
+        ("video_num_frames", None),
+        ("fp32_layers", ()),
+        ("graph_transform", None),
+        ("mtp_seq_len", None),
+    ):
+        if getattr(request, field) != default:
+            raise ValueError(f"Fuyu does not support a non-default {field}")
+
+    from .checkpoint import FuyuWeights
+    from .graph import PREFILL_ROWS, build_engine
+    from .tokenizer import tokenizer_asset
+
+    root = Path(request.model_dir)
+    config = FuyuConfig.from_json(read_json(root / "config.json"))
+    height, width = processor_shape(read_json(root / "preprocessor_config.json"), config.patch_size)
+    capacity = request.max_sequence_length
+    if capacity is None:
+        capacity = min(4096, config.capacity)
+    if type(capacity) is not int or not 4 <= capacity <= config.capacity:
+        raise ValueError("Fuyu sequence capacity must be between 4 and the model context")
+    if (root / "generation_config.json").exists():
+        generation = read_json(root / "generation_config.json")
+        if generation.get("eos_token_id", config.eos) != config.eos:
+            raise ValueError("Fuyu generation EOS differs from the model configuration")
+
+    vocab, newline, answer = tokenizer_asset(root / "tokenizer.json", config)
+    weights = FuyuWeights(root, config)
+    writer.set_header(family="fuyu", task=request.task, backend=request.backend)
+    writer.add_json("tokenizer.json", vocab)
+    writer.add_json("runtime.json", {
+        "format": 1,
+        "capacity": capacity,
+        "prefill_rows": min(capacity, PREFILL_ROWS),
+        "heads": config.heads,
+        "head_dim": config.head_dim,
+        "layers": config.layers,
+        "rotary": config.rotary_width,
+        "theta": config.theta,
+        "vocab": config.vocab,
+        "bos": config.bos,
+        "eos": config.eos,
+        "image": config.image_id,
+        "newline": newline,
+        "answer": answer,
+        "patch_size": config.patch_size,
+        "target_height": height,
+        "target_width": width,
+    })
+    writer.add_bytes("decoder.plan", memoryview(build_engine(config, weights, capacity, verbose=request.verbose)))

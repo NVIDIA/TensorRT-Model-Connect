@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+
+import pytest
+
+from families.fuyu.config import FuyuConfig, read_json
+
+
+def checkpoint_config():
+    return {
+        "architectures": ["FuyuForCausalLM"],
+        "model_type": "fuyu",
+        "text_config": {"model_type": "persimmon"},
+        "torch_dtype": "bfloat16",
+        "hidden_size": 4096,
+        "rope_theta": 25000.0,
+        "rope_scaling": None,
+        "eos_token_id": 71013,
+    }
+
+
+def test_original_layout_uses_persimmon_defaults():
+    config = FuyuConfig.from_json(checkpoint_config())
+    assert config.width == 4096
+    assert config.heads == 64
+    assert config.rotary_width == 32
+    assert config.layers == 36
+    assert config.capacity == 16384
+    assert config.patch_values == 2700
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("num_attention_heads", 63),
+        ("num_hidden_layers", True),
+        ("hidden_size", 4096.0),
+        ("layer_norm_eps", float("nan")),
+        ("layer_norm_eps", 1e-100),
+        ("rope_theta", 0),
+        ("qk_layernorm", False),
+        ("rope_scaling", {"type": "linear", "factor": 2}),
+        ("hidden_act", "relu"),
+        ("tie_word_embeddings", True),
+        ("num_channels", 1),
+        ("text_config", None),
+        ("text_config", {"model_type": "persimmon", "hidden_size": 2048}),
+    ],
+)
+def test_rejects_unsupported_or_inconsistent_checkpoint_fields(field, value):
+    with pytest.raises(ValueError):
+        FuyuConfig.from_json(dict(checkpoint_config(), **{field: value}))
+
+
+def test_json_rejects_duplicate_fields(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"model_type": "fuyu", "model_type": "persimmon"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        read_json(path)
+    path.write_text(json.dumps(checkpoint_config()), encoding="utf-8")
+    assert read_json(path)["model_type"] == "fuyu"

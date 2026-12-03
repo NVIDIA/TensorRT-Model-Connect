@@ -1,0 +1,4 @@
+# Match the reference processor and its separable resize.
+transformers==5.2.0
+tokenizers==0.22.2
+Pillow==13.0.0
