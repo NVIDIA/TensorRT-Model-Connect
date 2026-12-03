@@ -96,6 +96,22 @@ struct StereoImagesToDisparityRequest {
     ImageView left;
     ImageView right;
 };
+struct ImagesToKeypointMatchesRequest {
+    ImageView first;
+    ImageView second;
+};
+struct KeypointMatch {
+    PixelPoint first;
+    PixelPoint second;
+    std::uint64_t first_index{0};
+    std::uint64_t second_index{0};
+    float score{0};
+};
+struct KeypointMatchesResult {
+    std::vector<KeypointMatch> matches;
+    std::uint64_t first_keypoint_count{0};
+    std::uint64_t second_keypoint_count{0};
+};
 struct ImageToMetricGeometryRequest {
     ImageView image;
 };
@@ -264,6 +280,8 @@ TRTMC_PERCEPTION_INTERFACE(ImageTextToInstanceMasks, "image_text_to_instance_mas
 TRTMC_PERCEPTION_INTERFACE(ImageBoxExemplarsToInstanceMasks,
                            "image_box_exemplars_to_instance_masks", MasksResult)
 TRTMC_PERCEPTION_INTERFACE(StereoImagesToDisparity, "stereo_images_to_disparity", DisparityResult)
+TRTMC_PERCEPTION_INTERFACE(ImagesToKeypointMatches, "images_to_keypoint_matches",
+                           KeypointMatchesResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToMetricGeometry, "image_to_metric_geometry", MetricGeometryResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToBoxes, "image_to_boxes", DetectedBoxesResult)
 TRTMC_PERCEPTION_INTERFACE(ImageTextToBoxes, "image_text_to_boxes", GroundedBoxesResult)

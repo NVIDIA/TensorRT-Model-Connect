@@ -167,6 +167,7 @@ const TASKS = {
   image_text_to_instance_masks: ['Image and text to instance masks', 'Computer Vision', 'mask-generation', 'segment-prompted'],
   image_box_exemplars_to_instance_masks: ['Image and box exemplars to instance masks', 'Computer Vision', 'mask-generation', null],
   stereo_images_to_disparity: ['Stereo images to disparity', 'Computer Vision', 'depth-estimation', 'disparity'],
+  images_to_keypoint_matches: ['Image pair keypoint matching', 'Computer Vision', null, null],
   image_to_metric_geometry: ['Metric image geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   image_to_boxes: ['Image object detection', 'Computer Vision', 'object-detection', 'detect'],
   molecular_document_to_structure: ['Molecular document to structure', 'Molecular Modeling', null, 'predict-structure'],

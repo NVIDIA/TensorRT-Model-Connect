@@ -316,6 +316,27 @@ void masks_and_geometry(const trtmc::Model& model, const trtmc::ImageInput& imag
     check(disparity.view().disparity.rows == 2 && disparity.view().disparity.columns == 3 &&
               disparity.view().disparity.data[0] == 0.5F,
           "stereo left/right order and original pixel grid are preserved");
+    auto matching = model.task<trtmc::ImagesToKeypointMatches>();
+    float first_match_pixels[18] = {0.5F};
+    const float second_match_pixels[60] = {0.25F};
+    const trtmc::ImagesToKeypointMatchesRequest pair{
+        trtmc::ImageInput({first_match_pixels}, 2, 3),
+        trtmc::ImageInput({second_match_pixels}, 4, 5)};
+    auto matching_result = matching.run(pair);
+    const auto matches = matching_result.view();
+    check(matches.count == 1 && matches.first_keypoint_count == 2 &&
+              matches.second_keypoint_count == 3 && matches.matches[0].first_index == 1 &&
+              matches.matches[0].second_index == 2 && matches.matches[0].first.x == 1.5F &&
+              matches.matches[0].second.y == 3.0F && matches.matches[0].score == 0.75F,
+          "ordered images of different sizes return original-pixel correspondences");
+    first_match_pixels[0] = 0.0F;
+    check(matching.run(pair).view().count == 0, "an image pair may produce zero matches");
+    first_match_pixels[0] = 1.0F;
+    rejects([&] { matching.run(pair); }, TRTMC_INTERNAL_ERROR,
+            "out-of-bounds keypoint index from the family is rejected");
+    first_match_pixels[0] = 0.75F;
+    rejects([&] { matching.run(pair); }, TRTMC_INTERNAL_ERROR,
+            "nonfinite match score from the family is rejected");
     auto geometry = model.task<trtmc::ImageToMetricGeometry>().run({image}, {{"fov_x", 42.0}});
     const auto g = geometry.view();
     check(g.point_value_count == 18 && g.pixel_count == 6 && !g.valid[0] &&
@@ -513,8 +534,8 @@ int main(int argc, char** argv) {
             },
             TRTMC_INTERNAL_ERROR,
             "nonempty point masks cannot omit their required learned quality");
-        check(model.tasks().size() == 13,
-              "all thirteen perception contracts are explicitly advertised by fixture");
+        check(model.tasks().size() == 14 && model.supports<trtmc::ImagesToKeypointMatches>(),
+              "all fourteen perception contracts are explicitly advertised by fixture");
         masks_and_geometry(model, image);
         required_mask_outputs(root, options, image);
         pose(model);

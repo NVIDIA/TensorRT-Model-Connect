@@ -199,6 +199,24 @@ struct DisparityStorage final : ResultStorage {
     internal::DisparityResult value;
     trtmc_disparity_view_v1 view;
 };
+struct KeypointMatchesStorage final : ResultStorage {
+    explicit KeypointMatchesStorage(internal::KeypointMatchesResult result) {
+        matches.reserve(result.matches.size());
+        for (const auto& match : result.matches) {
+            valid_output(match.first_index < result.first_keypoint_count &&
+                             match.second_index < result.second_keypoint_count,
+                         "invalid index in keypoint match");
+            valid_output(std::isfinite(match.score) && match.score >= 0 && match.score <= 1,
+                         "invalid confidence in keypoint match");
+            matches.push_back({point_view(match.first), point_view(match.second), match.first_index,
+                               match.second_index, match.score});
+        }
+        view = {matches.data(), matches.size(), result.first_keypoint_count,
+                result.second_keypoint_count};
+    }
+    std::vector<trtmc_keypoint_match_v1> matches;
+    trtmc_keypoint_matches_view_v1 view{};
+};
 struct GeometryStorage final : ResultStorage {
     explicit GeometryStorage(internal::MetricGeometryResult result) : value(std::move(result)) {
         const auto area = output_area(value.height, value.width);
@@ -565,6 +583,21 @@ TRTMC_PERCEPTION_RUN(stereo, IStereoImagesToDisparity, DisparityStorage,
                                  "rectified stereo image dimensions must match");
                          return family.run({left, right}, options);
                      })
+bool point_in_image(const internal::PixelPoint& value, const internal::ImageView& image) {
+    return value.x >= 0 && value.y >= 0 && static_cast<double>(value.x) < image.width &&
+           static_cast<double>(value.y) < image.height;
+}
+TRTMC_PERCEPTION_RUN(keypoint_matches, IImagesToKeypointMatches, KeypointMatchesStorage,
+                     trtmc_image_pair_request_v1, {
+                         const auto first = image_input(in.first);
+                         const auto second = image_input(in.second);
+                         auto result = family.run({first, second}, options);
+                         for (const auto& match : result.matches)
+                             valid_output(point_in_image(match.first, first) &&
+                                              point_in_image(match.second, second),
+                                          "invalid original-image coordinate in keypoint match");
+                         return result;
+                     })
 TRTMC_PERCEPTION_RUN(geometry, IImageToMetricGeometry, GeometryStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
@@ -649,6 +682,8 @@ TRTMC_PERCEPTION_TABLE(matting_api, trtmc_image_trimap_to_alpha_api_v1, matting,
                        trtmc_alpha_matte_view_v1)
 TRTMC_PERCEPTION_TABLE(stereo_api, trtmc_stereo_images_to_disparity_api_v1, stereo,
                        DisparityStorage, trtmc_disparity_view_v1)
+TRTMC_PERCEPTION_TABLE(keypoint_matches_api, trtmc_images_to_keypoint_matches_api_v1,
+                       keypoint_matches, KeypointMatchesStorage, trtmc_keypoint_matches_view_v1)
 TRTMC_PERCEPTION_TABLE(geometry_api, trtmc_image_to_metric_geometry_api_v1, geometry,
                        GeometryStorage, trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_TABLE(detected_boxes_api, trtmc_image_to_boxes_api_v1, detect_boxes,
@@ -743,6 +778,7 @@ Span<const TaskBinding> perception_task_bindings() noexcept {
                                            B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
                                            B(IImageTrimapToAlpha, matting_api),
                                            B(IStereoImagesToDisparity, stereo_api),
+                                           B(IImagesToKeypointMatches, keypoint_matches_api),
                                            B(IImageToMetricGeometry, geometry_api),
                                            B(IImageToBoxes, detected_boxes_api),
                                            B(IImageTextToBoxes, boxes_api),
