@@ -120,6 +120,10 @@ distributed under the same terms.
 The following images were created for TensorRT Model Connect testing and are
 distributed under the Apache License 2.0 with the rest of the project:
 
+- `families/beit/tests/data/invoice.png` — fictional invoice drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
