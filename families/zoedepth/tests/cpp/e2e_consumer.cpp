@@ -18,6 +18,8 @@ int main(int argc, char** argv) {
                 "usage: zoedepth_e2e BUNDLE RUNTIME_ROOT INPUTS_JSON OUTPUT_DIRECTORY");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
+        if (!requests.is_array() || requests.empty())
+            throw std::invalid_argument("zoedepth requires a nonempty fixture list");
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IMonocularDepth*>(model.get());
         if (!task)

@@ -14,6 +14,11 @@ namespace trtmc::zoedepth {
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> model) : model_(std::move(model)) {
     if (!model_ || !model_->ok())
         throw std::invalid_argument("zoedepth invalid engine");
+    const auto inputs = model_->input_info();
+    if (inputs.size() != 1 || inputs[0].name != "pixel_values" ||
+        inputs[0].dtype != DType::kFloat32 ||
+        inputs[0].shape != std::vector<std::int64_t>{1, 3, 384, 512})
+        throw std::invalid_argument("zoedepth requires FP32 pixel_values with shape 1x3x384x512");
 }
 MonocularDepthResult Pipeline::estimate_depth(const float* pixels, int height, int width) {
     const std::lock_guard lock(execution_);

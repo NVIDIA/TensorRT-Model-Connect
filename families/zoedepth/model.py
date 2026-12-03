@@ -89,13 +89,13 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, *, bias=True):
         weight = self.weight(name + ".weight")
         w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        if name + ".bias" in self.w:
+        if bias:
             y = self.add(
                 y,
                 self.constant(
@@ -147,7 +147,7 @@ class Graph:
         length, hidden = int(x.shape[1]), int(x.shape[2])
         q, k, v = [
             self.reshape(
-                self.linear(x, prefix + "." + kind),
+                self.linear(x, prefix + "." + kind, bias=not (beit and kind == "key")),
                 (1, length, heads, hidden // heads),
                 (0, 2, 1, 3),
             )
@@ -406,8 +406,17 @@ def validate(config, processor):
         raise ValueError("unsupported ZoeDepth BEiT embedding or feature topology")
     if c.get("hidden_act", "gelu") != "gelu":
         raise ValueError("zoedepth requires GELU in the BEiT backbone")
-    if c.get("layer_scale_init_value", 0.1) <= 0 or len(c.get("out_indices", [])) != 4:
-        raise ValueError("zoedepth requires four scaled BEiT feature taps")
+    taps = c.get("out_indices", [])
+    if (
+        c.get("layer_scale_init_value", 0.1) <= 0
+        or len(taps) != 4
+        or any(type(i) is not int or not 1 <= i <= c["num_hidden_layers"] for i in taps)
+        or any(first >= second for first, second in zip(taps, taps[1:]))
+        or c.get("out_features", [f"stage{i}" for i in taps]) != [f"stage{i}" for i in taps]
+    ):
+        raise ValueError("zoedepth requires four ordered BEiT encoder-layer feature taps")
+    if config.get("head_in_index", -1) not in (-1, len(taps) - 1):
+        raise ValueError("zoedepth relative head requires the final fusion feature")
     if (
         config.get("readout_type") != "project"
         or config.get("bin_centers_type") != "softplus"

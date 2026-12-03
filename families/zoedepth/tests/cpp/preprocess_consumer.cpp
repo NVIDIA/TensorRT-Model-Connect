@@ -16,7 +16,10 @@ int main(int argc, char** argv) {
         const int h = std::stoi(argv[3]), w = std::stoi(argv[4]);
         if (h < 2 || w < 2 || h > 8192 || w > 8192)
             throw std::invalid_argument("invalid image geometry");
-        const bool pre = std::string(argv[1]) == "pre";
+        const std::string mode(argv[1]);
+        if (mode != "pre" && mode != "post")
+            throw std::invalid_argument("zoedepth preprocess mode must be pre or post");
+        const bool pre = mode == "pre";
         const std::size_t count = pre ? static_cast<std::size_t>(h) * w * 3 : 384 * 512;
         std::vector<float> source(count);
         std::ifstream input(argv[2], std::ios::binary);

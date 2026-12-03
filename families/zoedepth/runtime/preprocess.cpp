@@ -21,6 +21,15 @@ Geometry geometry(int height, int width) {
     return {height, width, static_cast<int>(std::sqrt(height / 2.0) * 3),
             static_cast<int>(std::sqrt(width / 2.0) * 3)};
 }
+// Round the exact rational target size to the nearest multiple of 32, ties to even.
+int round_profile_size(int numerator, int denominator) {
+    const int divisor = denominator * 32;
+    const int whole = numerator / divisor;
+    const int twice_remainder = 2 * (numerator % divisor);
+    const bool round_up =
+        twice_remainder > divisor || (twice_remainder == divisor && whole % 2 != 0);
+    return 32 * (whole + round_up);
+}
 int reflect(int index, int length) {
     const int period = 2 * (length - 1);
     index %= period;
@@ -48,13 +57,10 @@ std::vector<float> preprocess(const float* pixels, int height, int width) {
         if (!std::isfinite(pixels[i]) || pixels[i] < 0 || pixels[i] > 1)
             throw std::invalid_argument("zoedepth expects finite RGB pixels in [0,1]");
     const int padded_h = height + 2 * shape.pad_h, padded_w = width + 2 * shape.pad_w;
-    double scale_h = 384.0 / padded_h, scale_w = 512.0 / padded_w;
-    if (std::abs(1 - scale_w) < std::abs(1 - scale_h))
-        scale_h = scale_w;
-    else
-        scale_w = scale_h;
-    const int output_h = static_cast<int>(std::nearbyint(scale_h * padded_h / 32)) * 32;
-    const int output_w = static_cast<int>(std::nearbyint(scale_w * padded_w / 32)) * 32;
+    const bool use_width_scale =
+        std::abs(padded_w - 512) * padded_h < std::abs(padded_h - 384) * padded_w;
+    const int output_h = use_width_scale ? round_profile_size(512 * padded_h, padded_w) : 384;
+    const int output_w = use_width_scale ? 512 : round_profile_size(384 * padded_w, padded_h);
     if (output_h != 384 || output_w != 512)
         throw std::invalid_argument(
             "zoedepth image maps outside the 384x512 processed-image profile");

@@ -84,7 +84,9 @@ def check_stages(tmp_path):
         votes = expected.domain_logits.softmax(dim=-1)
         assert votes.argmax(-1).item() == branch
         if bias[0] == 0.0:
-            torch.testing.assert_close(expected.domain_logits, torch.tensor([bias]), atol=0, rtol=0)
+            exact_logits = torch.tensor([bias])
+            torch.testing.assert_close(expected.domain_logits, exact_logits, atol=0, rtol=0)
+            torch.testing.assert_close(actual["domain_logits"], exact_logits, atol=0, rtol=0)
             torch.testing.assert_close(votes, torch.full_like(votes, 0.5), atol=0, rtol=0)
         selected = "metric_" + ("nyu" if branch == 0 else "kitti")
         torch.testing.assert_close(actual["predicted_depth"], actual[selected], atol=0, rtol=0)
