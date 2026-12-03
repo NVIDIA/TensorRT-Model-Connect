@@ -61,8 +61,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "pvt_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
     assert (runtime / "libtrtmc_model_pvt.so").is_file()
-    consumer = runtime / "pvt_e2e"
+    consumer = native_build / "pvt_e2e"
     assert consumer.is_file()
     generator = np.random.default_rng(case["fixture_seed"])
     images = [generator.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
