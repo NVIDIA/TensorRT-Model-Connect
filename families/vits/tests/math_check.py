@@ -132,3 +132,10 @@ def check_vits_stages(tmp_path):
                 )
                 torch.testing.assert_close(actual[name], reference, rtol=5e-5, atol=5e-5)
     print("VITS conditioning and dynamic synthesis boundaries passed at 5e-5", flush=True)
+
+
+if __name__ == "__main__":
+    import sys
+    from pathlib import Path
+
+    check_vits_stages(Path(sys.argv[1]))

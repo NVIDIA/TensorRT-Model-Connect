@@ -19,10 +19,28 @@ def test_rejects_mismatched_flow_and_speaker_geometry():
 
 
 def test_rejects_unavailable_text_normalization(tmp_path):
-    (tmp_path / "tokenizer_config.json").write_text(
-        json.dumps({"language": "eng", "is_uroman": True})
-    )
+    config = {
+        "language": "eng",
+        "is_uroman": False,
+        "phonemize": False,
+        "add_blank": True,
+        "normalize": True,
+        "pad_token": "k",
+    }
+    vocab = {"k": 0, " ": 1, **{f"piece{i}": i for i in range(2, 38)}}
+    (tmp_path / "vocab.json").write_text(json.dumps(vocab))
+    path = tmp_path / "tokenizer_config.json"
+    path.write_text(json.dumps(config))
+    assert tokenizer_vocabulary(tmp_path) == vocab
+
+    path.write_text(json.dumps({**config, "is_uroman": True}))
     with pytest.raises(ValueError, match="character normalization"):
+        tokenizer_vocabulary(tmp_path)
+
+    path.write_text(json.dumps(config))
+    vocab["@"] = vocab.pop(" ")
+    (tmp_path / "vocab.json").write_text(json.dumps(vocab))
+    with pytest.raises(ValueError, match="invalid English MMS vocabulary"):
         tokenizer_vocabulary(tmp_path)
 
 

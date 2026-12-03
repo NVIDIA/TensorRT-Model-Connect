@@ -581,7 +581,12 @@ def tokenizer_vocabulary(root):
     if any(tokenizer.get(name) != value for name, value in expected.items()):
         raise ValueError("vits requires the published English MMS character normalization")
     vocab = json.loads((root / "vocab.json").read_text())
-    if len(vocab) != 38 or set(vocab.values()) != set(range(38)) or vocab.get("k") != 0:
+    if (
+        len(vocab) != 38
+        or set(vocab.values()) != set(range(38))
+        or vocab.get("k") != 0
+        or " " not in vocab
+    ):
         raise ValueError("vits invalid English MMS vocabulary")
     return vocab
 
@@ -614,6 +619,8 @@ def build(request, writer):
         raise ValueError("vits token capacity must be between 3 and 512")
     vocab = tokenizer_vocabulary(root)
     weights = load_weights(root)
+    if max(vocab.values()) >= weights["text_encoder.embed_tokens.weight"].shape[0]:
+        raise ValueError("vits tokenizer ID exceeds the checkpoint embedding table")
     writer.set_header(family="vits", task=request.task, backend=request.backend)
     for mode in ("conditioning", "synthesis"):
         writer.add_bytes(

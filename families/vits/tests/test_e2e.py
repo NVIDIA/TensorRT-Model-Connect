@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -158,11 +159,13 @@ def _reference(root, requests):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    from families.vits.tests.math_check import check_vits_stages
-
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    check_vits_stages(tmp_path)
+    subprocess.run(
+        [sys.executable, "-m", "families.vits.tests.math_check", str(tmp_path)],
+        check=True,
+        timeout=300,
+    )
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "vits"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
