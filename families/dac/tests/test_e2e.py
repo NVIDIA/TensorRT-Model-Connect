@@ -161,6 +161,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "dac_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_dac.so").is_file()
     audio = fixtures(case)
@@ -197,7 +203,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "dac_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "dac_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -222,7 +228,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     write_pcm16(wav, audio[0], case["sample_rate"])
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            binary,
             "encode-audio",
             str(bundle),
             "--runtime-root",
@@ -237,7 +243,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert payload["codes"] == expected[0]["codes"] and payload["audio_frames"] == len(audio[0])
         record_evidence("commands", {"argv": command})
         command = [
-            str(runtime / "trtmc"),
+            binary,
             "decode-audio",
             str(bundle),
             "--runtime-root",
