@@ -1,0 +1,19 @@
+{
+  "name": "wav2vec2-base-960h-fp8",
+  "hf_id": "facebook/wav2vec2-base-960h",
+  "hf_revision": "22aad52d435eb6dbaf354bdad9b0da84ce7d6156",
+  "bundle": "wav2vec2-base-960h-fp8.bundle",
+  "family": "wav2vec2",
+  "task": "speech_transcription",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "wav2vec2-base-960h-fp8",
+      "premerge": true,
+      "test_input_audio": "data/speech_16k_mono.wav",
+      "max_word_error_rate": 0.25
+    }
+  ],
+  "tensor_parallel_size": 1
+}
