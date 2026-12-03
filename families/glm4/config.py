@@ -44,8 +44,8 @@ def _positive_int(raw: dict, name: str) -> int:
 
 
 def _positive_number(value: object, name: str) -> float:
-    if type(value) not in (int, float) or not 0 < value <= 3.4028235e38:
-        raise ValueError(f"GLM4 {name} must be finite and positive in FP32")
+    if type(value) not in (int, float) or not float.fromhex("0x1p-126") <= value <= 3.4028235e38:
+        raise ValueError(f"GLM4 {name} must be finite, positive and normal in FP32")
     return float(value)
 
 
@@ -57,8 +57,10 @@ def load_config(model_dir: Path) -> Glm4Config:
         or raw.get("architectures") != ["Glm4ForCausalLM"]
     ):
         raise ValueError("GLM4 requires a Glm4ForCausalLM checkpoint")
-    if raw.get("hidden_act", "silu") != "silu" or any(
-        raw.get(name, False) is not False for name in ("attention_bias", "tie_word_embeddings")
+    if (
+        raw.get("hidden_act", "silu") != "silu"
+        or raw.get("attention_bias", True) is not False
+        or raw.get("tie_word_embeddings", False) is not False
     ):
         raise ValueError("GLM4 requires SiLU with bias-free attention and untied embeddings")
 
@@ -95,9 +97,11 @@ def load_config(model_dir: Path) -> Glm4Config:
     if (
         not isinstance(eos, list)
         or not eos
+        or len(eos) > vocab
         or any(type(token) is not int or not 0 <= token < vocab for token in eos)
+        or len(set(eos)) != len(eos)
     ):
-        raise ValueError("GLM4 eos_token_id must identify vocabulary entries")
+        raise ValueError("GLM4 eos_token_id must identify distinct vocabulary entries")
 
     return Glm4Config(
         vocab_size=vocab,
@@ -108,7 +112,7 @@ def load_config(model_dir: Path) -> Glm4Config:
         num_key_value_heads=kv_heads,
         head_dim=head_dim,
         max_position_embeddings=_positive_int(raw, "max_position_embeddings"),
-        rms_norm_eps=_positive_number(raw.get("rms_norm_eps", 1e-5), "rms_norm_eps"),
+        rms_norm_eps=_positive_number(raw.get("rms_norm_eps", 1.5625e-7), "rms_norm_eps"),
         rope_theta=theta,
         rotary_dim=int(dimensions),
         eos_token_ids=tuple(eos),

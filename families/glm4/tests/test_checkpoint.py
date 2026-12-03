@@ -47,8 +47,11 @@ def write_config(path, **overrides):
         {"rope_scaling": {"rope_type": "linear", "factor": 2}},
         {"eos_token_id": [300]},
         {"eos_token_id": [True]},
+        {"eos_token_id": [1, 1]},
         {"attention_bias": True},
         {"rms_norm_eps": float("nan")},
+        {"rms_norm_eps": 1e-50},
+        {"rope_theta": 1e-50},
     ],
 )
 def test_rejects_unsupported_or_invalid_configs(tmp_path, overrides):
@@ -213,3 +216,39 @@ def test_shard_index_rejects_duplicate_nested_keys(tmp_path):
     )
     with pytest.raises(ValueError, match="duplicate key 'x'"):
         load_weights(tmp_path, load_config(tmp_path))
+
+
+@pytest.mark.parametrize("epsilon", [None, 1e-5])
+def test_rms_norm_epsilon_matches_transformers(tmp_path, epsilon):
+    from transformers import Glm4Config
+
+    write_config(tmp_path)
+    config_path = tmp_path / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if epsilon is None:
+        del config["rms_norm_eps"]
+    else:
+        config["rms_norm_eps"] = epsilon
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    assert load_config(tmp_path).rms_norm_eps == Glm4Config.from_dict(config).rms_norm_eps
+
+
+def test_omitted_attention_bias_uses_unsupported_transformers_default(tmp_path):
+    from transformers import Glm4Config
+
+    write_config(tmp_path)
+    config_path = tmp_path / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    del config["attention_bias"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    assert Glm4Config.from_dict(config).attention_bias is True
+    with pytest.raises(ValueError, match="bias-free attention"):
+        load_config(tmp_path)
+
+
+def test_rope_rejects_fp32_angles_outside_range(tmp_path):
+    write_config(
+        tmp_path, hidden_size=1024, head_dim=512, rope_theta=2e-38, max_position_embeddings=4096
+    )
+    with pytest.raises(ValueError, match="RoPE angles"):
+        rope_tables(load_config(tmp_path), 4096)
