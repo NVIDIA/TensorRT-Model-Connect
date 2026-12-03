@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  prepare: families/vibevoice_asr/reference/prepare.py
+  prepare_inputs: [families/vibevoice_asr/model.py]
+
+# Transcription infers the source language.
+absolute: [{name: librispeech, request: {language: null}}]

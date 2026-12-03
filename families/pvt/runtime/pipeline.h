@@ -13,8 +13,10 @@ namespace trtmc::pvt {
 
 class Pipeline final : public IImageClassification {
   public:
-    Pipeline(std::unique_ptr<ITrtModule> classifier, PvtPreprocessConfig preprocess, std::int32_t classes);
-    ClassificationResult classify(const float* pixels, std::int32_t height, std::int32_t width) override;
+    Pipeline(std::unique_ptr<ITrtModule> classifier, PvtPreprocessConfig preprocess,
+             std::int32_t classes);
+    ClassificationResult classify(const float* pixels, std::int32_t height,
+                                  std::int32_t width) override;
 
   private:
     std::unique_ptr<ITrtModule> classifier_;

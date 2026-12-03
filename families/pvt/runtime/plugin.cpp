@@ -30,5 +30,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     preprocess.image_std = json.at("image_std").get<std::vector<float>>();
     const auto plan = section("classifier.plan");
     return new trtmc::pvt::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-                                   std::move(preprocess), json.at("num_classes"));
+                                    std::move(preprocess), json.at("num_classes"));
 }

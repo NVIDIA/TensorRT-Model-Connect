@@ -15,7 +15,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: pvt_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_DIRECTORY");
+            throw std::invalid_argument(
+                "usage: pvt_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_DIRECTORY");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         const trtmc::BundleReader bundle(argv[1]);
@@ -25,7 +26,8 @@ int main(int argc, char** argv) {
         preprocess.input_image_h = preprocess.input_image_w = json.at("image_size");
         preprocess.image_mean = json.at("image_mean").get<std::vector<float>>();
         preprocess.image_std = json.at("image_std").get<std::vector<float>>();
-        preprocess.resample = static_cast<trtmc::PvtResample>(json.at("resample").get<std::int32_t>());
+        preprocess.resample =
+            static_cast<trtmc::PvtResample>(json.at("resample").get<std::int32_t>());
         auto model = trtmc::load_task(bundle, argv[2]);
         auto* task = dynamic_cast<trtmc::IImageClassification*>(model.get());
         if (!task || std::string(task->task()) != "classification")
@@ -36,15 +38,21 @@ int main(int argc, char** argv) {
             auto pixels = request.at("pixels").get<std::vector<float>>();
             const auto height = request.at("height").get<std::int32_t>();
             const auto width = request.at("width").get<std::int32_t>();
-            if (height <= 0 || width <= 0 || pixels.size() != static_cast<std::size_t>(height) * width * 3)
+            if (height <= 0 || width <= 0 ||
+                pixels.size() != static_cast<std::size_t>(height) * width * 3)
                 throw std::invalid_argument("PVT test request has invalid image storage");
-            const auto normalized = trtmc::preprocess_pvt_image(pixels.data(), height, width, preprocess);
-            std::ofstream output(std::string(argv[4]) + "/preprocess-" + std::to_string(index++) + ".bin", std::ios::binary);
-            output.write(reinterpret_cast<const char*>(normalized.data()), normalized.size() * sizeof(float));
+            const auto normalized =
+                trtmc::preprocess_pvt_image(pixels.data(), height, width, preprocess);
+            std::ofstream output(std::string(argv[4]) + "/preprocess-" + std::to_string(index++) +
+                                     ".bin",
+                                 std::ios::binary);
+            output.write(reinterpret_cast<const char*>(normalized.data()),
+                         normalized.size() * sizeof(float));
             if (!output)
                 throw std::runtime_error("PVT could not save preprocessing boundary");
             const auto result = task->classify(pixels.data(), height, width);
-            results.push_back({{"logits", result.logits}, {"top_class", result.top_class},
+            results.push_back({{"logits", result.logits},
+                               {"top_class", result.top_class},
                                {"top_score", result.top_score}});
         }
         bool rejected = false;

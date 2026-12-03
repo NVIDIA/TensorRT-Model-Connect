@@ -18,7 +18,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> classifier, PvtPreprocessConfig p
         throw std::invalid_argument("pvt requires a loaded classifier and positive class count");
 }
 
-ClassificationResult Pipeline::classify(const float* pixels, std::int32_t height, std::int32_t width) {
+ClassificationResult Pipeline::classify(const float* pixels, std::int32_t height,
+                                        std::int32_t width) {
     if (!pixels || height <= 0 || width <= 0)
         throw std::invalid_argument("pvt source image must be nonempty");
     const auto count = static_cast<std::size_t>(height) * width * 3;
@@ -37,7 +38,8 @@ ClassificationResult Pipeline::classify(const float* pixels, std::int32_t height
     const auto* values = static_cast<const float*>(found->second.data);
     ClassificationResult result;
     result.logits.assign(values, values + classes_);
-    if (!std::all_of(result.logits.begin(), result.logits.end(), [](float value) { return std::isfinite(value); }))
+    if (!std::all_of(result.logits.begin(), result.logits.end(),
+                     [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("pvt classifier returned nonfinite logits");
     const auto top = std::max_element(result.logits.begin(), result.logits.end());
     result.top_class = static_cast<std::int32_t>(top - result.logits.begin());
