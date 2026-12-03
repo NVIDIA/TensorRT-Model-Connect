@@ -45,8 +45,6 @@ def test_testcase_owned_by_other_family_is_skipped():
     ],
 )
 def test_tokenizer_rejects_layout_the_native_loader_does_not_support(override):
-    import json
-
     from families.longcat_image.tokenizer_asset import QWEN_SPLIT_PATTERN, check_tokenizer_layout
 
     raw = {
@@ -61,15 +59,35 @@ def test_tokenizer_rejects_layout_the_native_loader_does_not_support(override):
         "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False},
         "model": {"type": "BPE", "vocab": {"A": 0}, "merges": []},
     }
-    check_tokenizer_layout(json.dumps(raw).encode())
+    check_tokenizer_layout(raw)
     with pytest.raises(ValueError, match="not supported"):
-        check_tokenizer_layout(json.dumps(raw | override).encode())
+        check_tokenizer_layout(raw | override)
 
 
 def test_tokenizer_requires_complete_byte_alphabet():
-    import json
-
     from families.longcat_image.tokenizer_asset import check_tokenizer_ids
 
     with pytest.raises(ValueError, match="ByteLevel vocabulary"):
-        check_tokenizer_ids(json.dumps({"model": {"vocab": {"A": 0}}}).encode(), 152064)
+        check_tokenizer_ids({"model": {"vocab": {"A": 0}}}, 152064)
+
+
+def test_required_tokenizer_padding_settings_are_checked(monkeypatch):
+    checked = []
+
+    def check(_root, path, expected, defaults=None):
+        if path == "tokenizer/tokenizer_config.json":
+            checked.append(path)
+            assert expected["padding_side"] == defaults["padding_side"] == "right"
+            assert expected["pad_token"] == "<|endoftext|>"
+
+    monkeypatch.setattr(model, "_checked_json", check)
+    model._validate_checkpoint(None)
+    assert checked
+
+
+def test_nested_duplicate_checkpoint_keys_are_rejected(tmp_path):
+    (tmp_path / "config.json").write_text(
+        '{"vision_config":{"num_heads":44,"num_heads":16}}', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON field num_heads"):
+        model._checked_json(tmp_path, "config.json", {"vision_config": {"num_heads": 16}})

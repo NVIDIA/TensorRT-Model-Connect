@@ -144,6 +144,14 @@ void test_native_tokenizer_fields() {
     };
     require(load(valid)->encode("ABCD", 2) == std::vector<std::int32_t>({65, 66}),
             "native tokenizer should honor the requested budget");
+    const auto duplicate = std::string("{\"version\":\"0.9\",") + valid.dump().substr(1);
+    bool rejected_duplicate = false;
+    try {
+        (void)CreateBpeTokenizer(duplicate.data(), duplicate.size(), false, kVocabularySize);
+    } catch (const std::runtime_error&) {
+        rejected_duplicate = true;
+    }
+    require(rejected_duplicate, "native tokenizer must reject duplicate JSON keys");
     auto no_version = valid;
     no_version.erase("version");
     require(static_cast<bool>(load(no_version)),
@@ -179,6 +187,8 @@ void test_sampling() {
     require(euler_step(1.0F, 4.0F, 1.0F, 0.25F) == -2.0F, "Euler update direction");
     require(round_bf16(1.00390625F) == 1.0F && round_bf16(1.01171875F) == 1.015625F,
             "BF16 ties must round to nearest even");
+    require(guided_velocity(1.0F, 0.00390625F, 4.5F) == 4.46875F,
+            "finite CFG must preserve reference BF16 rounding boundaries");
     const auto pos = round_bf16(2.0e38F);
     const auto neg = -pos;
     const auto expected = round_bf16(static_cast<float>(

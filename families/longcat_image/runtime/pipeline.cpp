@@ -5,6 +5,7 @@
 
 #include "families/longcat_image/runtime/pipeline.h"
 
+#include "families/longcat_image/runtime/json_config.h"
 #include "families/longcat_image/runtime/sampling.h"
 
 #include <algorithm>
@@ -80,7 +81,7 @@ std::vector<std::int32_t> prompt_part(const nlohmann::json& list) {
 
 Pipeline::Pipeline(const ModuleLoader& load, std::string_view config,
                    const std::vector<char>& tokenizer) {
-    const auto doc = nlohmann::json::parse(config);
+    const auto doc = parse_unique_json(config);
     geometry_ =
         checked_geometry(integer(doc.at("height"), 512, 2048), integer(doc.at("width"), 512, 2048));
     validate_vision_dimensions(geometry_, integer(doc.at("vision_height"), 1, 2048),

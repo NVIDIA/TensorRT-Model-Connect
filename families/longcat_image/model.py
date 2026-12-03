@@ -27,9 +27,17 @@ def _same(actual, expected):
     return actual == expected
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field {key}")
+        result[key] = value
+    return result
+
 def _checked_json(root, path, expected, defaults=None):
     with (root / path).open(encoding="utf-8") as source:
-        config = json.load(source)
+        config = json.load(source, object_pairs_hook=_unique_object)
     if not isinstance(config, dict):
         raise ValueError(f"{path} must be a JSON object")
     for key, value in expected.items():
@@ -91,6 +99,13 @@ def _validate_checkpoint(root):
         "do_normalize": True, "do_rescale": True, "do_resize": True, "rescale_factor": 1 / 255, "resample": 3,
     }, {"do_normalize": True, "do_rescale": True, "do_resize": True, "rescale_factor": 1 / 255, "resample": 3})
 
+    _checked_json(root, "tokenizer/tokenizer_config.json", {
+        "tokenizer_class": "Qwen2Tokenizer", "padding_side": "right", "pad_token": "<|endoftext|>",
+        "add_prefix_space": False, "split_special_tokens": False, "add_bos_token": False, "add_eos_token": False,
+    }, {
+        "padding_side": "right", "add_prefix_space": False, "split_special_tokens": False,
+        "add_bos_token": False, "add_eos_token": False,
+    })
 
 def _tokenizer(root):
     from tokenizers import Tokenizer
@@ -98,10 +113,11 @@ def _tokenizer(root):
     from .tokenizer_asset import check_tokenizer_ids, check_tokenizer_layout
 
     document = (root / "tokenizer/tokenizer.json").read_bytes()
-    check_tokenizer_layout(document)
-    check_tokenizer_ids(document, 152064)
+    raw = json.loads(document, object_pairs_hook=_unique_object)
+    check_tokenizer_layout(raw)
+    check_tokenizer_ids(raw, 152064)
     tokenizer = Tokenizer.from_buffer(document)
-    added = json.loads(document).get("added_tokens", [])
+    added = raw.get("added_tokens", [])
     if any(tokenizer.token_to_id(item["content"]) != item["id"] for item in added):
         raise ValueError("LongCat tokenizer added IDs disagree with the reference")
     prefix = tokenizer.encode(_PREFIX, add_special_tokens=False).ids

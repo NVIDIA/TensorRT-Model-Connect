@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/longcat_image/runtime/json_config.h"
 #include "families/longcat_image/runtime/tokenizer.h"
 
 #include <algorithm>
@@ -1550,7 +1551,7 @@ class BpeTokenizer final : public ITokenizer {
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
         nlohmann::json j;
         try {
-            j = nlohmann::json::parse(json_data, json_data + json_size);
+            j = parse_unique_json({json_data, json_size});
         } catch (const std::exception& e) {
             throw std::runtime_error(std::string("Failed to parse tokenizer.json: ") + e.what());
         }

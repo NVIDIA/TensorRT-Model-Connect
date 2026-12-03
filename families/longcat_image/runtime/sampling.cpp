@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::longcat_image {
@@ -71,11 +72,22 @@ std::vector<float> unpack_latents(const std::vector<float>& packed, int height, 
 }
 
 float guided_velocity(float positive, float negative, float guidance) {
-    // The difference of two finite BF16 values can exceed the FP32 range.
+    const auto round_wide = [](double value) {
+        constexpr auto limit = std::numeric_limits<float>::max();
+        if (std::abs(value) > limit)
+            return std::signbit(value) ? -std::numeric_limits<float>::infinity()
+                                       : std::numeric_limits<float>::infinity();
+        return round_bf16(static_cast<float>(value));
+    };
     const auto update = static_cast<double>(positive) - static_cast<double>(negative);
-    const auto value =
-        std::fma(update, static_cast<double>(guidance), static_cast<double>(negative));
-    return round_bf16(static_cast<float>(value));
+    const auto difference = round_wide(update);
+    const auto scaled = round_wide(static_cast<double>(difference) * guidance);
+    const auto guided = round_wide(static_cast<double>(negative) + scaled);
+    if (std::isfinite(guided))
+        return guided;
+    // Recover a finite result when a reference intermediate exceeds BF16 range.
+    return round_wide(
+        std::fma(update, static_cast<double>(guidance), static_cast<double>(negative)));
 }
 
 float euler_step(float input, float velocity, float sigma, float next_sigma) {

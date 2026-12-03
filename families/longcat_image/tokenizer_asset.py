@@ -9,9 +9,8 @@ import json
 FAMILY = "longcat_image"
 
 
-def check_tokenizer_ids(tokenizer_json: bytes, vocab_size: int) -> None:
+def check_tokenizer_ids(raw: dict, vocab_size: int) -> None:
     """Every token id must be a row of the decoder's embedding table."""
-    raw = json.loads(tokenizer_json)
     vocabulary = raw["model"]["vocab"]
     ids = list(vocabulary.values())
     # ByteLevel maps UTF-8 bytes to the printable ones first, then to U+0100 onward.
@@ -89,12 +88,11 @@ def check_merges(vocab: dict, merges, unsupported) -> None:
             raise unsupported("merge", [left, right])
 
 
-def check_tokenizer_layout(tokenizer_json: bytes) -> None:
+def check_tokenizer_layout(raw) -> None:
     """The bundle's tokenizer must have Qwen2.5's layout, the one the runtime reproduces.
 
     The runtime rejects any other at load; the build rejects it first, with the same rules.
     """
-    raw = json.loads(tokenizer_json)
 
     def unsupported(part, value):
         return ValueError(f"{FAMILY} tokenizer.json {part} is not supported: {json.dumps(value)}")
