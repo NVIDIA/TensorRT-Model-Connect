@@ -23,7 +23,11 @@ class Pipeline final : public internal::IModel, public internal::ITextToSpeech {
     internal::AudioResult run(const internal::TextToSpeechRequest&, internal::ConfigView) override;
 
   private:
-    TensorMap forward(ITrtModule& module, const TensorMap& inputs);
+    using InputBuffers = std::unordered_map<std::string, DeviceTensor>;
+    TensorMap forward(ITrtModule& module, InputBuffers& buffers, const TensorMap& inputs);
+
+    // The modules bind these device buffers and are destroyed before the buffers.
+    InputBuffers conditioning_inputs_, synthesis_inputs_;
 
     std::unique_ptr<ITrtModule> conditioning_, synthesis_;
     Tokenizer tokenizer_;

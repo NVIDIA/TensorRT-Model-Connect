@@ -59,18 +59,49 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextToSpeech>(*this, fields())};
 }
 
-TensorMap Pipeline::forward(ITrtModule& module, const TensorMap& inputs) {
-    try {
-        return module.forward(inputs);
-    } catch (...) {
-        // An enqueue failure can leave earlier uploads pending on the module's stream.
-        // Drain them while the request still owns the host buffers.
-        try {
-            module.sync();
-        } catch (...) {
-            stream_failed_ = true;
-            throw;
+TensorMap Pipeline::forward(ITrtModule& module, InputBuffers& buffers, const TensorMap& inputs) {
+    for (const auto& [name, tensor] : inputs) {
+        if (!module.has_input(name) || module.tensor_dtype(name) != tensor.dtype)
+            throw std::runtime_error("vits invalid engine input: " + name);
+        auto buffer = buffers.find(name);
+        const bool dynamic = module.input_is_dynamic(name);
+        if (!dynamic && module.tensor_shape(name) != tensor.shape)
+            throw std::runtime_error("vits invalid engine input shape: " + name);
+        if (buffer == buffers.end()) {
+            auto shape = dynamic ? module.input_profile_shape(name, module.profile_idx(),
+                                                              ProfileShapeSelector::kMax)
+                                 : tensor.shape;
+            if (shape.size() != tensor.shape.size() ||
+                std::any_of(shape.begin(), shape.end(), [](auto extent) { return extent <= 0; }))
+                throw std::runtime_error("vits invalid engine input profile: " + name);
+            buffer =
+                buffers.try_emplace(name, std::move(shape), tensor.dtype, module.stream()).first;
         }
+        auto& device = buffer->second;
+        if (!device.ok() || tensor.nbytes() > device.nbytes())
+            throw std::runtime_error("vits missing device input capacity: " + name);
+        module.bind_external(name, device.data(), tensor.shape);
+        // The synchronous transfer consumes the host source before returning.
+        // TensorRT only uses the device allocation, including on the error path.
+        const auto status =
+            cudaMemcpy(device.data(), tensor.data, tensor.nbytes(), cudaMemcpyHostToDevice);
+        if (status != cudaSuccess)
+            throw std::runtime_error("vits input upload failed for " + name + ": " +
+                                     cudaGetErrorString(status));
+    }
+    // Synchronous H2D copies use the default stream and may still be staged there.
+    const auto status = cudaStreamSynchronize(nullptr);
+    if (status != cudaSuccess) {
+        stream_failed_ = true;
+        throw std::runtime_error(std::string("vits input stream failed: ") +
+                                 cudaGetErrorString(status));
+    }
+    try {
+        return module.forward({});
+    } catch (...) {
+        stream_failed_ = true;
+        module.sync();
+        stream_failed_ = false;
         throw;
     }
 }
@@ -100,11 +131,12 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     }
     ids.resize(capacity, 0);
     const auto encoded =
-        forward(*conditioning_, {
-                                    {"input_ids", tensor(ids.data(), {1, capacity}, DType::kInt32)},
-                                    {"input_mask", tensor(mask.data(), {1, 1, capacity})},
-                                    {"duration_noise", tensor(noise.data(), {1, 2, capacity})},
-                                });
+        forward(*conditioning_, conditioning_inputs_,
+                {
+                    {"input_ids", tensor(ids.data(), {1, capacity}, DType::kInt32)},
+                    {"input_mask", tensor(mask.data(), {1, 1, capacity})},
+                    {"duration_noise", tensor(noise.data(), {1, 2, capacity})},
+                });
     const auto durations = output(encoded, "durations", {1, 1, capacity});
     const auto width = config_.flow_size;
     const auto means = output(encoded, "prior_means", {1, width, capacity});
@@ -135,13 +167,13 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     }
     auto acoustic_noise = random.transposed_normal(width, frames);
     std::vector<float> output_mask(frames, 1);
-    const auto decoded =
-        forward(*synthesis_, {
-                                 {"means", tensor(expanded_means.data(), {1, width, frames})},
-                                 {"logs", tensor(expanded_logs.data(), {1, width, frames})},
-                                 {"noise", tensor(acoustic_noise.data(), {1, width, frames})},
-                                 {"output_mask", tensor(output_mask.data(), {1, 1, frames})},
-                             });
+    const auto decoded = forward(*synthesis_, synthesis_inputs_,
+                                 {
+                                     {"means", tensor(expanded_means.data(), {1, width, frames})},
+                                     {"logs", tensor(expanded_logs.data(), {1, width, frames})},
+                                     {"noise", tensor(acoustic_noise.data(), {1, width, frames})},
+                                     {"output_mask", tensor(output_mask.data(), {1, 1, frames})},
+                                 });
     internal::AudioResult result;
     result.samples = output(decoded, "waveform", {1, 1, frames * config_.upsample_factor});
     result.sample_rate = config_.sample_rate;
