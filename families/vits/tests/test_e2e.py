@@ -53,7 +53,7 @@ def _checkpoint():
     )
 
 
-def _native_helpers(root, runtime, tmp_path):
+def _native_helpers(root, native_build, tmp_path):
     import torch
     from transformers import VitsTokenizer
 
@@ -73,7 +73,7 @@ def _native_helpers(root, runtime, tmp_path):
     path = tmp_path / "tokenizer-inputs.json"
     path.write_text(json.dumps(texts, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "vits_tokenizer"), str(root / "vocab.json"), str(path)],
+        [str(native_build / "vits_tokenizer"), str(root / "vocab.json"), str(path)],
         check=True,
         capture_output=True,
         text=True,
@@ -82,7 +82,7 @@ def _native_helpers(root, runtime, tmp_path):
     tokenizer = VitsTokenizer.from_pretrained(root, trust_remote_code=False)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
     overflow = subprocess.run(
-        [str(runtime / "vits_noise"), "0", "--audio", "1", str(2**63), "2"],
+        [str(native_build / "vits_noise"), "0", "--audio", "1", str(2**63), "2"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -92,7 +92,7 @@ def _native_helpers(root, runtime, tmp_path):
     counts = [1, 2, 9, 16, 17, 31, 32, 33, 148, 383, 10000, 2, 192 * 157]
     for seed in (0, 555, 2027, 2**32 + 555):
         result = subprocess.run(
-            [str(runtime / "vits_noise"), str(seed), *map(str, counts)],
+            [str(native_build / "vits_noise"), str(seed), *map(str, counts)],
             check=True,
             capture_output=True,
             text=True,
@@ -107,7 +107,7 @@ def _native_helpers(root, runtime, tmp_path):
         for tokens, frames in ((3, 1), (7, 13), (41, 157)):
             result = subprocess.run(
                 [
-                    str(runtime / "vits_noise"),
+                    str(native_build / "vits_noise"),
                     str(seed),
                     "--audio",
                     str(tokens),
@@ -177,9 +177,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "vits"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    command = ["cmake", "--build", str(native_build), "--target", "vits_tokenizer", "vits_noise", "vits_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
     assert (runtime / "libtrtmc_model_vits.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    _native_helpers(root, runtime, tmp_path)
+    _native_helpers(root, native_build, tmp_path)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -219,10 +224,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(case["requests"]))
     with evidence_stage("native"):
-        command = [str(runtime / "vits_e2e"), str(bundle), str(runtime), str(inputs), str(tmp_path)]
+        command = [str(native_build / "vits_e2e"), str(bundle), str(runtime), str(inputs), str(tmp_path)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
+    record_evidence("native", [{**item, "file": tmp_path / item["file"]} for item in actual])
     assert len(actual) == len(expected)
     observed = []
     with evidence_stage("compare"):
@@ -236,4 +242,3 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             )
             observed.append(waveform)
         np.testing.assert_array_equal(observed[0], observed[-1])
-    record_evidence("native", actual)
