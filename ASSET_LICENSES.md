@@ -126,6 +126,8 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/conditional_detr/tests/data/person.png` — byte-identical copy of
+  `families/vitpose/tests/data/person.png`, used to test clothing detection.
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
