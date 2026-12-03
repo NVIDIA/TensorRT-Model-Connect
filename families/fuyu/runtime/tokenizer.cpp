@@ -41,7 +41,7 @@ size_t utf8_width(std::string_view input) {
 }
 
 int decode_byte(std::string_view piece) {
-    if (piece.size() != 6 || !piece.starts_with("<0x") || piece.back() != '>')
+    if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece.back() != '>')
         return -1;
     constexpr std::string_view hex = "0123456789ABCDEF";
     const auto a = hex.find(piece[3]);
@@ -113,7 +113,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, size_t budget) con
         if (output.size() == budget)
             throw std::invalid_argument("Fuyu prompt exceeds the token budget");
         text.remove_prefix(offset);
-        const bool unknown = text.starts_with(kUnknown);
+        const bool unknown = text.substr(0, kUnknown.size()) == kUnknown;
         output.push_back(unknown ? 0 : eos_);
         text.remove_prefix(unknown ? kUnknown.size() : kEnd.size());
     }
@@ -215,7 +215,7 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
         result.append(piece);
     }
     flush();
-    if (result.starts_with(' '))
+    if (!result.empty() && result.front() == ' ')
         result.erase(0, 1);
     return result;
 }

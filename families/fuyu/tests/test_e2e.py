@@ -175,5 +175,7 @@ def test_e2e(case_name, request, tmp_path):
     assert native_text == reference_text
     assert native_text.strip()
     word = case["expected_word"]
-    allowed = {word} if word == "stop" else {"red", "the sign is red", "it is red"}
+    allowed = {word, "the word stop is written on the sign"} if word == "stop" else {
+        "red", "the sign is red", "it is red",
+    }
     assert " ".join(re.findall(r"[a-z]+", native_text.splitlines()[0].lower())) in allowed

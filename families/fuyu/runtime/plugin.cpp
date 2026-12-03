@@ -142,10 +142,10 @@ class Pipeline final : public IModel, public IImagesTextToText {
         for (int layer = 0; layer < config_.layers; ++layer) {
             for (const std::string_view kind : {"k", "v"}) {
                 const std::string suffix = std::string(kind) + "_" + std::to_string(layer);
-                caches_.emplace_back(Cache{.output = "present_" + suffix,
-                                           .storage = DeviceTensor::zeros(
-                                               {config_.heads, config_.capacity, config_.head_dim},
-                                               DType::kBFloat16, engine_->stream())});
+                caches_.emplace_back(
+                    Cache{"present_" + suffix,
+                          DeviceTensor::zeros({config_.heads, config_.capacity, config_.head_dim},
+                                              DType::kBFloat16, engine_->stream())});
                 if (!caches_.back().storage.ok())
                     throw std::runtime_error("Could not allocate Fuyu KV cache");
                 engine_->bind_external("cache_" + suffix, caches_.back().storage.data());

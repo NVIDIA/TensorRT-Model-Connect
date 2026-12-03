@@ -5,6 +5,7 @@ add_library(trtmc_model_fuyu SHARED input.cpp plugin.cpp tokenizer.cpp)
 target_include_directories(trtmc_model_fuyu PRIVATE
   ${PROJECT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/core/runtime/include
+  ${PROJECT_SOURCE_DIR}/core/api/include
 )
 target_link_libraries(trtmc_model_fuyu PRIVATE trtmc_core nlohmann_json::nlohmann_json CUDA::cudart)
 target_compile_options(trtmc_model_fuyu PRIVATE -Wall -Wextra -Wpedantic)

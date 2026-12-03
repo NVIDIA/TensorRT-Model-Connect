@@ -2,3 +2,7 @@
 transformers==5.2.0
 tokenizers==0.22.2
 Pillow==13.0.0
+
+# Keep the reference resolver inside the base image's dependency bounds.
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
