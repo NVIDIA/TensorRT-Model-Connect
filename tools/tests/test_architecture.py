@@ -1488,7 +1488,7 @@ def test_family_factory_receives_only_direct_runtime_inputs() -> None:
     assert "const BundleReader& reader;" in context_body
     assert "IBackend& backend;" in context_body
     assert "std::uint64_t kv_cache_size_bytes{0};" in context_body
-    assert "std::string runtime_cache_path;" in context_body
+    assert "std::string runtime_cache_path{};" in context_body
     assert "bool cuda_graphs{false};" in context_body
     assert "BundleFile" not in context_body
     assert context_body.count(";") == 5

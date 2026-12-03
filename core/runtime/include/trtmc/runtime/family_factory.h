@@ -19,7 +19,7 @@ struct FamilyContext {
     const BundleReader& reader;
     IBackend& backend;
     std::uint64_t kv_cache_size_bytes{0};
-    std::string runtime_cache_path;
+    std::string runtime_cache_path{};
     bool cuda_graphs{false};
 };
 
