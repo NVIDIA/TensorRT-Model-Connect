@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build an X-CLIP video relevance bundle from the safetensors checkpoint."""
+
+from . import config as c
+from .weights import load_weights
+
+TASK = "text_video_to_relevance"
+
+
+def build(request, writer):
+    if request.task != TASK or request.backend != "trt" or request.precision.lower() != "fp32":
+        raise ValueError("X-CLIP requires text_video_to_relevance, the trt backend and FP32")
+    for name, value, expected, optional in (
+        ("max_batch_size", request.max_batch_size, 1, False),
+        ("tensor_parallel_size", request.tensor_parallel_size, 1, False),
+        ("context_parallel_size", request.context_parallel_size, 1, False),
+        ("video_num_frames", request.video_num_frames, c.FRAMES, True),
+        ("image_height", request.image_height, c.IMAGE, True),
+        ("image_width", request.image_width, c.IMAGE, True),
+        ("max_sequence_length", request.max_sequence_length, c.TOKENS, True),
+    ):
+        if optional and value is None:
+            continue
+        if type(value) is not int or value != expected:
+            raise ValueError(f"X-CLIP supports only {name}={expected}")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("x_clip does not support dynamic_kv_cache")
+    if (request.quantization not in (None, "none") or request.fp32_layers
+            or request.mtp_seq_len is not None
+            or request.graph_transform is not None):
+        raise ValueError("X-CLIP does not support precision overrides, quantization or decoder options")
+
+    root = request.model_dir
+    c.validate_config(c.read_json(root / "config.json"), c.read_json(root / "preprocessor_config.json"))
+    with (root / "tokenizer.json").open("rb") as file:
+        tokenizer = file.read(c.MAX_TOKENIZER_BYTES + 1)
+    c.validate_tokenizer(tokenizer)
+    weights = load_weights(root / "model.safetensors")
+    from .graph import build_plan
+
+    writer.set_header(family="x_clip", task=request.task, backend=request.backend)
+    writer.add_bytes("video.plan", build_plan(weights, video=True, verbose=request.verbose))
+    writer.add_bytes("scoring.plan", build_plan(weights, video=False, verbose=request.verbose))
+    writer.add_bytes("tokenizer.json", tokenizer)

@@ -49,6 +49,8 @@ DType TrtModuleImpl::from_trt_dtype(nvinfer1::DataType dt) {
         return DType::kBFloat16;
     case nvinfer1::DataType::kINT32:
         return DType::kInt32;
+    case nvinfer1::DataType::kINT64:
+        return DType::kInt64;
     case nvinfer1::DataType::kINT8:
         return DType::kInt8;
     case nvinfer1::DataType::kFP8:
@@ -137,6 +139,20 @@ void TrtModuleImpl::discover_tensor_aliases(nvinfer1::ICudaEngine* engine) {
     }
 }
 
+nvinfer1::Dims TrtModuleImpl::initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                            const std::string& name) const {
+    auto dims = engine->getTensorShape(name.c_str());
+    if (dims_are_dynamic(dims)) {
+        if (engine->getTensorIOMode(name.c_str()) != nvinfer1::TensorIOMode::kINPUT)
+            throw std::invalid_argument("dynamic output prebinding is unsupported: " + name);
+        dims =
+            engine->getProfileShape(name.c_str(), profile_idx_, nvinfer1::OptProfileSelector::kMAX);
+        if (dims.nbDims < 0 || dims_are_dynamic(dims))
+            throw std::invalid_argument("prebinding requires a bounded input profile: " + name);
+    }
+    return dims;
+}
+
 void TrtModuleImpl::validate_initial_external_bindings(
     nvinfer1::ICudaEngine* engine, const std::vector<ModuleExternalBinding>& external_bindings) {
     for (const auto& binding : external_bindings) {
@@ -155,11 +171,7 @@ void TrtModuleImpl::validate_initial_external_bindings(
                                         "' must be bound after module creation");
         }
 
-        const auto dims = engine->getTensorShape(binding.tensor_name.c_str());
-        if (dims_are_dynamic(dims)) {
-            throw std::invalid_argument("tensor '" + binding.tensor_name +
-                                        "' is dynamic; prebinding requires a static shape");
-        }
+        const auto dims = initial_external_binding_dims(engine, binding.tensor_name);
         std::vector<int64_t> shape;
         const auto required_bytes = compute_alloc_bytes(
             dims, from_trt_dtype(engine->getTensorDataType(binding.tensor_name.c_str())), shape);
@@ -602,7 +614,11 @@ TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
         }
 
         auto& staging = host_output_staging_[name];
-        cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
+        const auto status =
+            cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess)
+            throw std::runtime_error("TensorRT output transfer failed for " + name + ": " +
+                                     cudaGetErrorString(status));
 
         Tensor t;
         t.data = staging.data();
@@ -669,6 +685,9 @@ bool TrtModuleImpl::cuda_graph_captured() const {
 }
 
 bool TrtModuleImpl::begin_timing_event(TimingEvent& event) {
+    // Retain events only while their launches remain in flight, without
+    // introducing a synchronization barrier for asynchronous callers.
+    collect_timing_events(false);
     if (cudaEventCreate(&event.start) != cudaSuccess)
         return false;
     if (cudaEventCreate(&event.stop) != cudaSuccess) {
@@ -739,35 +758,53 @@ void TrtModuleImpl::record_timed_enqueue() {
         finish_timing_event(timing_event);
 }
 
-void TrtModuleImpl::flush_timing_events() {
-    if (timing_events_.empty())
-        return;
-    double total_ms = 0.0;
-    int32_t launches = 0;
-    for (auto& event : timing_events_) {
-        if (event.stop && cudaEventSynchronize(event.stop) == cudaSuccess) {
-            float elapsed_ms = 0.0F;
-            if (cudaEventElapsedTime(&elapsed_ms, event.start, event.stop) == cudaSuccess) {
-                total_ms += static_cast<double>(elapsed_ms);
-                ++launches;
-            }
+bool TrtModuleImpl::collect_timing_event(TimingEvent& event, bool wait) {
+    const auto status = wait ? cudaEventSynchronize(event.stop) : cudaEventQuery(event.stop);
+    if (status == cudaErrorNotReady)
+        return false;
+    if (status == cudaSuccess) {
+        float elapsed_ms = 0;
+        if (cudaEventElapsedTime(&elapsed_ms, event.start, event.stop) == cudaSuccess) {
+            timing_total_ms_ += static_cast<double>(elapsed_ms);
+            ++timing_launches_;
         }
-        if (event.start)
-            cudaEventDestroy(event.start);
-        if (event.stop)
-            cudaEventDestroy(event.stop);
     }
-    timing_events_.clear();
-    if (launches <= 0)
+    if (event.start)
+        cudaEventDestroy(event.start);
+    if (event.stop)
+        cudaEventDestroy(event.stop);
+    event = {};
+    return true;
+}
+
+void TrtModuleImpl::collect_timing_events(bool wait) {
+    // Launches share one stream, so an unfinished event also bounds every
+    // event behind it. Avoid scanning the rest of an asynchronous backlog.
+    while (!timing_events_.empty()) {
+        if (!collect_timing_event(timing_events_.front(), wait))
+            break;
+        timing_events_.pop_front();
+    }
+}
+
+void TrtModuleImpl::flush_timing_events() {
+    collect_timing_events(true);
+    if (timing_launches_ == 0)
         return;
     std::ostringstream line;
     line << std::fixed << std::setprecision(6) << "[trtmc.engine_timing] label=\"" << timing_label_
-         << "\" execute_ms=" << total_ms << " launches=" << launches;
+         << "\" execute_ms=" << timing_total_ms_ << " launches=" << timing_launches_;
     std::cerr << line.str() << '\n';
+    timing_total_ms_ = 0;
+    timing_launches_ = 0;
 }
 
 void TrtModuleImpl::sync() {
-    cudaStreamSynchronize(stream_);
+    const auto status = cudaStreamSynchronize(stream_);
+    collect_timing_events(false);
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("TensorRT stream synchronization failed: ") +
+                                 cudaGetErrorString(status));
 }
 
 // --- Forward device async (GPU → GPU, no sync) ---
@@ -805,7 +842,7 @@ void TrtModuleImpl::forward_device_async(const DeviceTensorMap& inputs) {
 
 DeviceTensorMap TrtModuleImpl::forward_device(const DeviceTensorMap& inputs) {
     forward_device_async(inputs);
-    cudaStreamSynchronize(stream_);
+    sync();
 
     // Return non-owning DeviceTensor* pointers to our internal output buffers.
     // The output_device_tensors_ map is lazily populated on first call.

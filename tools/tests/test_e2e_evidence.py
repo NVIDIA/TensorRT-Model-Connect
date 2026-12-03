@@ -124,6 +124,31 @@ def test_html_escapes_observations_and_never_executes_active_artifacts(tmp_path:
     assert "fetch(" not in report
 
 
+def test_report_writes_lone_surrogates_as_visible_escapes(tmp_path: Path) -> None:
+    from tools.e2e_report import main as render_main
+
+    case = tmp_path / "artifacts" / "example-case"
+    case.mkdir(parents=True)
+    text = "caf\u00e9 \u4e2d\u6587 \U0001f600 lone surrogate: \ud800"
+    evidence = {
+        "schema_version": 1,
+        "family": "example",
+        "case": "example-case",
+        "status": "passed",
+        "native": {"text": text},
+    }
+    # json.dumps escapes the surrogate; json.loads in the report restores it.
+    (case / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+    output = tmp_path / "report.html"
+
+    assert render_main([str(tmp_path / "artifacts"), "-o", str(output)]) == 0
+
+    report = output.read_text(encoding="utf-8")
+    assert "caf\u00e9 \u4e2d\u6587 \U0001f600" in report
+    assert "lone surrogate: \\ud800" in report
+    assert "\ud800" not in report
+
+
 def test_json_bound_preserves_failed_check_before_passed_details(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -2307,3 +2332,59 @@ def test_library_comparison_uses_human_labels_without_changing_check_identity():
     assert "raw similarity key" in _assess_reference_details(data)
     data["observations"][0]["value"]["checks"].append({**check, "label": "Another label"})
     assert assessment(data)["kind"] == "unverified"
+
+
+
+def test_mark_loaded_stops_the_testcase_in_a_loaded_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(e2e_evidence.STOP_AFTER_ENV, "loaded")
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        with evidence_stage("build"):
+            pass
+        with evidence_stage("native"):
+            pass
+        with pytest.raises(pytest.skip.Exception, match="trtmc-e2e-stopped-after:loaded"):
+            e2e_evidence.mark_loaded()
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+
+    assert [(item["stage"], item["status"]) for item in recorder.data["timing"]] == [
+        ("build", "passed"),
+        ("native", "passed"),
+        ("loaded", "passed"),
+    ]
+    assert recorder.data["failure_stage"] is None
+
+
+@pytest.mark.parametrize("stop_after", [None, "", "native"])
+def test_mark_loaded_only_records_the_stage_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after: str | None
+) -> None:
+    if stop_after is None:
+        monkeypatch.delenv(e2e_evidence.STOP_AFTER_ENV, raising=False)
+    else:
+        monkeypatch.setenv(e2e_evidence.STOP_AFTER_ENV, stop_after)
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        e2e_evidence.mark_loaded()
+        with evidence_stage("compare"):
+            pass
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+
+    assert [item["stage"] for item in recorder.data["timing"]] == ["loaded", "compare"]
+
+
+def test_evidence_stages_never_stop_a_testcase_by_themselves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(e2e_evidence.STOP_AFTER_ENV, "loaded")
+    ran = []
+    for stage in ("build", "native", "compare", "native", "reference"):
+        with evidence_stage(stage):
+            ran.append(stage)
+    assert ran == ["build", "native", "compare", "native", "reference"]

@@ -3,19 +3,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/zoedepth/runtime/pipeline.h"
+
 #include "families/zoedepth/runtime/preprocess.h"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace trtmc::zoedepth {
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> model) : model_(std::move(model)) {
-    if (!model_ || !model_->ok()) throw std::invalid_argument("zoedepth invalid engine");
+    if (!model_ || !model_->ok())
+        throw std::invalid_argument("zoedepth invalid engine");
 }
 MonocularDepthResult Pipeline::estimate_depth(const float* pixels, int height, int width) {
     const std::lock_guard lock(execution_);
     auto values = preprocess(pixels, height, width);
-    Tensor input; input.data = values.data(); input.dtype = DType::kFloat32;
+    Tensor input;
+    input.data = values.data();
+    input.dtype = DType::kFloat32;
     input.shape = {1, 3, 384, 512};
     const auto outputs = model_->forward({{"pixel_values", input}});
     const auto found = outputs.find("predicted_depth");
@@ -26,7 +31,9 @@ MonocularDepthResult Pipeline::estimate_depth(const float* pixels, int height, i
     if (!std::all_of(depth, depth + 384 * 512, [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("zoedepth nonfinite engine output");
     MonocularDepthResult result;
-    result.depth = postprocess(depth, height, width); result.height = height; result.width = width;
+    result.depth = postprocess(depth, height, width);
+    result.height = height;
+    result.width = width;
     return result;
 }
 } // namespace trtmc::zoedepth
