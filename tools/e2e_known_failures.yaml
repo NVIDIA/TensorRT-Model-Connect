@@ -15,13 +15,4 @@
 #     reason: <what fails and why it is not fixed yet>
 
 schema_version: 1
-known_failures:
-  - family: qwen3_8_flash_next
-    testcase: qwen38-flash-next-nvfp4-multimodal
-    issue: https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2841
-    owner: JCalafato
-    expires: 2027-01-01
-    reason: >-
-      Greedy NVFP4 answers drop "giant" from one giant panda answer on some nights (the
-      video on 2026-11-28, the image on 2026-12-01) while the same source passed on
-      2026-11-29; the margin between "giant" and "panda" is not yet measured.
+known_failures: []

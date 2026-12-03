@@ -29,12 +29,12 @@
         },
         {
           "id": "image",
-          "prompt": "What species of bear is shown? Answer with only its common name.",
+          "prompt": "What animal is pictured? Give its full two-word common name and nothing else.",
           "expected": "giant panda"
         },
         {
           "id": "video",
-          "prompt": "Name the animals in the first and last frames, in that order. Answer with only the two common names separated by a comma.",
+          "prompt": "Identify the animals shown in the first and last frames, in that order. Give the full two-word common name of each, separated by a comma. Write nothing else.",
           "expected": "red panda, giant panda"
         }
       ]
