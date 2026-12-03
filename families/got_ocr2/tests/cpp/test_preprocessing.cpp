@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/got_ocr2/runtime/image.h"
+#include "families/got_ocr2/runtime/submission.h"
 #include "families/got_ocr2/runtime/tokenizer.h"
 
 #include <array>
@@ -25,6 +26,50 @@ void require_rejection(Callback callback, const char* message) {
         return;
     }
     throw std::runtime_error(message);
+}
+
+struct SubmissionState {
+    bool submitted{};
+    bool drained{};
+    bool destroyed{};
+};
+
+struct FailedModule {
+    FailedModule(SubmissionState& state, bool fail_sync) : state(state), fail_sync(fail_sync) {}
+
+    SubmissionState& state;
+    bool fail_sync;
+
+    ~FailedModule() { state.destroyed = true; }
+
+    int forward(const int&) {
+        state.submitted = true;
+        throw std::invalid_argument("backend submission failed");
+    }
+
+    void sync() {
+        if (!state.submitted || state.destroyed)
+            throw std::logic_error("stream drained at the wrong time");
+        state.drained = true;
+        if (fail_sync)
+            throw std::runtime_error("stream failed");
+    }
+};
+
+void submission_contract() {
+    for (const bool fail_sync : {false, true}) {
+        SubmissionState state;
+        auto module = std::make_unique<FailedModule>(state, fail_sync);
+        bool original = false;
+        try {
+            trtmc::got_ocr2::submit(module, 0);
+        } catch (const std::invalid_argument&) {
+            original = true;
+        }
+        require(original, "Submission error was replaced by cleanup error");
+        require(state.drained, "Failed submission did not attempt to drain its stream");
+        require(state.destroyed && !module, "Failed module remains available for reuse");
+    }
 }
 
 void image_contract() {
@@ -113,6 +158,7 @@ void token_contract() {
 
 int main() {
     try {
+        submission_contract();
         image_contract();
         bicubic_contract();
         token_contract();

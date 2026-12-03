@@ -4,6 +4,8 @@
  */
 #include "families/got_ocr2/runtime/pipeline.h"
 
+#include "families/got_ocr2/runtime/submission.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -88,9 +90,11 @@ std::vector<float> Pipeline::embed(std::int32_t id) const {
 
 std::vector<float> Pipeline::prompt(const internal::ImageView& image) {
     auto pixels = preprocess(image, config_.image);
-    const auto vision = vision_->forward({
-        {"pixel_values", {pixels.data(), {1, 3, kImageSize, kImageSize}, DType::kFloat32}},
-    });
+    const auto vision = submit(
+        vision_,
+        TensorMap{
+            {"pixel_values", {pixels.data(), {1, 3, kImageSize, kImageSize}, DType::kFloat32}},
+        });
     const auto features = output(vision, "image_features", {kImageTokens, kHiddenSize});
     std::vector<float> embeddings;
     embeddings.reserve(static_cast<std::size_t>(config_.prompt_length()) * kHiddenSize);
@@ -122,15 +126,18 @@ std::vector<float> Pipeline::decode(const std::vector<float>& embedding, State& 
                   mask.begin() + static_cast<std::size_t>(row + 1) * total, -1.0e30F);
     float empty = 0;
     const std::vector<std::int64_t> cache_shape{kLayers, kHeads, state.length, kHeadSize};
-    const auto outputs = decoder_->forward({
-        {"inputs_embeds",
-         {const_cast<float*>(embedding.data()), {length, kHiddenSize}, DType::kFloat32}},
-        {"position_ids", {positions.data(), {length}, DType::kInt32}},
-        {"attention_mask", {mask.data(), {length, total}, DType::kFloat32}},
-        {"past_key", {state.key.empty() ? &empty : state.key.data(), cache_shape, DType::kFloat32}},
-        {"past_value",
-         {state.value.empty() ? &empty : state.value.data(), cache_shape, DType::kFloat32}},
-    });
+    const auto outputs = submit(
+        decoder_,
+        TensorMap{
+            {"inputs_embeds",
+             {const_cast<float*>(embedding.data()), {length, kHiddenSize}, DType::kFloat32}},
+            {"position_ids", {positions.data(), {length}, DType::kInt32}},
+            {"attention_mask", {mask.data(), {length, total}, DType::kFloat32}},
+            {"past_key",
+             {state.key.empty() ? &empty : state.key.data(), cache_shape, DType::kFloat32}},
+            {"past_value",
+             {state.value.empty() ? &empty : state.value.data(), cache_shape, DType::kFloat32}},
+        });
     auto logits = output(outputs, "logits", {1, kVocabularySize});
     const std::vector<std::int64_t> present_shape{kLayers, kHeads, total, kHeadSize};
     auto key = output(outputs, "present_key", present_shape);
@@ -157,6 +164,9 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
                                     "remaining context and greedy temperature 0");
     const auto image = request_image(request);
     const std::lock_guard lock(run_mutex_);
+    if (!vision_ || !decoder_)
+        throw std::runtime_error(
+            "GOT-OCR 2.0 requires reloading the model after a failed submission");
     const auto started = std::chrono::steady_clock::now();
     auto prepared = prompt(image);
     State state;
