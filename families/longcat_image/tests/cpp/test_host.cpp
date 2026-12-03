@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <stdexcept>
 
@@ -94,6 +95,81 @@ void test_source_aspect() {
     require(false, "an incompatible bundle profile must not stretch the source");
 }
 
+void test_wide_and_tall_bundles() {
+    const auto wide = checked_geometry(512, 2048);
+    const auto tall = checked_geometry(2048, 512);
+    validate_vision_dimensions(wide, 252, 1036);
+    validate_vision_dimensions(tall, 1036, 252);
+}
+
+nlohmann::json small_bytelevel_tokenizer() {
+    using nlohmann::json;
+    auto vocab = json::object();
+    int extended = 256;
+    for (int byte = 0; byte < 256; ++byte) {
+        const bool direct =
+            (33 <= byte && byte <= 126) || (161 <= byte && byte <= 172) || byte >= 174;
+        const auto ch = direct ? byte : extended++;
+        const auto key = ch < 128 ? std::string(1, static_cast<char>(ch))
+                                  : std::string{static_cast<char>(0xc0 | (ch >> 6)),
+                                                static_cast<char>(0x80 | (ch & 0x3f))};
+        vocab[key] = byte;
+    }
+    const auto bytelevel = json{{"type", "ByteLevel"},
+                                {"add_prefix_space", false},
+                                {"trim_offsets", false},
+                                {"use_regex", false}};
+    const auto split = json{
+        {"type", "Split"},
+        {"behavior", "Isolated"},
+        {"invert", false},
+        {"pattern",
+         {{"Regex",
+           R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re"}}},
+    };
+    return {{"version", "1.0"},
+            {"normalizer", {{"type", "NFC"}}},
+            {"pre_tokenizer",
+             {{"type", "Sequence"}, {"pretokenizers", json::array({split, bytelevel})}}},
+            {"decoder", bytelevel},
+            {"post_processor", bytelevel},
+            {"model", {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", json::array()}}}};
+}
+
+void test_native_tokenizer_fields() {
+    const auto valid = small_bytelevel_tokenizer();
+    const auto load = [](const nlohmann::json& json) {
+        const auto document = json.dump();
+        return CreateBpeTokenizer(document.data(), document.size(), false, kVocabularySize);
+    };
+    require(load(valid)->encode("ABCD", 2) == std::vector<std::int32_t>({65, 66}),
+            "native tokenizer should honor the requested budget");
+    auto no_version = valid;
+    no_version.erase("version");
+    require(static_cast<bool>(load(no_version)),
+            "omitted tokenizer version is allowed by the reference");
+
+    using namespace nlohmann::literals;
+    const std::vector<nlohmann::json::json_pointer> required{
+        "/version"_json_pointer,
+        "/pre_tokenizer/pretokenizers/0/invert"_json_pointer,
+        "/pre_tokenizer/pretokenizers/1/trim_offsets"_json_pointer,
+        "/decoder/trim_offsets"_json_pointer,
+        "/post_processor/add_prefix_space"_json_pointer,
+    };
+    for (const auto& path : required) {
+        auto broken = valid;
+        broken[path] = nullptr;
+        bool rejected = false;
+        try {
+            (void)load(broken);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "native tokenizer must reject null required fields");
+    }
+}
+
 void test_sampling() {
     const auto sigmas = schedule(3, 4096);
     require(sigmas.size() == 4 && sigmas.front() == 1.0F && sigmas.back() == 0.0F &&
@@ -120,4 +196,6 @@ int main() {
     test_sampling();
     test_source_aspect();
     test_padding_positions();
+    test_native_tokenizer_fields();
+    test_wide_and_tall_bundles();
 }

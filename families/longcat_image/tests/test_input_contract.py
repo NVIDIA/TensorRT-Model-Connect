@@ -38,6 +38,8 @@ def test_testcase_owned_by_other_family_is_skipped():
     "override",
     [
         {"normalizer": {"type": "NFKC"}},
+        {"version": None},
+        {"version": "2.0"},
         {"added_tokens": [{"id": 0, "content": "A", "lstrip": True}]},
         {"added_tokens": [{"id": 0, "content": "A", "special": None}]},
     ],
@@ -52,11 +54,11 @@ def test_tokenizer_rejects_layout_the_native_loader_does_not_support(override):
         "pre_tokenizer": {
             "type": "Sequence",
             "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT_PATTERN}, "behavior": "Isolated"},
-                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT_PATTERN}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
             ],
         },
-        "decoder": {"type": "ByteLevel"},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False},
         "model": {"type": "BPE", "vocab": {"A": 0}, "merges": []},
     }
     check_tokenizer_layout(json.dumps(raw).encode())

@@ -48,6 +48,7 @@ struct PromptInputs {
 };
 
 Geometry checked_geometry(int height, int width);
+void validate_vision_dimensions(const Geometry&, int height, int width);
 PreparedImage prepare_image(const internal::ImageView& source, const Geometry& geometry);
 std::vector<std::int32_t> instruction_ids(const ITokenizer& tokenizer, std::string_view prompt);
 PromptInputs prepare_prompt(const ITokenizer& tokenizer, const Geometry&, const PromptTemplate&,

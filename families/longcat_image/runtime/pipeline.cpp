@@ -83,9 +83,8 @@ Pipeline::Pipeline(const ModuleLoader& load, std::string_view config,
     const auto doc = nlohmann::json::parse(config);
     geometry_ =
         checked_geometry(integer(doc.at("height"), 512, 2048), integer(doc.at("width"), 512, 2048));
-    if (integer(doc.at("vision_height"), 28, 1024) != geometry_.vision_height ||
-        integer(doc.at("vision_width"), 28, 1024) != geometry_.vision_width)
-        throw std::invalid_argument("LongCat vision size disagrees with the image profile");
+    validate_vision_dimensions(geometry_, integer(doc.at("vision_height"), 1, 2048),
+                               integer(doc.at("vision_width"), 1, 2048));
     prompt_ = {prompt_part(doc.at("prefix")), prompt_part(doc.at("suffix"))};
     if (prompt_.prefix.back() != 151652)
         throw std::invalid_argument("LongCat prompt prefix must end at the vision-start token");

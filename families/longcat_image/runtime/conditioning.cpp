@@ -110,6 +110,11 @@ Geometry checked_geometry(int height, int width) {
     return {height, width, vision_side(height), vision_side(width)};
 }
 
+void validate_vision_dimensions(const Geometry& geometry, int height, int width) {
+    if (height != geometry.vision_height || width != geometry.vision_width)
+        throw std::invalid_argument("LongCat vision size disagrees with the image profile");
+}
+
 PreparedImage prepare_image(const internal::ImageView& source, const Geometry& geometry) {
     const auto rgb = rgb_pixels(source, geometry);
     const auto h = geometry.height;

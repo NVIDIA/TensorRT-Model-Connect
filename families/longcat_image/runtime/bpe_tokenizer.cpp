@@ -1619,6 +1619,17 @@ class BpeTokenizer final : public ITokenizer {
         return true;
     }
 
+    static bool has_boolean(const nlohmann::json& object, const char* key) {
+        const auto field = object.find(key);
+        return field != object.end() && field->is_boolean();
+    }
+
+    static bool bytelevel_layout(const nlohmann::json& object) {
+        return object.is_object() && object.value("type", "") == "ByteLevel" &&
+               has_boolean(object, "add_prefix_space") && has_boolean(object, "trim_offsets") &&
+               (!object.contains("use_regex") || has_boolean(object, "use_regex"));
+    }
+
     // The layout this tokenizer reproduces exactly: Qwen2.5's, which
     // VibeVoiceASRProcessor loads. NFC; the Qwen Split pattern, then ByteLevel without
     // its own regex or prefix space; a ByteLevel decoder; no truncation, padding or
@@ -1626,6 +1637,8 @@ class BpeTokenizer final : public ITokenizer {
     // dropout, an unknown token or subword affixes. Any other layout would be tokenized
     // differently from the reference without notice, so it rejects the bundle.
     static void check_supported_layout(const nlohmann::json& j) {
+        if (j.contains("version") && j["version"] != "1.0")
+            unsupported("version", j["version"]);
         if (j.contains("normalizer") && !j["normalizer"].is_null() && !is_nfc(j["normalizer"]))
             unsupported("normalizer", j["normalizer"]);
         for (const char* field : {"truncation", "padding"}) {
@@ -1633,24 +1646,24 @@ class BpeTokenizer final : public ITokenizer {
                 unsupported(field, j[field]);
         }
         const auto post = j.value("post_processor", nlohmann::json());
-        if (!post.is_null() && !(post.is_object() && post.value("type", "") == "ByteLevel"))
+        if (!post.is_null() && !bytelevel_layout(post))
             unsupported("post_processor", post);
         const auto pre = j.value("pre_tokenizer", nlohmann::json());
         const auto steps = pre.is_object() && pre.value("type", "") == "Sequence"
                                ? pre.value("pretokenizers", nlohmann::json())
                                : nlohmann::json();
-        const bool qwen =
-            steps.is_array() && steps.size() == 2 && steps[0].is_object() && steps[1].is_object() &&
-            steps[0].value("type", "") == "Split" && steps[0].contains("pattern") &&
-            steps[0]["pattern"].is_object() &&
-            steps[0]["pattern"].value("Regex", "") == kQwenSplitPattern &&
-            steps[0].value("behavior", "") == "Isolated" && !flag(steps[0], "invert", false) &&
-            steps[1].value("type", "") == "ByteLevel" &&
-            !flag(steps[1], "add_prefix_space", true) && !flag(steps[1], "use_regex", true);
+        const bool qwen = steps.is_array() && steps.size() == 2 && steps[0].is_object() &&
+                          steps[1].is_object() && steps[0].value("type", "") == "Split" &&
+                          steps[0].contains("pattern") && steps[0]["pattern"].is_object() &&
+                          steps[0]["pattern"].value("Regex", "") == kQwenSplitPattern &&
+                          steps[0].value("behavior", "") == "Isolated" &&
+                          has_boolean(steps[0], "invert") && !flag(steps[0], "invert", false) &&
+                          bytelevel_layout(steps[1]) && !flag(steps[1], "add_prefix_space", true) &&
+                          !flag(steps[1], "use_regex", true);
         if (!qwen)
             unsupported("pre_tokenizer", pre);
         const auto decoder = j.value("decoder", nlohmann::json());
-        if (!decoder.is_object() || decoder.value("type", "") != "ByteLevel")
+        if (!bytelevel_layout(decoder))
             unsupported("decoder", decoder);
         const auto& model = j["model"];
         if (model.value("type", "BPE") != "BPE" || flag(model, "byte_fallback", false) ||

@@ -26,12 +26,12 @@ set_target_properties(trtmc_model_longcat_image PROPERTIES
 install(TARGETS trtmc_model_longcat_image LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
-    add_executable(test_longcat_image_host ../tests/cpp/test_host.cpp conditioning.cpp sampling.cpp)
+    add_executable(test_longcat_image_host ../tests/cpp/test_host.cpp conditioning.cpp sampling.cpp bpe_tokenizer.cpp)
     target_include_directories(test_longcat_image_host PRIVATE
         ${PROJECT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/core/runtime/include
     )
-    target_link_libraries(test_longcat_image_host PRIVATE ICU::uc)
+    target_link_libraries(test_longcat_image_host PRIVATE ICU::uc nlohmann_json::nlohmann_json)
     target_compile_options(test_longcat_image_host PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME longcat_image_host COMMAND test_longcat_image_host)
 endif()

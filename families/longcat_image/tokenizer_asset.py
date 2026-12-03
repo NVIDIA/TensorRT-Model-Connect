@@ -108,6 +108,15 @@ def check_tokenizer_layout(tokenizer_json: bytes) -> None:
             raise unsupported(key, value)
         return value
 
+    def bytelevel_layout(value):
+        return (
+            isinstance(value, dict)
+            and value.get("type") == "ByteLevel"
+            and isinstance(value.get("add_prefix_space"), bool)
+            and isinstance(value.get("trim_offsets"), bool)
+            and ("use_regex" not in value or isinstance(value["use_regex"], bool))
+        )
+
     if not isinstance(raw, dict):
         raise unsupported("document", raw)
 
@@ -119,6 +128,8 @@ def check_tokenizer_layout(tokenizer_json: bytes) -> None:
         children = norm.get("normalizers")
         return norm.get("type") == "Sequence" and isinstance(children, list) and all(map(is_nfc, children))
 
+    if raw.get("version", "1.0") != "1.0":
+        raise unsupported("version", raw["version"])
     normalizer = raw.get("normalizer")
     if normalizer is not None and not is_nfc(normalizer):
         raise unsupported("normalizer", normalizer)
@@ -126,7 +137,7 @@ def check_tokenizer_layout(tokenizer_json: bytes) -> None:
         if raw.get(field) is not None:
             raise unsupported(field, raw[field])
     post = raw.get("post_processor")
-    if post is not None and not (isinstance(post, dict) and post.get("type") == "ByteLevel"):
+    if post is not None and not bytelevel_layout(post):
         raise unsupported("post_processor", post)
     pre = raw.get("pre_tokenizer")
     steps = pre.get("pretokenizers") if isinstance(pre, dict) and pre.get("type") == "Sequence" else None
@@ -139,14 +150,14 @@ def check_tokenizer_layout(tokenizer_json: bytes) -> None:
         and isinstance(pattern, dict)
         and pattern.get("Regex") == QWEN_SPLIT_PATTERN
         and split.get("behavior") == "Isolated"
-        and not flag(split, "invert")
-        and byte_level.get("type") == "ByteLevel"
+        and split.get("invert") is False
+        and bytelevel_layout(byte_level)
         and not flag(byte_level, "add_prefix_space", True)
         and not flag(byte_level, "use_regex", True)
     ):
         raise unsupported("pre_tokenizer", pre)
     decoder = raw.get("decoder")
-    if not isinstance(decoder, dict) or decoder.get("type") != "ByteLevel":
+    if not bytelevel_layout(decoder):
         raise unsupported("decoder", decoder)
     bpe = raw.get("model")
     if not isinstance(bpe, dict) or not isinstance(bpe.get("vocab"), dict):
