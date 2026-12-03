@@ -1,0 +1,33 @@
+{
+  "name": "openmed-chemicaldetect-euromed",
+  "hf_id": "OpenMed/OpenMed-NER-ChemicalDetect-EuroMed-212M",
+  "hf_revision": "5ab702762c0b54489e3274695c5a241900b172f7",
+  "bundle": "openmed-chemicaldetect-euromed.bundle",
+  "family": "eurobert",
+  "task": "text_to_head_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "euromed-medications",
+      "premerge": true,
+      "prompt": "The sample contained acetylsalicylic acid and caffeine. A separate sample contained ibuprofen."
+    },
+    {
+      "name": "euromed-laboratory",
+      "premerge": true,
+      "prompt": "Ethanol and sodium chloride were measured in the first solution.\nAcetone was detected in the second solution."
+    },
+    {
+      "name": "euromed-negative",
+      "premerge": true,
+      "prompt": "The report contains the appointment time, the room number, and the names of the participants."
+    },
+    {
+      "name": "euromed-context-limit",
+      "premerge": true,
+      "prompt": "The analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements gave consistent results. A separate record lists caffeine, acetylsalicylic acid, and ibuprofen on the labels of three standards. The operator confirmed the sample identifiers before writing the summary. No additional compounds were reported in the control.\n\nThe analytical team recorded the composition of several reference samples. The first solution contained ethanol and water. The second contained acetone and sodium chloride. Replicate measurements"
+    }
+  ]
+}
