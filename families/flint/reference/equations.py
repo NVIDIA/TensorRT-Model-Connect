@@ -14,19 +14,25 @@ from safetensors import safe_open
 
 
 class Reference:
-    def __init__(self, directory):
+    def __init__(self, directory, device="cpu"):
         self.root = Path(directory)
+        self.device = torch.device(device)
         self.config = json.loads((self.root / "config.json").read_text())
         self.files = json.loads((self.root / "model.safetensors.index.json").read_text())[
             "weight_map"
         ]
         self.readers = {}
+        self.weights = {}
 
     def weight(self, name):
         filename = self.files[name]
         if filename not in self.readers:
             self.readers[filename] = safe_open(self.root / filename, framework="pt", device="cpu")
-        return self.readers[filename].get_tensor(name)
+        if self.device.type == "cpu":
+            return self.readers[filename].get_tensor(name)
+        if name not in self.weights:
+            self.weights[name] = self.readers[filename].get_tensor(name).to(self.device)
+        return self.weights[name]
 
     def norm(self, x, prefix):
         f = x.float()
@@ -61,7 +67,7 @@ class Reference:
         q, k = self.norm(q, a + ".q_norm.weight"), self.norm(k, a + ".k_norm.weight")
         if index not in c["no_rope_layer_indices"]:
             inv = c["rope_theta"] ** (
-                -torch.arange(0, c["head_dim"], 2, dtype=torch.float32) / c["head_dim"]
+                -torch.arange(0, c["head_dim"], 2, dtype=torch.float32, device=x.device) / c["head_dim"]
             )
             angle = (inv * position).repeat(2)
 
@@ -100,24 +106,29 @@ class Reference:
             output = routed.to(x.dtype) + self.swiglu(normalized, m + ".shared_expert")
         return x + output, k, v
 
-    @torch.inference_mode()
-    def logits_for_tokens(self, tokens):
+    def new_cache(self):
         c = self.config
-        caches = [
-            (
-                torch.empty(c["num_key_value_heads"], 0, c["head_dim"], dtype=torch.bfloat16),
-                torch.empty(c["num_key_value_heads"], 0, c["head_dim"], dtype=torch.bfloat16),
-            )
+        shape = (c["num_key_value_heads"], 0, c["head_dim"])
+        return [
+            (torch.empty(shape, dtype=torch.bfloat16, device=self.device),
+             torch.empty(shape, dtype=torch.bfloat16, device=self.device))
             for _ in range(c["num_hidden_layers"])
         ]
-        embedding = self.weight("model.embed_tokens.weight")
+
+    def step(self, token, position, caches):
+        c = self.config
+        x = self.weight("model.embed_tokens.weight")[token].reshape(1, -1)
+        for index, (k, v) in enumerate(caches):
+            mask = torch.zeros(1, 1, k.shape[1] + 1, device=x.device)
+            x, k, v = self.layer(index, x, k, v, mask, position)
+            if c["layer_types"][index] == "sliding_attention":
+                k, v = k[:, -(c["sliding_window"] - 1):], v[:, -(c["sliding_window"] - 1):]
+            caches[index] = k, v
+        normalized = self.norm(x, "model.norm.weight").float()
+        return self.linear(normalized, "lm_head.weight")[0].float()
+
+    @torch.inference_mode()
+    def logits_for_tokens(self, tokens):
+        caches = self.new_cache()
         for position, token in enumerate(tokens):
-            x = embedding[token].reshape(1, -1)
-            for index, (k, v) in enumerate(caches):
-                mask = torch.zeros(1, 1, k.shape[1] + 1)
-                x, k, v = self.layer(index, x, k, v, mask, position)
-                if c["layer_types"][index] == "sliding_attention":
-                    k, v = k[:, -(c["sliding_window"] - 1) :], v[:, -(c["sliding_window"] - 1) :]
-                caches[index] = k, v
-            normalized = self.norm(x, "model.norm.weight").float()
-            yield self.linear(normalized, "lm_head.weight")[0].float().numpy()
+            yield self.step(token, position, caches).cpu().numpy()

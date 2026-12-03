@@ -34,7 +34,7 @@ def test_checkpoint_layer(layer):
     from families.flint.model import engine
     from families.flint.weights import Weights
     from families.flint.tests.gpu_runner import run
-    from families.flint.tests.reference import Reference
+    from families.flint.reference.equations import Reference
 
     torch.set_num_threads(8)
     root = checkpoint_dir()

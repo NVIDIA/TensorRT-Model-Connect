@@ -15,7 +15,7 @@ import json
 import math
 import os
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -847,7 +847,8 @@ def chrf(units: Sequence[Sequence[float]]) -> float:
     return _chrf_metric()._compute_score_from_stats([sum(column) for column in zip(*units)]).score
 
 
-def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[int, Any]) -> list[float]:
+def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[int, Any], *,
+                   foreground_threshold: float = 0.0) -> list[float]:
     """Per object: the IoU of the highest-scoring predicted mask (``masks``: num_masks x H x W logits or
     0/1, ``iou_scores``) with the gold object mask (a polygon on the image)."""
     import numpy as np
@@ -866,7 +867,7 @@ def mask_iou_units(problems: Sequence[Mapping[str, Any]], observations: Mapping[
             continue
         scores = list(observation.get("iou_scores") or [0.0] * count)[:count]
         best = int(np.argmax(scores)) if scores else 0
-        predicted = values.reshape(count, height, width)[best] > 0
+        predicted = values.reshape(count, height, width)[best] > foreground_threshold
         if predicted.shape != gold.shape:
             rows = np.arange(gold.shape[0]) * height // gold.shape[0]
             columns = np.arange(gold.shape[1]) * width // gold.shape[1]
@@ -1111,7 +1112,8 @@ def _value_answer(problem: Mapping[str, Any], observation: Mapping[str, Any]) ->
 # output that does not is a missing answer (an error), never scored as zeros or an empty prediction.
 ANSWERS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], bool]] = {
     "chrf": _text_answer, "wer": _text_answer, "cer": _text_answer, "coco_map": _detections_answer, "forecast_mse": _forecast_answer,
-    "miou": _label_map_answer, "point_miou": _point_labels_answer, "mask_iou": _masks_answer, "precomputed_mean": _value_answer,
+    "miou": _label_map_answer, "point_miou": _point_labels_answer, "mask_iou": _masks_answer,
+    "probability_mask_iou": _masks_answer, "precomputed_mean": _value_answer,
     "sts_spearman": _vector_answer, "rerank_ndcg": _scores_answer, "retrieval_ndcg": _vector_answer,
     "retrieval_ndcg10": _vector_answer}
 
@@ -1130,6 +1132,8 @@ CORPUS: dict[str, tuple[Callable, Callable, bool]] = {"chrf": (translation_units
                                                       "miou": (miou_units, miou, True),
                                                       "point_miou": (point_miou_units, miou, True),
                                                       "mask_iou": (mask_iou_units, mean_percent, True),
+                                                      "probability_mask_iou": (partial(mask_iou_units, foreground_threshold=0.5),
+                                                                               mean_percent, True),
                                                       "precomputed_mean": (precomputed_units, mean, True),
                                                       "wer": (wer_units, wer, False),
                                                       "cer": (cer_units, wer, False),  # the same error rate
