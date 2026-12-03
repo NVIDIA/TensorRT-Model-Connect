@@ -19,17 +19,21 @@ def _object(data: dict, key: str) -> dict:
     return value
 
 
-def _int(data: dict, key: str, minimum: int = 1) -> int:
+def _int(data: dict, key: str, minimum: int = 1, maximum: int = 2**31 - 1) -> int:
     value = data.get(key)
-    if type(value) is not int or not minimum <= value <= 2**31 - 1:
-        raise ValueError(f"{key} must be an integer in [{minimum}, 2147483647]")
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{key} must be an integer in [{minimum}, {maximum}]")
     return value
 
 
 def _number(data: dict, key: str) -> float:
     value = data.get(key)
-    if type(value) not in (int, float) or not 0 < value <= 3.402823466e38 or not isfinite(value):
-        raise ValueError(f"{key} must be positive and representable in FP32")
+    if (
+        type(value) not in (int, float)
+        or not 2**-126 <= value <= 3.402823466e38
+        or not isfinite(value)
+    ):
+        raise ValueError(f"{key} must be positive and normal in FP32")
     return float(value)
 
 
@@ -86,11 +90,13 @@ class TextConfig:
     def from_dict(cls, data: dict) -> TextConfig:
         _require(data, "model_type", "exaone4_5_text")
         _require(data, "hidden_act", "silu")
-        hidden = _int(data, "hidden_size")
+        hidden = _int(data, "hidden_size", maximum=16384)
         heads = _int(data, "num_attention_heads")
-        kv_heads = _int(data, "num_key_value_heads")
-        if hidden % heads or (hidden // heads) % 2:
-            raise ValueError("num_attention_heads must partition hidden_size into even heads")
+        kv_heads = _int(data, "num_key_value_heads", maximum=128)
+        if hidden % heads or (hidden // heads) % 2 or hidden // heads > 256:
+            raise ValueError(
+                "num_attention_heads must partition hidden_size into even heads of width at most 256"
+            )
         if heads % kv_heads:
             raise ValueError("num_key_value_heads must divide num_attention_heads")
         if "head_dim" in data:
@@ -98,7 +104,7 @@ class TextConfig:
         layer_types = data.get("layer_types")
         if (
             not isinstance(layer_types, list)
-            or len(layer_types) != _int(data, "num_hidden_layers")
+            or len(layer_types) != _int(data, "num_hidden_layers", maximum=128)
             or any(kind not in ("sliding_attention", "full_attention") for kind in layer_types)
         ):
             raise ValueError(
@@ -148,14 +154,16 @@ class VisionConfig:
         _require(data, "out_hidden_size", text_hidden_size)
         _require(data, "hidden_act", "silu")
         _require(data, "in_channels", 3)
-        hidden = _int(data, "hidden_size")
+        hidden = _int(data, "hidden_size", maximum=16384)
         heads = _int(data, "num_heads")
-        kv_heads = _int(data, "num_key_value_heads")
-        if hidden % heads or (hidden // heads) % 4:
-            raise ValueError("num_heads must partition hidden_size into heads divisible by four")
+        kv_heads = _int(data, "num_key_value_heads", maximum=128)
+        if hidden % heads or (hidden // heads) % 4 or hidden // heads > 256:
+            raise ValueError(
+                "num_heads must partition hidden_size into heads of width divisible by four and at most 256"
+            )
         if heads % kv_heads:
             raise ValueError("num_key_value_heads must divide num_heads")
-        depth = _int(data, "depth")
+        depth = _int(data, "depth", maximum=128)
         full = data.get("fullatt_block_indexes")
         if (
             not isinstance(full, list)
@@ -163,11 +171,14 @@ class VisionConfig:
             or len(full) != len(set(full))
         ):
             raise ValueError("fullatt_block_indexes must contain distinct vision layer indices")
-        patch_size = _int(data, "patch_size")
-        merge_size = _int(data, "spatial_merge_size")
+        patch_size = _int(data, "patch_size", maximum=32)
+        merge_size = _int(data, "spatial_merge_size", maximum=8)
         window_size = _int(data, "window_size")
-        if window_size % (patch_size * merge_size):
-            raise ValueError("window_size must be divisible by patch_size * spatial_merge_size")
+        if (
+            window_size % (patch_size * merge_size)
+            or window_size // (patch_size * merge_size) > 128
+        ):
+            raise ValueError("window_size must span an integral number of merge cells, at most 128")
         return cls(
             hidden,
             _int(data, "intermediate_size"),
@@ -177,7 +188,7 @@ class VisionConfig:
             frozenset(full),
             window_size // (patch_size * merge_size),
             patch_size,
-            _int(data, "temporal_patch_size"),
+            _int(data, "temporal_patch_size", maximum=4),
             merge_size,
         )
 
@@ -203,12 +214,12 @@ class ModelConfig:
         vision_config = VisionConfig.from_dict(
             _object(data, "vision_config"), text_config.hidden_size
         )
-        vocab = _int(data, "vocab_size")
+        vocab = _int(data, "vocab_size", maximum=1048576)
         _require(text, "vocab_size", vocab)
         tokens = (
-            _int(text, "eos_token_id", 0),
+            _int(text, "eos_token_id"),
             *(
-                _int(data, key, 0)
+                _int(data, key)
                 for key in (
                     "image_token_id",
                     "vision_start_token_id",

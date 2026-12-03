@@ -196,3 +196,36 @@ def test_text_rotary_pairs_channels_across_head_halves():
     torch.cuda.synchronize()
     expected = torch.cat((-rows[..., 8:], rows[..., :8]), dim=-1)
     assert torch.equal(rotated, expected)
+
+
+@pytest.mark.trt
+def test_bf16_storage_is_live_when_builder_serializes(monkeypatch):
+    import weakref
+
+    import tensorrt as trt
+
+    from families.exaone4_5.checkpoint import BF16
+    from families.exaone4_5.graph import build_plan, record_output
+
+    builder_factory = trt.Builder
+    retained = []
+
+    class BuilderProbe:
+        def __init__(self, logger):
+            self.builder = builder_factory(logger)
+
+        def __getattr__(self, name):
+            return getattr(self.builder, name)
+
+        def build_serialized_network(self, network, config):
+            assert retained[0]() is not None, "released BF16 constant before serialization"
+            return self.builder.build_serialized_network(network, config)
+
+    def populate(net):
+        weights = np.ones((1, 16), dtype=BF16)
+        retained.append(weakref.ref(weights))
+        source = net.network.add_input("source", trt.bfloat16, (1, 16))
+        record_output(net.network, "projected", net.linear(source, weights))
+
+    monkeypatch.setattr(trt, "Builder", BuilderProbe)
+    assert build_plan(populate, {"source": ((1, 16),) * 3}, False) is not None

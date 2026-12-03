@@ -8,6 +8,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
@@ -57,6 +58,9 @@ def pytest_generate_tests(metafunc):
         family_selected or any(name.startswith("exaone-4-5-") for name in cases | models)
     ):
         raise pytest.UsageError("EXAONE 4.5 selection matched no testcase")
+    elif not models and not selected:
+        # Another family may own the selection. Inspect the session after collection.
+        selected = [None]
     metafunc.parametrize("case_name", selected)
 
 
@@ -143,7 +147,25 @@ def _required_env(name):
     return value
 
 
-def test_e2e(case_name, checkpoint, bundle, reference_python, tmp_path):
+def _require_selected(case_name, request):
+    cases = _options(request.config, "--e2e-testcase")
+    if cases:
+        collected = {
+            item.callspec.params["case_name"]
+            for item in request.session.items
+            if hasattr(item, "callspec") and isinstance(item.callspec.params.get("case_name"), str)
+        }
+        if unknown := cases - collected:
+            pytest.fail(f"No collected E2E testcase matches {sorted(unknown)}")
+    if case_name is None:
+        pytest.skip("another family owns the testcase selection")
+
+
+def test_e2e(case_name, request, tmp_path):
+    _require_selected(case_name, request)
+    checkpoint = request.getfixturevalue("checkpoint")
+    bundle = request.getfixturevalue("bundle")
+    reference_python = request.getfixturevalue("reference_python")
     case = CASES[case_name]
     image = _asset(case, tmp_path)
     prompt = case["prompt"]
@@ -193,5 +215,39 @@ def test_e2e(case_name, checkpoint, bundle, reference_python, tmp_path):
     native_ids, reference_ids = native["token_ids"], reference["token_ids"]
     native_text, reference_text = native["text"], reference["text"]
     expected = case["visible_text"].casefold()
+    normalized_native = native_text.strip().casefold()
+    normalized_reference = reference_text.strip().casefold()
+    native_file, reference_file = tmp_path / "native_ids.npy", tmp_path / "reference_ids.npy"
+    np.save(native_file, np.asarray(native_ids, dtype=np.int64))
+    np.save(reference_file, np.asarray(reference_ids, dtype=np.int64))
+    token_mismatches = abs(len(native_ids) - len(reference_ids)) + sum(
+        a != b for a, b in zip(native_ids, reference_ids, strict=False)
+    )
+    text_mismatch = int(normalized_native != normalized_reference)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Greedy comparison with Transformers 5.14.1",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_file,
+            "reference": reference_file,
+            "checks": [
+                {
+                    "name": name,
+                    "label": label,
+                    "scope": "independent_reference",
+                    "actual": count,
+                    "operator": "==",
+                    "expected": 0,
+                    "passed": count == 0,
+                }
+                for name, label, count in (
+                    ("token_mismatches", "Greedy token mismatches", token_mismatches),
+                    ("text_mismatch", "Normalized OCR text mismatch", text_mismatch),
+                )
+            ],
+        },
+    )
     assert native_ids == reference_ids
-    assert native_text.strip().casefold() == reference_text.strip().casefold() == expected
+    assert normalized_native == normalized_reference == expected

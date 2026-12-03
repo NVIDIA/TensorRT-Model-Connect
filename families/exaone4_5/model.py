@@ -64,9 +64,57 @@ def _validate_preprocessor(directory, config):
     return minimum, maximum
 
 
+def _validate_tokenizer_encoding(data):
+    if data.get("normalizer") != {"type": "NFC"}:
+        raise ValueError("EXAONE tokenizer requires NFC normalization")
+    for key in ("truncation", "padding"):
+        if data.get(key) is not None:
+            raise ValueError(f"unsupported EXAONE tokenizer {key}")
+    post = data.get("post_processor")
+    if post is not None and (not isinstance(post, dict) or post.get("type") != "ByteLevel"):
+        raise ValueError("unsupported EXAONE tokenizer post_processor")
+    model = data["model"]
+    if (
+        model["type"] != "BPE"
+        or model.get("byte_fallback", False)
+        or any(
+            model.get(key) is not None
+            for key in ("unk_token", "dropout", "continuing_subword_prefix", "end_of_word_suffix")
+        )
+    ):
+        raise ValueError("unsupported EXAONE tokenizer model")
+    pre = data["pre_tokenizer"]
+    parts = pre.get("pretokenizers", [])
+    if pre.get("type") != "Sequence" or len(parts) < 2:
+        raise ValueError("unsupported EXAONE tokenizer pre_tokenizer")
+    if any(
+        part.get("type") != "Split"
+        or part.get("behavior") != "Isolated"
+        or part.get("invert", False)
+        or "Regex" not in part.get("pattern", {})
+        for part in parts[:-1]
+    ):
+        raise ValueError("unsupported EXAONE tokenizer split stage")
+    byte = parts[-1]
+    if (
+        byte.get("type") != "ByteLevel"
+        or byte.get("add_prefix_space", False)
+        or byte.get("use_regex", True)
+        or data["decoder"].get("type") != "ByteLevel"
+    ):
+        raise ValueError("unsupported EXAONE tokenizer byte decoding")
+    if any(
+        item.get(flag, False)
+        for item in data["added_tokens"]
+        for flag in ("single_word", "lstrip", "rstrip", "normalized")
+    ):
+        raise ValueError("unsupported EXAONE tokenizer added-token matching flags")
+
+
 def _validate_tokenizer(directory, config):
     path = directory / "tokenizer.json"
     data = read_json(path)
+    _validate_tokenizer_encoding(data)
     tokenizer = Tokenizer.from_file(str(path))
     if tokenizer.get_vocab_size() != config.vocab_size:
         raise ValueError("EXAONE tokenizer and model vocabularies differ")
@@ -82,8 +130,6 @@ def _validate_tokenizer(directory, config):
     ):
         if _FRAME_TOKENS[marker] != token:
             raise ValueError(f"EXAONE tokenizer and configuration disagree for {marker!r}")
-    if data.get("normalizer") != {"type": "NFC"}:
-        raise ValueError("EXAONE tokenizer requires NFC normalization")
     return path.read_bytes()
 
 

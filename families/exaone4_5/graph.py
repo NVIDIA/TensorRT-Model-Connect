@@ -166,7 +166,8 @@ def build_plan(populate, shapes, verbose):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
-    populate(_Network(network))
+    graph = _Network(network)
+    populate(graph)
     profile = builder.create_optimization_profile()
     for name, (low, optimum, high) in shapes.items():
         profile.set_shape(name, low, optimum, high)
