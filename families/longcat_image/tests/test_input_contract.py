@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+
+import pytest
+
+from families.longcat_image import model
+from families.longcat_image.tests.test_e2e import CASES, _require_selection
+
+
+@pytest.mark.parametrize("field,value", [("rescale_factor", 0.01), ("resample", 2)])
+def test_checkpoint_preprocessing_rejects_mismatched_pixel_math(monkeypatch, field, value):
+    def check(root, path, expected, defaults=None):
+        if path == "text_processor/preprocessor_config.json":
+            assert field in expected
+            assert expected[field] != value
+            assert defaults[field] == expected[field]
+
+    monkeypatch.setattr(model, "_checked_json", check)
+    model._validate_checkpoint(None)
+
+
+def test_testcase_owned_by_other_family_is_skipped():
+    def getoption(option):
+        return ["other-case"] if option == "--e2e-testcase" else None
+
+    item = SimpleNamespace(
+        name="test_official_checkpoint_e2e[other-case]",
+        callspec=SimpleNamespace(params={"case_name": "other-case"}),
+    )
+    request = SimpleNamespace(config=SimpleNamespace(getoption=getoption), session=SimpleNamespace(items=[item]))
+    with pytest.raises(pytest.skip.Exception):
+        _require_selection(next(iter(CASES)), request)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"normalizer": {"type": "NFKC"}},
+        {"added_tokens": [{"id": 0, "content": "A", "lstrip": True}]},
+        {"added_tokens": [{"id": 0, "content": "A", "special": None}]},
+    ],
+)
+def test_tokenizer_rejects_layout_the_native_loader_does_not_support(override):
+    import json
+
+    from families.longcat_image.tokenizer_asset import QWEN_SPLIT_PATTERN, check_tokenizer_layout
+
+    raw = {
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT_PATTERN}, "behavior": "Isolated"},
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+            ],
+        },
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {"A": 0}, "merges": []},
+    }
+    check_tokenizer_layout(json.dumps(raw).encode())
+    with pytest.raises(ValueError, match="not supported"):
+        check_tokenizer_layout(json.dumps(raw | override).encode())
+
+
+def test_tokenizer_requires_complete_byte_alphabet():
+    import json
+
+    from families.longcat_image.tokenizer_asset import check_tokenizer_ids
+
+    with pytest.raises(ValueError, match="ByteLevel vocabulary"):
+        check_tokenizer_ids(json.dumps({"model": {"vocab": {"A": 0}}}).encode(), 152064)
