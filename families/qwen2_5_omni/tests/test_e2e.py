@@ -3,9 +3,10 @@
 
 """Pinned Qwen2.5 Omni Thinker parity through native incremental text continuation.
 
-The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. An
-FP8 bundle (``quantization`` in the manifest) must start with the reference's
-first ``min_equal_prefix_tokens`` tokens and contain the expected word.
+The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. A
+16-bit (FP16 / BF16) or FP8 (``quantization`` in the manifest) bundle must start
+with the reference's first ``min_equal_prefix_tokens`` tokens and contain the
+expected word.
 """
 
 from __future__ import annotations
@@ -290,7 +291,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     )
     reference = complete.thinker
     quantized = manifest.get("quantization") not in (None, "none")
-    if quantized:
+    # 16-bit and FP8 bundles round differently from the FP32 reference: prefix and word checks.
+    approximate = quantized or manifest["precision"] != "fp32"
+    if approximate:
         record_evidence(
             "thresholds",
             {
@@ -352,7 +355,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                 path = tmp_path / f"{role}-comparison-{sample_index}.json"
                 path.write_text(json.dumps(output, ensure_ascii=False, indent=2))
                 pair[role] = path
-            if quantized:
+            if approximate:
                 word = case["expected_words"][sample_index]
                 checks = [
                     (
@@ -394,17 +397,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             )
 
         assert expected_text.strip()
-        if quantized:
-            # FP8 changes the logits a little: the answer must start with the reference's
-            # tokens and contain the expected word; later tokens may leave it after a near tie.
+        if approximate:
+            # FP16 / BF16 / FP8 change the logits a little: the answer must start with the
+            # reference's tokens and contain the expected word; later tokens may leave it after
+            # a near tie.
             assert case["expected_words"][sample_index] in expected_text
             assert _equal_prefix(payload, expected_ids) >= case["min_equal_prefix_tokens"], {
                 "native": payload,
                 "reference": expected_ids,
             }
             assert case["expected_words"][sample_index] in payload["text"], payload
+            label = "FP8" if quantized else manifest["precision"].upper()
             print(
-                f"Qwen2.5 Omni Thinker FP8 answer {payload['text']!r} (reference {expected_text!r})"
+                f"Qwen2.5 Omni Thinker {label} answer {payload['text']!r} "
+                f"(reference {expected_text!r})"
             )
             continue
         assert payload["token_ids"] == expected_ids
