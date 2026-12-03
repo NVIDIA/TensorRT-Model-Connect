@@ -74,11 +74,13 @@ TensorMap Pipeline::forward(ITrtModule& module, InputBuffers& buffers, const Ten
             if (shape.size() != tensor.shape.size() ||
                 std::any_of(shape.begin(), shape.end(), [](auto extent) { return extent <= 0; }))
                 throw std::runtime_error("vits invalid engine input profile: " + name);
-            buffer =
-                buffers.try_emplace(name, std::move(shape), tensor.dtype, module.stream()).first;
+            DeviceTensor allocated(std::move(shape), tensor.dtype, module.stream());
+            if (!allocated.ok())
+                throw std::runtime_error("vits could not allocate device input: " + name);
+            buffer = buffers.try_emplace(name, std::move(allocated)).first;
         }
         auto& device = buffer->second;
-        if (!device.ok() || tensor.nbytes() > device.nbytes())
+        if (tensor.nbytes() > device.nbytes())
             throw std::runtime_error("vits missing device input capacity: " + name);
         module.bind_external(name, device.data(), tensor.shape);
         // The synchronous transfer consumes the host source before returning.
