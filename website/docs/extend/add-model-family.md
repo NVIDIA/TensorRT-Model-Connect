@@ -228,7 +228,7 @@ from (`upstream/main` or `github/main`):
 | --- | --- | --- |
 | `Community CPU / Source quality` | `python3 -m tools.community_ci source-quality --base <base-ref>` | the `core/runtime` complexity ceiling across that whole directory; `ruff` and `clang-format` on changed files only; model architecture contracts |
 | `Community CPU / Ownership and impact` | `python3 -m tools.community_ci impact --base <base-ref>` | ownership resolution and the CPU test scope your change selects |
-| `Community CPU / Unit / C++ and Python` | `python3 -m tools.community_ci unit` | compiles the C++ and runs the source-only C++ and Python unit tests in the CI container |
+| `Community CPU / Unit / Python` & `Community CPU / Unit / C++` | `python3 -m tools.community_ci unit` (or `unit-python` / `unit-cpp`) | compiles the C++ and runs the source-only Python and C++ unit tests in parallel hardened CI containers |
 | `Community CPU / Docs` | `cd website && npm ci && npm run test:model-support && npm run build` | the generated model support inventory and the production documentation build |
 | `Community CPU / AIPerf qualification` | in a separate virtual environment, `pip install -r apps/aiperf_qual/requirements.txt pytest`, `pip install --no-deps apps/aiperf_qual/plugins`, then `CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 PYTHONPATH=apps/aiperf_qual:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python -m pytest apps/aiperf_qual/tests -m "not gpu and not trt"` | the AIPerf qualification application against the catalog. A new profile the application cannot qualify yet is left out with its reason; it does not fail this job |
 
