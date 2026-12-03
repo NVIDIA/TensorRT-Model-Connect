@@ -62,7 +62,8 @@ def _plan(trt, builder, weights, populate, *, dynamic=False):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-    populate(Graph(network, weights))
+    graph = Graph(network, weights)
+    populate(graph)
     if dynamic:
         profile = builder.create_optimization_profile()
         for i in range(network.num_inputs):

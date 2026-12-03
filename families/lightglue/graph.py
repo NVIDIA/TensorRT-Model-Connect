@@ -13,9 +13,12 @@ class Graph:
     def __init__(self, network, weights):
         self.net = network
         self.weights = weights
+        self._constants = []
 
     def constant(self, values, dtype=np.float32):
         array = np.ascontiguousarray(values, dtype=dtype)
+        # TensorRT borrows the buffers until engine serialization finishes.
+        self._constants.append(array)
         return self.net.add_constant(array.shape, array).get_output(0)
 
     def shuffle(self, tensor, *, shape=None, transpose=None):
