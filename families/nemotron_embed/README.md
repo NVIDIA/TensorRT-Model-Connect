@@ -14,3 +14,18 @@ request-byte budget and does not provide request cancellation during tokenizatio
 The public SDK serializes execution on a model handle, so expensive preprocessing
 can delay other requests sharing that handle. Host admission control is required
 even when a request will eventually exceed the token profile.
+
+## Precision
+
+The default build precision is bf16, the type stored in the checkpoint;
+`--precision fp32` remains available. Linears, attention and the residual
+stream run in the build precision; RMSNorm statistics, SiLU, mean pooling and
+the L2 normalization run in float32, and the returned embedding is float32.
+fp16 is rejected because its accuracy changed between two builds of the same
+graph.
+
+At a 256-token profile with one sequence, a full request (input copy, engine,
+output copy) takes 1.48 ms (B200) and 1.37 ms (B300) in bf16, versus 11.2 ms
+and 10.5 ms in fp32, with TensorRT 11.4. Against the float32 PyTorch
+reference on 192 held-out WikiText queries and documents, bf16 embeddings have
+cosine >= 0.99992 and the same top-1 retrieval result for every query.
