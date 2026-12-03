@@ -116,8 +116,8 @@ def _validate_tokenizer(directory, config):
     data = read_json(path)
     _validate_tokenizer_encoding(data)
     tokenizer = Tokenizer.from_file(str(path))
-    if tokenizer.get_vocab_size() != config.vocab_size:
-        raise ValueError("EXAONE tokenizer and model vocabularies differ")
+    if sorted(tokenizer.get_vocab().values()) != list(range(config.vocab_size)):
+        raise ValueError("EXAONE tokenizer vocabulary IDs must be contiguous and match the model")
     for marker, token in _FRAME_TOKENS.items():
         if tokenizer.encode(marker, add_special_tokens=False).ids != [token]:
             raise ValueError(f"EXAONE tokenizer cannot encode required marker {marker!r}")

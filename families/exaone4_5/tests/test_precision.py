@@ -6,7 +6,8 @@ import pytest
 
 
 @pytest.mark.trt
-def test_rms_norm_stays_finite_when_bf16_input_would_overflow_fp32_squares():
+@pytest.mark.parametrize(("eps", "large"), [(1e-5, 1e20), (1e38, 8e18), (3.4e38, 4e18)])
+def test_rms_norm_preserves_fp32_statistics_and_epsilon(eps, large):
     import tensorrt as trt
     import torch
 
@@ -20,7 +21,7 @@ def test_rms_norm_stays_finite_when_bf16_input_would_overflow_fp32_squares():
     config = builder.create_builder_config()
     source = network.add_input("input", trt.bfloat16, (2, 4))
     graph = _Network(network)
-    result = graph.rms_norm(source, np.ones(4, dtype=BF16), 1e-5, axis=1)
+    result = graph.rms_norm(source, np.ones(4, dtype=BF16), eps, axis=1)
     result.name = "output"
     network.mark_output(result)
     plan = builder.build_serialized_network(network, config)
@@ -30,7 +31,7 @@ def test_rms_norm_stays_finite_when_bf16_input_would_overflow_fp32_squares():
     assert engine is not None
     context = engine.create_execution_context()
     x = torch.tensor(
-        [[0.5, -1.0, 2.0, -0.25], [1e20, -2e20, 3e20, -4e20]],
+        [[0.5, -1.0, 2.0, -0.25], [large, -large, large, -large]],
         device="cuda",
         dtype=torch.bfloat16,
     )
@@ -41,12 +42,9 @@ def test_rms_norm_stays_finite_when_bf16_input_would_overflow_fp32_squares():
     torch.cuda.synchronize()
 
     values = x.double()
-    expected = (values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + 1e-5)).to(
+    expected = (values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + eps)).to(
         torch.bfloat16
     )
-    widened = x.float()
-    old = widened * torch.rsqrt(widened.square().mean(dim=-1, keepdim=True) + 1e-5)
-    assert torch.count_nonzero(old[1]).item() == 0
     assert torch.equal(y, expected)
 
 

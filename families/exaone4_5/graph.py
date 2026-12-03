@@ -76,19 +76,24 @@ class _Network:
         maximum = self.network.add_reduce(
             absolute, trt.ReduceOperation.MAX, 1 << axis, keep_dims=True
         ).get_output(0)
-        # Scale only the rows whose FP32 sum of squares could overflow. A shared
-        # power of two cancels in the normalization and preserves small rows.
-        limit = math.sqrt(float(np.finfo(np.float32).max) / weight.size) / 2
+        # Scale the square and epsilon together so the FP32 reduction and
+        # addition both stay in range. Compute the scaled epsilon in float64
+        # on the host to avoid an underflowing factor-squared intermediate.
+        max_float = float(np.finfo(np.float32).max)
+        limit = math.sqrt(max_float / weight.size) / 2
         large = self.binary(maximum, self.scalar(limit, rank), trt.ElementWiseOperation.GREATER)
+        normal_shift = -1 if eps > max_float / 2 else 0
         factor = self.network.add_select(
-            large, self.scalar(2.0**-80, rank), self.scalar(1.0, rank)
+            large, self.scalar(2.0**-80, rank), self.scalar(math.ldexp(1.0, normal_shift), rank)
         ).get_output(0)
         scaled = self.mul(x, factor)
         mean = self.network.add_reduce(
             self.mul(scaled, scaled), trt.ReduceOperation.AVG, 1 << axis, keep_dims=True
         ).get_output(0)
         epsilon = self.network.add_select(
-            large, self.scalar(0.0, rank), self.scalar(eps, rank)
+            large,
+            self.scalar(math.ldexp(eps, -160), rank),
+            self.scalar(math.ldexp(eps, 2 * normal_shift), rank),
         ).get_output(0)
         root = self.network.add_unary(self.add(mean, epsilon), trt.UnaryOperation.SQRT)
         inverse = self.network.add_unary(root.get_output(0), trt.UnaryOperation.RECIP).get_output(0)

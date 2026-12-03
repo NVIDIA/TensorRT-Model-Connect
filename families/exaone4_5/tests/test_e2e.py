@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -153,7 +154,9 @@ def _require_selected(case_name, request):
         collected = {
             item.callspec.params["case_name"]
             for item in request.session.items
-            if hasattr(item, "callspec") and isinstance(item.callspec.params.get("case_name"), str)
+            if re.fullmatch(r"test_.*e2e\[.+\]", item.name)
+            and hasattr(item, "callspec")
+            and isinstance(item.callspec.params.get("case_name"), str)
         }
         if unknown := cases - collected:
             pytest.fail(f"No collected E2E testcase matches {sorted(unknown)}")
