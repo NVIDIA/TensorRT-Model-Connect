@@ -203,6 +203,8 @@ def build(request, writer):
         for axis in ("height", "width")
     ):
         raise ValueError("vit_mae processor size disagrees with checkpoint patches")
+    if config["image_size"] ** 2 > 16 * 1024 * 1024:
+        raise ValueError("vit_mae target dimensions exceed the preprocessing limit")
     mean = _normalization(processor, "image_mean")
     std = _normalization(processor, "image_std")
     pixels = np.array([[0], [1]], dtype=np.float32)

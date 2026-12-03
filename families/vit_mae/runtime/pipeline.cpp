@@ -54,6 +54,7 @@ Pipeline::run(const internal::ImageToTokenFeaturesRequest& request, internal::Co
             std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float) ||
         image.byte_size != static_cast<std::size_t>(image.height) * image.width * 3 * sizeof(float))
         throw std::invalid_argument("vit_mae requires contiguous float32 RGB input");
+    validate_vit_mae_image_size(image.height, image.width, config_.preprocess);
     const auto* source = static_cast<const float*>(image.data);
     if (!std::all_of(source, source + image.byte_size / sizeof(float), [](float value) {
             return std::isfinite(value) && value >= 0.0F && value <= 1.0F;

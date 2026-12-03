@@ -117,6 +117,18 @@ int main(int argc, char** argv) {
             if (!rejected)
                 throw std::runtime_error("ViT-MAE accepted an invalid image or mask request");
         }
+        std::vector<float> oversized(8193 * 3, 0.5F);
+        const trtmc::ImageInput tall({oversized.data(), oversized.size()}, 8193, 1);
+        bool rejected_oversized = false;
+        try {
+            task.run({tall});
+        } catch (const trtmc::Error& error) {
+            rejected_oversized = error.code() == TRTMC_INVALID_ARGUMENT &&
+                                 std::string_view(error.what()).find("preprocessing limit") !=
+                                     std::string_view::npos;
+        }
+        if (!rejected_oversized)
+            throw std::runtime_error("ViT-MAE accepted an image beyond the preprocessing limit");
         trtmc::ImageInput image({pixels.data(), pixels.size()}, height, width);
         auto recovered = task.run({image});
         const auto values = recovered.features().values;

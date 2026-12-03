@@ -21,6 +21,8 @@ namespace {
 // processor resamples with PIL, and a float resize or a differently
 // normalised kernel lands a few least-significant bits away on every pixel.
 constexpr std::int32_t kPillowPrecisionBits = 22;
+constexpr std::int32_t kMaxImageSide = 8192;
+constexpr std::int64_t kMaxImagePixels = 16 * 1024 * 1024;
 constexpr std::int64_t kPillowScale = std::int64_t{1} << kPillowPrecisionBits;
 constexpr std::int64_t kPillowRounding = std::int64_t{1} << (kPillowPrecisionBits - 1);
 
@@ -109,6 +111,14 @@ std::vector<std::uint8_t> resize_axis(const std::vector<std::uint8_t>& source, s
     return result;
 }
 
+bool vertical_first(std::int32_t input_h, std::int32_t input_w, std::int32_t output_h,
+                    std::int32_t output_w) {
+    // Pillow rounds each pass to bytes, so its choice of the first axis matters.
+    const auto shrink_y = static_cast<std::int64_t>(input_h) - output_h;
+    const auto shrink_x = static_cast<std::int64_t>(input_w) - output_w;
+    return shrink_y > 0 && shrink_y > 2 * shrink_x;
+}
+
 std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_h,
                                         std::int32_t input_w, std::int32_t output_h,
                                         std::int32_t output_w) {
@@ -116,10 +126,7 @@ std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
     });
-    // Pillow rounds each pass to bytes, so its choice of the first axis matters.
-    const auto shrink_y = static_cast<std::int64_t>(input_h) - output_h;
-    const auto shrink_x = static_cast<std::int64_t>(input_w) - output_w;
-    if (shrink_y <= 0 || shrink_y <= 2 * shrink_x) {
+    if (!vertical_first(input_h, input_w, output_h, output_w)) {
         const auto horizontal = resize_axis(input, input_h, input_w, output_w, false);
         return resize_axis(horizontal, input_h, output_w, output_h, true);
     }
@@ -132,6 +139,9 @@ std::vector<std::uint8_t> resize_pillow(const float* source, std::int32_t input_
 void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config) {
     if (config.input_image_h <= 0 || config.input_image_w <= 0)
         throw std::invalid_argument("vit_mae input dimensions must be positive");
+    if (config.input_image_h > kMaxImageSide || config.input_image_w > kMaxImageSide ||
+        static_cast<std::int64_t>(config.input_image_h) * config.input_image_w > kMaxImagePixels)
+        throw std::invalid_argument("vit_mae target dimensions exceed the preprocessing limit");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("vit_mae image mean/std must contain three channels");
     for (std::size_t channel = 0; channel < config.image_mean.size(); ++channel) {
@@ -149,12 +159,28 @@ void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config) {
         throw std::invalid_argument("vit_mae resample must be bilinear (2)");
 }
 
+void validate_vit_mae_image_size(std::int32_t height, std::int32_t width,
+                                 const VitMaePreprocessConfig& config) {
+    if (height <= 0 || width <= 0)
+        throw std::invalid_argument("vit_mae source image must be non-empty");
+    if (height > kMaxImageSide || width > kMaxImageSide ||
+        static_cast<std::int64_t>(height) * width > kMaxImagePixels)
+        throw std::invalid_argument("vit_mae source image exceeds the preprocessing limit");
+    const auto scratch_pixels =
+        vertical_first(height, width, config.input_image_h, config.input_image_w)
+            ? static_cast<std::int64_t>(config.input_image_h) * width
+            : static_cast<std::int64_t>(height) * config.input_image_w;
+    if (scratch_pixels > kMaxImagePixels)
+        throw std::invalid_argument("vit_mae resize intermediate exceeds the preprocessing limit");
+}
+
 std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int32_t image_height,
                                             std::int32_t image_width,
                                             const VitMaePreprocessConfig& config) {
-    if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
+    if (image_pixels == nullptr)
         throw std::invalid_argument("vit_mae source image must be non-empty");
     validate_vit_mae_preprocess(config);
+    validate_vit_mae_image_size(image_height, image_width, config);
 
     // Straight to the target in both axes. There is no shortest-edge rule and
     // no crop to follow it: every pixel of the original is represented,

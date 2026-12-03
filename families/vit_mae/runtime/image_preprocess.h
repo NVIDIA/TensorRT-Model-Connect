@@ -23,6 +23,11 @@ struct VitMaePreprocessConfig {
 
 void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config);
 
+// Limit each source dimension to 8192 and the source and resize scratch to
+// 16 Mi-pixels each. Validate before reading the source pixels.
+void validate_vit_mae_image_size(std::int32_t height, std::int32_t width,
+                                 const VitMaePreprocessConfig& config);
+
 // ViT-MAE squashes the whole image onto the square: no aspect-ratio preservation
 // and no centre crop. Exposed so the unit test can pin both the framing and
 // the choice of filter without running an engine.
