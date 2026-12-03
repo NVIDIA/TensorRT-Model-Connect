@@ -71,9 +71,11 @@ def model_config(config):
         raise ValueError("GOT-OCR 2.0 has unsupported image sequence metadata")
     text = config.get("text_config")
     if text is not None:
-        _check(text, {**TEXT, "model_type": "qwen2", "rope_scaling": None, "use_cache": True})
+        _check(text, {**TEXT, "model_type": "qwen2", "rope_scaling": None, "use_cache": True,
+                      "layer_types": ["full_attention"] * TEXT["num_hidden_layers"]})
         rope = text.get("rope_parameters")
-        _check(rope if rope is not None else {}, {"rope_type": "default", "rope_theta": TEXT["rope_theta"]})
+        _check(rope if rope is not None else {},
+               {"type": "default", "rope_type": "default", "rope_theta": TEXT["rope_theta"]})
         if "rope_theta" not in text and (rope is None or "rope_theta" not in rope):
             raise ValueError("GOT-OCR 2.0 requires an explicit RoPE base for a Qwen2 text override")
         explicit_dimensions = {

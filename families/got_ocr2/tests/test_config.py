@@ -16,6 +16,8 @@ def test_accepts_legacy_image_length_but_uses_projector_geometry():
     {"vision_config": {"patch_size": 32}},
     {"vision_config": {"use_rel_pos": False}},
     {"text_config": {"use_sliding_window": True}},
+    {"text_config": {"layer_types": ["full_attention"] * 23 + ["sliding_attention"]}},
+    {"text_config": {"layer_types": ["full_attention"] * 23}},
     {"text_config": {"num_attention_heads": 16.0}},
     {"text_config": {"rope_theta": float("inf")}},
     {"image_token_index": True},
@@ -49,6 +51,24 @@ def test_text_override_cannot_fall_back_to_qwen2_rope_defaults():
         model_config({"model_type": "got_ocr2", "text_config": text})
     text["rope_parameters"] = {"rope_type": "default", "rope_theta": 1_000_000}
     assert model_config({"model_type": "got_ocr2", "text_config": text})["image_tokens"] == 256
+
+
+@pytest.mark.parametrize("types", [
+    {"type": "linear", "factor": 2.0},
+    {"rope_type": "linear", "factor": 2.0},
+    {"type": "linear", "rope_type": "default"},
+])
+def test_rejects_scaled_rope_under_either_type_key(types):
+    text = {"hidden_size": 1024, "intermediate_size": 2816, "num_attention_heads": 16,
+            "num_key_value_heads": 16, "num_hidden_layers": 24, "vocab_size": 151860,
+            "tie_word_embeddings": True}
+    config = {"model_type": "got_ocr2", "text_config": text}
+    for key in ("type", "rope_type"):
+        text["rope_parameters"] = {key: "default", "rope_theta": 1_000_000}
+        assert model_config(config)["image_tokens"] == 256
+    text["rope_parameters"] = {**types, "rope_theta": 1_000_000}
+    with pytest.raises(ValueError, match="incompatible .*type"):
+        model_config(config)
 
 
 def test_runtime_rejects_a_generation_override(tmp_path, monkeypatch):
