@@ -41,15 +41,16 @@ int main(int argc,char** argv) {
         std::ostringstream output;check(trtmc::cli::dispatch(command,task,output)==0,"document dispatch failed");
         const auto result=nlohmann::json::parse(output.str());
         check(result.at("tokens")==2 && result.at("dim")==2 && result.at("token_features")==std::vector<float>{1,2,3,4},"feature dimensions changed");
-        for (int mode=0;mode<3;++mode) {
+        for (int mode=0;mode<4;++mode) {
             auto invalid=input;
             if (mode==0) invalid["token_ids"][0]=4294967303ULL;
             if (mode==1) invalid["attention_mask"][0]=1.5;
             if (mode==2) invalid["token_type_ids"][0]=-2147483649LL;
+            if (mode==3) invalid["boxes"][0]={0,0,0.5,1,0.5,0,0,1};
             {std::ofstream file(path);file<<invalid.dump();}
             bool rejected=false;
             try {std::ostringstream ignored;(void)trtmc::cli::dispatch(command,task,ignored);} catch (const std::invalid_argument&) {rejected=true;}
-            check(rejected && task.calls==1,"invalid integer reached document family");
+            check(rejected && task.calls==1,"invalid metadata reached document family");
         }
         std::cout<<"Document token metadata, boxes, feature geometry and strict integer parsing passed\n";return 0;
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

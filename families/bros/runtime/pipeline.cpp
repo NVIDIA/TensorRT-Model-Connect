@@ -18,6 +18,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine,Config config):engine_(std
         throw std::invalid_argument("bros unsupported engine or document profile");
 }
 DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) {
+    const std::lock_guard lock(execution_);
     const auto count=request.token_ids.size();
     if (count<1 || count>static_cast<std::size_t>(c_.capacity) || request.boxes.size()!=count ||
         (!request.attention_mask.empty() && request.attention_mask.size()!=count) ||

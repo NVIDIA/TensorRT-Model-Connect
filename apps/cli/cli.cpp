@@ -903,7 +903,14 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         request.token_ids = integers("token_ids", true);
         request.attention_mask = integers("attention_mask", false);
         request.token_type_ids = integers("token_type_ids", false);
-        request.boxes = input.at("boxes").get<std::vector<std::array<float, 4>>>();
+        const auto& boxes = input.at("boxes");
+        if (!boxes.is_array())
+            throw std::invalid_argument("boxes must be an array of rectangles");
+        for (const auto& box : boxes) {
+            if (!box.is_array() || box.size() != 4)
+                throw std::invalid_argument("boxes must contain exactly four coordinates per rectangle");
+            request.boxes.push_back(box.get<std::array<float, 4>>());
+        }
         const auto result = require_interface<IDocumentEncoding>(task).encode(request);
         require_finite(result.token_features, "document token features");
         require_finite(result.pooled_features, "document pooled features");

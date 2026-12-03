@@ -256,6 +256,8 @@ def build(request, writer):
         raise NotImplementedError("bros does not support quantization")
     root = Path(request.model_dir)
     c = validate_config(json.loads((root / "config.json").read_text()))
+    if c["hidden_size"] != 768 or c["vocab_size"] != 30522:
+        raise ValueError("bros runtime requires hidden_size=768 and vocab_size=30522")
     import torch
 
     raw = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True)
