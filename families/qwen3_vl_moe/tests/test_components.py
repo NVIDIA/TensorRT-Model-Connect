@@ -83,9 +83,21 @@ def test_bf16_constants_preserve_checkpoint_range_and_storage_lifetime():
 
 
 @pytest.mark.parametrize("precision", ["fp32", "bf16"])
-@pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("experts,top_k", [(4, 2), (12, 8)])
-def test_routed_experts_against_official_module(precision, rows, experts, top_k):
+# The batched layout serves prefill chunks, which have at least two rows.
+@pytest.mark.parametrize(
+    "layout,rows",
+    [
+        ("gathered", 1),
+        ("gathered", 3),
+        ("gathered_inputs", 1),
+        ("batched", 2),
+        ("batched", 3),
+        ("batched_inputs", 2),
+        ("batched_inputs", 3),
+    ],
+)
+def test_routed_experts_against_official_module(precision, experts, top_k, layout, rows):
     import torch
     import tensorrt as trt
     from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeTextConfig
@@ -130,10 +142,24 @@ def test_routed_experts_against_official_module(precision, rows, experts, top_k)
     config = builder.create_builder_config()
     config.builder_optimization_level = 1
     config.clear_flag(trt.BuilderFlag.TF32)
-    hidden = net.add_input(
-        "hidden", trt.bfloat16 if precision == "bf16" else trt.float32, (rows, 16)
+    work = trt.bfloat16 if precision == "bf16" else trt.float32
+    hidden = net.add_input("hidden", work, (rows, 16))
+    stems = ("w_gate", "w_up", "w_down")
+    stacks = None
+    if layout.endswith("_inputs"):
+        stacks = [
+            net.add_input(stem, work, weights[f"layer.0.experts.{stem}"].shape) for stem in stems
+        ]
+    output = add_moe(
+        net,
+        hidden,
+        weights,
+        "layer.0",
+        top_k=top_k,
+        dtype=storage,
+        batched=layout.startswith("batched"),
+        experts=stacks,
     )
-    output = add_moe(net, hidden, weights, "layer.0", top_k=top_k, dtype=storage)
     output.name = "output"
     net.mark_output(output)
     plan = builder.build_serialized_network(net, config)
@@ -144,6 +170,17 @@ def test_routed_experts_against_official_module(precision, rows, experts, top_k)
     out = torch.empty_like(source)
     context.set_tensor_address("hidden", source.data_ptr())
     context.set_tensor_address("output", out.data_ptr())
+    bound = {
+        stem: torch.from_numpy(weights[f"layer.0.experts.{stem}"].view(np.uint16))
+        .cuda()
+        .view(dtype)
+        if precision == "bf16"
+        else torch.from_numpy(weights[f"layer.0.experts.{stem}"]).cuda()
+        for stem in stems
+    }
+    if stacks is not None:
+        for stem, tensor in bound.items():
+            context.set_tensor_address(stem, tensor.data_ptr())
     assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
     torch.cuda.synchronize()
     actual = out.float().cpu().numpy()
