@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 int main() {
@@ -22,6 +23,25 @@ int main() {
     // The reference values come from Diffusers' DDPM equations at steps 961 and 921.
     if (std::abs(first.apply(2.0F, 0.25F, -1.0F) - 0.3335450F) > 2.0e-5F) {
         std::cerr << "Incorrect velocity update or fixed-small variance\n";
+        return 1;
+    }
+
+    if (first.apply_bf16(2.0F, 0.25F, -1.0F) != 0.333984375F) {
+        std::cerr << "Expected a BF16 latent after the FP32 posterior update\n";
+        return 1;
+    }
+
+    using trtmc::hunyuandit::classifier_free_guidance;
+    using trtmc::hunyuandit::round_bf16;
+    if (classifier_free_guidance(-0.72265625F, 0.734375F, 5.0F) != 6.53125F ||
+        classifier_free_guidance(-0.98828125F, 0.00555419921875F, 5.0F) != 3.984375F) {
+        std::cerr << "Incorrect BF16 guidance operation boundaries\n";
+        return 1;
+    }
+    if (round_bf16(1.00390625F) != 1.0F || round_bf16(1.01171875F) != 1.015625F ||
+        !std::isfinite(round_bf16(std::numeric_limits<float>::max())) ||
+        !std::isfinite(round_bf16(-std::numeric_limits<float>::max()))) {
+        std::cerr << "Incorrect BF16 ties-to-even or finite range\n";
         return 1;
     }
 

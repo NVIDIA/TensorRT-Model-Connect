@@ -202,11 +202,12 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         if (scale > 1.0) {
             auto baseline = denoise(latents, negative, step.timestep);
             for (std::size_t i = 0; i < velocity.size(); ++i)
-                velocity[i] = baseline[i] + static_cast<float>(scale) * (velocity[i] - baseline[i]);
+                velocity[i] =
+                    classifier_free_guidance(baseline[i], velocity[i], static_cast<float>(scale));
         }
         const auto innovation = noise(step_rng);
         for (std::size_t i = 0; i < latents.size(); ++i)
-            latents[i] = step.apply(latents[i], velocity[i], innovation[i]);
+            latents[i] = step.apply_bf16(latents[i], velocity[i], innovation[i]);
     }
     return decode(latents);
 }

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::hunyuandit {
@@ -31,6 +33,32 @@ std::array<double, kTrainingSteps> cumulative_alphas() {
 }
 
 } // namespace
+
+float round_bf16(float value) {
+    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == sizeof(std::uint32_t));
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    constexpr std::uint32_t exponent = 0x7f800000U;
+    constexpr std::uint32_t max_finite = 0x7f7f0000U;
+    if ((bits & exponent) == exponent)
+        return value;
+
+    const auto sign = bits & 0x80000000U;
+    // Round halfway values to the BF16 neighbor with an even significand.
+    bits = (bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U;
+    if ((bits & exponent) == exponent)
+        bits = sign | max_finite;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+float classifier_free_guidance(float unconditional, float conditional, float scale) {
+    // Diffusers stores each guidance result in BF16. Evaluate the operations in FP32
+    // and round at those boundaries so host FMA contraction cannot change the result.
+    const float difference = round_bf16(conditional - unconditional);
+    const float scaled = round_bf16(scale * difference);
+    return round_bf16(unconditional + scaled);
+}
 
 std::vector<DdpmStep> make_schedule(std::int32_t num_steps) {
     if (num_steps < 1 || num_steps >= kTrainingSteps) {

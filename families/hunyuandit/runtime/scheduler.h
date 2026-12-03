@@ -10,6 +10,9 @@
 
 namespace trtmc::hunyuandit {
 
+float round_bf16(float value);
+float classifier_free_guidance(float unconditional, float conditional, float scale);
+
 struct DdpmStep {
     std::int32_t timestep;
     float sample_scale;
@@ -18,6 +21,10 @@ struct DdpmStep {
 
     float apply(float sample, float velocity, float noise) const {
         return sample_scale * sample + velocity_scale * velocity + noise_scale * noise;
+    }
+
+    float apply_bf16(float sample, float velocity, float noise) const {
+        return round_bf16(apply(sample, velocity, noise));
     }
 };
 
