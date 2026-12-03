@@ -13,11 +13,13 @@ struct Config {
 };
 class Pipeline final : public IAudioCodec {
   public:
-    Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder, Config config);
+    Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
+             Config config);
     AudioCodecTokens encode(const AudioCodecRequest&) override;
     AudioResult decode(const AudioCodecTokens&) override;
+
   private:
     std::unique_ptr<ITrtModule> encoder_, decoder_;
     Config config_;
 };
-}
+} // namespace trtmc::dac

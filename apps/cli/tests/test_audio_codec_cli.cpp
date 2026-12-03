@@ -5,6 +5,7 @@
 #include "cli/cli.h"
 #include "cli/io.h"
 #include "task_runtime.h"
+
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,11 +16,13 @@
 
 namespace {
 void check(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
+    if (!condition)
+        throw std::runtime_error(message);
 }
 trtmc::cli::Command parse(std::vector<std::string> args) {
     std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
+    for (auto& arg : args)
+        argv.push_back(arg.data());
     return trtmc::cli::parse_args(static_cast<int>(argv.size()), argv.data());
 }
 class Codec final : public trtmc::IAudioCodec {
@@ -37,27 +40,32 @@ class Codec final : public trtmc::IAudioCodec {
     trtmc::AudioResult decode(const trtmc::AudioCodecTokens& tokens) override {
         ++decodes;
         check(tokens.codes == encoded.codes && tokens.codebooks == 2 && tokens.frames == 2 &&
-              tokens.audio_frames == 3 && tokens.sample_rate == 8000 && tokens.channels == 2 &&
-              tokens.codec_id == "test-checkpoint/profile", "codec metadata or integer tokens were changed");
+                  tokens.audio_frames == 3 && tokens.sample_rate == 8000 && tokens.channels == 2 &&
+                  tokens.codec_id == "test-checkpoint/profile",
+              "codec metadata or integer tokens were changed");
         return {captured, static_cast<std::int32_t>(captured.size()), 8000, 2};
     }
 };
-}
+} // namespace
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2) throw std::invalid_argument("usage: test_audio_codec_cli TEMP_DIR");
+        if (argc != 2)
+            throw std::invalid_argument("usage: test_audio_codec_cli TEMP_DIR");
         const std::filesystem::path root(argv[1]);
         std::filesystem::create_directories(root);
-        const auto wav = root / "input.wav", json_path = root / "codes.json", output = root / "output.wav";
+        const auto wav = root / "input.wav", json_path = root / "codes.json",
+                   output = root / "output.wav";
         const std::vector<float> samples{0.25F, -0.125F, 0.5F, -0.25F, 0.75F, -0.5F};
         trtmc::cli::io::write_wav({samples, 6, 8000, 2}, wav.string());
         Codec codec;
-        check(trtmc::app::uses_existing_task_runtime(codec.task()), "codec Task is not selected by the native loader");
+        check(trtmc::app::uses_existing_task_runtime(codec.task()),
+              "codec Task is not selected by the native loader");
         std::ostringstream stream;
         auto encode = parse({"trtmc", "encode-audio", "fixture.bundle", "--input", wav.string(),
                              "--output", json_path.string(), "--num-codebooks", "2"});
-        check(encode.kind == trtmc::cli::CommandKind::kEncodeAudio, "encode command parsed incorrectly");
+        check(encode.kind == trtmc::cli::CommandKind::kEncodeAudio,
+              "encode command parsed incorrectly");
         check(trtmc::cli::dispatch(encode, codec, stream) == 0 && codec.captured == samples,
               "encode did not preserve interleaved PCM");
         if (std::filesystem::exists("/dev/full")) {
@@ -68,12 +76,13 @@ int main(int argc, char** argv) {
             try {
                 (void)trtmc::cli::dispatch(full, codec, response);
             } catch (const std::runtime_error& error) {
-                write_failed = std::string_view(error.what()).starts_with("unable to write codec output:");
+                write_failed =
+                    std::string_view(error.what()).starts_with("unable to write codec output:");
             }
             check(write_failed && response.str().empty(), "codec accepted a failed buffered write");
         }
-        auto decode = parse({"trtmc", "decode-audio", "fixture.bundle", "--input", json_path.string(),
-                             "--output", output.string()});
+        auto decode = parse({"trtmc", "decode-audio", "fixture.bundle", "--input",
+                             json_path.string(), "--output", output.string()});
         check(trtmc::cli::dispatch(decode, codec, stream) == 0, "decode command failed");
         const auto audio = trtmc::cli::io::read_wav_interleaved(output.string());
         check(audio.samples == samples && audio.sample_rate == 8000 && audio.channels == 2,
@@ -82,16 +91,28 @@ int main(int argc, char** argv) {
         const auto valid = nlohmann::json::parse(file);
         for (int mode = 0; mode < 3; ++mode) {
             auto invalid = valid;
-            if (mode == 0) invalid["codes"][0] = std::uint64_t{4294967299ULL};
-            if (mode == 1) invalid["frames"] = std::numeric_limits<std::uint64_t>::max();
-            if (mode == 2) invalid["channels"] = 1.5;
-            { std::ofstream bad(json_path); bad << invalid.dump(); }
+            if (mode == 0)
+                invalid["codes"][0] = std::uint64_t{4294967299ULL};
+            if (mode == 1)
+                invalid["frames"] = std::numeric_limits<std::uint64_t>::max();
+            if (mode == 2)
+                invalid["channels"] = 1.5;
+            {
+                std::ofstream bad(json_path);
+                bad << invalid.dump();
+            }
             bool rejected = false;
-            try { (void)trtmc::cli::dispatch(decode, codec, stream); }
-            catch (const std::invalid_argument&) { rejected = true; }
+            try {
+                (void)trtmc::cli::dispatch(decode, codec, stream);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
             check(rejected && codec.decodes == 1, "invalid codec integers reached the family");
         }
         std::cout << "Audio codec PCM, integer payload, identity and metadata round trips passed\n";
         return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

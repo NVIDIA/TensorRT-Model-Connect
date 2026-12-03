@@ -14,6 +14,7 @@
 #include <NvInfer.h>
 #include <cstddef>
 #include <cuda_runtime_api.h>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -104,10 +105,14 @@ class TrtModuleImpl final : public ITrtModule {
     std::unordered_map<std::string, std::vector<uint8_t>> host_output_staging_;
     std::unordered_map<std::string, DeviceTensor> output_device_tensors_;
     std::string timing_label_{"engine"};
-    std::vector<TimingEvent> timing_events_;
+    std::deque<TimingEvent> timing_events_;
+    double timing_total_ms_{0};
+    std::uint64_t timing_launches_{0};
 
     void allocate_buffers(nvinfer1::ICudaEngine* engine);
     void discover_tensor_aliases(nvinfer1::ICudaEngine* engine);
+    nvinfer1::Dims initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                 const std::string& name) const;
     void
     validate_initial_external_bindings(nvinfer1::ICudaEngine* engine,
                                        const std::vector<ModuleExternalBinding>& external_bindings);
@@ -131,6 +136,8 @@ class TrtModuleImpl final : public ITrtModule {
                               const std::vector<int64_t>& new_shape);
     void execute_enqueue();
     void flush_timing_events();
+    void collect_timing_events(bool wait);
+    bool collect_timing_event(TimingEvent& event, bool wait);
     bool begin_timing_event(TimingEvent& event);
     void finish_timing_event(TimingEvent event);
     void launch_ready_cuda_graph();
