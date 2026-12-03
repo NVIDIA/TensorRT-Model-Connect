@@ -116,15 +116,13 @@ def sincos_3d_pos_embed(
     )
     pos_temporal = _sincos_1d(embed_dim_temporal, grid_t)  # [T, D/4]
 
-    spatial_rep = np.repeat(pos_spatial[None, :, :], latent_frames, axis=0)
-    temporal_rep = np.repeat(pos_temporal[:, None, :], post_h * post_w, axis=1)
-    video_pos = np.concatenate([temporal_rep, spatial_rep], axis=-1).reshape(
-        latent_frames * post_h * post_w, embed_dim
-    )
-
-    joint = np.zeros((1, text_length + video_pos.shape[0], embed_dim), dtype=np.float64)
-    joint[0, text_length:, :] = video_pos
-    return joint.astype(np.float32)
+    # Broadcast directly into preallocated FP32 output to avoid multi-GiB FP64 temporaries.
+    total_patches = latent_frames * post_h * post_w
+    joint = np.zeros((1, text_length + total_patches, embed_dim), dtype=np.float32)
+    video_view = joint[0, text_length:, :].reshape(latent_frames, post_h * post_w, embed_dim)
+    video_view[:, :, :embed_dim_temporal] = pos_temporal[:, None, :].astype(np.float32)
+    video_view[:, :, embed_dim_temporal:] = pos_spatial[None, :, :].astype(np.float32)
+    return joint
 
 
 def _modulate(
@@ -307,7 +305,8 @@ def build_transformer_network(
             _QK_NORM_EPS,
         )
         q = graph.mul(q, graph.scalar(q_scale_val, q))
-        if compute in (trt.float16, trt.bfloat16) and head_dim > 256:
+        fused_head_supported = 16 <= head_dim <= 256 and head_dim % 8 == 0
+        if compute in (trt.float16, trt.bfloat16) and not fused_head_supported:
             attended = graph.fp32_attention(q, k, v)
         else:
             attended = graph.attention(q, k, v)

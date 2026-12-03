@@ -84,8 +84,15 @@ int main(int argc, char** argv) {
             const auto& frame = frames[index];
             if (frame.height != height || frame.width != width || frame.channels != 3 ||
                 frame.pixel_count != expected_count || !frame.pixels ||
+                !std::isfinite(timestamps[index]) ||
                 std::fabs(timestamps[index] - static_cast<double>(index) / fps) > 1e-12)
                 throw std::runtime_error("frame " + std::to_string(index) + " contract mismatch");
+            for (std::size_t px = 0; px < frame.pixel_count; ++px) {
+                const float value = frame.pixels[px];
+                if (!std::isfinite(value) || value < 0.0F || value > 1.0F)
+                    throw std::runtime_error("frame " + std::to_string(index) +
+                                             " pixel outside [0, 1]");
+            }
             output.write(reinterpret_cast<const char*>(frame.pixels),
                          static_cast<std::streamsize>(frame.pixel_count * sizeof(float)));
         }

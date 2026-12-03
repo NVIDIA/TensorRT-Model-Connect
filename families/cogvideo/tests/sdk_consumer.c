@@ -161,6 +161,7 @@ int main(int argc, char** argv) {
         const uint64_t expected_count = (uint64_t)height * (uint64_t)width * 3ULL;
         if (frame->height != height || frame->width != width || frame->channels != 3 ||
             frame->pixel_count != expected_count || !frame->pixels ||
+            !isfinite(view.timestamps_seconds.data[i]) ||
             fabs(view.timestamps_seconds.data[i] - (double)i / fps) > 1e-12) {
             fprintf(stderr, "frame %" PRIu64 " does not match the video result contract\n", i);
             goto cleanup;

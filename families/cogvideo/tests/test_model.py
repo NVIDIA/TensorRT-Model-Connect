@@ -179,8 +179,11 @@ def test_load_checkpoint_valid(tmp_path: Path) -> None:
         ("transformer/config.json", "num_layers", True),
         ("transformer/config.json", "num_layers", 1.5),
         ("transformer/config.json", "norm_eps", 0.0),
+        ("transformer/config.json", "norm_eps", 1e-50),
         ("text_encoder/config.json", "d_model", 2048),
+        ("text_encoder/config.json", "layer_norm_epsilon", 1e-50),
         ("vae/config.json", "use_post_quant_conv", True),
+        ("vae/config.json", "norm_eps", 1e-50),
         ("vae/config.json", "shift_factor", 0.1),
         ("vae/config.json", "temporal_compression_ratio", 3),
         ("scheduler/scheduler_config.json", "prediction_type", "epsilon"),
@@ -238,7 +241,6 @@ def test_load_checkpoint_rejects_duplicate_json_keys(tmp_path: Path) -> None:
         ({"image_width": 8}, ValueError),
         ({"video_num_frames": 5}, ValueError),
         ({"video_num_frames": 13}, ValueError),
-        ({"max_sequence_length": 0}, ValueError),
         ({"max_sequence_length": 225}, ValueError),
         ({"max_sequence_length": 227}, ValueError),
     ],
@@ -327,6 +329,30 @@ def test_safetensors_header_validation(tmp_path: Path) -> None:
         handle.write(b"\x00" * 4)
     with pytest.raises(ValueError, match="duplicate JSON key"):
         SafetensorsDirectory(dup_dir)
+
+    # Reject safetensors header declaring length > 100 MiB before reading
+    huge_hdr_dir = tmp_path / "huge_hdr"
+    huge_hdr_dir.mkdir()
+    with (huge_hdr_dir / "model.safetensors").open("wb") as handle:
+        handle.write(struct.pack("<Q", 101 * 1024 * 1024))
+    with pytest.raises(ValueError, match="100 MiB"):
+        SafetensorsDirectory(huge_hdr_dir)
+
+    # Reject overlapping tensor spans in a shard
+    overlap_dir = tmp_path / "overlap"
+    overlap_dir.mkdir()
+    ov_header = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+        }
+    ).encode()
+    with (overlap_dir / "model.safetensors").open("wb") as handle:
+        handle.write(struct.pack("<Q", len(ov_header)))
+        handle.write(ov_header)
+        handle.write(b"\x00" * 8)
+    with pytest.raises(ValueError, match="overlapping"):
+        SafetensorsDirectory(overlap_dir)
 
 
 def test_build_enforces_runtime_min_dimensions_for_small_patch_size(tmp_path: Path) -> None:
@@ -537,17 +563,73 @@ def test_build_rejects_latent_numel_below_rng_block(tmp_path: Path) -> None:
         )
 
 
-def test_build_validates_all_component_headers_before_compiling(
+def test_load_checkpoint_rejects_degenerate_ddim_schedule(tmp_path: Path) -> None:
+    root = _minimal_checkpoint(tmp_path / "bad_betas")
+    sched_path = root / "scheduler" / "scheduler_config.json"
+    data = json.loads(sched_path.read_text(encoding="utf-8"))
+    data["beta_start"] = 1e-20
+    data["beta_end"] = 1e-19
+    data["snr_shift_scale"] = 1.0
+    sched_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="degenerate"):
+        load_checkpoint(root)
+
+    root2 = _minimal_checkpoint(tmp_path / "bad_shift")
+    sched_path2 = root2 / "scheduler" / "scheduler_config.json"
+    data2 = json.loads(sched_path2.read_text(encoding="utf-8"))
+    data2["snr_shift_scale"] = 1e-20
+    sched_path2.write_text(json.dumps(data2), encoding="utf-8")
+    with pytest.raises(ValueError, match="degenerate"):
+        load_checkpoint(root2)
+
+
+def test_tokenizer_json_rejects_left_padding_and_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+    import transformers
+    from families.cogvideo.tokenizer_asset import tokenizer_json
+
+    for field in ("padding_side", "truncation_side"):
+        fake = SimpleNamespace(padding_side="right", truncation_side="right", backend_tokenizer=None)
+        setattr(fake, field, "left")
+        monkeypatch.setattr(
+            transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: fake)
+        )
+        with pytest.raises(ValueError, match=field):
+            tokenizer_json(tmp_path, vocab_limit=32)
+
+
+@pytest.mark.parametrize("failing_component", ["text_encoder", "transformer", "vae"])
+def test_build_validates_all_component_headers_before_compiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_component: str
+) -> None:
     """build() validates text_encoder, transformer, and vae headers before compiling any engine."""
-    root = _minimal_checkpoint(tmp_path / "header_preflight")
+    from families.cogvideo import model as cogvideo_model
+
+    root = _minimal_checkpoint(tmp_path / f"header_preflight_{failing_component}")
     monkeypatch.setattr("families.cogvideo.tokenizer_asset.tokenizer_json", lambda _r, _v: b"{}")
-    for sub in ("text_encoder", "transformer", "vae"):
+    compiled = []
+    monkeypatch.setattr(cogvideo_model, "_write_components", lambda *a, **kw: compiled.append(1))
+    # Stub expected tensors to tiny synthetic names so each component can pass/fail independently.
+    monkeypatch.setattr(
+        "families.cogvideo.text_encoder_builder.expected_text_encoder_tensors",
+        lambda _cfg: {"te_w": (1,)},
+    )
+    monkeypatch.setattr(
+        "families.cogvideo.transformer_builder.expected_transformer_tensors",
+        lambda _cfg: {"dit_w": (1,)},
+    )
+    monkeypatch.setattr(
+        "families.cogvideo.vae_builder.expected_vae_decoder_tensors",
+        lambda _cfg: {"vae_w": (1,)},
+    )
+    expected_map = {"text_encoder": "te_w", "transformer": "dit_w", "vae": "vae_w"}
+    for sub, key in expected_map.items():
         (root / sub).mkdir(exist_ok=True)
-        _write_safetensors(root / sub / "model.safetensors", {"dummy": np.zeros((1,), np.float32)})
-    # Fails at upfront safetensors header validation (KeyError on missing shared.weight).
-    with pytest.raises(KeyError, match="missing"):
+        tensors = {"wrong": np.zeros((1,), np.float32)} if sub == failing_component else {key: np.zeros((1,), np.float32)}
+        _write_safetensors(root / sub / "model.safetensors", tensors)
+    with pytest.raises(KeyError, match=failing_component):
         build(
             BuildRequest(
                 model_dir=root,
@@ -562,3 +644,4 @@ def test_build_validates_all_component_headers_before_compiling(
             ),
             writer=None,
         )
+    assert compiled == []

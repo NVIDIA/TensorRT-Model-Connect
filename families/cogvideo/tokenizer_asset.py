@@ -134,6 +134,16 @@ def tokenizer_json(model_dir: Path, vocab_limit: int) -> bytes:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(Path(model_dir) / "tokenizer", local_files_only=True)
+    if getattr(tokenizer, "padding_side", "right") != "right":
+        raise ValueError(
+            f"CogVideoX native tokenizer requires padding_side='right', "
+            f"got {getattr(tokenizer, 'padding_side', None)!r}"
+        )
+    if getattr(tokenizer, "truncation_side", "right") != "right":
+        raise ValueError(
+            f"CogVideoX native tokenizer requires truncation_side='right', "
+            f"got {getattr(tokenizer, 'truncation_side', None)!r}"
+        )
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         raise ValueError("the CogVideoX tokenizer must load as a tokenizers-backed T5 tokenizer")

@@ -174,8 +174,8 @@ CogVideoPipeline::Settings CogVideoPipeline::resolve(internal::ConfigView config
                           std::to_string(config_.height) + "x" + std::to_string(config_.width) +
                           ")");
     const auto fps = *internal::config_get<double>(config, fields, "fps");
-    if (!std::isfinite(fps) || fps <= 0.0 || fps > 240.0)
-        throw ConfigError("CogVideoX fps must be finite and in (0, 240]");
+    if (!std::isfinite(fps) || fps < 1e-6 || fps > 240.0)
+        throw ConfigError("CogVideoX fps must be finite and in [1e-6, 240]");
     settings.fps = fps;
     return settings;
 }
@@ -275,8 +275,14 @@ ImageResult CogVideoPipeline::decode_latents(const std::vector<float>& latents) 
         for (std::size_t c = 0; c < C; ++c) {
             const float* src = latents.data() + (t * C + c) * hw;
             float* dst = cthw.data() + (c * T + t) * hw;
-            for (std::size_t p = 0; p < hw; ++p)
-                dst[p] = quantize_scalar(inv_scale * src[p], config_.precision);
+            for (std::size_t p = 0; p < hw; ++p) {
+                const float scaled = inv_scale * src[p];
+                const float quantized = quantize_scalar(scaled, config_.precision);
+                if (!std::isfinite(scaled) || !std::isfinite(quantized))
+                    throw std::runtime_error(
+                        "CogVideoX VAE latent scaling overflowed bundle precision range");
+                dst[p] = quantized;
+            }
         }
     }
 
@@ -389,7 +395,11 @@ internal::VideoResult CogVideoPipeline::run(const internal::TextToVideoRequest& 
             const float value = request.initial_latents[i];
             if (!std::isfinite(value))
                 throw std::invalid_argument("CogVideoX initial_latents must be finite");
-            latents[i] = quantize_scalar(value, config_.precision);
+            const float quantized = quantize_scalar(value, config_.precision);
+            if (!std::isfinite(quantized))
+                throw std::invalid_argument(
+                    "CogVideoX initial_latents overflow bundle precision range");
+            latents[i] = quantized;
         }
     } else {
         TorchCpuGenerator generator(settings.seed);

@@ -243,15 +243,16 @@ def _verify_host_parity(
         text=True,
     )
 
-    # 2. Scheduler parity against CogVideoXDDIMScheduler (all 1..num_train_timesteps + alphas_cumprod)
+    # 2. Scheduler parity against CogVideoXDDIMScheduler (5 probed step counts + full alphas_cumprod)
     sched_cfg = json.loads((model_dir / "scheduler" / "scheduler_config.json").read_text(encoding="utf-8"))
     ref_sched = CogVideoXDDIMScheduler.from_pretrained(
         model_dir / "scheduler", local_files_only=True
     )
+    probe_step_counts = (num_steps, 48, 37, 1, int(sched_cfg["num_train_timesteps"]))
     ts_mismatches = 0
     alpha_err = 0.0
     ref_ts: list[int] = []
-    for probe_steps in (num_steps, 48, 37, 1, int(sched_cfg["num_train_timesteps"])):
+    for probe_steps in probe_step_counts:
         ref_sched.set_timesteps(probe_steps)
         cur_ref_ts = ref_sched.timesteps.tolist()
         if probe_steps == num_steps:
@@ -279,22 +280,11 @@ def _verify_host_parity(
                 a != b for a, b in zip(sched_res["timesteps"], cur_ref_ts, strict=True)
             )
         if probe_steps == num_steps:
-            alpha_err = float(
-                max(
-                    np.max(
-                        np.abs(
-                            np.array(sched_res["alphas_cumprod_head"])
-                            - ref_sched.alphas_cumprod[:5].numpy()
-                        )
-                    ),
-                    np.max(
-                        np.abs(
-                            np.array(sched_res["alphas_cumprod_tail"])
-                            - ref_sched.alphas_cumprod[-5:].numpy()
-                        )
-                    ),
-                )
-            )
+            native_alphas = np.array(sched_res["alphas_cumprod"], dtype=np.float64)
+            ref_alphas = ref_sched.alphas_cumprod.numpy().astype(np.float64)
+            assert native_alphas.shape == ref_alphas.shape
+            assert np.isfinite(native_alphas).all()
+            alpha_err = float(np.max(np.abs(native_alphas - ref_alphas)))
     assert ts_mismatches == 0
     assert alpha_err <= 1e-12
 
@@ -343,7 +333,11 @@ def _verify_host_parity(
             flip_sin_to_cos=True,
             downscale_freq_shift=0,
         ).numpy()[0]
-        temb_max_err = max(temb_max_err, float(np.max(np.abs(native_temb - ref_temb))))
+        assert native_temb.shape == ref_temb.shape
+        assert np.isfinite(native_temb).all(), f"non-finite timestep embedding at t={step_t}"
+        probe_err = float(np.max(np.abs(native_temb - ref_temb)))
+        assert np.isfinite(probe_err)
+        temb_max_err = max(temb_max_err, probe_err)
     assert temb_max_err <= 1e-4
 
     return [
@@ -357,7 +351,7 @@ def _verify_host_parity(
         ),
         _check_row(
             "scheduler_timestep_mismatches",
-            "DDIM trailing timestep mismatches vs diffusers",
+            f"DDIM trailing timestep mismatches vs diffusers (steps={list(probe_step_counts)})",
             "independent_reference",
             float(ts_mismatches),
             "==",
@@ -365,7 +359,7 @@ def _verify_host_parity(
         ),
         _check_row(
             "scheduler_alphas_cumprod_max_err",
-            "DDIM alphas_cumprod max abs error vs diffusers",
+            f"DDIM full alphas_cumprod ({sched_cfg['num_train_timesteps']} values) max abs error vs diffusers",
             "independent_reference",
             alpha_err,
             "<=",

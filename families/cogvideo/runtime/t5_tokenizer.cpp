@@ -405,6 +405,17 @@ std::vector<std::int32_t> T5Tokenizer::encode_limited(std::string_view text,
         }
         if (match->rstrip) {
             while (match_end < text.size()) {
+                // Preserve a later literal added token that starts with whitespace (matches
+                // tokenizers).
+                bool starts_added = false;
+                for (const auto& candidate : added_) {
+                    if (text.compare(match_end, candidate.content.size(), candidate.content) == 0) {
+                        starts_added = true;
+                        break;
+                    }
+                }
+                if (starts_added)
+                    break;
                 char32_t code = 0;
                 const std::size_t width = utf8_length(text, match_end, code);
                 if (!is_whitespace(code))

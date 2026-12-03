@@ -221,6 +221,25 @@ void test_tokenizer_builtin() {
     const std::string huge_no_ws(1024 * 1024 + 16, 'h');
     expect_throws([&] { (void)tok.encode_padded(huge_no_ws, 8); },
                   ">1 MiB no-whitespace prompt rejected");
+
+    // rstrip=true must preserve a following literal added token starting with whitespace
+    auto rstrip_tok_json = json::parse(text);
+    rstrip_tok_json["added_tokens"].push_back({{"id", 9},
+                                               {"content", "A"},
+                                               {"lstrip", false},
+                                               {"rstrip", true},
+                                               {"normalized", false},
+                                               {"single_word", false}});
+    rstrip_tok_json["added_tokens"].push_back({{"id", 10},
+                                               {"content", " B"},
+                                               {"lstrip", false},
+                                               {"rstrip", false},
+                                               {"normalized", false},
+                                               {"single_word", false}});
+    const auto rstrip_s = rstrip_tok_json.dump();
+    T5Tokenizer rstrip_tok(rstrip_s.data(), rstrip_s.size(), 16);
+    expect(rstrip_tok.encode("A B") == std::vector<std::int32_t>({9, 10, 1}),
+           "rstrip preserves next literal added token starting with whitespace");
 }
 
 void test_rounding_and_scheduler() {
@@ -252,14 +271,23 @@ void test_rounding_and_scheduler() {
     const auto ts48 = sched.trailing_timesteps(48);
     expect(ts48.size() == 48 && ts48[3] == 936, "48-step NumPy arange rounding at index 3");
 
-    // Timestep rounding must not depend on host rounding mode
+    // Fixed-length exception vs Diffusers v0.39.0 at 998 steps: 998 valid timesteps, no -1
+    const auto ts998 = sched.trailing_timesteps(998);
+    expect(ts998.size() == 998 && ts998.front() == 999 && ts998.back() >= 0,
+           "998-step fixed-length schedule stays in [0, 999]");
+
+    // Timestep rounding must not depend on host rounding mode (checked at tie-sensitive 48 steps
+    // too)
     const int saved_mode = std::fegetround();
     std::fesetround(FE_UPWARD);
     const auto ts_up = sched.trailing_timesteps(37);
+    const auto ts48_up = sched.trailing_timesteps(48);
     std::fesetround(FE_DOWNWARD);
     const auto ts_down = sched.trailing_timesteps(37);
+    const auto ts48_down = sched.trailing_timesteps(48);
     std::fesetround(saved_mode);
-    expect(ts_up == ts_down, "timesteps independent of fesetround");
+    expect(ts_up == ts_down, "37-step timesteps independent of fesetround");
+    expect(ts48_up == ts48 && ts48_down == ts48, "48-step timesteps independent of fesetround");
 
     // Step v_prediction keeps finite values across all steps
     std::vector<float> sample(32, 0.25F);
@@ -356,6 +384,11 @@ void test_runtime_config() {
     expect_throws([&] { (void)parse_runtime_config(bad_inv_scale.dump()); },
                   "non-finite float32 1/vae_scaling_factor rejected");
 
+    // Reject tiny default_fps that would overflow frame timestamps to infinity
+    auto bad_fps = valid;
+    bad_fps["default_fps"] = 1e-309;
+    expect_throws([&] { (void)parse_runtime_config(bad_fps.dump()); }, "tiny default_fps rejected");
+
     // Reject duplicate JSON key in runtime.json
     std::string dup_cfg = valid.dump();
     const auto h_pos = dup_cfg.find("\"height\":480");
@@ -439,12 +472,14 @@ int main(int argc, char** argv) {
             const double snr_shift = argc == 7 ? std::stod(argv[6]) : 3.0;
             CogVideoXDDIMScheduler sched(num_train, beta_start, beta_end, snr_shift);
             const auto ts = sched.trailing_timesteps(steps);
+            const auto& alphas = sched.alphas_cumprod();
+            const std::size_t preview = std::min<std::size_t>(5, alphas.size());
             json out = {
                 {"timesteps", ts},
-                {"alphas_cumprod_head", std::vector<double>(sched.alphas_cumprod().begin(),
-                                                            sched.alphas_cumprod().begin() + 5)},
-                {"alphas_cumprod_tail", std::vector<double>(sched.alphas_cumprod().end() - 5,
-                                                            sched.alphas_cumprod().end())},
+                {"alphas_cumprod", alphas},
+                {"alphas_cumprod_head",
+                 std::vector<double>(alphas.begin(), alphas.begin() + preview)},
+                {"alphas_cumprod_tail", std::vector<double>(alphas.end() - preview, alphas.end())},
             };
             std::cout << std::setprecision(17) << out.dump() << "\n";
             return 0;

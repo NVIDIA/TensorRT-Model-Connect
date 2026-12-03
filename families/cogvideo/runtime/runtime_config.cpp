@@ -140,7 +140,7 @@ RuntimeConfig parse_runtime_config(std::string_view json_text) {
     config.default_num_inference_steps =
         require_int(root, "default_num_inference_steps", 1, config.num_train_timesteps);
     config.default_guidance_scale = require_double(root, "default_guidance_scale", 0.0, 100.0);
-    config.default_fps = require_double(root, "default_fps", 0.0, 240.0, true);
+    config.default_fps = require_double(root, "default_fps", 1e-6, 240.0, false);
 
     require(config.beta_start < config.beta_end && config.beta_end < 1.0,
             "expected 0 < beta_start < beta_end < 1");

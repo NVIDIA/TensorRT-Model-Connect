@@ -358,6 +358,22 @@ def test_transformer_fp16_large_gelu_and_gate_no_overflow(tmp_path: Path) -> Non
         patch_bias=True,
     )
     weights = SafetensorsDirectory(save_dir)
+    # Structural check: every GELU_TANH layer must take FP32 input (would fail if FP32 cast removed).
+    from families.cogvideo.graph_ops import Graph
+
+    builder = trt.Builder(trt.Logger(trt.Logger.WARNING))
+    net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    build_transformer_network(Graph(net, "fp16"), weights, tr_cfg, 3, 4, 4, 6)
+    gelu_layers = []
+    for i in range(net.num_layers):
+        layer = net.get_layer(i)
+        if layer.type == trt.LayerType.ACTIVATION:
+            layer.__class__ = trt.IActivationLayer
+            if layer.type == trt.ActivationType.GELU_TANH:
+                gelu_layers.append(layer)
+    assert gelu_layers, "expected GELU_TANH activation layers in transformer"
+    assert all(layer.get_input(0).dtype == trt.float32 for layer in gelu_layers)
+
     plan = _plan(
         "dit_overflow",
         "fp16",
@@ -398,11 +414,11 @@ def test_transformer_fp16_large_gelu_and_gate_no_overflow(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("precision", ["fp32", "fp16", "bf16"])
-@pytest.mark.parametrize("latent_frames", [3, 4, 5])
+@pytest.mark.parametrize("latent_frames", [3, 4, 5, 7])
 def test_vae_decoder_component_parity(
     tmp_path: Path, precision: str, latent_frames: int
 ) -> None:
-    """Verify single-chunk (T_lat=3 -> 9f), even-chunk (T_lat=4 -> 16f) and odd multi-chunk (T_lat=5 -> 17f) decode.
+    """Verify single-chunk (3->9f), even (4->16f), 1-step (5->17f) and 2-step cache-carry (7->25f) decode.
 
     Uses unequal block_out_channels (8, 16, 16, 32) so every channel-transition
     resnet exercises the 1x1x1 conv_shortcut path.
@@ -802,7 +818,7 @@ def test_transformer_fp16_large_residual_stream_no_overflow(tmp_path: Path) -> N
 
 
 def test_graph_constant_rejects_non_finite_fp32() -> None:
-    """Graph.constant rejects NaN/Inf weights in FP32 just like FP16 and BF16."""
+    """Graph.constant rejects NaN/Inf weights in FP32 and BF16 overflow during cast."""
     from families.cogvideo.graph_ops import Graph
 
     builder = trt.Builder(trt.Logger(trt.Logger.WARNING))
@@ -812,6 +828,65 @@ def test_graph_constant_rejects_non_finite_fp32() -> None:
         graph.constant(np.array([1.0, np.nan], dtype=np.float32), trt.float32)
     with pytest.raises(ValueError, match="non-finite"):
         graph.constant(np.array([1.0, np.inf], dtype=np.float32), trt.float32)
+    with pytest.raises(ValueError, match="overflows BF16"):
+        graph.constant(np.array([np.finfo(np.float32).max], dtype=np.float32), trt.bfloat16)
+
+
+def test_transformer_unsupported_narrow_head_dim_uses_fp32_attention(tmp_path: Path) -> None:
+    """head_dim=12 (below 16 / not multiple of 8) routes to FP32 attention instead of failing fused build."""
+    from families.cogvideo.graph_ops import Graph
+
+    torch.manual_seed(51)
+    model = CogVideoXTransformer3DModel(
+        num_attention_heads=4,
+        attention_head_dim=12,
+        in_channels=4,
+        out_channels=4,
+        time_embed_dim=16,
+        text_embed_dim=16,
+        num_layers=1,
+        sample_width=4,
+        sample_height=4,
+        sample_frames=1,
+        patch_size=2,
+        max_text_seq_length=4,
+        use_rotary_positional_embeddings=False,
+    ).eval()
+    save_dir = tmp_path / "dit_head12"
+    model.save_pretrained(save_dir)
+    tr_cfg = TransformerConfig(
+        num_layers=1,
+        num_heads=4,
+        head_dim=12,
+        in_channels=4,
+        out_channels=4,
+        time_embed_dim=16,
+        text_embed_dim=16,
+        max_text_seq_length=4,
+        patch_size=2,
+        sample_height=4,
+        sample_width=4,
+        sample_frames=1,
+        temporal_compression_ratio=4,
+        spatial_interpolation_scale=1.875,
+        temporal_interpolation_scale=1.0,
+        norm_eps=1e-5,
+        attention_bias=True,
+        patch_bias=True,
+    )
+    weights = SafetensorsDirectory(save_dir)
+    builder = trt.Builder(trt.Logger(trt.Logger.WARNING))
+    net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    build_transformer_network(Graph(net, "fp16"), weights, tr_cfg, 1, 4, 4, 4)
+    layer_types = [net.get_layer(i).type for i in range(net.num_layers)]
+    assert trt.LayerType.ATTENTION_INPUT not in layer_types
+    plan = _plan(
+        "dit_head12",
+        "fp16",
+        lambda g: build_transformer_network(g, weights, tr_cfg, 1, 4, 4, 4),
+        verbose=False,
+    )
+    assert plan.nbytes > 0
 
 
 def test_t5_relative_position_buckets_exact_cuda_parity() -> None:

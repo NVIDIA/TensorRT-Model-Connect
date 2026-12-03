@@ -5,6 +5,7 @@
 
 #include "families/cogvideo/runtime/scheduler.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -216,10 +217,17 @@ std::vector<std::int32_t>
 CogVideoXDDIMScheduler::trailing_timesteps(std::int32_t num_inference_steps) const {
     if (num_inference_steps < 1 || num_inference_steps > num_train_timesteps_)
         throw std::invalid_argument("CogVideoX num_steps must be in [1, num_train_timesteps]");
+    // Guard FE_TONEAREST so caller rounding modes cannot perturb the step_ratio / delta tie-breaks.
+    struct RoundingGuard {
+        int saved{std::fegetround()};
+        RoundingGuard() { std::fesetround(FE_TONEAREST); }
+        ~RoundingGuard() { std::fesetround(saved); }
+    } rounding_guard;
     const double start = static_cast<double>(num_train_timesteps_);
     const double step = -start / static_cast<double>(num_inference_steps);
-    // Match NumPy arange element formula (delta = (T + step) - T) while keeping exact
-    // count = num_inference_steps independent of host rounding mode.
+    // Match NumPy arange element formula (delta = (T + step) - T) with exact length
+    // num_inference_steps (unlike Diffusers v0.39.0, which emits an extra invalid -1
+    // timestep when ceil(T / step_ratio) == num_inference_steps + 1, e.g. 998 steps).
     const auto count = static_cast<std::size_t>(num_inference_steps);
     const double next = start + step;
     const double delta = next - start;

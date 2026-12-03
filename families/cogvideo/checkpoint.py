@@ -85,6 +85,13 @@ def _require_float(
     return result
 
 
+def _require_fp32_positive(config: dict, key: str, where: str) -> float:
+    result = _require_float(config, key, where, strictly_positive=True)
+    if result < float(np.finfo(np.float32).tiny) or result > float(np.finfo(np.float32).max):
+        raise ValueError(f"{where}: {key}={result} must be normal and positive in float32")
+    return result
+
+
 def _require_bool(config: dict, key: str, expected: bool, where: str) -> None:
     if key not in config or not isinstance(config[key], bool) or config[key] != expected:
         raise ValueError(
@@ -254,7 +261,7 @@ def load_checkpoint(root: Path) -> CogVideoCheckpoint:
         temporal_interpolation_scale=_require_float(
             t, "temporal_interpolation_scale", "transformer", strictly_positive=True
         ),
-        norm_eps=_require_float(t, "norm_eps", "transformer", strictly_positive=True),
+        norm_eps=_require_fp32_positive(t, "norm_eps", "transformer"),
         attention_bias=attention_bias,
         patch_bias=patch_bias,
     )
@@ -284,7 +291,7 @@ def load_checkpoint(root: Path) -> CogVideoCheckpoint:
         vocab_size=_require_int(e, "vocab_size", "text_encoder", minimum=3, maximum=1000000),
         num_buckets=num_buckets,
         max_distance=max_distance,
-        eps=_require_float(e, "layer_norm_epsilon", "text_encoder", strictly_positive=True),
+        eps=_require_fp32_positive(e, "layer_norm_epsilon", "text_encoder"),
     )
     if text_encoder.d_model != transformer.text_embed_dim:
         raise ValueError(
@@ -345,7 +352,7 @@ def load_checkpoint(root: Path) -> CogVideoCheckpoint:
         block_out_channels=block_out_channels,
         layers_per_block=layers_per_block,
         groups=groups,
-        eps=_require_float(v, "norm_eps", "vae", strictly_positive=True),
+        eps=_require_fp32_positive(v, "norm_eps", "vae"),
         temporal_compression_ratio=temporal_ratio,
         scaling_factor=_require_float(
             v, "scaling_factor", "vae", strictly_positive=True, maximum=1e6
@@ -392,8 +399,44 @@ def load_checkpoint(root: Path) -> CogVideoCheckpoint:
             s, "snr_shift_scale", "scheduler", strictly_positive=True, maximum=1e6
         ),
     )
+    # Mirror CogVideoXDDIMScheduler (runtime/scheduler.cpp): scaled-linear betas, SNR shift,
+    # then zero-terminal-SNR rescaling, ensuring sqrt(alpha_0) > sqrt(alpha_T) in float64.
+    s0 = math.sqrt(scheduler.beta_start)
+    s1 = math.sqrt(scheduler.beta_end)
+    n_ts = scheduler.num_train_timesteps
+    shift = scheduler.snr_shift_scale
+    prod = 1.0
+    shifted_vals: list[float] = []
+    for i in range(n_ts):
+        b_sqrt = s1 if i + 1 == n_ts else s0 + (s1 - s0) * (i / (n_ts - 1))
+        prod *= 1.0 - b_sqrt * b_sqrt
+        denom = shift + (1.0 - shift) * prod
+        if not math.isfinite(denom) or denom <= 0.0:
+            raise ValueError("scheduler: degenerate snr_shift_scale denominator")
+        shifted = prod / denom
+        if not math.isfinite(shifted) or shifted < 0.0:
+            raise ValueError("scheduler: degenerate shifted alpha_cumprod")
+        shifted_vals.append(shifted)
+    sqrt_0 = math.sqrt(shifted_vals[0])
+    sqrt_t = math.sqrt(shifted_vals[-1])
+    if not (math.isfinite(sqrt_0) and math.isfinite(sqrt_t) and sqrt_0 > sqrt_t):
+        raise ValueError(
+            "scheduler: degenerate beta_start/beta_end/snr_shift_scale schedule "
+            "(shifted cumulative alphas collapse)"
+        )
+    scale = sqrt_0 / (sqrt_0 - sqrt_t)
+    for i in range(n_ts - 1):
+        rescaled_sqrt = (math.sqrt(shifted_vals[i]) - sqrt_t) * scale
+        a_cum = rescaled_sqrt * rescaled_sqrt
+        if not (math.isfinite(a_cum) and 0.0 < a_cum < 1.0 and (1.0 - a_cum) > 0.0):
+            raise ValueError(
+                "scheduler: degenerate rescaled alpha_cumprod (beta_prod_t collapses)"
+            )
 
     return CogVideoCheckpoint(root, transformer, text_encoder, vae, scheduler)
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024  # 100 MiB safetensors format header limit
 
 
 class SafetensorsDirectory:
@@ -412,6 +455,10 @@ class SafetensorsDirectory:
                 if len(prefix) != 8:
                     raise ValueError(f"truncated safetensors header in {path}")
                 (length,) = struct.unpack("<Q", prefix)
+                if length > _MAX_SAFETENSORS_HEADER_BYTES:
+                    raise ValueError(
+                        f"safetensors header length ({length}) exceeds 100 MiB limit in {path}"
+                    )
                 if 8 + length > file_size:
                     raise ValueError(f"safetensors header length exceeds file size in {path}")
                 header = json.loads(
@@ -421,6 +468,8 @@ class SafetensorsDirectory:
                 raise ValueError(f"safetensors header must be a JSON object in {path}")
             header.pop("__metadata__", None)
             data_base = 8 + length
+            data_size = file_size - data_base
+            shard_entries: list[tuple[int, int, str, dict]] = []
             for name, entry in header.items():
                 if not isinstance(entry, dict):
                     raise ValueError(f"{name}: invalid safetensors entry in {path}")
@@ -451,6 +500,25 @@ class SafetensorsDirectory:
                         f"{name}: safetensors byte span ({offsets[1] - offsets[0]}) "
                         f"disagrees with shape {shape} and dtype {dtype_name} ({expected_bytes})"
                     )
+                shard_entries.append((offsets[0], offsets[1], name, entry))
+            # Safetensors requires non-overlapping spans that cover the data buffer contiguously.
+            shard_entries.sort(key=lambda item: (item[0], item[1]))
+            cursor = 0
+            for start, end, name, _ in shard_entries:
+                if start < cursor:
+                    raise ValueError(
+                        f"{name}: overlapping safetensors span [{start}, {end}) in {path}"
+                    )
+                if start > cursor:
+                    raise ValueError(
+                        f"{name}: uncovered safetensors gap [{cursor}, {start}) in {path}"
+                    )
+                cursor = end
+            if cursor != data_size:
+                raise ValueError(
+                    f"safetensors data spans end at {cursor}, expected {data_size} in {path}"
+                )
+            for _, _, name, entry in shard_entries:
                 self._index[name] = (path, data_base, entry)
         self._maps: dict[Path, np.memmap] = {}
 

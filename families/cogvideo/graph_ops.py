@@ -51,6 +51,8 @@ class Graph:
             if not np.isfinite(f32).all():
                 raise ValueError("non-finite weight cannot be serialized into a BF16 constant")
             host = np.ascontiguousarray(f32.astype(ml_dtypes.bfloat16))
+            if not np.isfinite(host.astype(np.float32)).all():
+                raise ValueError("weight overflows BF16 range during conversion")
             weights = trt.Weights(trt.bfloat16, host.ctypes.data, host.size)
         elif target == trt.float32:
             f32 = array.astype(np.float32, copy=False)
