@@ -1,0 +1,46 @@
+{
+  "name": "tiny-starcoder-py",
+  "hf_id": "bigcode/tiny_starcoder_py",
+  "hf_revision": "8547527bef0bc927268c1653cce6948c5c242dd1",
+  "bundle": "tiny-starcoder-py.bundle",
+  "family": "gpt_bigcode",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 2048,
+  "testcases": [
+    {
+      "name": "tiny-starcoder-py-python",
+      "premerge": true,
+      "input": "text",
+      "prompt": "def print_hello_world():\n    ",
+      "max_new_tokens": 12
+    },
+    {
+      "name": "tiny-starcoder-py-full-cache",
+      "premerge": true,
+      "input": "token_ids",
+      "filler": "#\n",
+      "prompt": "\ndef add_one(value):\n    return value",
+      "max_new_tokens": 6,
+      "followup_prompt": "def print_hello_world():\n    "
+    },
+    {
+      "name": "tiny-starcoder-py-max-prefill",
+      "premerge": true,
+      "input": "token_ids",
+      "filler": "#\n",
+      "prompt": "\ndef add_one(value):\n    return value + ",
+      "max_new_tokens": 1
+    },
+    {
+      "name": "tiny-starcoder-py-decode-bucket",
+      "premerge": true,
+      "input": "token_ids",
+      "prefix_tokens": 31,
+      "filler": "#\n",
+      "prompt": "\ndef double(value):\n    return value",
+      "max_new_tokens": 8
+    }
+  ]
+}

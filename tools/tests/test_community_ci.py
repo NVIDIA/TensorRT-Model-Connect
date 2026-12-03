@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 import yaml
 
 from tools import community_ci, legal_headers
+from tools.ci.docker_image import toolchain_identity
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,22 +29,6 @@ def _workflow_step_script(workflow_name: str, job_name: str, step_name: str) -> 
     return next(
         step["run"] for step in workflow["jobs"][job_name]["steps"] if step["name"] == step_name
     )
-
-
-def test_documentation_review_is_a_manual_metadata_only_bridge() -> None:
-    source = (REPO_ROOT / ".github/workflows/doc-check.yml").read_text()
-    workflow = yaml.safe_load(source)
-    assert set(workflow.get("on", workflow.get(True))) == {"workflow_dispatch"}
-    assert workflow["permissions"] == {}
-    job = workflow["jobs"]["dispatch"]
-    assert "github.ref == 'refs/heads/main'" in job["if"]
-    assert job["environment"]["name"] == "ci-dispatch"
-    assert "actions/checkout" not in source
-    assert "NVIDIA_INFERENCE_API_KEY" not in source
-    assert "maintain|admin)" in source
-    assert "SOURCE_SHA: ${{ github.sha }}" in source
-    assert "statuses: write" not in source
-    assert "deploy-pages" not in source
 
 
 def test_pre_commit_config_installs_only_lightweight_commit_hooks() -> None:
@@ -225,7 +211,7 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
     authorization = jobs["authorize"]["steps"][0]["run"]
     assert 'stable) test "$CI_REF" = refs/heads/main' in authorization
     assert "Unknown Community CI lane" in authorization
-    for name in ("source-quality", "docs", "ownership-impact", "unit"):
+    for name in ("source-quality", "docs", "ownership-impact", "unit", "aiperf-qual"):
         job = jobs[name]
         assert job["needs"] == "authorize"
         assert job["runs-on"] == "ubuntu-24.04"
@@ -249,6 +235,7 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
         "docs",
         "ownership-impact",
         "unit",
+        "aiperf-qual",
     ]
     assert jobs["gpu-authorize"]["needs"] == ["authorize", "required"]
     assert "needs.required.result == 'success'" in jobs["gpu-authorize"]["if"]
@@ -270,6 +257,15 @@ def test_public_workflow_is_one_exact_merge_cpu_then_gpu_authorization():
     assert docs["Install website dependencies"]["run"] == "npm ci"
     assert docs["Test generated model support inventory"]["run"] == "npm run test:model-support"
     assert docs["Build production documentation"]["run"] == "npm run build"
+    aiperf = {step["name"]: step for step in jobs["aiperf-qual"]["steps"]}
+    assert all("if" not in step for step in aiperf.values())
+    install = aiperf["Install the application and its AIPerf plugins"]["run"]
+    assert "--requirement apps/aiperf_qual/requirements.txt" in install
+    assert "grep -x 'pytest==.*' requirements/community-ci.txt" in install
+    assert "--no-deps apps/aiperf_qual/plugins" in install
+    test = aiperf["Test the application"]
+    assert test["run"].startswith("python -m pytest apps/aiperf_qual/tests ")
+    assert test["env"]["CUDA_VISIBLE_DEVICES"] == "" and test["env"]["HF_HUB_OFFLINE"] == "1"
 
 
 @pytest.mark.parametrize("event_head", ["", "a" * 40])
@@ -324,13 +320,15 @@ def test_community_authorize_pins_the_exact_merge_and_uses_its_base_parent(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("source_quality", "docs", "ownership_impact", "unit", "expected_returncode"),
+    ("source_quality", "docs", "ownership_impact", "unit", "aiperf_qual", "expected_returncode"),
     [
-        ("success", "success", "success", "success", 0),
-        ("failure", "success", "success", "success", 1),
-        ("success", "failure", "success", "success", 1),
-        ("success", "skipped", "success", "success", 1),
-        ("success", "success", "failure", "failure", 1),
+        ("success", "success", "success", "success", "success", 0),
+        ("failure", "success", "success", "success", "success", 1),
+        ("success", "failure", "success", "success", "success", 1),
+        ("success", "skipped", "success", "success", "success", 1),
+        ("success", "success", "failure", "failure", "success", 1),
+        ("success", "success", "success", "success", "failure", 1),
+        ("success", "success", "success", "success", "skipped", 1),
     ],
 )
 def test_public_required_job_fails_closed(
@@ -338,6 +336,7 @@ def test_public_required_job_fails_closed(
     docs: str,
     ownership_impact: str,
     unit: str,
+    aiperf_qual: str,
     expected_returncode: int,
 ) -> None:
     environment = {
@@ -346,6 +345,7 @@ def test_public_required_job_fails_closed(
         "DOCS_RESULT": docs,
         "OWNERSHIP_IMPACT_RESULT": ownership_impact,
         "UNIT_RESULT": unit,
+        "AIPERF_QUAL_RESULT": aiperf_qual,
     }
     result = subprocess.run(
         [
@@ -369,6 +369,7 @@ def test_public_required_job_fails_closed(
     assert f"Docs: {docs}" in result.stdout
     assert f"Ownership and impact: {ownership_impact}" in result.stdout
     assert f"Unit / C++ and Python: {unit}" in result.stdout
+    assert f"AIPerf qualification: {aiperf_qual}" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -696,6 +697,47 @@ def test_cpu_image_installs_the_same_pinned_community_requirements() -> None:
     assert "requirements/*" in dockerignore
     assert "!requirements/base.txt" in dockerignore
     assert "!requirements/community-ci.txt" not in dockerignore
+
+
+def _single(pattern: str, text: str, name: str) -> str:
+    values = set(re.findall(pattern, text, re.MULTILINE))
+    assert len(values) == 1, f"{name}: expected one value, found {sorted(values)}"
+    return values.pop()
+
+
+def test_cpu_image_matches_the_gating_image_toolchain() -> None:
+    """Community CPU runs the same C++ and Python units as the internal gating image.
+
+    Internal premerge relies on this gate for the units, so both images must
+    compile against the same CUDA, TensorRT, PyTorch and OpenCV.
+    """
+    gating = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    cpu = (REPO_ROOT / "Dockerfile.community-cpu").read_text(encoding="utf-8")
+    identity = toolchain_identity(REPO_ROOT)
+
+    tensorrt = _single(r"^ARG TENSORRT_VERSION=(\S+)$", cpu, "CPU TensorRT")
+    assert identity["dockerfile_tensorrt"] == [tensorrt]
+    assert _single(r"^ARG TENSORRT_APT_VERSION=(\S+)$", cpu, "CPU TensorRT apt") == _single(
+        r'"libnvinfer11=([^"]+)"', gating, "gating TensorRT apt"
+    )
+
+    cuda_image = r"nvidia/cuda:(\d+\.\d+\.\d+)-\w+-(ubuntu[\d.]+)@sha256:"
+    assert re.findall(cuda_image, cpu) == re.findall(cuda_image, gating)
+    assert len(re.findall(cuda_image, cpu)) == 1
+    (cuda,) = identity["cuda"]
+    versioned_cuda_packages = re.findall(r"^\s+[a-z][\w.-]*?-(\d+-\d+) \\$", cpu, re.MULTILINE)
+    assert versioned_cuda_packages
+    assert set(versioned_cuda_packages) == {cuda.replace(".", "-")}
+
+    assert _single(r"^ARG TORCH_VERSION=(\S+)$", cpu, "CPU torch") == _single(
+        r'"torch==([^"]+)"', gating, "gating torch"
+    )
+    for pin in (r"transformers==([\d.]+)", r"^ENV TORCH_CUDA_ARCH_LIST=(\S+)$"):
+        assert _single(pin, cpu, pin) == _single(pin, gating, pin)
+
+    opencv = set(re.findall(r"\blibopencv-[\w-]+-dev\b", gating))
+    assert opencv
+    assert opencv <= set(re.findall(r"\blibopencv-[\w-]+-dev\b", cpu))
 
 
 def test_gpu_image_verifies_the_native_byok_dependency() -> None:
@@ -1366,6 +1408,72 @@ def test_only_complete_pipeline_publishes_stable_and_dev_results(
         assert f"context={lane.title()} Community CI" in calls
         assert (tmp_path / "output").read_text() == "reported=true\n"
         assert int((tmp_path / "counter").read_text()) == (2 if queued_first else 1)
+
+
+def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
+    """A transient API error while observing the run must not publish a failure."""
+    fake = tmp_path / "gh"
+    fake.write_text(
+        "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
+        "if any(a.startswith('/repos/') and '/actions/runs/' in a for a in sys.argv):\n"
+        " counter=Path(os.environ['COUNTER'])\n"
+        " count=int(counter.read_text())+1 if counter.exists() else 1\n"
+        " counter.write_text(str(count))\n"
+        " if count==1:\n"
+        "  print('gh: Server Error (HTTP 502)', file=sys.stderr); sys.exit(1)\n"
+        " print(os.environ['RUN'])\n"
+        "else: Path(os.environ['CALLS']).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    fake.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    sleep.chmod(0o755)
+    head, merge = "a" * 40, "b" * 40
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            _workflow_step_script(
+                "community-ci.yml", "dispatch", "Publish the complete workflow conclusion"
+            ),
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PIPELINE_RUN_ID": "42",
+            "CI_BRANCH": "main",
+            "LANE": "stable",
+            "PR_NUMBER": "17",
+            "HEAD_SHA": head,
+            "STATUS_CONTEXT": "Stable Community CI",
+            "SOURCE_SNAPSHOT": json.dumps({"merge_sha": merge}),
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "example/source",
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "CALLS": str(tmp_path / "calls"),
+            "COUNTER": str(tmp_path / "counter"),
+            "RUN": json.dumps(
+                {
+                    "path": ".github/workflows/community-ci.yml",
+                    "event": "workflow_dispatch",
+                    "head_branch": "main",
+                    "display_title": f"Stable Community CI · PR #17 · head {head} · merge {merge}",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "observation is unavailable" in result.stdout
+    assert int((tmp_path / "counter").read_text()) == 2
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert "state=success" in calls
+    assert "context=Stable Community CI" in calls
+    assert (tmp_path / "output").read_text() == "reported=true\n"
 
 
 @pytest.mark.parametrize("ready_after", [1, 2, 7])

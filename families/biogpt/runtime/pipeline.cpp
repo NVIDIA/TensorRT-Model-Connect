@@ -28,7 +28,8 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
         throw std::runtime_error("biogpt invalid engine output: " + name);
     const auto* start = static_cast<const float*>(found->second.data);
     std::vector<float> result(start, start + found->second.numel());
-    if (!std::all_of(result.begin(), result.end(), [](float value) { return std::isfinite(value); }))
+    if (!std::all_of(result.begin(), result.end(),
+                     [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("biogpt nonfinite engine output: " + name);
     return result;
 }
@@ -52,14 +53,16 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("biogpt supports raw greedy generation");
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
     const auto capacity = config_.max_sequence_length;
     if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
         throw std::invalid_argument("biogpt request exceeds the bundle cache capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("biogpt tokenizer emitted invalid token IDs");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
@@ -75,13 +78,17 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
             {"position", tensor(&position, {1}, DType::kInt32)},
         };
         for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            inputs["past_k_" + std::to_string(layer)] = tensor(keys[layer].data(), {capacity, width});
-            inputs["past_v_" + std::to_string(layer)] = tensor(values[layer].data(), {capacity, width});
+            inputs["past_k_" + std::to_string(layer)] =
+                tensor(keys[layer].data(), {capacity, width});
+            inputs["past_v_" + std::to_string(layer)] =
+                tensor(values[layer].data(), {capacity, width});
         }
         const auto outputs = decoder_->forward(inputs);
         for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            keys[layer] = copy_output(outputs, "present_k_" + std::to_string(layer), {capacity, width});
-            values[layer] = copy_output(outputs, "present_v_" + std::to_string(layer), {capacity, width});
+            keys[layer] =
+                copy_output(outputs, "present_k_" + std::to_string(layer), {capacity, width});
+            values[layer] =
+                copy_output(outputs, "present_v_" + std::to_string(layer), {capacity, width});
         }
         ++position;
         return copy_output(outputs, "logits", {1, config_.vocab_size});
@@ -91,7 +98,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         logits = step(id);
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
-        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                                    logits.begin());
         result.token_ids.push_back(next);
         if (next == eos)
             break;

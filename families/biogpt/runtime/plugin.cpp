@@ -33,6 +33,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.eos_token_id = json.at("eos_token_id");
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
-    return new biogpt::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+    return new biogpt::Pipeline(
+        context.backend.create_module(plan.data(), plan.size(), {}),
         biogpt::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }
