@@ -19,7 +19,7 @@ MANIFEST = json.loads((Path(__file__).parent / "manifests/pvt-tiny.json").read_t
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     models = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -37,8 +37,8 @@ def pytest_generate_tests(metafunc):
         if cases and case["name"] not in cases:
             continue
         marks = [] if models or cases else [pytest.mark.skip(reason="select PVT E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -50,7 +50,8 @@ def _checkpoint():
                                   local_files_only=True))
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     import torch
     from transformers import PvtForImageClassification, PvtImageProcessor
 

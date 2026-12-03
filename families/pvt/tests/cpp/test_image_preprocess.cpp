@@ -22,7 +22,7 @@ void check(bool condition, const char* name) {
 }
 
 void check_close(float actual, float expected, float tolerance, const char* name) {
-    if (std::fabs(actual - expected) > tolerance) {
+    if (!std::isfinite(actual) || std::fabs(actual - expected) > tolerance) {
         std::cerr << "FAIL: " << name << " actual=" << actual << " expected=" << expected << '\n';
         ++g_failures;
     }
@@ -36,11 +36,11 @@ trtmc::PvtPreprocessConfig base_config(std::int32_t side) {
     return config;
 }
 
-std::vector<float> half_and_half(std::int32_t height, std::int32_t width, float left, float right) {
+std::vector<float> vertical_bands(std::int32_t height, std::int32_t width, std::int32_t boundary) {
     std::vector<float> pixels(static_cast<std::size_t>(height) * width * 3U);
     for (std::int32_t y = 0; y < height; ++y) {
         for (std::int32_t x = 0; x < width; ++x) {
-            const float value = x < width / 2 ? left : right;
+            const float value = x < boundary ? 0.0F : 1.0F;
             for (std::int32_t c = 0; c < 3; ++c)
                 pixels[(static_cast<std::size_t>(y) * width + x) * 3U + c] = value;
         }
@@ -49,13 +49,10 @@ std::vector<float> half_and_half(std::int32_t height, std::int32_t width, float 
 }
 
 void test_a_wide_image_is_squashed_not_cropped() {
-    // PVT squashes the whole image onto the square: no aspect-ratio rule and
-    // no crop. A 64x256 source is four times wider than tall, and the colour
-    // boundary must stay in the middle of the output. Scaling the short edge
-    // and cropping - which is what CLIP and DINOv2 do - would throw away
-    // three quarters of the width.
+    // Squashing a 64x256 image to 32x32 puts the boundary at column 8.
+    // Scaling the short edge and center-cropping would discard the black band.
     const auto config = base_config(32);
-    const auto pixels = half_and_half(64, 256, 0.0F, 1.0F);
+    const auto pixels = vertical_bands(64, 256, 64);
     const auto out = trtmc::preprocess_pvt_image(pixels.data(), 64, 256, config);
     check(out.size() == 3U * 32U * 32U, "output is CHW at the configured size");
 
@@ -65,7 +62,8 @@ void test_a_wide_image_is_squashed_not_cropped() {
     // mean 0.5, std 0.5: a 0.0 pixel becomes -1 and a 1.0 pixel becomes +1.
     check_close(at(0, 16, 2), -1.0F, 1e-3F, "the left edge survives the squash");
     check_close(at(0, 16, 29), 1.0F, 1e-3F, "the right edge survives the squash");
-    check(at(0, 16, 14) < 0.0F && at(0, 16, 17) > 0.0F, "the boundary stays at the centre");
+    check_close(at(0, 16, 6), -1.0F, 1e-3F, "the black band spans about one quarter");
+    check_close(at(0, 16, 10), 1.0F, 1e-3F, "the boundary stays off center");
 }
 
 void test_bilinear_and_bicubic_are_different_filters() {
@@ -79,7 +77,7 @@ void test_bilinear_and_bicubic_are_different_filters() {
     auto bicubic = base_config(16);
     bicubic.resample = trtmc::PvtResample::kBicubic;
 
-    const auto pixels = half_and_half(64, 64, 0.0F, 1.0F);
+    const auto pixels = vertical_bands(64, 64, 32);
     const auto a = trtmc::preprocess_pvt_image(pixels.data(), 64, 64, bilinear);
     const auto b = trtmc::preprocess_pvt_image(pixels.data(), 64, 64, bicubic);
     check(a.size() == b.size(), "both filters produce the same shape");

@@ -185,10 +185,21 @@ def build(request, writer):
         raise NotImplementedError("pvt requires resize, rescale, and normalization")
     if processor.get("rescale_factor", 1 / 255) != 1 / 255 or processor.get("resample", 3) not in (2, 3):
         raise NotImplementedError("pvt unsupported image rescaling or resampling")
+    normalization = {}
+    for name in ("image_mean", "image_std"):
+        value = processor[name]
+        values = [value] * 3 if type(value) in (int, float) else value
+        if (
+            not isinstance(values, list)
+            or len(values) != 3
+            or any(type(channel) not in (int, float) or not np.isfinite(channel) for channel in values)
+            or (name == "image_std" and min(values) <= 0)
+        ):
+            raise ValueError(f"pvt requires valid {name} for three channels")
+        normalization[name] = values
     weights = load_file(str(root / "model.safetensors"))
     writer.set_header(family="pvt", task=request.task, backend=request.backend)
     writer.add_bytes("classifier.plan", compile_engine(config, weights, request.verbose))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": size,
         "num_classes": int(weights["classifier.weight"].shape[0]),
-        "resample": processor.get("resample", 3), "image_mean": processor["image_mean"],
-        "image_std": processor["image_std"]})
+        "resample": processor.get("resample", 3), **normalization})
