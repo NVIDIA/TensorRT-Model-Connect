@@ -157,13 +157,16 @@ void validate_vit_mae_preprocess(const VitMaePreprocessConfig& config) {
         throw std::invalid_argument("vit_mae input dimensions must be positive");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("vit_mae image mean/std must contain three channels");
-    for (float value : config.image_mean) {
-        if (!std::isfinite(value))
+    for (std::size_t channel = 0; channel < config.image_mean.size(); ++channel) {
+        const auto mean = config.image_mean[channel];
+        const auto deviation = config.image_std[channel];
+        if (!std::isfinite(mean))
             throw std::invalid_argument("vit_mae image mean must be finite");
-    }
-    for (float value : config.image_std) {
-        if (!std::isfinite(value) || value == 0.0F)
+        if (!std::isfinite(deviation) || deviation == 0.0F)
             throw std::invalid_argument("vit_mae image std must be finite and nonzero");
+        if (!std::isfinite(-mean / deviation) || !std::isfinite((1.0F - mean) / deviation))
+            throw std::invalid_argument(
+                "vit_mae normalization must cover the pixel range in float32");
     }
     if (config.resample != VitMaeResample::kBilinear && config.resample != VitMaeResample::kBicubic)
         throw std::invalid_argument("vit_mae supports bilinear and bicubic resize only");

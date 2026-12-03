@@ -61,6 +61,7 @@ def test_rejects_incompatible_rescaling_before_loading_weights(tmp_path, process
         ({"size": {"height": 224}}, "processor size"),
         ({"image_std": [0.5, 0.0, 0.5]}, "image_std"),
         ({"image_std": 1e-100}, "image_std"),
+        ({"image_std": 1e-39}, "normalization must cover the pixel range"),
         ({"image_mean": [0.5, 0.5]}, "image_mean"),
         ({"image_mean": 1e40}, "image_mean"),
     ],

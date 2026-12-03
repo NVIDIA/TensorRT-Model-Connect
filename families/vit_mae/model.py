@@ -205,6 +205,11 @@ def build(request, writer):
         raise ValueError("vit_mae processor size disagrees with checkpoint patches")
     mean = _normalization(processor, "image_mean")
     std = _normalization(processor, "image_std")
+    pixels = np.array([[0], [1]], dtype=np.float32)
+    with np.errstate(over="ignore"):
+        endpoints = (pixels - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)
+    if not np.isfinite(endpoints).all():
+        raise ValueError("vit_mae normalization must cover the pixel range in float32")
     writer.set_header(family="vit_mae", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", compile_engine(config, load_weights(root, config), request.verbose))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["image_size"],
