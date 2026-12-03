@@ -202,6 +202,21 @@ def _source_file_receipt(path: Path) -> dict[str, int]:
     }
 
 
+def _standard_trt_gpu_target() -> dict[str, object]:
+    """Identify the GPU used by a fresh component worker (first visible device)."""
+    from cuda.bindings import runtime
+
+    status, device = runtime.cudaGetDeviceProperties(0)
+    if int(status) != 0:
+        raise RuntimeError(f"Cannot determine MiniMax-H3 TensorRT plan target: CUDA error {status}")
+    name = bytes(device.name).split(b"\0", 1)[0].decode("utf-8")
+    major, minor = int(device.major), int(device.minor)
+    sm_count = int(device.multiProcessorCount)
+    if not name or major <= 0 or minor < 0 or sm_count <= 0:
+        raise RuntimeError("Cannot determine MiniMax-H3 TensorRT plan target from CUDA properties")
+    return {"gpu": name, "sm": major * 10 + minor, "multiprocessors": sm_count}
+
+
 def _write_json_atomic(path: Path, value: dict) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -847,6 +862,8 @@ def build_staged_bundle(
         ),
         "components": [filename for _component, filename, _section in components],
     }
+    if backend == "trt":
+        state["gpu_target"] = _standard_trt_gpu_target()
     if turbo:
         state["turbo"] = {
             **turbo_identity,

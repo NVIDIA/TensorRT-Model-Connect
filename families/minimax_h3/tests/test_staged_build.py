@@ -387,6 +387,59 @@ def test_resume_only_reuses_completed_unchanged_plans(tmp_path: Path, monkeypatc
     assert _read_bundle(second_path)[1][section] == target.encode()
 
 
+def test_standard_turbo_plan_reuse_requires_matching_cuda_target(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cuda.bindings import runtime
+    from families.minimax_h3 import turbo_checkpoint, turbo_text_checkpoint
+
+    model = _model(tmp_path)
+    options = {"backend": "trt", "plans_dir": tmp_path / "plans"}
+    for source in ("turbo_transformer", "turbo_lora", "turbo_text_encoder"):
+        options[source] = tmp_path / source
+        options[source].write_bytes(b"fixture")
+    monkeypatch.setattr(
+        turbo_checkpoint, "validate_turbo_transformer_checkpoint", lambda *_: {"lora_strength": 1.0}
+    )
+    monkeypatch.setattr(turbo_text_checkpoint, "validate_turbo_text_checkpoint", lambda _: {})
+    monkeypatch.setattr(staged_build.trt_compat, "tensorrt_version", lambda: "11.4.0.106")
+    devices = [SimpleNamespace(name=b"Test GPU", major=10, minor=3, multiProcessorCount=160)]
+
+    def query(ordinal):
+        assert ordinal == 0
+        return (0, devices[0]) if devices else (1, None)
+
+    monkeypatch.setattr(runtime, "cudaGetDeviceProperties", query)
+
+    def build(_component, _model, path, **_):
+        path.write_bytes(b"native plan")
+
+    def run(name):
+        writer = BundleWriter(tmp_path / name)
+        writer.set_header(family="minimax_h3", task="image_generation", backend="trt")
+        staged_build.build_staged_bundle(model, writer, **options)
+        writer.finish()
+
+    monkeypatch.setattr(staged_build, "_run_component", build)
+    run("fresh.bundle")
+    state = json.loads((options["plans_dir"] / "build_state.json").read_text())
+    assert state["gpu_target"] == {"gpu": "Test GPU", "sm": 103, "multiprocessors": 160}
+    monkeypatch.setattr(
+        staged_build, "_run_component", lambda *_a, **_kw: pytest.fail("unexpected rebuild")
+    )
+    run("matching.bundle")
+    devices[0].minor = 0
+    with pytest.raises(ValueError, match="different build options"):
+        run("other-sm.bundle")
+    devices[0].minor = 3
+    devices[0].name = b"Another GPU"
+    with pytest.raises(ValueError, match="different build options"):
+        run("other-gpu.bundle")
+    devices.clear()
+    with pytest.raises(RuntimeError, match="Cannot determine.*plan target"):
+        run("unknown.bundle")
+    assert not (tmp_path / "unknown.bundle").exists()
+
+
 def test_staged_component_contract_includes_ref_and_super_resolution_sections() -> None:
     components = (
         *staged_build._COMPONENTS,
