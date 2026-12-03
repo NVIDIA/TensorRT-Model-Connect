@@ -7,6 +7,8 @@ reference:
   mode: eager
   options: {max_new_tokens: 53}  # the bundle's 54 positions include the start token
 absolute: [music_parity]
+# MusicGen generates instrumental music, not speech: clear the Task's default TTS intelligibility check.
+supplementary: []
 benchmarks:
   music_parity:
     suite: musicgen-prompt-parity

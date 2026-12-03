@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  # Match the family E2E reference's slow (Pillow) image processor.
+  options: {processor_kwargs: {use_fast: false}}
