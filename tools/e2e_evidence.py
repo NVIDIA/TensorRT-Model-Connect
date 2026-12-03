@@ -362,7 +362,7 @@ class Evidence:
             self.data["failure"] = {"message": failure[:32768]}
             self.data["failure_stage"] = self.data["failure_stage"] or self.stage
         if known_failure:
-            # The failure is listed in tools/e2e_known_failures.yaml; it stays a failure here.
+            # An expected failure is still recorded as a failure here.
             self.data["known_failure"] = known_failure[:4096]
         self.data["duration_seconds"] = time.monotonic() - self.started
         self.data["evidence_status"] = "partial" if self.data["issues"] else "recorded"
