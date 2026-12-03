@@ -104,13 +104,13 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                     check_cuda(cudaMemsetAsync(binding.past, 0, cache_bytes, stream),
                                "reset KV cache");
             }
-            // Complete the default-stream uploads before submitting decoder work.
+            // Complete the per-thread uploads before submitting decoder work.
             check_cuda(cudaMemcpy(token_input, &token, sizeof(token), cudaMemcpyHostToDevice),
                        "upload token");
             check_cuda(
                 cudaMemcpy(position_input, &position, sizeof(position), cudaMemcpyHostToDevice),
                 "upload position");
-            check_cuda(cudaStreamSynchronize(nullptr), "finish decoder input uploads");
+            check_cuda(cudaStreamSynchronize(cudaStreamPerThread), "finish decoder input uploads");
             decoder_->forward_device_async({});
             // Only the row at this position differs from the past cache input.
             const auto offset = static_cast<std::size_t>(position) * width;

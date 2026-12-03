@@ -33,7 +33,16 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.eos_token_id = json.at("eos_token_id");
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
+    trtmc::ModuleCreateOptions options;
+    const auto status = cudaStreamCreateWithFlags(&options.stream, cudaStreamNonBlocking);
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("biogpt could not create decoder stream: ") +
+                                 cudaGetErrorString(status));
+    auto stream =
+        std::shared_ptr<void>(options.stream, [](cudaStream_t value) { cudaStreamDestroy(value); });
+    auto decoder = context.backend.create_module(plan.data(), plan.size(), options);
+    decoder->keep_alive(std::move(stream));
     return new biogpt::Pipeline(
-        context.backend.create_module(plan.data(), plan.size(), {}),
-        biogpt::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+        std::move(decoder), biogpt::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
+        config);
 }
