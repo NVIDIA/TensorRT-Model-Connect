@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 TensorRT graph of the privacy-filter token classifier.
+"""TensorRT graph of the privacy-filter token classifier.
 
 One request is one sequence of ``T`` token ids (``input_ids [T]``, dynamic) and
-yields ``logits [T, labels]``. Per layer:
+yields float32 ``logits [T, labels]``. Per layer:
 
 * RMSNorm, then Q/K/V projections with bias; interleaved-pair rotary
   embedding from host tables (YaRN gain included); Q and K each scaled by
   ``head_dim ** -0.25``.
-* Grouped-query attention over the bidirectional band ``|i - j| <= window``
-  (additive mask of the float32 minimum outside it). Each head appends its sink
-  logit as one extra softmax column, which is then dropped.
+* Grouped-query attention over the bidirectional band ``|i - j| <= window``,
+  computed in blocks of ``window`` queries against their three neighbouring key
+  blocks. Each head appends its sink logit as one extra softmax column, which
+  is then dropped.
 * RMSNorm, router logits with bias, top-k over the raw logits and a softmax over
   the selected values. Every expert is evaluated with one GEMM; its clamped
   SwiGLU output ``(up + 1) * gate * sigmoid(alpha * gate)`` goes through the
@@ -19,12 +20,17 @@ yields ``logits [T, labels]``. Per layer:
   and summed with the routing weights.
 
 The reference divides the routing weights by ``k`` and multiplies the expert
-sum by ``k``; both are exact powers-of-two rescalings in float32, so the graph
-omits them.
+sum by ``k``; both are exact powers-of-two rescalings, so the graph omits them.
+
+``dtype`` is the type of the projection, expert and attention GEMMs (float32,
+float16 or bfloat16). The residual stream, RMSNorm, rotary embedding, router,
+top-k, attention softmax and ``score`` head are float32 in every precision, so
+the expert choice uses float32 router logits as in the reference.
 """
 
 from __future__ import annotations
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
@@ -34,25 +40,50 @@ from .weights import LayerWeights, ModelWeights
 INPUT_NAME = "input_ids"
 OUTPUT_NAME = "logits"
 
+_NUMPY_TYPES = {
+    trt.float32: np.float32,
+    trt.float16: np.float16,
+    trt.bfloat16: ml_dtypes.bfloat16,
+}
+
 
 class _Graph:
-    """Small builder over one strongly typed float32 network; keeps every constant alive."""
+    """Small builder over one strongly typed network; keeps every constant alive."""
 
-    def __init__(self, network: trt.INetworkDefinition):
+    def __init__(self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32):
+        if dtype not in _NUMPY_TYPES:
+            raise ValueError(f"unsupported GEMM dtype {dtype}")
         self.network = network
+        self.dtype = dtype
         self._arrays: list[np.ndarray] = []
 
-    def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
+    def constant(
+        self, values: np.ndarray, shape: tuple[int, ...] | None = None, dtype=None
+    ) -> trt.ITensor:
+        """Constant in ``dtype`` (a TensorRT type; default: the dtype of ``values``)."""
+        if dtype is not None:
+            values = np.asarray(values).astype(_NUMPY_TYPES[dtype])
         array = np.ascontiguousarray(values)
-        if array.dtype not in (np.float32, np.int32, np.int64):
-            raise TypeError(f"unsupported constant dtype {array.dtype}")
         self._arrays.append(array)
-        return self.network.add_constant(
-            tuple(shape or array.shape), trt.Weights(array)
-        ).get_output(0)
+        if array.dtype == np.dtype(ml_dtypes.bfloat16):
+            weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+        elif array.dtype in (np.float32, np.float16, np.int32, np.int64):
+            weights = trt.Weights(array)
+        else:
+            raise TypeError(f"unsupported constant dtype {array.dtype}")
+        return self.network.add_constant(tuple(shape or array.shape), weights).get_output(0)
 
-    def scalar(self, value: float, rank: int) -> trt.ITensor:
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def weight(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
+        """GEMM operand in the graph's GEMM dtype."""
+        return self.constant(values, shape, self.dtype)
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def scalar(self, value: float, rank: int, dtype=trt.float32) -> trt.ITensor:
+        return self.constant(np.full((1,) * rank, value, dtype=np.float32), dtype=dtype)
 
     def shape_of(self, *parts) -> trt.ITensor:
         """Concatenate int64 shape pieces: ints become constants, tensors are used as given."""
@@ -86,16 +117,26 @@ class _Graph:
             layer.second_transpose = second
         return layer.get_output(0)
 
-    def slice(self, tensor, start, shape: trt.ITensor, stride) -> trt.ITensor:
+    def slice(self, tensor, start, shape: trt.ITensor, stride, fill: bool = False) -> trt.ITensor:
         layer = self.network.add_slice(tensor, start, (1,) * len(start), stride)
         layer.set_input(2, shape)
+        if fill:
+            layer.mode = trt.SampleMode.FILL
         return layer.get_output(0)
 
-    def linear(self, tensor, weight: np.ndarray, bias: np.ndarray) -> trt.ITensor:
-        product = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.NONE
+    def matmul(self, left, right, transpose_right: bool = False) -> trt.ITensor:
+        return self.network.add_matrix_multiply(
+            left,
+            trt.MatrixOperation.NONE,
+            right,
+            trt.MatrixOperation.TRANSPOSE if transpose_right else trt.MatrixOperation.NONE,
         ).get_output(0)
-        return self.add(product, self.constant(bias, (1, bias.shape[0])))
+
+    def linear(self, tensor, weight: np.ndarray, bias: np.ndarray, dtype=None) -> trt.ITensor:
+        """``tensor @ weight + bias`` in ``dtype`` (default: the GEMM dtype)."""
+        dtype = dtype or self.dtype
+        product = self.matmul(self.cast(tensor, dtype), self.constant(weight, dtype=dtype))
+        return self.add(product, self.constant(bias, (1, bias.shape[0]), dtype))
 
     def rms_norm(self, tensor, weight: np.ndarray, eps: float) -> trt.ITensor:
         mean = self.network.add_reduce(
@@ -120,8 +161,139 @@ def _rotate(graph: _Graph, tensor, heads: int, length, cos, sin, half: int) -> t
     return graph.reshape(pair.get_output(0), (0, 0, 2 * half))
 
 
+class _BandMask:
+    """Additive mask ``[1, 1, blocks, window, 3 * window]`` of the block-local attention.
+
+    Query ``i = b * window + r`` of block ``b`` sees key ``j = (b - 1) * window + c``
+    of its three neighbouring key blocks when ``|i - j| <= window`` (``r <= c <=
+    r + 2 * window``) and ``0 <= j < T``.
+    """
+
+    def __init__(self, graph: _Graph, config: ModelConfig, length, max_length: int):
+        window = config.sliding_window
+        self.window = graph.constant(np.array([window], dtype=np.int64))
+        self.blocks = graph.elementwise(
+            graph.add(length, graph.constant(np.array([window - 1], dtype=np.int64))),
+            self.window,
+            trt.ElementWiseOperation.FLOOR_DIV,
+        )  # int64 [1]: ceil(T / window)
+        self.padded = graph.mul(self.blocks, self.window)
+        rows = np.arange(window)[:, None]
+        columns = np.arange(3 * window)[None, :]
+        band = (columns >= rows) & (columns <= rows + 2 * window)
+        max_blocks = -(-max_length // window)
+        keys = graph.constant(np.arange(-window, (max_blocks + 1) * window, dtype=np.int32))
+        keys = graph.reshape(graph.slice(keys, (0,), self.outer(graph), (1,)), (-1, window))
+        keys = graph.reshape(
+            self.neighbours(graph, keys, (window,)), (-1, 1, 3 * window)
+        )  # [blocks, 1, 3 * window]
+        count = graph.reshape(graph.cast(length, trt.int32), (1, 1, 1))
+        inside = graph.elementwise(
+            graph.elementwise(keys, count, trt.ElementWiseOperation.LESS),
+            graph.elementwise(
+                keys,
+                graph.constant(np.full((1, 1, 1), -1, dtype=np.int32)),
+                trt.ElementWiseOperation.GREATER,
+            ),
+            trt.ElementWiseOperation.AND,
+        )
+        inside = graph.elementwise(
+            inside,
+            graph.elementwise(
+                graph.constant(band.reshape(1, window, 3 * window).astype(np.int32)),
+                graph.constant(np.ones((1, 1, 1), dtype=np.int32)),
+                trt.ElementWiseOperation.EQUAL,
+            ),
+            trt.ElementWiseOperation.AND,
+        )  # [blocks, window, 3 * window]
+        additive = graph.network.add_select(
+            inside, graph.scalar(0.0, 3), graph.scalar(float(np.finfo(np.float32).min), 3)
+        ).get_output(0)
+        self.additive = graph.reshape(additive, (1, 1, -1, window, 3 * window))
+
+    def outer(self, graph: _Graph) -> trt.ITensor:
+        """``(blocks + 2) * window``: the padded length with one zero block on each side."""
+        return graph.add(
+            self.padded, graph.mul(self.window, graph.constant(np.array([2], np.int64)))
+        )
+
+    def neighbours(self, graph: _Graph, tensor, inner: tuple[int, ...]) -> trt.ITensor:
+        """``tensor [..., blocks + 2, *inner]`` -> ``[..., blocks, 3 * inner[0], *inner[1:]]``:
+        each block's previous, own and next block side by side."""
+        lead = len(tensor.shape) - len(inner) - 1
+        leading = tuple(tensor.shape[:lead])
+        shape = graph.shape_of(*leading, self.blocks, *inner)
+        rank = len(tensor.shape)
+        joined = graph.network.add_concatenation(
+            [
+                graph.slice(tensor, (0,) * lead + (start,) + (0,) * len(inner), shape, (1,) * rank)
+                for start in range(3)
+            ]
+        )
+        joined.axis = lead + 1
+        return joined.get_output(0)
+
+
+def _banded_attention(graph, config, layer, query, key, value, length, mask) -> trt.ITensor:
+    """Grouped-query attention of ``query [heads, T, d]`` over ``key``/``value [kv, T, d]``.
+
+    The queries are split into blocks of ``window``. Every key within
+    ``|i - j| <= window`` of a block lies in the block before, the block itself
+    or the block after, so each query scores ``3 * window`` keys instead of ``T``.
+    Scores, sinks and the softmax are float32. Returns ``[heads, T, d]``.
+    """
+    heads, kv_heads, head_dim = (
+        config.num_attention_heads,
+        config.num_key_value_heads,
+        config.head_dim,
+    )
+    group = heads // kv_heads
+    window = config.sliding_window
+    unit = (1, 1, 1)
+    query = graph.slice(
+        query, (0, 0, 0), graph.shape_of(heads, mask.padded, head_dim), unit, fill=True
+    )
+    query = graph.reshape(query, (kv_heads, group, -1, window, head_dim))
+
+    def windows(tensor):
+        # [kv, T, d] -> [kv, 1, blocks, 3 * window, d], zero rows outside the sequence.
+        tensor = graph.slice(
+            tensor,
+            (0, -window, 0),
+            graph.shape_of(kv_heads, mask.outer(graph), head_dim),
+            unit,
+            fill=True,
+        )
+        tensor = graph.reshape(tensor, (kv_heads, -1, window, head_dim))
+        tensor = mask.neighbours(graph, tensor, (window, head_dim))
+        return graph.reshape(tensor, (kv_heads, 1, -1, 3 * window, head_dim))
+
+    scores = graph.cast(graph.matmul(query, windows(key), transpose_right=True), trt.float32)
+    scores = graph.add(scores, mask.additive)  # [kv, group, blocks, window, 3 * window]
+    # One sink logit per head as an extra softmax column, dropped after the softmax.
+    column_shape = graph.shape_of(kv_heads, group, mask.blocks, window, 1)
+    column = graph.slice(scores, (0,) * 5, column_shape, (1,) * 5)
+    sinks = graph.add(
+        graph.mul(column, graph.scalar(0.0, 5)),
+        graph.constant(layer.sinks, (kv_heads, group, 1, 1, 1)),
+    )
+    joined = graph.network.add_concatenation([scores, sinks])
+    joined.axis = 4
+    softmax = graph.network.add_softmax(joined.get_output(0))
+    softmax.axes = 1 << 4
+    probs = graph.slice(
+        softmax.get_output(0),
+        (0,) * 5,
+        graph.shape_of(kv_heads, group, mask.blocks, window, 3 * window),
+        (1,) * 5,
+    )
+    context = graph.matmul(graph.cast(probs, graph.dtype), windows(value))
+    context = graph.reshape(context, (heads, -1, head_dim))  # [heads, blocks * window, d]
+    return graph.slice(context, (0, 0, 0), graph.shape_of(heads, length, head_dim), unit)
+
+
 def _attention(
-    graph: _Graph, config: ModelConfig, layer: LayerWeights, hidden, length, cos, sin, band
+    graph: _Graph, config: ModelConfig, layer: LayerWeights, hidden, length, cos, sin, mask
 ) -> trt.ITensor:
     heads, kv_heads, head_dim = (
         config.num_attention_heads,
@@ -134,110 +306,95 @@ def _attention(
         rows = graph.linear(hidden, weight, bias)  # [T, count * head_dim]
         return graph.reshape(rows, (0, count, head_dim), second=(1, 0, 2))  # [count, T, head_dim]
 
-    query = project(layer.q_weight, layer.q_bias, heads)
-    key = project(layer.k_weight, layer.k_bias, kv_heads)
+    def rotated(weight, bias, count):
+        tensor = graph.cast(project(weight, bias, count), trt.float32)
+        tensor = graph.mul(_rotate(graph, tensor, count, length, cos, sin, head_dim // 2), scale)
+        return graph.cast(tensor, graph.dtype)
+
+    query = rotated(layer.q_weight, layer.q_bias, heads)
+    key = rotated(layer.k_weight, layer.k_bias, kv_heads)
     value = project(layer.v_weight, layer.v_bias, kv_heads)
-    query = graph.mul(_rotate(graph, query, heads, length, cos, sin, head_dim // 2), scale)
-    key = graph.mul(_rotate(graph, key, kv_heads, length, cos, sin, head_dim // 2), scale)
-
-    grouped = graph.reshape(query, (kv_heads, -1, head_dim))  # [kv, group * T, head_dim]
-    scores = graph.network.add_matrix_multiply(
-        grouped, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
-    scores = graph.add(graph.reshape(scores, (heads, -1, 0)), band)  # [heads, T, T]
-    first_column = graph.slice(scores, (0, 0, 0), graph.shape_of(heads, length, 1), (1, 1, 1))
-    sinks = graph.add(
-        graph.mul(first_column, graph.scalar(0.0, 3)), graph.constant(layer.sinks, (heads, 1, 1))
-    )
-    with_sinks = graph.network.add_concatenation([scores, sinks])
-    with_sinks.axis = 2
-    softmax = graph.network.add_softmax(with_sinks.get_output(0))
-    softmax.axes = 1 << 2
-    probs = graph.slice(
-        softmax.get_output(0), (0, 0, 0), graph.shape_of(heads, length, length), (1, 1, 1)
-    )
-    context = graph.network.add_matrix_multiply(
-        graph.reshape(probs, (kv_heads, -1, 0)),
-        trt.MatrixOperation.NONE,
-        value,
-        trt.MatrixOperation.NONE,
-    ).get_output(0)  # [kv, group * T, head_dim]
-    context = graph.reshape(
-        context, (heads, -1, head_dim), second=(1, 0, 2)
-    )  # [T, heads, head_dim]
-    context = graph.reshape(context, (0, heads * head_dim))
-    return graph.linear(context, layer.o_weight, layer.o_bias)
+    context = _banded_attention(graph, config, layer, query, key, value, length, mask)
+    context = graph.reshape(context, (0, heads * head_dim), first=(1, 0, 2))  # [T, heads * d]
+    return graph.cast(graph.linear(context, layer.o_weight, layer.o_bias), trt.float32)
 
 
-def _experts(
-    graph: _Graph, config: ModelConfig, layer: LayerWeights, hidden, length
-) -> trt.ITensor:
-    experts, inner, top_k = (
-        config.num_local_experts,
-        config.intermediate_size,
-        config.num_experts_per_tok,
-    )
-    width = config.hidden_size
-    router = graph.linear(hidden, layer.router_weight, layer.router_bias)  # [T, experts]
-    top = graph.network.add_topk(router, trt.TopKOperation.MAX, top_k, 1 << 1)
+def _routing(graph: _Graph, config: ModelConfig, layer: LayerWeights, hidden):
+    """Float32 router: ``(indices [T, k] int32, weights [T, k] float32)``."""
+    router = graph.linear(hidden, layer.router_weight, layer.router_bias, trt.float32)
+    top = graph.network.add_topk(router, trt.TopKOperation.MAX, config.num_experts_per_tok, 1 << 1)
     routing = graph.network.add_softmax(top.get_output(0))
     routing.axes = 1 << 1
+    return top.get_output(1), routing.get_output(0)
 
-    gate_up = graph.network.add_matrix_multiply(
-        hidden,
-        trt.MatrixOperation.NONE,
-        graph.constant(layer.gate_up_weight),
-        trt.MatrixOperation.NONE,
-    ).get_output(0)
-    gate_up = graph.add(
-        graph.reshape(gate_up, (0, experts, 2 * inner)),
-        graph.constant(layer.gate_up_bias, (1, experts, 2 * inner)),
-    )
+
+def _swiglu(graph: _Graph, config: ModelConfig, gate_up, length) -> trt.ITensor:
+    experts, inner = config.num_local_experts, config.intermediate_size
     half = graph.shape_of(length, experts, inner)
     gate = graph.slice(gate_up, (0, 0, 0), half, (1, 1, 1))
     linear = graph.slice(gate_up, (0, 0, inner), half, (1, 1, 1))
-    limit = graph.scalar(config.swiglu_limit, 3)
+    dtype = gate_up.dtype
+    limit = graph.scalar(config.swiglu_limit, 3, dtype)
     gate = graph.elementwise(gate, limit, trt.ElementWiseOperation.MIN)
     linear = graph.elementwise(
         graph.elementwise(linear, limit, trt.ElementWiseOperation.MIN),
-        graph.scalar(-config.swiglu_limit, 3),
+        graph.scalar(-config.swiglu_limit, 3, dtype),
         trt.ElementWiseOperation.MAX,
     )
     sigmoid = graph.network.add_activation(
-        graph.mul(gate, graph.scalar(config.swiglu_alpha, 3)), trt.ActivationType.SIGMOID
+        graph.mul(gate, graph.scalar(config.swiglu_alpha, 3, dtype)), trt.ActivationType.SIGMOID
     )
-    activated = graph.mul(
-        graph.add(linear, graph.scalar(1.0, 3)), graph.mul(gate, sigmoid.get_output(0))
-    )
+    return graph.mul(
+        graph.add(linear, graph.scalar(1.0, 3, dtype)), graph.mul(gate, sigmoid.get_output(0))
+    )  # [T, experts, inner]
 
+
+def _experts(graph, config, layer, hidden, length) -> trt.ITensor:
+    """Every expert in one GEMM, then a gather of each token's selected outputs.
+
+    Evaluating all experts costs ``num_local_experts / num_experts_per_tok`` times
+    the routed work but needs no token sorting.
+    """
+    experts, top_k, width = (
+        config.num_local_experts,
+        config.num_experts_per_tok,
+        config.hidden_size,
+    )
+    inner = config.intermediate_size
+    indices, routing = _routing(graph, config, layer, hidden)
+    gate_up = graph.matmul(graph.cast(hidden, graph.dtype), graph.weight(layer.gate_up_weight))
+    gate_up = graph.add(
+        graph.reshape(gate_up, (0, experts, 2 * inner)),
+        graph.weight(layer.gate_up_bias, (1, experts, 2 * inner)),
+    )
+    activated = _swiglu(graph, config, gate_up, length)
     per_expert = graph.reshape(activated, None, first=(1, 0, 2))  # [experts, T, inner]
-    down = graph.network.add_matrix_multiply(
-        per_expert,
-        trt.MatrixOperation.NONE,
-        graph.constant(layer.down_weight),
-        trt.MatrixOperation.NONE,
-    ).get_output(0)
-    down = graph.add(
-        down, graph.constant(layer.down_bias, (experts, 1, width))
-    )  # [experts, T, hidden]
+    down = graph.matmul(per_expert, graph.weight(layer.down_weight))
+    down = graph.add(down, graph.weight(layer.down_bias, (experts, 1, width)))
     by_token = graph.reshape(down, None, first=(1, 0, 2))  # [T, experts, hidden]
-    indices = graph.reshape(top.get_output(1), (0, top_k, 1))
-    gather = graph.network.add_gather_v2(by_token, indices, trt.GatherMode.ND)
+    gather = graph.network.add_gather_v2(
+        by_token, graph.reshape(indices, (0, top_k, 1)), trt.GatherMode.ND
+    )
     gather.num_elementwise_dims = 1
-    weights = graph.reshape(routing.get_output(0), (0, top_k, 1))
-    weighted = graph.mul(gather.get_output(0), weights)  # [T, top_k, hidden]
+    selected = graph.cast(gather.get_output(0), trt.float32)
+    weighted = graph.mul(selected, graph.reshape(routing, (0, top_k, 1)))  # [T, top_k, hidden]
     return graph.network.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << 1, False).get_output(0)
 
 
 def build_network(
-    network: trt.INetworkDefinition, config: ModelConfig, weights: ModelWeights, max_length: int
+    network: trt.INetworkDefinition,
+    config: ModelConfig,
+    weights: ModelWeights,
+    max_length: int,
+    dtype: trt.DataType = trt.float32,
 ) -> _Graph:
     """Populate ``network``; the returned builder owns the constant arrays until serialization."""
-    graph = _Graph(network)
+    graph = _Graph(network, dtype)
     input_ids = network.add_input(INPUT_NAME, trt.int32, (-1,))
     length = network.add_shape(input_ids).get_output(0)  # int64 [1]
-    hidden = network.add_gather(graph.constant(weights.embedding), input_ids, 0).get_output(
-        0
+    hidden = graph.cast(
+        network.add_gather(graph.weight(weights.embedding), input_ids, 0).get_output(0),
+        trt.float32,
     )  # [T, hidden]
 
     half = config.head_dim // 2
@@ -249,29 +406,15 @@ def build_network(
     sin = graph.reshape(
         graph.slice(graph.constant(sin_table), (0, 0), table_shape, (1, 1)), (1, -1, half)
     )
-
-    positions = graph.slice(
-        graph.constant(np.arange(max_length, dtype=np.int32)), (0,), length, (1,)
-    )
-    rows = graph.reshape(positions, (1, -1, 1))
-    columns = graph.reshape(positions, (1, 1, -1))
-    window = graph.constant(np.array([[[config.sliding_window + 1]]], dtype=np.int32))
-    inside = graph.elementwise(
-        graph.elementwise(graph.sub(rows, columns), window, trt.ElementWiseOperation.LESS),
-        graph.elementwise(graph.sub(columns, rows), window, trt.ElementWiseOperation.LESS),
-        trt.ElementWiseOperation.AND,
-    )  # [1, T, T]: |i - j| <= window
-    band = network.add_select(
-        inside, graph.scalar(0.0, 3), graph.scalar(float(np.finfo(np.float32).min), 3)
-    ).get_output(0)
+    mask = _BandMask(graph, config, length, max_length)
 
     for layer in weights.layers:
         normed = graph.rms_norm(hidden, layer.input_norm, config.rms_norm_eps)
-        hidden = graph.add(hidden, _attention(graph, config, layer, normed, length, cos, sin, band))
+        hidden = graph.add(hidden, _attention(graph, config, layer, normed, length, cos, sin, mask))
         normed = graph.rms_norm(hidden, layer.post_attention_norm, config.rms_norm_eps)
         hidden = graph.add(hidden, _experts(graph, config, layer, normed, length))
     hidden = graph.rms_norm(hidden, weights.final_norm, config.rms_norm_eps)
-    logits = graph.linear(hidden, weights.score_weight, weights.score_bias)
+    logits = graph.linear(hidden, weights.score_weight, weights.score_bias, trt.float32)
     logits.name = OUTPUT_NAME
     network.mark_output(logits)
     return graph
