@@ -41,8 +41,6 @@ enum class CommandKind {
     kSegmentPrompted,
     kVideoSegment,
     kGenerateAudio,
-    kEncodeAudio,
-    kDecodeAudio,
     kTranscribe,
     kTranscribeBatch,
     kTranscribeStreaming,
@@ -55,6 +53,8 @@ enum class CommandKind {
     kForecast,
     kControl,
     kGenerateWorld,
+    kEncodeAudio,
+    kDecodeAudio,
 };
 
 struct Command {

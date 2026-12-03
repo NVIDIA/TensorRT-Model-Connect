@@ -36,6 +36,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
         throw std::invalid_argument("dac unsupported engine, codec identity or geometry");
 }
 AudioCodecTokens Pipeline::encode(const AudioCodecRequest& request) {
+    const std::lock_guard lock(encode_mutex_);
     if (!request.samples.data() || request.samples.empty() ||
         request.samples.size() > static_cast<std::size_t>(config_.max_samples) ||
         request.sample_rate != config_.sample_rate || request.channels != 1 ||
@@ -69,6 +70,7 @@ AudioCodecTokens Pipeline::encode(const AudioCodecRequest& request) {
     return result;
 }
 AudioResult Pipeline::decode(const AudioCodecTokens& tokens) {
+    const std::lock_guard lock(decode_mutex_);
     if (tokens.codec_id != config_.codec_id || tokens.codebooks != config_.codebooks ||
         tokens.channels != 1 || tokens.sample_rate != config_.sample_rate || tokens.frames < 1 ||
         tokens.frames > config_.max_samples / config_.hop ||

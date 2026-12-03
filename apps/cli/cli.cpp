@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -373,6 +374,33 @@ io::LoadedImage read_image(const std::string& path) {
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
+}
+
+constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
+
+template <typename Writer>
+void write_codec_output(const std::string& path, const Writer& write) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    const auto message = "unable to write codec output: " + path;
+    if ((error && error != std::errc::no_such_file_or_directory) ||
+        (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)))
+        throw std::runtime_error(message);
+    std::string temporary = path + ".tmp.XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0)
+        throw std::runtime_error(message);
+    try {
+        if (close(fd) != 0)
+            throw std::runtime_error(message);
+        write(temporary);
+        std::filesystem::rename(temporary, path, error);
+        if (error)
+            throw std::runtime_error(message);
+    } catch (...) {
+        std::filesystem::remove(temporary, error);
+        throw;
+    }
 }
 
 AudioResult read_audio(const std::string& path) {
@@ -1163,7 +1191,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kEncodeAudio: {
         auto& codec = require_interface<IAudioCodec>(task);
-        const auto audio = io::read_wav_interleaved(require_option(command, "--input"));
+        const auto audio =
+            io::read_wav_interleaved(require_option(command, "--input"), kMaxCodecInputBytes);
         const auto tokens = codec.encode({{audio.samples.data(), audio.samples.size()},
                                           audio.sample_rate,
                                           audio.channels,
@@ -1176,23 +1205,27 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                                {"channels", tokens.channels},
                                {"codec_id", tokens.codec_id}};
         const auto path = require_option(command, "--output");
-        std::ofstream file(path);
-        if (!file)
-            throw std::runtime_error("unable to open codec output: " + path);
-        file << encoded.dump() << '\n';
-        file.close();
-        if (!file)
-            throw std::runtime_error("unable to write codec output: " + path);
+        write_codec_output(path, [&](const std::string& temporary) {
+            std::ofstream file(temporary);
+            file << encoded.dump() << '\n';
+            file.close();
+            if (!file)
+                throw std::runtime_error("unable to write codec output: " + path);
+        });
         write_json(output,
                    {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDecodeAudio: {
         auto& codec = require_interface<IAudioCodec>(task);
-        std::ifstream file(require_option(command, "--input"));
-        if (!file)
-            throw std::runtime_error("unable to open codec input");
-        const auto json = nlohmann::json::parse(file);
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxCodecInputBytes)
+            throw std::invalid_argument("codec token JSON must be nonempty and at most 8 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::runtime_error("unable to read codec input");
+        const auto json = nlohmann::json::parse(bytes);
         auto integer = [](const nlohmann::json& value) -> std::int64_t {
             if (!value.is_number_integer() ||
                 (value.is_number_unsigned() &&
@@ -1221,7 +1254,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             tokens.codes.push_back(integer32(code));
         const auto audio = codec.decode(tokens);
         const auto path = require_option(command, "--output");
-        io::write_wav(audio, path);
+        write_codec_output(path,
+                           [&](const std::string& temporary) { io::write_wav(audio, temporary); });
         write_json(output, {{"output", path},
                             {"sample_rate", audio.sample_rate},
                             {"channels", audio.num_channels},

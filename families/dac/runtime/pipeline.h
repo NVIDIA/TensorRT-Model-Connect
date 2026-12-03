@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
+
+#include <mutex>
 
 namespace trtmc::dac {
 struct Config {
@@ -21,5 +24,6 @@ class Pipeline final : public IAudioCodec {
   private:
     std::unique_ptr<ITrtModule> encoder_, decoder_;
     Config config_;
+    std::mutex encode_mutex_, decode_mutex_;
 };
 } // namespace trtmc::dac
