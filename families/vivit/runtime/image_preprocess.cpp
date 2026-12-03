@@ -154,25 +154,29 @@ std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std:
 } // namespace
 
 std::vector<float> preprocess_vivit_image(const float* pixels, std::int32_t height,
-                                        std::int32_t width) {
+                                          std::int32_t width) {
     if (!pixels || height <= 0 || width <= 0 || height > 8192 || width > 8192)
         throw std::invalid_argument("vivit frames must have dimensions in [1,8192]");
     const auto count = static_cast<std::size_t>(height) * width * 3;
-    if (!std::all_of(pixels, pixels + count, [](float x) { return std::isfinite(x) && x >= 0 && x <= 1; }))
+    if (!std::all_of(pixels, pixels + count,
+                     [](float x) { return std::isfinite(x) && x >= 0 && x <= 1; }))
         throw std::invalid_argument("vivit RGB float pixels must be finite and in [0,1]");
     const auto shortest = std::min(height, width);
     const auto resized_h = height <= width ? 256 : static_cast<int>(256LL * height / shortest);
     const auto resized_w = width <= height ? 256 : static_cast<int>(256LL * width / shortest);
     if (resized_h > 16384 || resized_w > 16384)
         throw std::invalid_argument("vivit frame aspect ratio exceeds the supported resize extent");
-    const auto resized = resize_pillow(pixels, height, width, resized_h, resized_w, VivitResample::kBilinear);
+    const auto resized =
+        resize_pillow(pixels, height, width, resized_h, resized_w, VivitResample::kBilinear);
     const int top = (resized_h - 224) / 2, left = (resized_w - 224) / 2;
     std::vector<float> result(3 * 224 * 224);
     for (int c = 0; c < 3; ++c)
         for (int y = 0; y < 224; ++y)
             for (int x = 0; x < 224; ++x) {
-                const float byte = std::round(resized[((y + top) * resized_w + x + left) * 3 + c] * 255.F);
-                result[(c * 224 + y) * 224 + x] = static_cast<float>(static_cast<double>(byte) * (1.0 / 127.5)) - 1.F;
+                const float byte =
+                    std::round(resized[((y + top) * resized_w + x + left) * 3 + c] * 255.F);
+                result[(c * 224 + y) * 224 + x] =
+                    static_cast<float>(static_cast<double>(byte) * (1.0 / 127.5)) - 1.F;
             }
     return result;
 }

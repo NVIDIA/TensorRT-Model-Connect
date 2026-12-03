@@ -1,0 +1,29 @@
+{
+  "name": "qwen2-audio-7b-instruct",
+  "hf_id": "Qwen/Qwen2-Audio-7B-Instruct",
+  "hf_revision": "0a095220c30b7b31434169c3086508ef3ea5bf0a",
+  "bundle": "qwen2-audio-7b-instruct.bundle",
+  "family": "qwen2_audio",
+  "task": "audio_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "qwen2-audio-7b-instruct-language",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "prompt": "What language are the words of this recording spoken in? Ignore the nationalities of the characters in the story. Answer with the language name only.",
+      "expected_answer": "english",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "qwen2-audio-7b-instruct-story",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "prompt": "Who gives gifts to the French in the recording? Reply with their title only.",
+      "expected_answer": "queen mother",
+      "max_new_tokens": 8
+    }
+  ]
+}

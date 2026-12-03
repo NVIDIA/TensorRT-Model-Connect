@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/vivit/runtime/pipeline.h"
+
 #include "families/vivit/runtime/image_preprocess.h"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -32,7 +34,8 @@ ClassificationResult Pipeline::classify(const VideoClassificationRequest& reques
         } else if (f.format == VideoFrameFormat::kRgb8) {
             const auto* bytes = static_cast<const std::uint8_t*>(f.pixels);
             converted.resize(f.element_count);
-            std::transform(bytes, bytes + f.element_count, converted.begin(), [](std::uint8_t x) { return x / 255.F; });
+            std::transform(bytes, bytes + f.element_count, converted.begin(),
+                           [](std::uint8_t x) { return x / 255.F; });
             pixels = converted.data();
         } else {
             throw std::invalid_argument("vivit unsupported frame format");
@@ -41,21 +44,27 @@ ClassificationResult Pipeline::classify(const VideoClassificationRequest& reques
         for (std::size_t c = 0; c < 3; ++c)
             std::copy_n(frame.data() + c * plane, plane, input.data() + (c * 32 + i) * plane);
     }
-    Tensor tensor; tensor.data = input.data(); tensor.shape = {1, 3, 32, 224, 224}; tensor.dtype = DType::kFloat32;
+    Tensor tensor;
+    tensor.data = input.data();
+    tensor.shape = {1, 3, 32, 224, 224};
+    tensor.dtype = DType::kFloat32;
     const auto outputs = classifier_->forward({{"pixel_values", tensor}});
     const auto found = outputs.find("logits");
     if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
         found->second.shape != std::vector<std::int64_t>{1, classes_})
         throw std::runtime_error("vivit classifier returned invalid logits");
     const auto* values = static_cast<const float*>(found->second.data);
-    ClassificationResult result; result.logits.assign(values, values + classes_);
-    if (!std::all_of(result.logits.begin(), result.logits.end(), [](float x) { return std::isfinite(x); }))
+    ClassificationResult result;
+    result.logits.assign(values, values + classes_);
+    if (!std::all_of(result.logits.begin(), result.logits.end(),
+                     [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("vivit classifier returned nonfinite logits");
     const auto top = std::max_element(result.logits.begin(), result.logits.end());
     result.top_class = static_cast<std::int32_t>(top - result.logits.begin());
     double denominator = 0;
-    for (float x : result.logits) denominator += std::exp(static_cast<double>(x) - *top);
+    for (float x : result.logits)
+        denominator += std::exp(static_cast<double>(x) - *top);
     result.top_score = static_cast<float>(1 / denominator);
     return result;
 }
-}
+} // namespace trtmc::vivit

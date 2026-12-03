@@ -100,6 +100,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
+        {"layout", {CommandKind::kLayout, {"--image"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -908,7 +909,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         require_finite(result.logits, "video classification logits");
         if (!std::isfinite(result.top_score))
             throw std::runtime_error("video classification returned a non-finite top score");
-        write_json(output, {{"logits", result.logits}, {"top_class", result.top_class},
+        write_json(output, {{"logits", result.logits},
+                            {"top_class", result.top_class},
                             {"top_score", result.top_score}});
         return EXIT_SUCCESS;
     }
@@ -932,6 +934,27 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"boxes", boxes},
                             {"scores", scores},
                             {"classes", classes},
+                            {"image_height", result.image_height},
+                            {"image_width", result.image_width}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kLayout: {
+        const io::LoadedImage image = read_image(require_option(command, "--image"));
+        const auto result = require_interface<IDocumentLayout>(task).analyze_layout(
+            image.pixels.data(), image.height, image.width);
+        nlohmann::json regions = nlohmann::json::array();
+        for (const auto& region : result.regions) {
+            const auto& box = region.box;
+            require_finite({box.x_min, box.y_min, box.x_max, box.y_max, box.score},
+                           "layout region");
+            for (const auto& vertex : region.polygon)
+                require_finite({vertex[0], vertex[1]}, "layout polygon");
+            regions.push_back({{"box", {box.x_min, box.y_min, box.x_max, box.y_max}},
+                               {"score", box.score},
+                               {"class_id", box.class_id},
+                               {"polygon", region.polygon}});
+        }
+        write_json(output, {{"regions", regions},
                             {"image_height", result.image_height},
                             {"image_width", result.image_width}});
         return EXIT_SUCCESS;
@@ -1629,47 +1652,49 @@ int dispatch(const Command& command, const Model& model, std::ostream& output) {
 }
 
 void print_usage(std::ostream& output) {
-    output << "Usage:\n"
-              "  trtmc version\n"
-              "  trtmc inspect BUNDLE\n"
-              "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
-              "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, classify-video, detect, extract-features,\n"
-              "  predict-structure, disparity, depth, geometry,\n"
-              "  segment,\n"
-              "  segment-prompted, video-segment, generate-audio, transcribe,\n"
-              "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
-              "  generate-image-batch, generate-video,\n"
-              "  solve, forecast, control, generate-world\n\n"
-              "Text diffusion replay options:\n"
-              "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
-              "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
-              "  --condition-mask-raw PATH] [--sampling-steps-raw PATH]\n"
-              "  [--sde-noise-raw PATH] [--num-steps N] [--guidance-scale S]\n"
-              "  [--cfg-scale S] [--sde-gamma S]\n\n"
-              "Text generation options:\n"
-              "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
-              "Offline transcription options:\n"
-              "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
-              "  [--max-input-seconds F] [--segment-length-seconds F]\n"
-              "  [--segment-min-seconds F] [--segment-overlap-seconds F]\n"
-              "  [--lcs-merge true|false]\n\n"
-              "Molecular structure input:\n"
-              "  predict-structure BUNDLE --input REQUEST [--input-encoding ENCODING]\n"
-              "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
-              "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
-              "Audio classification input:\n"
-              "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
-              "  classify BUNDLE --image FILE stays the image path.\n"
-              "  classify-video BUNDLE --frame FILE [--frame FILE ...] scores ordered RGB frames.\n\n"
-              "BYOK options:\n"
-              "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
-              "Runtime-sized KV cache:\n"
-              "  [--kv-cache-size BYTES|GB|GiB]\n\n"
-              "TensorRT-RTX runtime options:\n"
-              "  [--runtime-cache PATH] [--cuda-graphs]\n\n"
-              "Task SDK options: [--task TASK_ID] [--set NAME=VALUE]...\n"
-              "Without --runtime-root, plugins load from the installed runtime directory.\n";
+    output
+        << "Usage:\n"
+           "  trtmc version\n"
+           "  trtmc inspect BUNDLE\n"
+           "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
+           "Execution commands:\n"
+           "  run, encode, embed, rerank, classify, classify-video, detect, layout, "
+           "extract-features,\n"
+           "  predict-structure, disparity, depth, geometry,\n"
+           "  segment,\n"
+           "  segment-prompted, video-segment, generate-audio, transcribe,\n"
+           "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
+           "  generate-image-batch, generate-video,\n"
+           "  solve, forecast, control, generate-world\n\n"
+           "Text diffusion replay options:\n"
+           "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
+           "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
+           "  --condition-mask-raw PATH] [--sampling-steps-raw PATH]\n"
+           "  [--sde-noise-raw PATH] [--num-steps N] [--guidance-scale S]\n"
+           "  [--cfg-scale S] [--sde-gamma S]\n\n"
+           "Text generation options:\n"
+           "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
+           "Offline transcription options:\n"
+           "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
+           "  [--max-input-seconds F] [--segment-length-seconds F]\n"
+           "  [--segment-min-seconds F] [--segment-overlap-seconds F]\n"
+           "  [--lcs-merge true|false]\n\n"
+           "Molecular structure input:\n"
+           "  predict-structure BUNDLE --input REQUEST [--input-encoding ENCODING]\n"
+           "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
+           "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
+           "Audio classification input:\n"
+           "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
+           "  classify BUNDLE --image FILE stays the image path.\n"
+           "  classify-video BUNDLE --frame FILE [--frame FILE ...] scores ordered RGB frames.\n\n"
+           "BYOK options:\n"
+           "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
+           "Runtime-sized KV cache:\n"
+           "  [--kv-cache-size BYTES|GB|GiB]\n\n"
+           "TensorRT-RTX runtime options:\n"
+           "  [--runtime-cache PATH] [--cuda-graphs]\n\n"
+           "Task SDK options: [--task TASK_ID] [--set NAME=VALUE]...\n"
+           "Without --runtime-root, plugins load from the installed runtime directory.\n";
 }
 
 int run(int argc, char** argv, std::ostream& output, std::ostream& error) {
