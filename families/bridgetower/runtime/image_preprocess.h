@@ -30,10 +30,10 @@ ResizeShape compute_resize_shape(std::int32_t input_h, std::int32_t input_w,
                                  std::int32_t shortest_edge, std::int32_t size_divisor);
 
 // Converts contiguous HWC float32 RGB in [0, 1] (decoded RGB8 image contract: each sample is
-// rounded to the nearest 8-bit integer via std::lround(v * 255.0F) so decoded k/255.0F samples
-// round-trip exactly across all 256 byte levels) to CHW float32 [3, crop_size, crop_size]
-// following BridgeTowerImageProcessor: Pillow 13.0.0 8-bit bicubic resize, zero-padded
-// center crop, rescale, and per-channel normalization.
+// rounded to the nearest 8-bit integer via std::lround(static_cast<double>(v) * 255.0) so decoded
+// k/255.0F samples round-trip exactly across all 256 byte levels) to CHW float32
+// [3, crop_size, crop_size] following BridgeTowerImageProcessor: Pillow 13.0.0 8-bit bicubic
+// resize, zero-padded center crop, rescale, and per-channel normalization.
 std::vector<float> preprocess_image(const float* image_pixels, std::int32_t image_height,
                                     std::int32_t image_width, const PreprocessConfig& config);
 

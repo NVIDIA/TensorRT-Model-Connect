@@ -131,8 +131,10 @@ def validate_tokenizer_json(path: Path, cfg: BridgeTowerConfig) -> bytes:
         if not isinstance(item, dict):
             raise ValueError("bridgetower tokenizer added_tokens entries must be objects")
         content = item.get("content")
-        if not isinstance(content, str) or not content:
-            raise ValueError("bridgetower tokenizer added token must have non-empty content")
+        if not isinstance(content, str) or not content or not content.strip():
+            raise ValueError(
+                "bridgetower tokenizer added token must have non-whitespace content"
+            )
         if content in seen_added_content:
             raise ValueError(f"bridgetower tokenizer duplicate added token content: {content!r}")
         seen_added_content.add(content)

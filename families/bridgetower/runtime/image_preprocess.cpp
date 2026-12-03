@@ -146,14 +146,15 @@ std::vector<std::uint8_t> resize_pillow_bicubic(const float* source, std::int32_
                                                 std::int32_t input_w, std::int32_t output_h,
                                                 std::int32_t output_w) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
-    // Decoded RGB8 contract: round float32 samples in [0, 1] to the nearest 8-bit integer so
-    // every decoded k/255.0F byte level round-trips losslessly into Pillow's 8-bit resampler.
+    // Decoded RGB8 contract: multiply in double and round to the nearest 8-bit integer so
+    // every decoded k/255.0F byte level round-trips losslessly and off-grid samples round to
+    // their true nearest byte (e.g. 0.7F -> 178, exact tie 0.5F -> 128).
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         if (!std::isfinite(value) || value < 0.0F || value > 1.0F) {
             throw std::invalid_argument(
                 "bridgetower source image samples must be finite and in [0, 1]");
         }
-        return static_cast<std::uint8_t>(std::lround(value * 255.0F));
+        return static_cast<std::uint8_t>(std::lround(static_cast<double>(value) * 255.0));
     });
     if (horizontal_first(input_h, input_w, output_h, output_w)) {
         return vertical_pass(horizontal_pass(input, input_h, input_w, output_w), input_h, output_w,

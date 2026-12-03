@@ -251,6 +251,26 @@ def test_tokenizer_contract_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="BPE model"):
         validate_tokenizer_json(tmp_path / "tokenizer.json", cfg)
 
+    # Reject whitespace-only added token content (mirrors C++ runtime refusal).
+    def _add_ws_token(t):
+        ws_id = len(t["model"]["vocab"])
+        t["model"]["vocab"][" "] = ws_id
+        t["added_tokens"].append(
+            {
+                "id": ws_id,
+                "special": True,
+                "content": " ",
+                "single_word": False,
+                "lstrip": True,
+                "rstrip": False,
+                "normalized": True,
+            }
+        )
+
+    _write_tiny_dir(tmp_path, tok_override=_add_ws_token)
+    with pytest.raises(ValueError, match="non-whitespace"):
+        validate_tokenizer_json(tmp_path / "tokenizer.json", cfg)
+
     # Reject non-ByteLevel pre_tokenizer.
     _write_tiny_dir(
         tmp_path, tok_override=lambda t: t["pre_tokenizer"].__setitem__("type", "Whitespace")
@@ -550,6 +570,12 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
                     val = np.minimum(env[layer.inputs[0]], env[layer.inputs[1]]).astype(np.float32)
                 elif layer.kind == "ew:POW":
                     val = np.power(env[layer.inputs[0]], env[layer.inputs[1]]).astype(np.float32)
+                elif layer.kind == "ew:GREATER":
+                    val = env[layer.inputs[0]] > env[layer.inputs[1]]
+                elif layer.kind == "select":
+                    val = np.where(
+                        env[layer.inputs[0]], env[layer.inputs[1]], env[layer.inputs[2]]
+                    ).astype(np.float32)
                 elif layer.kind == "unary:ABS":
                     val = np.abs(env[layer.inputs[0]]).astype(np.float32)
                 elif layer.kind == "unary:LOG":
@@ -558,12 +584,16 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
                     val = np.floor(env[layer.inputs[0]]).astype(np.float32)
                 elif layer.kind == "unary:SQRT":
                     val = np.sqrt(env[layer.inputs[0]]).astype(np.float32)
-                elif layer.kind == "reduce:AVG":
-                    val = env[layer.inputs[0]].mean(axis=-1, keepdims=True, dtype=np.float32)
-                elif layer.kind == "reduce:MAX":
-                    val = env[layer.inputs[0]].max(axis=-1, keepdims=True).astype(np.float32)
-                elif layer.kind == "reduce:MIN":
-                    val = env[layer.inputs[0]].min(axis=-1, keepdims=True).astype(np.float32)
+                elif layer.kind in ("reduce:AVG", "reduce:MAX", "reduce:MIN"):
+                    src = env[layer.inputs[0]]
+                    axes = tuple(i for i in range(src.ndim) if layer.axes & (1 << i))
+                    assert axes, f"empty reduction axes mask {layer.axes}"
+                    if layer.kind == "reduce:AVG":
+                        val = src.mean(axis=axes, keepdims=layer.keep_dims, dtype=np.float32)
+                    elif layer.kind == "reduce:MAX":
+                        val = src.max(axis=axes, keepdims=layer.keep_dims).astype(np.float32)
+                    else:
+                        val = src.min(axis=axes, keepdims=layer.keep_dims).astype(np.float32)
                 else:
                     raise AssertionError(f"unexpected LayerNorm op {layer.kind}")
                 env[layer.get_output(0)] = val
@@ -661,6 +691,28 @@ def test_fp32_graph_preserves_precision_invariants(tmp_path: Path, monkeypatch) 
         ref_sub = sub_diff / np.sqrt((sub_diff * sub_diff).mean(axis=-1, keepdims=True) + tiny_eps)
         assert np.all(np.isfinite(got_sub))
         assert np.allclose(got_sub[0, 0], ref_sub[0, 0], rtol=1e-5, atol=1e-5)
+
+        # 8. Mixed-sign row [-1, 1, 2^-25, 0, ...] with large weight 2^24 on channel 2:
+        #    must NOT subtract row minimum (which would round 2^-25 away into 1.0), preserving ~2.78.
+        mixed = np.zeros((1, 1, 64), dtype=np.float32)
+        mixed[0, 0, 0] = np.float32(-1.0)
+        mixed[0, 0, 1] = np.float32(1.0)
+        mixed[0, 0, 2] = np.float32(2.0**-25)
+        mixed_w = np.ones(64, dtype=np.float32)
+        mixed_w[2] = np.float32(2.0**24)
+        ln_net5 = _RecordingNetwork()
+        ln_in5 = ln_net5.add_input("x", _FakeDataType.FLOAT, (1, 1, 64))
+        ln_out5 = bt_graph._layernorm_fp32(
+            ln_net5, ln_in5, mixed_w, np.zeros(64, dtype=np.float32), 1e-5, [], "ln5"
+        )
+        got_mixed = _run_ln_graph(ln_net5, ln_in5, ln_out5, mixed)
+        mix64 = mixed.astype(np.float64)
+        mix_diff = mix64 - mix64.mean(axis=-1, keepdims=True)
+        ref_mixed = (
+            mix_diff / np.sqrt((mix_diff * mix_diff).mean(axis=-1, keepdims=True) + 1e-5)
+        ) * mixed_w.astype(np.float64)
+        assert np.all(np.isfinite(got_mixed))
+        assert abs(float(got_mixed[0, 0, 2]) - float(ref_mixed[0, 0, 2])) < 0.05
     finally:
         if had_graph_mod and orig_graph_mod is not None:
             sys.modules["families.bridgetower.graph"] = orig_graph_mod

@@ -193,8 +193,20 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument("Invalid bridgetower added token entry");
             }
             const auto content = item.at("content").get<std::string>();
-            if (content.empty() || !seen_added.insert(content).second) {
-                throw std::invalid_argument("Empty or duplicate bridgetower added token");
+            bool all_ws = true;
+            const auto* c_bytes = reinterpret_cast<const std::uint8_t*>(content.data());
+            const auto c_len = static_cast<std::int32_t>(content.size());
+            for (std::int32_t pos = 0; pos < c_len;) {
+                UChar32 cp = 0;
+                U8_NEXT(c_bytes, pos, c_len, cp);
+                if (cp < 0 || !is_unicode_whitespace(cp)) {
+                    all_ws = false;
+                    break;
+                }
+            }
+            if (content.empty() || all_ws || !seen_added.insert(content).second) {
+                throw std::invalid_argument(
+                    "Empty, whitespace-only, or duplicate bridgetower added token");
             }
             const auto id = token_id(item.at("id"), entries.size());
             if (inverse.at(id) != content || !special_ids.insert(id).second) {

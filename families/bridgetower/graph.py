@@ -169,11 +169,26 @@ def _layernorm_fp32(
     row_scale.name = f"{name}.row_scale"
     x_scaled = network.add_elementwise(x32, row_scale.get_output(0), trt.ElementWiseOperation.DIV)
     x_scaled.name = f"{name}.x_scaled"
-    # Shift by row minimum in the scaled domain so constant rows become exact zero and near-constant
-    # rows avoid catastrophic cancellation during the mean reduction.
+    # Shift by row minimum only on same-sign rows (min * max > 0) so constant and near-constant
+    # rows avoid cancellation while mixed-sign rows preserve small values near zero.
     min_x = network.add_reduce(x_scaled.get_output(0), trt.ReduceOperation.MIN, last_axis_mask, keep_dims=True)
     min_x.name = f"{name}.min_x"
-    u = network.add_elementwise(x_scaled.get_output(0), min_x.get_output(0), trt.ElementWiseOperation.SUB)
+    max_x = network.add_reduce(x_scaled.get_output(0), trt.ReduceOperation.MAX, last_axis_mask, keep_dims=True)
+    max_x.name = f"{name}.max_x"
+    sign_prod = network.add_elementwise(min_x.get_output(0), max_x.get_output(0), trt.ElementWiseOperation.PROD)
+    sign_prod.name = f"{name}.sign_prod"
+    zero_const = _const(
+        network,
+        np.zeros((1,) * rank, dtype=np.float32),
+        trt.DataType.FLOAT,
+        keepalive,
+        f"{name}.zero",
+    )
+    same_sign = network.add_elementwise(sign_prod.get_output(0), zero_const, trt.ElementWiseOperation.GREATER)
+    same_sign.name = f"{name}.same_sign"
+    shift = network.add_select(same_sign.get_output(0), min_x.get_output(0), zero_const)
+    shift.name = f"{name}.shift_val"
+    u = network.add_elementwise(x_scaled.get_output(0), shift.get_output(0), trt.ElementWiseOperation.SUB)
     u.name = f"{name}.shift_min"
     mean = network.add_reduce(u.get_output(0), trt.ReduceOperation.AVG, last_axis_mask, keep_dims=True)
     mean.name = f"{name}.mean"

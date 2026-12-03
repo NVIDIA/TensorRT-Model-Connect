@@ -235,6 +235,11 @@ void test_tokenizer_and_position_ids() {
     const std::string bad_utf8("\xC3\x28", 2);
     expect_throws([&] { tok.encode(bad_utf8, 16); }, "malformed UTF-8", "UTF-8");
 
+    const auto a_id = doc.at("model").at("vocab").at("a").get<std::int32_t>();
+    const auto s_id = doc.at("model").at("vocab").at("s").get<std::int32_t>();
+    const auto k_id = doc.at("model").at("vocab").at("k").get<std::int32_t>();
+    const auto gt_id = doc.at("model").at("vocab").at(">").get<std::int32_t>();
+
     // Leftmost-longest literal added token wins BEFORE lstrip expands whitespace.
     auto competing_doc = doc;
     const auto space_m_id = static_cast<std::int32_t>(competing_doc["model"]["vocab"].size());
@@ -248,9 +253,8 @@ void test_tokenizer_and_position_ids() {
                                              {"normalized", true}});
     const trtmc::bridgetower::Tokenizer competing_tok(competing_doc.dump());
     const auto competing_ids = competing_tok.encode(" <mask>", 16);
-    check(competing_ids.size() >= 3 && competing_ids[0] == 0 && competing_ids[1] == space_m_id &&
-              competing_ids.back() == 2,
-          "leftmost literal added token ' <m' must win over lstrip '<mask>'");
+    check(competing_ids == std::vector<std::int32_t>({0, space_m_id, a_id, s_id, k_id, gt_id, 2}),
+          "leftmost literal added token ' <m' must win over lstrip '<mask>' and keep 'ask>'");
 
     // Non-normalized added tokens are extracted before normalized ones (even when shorter).
     auto norm_doc = doc;
@@ -265,9 +269,22 @@ void test_tokenizer_and_position_ids() {
                                         {"normalized", false}});
     const trtmc::bridgetower::Tokenizer norm_tok(norm_doc.dump());
     const auto norm_ids = norm_tok.encode("<mask>", 16);
-    check(norm_ids.size() >= 3 && norm_ids[0] == 0 && norm_ids[1] == non_norm_id &&
-              norm_ids.back() == 2,
-          "non-normalized added token '<m' must be extracted before normalized '<mask>'");
+    check(norm_ids == std::vector<std::int32_t>({0, non_norm_id, a_id, s_id, k_id, gt_id, 2}),
+          "non-normalized added token '<m' must win over normalized '<mask>' and keep 'ask>'");
+
+    // Whitespace-only added tokens are rejected at load time.
+    auto ws_doc = doc;
+    const auto ws_tok_id = static_cast<std::int32_t>(ws_doc["model"]["vocab"].size());
+    ws_doc["model"]["vocab"][" "] = ws_tok_id;
+    ws_doc["added_tokens"].push_back({{"id", ws_tok_id},
+                                      {"special", true},
+                                      {"content", " "},
+                                      {"single_word", false},
+                                      {"lstrip", true},
+                                      {"rstrip", false},
+                                      {"normalized", true}});
+    expect_throws([&] { (void)trtmc::bridgetower::Tokenizer{ws_doc.dump()}; },
+                  "whitespace-only added token", "whitespace-only");
 
     // rstrip on an earlier added token must not consume leading space of a later literal token.
     auto rstrip_doc = doc;
@@ -337,7 +354,8 @@ void test_image_preprocess_rgb8_rounding_contract() {
               "RGB8 level round-trip mismatch at k=" + std::to_string(k));
     }
 
-    // 2. Off-grid 0.5F matches decoded RGB8 128/255.0F control and differs from 127/255.0F.
+    // 2. Off-grid 0.5F matches decoded RGB8 128/255.0F control, and 0.7F (slightly below 0.7,
+    //    so 0.7F * 255 in double = 178.499997) rounds to its true nearest byte 178, not 179.
     const std::vector<float> half_img(16U * 16U * 3U, 0.5F);
     const std::vector<float> ctrl_128(16U * 16U * 3U, 128.0F / 255.0F);
     const std::vector<float> ctrl_127(16U * 16U * 3U, 127.0F / 255.0F);
@@ -346,6 +364,12 @@ void test_image_preprocess_rgb8_rounding_contract() {
     const auto out_127 = trtmc::bridgetower::preprocess_image(ctrl_127.data(), 16, 16, cfg);
     check(std::abs(out_half[0] - out_128[0]) <= 1e-6F, "0.5F must match 128/255 RGB8 control");
     check(std::abs(out_half[0] - out_127[0]) > 1e-3F, "0.5F must differ from 127/255 truncation");
+
+    const std::vector<float> img_07(16U * 16U * 3U, 0.7F);
+    const std::vector<float> ctrl_178(16U * 16U * 3U, 178.0F / 255.0F);
+    const auto out_07 = trtmc::bridgetower::preprocess_image(img_07.data(), 16, 16, cfg);
+    const auto out_178 = trtmc::bridgetower::preprocess_image(ctrl_178.data(), 16, 16, cfg);
+    check(std::abs(out_07[0] - out_178[0]) <= 1e-6F, "0.7F must round to nearest byte 178");
 }
 
 void test_l2_normalize_precision() {
