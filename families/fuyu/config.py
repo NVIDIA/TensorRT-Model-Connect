@@ -113,7 +113,7 @@ class FuyuConfig:
             capacity=_integer(settings, "max_position_embeddings", 16384, 4, 16384),
             patch_size=_integer(root, "patch_size", 30, 1, 30),
             bos=_integer(root, "bos_token_id", 1, 1, vocab - 1),
-            eos=_integer(root, "eos_token_id", 71013, 1, vocab - 1),
+            eos=_integer(root, "eos_token_id", 2, 1, vocab - 1),
             image_id=_integer(root, "image_token_id", 71011, 1, vocab - 1),
             eps=_positive(settings, "layer_norm_eps", 1e-5, 1e-30, 1.0),
             theta=_positive(settings, "rope_theta", 25000.0, 1.0, 1e12),
@@ -151,3 +151,23 @@ def processor_shape(root: dict, patch_size: int) -> tuple[int, int]:
     if height % patch_size or width % patch_size:
         raise ValueError("Fuyu processor target dimensions must be a multiple of patch_size")
     return height, width
+
+
+def validate_generation_config(generation: dict, config: FuyuConfig) -> None:
+    """The native Task implements greedy generation and the model's stop token."""
+    supported = {
+        "bos_token_id", "eos_token_id", "pad_token_id", "do_sample",
+        "_from_model_config", "transformers_version",
+    }
+    if unsupported := generation.keys() - supported:
+        raise ValueError(f"Unsupported Fuyu generation options: {sorted(unsupported)}")
+    _fixed(generation, "eos_token_id", config.eos)
+    _fixed(generation, "bos_token_id", config.bos)
+    _fixed(generation, "do_sample", False)
+    # The single unpadded request has no pad tokens. Reject invalid metadata.
+    if generation.get("pad_token_id") is not None:
+        _integer(generation, "pad_token_id", None, 0, config.vocab - 1)
+    if "_from_model_config" in generation and type(generation["_from_model_config"]) is not bool:
+        raise ValueError("Invalid Fuyu _from_model_config flag")
+    if "transformers_version" in generation and not isinstance(generation["transformers_version"], str):
+        raise ValueError("Invalid Fuyu transformers_version")

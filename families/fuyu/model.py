@@ -5,7 +5,7 @@
 
 from pathlib import Path
 
-from .config import FuyuConfig, processor_shape, read_json
+from .config import FuyuConfig, processor_shape, read_json, validate_generation_config
 
 
 def build(request, writer):
@@ -41,10 +41,9 @@ def build(request, writer):
         capacity = min(4096, config.capacity)
     if type(capacity) is not int or not 4 <= capacity <= config.capacity:
         raise ValueError("Fuyu sequence capacity must be between 4 and the model context")
-    if (root / "generation_config.json").exists():
-        generation = read_json(root / "generation_config.json")
-        if generation.get("eos_token_id", config.eos) != config.eos:
-            raise ValueError("Fuyu generation EOS differs from the model configuration")
+    generation = root / "generation_config.json"
+    if generation.exists():
+        validate_generation_config(read_json(generation), config)
 
     vocab, newline, answer = tokenizer_asset(root / "tokenizer.json", config)
     weights = FuyuWeights(root, config)

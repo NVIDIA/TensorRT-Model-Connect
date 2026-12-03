@@ -173,17 +173,49 @@ def test_e2e(case_name, request, tmp_path):
 
     native_ids, reference_ids = native["token_ids"], reference["reference_ids"]
     native_text, reference_text = native["text"], reference["reference_text"]
+    expected_word = case["expected_word"]
+    mismatches = sum(actual != expected for actual, expected in zip(native_ids, reference_ids))
+    mismatches += abs(len(native_ids) - len(reference_ids))
+    semantic_failures = sum(
+        not _answer_matches(expected_word, answer) for answer in (native_text, reference_text)
+    )
+    native_path, reference_path = tmp_path / "native.json", tmp_path / "reference.json"
+    native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+    reference_path.write_text(json.dumps(reference, ensure_ascii=False), encoding="utf-8")
+    record_evidence("reference_comparison", {
+        "label": case_name,
+        "scope": "independent_reference",
+        "enforced": True,
+        "native": native_path,
+        "reference": reference_path,
+        "checks": [
+            _exact_check("token_mismatches", "Greedy token mismatches", mismatches),
+            _exact_check("text_mismatches", "Decoded text mismatches", int(native_text != reference_text)),
+            _exact_check("semantic_failures", f"Answers inconsistent with the {expected_word} fixture", semantic_failures),
+        ],
+    })
     assert 0 < len(native_ids) <= case["max_new_tokens"]
     assert native_ids == reference_ids
     assert native_text == reference_text
     for answer in (native_text, reference_text):
-        _assert_semantic_answer(case["expected_word"], answer)
+        _assert_semantic_answer(expected_word, answer)
 
 
-def _assert_semantic_answer(expected_word, answer):
+def _exact_check(name, label, count):
+    return {
+        "name": name, "label": label, "scope": "independent_reference",
+        "actual": count, "operator": "==", "expected": 0, "passed": count == 0,
+    }
+
+
+def _answer_matches(expected_word, answer):
     allowed = {
         "stop": {'stop', 'stop.', 'the word "stop" is written on the sign.'},
         "red": {'red', 'red.', 'the sign is red.', 'it is red.'},
     }
     normalized = " ".join(answer.casefold().split())
-    assert normalized in allowed[expected_word], f"Unexpected Fuyu answer: {answer!r}"
+    return normalized in allowed[expected_word]
+
+
+def _assert_semantic_answer(expected_word, answer):
+    assert _answer_matches(expected_word, answer), f"Unexpected Fuyu answer: {answer!r}"

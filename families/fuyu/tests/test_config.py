@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from families.fuyu.config import FuyuConfig, read_json
+from families.fuyu.config import FuyuConfig, read_json, validate_generation_config
 
 
 def checkpoint_config():
@@ -61,3 +61,21 @@ def test_json_rejects_duplicate_fields(tmp_path):
         read_json(path)
     path.write_text(json.dumps(checkpoint_config()), encoding="utf-8")
     assert read_json(path)["model_type"] == "fuyu"
+
+
+def test_eos_matches_reference_default_and_explicit_checkpoint_id():
+    raw = checkpoint_config()
+    assert FuyuConfig.from_json(raw).eos == 71013
+    del raw["eos_token_id"]
+    assert FuyuConfig.from_json(raw).eos == 2
+
+
+def test_generation_config_rejects_options_native_cannot_honor():
+    config = FuyuConfig.from_json(checkpoint_config())
+    validate_generation_config({"eos_token_id": 71013, "bos_token_id": 1, "do_sample": False}, config)
+    with pytest.raises(ValueError, match="suppress_tokens"):
+        validate_generation_config({"eos_token_id": 71013, "suppress_tokens": [12]}, config)
+    with pytest.raises(ValueError, match="do_sample"):
+        validate_generation_config({"do_sample": True}, config)
+    with pytest.raises(ValueError, match="eos_token_id"):
+        validate_generation_config({"eos_token_id": 2}, config)
