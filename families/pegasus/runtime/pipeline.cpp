@@ -25,8 +25,8 @@ Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::
 std::vector<float> copy_output(const TensorMap& outputs, const std::string& name,
                                const std::vector<std::int64_t>& shape) {
     const auto it = outputs.find(name);
-    if (it == outputs.end() || it->second.dtype != DType::kFloat32 ||
-        it->second.shape != shape || it->second.data == nullptr)
+    if (it == outputs.end() || it->second.dtype != DType::kFloat32 || it->second.shape != shape ||
+        it->second.data == nullptr)
         throw std::runtime_error("pegasus invalid engine output: " + name);
     const auto* start = static_cast<const float*>(it->second.data);
     std::vector<float> values(start, start + it->second.numel());
@@ -39,8 +39,8 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<ITokenizer> tokenizer, Config config)
-    : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
-      tokenizer_(std::move(tokenizer)), config_(config) {
+    : encoder_(std::move(encoder)), decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)),
+      config_(config) {
     if (!encoder_ || !encoder_->ok() || !decoder_ || !decoder_->ok() || !tokenizer_)
         throw std::invalid_argument("pegasus requires an encoder, decoder, and tokenizer");
     if (config_.hidden_size <= 0 || config_.vocab_size <= 0 || config_.decoder_layers <= 0 ||
@@ -62,7 +62,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("pegasus supports raw greedy generation");
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     if (limit > config_.max_sequence_length)
         throw std::invalid_argument("pegasus requested tokens exceed cache capacity");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
@@ -77,16 +78,15 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         ids.resize(length);
         ids.back() = config_.eos_token_id;
     }
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) {
-            return id < 0 || id >= config_.vocab_size;
-        }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::runtime_error("pegasus tokenizer emitted an invalid ID");
     std::vector<float> mask(length, -1e9F);
     std::fill_n(mask.begin(), ids.size(), 0.0F);
     ids.resize(length, config_.pad_token_id);
     const auto start = std::chrono::steady_clock::now();
     auto encoded = encoder_->forward({{"input_ids", tensor(ids.data(), {length}, DType::kInt32)},
-                                       {"attention_mask", tensor(mask.data(), {length})}});
+                                      {"attention_mask", tensor(mask.data(), {length})}});
     auto memory = copy_output(encoded, "encoder_output", {length, hidden});
     const auto prefilled = std::chrono::steady_clock::now();
 
@@ -105,18 +105,23 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
             {"attention_mask", tensor(mask.data(), {length})},
         };
         for (std::int32_t layer = 0; layer < config_.decoder_layers; ++layer) {
-            inputs["past_k_" + std::to_string(layer)] = tensor(keys[layer].data(), {length, hidden});
-            inputs["past_v_" + std::to_string(layer)] = tensor(values[layer].data(), {length, hidden});
+            inputs["past_k_" + std::to_string(layer)] =
+                tensor(keys[layer].data(), {length, hidden});
+            inputs["past_v_" + std::to_string(layer)] =
+                tensor(values[layer].data(), {length, hidden});
         }
         const auto outputs = decoder_->forward(inputs);
         const auto logits = copy_output(outputs, "logits", {1, config_.vocab_size});
         for (std::int32_t layer = 0; layer < config_.decoder_layers; ++layer) {
-            keys[layer] = copy_output(outputs, "present_k_" + std::to_string(layer), {length, hidden});
-            values[layer] = copy_output(outputs, "present_v_" + std::to_string(layer), {length, hidden});
+            keys[layer] =
+                copy_output(outputs, "present_k_" + std::to_string(layer), {length, hidden});
+            values[layer] =
+                copy_output(outputs, "present_v_" + std::to_string(layer), {length, hidden});
         }
         current = position == 0 && request.forced_bos_token_id >= 0
                       ? request.forced_bos_token_id
-                      : static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                      : static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                                  logits.begin());
         if (current == eos)
             break;
         result.token_ids.push_back(current);

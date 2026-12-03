@@ -446,7 +446,8 @@ class UnigramTokenizer final : public ITokenizer {
     void parse_vocab(const nlohmann::json& j, int32_t vocab_size) {
         auto& vocab = j["model"]["vocab"];
         if (vocab_size <= 0 || vocab.empty() || vocab.size() > static_cast<std::size_t>(vocab_size))
-            throw std::runtime_error("Pegasus Unigram vocabulary exceeds the model vocabulary or is empty");
+            throw std::runtime_error(
+                "Pegasus Unigram vocabulary exceeds the model vocabulary or is empty");
         const auto unk_id = j["model"].value("unk_id", nlohmann::json(0));
         if (!unk_id.is_number_integer() || unk_id.get<uint64_t>() >= vocab.size())
             throw std::runtime_error("Pegasus Unigram unk_id is outside the tokenizer vocabulary");
@@ -457,11 +458,13 @@ class UnigramTokenizer final : public ITokenizer {
             auto& entry = vocab[i];
             if (!entry.is_array() || entry.size() != 2 || !entry[0].is_string() ||
                 !entry[1].is_number())
-                throw std::runtime_error("Invalid Pegasus Unigram vocabulary row " + std::to_string(i));
+                throw std::runtime_error("Invalid Pegasus Unigram vocabulary row " +
+                                         std::to_string(i));
             std::string token = entry[0].get<std::string>();
             float score = entry[1].get<float>();
             if (!std::isfinite(score))
-                throw std::runtime_error("Invalid Pegasus Unigram score at row " + std::to_string(i));
+                throw std::runtime_error("Invalid Pegasus Unigram score at row " +
+                                         std::to_string(i));
 
             mIdToToken[i] = token;
             mTokenToId[token] = static_cast<int32_t>(i);
@@ -517,7 +520,8 @@ class UnigramTokenizer final : public ITokenizer {
         if (metaspace.value("replacement", kMetaspaceChar) != kMetaspaceChar ||
             metaspace.value("prepend_scheme", std::string("always")) != "always" ||
             !metaspace.value("add_prefix_space", true))
-            throw std::runtime_error("Pegasus requires prefix-enabled Metaspace with the default replacement");
+            throw std::runtime_error(
+                "Pegasus requires prefix-enabled Metaspace with the default replacement");
     }
 
     void parse_pre_tokenizer(const nlohmann::json& j) {
@@ -651,7 +655,8 @@ class UnigramTokenizer final : public ITokenizer {
 std::unique_ptr<ITokenizer> CreateUnigramTokenizer(const char* tokenizer_json_data,
                                                    std::size_t tokenizer_json_size,
                                                    int32_t vocab_size, bool add_special_tokens) {
-    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, vocab_size, add_special_tokens);
+    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, vocab_size,
+                                    add_special_tokens);
 }
 
 } // namespace trtmc::pegasus

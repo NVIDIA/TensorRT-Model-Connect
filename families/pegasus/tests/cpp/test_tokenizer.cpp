@@ -23,8 +23,8 @@ int main() {
     auto tokenizer = trtmc::pegasus::CreateUnigramTokenizer(data.data(), data.size(), 8, false);
     const std::vector<std::int32_t> expected{3, 4, 5};
     if (tokenizer->encode("hello world!") != expected ||
-        tokenizer->decode(expected) != "hello world!" ||
-        tokenizer->encode("").size() != 0 || tokenizer->id_for_token("</s>") != 1)
+        tokenizer->decode(expected) != "hello world!" || tokenizer->encode("").size() != 0 ||
+        tokenizer->id_for_token("</s>") != 1)
         throw std::runtime_error("Pegasus Unigram token IDs or framing changed");
     if (tokenizer->encode("hello😀😀!😀😀") != std::vector<std::int32_t>{3, 2, 5, 2} ||
         tokenizer->decode({3, 6, 7}) != "helloextra")
