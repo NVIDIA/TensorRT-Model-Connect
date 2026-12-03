@@ -97,34 +97,67 @@ checkpoint and image hashes; they contain predictions, not model weights.
 The manual commands below remain the direct source-build path and show the
 operations performed by development mode.
 
+## Select native families
+
+CMake configures all discovered families by default. To configure one family,
+pass `-DTRTMC_BUILD_FAMILIES=qwen`; for several families, pass a quoted
+semicolon-separated list. An empty list, `-DTRTMC_BUILD_FAMILIES=""`, configures
+only the shared runtime, backends, applications, and their tests. This lets a
+CLI/backend-only build avoid unselected families' optional native prerequisites.
+Unknown family names fail configuration. Omitting the option or setting it to
+`*` preserves the default of configuring every family.
+
+## Optional Edge-LLM SDK
+
+Edge is off by default. Set `-DTRTMC_ENABLE_EDGELLM=ON` to select the
+0.12.0 C++ SDK. To build against 0.11.0 instead, also pass
+`-DTRTMC_EDGELLM_RELEASE=0.11.0` in a separate build directory. Keep the 0.12 Python
+builder in a separate environment: its Transformers requirement is different
+from Model Connect's shared pin. This option provisions the native SDK; it
+does not port any family adapter. See the [native SDK setup](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/cmake/edge_llm/README.md)
+for provisioning options. Follow each family's instructions for model builds.
+
+To include the optional GR00T and Pi0.5 C++ libraries and headers in the 0.12
+SDK, add `-DTRTMC_EDGELLM_POLICY_SDK=ON` when provisioning from source, or
+select a matching external SDK that already contains both. The base SDK does
+not contain them; installing the Edge Python wheel does not add them.
+
+Build on the GPU where the SDK will run. Pass its numeric architecture:
+for example, `-DCMAKE_CUDA_ARCHITECTURES=100` on GB200 or
+`-DCMAKE_CUDA_ARCHITECTURES=103` on GB300. The 0.12 provider selects the
+matching accelerated compiler target (`100a` or `103a`) for both the SDK
+and its consumers. The device check and installed receipt remain numeric.
+This compiler selection does not qualify a model on that GPU.
+
 ## Optional Edge-LLM Python tools
 
-After preparing the source-build prerequisites below, use CPython 3.12 to
-install this checkout with the pinned Edge-LLM builder and Python runtime
-from PyPI through the normal package extra:
+The `edgellm` extra installs the 0.12.0 **base** package in the Model Connect
+environment. It does not install the builder dependencies or C++ SDK and does
+not select a family backend. If you have already installed Model Connect, add
+the base tools without rebuilding its native runtime:
 
 ```bash
-python -m pip install -e '.[edgellm]'
-python -c 'import tensorrt; from tensorrt_edgellm import runtime; runtime.load()'
+python -m pip install 'tensorrt-edgellm==0.12.0'
+python -c 'from importlib.metadata import version; print(version("tensorrt-edgellm"))'
 ```
 
-This editable source installation still builds Model Connect's native targets;
-the extra does not provide a Python-only build mode.
+For an editable source installation, `python -m pip install -e '.[edgellm]'`
+also builds Model Connect's native targets. Prepare the native build prerequisites
+for the selected families first (all families by default).
 
-The Edge wheel does not install the platform CUDA or TensorRT libraries. Its native
-payload must match the executing platform, GPU, and CUDA/TensorRT stack; see
-the [Edge-LLM 0.11.0 installation guide](https://nvidia.github.io/TensorRT-Edge-LLM/0.11.0/user_guide/getting_started/installation.html).
-A successful package installation alone is not a model qualification result.
+Install the builder in a separate environment. Match its TensorRT Python
+version to the native SDK; for example:
 
-This extra provides Python tools, not the C++ SDK linked by the existing native
-family adapters. Those adapters still use the separately pinned
-[optional CMake SDK dependency](https://github.com/NVIDIA/TensorRT-Model-Connect/tree/main/cmake/edge_llm).
-Installing this extra does not switch a family's builder or runtime.
+```bash
+python3 -m venv "$HOME/.venvs/edge012"
+"$HOME/.venvs/edge012/bin/python" -m pip install 'tensorrt==11.4.0.106' 'tensorrt-edgellm[builder]==0.12.0'
+```
 
-The base wheel includes the direct builder. Use a separate environment for
-Edge-LLM's optional `export` or `tools` extras: their Transformers pin differs
-from Model Connect's pin. Do not override either project's requirements to
-force the environments together.
+Alternatively, install `.[builder]` from the official 0.12.0 source checkout
+in that environment. The builder requires Transformers 5.17.0; Model Connect
+uses 5.2.0. Do not override either pin. Select the builder using the owning
+family's documented option. The wheel does not replace the native CUDA,
+TensorRT, or Edge SDK requirements.
 
 ## 1. Select the GPU and start the container
 
@@ -187,6 +220,11 @@ cmake --build "$TRTMC_BUILD_DIR" --parallel "$(nproc)" --target \
 
 export PATH="$PWD/$TRTMC_BUILD_DIR:$PATH"
 ```
+
+The command above builds the Qwen family. If you configured with
+`-DTRTMC_BUILD_FAMILIES=""`, omit `trtmc_model_qwen` from the target list. For a
+specific family selection, replace it with the corresponding selected targets,
+such as `trtmc_model_qwen2_5_omni` for `-DTRTMC_BUILD_FAMILIES=qwen2_5_omni`.
 
 To run the optional text server from this build, install its Python control
 plane dependencies with `python -m pip install -e '.[serve]' -C py-only=true`.

@@ -36,5 +36,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.kept = json.at("kept");
     config.hidden_size = json.at("hidden_size");
     const auto plan = section("model.plan");
-    return new mae::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}), std::move(config));
+    return new mae::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+                             std::move(config));
 }

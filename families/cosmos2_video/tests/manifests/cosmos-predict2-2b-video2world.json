@@ -1,0 +1,28 @@
+{
+  "name": "cosmos-predict2-2b-video2world",
+  "family": "cosmos2_video",
+  "task": "initial_image_text_to_video",
+  "hf_id": "nvidia/Cosmos-Predict2-2B-Video2World",
+  "hf_revision": "f50c09f5d8ab133a90cac3f4886a6471e9ba3f18",
+  "hf_dependencies": [
+    {"repo_id": "nvidia/Cosmos-1.0-Guardrail", "revision": "cf03c0395fac8c4de386c0bdab12cc4fc8d66362"},
+    {"repo_id": "Qwen/Qwen3Guard-Gen-0.6B", "revision": "fada3b2f655b89601929198343c94cd2f64d93cc"}
+  ],
+  "precision": "fp32",
+  "bundle": "cosmos-predict2-2b-video2world.trtmc",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "image_height": 128,
+  "image_width": 128,
+  "video_num_frames": 5,
+  "testcases": [{
+    "name": "cosmos-predict2-2b-image-video",
+    "premerge": true,
+    "prompt": "A colorful landscape with a slowly moving camera.",
+    "seed": 42,
+    "num_steps": 2,
+    "guidance_scales": [1.0, 3.0],
+    "max_abs_error": 0.02,
+    "min_psnr_db": 45.0
+  }]
+}

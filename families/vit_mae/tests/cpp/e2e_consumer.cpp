@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "trtmc/features.hpp"
 #include "families/vit_mae/runtime/image_preprocess.h"
 #include "trtmc/bundle.h"
+#include "trtmc/features.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -16,7 +16,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: vit_mae_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_DIRECTORY");
+            throw std::invalid_argument(
+                "usage: vit_mae_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_DIRECTORY");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         trtmc::LoadOptions options;
@@ -30,28 +31,38 @@ int main(int argc, char** argv) {
         preprocess.input_image_h = preprocess.input_image_w = metadata.at("image_size");
         preprocess.image_mean = metadata.at("image_mean").get<std::vector<float>>();
         preprocess.image_std = metadata.at("image_std").get<std::vector<float>>();
-        preprocess.resample = static_cast<trtmc::VitMaeResample>(metadata.at("resample").get<int>());
+        preprocess.resample =
+            static_cast<trtmc::VitMaeResample>(metadata.at("resample").get<int>());
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             auto pixels = request.at("pixels").get<std::vector<float>>();
             const auto height = request.at("height").get<std::uint32_t>();
             const auto width = request.at("width").get<std::uint32_t>();
-            const auto normalized = trtmc::preprocess_vit_mae_image(pixels.data(), height, width, preprocess);
-            std::ofstream boundary(std::string(argv[4]) + "/pixels-" + std::to_string(results.size()) + ".f32", std::ios::binary);
-            boundary.write(reinterpret_cast<const char*>(normalized.data()), normalized.size() * sizeof(float));
-            if (!boundary) throw std::runtime_error("cannot save ViT-MAE preprocessing boundary");
+            const auto normalized =
+                trtmc::preprocess_vit_mae_image(pixels.data(), height, width, preprocess);
+            std::ofstream boundary(std::string(argv[4]) + "/pixels-" +
+                                       std::to_string(results.size()) + ".f32",
+                                   std::ios::binary);
+            boundary.write(reinterpret_cast<const char*>(normalized.data()),
+                           normalized.size() * sizeof(float));
+            if (!boundary)
+                throw std::runtime_error("cannot save ViT-MAE preprocessing boundary");
             trtmc::ImageInput image({pixels.data(), pixels.size()}, height, width);
             trtmc::Config config{{"mask_seed", request.at("mask_seed").get<std::int64_t>()}};
             auto result = task.run({image}, config);
             const auto matrix = result.features();
             nlohmann::json tokens = nlohmann::json::array();
             for (const auto& token : result.tokens())
-                tokens.push_back({{"role", token.role == TRTMC_IMAGE_TOKEN_CLASS ? "class" : "patch"},
-                    {"grid_row", token.grid_row}, {"grid_column", token.grid_column},
-                    {"box", {token.x_min, token.y_min, token.x_max, token.y_max}}});
-            results.push_back({{"features", std::vector<float>(matrix.values.begin(), matrix.values.end())},
-                {"shape", {matrix.rows, matrix.columns}}, {"grid", {result.grid_rows(), result.grid_columns()}},
-                {"tokens", tokens}});
+                tokens.push_back(
+                    {{"role", token.role == TRTMC_IMAGE_TOKEN_CLASS ? "class" : "patch"},
+                     {"grid_row", token.grid_row},
+                     {"grid_column", token.grid_column},
+                     {"box", {token.x_min, token.y_min, token.x_max, token.y_max}}});
+            results.push_back(
+                {{"features", std::vector<float>(matrix.values.begin(), matrix.values.end())},
+                 {"shape", {matrix.rows, matrix.columns}},
+                 {"grid", {result.grid_rows(), result.grid_columns()}},
+                 {"tokens", tokens}});
         }
         const auto& first = requests.at(0);
         auto pixels = first.at("pixels").get<std::vector<float>>();
@@ -60,20 +71,30 @@ int main(int argc, char** argv) {
         for (int mode = 0; mode < 5; ++mode) {
             auto corrupted = pixels;
             trtmc::Config config;
-            if (mode == 0) config.add("mask_seed", std::int64_t{-1});
-            if (mode == 1) config.add("mask_seed", std::int64_t{4294967296LL});
-            if (mode == 2) corrupted[0] = std::numeric_limits<float>::quiet_NaN();
-            if (mode == 3) config.add("unknown", std::int64_t{0});
-            trtmc::ImageInput image({corrupted.data(), corrupted.size()}, mode == 4 ? 0U : height, width);
+            if (mode == 0)
+                config.add("mask_seed", std::int64_t{-1});
+            if (mode == 1)
+                config.add("mask_seed", std::int64_t{4294967296LL});
+            if (mode == 2)
+                corrupted[0] = std::numeric_limits<float>::quiet_NaN();
+            if (mode == 3)
+                config.add("unknown", std::int64_t{0});
+            trtmc::ImageInput image({corrupted.data(), corrupted.size()}, mode == 4 ? 0U : height,
+                                    width);
             bool rejected = false;
-            try { task.run({image}, config); }
-            catch (const trtmc::Error&) { rejected = true; }
-            if (!rejected) throw std::runtime_error("ViT-MAE accepted an invalid image or mask request");
+            try {
+                task.run({image}, config);
+            } catch (const trtmc::Error&) {
+                rejected = true;
+            }
+            if (!rejected)
+                throw std::runtime_error("ViT-MAE accepted an invalid image or mask request");
         }
         trtmc::ImageInput image({pixels.data(), pixels.size()}, height, width);
         auto recovered = task.run({image});
         const auto values = recovered.features().values;
-        if (std::vector<float>(values.begin(), values.end()) != results.at(0).at("features").get<std::vector<float>>())
+        if (std::vector<float>(values.begin(), values.end()) !=
+            results.at(0).at("features").get<std::vector<float>>())
             throw std::runtime_error("ViT-MAE mask state leaked after a rejected request");
         std::cout << results.dump() << '\n';
         return 0;

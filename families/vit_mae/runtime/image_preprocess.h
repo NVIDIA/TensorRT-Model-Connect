@@ -25,7 +25,7 @@ struct VitMaePreprocessConfig {
 // and no centre crop. Exposed so the unit test can pin both the framing and
 // the choice of filter without running an engine.
 std::vector<float> preprocess_vit_mae_image(const float* image_pixels, std::int32_t image_height,
-                                        std::int32_t image_width,
-                                        const VitMaePreprocessConfig& config);
+                                            std::int32_t image_width,
+                                            const VitMaePreprocessConfig& config);
 
 } // namespace trtmc

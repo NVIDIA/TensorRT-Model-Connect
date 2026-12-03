@@ -18,7 +18,9 @@ const internal::ConfigField kFields[] = {
     {"mask_seed", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{0}},
      "Unsigned 32-bit MT19937 seed controlling the visible patch subset and order."},
 };
-Span<const internal::ConfigField> fields() { return {kFields, 1}; }
+Span<const internal::ConfigField> fields() {
+    return {kFields, 1};
+}
 } // namespace
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> module, Config config)
@@ -26,7 +28,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> module, Config config)
     const auto size = config_.preprocess.input_image_h;
     if (!module_ || !module_->ok() || size <= 0 || config_.preprocess.input_image_w != size ||
         config_.patch_size <= 0 || size % config_.patch_size || config_.patches <= 0 ||
-        static_cast<std::int64_t>(size / config_.patch_size) * (size / config_.patch_size) != config_.patches ||
+        static_cast<std::int64_t>(size / config_.patch_size) * (size / config_.patch_size) !=
+            config_.patches ||
         config_.hidden_size <= 0 || config_.kept <= 0 || config_.kept > config_.patches ||
         config_.preprocess.resample != VitMaeResample::kBilinear)
         throw std::invalid_argument("vit_mae invalid masked encoder geometry");
@@ -36,30 +39,35 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::IImageToTokenFeatures>(*this, fields())};
 }
 
-internal::ImageTokenFeaturesResult Pipeline::run(const internal::ImageToTokenFeaturesRequest& request,
-                                                 internal::ConfigView config) {
+internal::ImageTokenFeaturesResult
+Pipeline::run(const internal::ImageToTokenFeaturesRequest& request, internal::ConfigView config) {
     internal::validate_config(fields(), config);
     const auto seed = internal::config_get<std::int64_t>(config, fields(), "mask_seed").value();
     if (seed < 0 || seed > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("vit_mae mask_seed must be an unsigned 32-bit integer");
     const auto& image = request.image;
     if (image.format != internal::ImageFormat::Float32 || !image.data || image.channels != 3 ||
-        image.height == 0 || image.width == 0 || image.height > std::numeric_limits<std::int32_t>::max() ||
+        image.height == 0 || image.width == 0 ||
+        image.height > std::numeric_limits<std::int32_t>::max() ||
         image.width > std::numeric_limits<std::int32_t>::max() ||
-        static_cast<std::uint64_t>(image.height) > std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float) ||
+        static_cast<std::uint64_t>(image.height) >
+            std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float) ||
         image.byte_size != static_cast<std::size_t>(image.height) * image.width * 3 * sizeof(float))
         throw std::invalid_argument("vit_mae requires contiguous float32 RGB input");
     const auto* source = static_cast<const float*>(image.data);
-    if (!std::all_of(source, source + image.byte_size / sizeof(float),
-                     [](float value) { return std::isfinite(value) && value >= 0.0F && value <= 1.0F; }))
+    if (!std::all_of(source, source + image.byte_size / sizeof(float), [](float value) {
+            return std::isfinite(value) && value >= 0.0F && value <= 1.0F;
+        }))
         throw std::invalid_argument("vit_mae requires finite RGB pixels in [0,1]");
     auto pixels = preprocess_vit_mae_image(source, image.height, image.width, config_.preprocess);
     std::mt19937 generator(static_cast<std::uint32_t>(seed));
     std::vector<std::uint32_t> scores(config_.patches);
-    for (auto& score : scores) score = generator();
+    for (auto& score : scores)
+        score = generator();
     std::vector<std::int32_t> visible(config_.patches);
     std::iota(visible.begin(), visible.end(), 0);
-    std::stable_sort(visible.begin(), visible.end(), [&](auto left, auto right) { return scores[left] < scores[right]; });
+    std::stable_sort(visible.begin(), visible.end(),
+                     [&](auto left, auto right) { return scores[left] < scores[right]; });
     visible.resize(config_.kept);
     Tensor pixel_tensor;
     pixel_tensor.data = pixels.data();
@@ -69,7 +77,8 @@ internal::ImageTokenFeaturesResult Pipeline::run(const internal::ImageToTokenFea
     index_tensor.data = visible.data();
     index_tensor.dtype = DType::kInt32;
     index_tensor.shape = {config_.kept};
-    const auto outputs = module_->forward({{"pixel_values", pixel_tensor}, {"visible_indices", index_tensor}});
+    const auto outputs =
+        module_->forward({{"pixel_values", pixel_tensor}, {"visible_indices", index_tensor}});
     const auto found = outputs.find("last_hidden_state");
     if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
         found->second.shape != std::vector<std::int64_t>{config_.kept + 1, config_.hidden_size})
