@@ -29,6 +29,9 @@ class ClipBpeTokenizer {
     std::int32_t max_length() const noexcept;
     std::int32_t vocab_size() const noexcept;
     EncodedText encode(std::string_view text) const;
+    // Encode a pipeline-generated default task prompt, truncating at max_length tokens without
+    // enforcing the 8 KiB single-input byte limit used for caller-supplied strings.
+    EncodedText encode_generated_task(std::string_view text) const;
 
   private:
     struct Impl;

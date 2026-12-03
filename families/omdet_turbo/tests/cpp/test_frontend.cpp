@@ -136,10 +136,33 @@ void test_tokenizer() {
               greek.input_ids[4] == 2 * 0x83 + 1 && greek.input_ids[5] == eos,
           "per-scalar Greek sigma exact token ids");
 
+    // Default generated task over 8192 bytes (128 x 70-byte labels) truncates cleanly while
+    // explicit caller text over 8192 bytes is still rejected.
+    std::vector<std::string> many_classes;
+    for (int i = 0; i < 128; ++i)
+        many_classes.push_back("car" + std::string(67, 'a'));
+    const std::string long_task = build_task_prompt(many_classes, "");
+    check(long_task.size() > 8192U, "generated default task exceeds 8192 bytes");
+    expect_throw([&] { tok.encode(long_task); }, "explicit encode rejects > 8192 bytes");
+    const auto gen_enc = tok.encode_generated_task(long_task);
+    check(gen_enc.attention_length == 10 && gen_enc.eos_index == 9 && gen_enc.input_ids[0] == bos &&
+              gen_enc.input_ids[9] == eos,
+          "encode_generated_task truncates long default task cleanly");
+
     // Invalid UTF-8 rejected.
     expect_throw([&] { tok.encode(std::string("\xFF\xFE", 2)); }, "invalid UTF-8 rejected");
-    // Malformed JSON rejected.
+    // Malformed or duplicate-key JSON rejected (duplicate injected into an otherwise valid
+    // payload).
     expect_throw([&] { ClipBpeTokenizer("{}"); }, "empty tokenizer json rejected");
+    const std::string valid_json = build_minimal_tokenizer_json(10);
+    const std::string dup_json = "{\"version\":\"1.0\"," + valid_json.substr(1);
+    bool saw_duplicate_error = false;
+    try {
+        ClipBpeTokenizer bad_tok(dup_json);
+    } catch (const std::invalid_argument& e) {
+        saw_duplicate_error = std::string(e.what()).find("Duplicate JSON key") != std::string::npos;
+    }
+    check(saw_duplicate_error, "duplicate JSON key rejected with explicit diagnostic");
 }
 
 void test_prompt_and_task() {
@@ -153,6 +176,10 @@ void test_prompt_and_task() {
 
     expect_throw([] { split_classes(" , , ", 10); }, "blank prompt rejected");
     expect_throw([] { split_classes("a, b, c", 2); }, "exceeding max_classes rejected");
+    expect_throw([] { split_classes(std::string(8193, 'x'), 10); },
+                 "oversized single class label rejected");
+    expect_throw([&] { build_task_prompt(classes, std::string(8193, 'x')); },
+                 "oversized explicit task rejected before copying");
 }
 
 void test_preprocess() {
@@ -176,10 +203,40 @@ void test_preprocess() {
     const auto down = preprocess_image(big.data(), 4, 4, cfg);
     check(std::abs(down[8] - 0.5F) < 1e-5F, "constant downsample preserves value");
 
-    // NaN pixel rejected.
-    std::vector<float> bad = img;
-    bad[0] = std::numeric_limits<float>::quiet_NaN();
-    expect_throw([&] { preprocess_image(bad.data(), 2, 2, cfg); }, "NaN pixel rejected");
+    // Verify both separable pass orders (vertical-first tall image and horizontal-first wide
+    // image) preserve constant and boundary [0, 1] values accurately.
+    PreprocessConfig cfg16;
+    cfg16.input_image_h = 16;
+    cfg16.input_image_w = 16;
+    cfg16.image_mean = {0.0F, 0.0F, 0.0F};
+    cfg16.image_std = {1.0F, 1.0F, 1.0F};
+    cfg16.pixel_scale = 1.0F;
+    const std::vector<float> tall(1024 * 8 * 3, 0.25F);
+    const auto tall_out = preprocess_image(tall.data(), 1024, 8, cfg16);
+    check(tall_out.size() == 3U * 16U * 16U && std::abs(tall_out[0] - 0.25F) < 1e-5F &&
+              std::abs(tall_out.back() - 0.25F) < 1e-5F,
+          "vertical-first tall resize preserves value");
+    const std::vector<float> wide(8 * 1024 * 3, 0.75F);
+    const auto wide_out = preprocess_image(wide.data(), 8, 1024, cfg16);
+    check(wide_out.size() == 3U * 16U * 16U && std::abs(wide_out[0] - 0.75F) < 1e-5F &&
+              std::abs(wide_out.back() - 0.75F) < 1e-5F,
+          "horizontal-first wide resize preserves value");
+
+    // Endpoints 0.0 and 1.0 are accepted; out-of-range and non-finite pixels are rejected.
+    const std::vector<float> zero_img(2 * 2 * 3, 0.0F);
+    const auto zero_out = preprocess_image(zero_img.data(), 2, 2, cfg);
+    check(std::abs(zero_out[8]) < 1e-5F, "pixel 0.0 accepted");
+    for (float bad_val : {std::numeric_limits<float>::quiet_NaN(), -0.01F, 1.01F,
+                          std::numeric_limits<float>::max()}) {
+        std::vector<float> bad = img;
+        bad[0] = bad_val;
+        expect_throw([&] { preprocess_image(bad.data(), 2, 2, cfg); },
+                     "out-of-range or NaN pixel rejected (exact size)");
+        std::vector<float> bad_big = big;
+        bad_big[0] = bad_val;
+        expect_throw([&] { preprocess_image(bad_big.data(), 4, 4, cfg); },
+                     "out-of-range or NaN pixel rejected (resized)");
+    }
 }
 
 void test_postprocess_and_nms() {

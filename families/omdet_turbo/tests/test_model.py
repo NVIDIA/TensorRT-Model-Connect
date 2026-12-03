@@ -141,6 +141,11 @@ def test_resolve_do_rescale_true(tmp_path: Path) -> None:
         ({"csp_activation": "relu"}, None, NotImplementedError),
         ({"text_config": {"model_type": "bert"}}, None, NotImplementedError),
         ({"num_queries": 900.0}, None, ValueError),
+        ({"num_queries": 3841}, None, ValueError),
+        ({"class_embed_dim": 768, "text_projection_out_dim": 768}, None, ValueError),
+        ({"layer_norm_eps": 1e-50}, None, ValueError),
+        ({"batch_norm_eps": 1e-50}, None, ValueError),
+        ({"text_config": {"model_type": "clip_text_model", "layer_norm_eps": 1e-50}}, None, ValueError),
         ({"d_model": True}, None, ValueError),
         ({"class_distance_type": "l2"}, None, ValueError),
         ({"image_size": 320}, None, ValueError),
@@ -188,8 +193,11 @@ def test_resolve_rejects_duplicate_json_keys(tmp_path: Path) -> None:
         ({"fp32_layers": (0,)}, NotImplementedError),
         ({"mtp_seq_len": 2}, NotImplementedError),
         ({"image_height": 640, "image_width": 512}, NotImplementedError),
+        ({"image_height": 640.5, "image_width": 640}, ValueError),
+        ({"image_height": 0, "image_width": 0}, ValueError),
         ({"image_height": 650, "image_width": 650}, ValueError),
         ({"image_height": 64, "image_width": 64}, ValueError),
+        ({"max_sequence_length": 77.5}, ValueError),
         ({"max_sequence_length": 64}, NotImplementedError),
     ],
 )
@@ -295,3 +303,43 @@ def test_build_clip_tokenizer_json_validates_and_serializes(tmp_path: Path) -> N
         tokenizer_module.build_clip_tokenizer_json(
             tmp_path, expected_vocab_size=len(bad_vocab), expected_max_length=77
         )
+
+
+def test_compare_detections_matches_by_label_before_iou() -> None:
+    from families.omdet_turbo.tests.test_e2e import _compare_detections
+
+    box = [10.0, 20.0, 110.0, 120.0]
+    actual = {
+        "image_height": 200,
+        "image_width": 200,
+        "box_format": "xyxy",
+        "coordinate_space": "original_image_pixels",
+        "parse_complete": True,
+        "labels": ["sky", "car"],
+        "scores": [0.80, 0.79],
+        "boxes": [*box, *box],
+    }
+    expected = [
+        {"label": "car", "score": 0.80, "box": box},
+        {"label": "sky", "score": 0.79, "box": box},
+    ]
+    _, worst_iou, worst_score, matching_labels = _compare_detections(actual, expected)
+    assert worst_iou == pytest.approx(1.0)
+    assert worst_score == pytest.approx(0.01)
+    assert matching_labels == 2
+
+    # Missing or mismatched label must still fail.
+    wrong_label = [
+        {"label": "car", "score": 0.80, "box": box},
+        {"label": "ocean", "score": 0.79, "box": box},
+    ]
+    with pytest.raises(AssertionError, match="no same-label reference match"):
+        _compare_detections(actual, wrong_label)
+
+    # Non-finite score or box coordinate must fail instead of being dropped by max().
+    nan_actual = dict(actual, scores=[float("nan"), 0.79])
+    with pytest.raises(AssertionError, match="non-finite score"):
+        _compare_detections(nan_actual, expected)
+    nan_ref = [{"label": "car", "score": float("nan"), "box": box}, {"label": "sky", "score": 0.79, "box": box}]
+    with pytest.raises(AssertionError, match="non-finite score"):
+        _compare_detections(actual, nan_ref)

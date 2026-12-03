@@ -21,6 +21,7 @@ MAX_TEXT_LEN = 4096
 MAX_VOCAB_SIZE = 1 << 20
 MAX_TOKENIZER_BYTES = 8 * 1024 * 1024
 MAX_VOCAB_TOKEN_BYTES = 2 * 8192
+MAX_TOPK_QUERIES = 3840
 
 _BACKBONE_STRIDES = (4, 8, 16, 32)
 _FP32_MAX = float(np.finfo(np.float32).max)
@@ -66,6 +67,8 @@ def _positive_float(value: Any, label: str) -> float:
         raise ValueError(f"{label} must be a positive finite number")
     if float(value) > _FP32_MAX:
         raise ValueError(f"{label} exceeds FP32 range")
+    if float(np.float32(value)) <= 0.0:
+        raise ValueError(f"{label} underflows to zero in FP32")
     return float(value)
 
 
@@ -226,6 +229,8 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict[str, Any]:
     decoder_dim_feedforward = _positive_int(raw.get("decoder_dim_feedforward", 2048), "decoder_dim_feedforward")
     decoder_num_points = _positive_int(raw.get("decoder_num_points", 4), "decoder_num_points")
     num_queries = _positive_int(raw.get("num_queries", 900), "num_queries")
+    if num_queries > MAX_TOPK_QUERIES:
+        raise ValueError(f"num_queries ({num_queries}) must not exceed {MAX_TOPK_QUERIES} (TensorRT TopK limit)")
     class_embed_dim = _positive_int(raw.get("class_embed_dim", 512), "class_embed_dim")
     task_encoder_hidden_dim = _positive_int(raw.get("task_encoder_hidden_dim", 1024), "task_encoder_hidden_dim")
     text_proj_in = _positive_int(raw.get("text_projection_in_dim", 512), "text_projection_in_dim")
@@ -260,6 +265,11 @@ def resolve(model_dir: str | Path, *, image_size: int) -> dict[str, Any]:
         raise ValueError("text_config.hidden_size must be divisible by num_attention_heads")
     if text_hidden_size != text_proj_in:
         raise ValueError("text_config.hidden_size must match text_projection_in_dim")
+    if text_hidden_size != class_embed_dim:
+        raise ValueError(
+            f"text_config.hidden_size ({text_hidden_size}) must match class_embed_dim ({class_embed_dim}) "
+            "because unprojected task states feed decoder.task_encoder"
+        )
     if text_vocab_size > MAX_VOCAB_SIZE:
         raise ValueError(f"text_config.vocab_size ({text_vocab_size}) exceeds runtime limit ({MAX_VOCAB_SIZE})")
     if text_max_pos < 2 or text_max_pos > MAX_TEXT_LEN:

@@ -112,12 +112,15 @@ OmDetTurboPipeline::run(const internal::ImageTextToBoxesRequest& request,
         throw std::invalid_argument("omdet_turbo requires a non-empty class prompt");
 
     const auto classes = split_classes(request.text, config_.max_classes);
+    const bool has_explicit_task =
+        explicit_task.find_first_not_of(" \t\r\n") != std::string_view::npos;
     const auto task_prompt = build_task_prompt(classes, explicit_task);
     const auto num_classes = static_cast<std::int32_t>(classes.size());
     const std::int32_t seq_len = config_.max_text_len;
 
     // 1. Encode task prompt (B=1) -> task_features [1, seq_len, text_hidden_size].
-    auto encoded_task = tokenizer_->encode(task_prompt);
+    auto encoded_task = has_explicit_task ? tokenizer_->encode(task_prompt)
+                                          : tokenizer_->encode_generated_task(task_prompt);
     std::int32_t task_eos_flat = encoded_task.eos_index;
     Tensor task_ids_t{encoded_task.input_ids.data(), {1, seq_len}, DType::kInt32};
     Tensor task_eos_t{&task_eos_flat, {1}, DType::kInt32};

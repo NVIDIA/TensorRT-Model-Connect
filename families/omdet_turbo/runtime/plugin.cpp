@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -56,7 +57,49 @@ std::array<float, 3> f32_triple(const nlohmann::json& obj, const char* name) {
     return {finite_f32(arr[0], name), finite_f32(arr[1], name), finite_f32(arr[2], name)};
 }
 
+struct UniqueKeySax : nlohmann::json::json_sax_t {
+    std::vector<std::unordered_set<std::string>> scopes;
+    bool has_duplicate{false};
+    bool has_parse_error{false};
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override {
+        scopes.emplace_back();
+        return true;
+    }
+    bool key(string_t& val) override {
+        if (!scopes.empty() && !scopes.back().insert(val).second) {
+            has_duplicate = true;
+            return false;
+        }
+        return true;
+    }
+    bool end_object() override {
+        if (!scopes.empty())
+            scopes.pop_back();
+        return true;
+    }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
+        has_parse_error = true;
+        return false;
+    }
+};
+
 RuntimeConfig parse_config(const std::vector<char>& data) {
+    UniqueKeySax sax;
+    nlohmann::json::sax_parse(data.begin(), data.end(), &sax);
+    if (sax.has_duplicate)
+        throw std::runtime_error("Duplicate JSON key in omdet_turbo runtime.json");
+    if (sax.has_parse_error)
+        throw std::runtime_error("Malformed JSON in omdet_turbo runtime.json");
     const auto json = nlohmann::json::parse(data.begin(), data.end());
     if (!json.is_object())
         throw std::runtime_error("omdet_turbo runtime.json must be a JSON object");
@@ -66,6 +109,7 @@ RuntimeConfig parse_config(const std::vector<char>& data) {
     cfg.preprocess.image_mean = f32_triple(json, "image_mean");
     cfg.preprocess.image_std = f32_triple(json, "image_std");
     cfg.preprocess.pixel_scale = finite_f32(json.at("pixel_scale"), "pixel_scale");
+    cfg.vocab_size = positive_i32(json, "vocab_size");
     cfg.max_text_len = positive_i32(json, "max_text_len");
     cfg.text_hidden_size = positive_i32(json, "text_hidden_size");
     cfg.class_embed_dim = positive_i32(json, "class_embed_dim");
@@ -77,8 +121,10 @@ RuntimeConfig parse_config(const std::vector<char>& data) {
 
     if (cfg.preprocess.input_image_h != cfg.preprocess.input_image_w ||
         cfg.preprocess.input_image_h % 32 != 0 || cfg.preprocess.pixel_scale <= 0.0F ||
-        cfg.max_text_len < 2 || cfg.max_text_len > 4096 || cfg.score_threshold < 0.0F ||
-        cfg.score_threshold > 1.0F || cfg.nms_threshold < 0.0F || cfg.nms_threshold > 1.0F) {
+        cfg.vocab_size > (1 << 20) || cfg.max_text_len < 2 || cfg.max_text_len > 4096 ||
+        cfg.num_queries > 3840 || cfg.text_hidden_size != cfg.class_embed_dim ||
+        cfg.score_threshold < 0.0F || cfg.score_threshold > 1.0F || cfg.nms_threshold < 0.0F ||
+        cfg.nms_threshold > 1.0F) {
         throw std::runtime_error("omdet_turbo runtime.json violates runtime contract");
     }
     for (std::size_t c = 0; c < 3; ++c) {
@@ -187,6 +233,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         std::string_view(tok_bytes.data(), tok_bytes.size()));
     if (tokenizer->max_length() != cfg.max_text_len)
         throw std::runtime_error("omdet_turbo tokenizer max_length disagrees with runtime.json");
+    if (tokenizer->vocab_size() != cfg.vocab_size)
+        throw std::runtime_error("omdet_turbo tokenizer vocab_size disagrees with runtime.json");
 
     auto text_engine = trtmc::omdet_turbo::load_engine(context.backend, text_plan, "text_encoder");
     trtmc::omdet_turbo::validate_text_engine(*text_engine, cfg);

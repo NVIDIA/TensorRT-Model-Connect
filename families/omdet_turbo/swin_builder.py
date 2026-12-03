@@ -12,6 +12,9 @@ import numpy as np
 from .graph import Graph, relative_position_index, shifted_window_mask
 
 SWIN_PREFIX = "vision_backbone.vision_backbone._backbone"
+# timm SwinTransformer constructs nn.LayerNorm with PyTorch's default epsilon (1e-5),
+# independent of OmDetTurboConfig.layer_norm_eps (which applies to vision_backbone.layer_norms).
+_TIMM_SWIN_LN_EPS = 1.0e-5
 
 
 def _rel_pos_bias(table: np.ndarray, rel_index: np.ndarray, heads: int, area: int) -> np.ndarray:
@@ -130,7 +133,7 @@ def build_vision_backbone(g: Graph, pixel_values, weights: dict[str, np.ndarray]
     depths = swin["depths"]
     num_heads = swin["num_heads"]
     out_indices = swin["out_indices"]
-    eps = cfg["layer_norm_eps"]
+    post_eps = cfg["layer_norm_eps"]
     rel_index = relative_position_index(window)
 
     # Patch embedding: NCHW -> NHWC -> LayerNorm.
@@ -145,14 +148,14 @@ def build_vision_backbone(g: Graph, pixel_values, weights: dict[str, np.ndarray]
         x,
         weights[f"{SWIN_PREFIX}.patch_embed.norm.weight"],
         weights[f"{SWIN_PREFIX}.patch_embed.norm.bias"],
-        eps,
+        _TIMM_SWIN_LN_EPS,
     )
 
     outputs = []
     for stage, depth in enumerate(depths):
         stage_prefix = f"{SWIN_PREFIX}.layers_{stage}"
         if stage > 0:
-            x = _patch_merging(g, x, weights, f"{stage_prefix}.downsample", eps)
+            x = _patch_merging(g, x, weights, f"{stage_prefix}.downsample", _TIMM_SWIN_LN_EPS)
         for block_idx in range(depth):
             shift = window // 2 if (block_idx % 2 == 1) else 0
             x = _block(
@@ -163,7 +166,7 @@ def build_vision_backbone(g: Graph, pixel_values, weights: dict[str, np.ndarray]
                 heads=num_heads[stage],
                 window=window,
                 shift=shift,
-                eps=eps,
+                eps=_TIMM_SWIN_LN_EPS,
                 rel_index=rel_index,
             )
         if stage in out_indices:
@@ -172,7 +175,7 @@ def build_vision_backbone(g: Graph, pixel_values, weights: dict[str, np.ndarray]
                 x,
                 weights[f"vision_backbone.layer_norms.{out_slot}.weight"],
                 weights[f"vision_backbone.layer_norms.{out_slot}.bias"],
-                eps,
+                post_eps,
             )
             outputs.append(g.shuffle(normed, first=(0, 3, 1, 2)))
     return outputs

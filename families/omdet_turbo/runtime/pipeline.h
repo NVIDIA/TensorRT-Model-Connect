@@ -19,6 +19,7 @@ namespace trtmc::omdet_turbo {
 
 struct RuntimeConfig {
     PreprocessConfig preprocess;
+    std::int32_t vocab_size{49408};
     std::int32_t max_text_len{77};
     std::int32_t text_hidden_size{512};
     std::int32_t class_embed_dim{512};

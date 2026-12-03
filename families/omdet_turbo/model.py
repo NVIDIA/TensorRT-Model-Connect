@@ -287,11 +287,11 @@ def build(request, writer) -> None:
         raise ValueError("omdet_turbo supports only backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("omdet_turbo does not support dynamic_kv_cache")
-    if request.max_batch_size != 1:
+    if type(request.max_batch_size) is not int or request.max_batch_size != 1:
         raise NotImplementedError("omdet_turbo does not support max_batch_size != 1")
-    if request.tensor_parallel_size != 1:
+    if type(request.tensor_parallel_size) is not int or request.tensor_parallel_size != 1:
         raise NotImplementedError("omdet_turbo does not support tensor parallelism")
-    if request.context_parallel_size != 1:
+    if type(request.context_parallel_size) is not int or request.context_parallel_size != 1:
         raise NotImplementedError("omdet_turbo does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("omdet_turbo does not support video_num_frames")
@@ -306,8 +306,20 @@ def build(request, writer) -> None:
     if precision != "fp32":
         raise ValueError(f"Unsupported omdet_turbo precision: {precision}")
 
-    height = int(request.image_height or 0) or config_module.DEFAULT_IMAGE_SIZE
-    width = int(request.image_width or 0) or config_module.DEFAULT_IMAGE_SIZE
+    if request.image_height is None:
+        height = config_module.DEFAULT_IMAGE_SIZE
+    elif type(request.image_height) is not int:
+        raise ValueError("omdet_turbo image_height must be an integer")
+    else:
+        height = request.image_height
+
+    if request.image_width is None:
+        width = config_module.DEFAULT_IMAGE_SIZE
+    elif type(request.image_width) is not int:
+        raise ValueError("omdet_turbo image_width must be an integer")
+    else:
+        width = request.image_width
+
     if height != width:
         raise NotImplementedError("omdet_turbo requires a square input image size")
     if height <= 0 or height % 32 != 0:
@@ -316,7 +328,9 @@ def build(request, writer) -> None:
     model_dir = Path(request.model_dir)
     cfg = config_module.resolve(model_dir, image_size=height)
     if request.max_sequence_length is not None:
-        if int(request.max_sequence_length) != cfg["text"]["max_position_embeddings"]:
+        if type(request.max_sequence_length) is not int:
+            raise ValueError("omdet_turbo max_sequence_length must be an integer")
+        if request.max_sequence_length != cfg["text"]["max_position_embeddings"]:
             raise NotImplementedError(
                 "omdet_turbo text length is fixed to text_config.max_position_embeddings"
             )
@@ -340,6 +354,7 @@ def build(request, writer) -> None:
             "image_mean": cfg["image_mean"],
             "image_std": cfg["image_std"],
             "pixel_scale": cfg["pixel_scale"],
+            "vocab_size": cfg["text"]["vocab_size"],
             "max_text_len": cfg["text"]["max_position_embeddings"],
             "text_hidden_size": cfg["text"]["hidden_size"],
             "class_embed_dim": cfg["class_embed_dim"],

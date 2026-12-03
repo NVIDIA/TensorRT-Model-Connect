@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import operator
 import os
 import re
@@ -348,9 +349,20 @@ def _parse_native(actual: dict) -> list[dict]:
     ]
 
 
+def _assert_finite_detections(detections: list[dict], role: str) -> None:
+    for det in detections:
+        assert math.isfinite(det["score"]), f"{role} detection contains non-finite score: {det}"
+        assert len(det["box"]) == 4 and all(math.isfinite(v) for v in det["box"]), (
+            f"{role} detection contains non-finite box coordinates: {det}"
+        )
+
+
 def _compare_detections(actual: dict, expected: list[dict]) -> tuple[list[dict], float, float, int]:
-    native = sorted(_parse_native(actual), key=lambda item: -item["score"])
+    native_raw = _parse_native(actual)
     assert expected, f"official {FAMILY} reference returned no detections"
+    _assert_finite_detections(native_raw, "native")
+    _assert_finite_detections(expected, "reference")
+    native = sorted(native_raw, key=lambda item: -item["score"])
     reference = sorted(expected, key=lambda item: -item["score"])
     assert len(native) == len(reference), (
         f"detection count mismatch: native={len(native)} reference={len(reference)}"
@@ -361,20 +373,21 @@ def _compare_detections(actual: dict, expected: list[dict]) -> tuple[list[dict],
     worst_score = 0.0
     matching_labels = 0
     for det in native:
+        det_label = det["label"].strip()
         best_idx = None
-        best_iou = 0.0
+        best_iou = -1.0
         for idx, cand in enumerate(reference):
-            if idx in matched:
+            if idx in matched or cand["label"].strip() != det_label:
                 continue
             iou = _box_iou(det["box"], cand["box"])
             if iou > best_iou:
                 best_iou = iou
                 best_idx = idx
-        assert best_idx is not None, f"native detection {det['label']} has no reference match"
+        assert best_idx is not None, f"native detection {det['label']} has no same-label reference match"
         matched.add(best_idx)
         worst_iou = min(worst_iou, best_iou)
         worst_score = max(worst_score, abs(det["score"] - reference[best_idx]["score"]))
-        matching_labels += int(det["label"].strip() == reference[best_idx]["label"].strip())
+        matching_labels += 1
     print(
         f"{FAMILY} parity: {len(native)} detections, worst IoU {worst_iou:.4f}, "
         f"worst score delta {worst_score:.5f}"
@@ -472,6 +485,8 @@ def _verify_tokenizer_parity(
         "  hello,\tworld!!\n  foo---bar  ",
         "Café ΣΙΓΜΑ naïve 日本語",
         "car<|endoftext|>sky",
+        "car<|STARTOFTEXT|>sky",
+        "car<|ENDOFTEXT|>sky",
         " ".join(["detection"] * (max_length + 15)),
     ]
     env = os.environ.copy()

@@ -17,12 +17,14 @@
 namespace trtmc::omdet_turbo {
 namespace {
 
-std::string trim_ascii(std::string_view value) {
+constexpr std::size_t kMaxClassLabelBytes = 8192U;
+
+std::string_view trim_ascii_view(std::string_view value) {
     const auto first = value.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
         return {};
     const auto last = value.find_last_not_of(" \t\r\n");
-    return std::string(value.substr(first, last - first + 1U));
+    return value.substr(first, last - first + 1U);
 }
 
 struct Proposal {
@@ -42,13 +44,16 @@ std::vector<std::string> split_classes(std::string_view prompt, std::int32_t max
     while (start <= prompt.size()) {
         const auto comma = prompt.find(',', start);
         const auto len = (comma == std::string_view::npos) ? std::string_view::npos : comma - start;
-        auto item = trim_ascii(prompt.substr(start, len));
-        if (!item.empty()) {
+        const std::string_view view = trim_ascii_view(prompt.substr(start, len));
+        if (!view.empty()) {
+            if (view.size() > kMaxClassLabelBytes) {
+                throw std::invalid_argument("omdet_turbo class label exceeds 8192-byte limit");
+            }
             if (static_cast<std::int64_t>(classes.size()) >= max_classes) {
                 throw std::invalid_argument("omdet_turbo prompt exceeds max_classes (" +
                                             std::to_string(max_classes) + ")");
             }
-            classes.push_back(std::move(item));
+            classes.emplace_back(view);
         }
         if (comma == std::string_view::npos)
             break;
@@ -61,9 +66,12 @@ std::vector<std::string> split_classes(std::string_view prompt, std::int32_t max
 
 std::string build_task_prompt(const std::vector<std::string>& classes,
                               std::string_view explicit_task) {
-    const auto trimmed = trim_ascii(explicit_task);
-    if (!trimmed.empty())
-        return trimmed;
+    const std::string_view trimmed = trim_ascii_view(explicit_task);
+    if (!trimmed.empty()) {
+        if (trimmed.size() > kMaxClassLabelBytes)
+            throw std::invalid_argument("omdet_turbo explicit task exceeds 8192-byte limit");
+        return std::string(trimmed);
+    }
     if (classes.empty())
         throw std::invalid_argument("omdet_turbo cannot build a task prompt without classes");
     std::string out = "Detect ";

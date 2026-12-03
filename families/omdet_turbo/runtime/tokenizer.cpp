@@ -20,6 +20,7 @@
 #include <unicode/regex.h>
 #include <unicode/utf8.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,8 @@ constexpr std::string_view kSplitPattern =
     R"(<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+)";
 constexpr std::size_t kMaxTokenizerBytes = 8U * 1024U * 1024U;
 constexpr std::size_t kMaxInputBytes = 8192U;
+// Upper bound for a pipeline-generated default task ("Detect <c1>, ..., <c256>.").
+constexpr std::size_t kMaxGeneratedTaskBytes = 256U * kMaxInputBytes + 1024U;
 
 std::array<std::string, 256> make_byte_symbols() {
     std::array<std::string, 256> symbols;
@@ -51,9 +54,9 @@ void check_icu(UErrorCode status) {
     }
 }
 
-void validate_utf8_input(std::string_view text) {
-    if (text.size() > kMaxInputBytes)
-        throw std::invalid_argument("OmDet-Turbo text input exceeds 8192 bytes");
+void validate_utf8_input(std::string_view text, std::size_t max_bytes) {
+    if (text.size() > max_bytes)
+        throw std::invalid_argument("OmDet-Turbo text input exceeds maximum byte limit");
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(text.data());
     const auto len = static_cast<std::int32_t>(text.size());
     std::int32_t pos = 0;
@@ -99,6 +102,52 @@ struct MergeCandidate {
     }
 };
 
+struct UniqueKeySax : nlohmann::json::json_sax_t {
+    std::vector<std::unordered_set<std::string>> scopes;
+    bool has_duplicate{false};
+    bool has_parse_error{false};
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override {
+        scopes.emplace_back();
+        return true;
+    }
+    bool key(string_t& val) override {
+        if (!scopes.empty() && !scopes.back().insert(val).second) {
+            has_duplicate = true;
+            return false;
+        }
+        return true;
+    }
+    bool end_object() override {
+        if (!scopes.empty())
+            scopes.pop_back();
+        return true;
+    }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception&) override {
+        has_parse_error = true;
+        return false;
+    }
+};
+
+nlohmann::json parse_unique_json(std::string_view payload, const char* label) {
+    UniqueKeySax sax;
+    nlohmann::json::sax_parse(payload.begin(), payload.end(), &sax);
+    if (sax.has_duplicate)
+        throw std::invalid_argument(std::string("Duplicate JSON key in ") + label);
+    if (sax.has_parse_error)
+        throw std::invalid_argument(std::string("Malformed JSON in ") + label);
+    return nlohmann::json::parse(payload.begin(), payload.end());
+}
+
 } // namespace
 
 struct ClipBpeTokenizer::Impl {
@@ -123,7 +172,7 @@ struct ClipBpeTokenizer::Impl {
     explicit Impl(std::string_view payload) {
         if (payload.empty() || payload.size() > kMaxTokenizerBytes)
             throw std::invalid_argument("OmDet-Turbo tokenizer payload has invalid size");
-        const auto root = nlohmann::json::parse(payload);
+        const auto root = parse_unique_json(payload, "omdet_turbo tokenizer.json");
         if (!root.is_object() || root.at("version") != "1.0" || root.at("type") != "clip_bpe" ||
             root.at("bos_token") != kBosToken || root.at("eos_token") != kEosToken ||
             root.at("end_of_word_suffix") != kSuffix) {
@@ -292,6 +341,39 @@ struct ClipBpeTokenizer::Impl {
             cursor = bos_pos + bos_str.length();
         }
     }
+    EncodedText encode_with_limit(std::string_view text, std::size_t max_bytes) const {
+        validate_utf8_input(text, max_bytes);
+        const auto limit = static_cast<std::size_t>(max_len - 1);
+        const icu::UnicodeString source = icu::UnicodeString::fromUTF8(text);
+        const icu::UnicodeString eos_str = icu::UnicodeString::fromUTF8(kEosToken);
+
+        std::vector<std::int32_t> tokens;
+        tokens.reserve(static_cast<std::size_t>(max_len));
+        tokens.push_back(bos_id);
+
+        std::int32_t cursor = 0;
+        while (cursor < source.length() && tokens.size() < limit) {
+            const std::int32_t eos_pos = source.indexOf(eos_str, cursor);
+            const std::int32_t stop = eos_pos < 0 ? source.length() : eos_pos;
+            encode_segment(source.tempSubStringBetween(cursor, stop), tokens);
+            if (eos_pos < 0 || tokens.size() >= limit)
+                break;
+            tokens.push_back(eos_id);
+            cursor = eos_pos + eos_str.length();
+        }
+        tokens.push_back(eos_id);
+
+        EncodedText result;
+        result.attention_length = static_cast<std::int32_t>(tokens.size());
+        result.input_ids.assign(static_cast<std::size_t>(max_len), pad_id);
+        std::copy(tokens.begin(), tokens.end(), result.input_ids.begin());
+
+        // Match PyTorch hidden_states.argmax(dim=-1): first index of the maximum token ID.
+        const auto max_it = std::max_element(result.input_ids.begin(), result.input_ids.end());
+        result.eos_index =
+            static_cast<std::int32_t>(std::distance(result.input_ids.begin(), max_it));
+        return result;
+    }
 };
 
 ClipBpeTokenizer::ClipBpeTokenizer(std::string_view json_payload)
@@ -308,36 +390,11 @@ std::int32_t ClipBpeTokenizer::vocab_size() const noexcept {
 }
 
 EncodedText ClipBpeTokenizer::encode(std::string_view text) const {
-    validate_utf8_input(text);
-    const auto limit = static_cast<std::size_t>(impl_->max_len - 1);
-    const icu::UnicodeString source = icu::UnicodeString::fromUTF8(text);
-    const icu::UnicodeString eos_str = icu::UnicodeString::fromUTF8(kEosToken);
+    return impl_->encode_with_limit(text, kMaxInputBytes);
+}
 
-    std::vector<std::int32_t> tokens;
-    tokens.reserve(static_cast<std::size_t>(impl_->max_len));
-    tokens.push_back(impl_->bos_id);
-
-    std::int32_t cursor = 0;
-    while (cursor < source.length() && tokens.size() < limit) {
-        const std::int32_t eos_pos = source.indexOf(eos_str, cursor);
-        const std::int32_t stop = eos_pos < 0 ? source.length() : eos_pos;
-        impl_->encode_segment(source.tempSubStringBetween(cursor, stop), tokens);
-        if (eos_pos < 0 || tokens.size() >= limit)
-            break;
-        tokens.push_back(impl_->eos_id);
-        cursor = eos_pos + eos_str.length();
-    }
-    tokens.push_back(impl_->eos_id);
-
-    EncodedText result;
-    result.attention_length = static_cast<std::int32_t>(tokens.size());
-    result.input_ids.assign(static_cast<std::size_t>(impl_->max_len), impl_->pad_id);
-    std::copy(tokens.begin(), tokens.end(), result.input_ids.begin());
-
-    // Match PyTorch hidden_states.argmax(dim=-1): first index of the maximum token ID.
-    const auto max_it = std::max_element(result.input_ids.begin(), result.input_ids.end());
-    result.eos_index = static_cast<std::int32_t>(std::distance(result.input_ids.begin(), max_it));
-    return result;
+EncodedText ClipBpeTokenizer::encode_generated_task(std::string_view text) const {
+    return impl_->encode_with_limit(text, kMaxGeneratedTaskBytes);
 }
 
 } // namespace trtmc::omdet_turbo
