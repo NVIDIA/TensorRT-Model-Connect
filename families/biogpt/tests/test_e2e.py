@@ -105,7 +105,7 @@ def _reference(model_dir, prompts, max_new_tokens):
     return results
 
 
-def _check_native_tokenizer(model_dir, runtime, tmp_path):
+def _check_native_tokenizer(model_dir, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.biogpt.model import tokenizer_spec
 
@@ -131,7 +131,7 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     spec = tokenizer_spec(model_dir)
     encoded.write_text(json.dumps(spec))
     result = subprocess.run(
-        [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
+        [str(native_build / "biogpt_tokenizer"), str(encoded), str(path)],
         check=True,
         text=True,
         capture_output=True,
@@ -158,7 +158,7 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     encoded.write_text(json.dumps(spec))
     path.write_text(json.dumps([[4, 5], [5, 6]]))
     result = subprocess.run(
-        [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
+        [str(native_build / "biogpt_tokenizer"), str(encoded), str(path)],
         check=True, text=True, capture_output=True, timeout=60,
     )
     assert [item["text"] for item in json.loads(result.stdout)] == [
@@ -169,7 +169,7 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     spec["cjk_ranges"] = malformed_ranges
     encoded.write_text(json.dumps(spec))
     result = subprocess.run(
-        [str(runtime / "biogpt_tokenizer"), str(encoded), str(path)],
+        [str(native_build / "biogpt_tokenizer"), str(encoded), str(path)],
         text=True, capture_output=True, timeout=60,
     )
     assert result.returncode == 1 and "CJK range requires two integer endpoints" in result.stderr
@@ -177,6 +177,8 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    prompts = [*case["prompts"], case["prompts"][0]]
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": prompts[0], "prompts": prompts})
     assert case["reference_precision"] == "fp32"
     from families.biogpt.tests.decoder_check import check_cached_decoder
 
@@ -184,14 +186,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "biogpt"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    _check_native_tokenizer(model_dir, runtime, tmp_path)
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    command = ["cmake", "--build", str(native_build), "--target", "biogpt_tokenizer", "biogpt_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    with evidence_stage("tokenizer"):
+        _check_native_tokenizer(model_dir, native_build, tmp_path)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_biogpt.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "biogpt_e2e"
+    consumer = native_build / "biogpt_e2e"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -205,7 +211,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert expected[0]["token_ids"] != expected[1]["token_ids"], (
         "reference must respond to its source"
     )
-    record_evidence("reference", expected)
+    record_evidence("reference", {"text": expected[0]["text"], "requests": expected})
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(
@@ -227,12 +233,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
         record_evidence("commands", {"argv": command})
         actual = json.loads(result.stdout.strip().splitlines()[-1])
-    record_evidence("native", actual)
+    record_evidence("native", {"text": actual[0]["text"] if actual else "", "requests": actual})
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
         for native, reference in zip(actual, expected):
             assert reference["token_ids"] and reference["text"].strip()
-            assert native == reference
+            assert native.keys() == reference.keys()
+            assert native["source_ids"] == reference["source_ids"]
+            assert native["token_ids"] == reference["token_ids"]
+            assert native["text"] == reference["text"]
         assert actual[0] == actual[-1]
     # Also exercise application dispatch through the ordinary native CLI.
     command = [
