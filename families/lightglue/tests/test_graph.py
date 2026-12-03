@@ -36,3 +36,18 @@ def test_numpy_constant_lives_through_serialization():
         _plan(trt, builder, {}, lambda graph: graph.constant(np.array([1, 0, 2]), np.int32))
         == b"plan"
     )
+
+
+def test_dynamic_profile_accepts_tensorrt_void_set_shape():
+    trt = pytest.importorskip("tensorrt")
+    builder = Mock()
+    profile = builder.create_optimization_profile.return_value
+    profile.set_shape.return_value = None
+    builder.create_builder_config.return_value.add_optimization_profile.return_value = 0
+    builder.create_network.return_value = SimpleNamespace(
+        num_inputs=1, get_input=lambda index: SimpleNamespace(name="tokens", shape=(-1, 256))
+    )
+    builder.build_serialized_network.return_value = b"plan"
+
+    assert _plan(trt, builder, {}, lambda graph: None, dynamic=True) == b"plan"
+    profile.set_shape.assert_called_once_with("tokens", (1, 256), (512, 256), (2048, 256))

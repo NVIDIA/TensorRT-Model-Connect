@@ -69,10 +69,7 @@ def _plan(trt, builder, weights, populate, *, dynamic=False):
         for i in range(network.num_inputs):
             tensor = network.get_input(i)
             width = tensor.shape[1]
-            if not profile.set_shape(
-                tensor.name, (1, width), (512, width), (MAX_CANDIDATES, width)
-            ):
-                raise RuntimeError(f"Could not set LightGlue input profile: {tensor.name}")
+            profile.set_shape(tensor.name, (1, width), (512, width), (MAX_CANDIDATES, width))
         if config.add_optimization_profile(profile) < 0:
             raise RuntimeError("Could not add the LightGlue optimization profile")
     plan = builder.build_serialized_network(network, config)
