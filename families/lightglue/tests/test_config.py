@@ -6,6 +6,8 @@ import json
 import pytest
 
 from families.lightglue.config import read_config
+from families.lightglue.model import build
+from tensorrt_model_connect import BuildRequest
 
 
 def write_config(directory, **overrides):
@@ -51,3 +53,16 @@ def test_duplicate_keys_are_rejected(tmp_path):
     (tmp_path / "preprocessor_config.json").write_text('{"do_resize": false, "do_resize": true}')
     with pytest.raises(ValueError, match="Duplicate"):
         read_config(tmp_path)
+
+
+def test_cache_build_rejected_before_reading_checkpoint(tmp_path):
+    request = BuildRequest(
+        tmp_path / "unavailable",
+        tmp_path / "output.bundle",
+        "lightglue",
+        "images_to_keypoint_matches",
+        "fp32",
+        dynamic_kv_cache=True,
+    )
+    with pytest.raises(NotImplementedError, match="lightglue does not support dynamic_kv_cache"):
+        build(request, None)

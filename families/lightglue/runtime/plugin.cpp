@@ -314,10 +314,10 @@ float probability(const nlohmann::json& config, const char* key) {
 }
 
 ITask* load(const FamilyContext& context) {
-    if (context.kv_cache_size_bytes != 0 ||
-        context.reader.info().task != internal::IImagesToKeypointMatches::kTask)
-        throw std::invalid_argument(
-            "LightGlue requires the keypoint matching Task without a cache");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("lightglue does not support --kv-cache-size");
+    if (context.reader.info().task != internal::IImagesToKeypointMatches::kTask)
+        throw std::invalid_argument("LightGlue requires the keypoint matching Task");
     const auto raw = section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(raw.begin(), raw.end());
     const auto& height = config.at("height");
