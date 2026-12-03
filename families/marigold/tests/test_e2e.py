@@ -90,8 +90,7 @@ def _reference(checkpoint, path, latents, steps):
         checkpoint, local_files_only=True, use_safetensors=True, torch_dtype=torch.float32
     )
     pipeline.set_progress_bar_config(disable=True)
-    # Keep the independent reference on CPU so the premerge's shared GPU slot
-    # is charged only for TensorRT build and execution.
+    # Run the independent reference on CPU to reduce GPU memory usage.
     with Image.open(path) as image:
         prediction = pipeline(
             image=image, latents=torch.from_numpy(latents), num_inference_steps=steps,
