@@ -27,6 +27,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph
+from . import quantization as fp8
 from .checkpoint import Checkpoint
 
 
@@ -173,10 +174,17 @@ def _fold(checkpoint: Checkpoint, prefix: str, dtype: np.dtype) -> tuple[np.ndar
 class _Weights:
     """Folded convolutions and plain tensors, addressed by checkpoint prefix."""
 
-    def __init__(self, checkpoint: Checkpoint, dtype: np.dtype) -> None:
+    def __init__(
+        self,
+        checkpoint: Checkpoint,
+        dtype: np.dtype,
+        quant: fp8.ConvQuantContext | None = None,
+    ) -> None:
         self._checkpoint = checkpoint
         self._dtype = dtype
         self._folded: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # FP8 context of a quantized build; None builds every convolution unquantized.
+        self.quant = quant
 
     def has(self, prefix: str) -> bool:
         return f"{prefix}.conv.weight" in self._checkpoint.names
@@ -193,15 +201,31 @@ class _Weights:
         return name in self._checkpoint.names
 
 
+def _convolve(
+    network, tensor, weights: _Weights, name: str, weight, bias, dtype,
+    *, stride: int = 1, padding: int = 0, groups: int = 1,
+):
+    """One convolution, named by its checkpoint prefix; FP8 when the build is quantized."""
+    if weights.quant is not None:
+        return weights.quant.convolution(
+            network, tensor, weight, bias, name,
+            stride=stride, padding=padding, groups=groups, dtype=dtype,
+        )
+    return graph.convolution(
+        network, tensor, weight, bias,
+        stride=stride, padding=padding, groups=groups, dtype=dtype,
+    )
+
+
 def _conv(network, tensor, weights: _Weights, prefix: str, dtype, *, stride: int = 1):
     weight, bias = weights.conv(prefix)
     kernel = int(weight.shape[2])
     groups = 1
     if int(weight.shape[1]) == 1 and int(weight.shape[0]) == int(tensor.shape[1]):
         groups = int(weight.shape[0])
-    tensor = graph.convolution(
-        network, tensor, weight, bias,
-        stride=stride, padding=kernel // 2, groups=groups, dtype=dtype,
+    tensor = _convolve(
+        network, tensor, weights, prefix, weight, bias, dtype,
+        stride=stride, padding=kernel // 2, groups=groups,
     )
     return graph.silu(network, tensor)
 
@@ -232,9 +256,9 @@ def _repvggdw(network, tensor, weights: _Weights, prefix: str, dtype):
         np.array(narrow, dtype=np.float32)
     )
     bias = np.array(wide_bias, dtype=np.float32) + np.array(narrow_bias, dtype=np.float32)
-    tensor = graph.convolution(
-        network, tensor, merged.astype(dtype), bias.astype(dtype),
-        padding=span // 2, groups=int(merged.shape[0]), dtype=dtype,
+    tensor = _convolve(
+        network, tensor, weights, prefix, merged.astype(dtype), bias.astype(dtype), dtype,
+        padding=span // 2, groups=int(merged.shape[0]),
     )
     return graph.silu(network, tensor)
 
@@ -291,9 +315,9 @@ def _scdown(network, tensor, weights: _Weights, prefix: str, dtype):
     """A pointwise convolution, then a strided depthwise one that halves size."""
     tensor = _conv(network, tensor, weights, f"{prefix}.cv1", dtype, stride=1)
     weight, bias = weights.conv(f"{prefix}.cv2")
-    tensor = graph.convolution(
-        network, tensor, weight, bias,
-        stride=2, padding=int(weight.shape[2]) // 2, groups=int(weight.shape[0]), dtype=dtype,
+    tensor = _convolve(
+        network, tensor, weights, f"{prefix}.cv2", weight, bias, dtype,
+        stride=2, padding=int(weight.shape[2]) // 2, groups=int(weight.shape[0]),
     )
     return tensor
 
@@ -318,7 +342,7 @@ def _attention(network, tensor, weights: _Weights, prefix: str, dtype, *, heads:
     key_dim = head_dim // 2
 
     qkv, qkv_bias = weights.conv(f"{prefix}.qkv")
-    fused = graph.convolution(network, tensor, qkv, qkv_bias, dtype=dtype)
+    fused = _convolve(network, tensor, weights, f"{prefix}.qkv", qkv, qkv_bias, dtype)
     fused = graph.reshape(network, fused, (1, heads, key_dim * 2 + head_dim, tokens))
     query = graph.slice_axis(network, fused, axis=2, start=0, count=key_dim)
     key = graph.slice_axis(network, fused, axis=2, start=key_dim, count=key_dim)
@@ -332,13 +356,15 @@ def _attention(network, tensor, weights: _Weights, prefix: str, dtype, *, heads:
 
     spatial = graph.reshape(network, value, (1, channels, height, width))
     position, position_bias = weights.conv(f"{prefix}.pe")
-    spatial = graph.convolution(
-        network, spatial, position, position_bias,
-        padding=int(position.shape[2]) // 2, groups=channels, dtype=dtype,
+    spatial = _convolve(
+        network, spatial, weights, f"{prefix}.pe", position, position_bias, dtype,
+        padding=int(position.shape[2]) // 2, groups=channels,
     )
     merged = graph.add(network, context, spatial)
     projection, projection_bias = weights.conv(f"{prefix}.proj")
-    return graph.convolution(network, merged, projection, projection_bias, dtype=dtype)
+    return _convolve(
+        network, merged, weights, f"{prefix}.proj", projection, projection_bias, dtype
+    )
 
 
 def _psa(network, tensor, weights: _Weights, prefix: str, dtype, *, heads: int):
@@ -352,7 +378,7 @@ def _psa(network, tensor, weights: _Weights, prefix: str, dtype, *, heads: int):
     )
     feed = _conv(network, attended, weights, f"{prefix}.ffn.0", dtype, stride=1)
     weight, bias = weights.conv(f"{prefix}.ffn.1")
-    feed = graph.convolution(network, feed, weight, bias, dtype=dtype)
+    feed = _convolve(network, feed, weights, f"{prefix}.ffn.1", weight, bias, dtype)
     attended = graph.add(network, attended, feed)
     merged = graph.concatenate(network, [passthrough, attended])
     return _conv(network, merged, weights, f"{prefix}.cv2", dtype, stride=1)
@@ -407,8 +433,9 @@ def _head_branch(network, tensor, weights: _Weights, prefix: str, dtype, *, dept
         for inner in range(2):
             tensor = _conv(network, tensor, weights, f"{prefix}.{step}.{inner}", dtype)
     final = weights.raw(f"{prefix}.{depth}.weight")
-    return graph.convolution(
-        network, tensor, final, weights.raw(f"{prefix}.{depth}.bias"), dtype=dtype
+    return _convolve(
+        network, tensor, weights, f"{prefix}.{depth}", final,
+        weights.raw(f"{prefix}.{depth}.bias"), dtype,
     )
 
 
@@ -519,6 +546,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quant: fp8.ConvQuantContext | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -528,7 +556,7 @@ def _build_engine(
         raise ValueError(f"unsupported YOLOv10 precision: {precision}")
     config = _preprocess_config(raw)
     _layout(checkpoint)
-    weights = _Weights(checkpoint, numpy_dtype)
+    weights = _Weights(checkpoint, numpy_dtype, quant)
 
     reg_max = int(
         checkpoint.tensor(f"model.model.{_HEAD_INDEX}.dfl.conv.weight").reshape(-1).shape[0]
@@ -552,7 +580,8 @@ def _build_engine(
             "[trtmc build] yolov10: "
             f"image={height}x{width}, classes={config['num_classes']}, "
             f"reg_max={reg_max}, psa_heads={heads}, "
-            f"max_detections={config['max_detections']}, precision={precision}",
+            f"max_detections={config['max_detections']}, precision={precision}, "
+            f"quantization={'fp8' if quant is not None else 'none'}",
             file=sys.stderr,
         )
 
@@ -565,6 +594,8 @@ def _build_engine(
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant is not None:
+        fp8.configure_build(builder_config)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -597,6 +628,13 @@ def _build_engine(
     classes.name = "classes"
     network.mark_output(classes)
 
+    if quant is not None:
+        quant.check_complete()
+        if verbose:
+            print(
+                f"[trtmc build] yolov10: {len(quant.quantized)} convolutions in FP8",
+                file=sys.stderr,
+            )
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
         raise RuntimeError("TensorRT YOLOv10 engine build failed")
@@ -630,8 +668,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("yolov10 does not support context parallelism")
     if request.task != "image_to_boxes":
         raise ValueError("yolov10 supports only task=image_to_boxes")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("yolov10 does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization is not None and quantization not in fp8.SUPPORTED:
+        raise NotImplementedError(
+            f"yolov10 supports quantization {list(fp8.SUPPORTED)} or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("yolov10 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -639,11 +680,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    precision = str(request.precision).lower()
+    quant = None
+    if quantization is not None:
+        quant = fp8.quant_context(model_dir, raw, checkpoint, quantization, precision=precision)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
-        str(request.precision).lower(),
+        checkpoint,
+        precision,
         bool(request.verbose),
+        quant,
     )
     writer.set_header(family="yolov10", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
