@@ -183,6 +183,18 @@ RuntimeConfig parse_runtime_config(const std::vector<char>& data) {
         config.head_dim > 512 || config.head_dim % 2 != 0 || config.vocab_size > 1'000'000 ||
         !std::isfinite(config.rope_theta) || config.rope_theta < std::numeric_limits<float>::min())
         throw std::runtime_error("qianfan_ocr runtime.json text contract is invalid");
+    const auto half = config.head_dim / 2;
+    for (int j = 0; j < half; ++j) {
+        const auto exponent = static_cast<float>(j) / static_cast<float>(half);
+        const auto frequency = 1.0F / std::pow(config.rope_theta, exponent);
+        if (!std::isfinite(static_cast<float>(config.max_sequence_length - 1) * frequency))
+            throw std::runtime_error(
+                "qianfan_ocr runtime.json rope_theta overflows position angles");
+    }
+    const auto row_bytes = static_cast<std::size_t>(config.num_key_value_heads) * config.head_dim *
+                           dtype_size(config.cache_dtype);
+    if (row_bytes % 256 != 0)
+        throw std::runtime_error("qianfan_ocr decode requires a 256-byte aligned KV row");
 
     const auto& image = json.at("image");
     auto& ic = config.image;
@@ -198,6 +210,9 @@ RuntimeConfig parse_runtime_config(const std::vector<char>& data) {
     const int side = ic.image_size / ic.patch_size / 2;
     if (ic.tokens_per_tile != side * side)
         throw std::runtime_error("qianfan_ocr runtime.json image token count is invalid");
+    const auto min_tiles = ic.min_tiles + (ic.min_tiles > 1);
+    if (config.max_sequence_length < min_tiles * ic.tokens_per_tile + 2)
+        throw std::runtime_error("qianfan_ocr runtime.json context cannot fit the smallest image");
 
     const auto channels = [&](const char* key, std::array<float, 3>& output, bool positive_only) {
         const auto& values = image.at(key);
@@ -233,8 +248,10 @@ RuntimeConfig parse_runtime_config(const std::vector<char>& data) {
     const auto& eos = json.at("eos_token_ids");
     if (!eos.is_array() || eos.empty())
         throw std::runtime_error("qianfan_ocr runtime.json lacks stop tokens");
-    for (const auto& value : eos)
-        config.eos_token_ids.insert(token_id(value));
+    for (const auto& value : eos) {
+        if (!config.eos_token_ids.insert(token_id(value)).second)
+            throw std::runtime_error("qianfan_ocr runtime.json has a duplicate stop token");
+    }
     if (config.eos_token_ids.count(config.image_token_id))
         throw std::runtime_error("qianfan_ocr runtime.json uses the image token as a stop token");
     return config;
@@ -251,6 +268,10 @@ QianfanOcrModel::QianfanOcrModel(const BundleReader& reader, IBackend& backend) 
     if (tokenizer_->added_token_id("<IMG_CONTEXT>") != config_.image_token_id ||
         tokenizer_->vocab_size() > config_.vocab_size)
         throw std::runtime_error("qianfan_ocr tokenizer.json disagrees with runtime.json");
+    for (const auto id : config_.eos_token_ids) {
+        if (id >= tokenizer_->vocab_size())
+            throw std::runtime_error("qianfan_ocr stop token is outside the tokenizer vocabulary");
+    }
     embedding_ = require_section(reader, "token_embedding.bf16");
     if (embedding_.size() != static_cast<std::size_t>(config_.vocab_size) * config_.hidden_size * 2)
         throw std::runtime_error("qianfan_ocr token embedding has the wrong size");

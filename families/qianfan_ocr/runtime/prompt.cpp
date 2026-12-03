@@ -24,20 +24,30 @@ RenderedPrompt render_prompt(const internal::ImagesTextToTextRequest& request,
     if (!request.tools.empty() || request.messages.empty() ||
         request.messages[request.messages.size() - 1].role != MessageRole::User)
         throw std::invalid_argument("qianfan_ocr requires a final user message and no tools");
+    if (request.messages.size() > context)
+        throw std::invalid_argument("qianfan_ocr message framing exceeds the context budget");
+    const auto byte_budget = 1024 * context;
+    const auto append = [byte_budget](std::string& target, std::string_view value,
+                                      std::size_t reserved = 0) {
+        if (reserved > byte_budget || target.size() > byte_budget - reserved ||
+            value.size() > byte_budget - reserved - target.size())
+            throw std::invalid_argument("qianfan_ocr prompt exceeds the context budget");
+        target += value;
+    };
     RenderedPrompt prompt;
     if (request.messages[0].role != MessageRole::System)
-        prompt.text = kDefaultSystem;
+        append(prompt.text, kDefaultSystem);
     std::size_t image_tokens = 0;
     for (const auto& message : request.messages) {
         switch (message.role) {
         case MessageRole::System:
-            prompt.text += "<|im_start|>system\n";
+            append(prompt.text, "<|im_start|>system\n");
             break;
         case MessageRole::User:
-            prompt.text += "<|im_start|>user\n";
+            append(prompt.text, "<|im_start|>user\n");
             break;
         case MessageRole::Assistant:
-            prompt.text += "<|im_start|>assistant\n";
+            append(prompt.text, "<|im_start|>assistant\n");
             break;
         default:
             throw std::invalid_argument("qianfan_ocr accepts system, user and assistant roles");
@@ -49,10 +59,7 @@ RenderedPrompt render_prompt(const internal::ImagesTextToTextRequest& request,
                     text->text.find("<image>") != std::string_view::npos)
                     throw std::invalid_argument(
                         "qianfan_ocr image markup must come from image parts");
-                if (text->text.size() > 1024 * context ||
-                    content.size() + prompt.text.size() + text->text.size() > 1024 * context)
-                    throw std::invalid_argument("qianfan_ocr prompt exceeds the context budget");
-                content += text->text;
+                append(content, text->text, prompt.text.size());
                 continue;
             }
             const auto* image = std::get_if<internal::ImageView>(&part);
@@ -66,10 +73,10 @@ RenderedPrompt render_prompt(const internal::ImagesTextToTextRequest& request,
             image_tokens += count;
             if (image_tokens > context)
                 throw std::invalid_argument("qianfan_ocr image tiles exceed the context budget");
-            content += "<img>";
+            append(content, "<img>", prompt.text.size());
             for (std::size_t i = 0; i < count; ++i)
-                content += kImageToken;
-            content += "</img>\n";
+                append(content, kImageToken, prompt.text.size());
+            append(content, "</img>\n", prompt.text.size());
             prompt.images.push_back({*image, grid});
         }
         if (message.role == MessageRole::Assistant) {
@@ -80,12 +87,12 @@ RenderedPrompt render_prompt(const internal::ImagesTextToTextRequest& request,
             if (end != std::string::npos)
                 content.erase(0, first);
         }
-        prompt.text += content;
-        prompt.text += "<|im_end|>\n";
+        append(prompt.text, content);
+        append(prompt.text, "<|im_end|>\n");
     }
     if (prompt.images.empty())
         throw std::invalid_argument("qianfan_ocr requires at least one image");
-    prompt.text += "<|im_start|>assistant\n";
+    append(prompt.text, "<|im_start|>assistant\n");
     return prompt;
 }
 

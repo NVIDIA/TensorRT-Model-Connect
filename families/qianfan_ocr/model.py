@@ -64,12 +64,24 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     directory = Path(request.model_dir)
     config = load_config(directory)
-    validate_tokenizer(directory / "tokenizer.json", config)
+    row_bytes = config.text.num_key_value_heads * config.text.head_dim * (2 if request.precision == "bf16" else 4)
+    if row_bytes % 256:
+        raise ValueError("qianfan_ocr decode requires a 256-byte aligned KV row")
+    tokenizer_bytes, tokenizer = validate_tokenizer(directory / "tokenizer.json", config)
     max_rows = request.max_sequence_length
     if max_rows is None:
         max_rows = min(_DEFAULT_CONTEXT, config.text.max_position_embeddings)
     if not 2 <= max_rows <= config.text.max_position_embeddings:
         raise ValueError("max_sequence_length must be in the checkpoint's context range")
+    tile_count = config.image.min_tiles + (config.image.min_tiles > 1)
+    # An explicit empty system turn replaces the default system text.
+    minimum_prompt = (
+        "<|im_start|>system\n<|im_end|>\n"
+        "<|im_start|>user\n<img>" + "<IMG_CONTEXT>" * (tile_count * config.vision.image_tokens)
+        + "</img>\n<|im_end|>\n<|im_start|>assistant\n"
+    )
+    if max_rows < len(tokenizer.encode(minimum_prompt, add_special_tokens=False).ids):
+        raise ValueError("max_sequence_length cannot fit the smallest image prompt")
 
     from .decoder_engine import build_decoder_engines
     from .vision_engine import build_vision_engine
@@ -90,4 +102,4 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
             import torch
 
             section.write(memoryview(table.contiguous().view(torch.uint8).numpy()))
-    writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer_bytes)

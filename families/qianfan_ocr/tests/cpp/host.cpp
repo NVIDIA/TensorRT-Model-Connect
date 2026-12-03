@@ -41,6 +41,16 @@ int main(int argc, char** argv) {
             check(tile_grid(1800, 1800, config).tiles() == 10,
                   "large square should use nine cells");
             check(greedy_token({1.0F, 2.0F, 900.0F}, 2) == 1, "padding rows must not be generated");
+            const ImagesTextPart image_only[]{ImageView{nullptr, 0, 1, 1, 3, ImageFormat::UInt8}};
+            std::vector<ImagesTextMessage> messages(1000, {MessageRole::Assistant, {}});
+            messages.back() = {MessageRole::User, {image_only, 1}};
+            bool rejected = false;
+            try {
+                render_prompt({{messages.data(), messages.size()}, {}}, config, 256);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            check(rejected, "empty message framing must count against the prompt budget");
             std::vector<float> cos, sin;
             text_rotary(3, 2, 8, 10000, cos, sin);
             check(cos.size() == 8 && sin.size() == 8 && cos[0] < -0.98F && sin[4] < -0.75F,

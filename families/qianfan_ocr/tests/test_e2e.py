@@ -58,6 +58,31 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
+def _check_rejects_padded_eos(binary, runtime_root, model_dir, image_path, directory):
+    from tensorrt_model_connect.bundle_writer import BundleWriter
+
+    from families.qianfan_ocr.checkpoint import load_config, validate_tokenizer
+    from families.qianfan_ocr.model import _runtime_contract
+
+    config = load_config(model_dir)
+    payload, tokenizer = validate_tokenizer(model_dir / "tokenizer.json", config)
+    padded_id = tokenizer.get_vocab_size()
+    assert padded_id < config.text.vocab_size
+    contract = _runtime_contract(config, MANIFEST["precision"], MANIFEST["max_sequence_length"])
+    contract["eos_token_ids"] = [padded_id]
+    invalid = directory / "padded-eos.bundle"
+    writer = BundleWriter(invalid)
+    writer.set_header(family=FAMILY, task=MANIFEST["task"], backend="trt")
+    writer.add_json("runtime.json", contract)
+    writer.add_bytes("tokenizer.json", payload)
+    writer.finish()
+    result = subprocess.run([str(binary), "run", str(invalid), "--runtime-root", str(runtime_root),
+                             "--image", str(image_path), "--prompt", "Read the text."],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "stop token is outside the tokenizer vocabulary" in result.stderr
+
+
 @pytest.fixture(scope="session")
 def model_dir() -> Path:
     from huggingface_hub import snapshot_download
@@ -206,6 +231,7 @@ def test_e2e(case_name: str, model_dir: Path, bundle: Path, tmp_path: Path, fp32
         _compare_tokenizer(probe, model_dir, tmp_path)
 
     with evidence_stage("native"):
+        _check_rejects_padded_eos(binary, runtime_root, model_dir, image_path, tmp_path)
         native = _run_json([str(binary), "run", str(bundle), "--runtime-root", str(runtime_root),
                             "--image", str(image_path), "--prompt", case["prompt"],
                             "--max-new-tokens", str(case["max_new_tokens"])])

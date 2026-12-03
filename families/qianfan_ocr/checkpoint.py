@@ -10,6 +10,12 @@ import math
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
 
 IMAGE_TOKENS = ("<img>", "<IMG_CONTEXT>", "</img>")
 _F32_MAX = 3.4028234663852886e38
@@ -93,8 +99,9 @@ def _bounded(data: dict, key: str, maximum: int) -> int:
 def _channels(data: dict, key: str) -> tuple[float, ...]:
     values = data.get(key)
     _require(isinstance(values, list) and len(values) == 3 and all(_finite(x) for x in values), key)
-    _require(all(abs(x) < _F32_MAX / 255 for x in values), key)
-    _require(key != "image_std" or all(x >= _F32_MIN_NORMAL for x in values), key)
+    rounded = np.asarray(values, dtype=np.float32)
+    _require(bool(np.all(np.abs(rounded) < np.float32(_F32_MAX) / np.float32(255))), key)
+    _require(key != "image_std" or bool(np.all(rounded >= np.float32(_F32_MIN_NORMAL))), key)
     return tuple(values)
 
 
@@ -103,7 +110,11 @@ def parse_config(model: dict, image: dict, processor: dict, generation: dict) ->
     _require(model.get("architectures") == ["QianfanOCRForConditionalGeneration"], "architectures")
     _require(model.get("downsample_ratio") == 0.5, "downsample_ratio")
     _require(model.get("ps_version", "v2") == "v2", "ps_version")
-    _require(model.get("select_layer", -1) == -1, "select_layer")
+    for key in ("select_layer", "vision_feature_layer"):
+        layer = model.get(key, -1)
+        _require(type(layer) is int and layer == -1, key)
+    _require(model.get("vision_feature_select_strategy", "default") == "default",
+             "vision_feature_select_strategy")
     _require(model.get("tie_word_embeddings", False) is False, "tie_word_embeddings")
 
     t, v = model.get("text_config"), model.get("vision_config")
@@ -122,6 +133,12 @@ def parse_config(model: dict, image: dict, processor: dict, generation: dict) ->
     )
     _require(text.num_attention_heads % text.num_key_value_heads == 0, "num_key_value_heads")
     _require(text.head_dim % 2 == 0, "head_dim")
+    half = text.head_dim // 2
+    exponents = np.arange(half, dtype=np.float32) / np.float32(half)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        frequencies = np.float32(1) / np.power(np.float32(text.rope_theta), exponents)
+        angles = np.float32(text.max_position_embeddings - 1) * frequencies
+    _require(bool(np.all(np.isfinite(angles))), "rope_theta position angles")
 
     _require(v.get("model_type") == "qianfan_ocr_vision", "vision_config.model_type")
     _require(v.get("norm_type", "layer_norm") == "layer_norm", "norm_type")
@@ -129,11 +146,13 @@ def parse_config(model: dict, image: dict, processor: dict, generation: dict) ->
              "vision or projector activation")
     _require(v.get("num_channels", 3) == 3, "num_channels")
     _require(v.get("qkv_bias", True) is True, "qkv_bias")
+    _require(v.get("attention_bias", True) is True, "vision attention_bias")
+    _require(v.get("use_qk_norm", False) is False, "use_qk_norm")
     _require(v.get("use_mean_pooling", True) is True, "use_mean_pooling")
     _require(v.get("use_absolute_position_embeddings", True) is True, "use_absolute_position_embeddings")
     vision = VisionConfig(
         _bounded(v, "image_size", 1024), _integer(v, "patch_size"), _integer(v, "hidden_size"),
-        _integer(v, "intermediate_size"), _integer(v, "num_attention_heads"), _integer(v, "num_hidden_layers"),
+        _integer(v, "intermediate_size"), _integer(v, "num_attention_heads"), _bounded(v, "num_hidden_layers", 128),
         _positive(v, "layer_norm_eps"),
     )
     _require(vision.image_size % (2 * vision.patch_size) == 0, "image_size")
@@ -147,9 +166,12 @@ def parse_config(model: dict, image: dict, processor: dict, generation: dict) ->
     _require(min_tiles <= max_tiles <= 12, "image tile limits")
     image_config = ImageConfig(min_tiles, max_tiles, _channels(image, "image_mean"),
                                _channels(image, "image_std"))
-    _require(all(max(abs(mean), abs(1.0 - mean)) / std < _F32_MAX
-                 for mean, std in zip(image_config.mean, image_config.std, strict=True)),
-             "image normalization range")
+    pixel_max = np.float32(255)
+    shift = pixel_max * np.asarray(image_config.mean, dtype=np.float32)
+    scale = pixel_max * np.asarray(image_config.std, dtype=np.float32)
+    with np.errstate(over="ignore", invalid="ignore"):
+        endpoints = np.stack((-shift, pixel_max - shift)) / scale
+    _require(bool(np.all(np.isfinite(endpoints))), "image normalization range")
     _require(_integer(processor, "image_seq_length") == vision.image_tokens, "image_seq_length")
     for key, token in zip(("start_image_token", "context_image_token", "end_image_token"), IMAGE_TOKENS, strict=True):
         _require(processor.get(key) == token, key)
@@ -161,32 +183,35 @@ def parse_config(model: dict, image: dict, processor: dict, generation: dict) ->
     _require(isinstance(eos, list) and bool(eos) and all(
         type(token) is int and 0 <= token < text.vocab_size for token in eos
     ), "eos_token_id")
+    _require(len(eos) == len(set(eos)), "duplicate eos_token_id")
     _require(image_token < text.vocab_size and image_token not in eos, "image_token_id")
     return QianfanOcrConfig(text, vision, image_config, image_token, tuple(eos))
 
 
-def _read_json(path: Path) -> dict:
+def _parse_json(serialized: str, name: str) -> dict:
     def unique(pairs):
         data = {}
         for key, value in pairs:
             if key in data:
-                raise ValueError(f"qianfan_ocr {path.name} has duplicate key {key!r}")
+                raise ValueError(f"qianfan_ocr {name} has duplicate key {key!r}")
             data[key] = value
         return data
 
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
-    _require(isinstance(data, dict), path.name)
+    data = json.loads(serialized, object_pairs_hook=unique)
+    _require(isinstance(data, dict), name)
     return data
 
 
 def load_config(model_dir: Path) -> QianfanOcrConfig:
-    return parse_config(*(_read_json(model_dir / name) for name in (
+    return parse_config(*(_parse_json((model_dir / name).read_text(encoding="utf-8"), name) for name in (
         "config.json", "preprocessor_config.json", "processor_config.json", "generation_config.json",
     )))
 
 
-def validate_tokenizer(path: Path, config: QianfanOcrConfig) -> None:
-    data = _read_json(path)
+def validate_tokenizer(path: Path, config: QianfanOcrConfig) -> tuple[bytes, Tokenizer]:
+    payload = path.read_bytes()
+    serialized = payload.decode("utf-8")
+    data = _parse_json(serialized, path.name)
     model = data.get("model")
     _require(isinstance(model, dict), "tokenizer model")
     vocab = model.get("vocab")
@@ -238,13 +263,29 @@ def validate_tokenizer(path: Path, config: QianfanOcrConfig) -> None:
              and all(model.get(key, False) is False for key in ("byte_fallback", "ignore_merges", "fuse_unk"))
              and all(model.get(key) in ("", None) for key in ("continuing_subword_prefix", "end_of_word_suffix")),
              "tokenizer BPE model")
+    merges = model.get("merges")
+    _require(isinstance(merges, list), "tokenizer BPE merge list")
+    pairs = bool(merges) and isinstance(merges[0], list)
+    seen = set()
+    for merge in merges:
+        if isinstance(merge, str) and merge.startswith("#version "):
+            continue
+        _require(isinstance(merge, list if pairs else str), "tokenizer BPE merge representation")
+        parts = merge if pairs else merge.split(" ")
+        _require(len(parts) == 2 and all(isinstance(part, str) and part in vocab for part in parts),
+                 "tokenizer BPE merge pair")
+        pair = tuple(parts)
+        _require(pair not in seen, "duplicate BPE merge")
+        _require("".join(pair) in vocab, "tokenizer BPE merge result")
+        seen.add(pair)
 
     from tokenizers import Tokenizer
 
     try:
-        Tokenizer.from_file(str(path))
+        tokenizer = Tokenizer.from_str(serialized)
     except Exception as error:
         raise ValueError("qianfan_ocr tokenizer vocabulary or merges cannot be loaded") from error
+    return payload, tokenizer
 
 
 def weight_shapes(config: QianfanOcrConfig) -> dict[str, tuple[int, ...]]:
