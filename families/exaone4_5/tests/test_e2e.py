@@ -226,7 +226,27 @@ def test_e2e(case_name, request, tmp_path):
     token_mismatches = abs(len(native_ids) - len(reference_ids)) + sum(
         a != b for a, b in zip(native_ids, reference_ids, strict=False)
     )
-    text_mismatch = int(normalized_native != normalized_reference)
+    checks = (
+        ("token_mismatches", "Greedy token mismatches", "independent_reference", token_mismatches),
+        (
+            "text_mismatch",
+            "Normalized OCR text mismatch",
+            "independent_reference",
+            int(normalized_native != normalized_reference),
+        ),
+        (
+            "native_visible_text",
+            "Native output matches text in the image",
+            "contract",
+            int(normalized_native != expected),
+        ),
+        (
+            "reference_visible_text",
+            "Reference output matches text in the image",
+            "contract",
+            int(normalized_reference != expected),
+        ),
+    )
     record_evidence(
         "reference_comparison",
         {
@@ -239,16 +259,13 @@ def test_e2e(case_name, request, tmp_path):
                 {
                     "name": name,
                     "label": label,
-                    "scope": "independent_reference",
+                    "scope": scope,
                     "actual": count,
                     "operator": "==",
                     "expected": 0,
                     "passed": count == 0,
                 }
-                for name, label, count in (
-                    ("token_mismatches", "Greedy token mismatches", token_mismatches),
-                    ("text_mismatch", "Normalized OCR text mismatch", text_mismatch),
-                )
+                for name, label, scope, count in checks
             ],
         },
     )
