@@ -253,6 +253,10 @@ def test_lightglue_e2e(request, case_name, tmp_path):
     assert np.isfinite(reference).all()
     checks = _comparison(native, reference, offset)
     paths = {}
+    views = [
+        {"title": "Input / First image", "image": files[0]},
+        {"title": "Input / Second image", "image": files[1]},
+    ]
     for role, rows, counts in (
         ("native", native, native_counts),
         ("reference", reference, reference_counts),
@@ -262,7 +266,9 @@ def test_lightglue_e2e(request, case_name, tmp_path):
         path = tmp_path / f"{role}.npz"
         np.savez_compressed(path, matches=rows, keypoint_counts=counts)
         record_evidence(role, {"image": overlay, "match_count": len(rows), "values": path})
+        views.append({"title": f"Sample 1 / {role.title()}", "image": overlay})
         paths[role] = path
+    record_evidence("views", views)
     record_evidence(
         "reference_comparison",
         {
