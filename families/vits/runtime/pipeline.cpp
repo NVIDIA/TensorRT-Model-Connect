@@ -118,6 +118,8 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
         throw std::invalid_argument("vits seed must be nonnegative");
     if (request.language && *request.language != "eng" && *request.language != "en")
         throw std::invalid_argument("vits selected checkpoint supports English speech");
+    if (request.text.size() > 64 * 1024)
+        throw std::invalid_argument("vits text exceeds the 64 KiB preprocessing limit");
     auto ids = tokenizer_.encode(request.text);
     if (ids.empty())
         throw std::invalid_argument("vits requires nonempty normalized text");
