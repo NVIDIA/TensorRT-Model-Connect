@@ -24,7 +24,6 @@ struct Config {
 
 class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
-    using ITextGeneration::generate;
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
