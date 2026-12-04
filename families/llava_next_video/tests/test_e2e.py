@@ -77,7 +77,7 @@ def chat_text(processor, prompt):
     )
 
 
-def check_inputs(root, runtime, tmp_path, processor, videos):
+def check_inputs(root, native_build, tmp_path, processor, videos):
     from families.llava_next_video.model import tokenizer_model
 
     prompts = [
@@ -97,7 +97,7 @@ def check_inputs(root, runtime, tmp_path, processor, videos):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(dict(prompts=prompts, decode=decoded), ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "llava_next_video_tokenizer"), str(model), str(inputs)],
+        [str(native_build / "llava_next_video_tokenizer"), str(model), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -126,7 +126,7 @@ def check_inputs(root, runtime, tmp_path, processor, videos):
             )
             subprocess.run(
                 [
-                    str(runtime / "llava_next_video_preprocess"),
+                    str(native_build / "llava_next_video_preprocess"),
                     str(source),
                     format_name,
                     str(destination),
@@ -187,11 +187,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "llava_next_video_e2e", "llava_next_video_preprocess", "llava_next_video_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "llava_next_video"
     assert (runtime / "libtrtmc_model_llava_next_video.so").is_file()
     processor = LlavaNextVideoProcessor.from_pretrained(root, trust_remote_code=False)
     videos = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, videos)
+    check_inputs(root, native_build, tmp_path, processor, videos)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -235,7 +240,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "llava_next_video_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "llava_next_video_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -247,7 +252,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         paths.extend(["--frame", str(path)])
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "describe-video",
             str(bundle),
             "--runtime-root",
