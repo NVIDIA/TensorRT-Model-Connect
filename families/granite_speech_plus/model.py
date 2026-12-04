@@ -178,8 +178,8 @@ def rotary_parameters(config):
     def correction(beta):
         return dim * math.log(original / (beta * 2 * math.pi)) / (2 * math.log(base))
 
-    low = correction(r.get("beta_fast", 32))
-    high = correction(r.get("beta_slow", 1))
+    low = correction(r.get("beta_fast") or 32)
+    high = correction(r.get("beta_slow") or 1)
     if r.get("truncate", True):
         low, high = math.floor(low), math.ceil(high)
     low, high = max(0, low), min(dim - 1, high)
