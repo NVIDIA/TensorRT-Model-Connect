@@ -110,12 +110,16 @@ def test_stable_softplus_large_positive_a():
     import tensorrt as trt
 
     from families.qwen4_moe.delta_attention import compute_deltanet_decay
+    from families.qwen4_moe.ple import combine_ple_residual
     from families.qwen4_moe.trt_ops import TrtGraph
+    from families.qwen4_moe.vision import apply_vision_gelu
 
-    # Drive the production compute_deltanet_decay helper with both large positive a (+100, where
-    # naive log(1+exp(a)) overflows to inf) and extreme A_log=+100 paired with a=-100 (softplus=0,
-    # where unclamped exp(A_log)=inf would produce 0 * -inf = NaN).
-    a_log_extreme = np.array([100.0, 0.0, 0.0, 2.0], dtype=np.float32)
+    # Drive the production compute_deltanet_decay helper with:
+    # - head 0: extreme A_log=+100 paired with a=-100 (unclamped exp(A_log)=inf -> 0*-inf=NaN)
+    # - head 1: large positive a=+100 with A_log=-5 (stable decay ~0.51; naive softplus overflows to inf -> decay=0)
+    # - head 2: a=0, A_log=0 -> decay=0.5
+    # - head 3: a=2.5, A_log=2.0 -> reference FP64 formula
+    a_log_extreme = np.array([100.0, -5.0, 0.0, 2.0], dtype=np.float32)
 
     def _build_decay(network):
         g = TrtGraph(network)
@@ -126,27 +130,24 @@ def test_stable_softplus_large_positive_a():
     decay_out = _run_trt_network(_build_decay, {"a": a_in})["decay"]
     assert np.isfinite(decay_out).all()
     assert decay_out[0, 0] == pytest.approx(1.0, abs=1e-6)
-    assert decay_out[0, 1] == pytest.approx(0.0, abs=1e-6)
+    expected_h1 = float(np.exp(-np.exp(-5.0) * 100.0))
+    assert decay_out[0, 1] == pytest.approx(expected_h1, abs=1e-4)
     assert decay_out[0, 2] == pytest.approx(0.5, abs=1e-5)
     assert decay_out[0, 3] == pytest.approx(
         float(np.exp(-np.exp(2.0) * np.log1p(np.exp(2.5)))), abs=1e-6
     )
 
-    # Also verify FP32-before-BF16 rounding in PLE residual sum (hyper=-1, shared=1, conv=1/512)
-    # and vision residual / GELU (1 + 1/512) preserves sub-ULP increments instead of cancelling to 0.
+    # Drive the production PLE residual helper (combine_ple_residual) and vision GELU helper
+    # (apply_vision_gelu) with inputs that expose premature BF16 rounding:
+    # h=-1, s=1/512, c=1 cancels to 0 if h+s is cast to BF16 early, but preserves 1/512 in FP32.
     def _build_fp32_sum(network):
         g = TrtGraph(network)
         h = network.add_input("h", trt.bfloat16, (1, 2))
         s = network.add_input("s", trt.bfloat16, (1, 2))
         c = network.add_input("c", trt.bfloat16, (1, 2))
-        out = g.cast(
-            g.add(g.add(g.cast(h, trt.float32), g.cast(s, trt.float32)), g.cast(c, trt.float32)),
-            trt.bfloat16,
-        )
+        out = combine_ple_residual(g, h, s, c)
         x = network.add_input("x", trt.float32, (1, 2))
-        gelu_out = g.cast(
-            network.add_activation(x, trt.ActivationType.GELU_ERF).get_output(0), trt.bfloat16
-        )
+        gelu_out = apply_vision_gelu(g, x, approximate=False)
         return {"ple_sum": out, "gelu": gelu_out}
 
     # Use h=-1, s=1/512, c=1 (and h=1, s=1/1024, c=-1): premature BF16 rounding of (h + s) rounds

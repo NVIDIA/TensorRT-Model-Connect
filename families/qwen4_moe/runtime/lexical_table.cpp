@@ -91,31 +91,39 @@ void validate_parent_dir_fd(int dir_fd) {
             "Qwen4-MoE temporary directory is writable by other users without the sticky bit");
 }
 
+struct ScopedFd {
+    int fd{-1};
+    explicit ScopedFd(int f = -1) noexcept : fd(f) {}
+    ~ScopedFd() {
+        if (fd >= 0)
+            ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    int release() noexcept {
+        const int out = fd;
+        fd = -1;
+        return out;
+    }
+};
+
 } // namespace
 
 int open_safe_scratch_file(const fs::path& parent, bool allow_tmpfile) {
-    const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd < 0)
+    ScopedFd dir_fd(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dir_fd.fd < 0)
         throw std::runtime_error("Cannot open temporary directory for Qwen4-MoE lexical table");
-    try {
-        validate_parent_dir_fd(dir_fd);
-    } catch (...) {
-        ::close(dir_fd);
-        throw;
-    }
+    validate_parent_dir_fd(dir_fd.fd);
 
-    int fd = -1;
 #ifdef O_TMPFILE
     if (allow_tmpfile) {
         // Preferred path: anonymous unlinked inode created atomically with 0600 permissions.
-        fd = ::openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
-        if (fd >= 0) {
-            ::close(dir_fd);
-            return fd;
-        }
+        ScopedFd tmp(
+            ::openat(dir_fd.fd, ".", O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR));
+        if (tmp.fd >= 0)
+            return tmp.release();
         const int err = errno;
         if (err != EOPNOTSUPP && err != EINVAL && err != EISDIR && err != ENOENT) {
-            ::close(dir_fd);
             throw std::runtime_error(
                 "Cannot create anonymous scratch file for Qwen4-MoE lexical table");
         }
@@ -124,36 +132,27 @@ int open_safe_scratch_file(const fs::path& parent, bool allow_tmpfile) {
     (void)allow_tmpfile;
 #endif
 
-    // Fallback when filesystem lacks O_TMPFILE: keep the validated dir_fd open and create/unlink
-    // directly relative to dir_fd via openat(O_CREAT|O_EXCL|O_NOFOLLOW) + unlinkat, eliminating
-    // any parent-pathname TOCTOU window.
+    // Fallback when filesystem lacks O_TMPFILE: keep the validated dir_fd open under ScopedFd and
+    // create/unlink directly relative to dir_fd via openat(O_CREAT|O_EXCL|O_NOFOLLOW) + unlinkat.
     std::random_device rd;
     for (int attempt = 0; attempt < 32; ++attempt) {
         const std::string name =
             "trtmc-qwen4-ngram-" + std::to_string(rd()) + "-" + std::to_string(rd()) + ".bin";
-        fd = ::openat(dir_fd, name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
-                      S_IRUSR | S_IWUSR);
-        if (fd < 0) {
+        ScopedFd file_fd(::openat(dir_fd.fd, name.c_str(),
+                                  O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+                                  S_IRUSR | S_IWUSR));
+        if (file_fd.fd < 0) {
             if (errno == EEXIST)
                 continue;
-            ::close(dir_fd);
             throw std::runtime_error("Cannot create temporary file for Qwen4-MoE lexical table");
         }
-        if (::unlinkat(dir_fd, name.c_str(), 0) != 0) {
-            ::close(fd);
-            ::close(dir_fd);
+        if (::unlinkat(dir_fd.fd, name.c_str(), 0) != 0)
             throw std::runtime_error("Cannot unlink temporary file for Qwen4-MoE lexical table");
-        }
-        if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
-            ::close(fd);
-            ::close(dir_fd);
+        if (::fchmod(file_fd.fd, S_IRUSR | S_IWUSR) != 0)
             throw std::runtime_error(
                 "Cannot restrict permissions on Qwen4-MoE lexical scratch file");
-        }
-        ::close(dir_fd);
-        return fd;
+        return file_fd.release();
     }
-    ::close(dir_fd);
     throw std::runtime_error("Cannot create unique temporary file for Qwen4-MoE lexical table");
 }
 

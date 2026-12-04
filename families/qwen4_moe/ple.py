@@ -99,6 +99,24 @@ def write_ngram_table(
     return metadata
 
 
+def combine_ple_residual(
+    g: TrtGraph,
+    hyper_states: trt.ITensor,
+    shared: trt.ITensor,
+    conv_silu: trt.ITensor,
+) -> trt.ITensor:
+    """Add hyper + shared + conv_silu in FP32 and cast to BF16 once, matching the reference."""
+    import tensorrt as trt
+
+    return g.cast(
+        g.add(
+            g.add(g.cast(hyper_states, trt.float32), g.cast(shared, trt.float32)),
+            g.cast(conv_silu, trt.float32),
+        ),
+        trt.bfloat16,
+    )
+
+
 def lexical_injection(
     g: TrtGraph,
     embeddings: trt.ITensor,
@@ -218,11 +236,5 @@ def lexical_injection(
     tail = g.n.add_slice(timeline, (0, 0), (hist_len, channels), (1, 1))
     tail.set_input(1, start)
     # Match reference order: (hyper.float() + shared.float() + conv.float()).to(bf16) with one cast.
-    updated_hyper = g.cast(
-        g.add(
-            g.add(g.cast(hyper_states, trt.float32), g.cast(shared, trt.float32)),
-            g.cast(conv_silu, trt.float32),
-        ),
-        trt.bfloat16,
-    )
+    updated_hyper = combine_ple_residual(g, hyper_states, shared, conv_silu)
     return updated_hyper, tail.get_output(0)

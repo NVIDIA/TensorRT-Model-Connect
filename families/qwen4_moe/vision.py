@@ -75,6 +75,14 @@ def load_vision_weights(
     return weights
 
 
+def apply_vision_gelu(g: TrtGraph, x: trt.ITensor, *, approximate: bool) -> trt.ITensor:
+    """Apply FP32 GELU (exact ERF or tanh approximation) before rounding back to BF16."""
+    import tensorrt as trt
+
+    kind = trt.ActivationType.GELU_TANH if approximate else trt.ActivationType.GELU_ERF
+    return g.cast(g.n.add_activation(g.cast(x, trt.float32), kind).get_output(0), trt.bfloat16)
+
+
 def build_vision_engine(
     config: Qwen4MoeVisionConfig,
     weights: dict[str, np.ndarray],
@@ -119,8 +127,7 @@ def build_vision_engine(
     g = TrtGraph(network)
 
     def _gelu(x: trt.ITensor, *, approximate: bool) -> trt.ITensor:
-        kind = trt.ActivationType.GELU_TANH if approximate else trt.ActivationType.GELU_ERF
-        return g.cast(network.add_activation(g.cast(x, trt.float32), kind).get_output(0), trt.bfloat16)
+        return apply_vision_gelu(g, x, approximate=approximate)
 
     hidden = g.linear(
         patches,

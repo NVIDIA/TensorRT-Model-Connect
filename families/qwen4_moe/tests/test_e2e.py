@@ -79,13 +79,32 @@ def _check_selection(request, case_name: str) -> None:
         eligible &= cases
     if families and not eligible:
         if cases:
-            other_cases = {
-                item.callspec.params.get("case_name")
-                for item in e2e_items
-                if hasattr(item, "callspec") and item.callspec.params.get("case_name") not in CASES
-            }
-            if cases & other_cases:
-                pytest.skip("Another model family's testcase was selected")
+            for item in e2e_items:
+                if not hasattr(item, "callspec"):
+                    continue
+                other_case = item.callspec.params.get("case_name")
+                if other_case in CASES or other_case not in cases:
+                    continue
+                parts = Path(str(item.path)).parts
+                owner_tokens = {other_case}
+                if "families" in parts:
+                    fidx = parts.index("families")
+                    if fidx + 1 < len(parts):
+                        owner_family = parts[fidx + 1]
+                        owner_tokens.add(owner_family)
+                        mdir = Path(*parts[: fidx + 2]) / "tests" / "manifests"
+                        if mdir.is_dir():
+                            for mp in mdir.glob("*.json"):
+                                try:
+                                    md = json.loads(mp.read_text(encoding="utf-8"))
+                                except Exception:
+                                    continue
+                                if any(
+                                    tc.get("name") == other_case for tc in md.get("testcases", ())
+                                ) and isinstance(md.get("name"), str):
+                                    owner_tokens.add(md["name"])
+                if families.intersection(owner_tokens):
+                    pytest.skip("Another model family's testcase matched both selectors")
         pytest.fail("No Qwen4-MoE case matches both --e2e-model and --e2e-testcase selectors")
     if case_name not in eligible:
         pytest.skip("Another testcase was selected")
