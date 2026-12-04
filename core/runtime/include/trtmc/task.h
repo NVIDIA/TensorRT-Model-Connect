@@ -597,7 +597,7 @@ class ISpeechToolSession {
                                       const std::string& output) = 0;
 };
 
-// Optional model-specific budget for the omitted-config C++ call.
+// Optional model-specific budget for the default-limit C++ helper.
 class ITextGenerationDefaults {
   public:
     virtual ~ITextGenerationDefaults() = default;
