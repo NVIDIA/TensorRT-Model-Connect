@@ -108,6 +108,12 @@ int main(int argc, char** argv) {
                   reverse.at("frames")[1] == text.at("frames")[0],
               "reversed frame order lost");
         check(reverse.at("max_new_tokens") == 128, "default token bound changed");
+        const auto single = invoke({"--frame", a.string()});
+        check(single.code == 0, single.error.c_str());
+        const auto single_frame =
+            json::parse(json::parse(single.out).at("text").get<std::string>());
+        check(single_frame.at("frames") == json::array({json::array({1, 0, 0})}),
+              "single-frame request did not reach the loaded task");
         for (const auto& extra : std::vector<std::vector<std::string>>{
                  {},
                  {"--frame", "missing.png"},
