@@ -1138,6 +1138,10 @@ class BpeTokenizer final : public ITokenizer {
                 continue;
             }
 
+            if (!mTokenToId.count(first) || !mTokenToId.count(second) ||
+                !mTokenToId.count(first + second))
+                throw std::runtime_error(
+                    "falcon_mamba BPE merge refers to a missing vocabulary token");
             auto pair = std::make_pair(std::move(first), std::move(second));
             mMergeRank[pair] = static_cast<int>(i);
         }
@@ -1159,13 +1163,14 @@ class BpeTokenizer final : public ITokenizer {
                     "Invalid tokenizer.json: invalid added token ID or content");
             const auto id = token_id.get<int32_t>();
 
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            if (static_cast<std::size_t>(id) >= mVocab.size())
+                mVocab.resize(static_cast<std::size_t>(id) + 1);
+            const auto existing = mTokenToId.find(content);
+            if ((!mVocab[id].empty() && mVocab[id] != content) ||
+                (existing != mTokenToId.end() && existing->second != id))
+                throw std::runtime_error("falcon_mamba added token conflicts with the vocabulary");
+            mVocab[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1270,6 +1275,22 @@ class BpeTokenizer final : public ITokenizer {
         return pt["pattern"]["String"].get<std::string>() == " ";
     }
 
+    bool check_bytelevel(const nlohmann::json& step, bool nested) const {
+        const auto type = step.value("type", "");
+        if (type == "ByteLevel") {
+            if (nested && step.value("add_prefix_space", false))
+                throw std::runtime_error(
+                    "falcon_mamba does not support prefix space inside a sequence");
+            return true;
+        }
+        if (type != "Sequence")
+            return false;
+        bool found = false;
+        for (const auto& child : step.at("pretokenizers"))
+            found = check_bytelevel(child, true) || found;
+        return found;
+    }
+
     void detect_pre_tokenizer(const nlohmann::json& j) {
         mUsePreTokenizer = true;
         mPreTokenizerVariant = pretok::Variant::kMamba;
@@ -1278,16 +1299,13 @@ class BpeTokenizer final : public ITokenizer {
             return;
         auto& pt = j["pre_tokenizer"];
         std::string pt_type = pt.value("type", "");
+        mExplicitByteLevel = check_bytelevel(pt, false);
 
         if (pt_type == "ByteLevel") {
             mUsePreTokenizer = pt.value("use_regex", true);
             mAddByteLevelPrefixSpace = pt.value("add_prefix_space", false);
             mPreTokenizerVariant = pretok::Variant::kMamba;
         } else if (pt_type == "Sequence") {
-            for (const auto& step : pt.at("pretokenizers"))
-                if (step.value("type", "") == "ByteLevel" && step.value("add_prefix_space", false))
-                    throw std::runtime_error(
-                        "falcon_mamba does not support prefix space inside a sequence");
             int digit_group = 0;
             mPreTokenizerVariant = detect_split_variant(pt, digit_group);
             mPreTokenizerDigitGroup = digit_group;
@@ -1327,7 +1345,8 @@ class BpeTokenizer final : public ITokenizer {
         // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
         // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
         static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        mIsSentencePiece = !mExplicitByteLevel &&
+                           (mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways);
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
@@ -1572,6 +1591,7 @@ class BpeTokenizer final : public ITokenizer {
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kMamba;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
 
+    bool mExplicitByteLevel{false};
     bool mAddByteLevelPrefixSpace{false};
     DecoderType mDecoderType = DecoderType::kByteLevel;
 
