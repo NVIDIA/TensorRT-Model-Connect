@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/instructblip/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -71,26 +72,26 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("instructblip supports image-conditioned greedy generation");
+        throw internal::ConfigError("instructblip supports image-conditioned greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : 32;
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (limit > config_.decoder_capacity || eos >= config_.vocab_size)
-        throw std::invalid_argument("instructblip invalid generation length or EOS override");
+        throw internal::ConfigError("instructblip invalid generation length or EOS override");
     if (!image_pixels || height <= 0 || width <= 0 || height > 8192 || width > 8192)
-        throw std::invalid_argument("instructblip requires a nonempty RGB image with dimensions at most 8192");
+        throw internal::ConfigError("instructblip requires a nonempty RGB image with dimensions at most 8192");
     if (!std::all_of(image_pixels, image_pixels + static_cast<std::size_t>(height) * width * 3,
                     [](float x) { return std::isfinite(x) && x >= 0 && x <= 1; }))
-        throw std::invalid_argument("instructblip requires finite RGB pixels in [0, 1]");
+        throw internal::ConfigError("instructblip requires finite RGB pixels in [0, 1]");
     auto question = text_->encode(prompt);
     auto instruction = instruction_->encode(prompt);
     const auto text_capacity = config_.source_capacity - config_.num_queries;
     if (question.empty() || question.size() > static_cast<std::size_t>(text_capacity) ||
         instruction.empty() || instruction.size() > static_cast<std::size_t>(config_.qformer_capacity))
-        throw std::invalid_argument("instructblip instruction exceeds the bundle prompt capacity");
+        throw internal::ConfigError("instructblip instruction exceeds the bundle prompt capacity");
     const auto image_token = text_->id_for_token("<image>");
     if (std::any_of(question.begin(), question.end(), [this, image_token](auto id) {
             return id < 0 || id >= config_.vocab_size || id == image_token; }))
-        throw std::invalid_argument("instructblip prompt contains invalid or reserved image tokens");
+        throw internal::ConfigError("instructblip prompt contains invalid or reserved image tokens");
     std::vector<float> source_mask(config_.source_capacity), qformer_mask(config_.qformer_capacity);
     std::fill_n(source_mask.begin(), config_.num_queries + question.size(), 1.0F);
     std::fill_n(qformer_mask.begin(), instruction.size(), 1.0F);
