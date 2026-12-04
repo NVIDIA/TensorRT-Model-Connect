@@ -23,19 +23,14 @@ class Adapter:
         self.sample_rate = int(spec.options.get("sample_rate") or 44100)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
-        waveform, rate = self.host.load_audio(str(self.host.required(request, "audio_path")))
-        if waveform.ndim > 1:
-            waveform = waveform.mean(axis=1)
-        inputs = self.processor(waveform, sampling_rate=int(rate), return_tensors="pt")
+        waveform = self.host.load_audio(str(self.host.required(request, "audio_path")), self.sample_rate)
+        inputs = self.processor(waveform, sampling_rate=self.sample_rate, return_tensors="pt")
         tensor = inputs["input_values"].to(self.spec.device, self.spec.dtype)
         n_samples = len(waveform)
-
-        def _roundtrip():
-            encoded = self.model.encode(tensor)
-            decoded = self.model.decode(audio_codes=encoded.audio_codes).audio_values[0, :n_samples]
-            return decoded.float(), int(encoded.audio_codes.shape[-2]), int(encoded.audio_codes.shape[-1])
-
-        (audio, codebooks, frames), model_ms = self.host.timed(_roundtrip)
+        out, model_ms = self.host.timed(lambda: self.model(input_values=tensor, return_dict=True))
+        audio = out.audio_values[0, :n_samples].float()
+        codebooks = int(out.audio_codes.shape[-2])
+        frames = int(out.audio_codes.shape[-1])
         observation = self.host.tensor_observation(audio, artifact_base)
         seconds = int(audio.shape[-1]) / self.sample_rate
         return self.host.invocation(
@@ -43,7 +38,7 @@ class Adapter:
                 **observation,
                 "sample_rate": self.sample_rate,
                 "audio_seconds": seconds,
-                "input_audio_seconds": float(n_samples) / float(rate),
+                "input_audio_seconds": float(n_samples) / float(self.sample_rate),
                 "codebooks": codebooks,
                 "frames": frames,
             },
