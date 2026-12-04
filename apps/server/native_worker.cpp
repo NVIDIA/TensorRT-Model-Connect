@@ -1211,7 +1211,12 @@ int run_text_worker(ITask& task, std::istream& input, std::ostream& output) {
         [&](const std::string& prompt, const Json& request) {
             const auto config = parse_config(request, text->default_max_new_tokens());
             const auto started = std::chrono::steady_clock::now();
-            const auto result = text->generate(prompt, config);
+            TextResult result;
+            try {
+                result = text->generate(prompt, config);
+            } catch (const std::invalid_argument& error) {
+                throw ProtocolError(error.what());
+            }
             const auto wall_ms = std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - started)
                                      .count();
