@@ -888,7 +888,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kRetrieveEmbeddings: {
         if (has_option(command, "--query") == has_option(command, "--image"))
-            throw std::invalid_argument("retrieve-embeddings requires exactly one of --query or --image");
+            throw std::invalid_argument(
+                "retrieve-embeddings requires exactly one of --query or --image");
         auto& retrieval = require_interface<IMultiVectorRetrieval>(task);
         MultiVectorEmbeddingResult result;
         if (has_option(command, "--query")) {
@@ -903,7 +904,9 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         if (result.num_vectors <= 0 || result.dim <= 0 ||
             static_cast<std::uint64_t>(result.num_vectors) * result.dim != result.data.size())
             throw std::runtime_error("retrieval returned invalid embedding geometry");
-        write_json(output, {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
+        write_json(
+            output,
+            {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kRerank: {
