@@ -159,6 +159,8 @@ def build(request, writer):
     config = json.loads((root / "config.json").read_text())
     geometry(config)
     capacity = request.max_sequence_length or 256
+    if capacity < 2:
+        raise ValueError("xlm_roberta_xl sequence capacity must fit BOS and EOS")
     if capacity > config["max_position_embeddings"] - config["pad_token_id"] - 1:
         raise ValueError("xlm_roberta_xl sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)
