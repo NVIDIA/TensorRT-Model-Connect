@@ -786,12 +786,8 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
                 if (!config.system_prompt.empty())
                     throw ProtocolError("system prompts are unsupported for image requests");
                 const auto started = std::chrono::steady_clock::now();
-                TextResult result;
-                try {
-                    result = vision->generate(prompt, image.pixels.data(), image.height, image.width, config);
-                } catch (const std::invalid_argument& error) {
-                    throw ProtocolError(error.what());
-                }
+                const auto result = vision->generate(prompt, image.pixels.data(), image.height,
+                                                     image.width, config);
                 const auto wall_ms = std::chrono::duration<double, std::milli>(
                                          std::chrono::steady_clock::now() - started)
                                          .count();
