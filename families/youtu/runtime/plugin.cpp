@@ -35,5 +35,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
     return new youtu::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-        youtu::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+                               youtu::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
+                               config);
 }
