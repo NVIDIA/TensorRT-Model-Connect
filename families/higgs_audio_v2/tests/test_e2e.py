@@ -3,6 +3,7 @@
 """Pinned native speech codes and waveform qualification."""
 
 import gc
+from filecmp import cmp
 import json
 import os
 from pathlib import Path
@@ -42,22 +43,28 @@ def pytest_generate_tests(metafunc):
 def checkpoint(tmp_path):
     from huggingface_hub import snapshot_download
 
-    if path := os.environ.get("TRTMC_HIGGS_AUDIO_V2_MODEL_DIR"):
-        primary = Path(path)
-    else:
-        primary = Path(
-            snapshot_download(
-                repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-            )
+    pinned = Path(
+        snapshot_download(
+            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
+    primary = Path(os.environ.get("TRTMC_HIGGS_AUDIO_V2_MODEL_DIR") or pinned)
+    assets = sorted(source for source in pinned.iterdir()
+                    if source.is_file() and source.suffix in {".json", ".jinja", ".safetensors"})
+    for expected in assets:
+        selected = primary / expected.name
+        assert selected.is_file(), f"Higgs checkpoint is missing {selected.name}"
+        assert selected.samefile(expected) or cmp(selected, expected, shallow=False), (
+            f"Higgs checkpoint differs from the pinned revision: {selected.name}"
         )
     (codec_snapshot,) = MANIFEST["hf_dependencies"]
     tokenizer = Path(snapshot_download(local_files_only=True, **codec_snapshot))
     root = tmp_path / "checkpoint"
     root.mkdir()
     codec_dir = root / "audio_tokenizer"
-    for source in primary.iterdir():
-        if source.name != codec_dir.name:
-            (root / source.name).symlink_to(source.resolve(), target_is_directory=source.is_dir())
+    for expected in assets:
+        source = primary / expected.name
+        (root / source.name).symlink_to(source.resolve())
     codec_dir.symlink_to(tokenizer.resolve(), target_is_directory=True)
     return root
 
@@ -268,7 +275,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1200)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    for output, ref in zip(actual, expected):
+    assert len(actual) == len(expected) == len(case["prompts"])
+    for output, ref in zip(actual, expected, strict=True):
         assert output["sample_rate"] == 24000 and output["channels"] == 1
         assert output["codes"] == ref["codes"] and output["frames"] == ref["frames"]
         assert output["samples"] == len(ref["samples"])

@@ -17,6 +17,7 @@ namespace trtmc::higgs_audio_v2 {
 class Tokenizer {
   public:
     explicit Tokenizer(const nlohmann::json&);
+    static std::string trim_utterance(const std::string&);
     std::vector<std::int32_t> encode(const std::string&) const;
     std::vector<std::int32_t> encode_prompt(const std::string&) const;
     std::string decode(const std::vector<std::int32_t>&) const;
