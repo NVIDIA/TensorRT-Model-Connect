@@ -19,17 +19,17 @@ Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::
     return result;
 }
 
-std::vector<float> copy(const TensorMap& output, const std::string& name,
-                        const std::vector<std::int64_t>& shape) {
-    const auto found = output.find(name);
-    if (found == output.end() || found->second.shape != shape ||
-        found->second.dtype != DType::kFloat32 || !found->second.data)
-        throw std::runtime_error("instructblip invalid engine output: " + name);
-    const auto* start = static_cast<const float*>(found->second.data);
-    std::vector<float> result(start, start + found->second.numel());
-    if (!std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); }))
-        throw std::runtime_error("instructblip nonfinite engine output: " + name);
-    return result;
+void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("instructblip CUDA: ") + cudaGetErrorString(status));
+}
+
+void* fp32_buffer(ITrtModule& module, const std::string& name,
+                  const std::vector<std::int64_t>& shape) {
+    auto* address = module.device_ptr(name);
+    if (!address || module.tensor_shape(name) != shape || module.tensor_dtype(name) != DType::kFloat32)
+        throw std::runtime_error("instructblip invalid device tensor: " + name);
+    return address;
 }
 
 } // namespace
@@ -47,9 +47,26 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
         throw std::invalid_argument("instructblip invalid runtime geometry");
 }
 
+std::int32_t Pipeline::default_vision_max_new_tokens() const noexcept {
+    return std::min(config_.decoder_capacity, TextGenerationConfig{}.max_new_tokens);
+}
+
 TextResult Pipeline::generate(const std::string& prompt, const float* image_pixels,
                               std::int32_t height, std::int32_t width,
                               const TextGenerationConfig& request) {
+    return generate_impl(prompt, image_pixels, height, width, request, nullptr);
+}
+
+TextResult Pipeline::generate_with_pixels(const std::string& prompt, const float* image_pixels,
+                                          std::int32_t height, std::int32_t width,
+                                          const TextGenerationConfig& request, std::vector<float>& pixels) {
+    return generate_impl(prompt, image_pixels, height, width, request, &pixels);
+}
+
+TextResult Pipeline::generate_impl(const std::string& prompt, const float* image_pixels,
+                                   std::int32_t height, std::int32_t width,
+                                   const TextGenerationConfig& request, std::vector<float>* trace) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
@@ -80,44 +97,55 @@ TextResult Pipeline::generate(const std::string& prompt, const float* image_pixe
     question.resize(text_capacity, config_.pad_token_id);
     instruction.resize(config_.qformer_capacity, 0);
     auto pixels = preprocess_instructblip_image(image_pixels, height, width, config_.preprocessing);
+    if (trace)
+        *trace = pixels;
     const auto size = config_.preprocessing.input_image_h;
-    auto encoded = encoder_->forward({
+    encoder_->forward_async({
         {"pixel_values", tensor(pixels.data(), {1, 3, size, size})},
         {"qformer_ids", tensor(instruction.data(), {config_.qformer_capacity}, DType::kInt32)},
         {"qformer_mask", tensor(qformer_mask.data(), {config_.qformer_capacity})},
         {"text_ids", tensor(question.data(), {text_capacity}, DType::kInt32)},
         {"source_mask", tensor(source_mask.data(), {config_.source_capacity})}});
-    std::vector<std::vector<float>> cross_k(config_.num_layers), cross_v(config_.num_layers);
-    const auto cache_count = static_cast<std::size_t>(config_.decoder_capacity) * config_.kv_width;
-    std::vector<std::vector<float>> keys(config_.num_layers, std::vector<float>(cache_count));
-    std::vector<std::vector<float>> values(config_.num_layers, std::vector<float>(cache_count));
+    check_cuda(cudaStreamSynchronize(encoder_->stream()));
+    const std::vector<std::int64_t> cross_shape{config_.source_capacity, config_.kv_width};
+    const std::vector<std::int64_t> cache_shape{config_.decoder_capacity, config_.kv_width};
+    const auto bytes = static_cast<std::size_t>(config_.decoder_capacity) * config_.kv_width * sizeof(float);
+    const auto stream = decoder_->stream();
+    std::vector<std::pair<void*, void*>> caches;
     for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-        cross_k[layer] = copy(encoded, "cross_k_" + std::to_string(layer), {config_.source_capacity, config_.kv_width});
-        cross_v[layer] = copy(encoded, "cross_v_" + std::to_string(layer), {config_.source_capacity, config_.kv_width});
+        for (const auto* kind : {"k_", "v_"}) {
+            const auto name = kind + std::to_string(layer);
+            const auto cross = "cross_" + name;
+            auto* address = fp32_buffer(*encoder_, cross, cross_shape);
+            fp32_buffer(*decoder_, cross, cross_shape);
+            decoder_->bind_external(cross, address);
+            auto* past = fp32_buffer(*decoder_, "past_" + name, cache_shape);
+            auto* present = fp32_buffer(*decoder_, "present_" + name, cache_shape);
+            check_cuda(cudaMemsetAsync(past, 0, bytes, stream));
+            caches.emplace_back(past, present);
+        }
     }
+    const auto* logits_device = fp32_buffer(*decoder_, "logits", {1, config_.vocab_size});
+    std::vector<float> logits(config_.vocab_size);
     TextResult result;
     std::int32_t token = config_.decoder_start_token_id;
     for (std::int32_t position = 0; position < limit; ++position) {
-        TensorMap inputs{{"input_ids", tensor(&token, {1}, DType::kInt32)},
+        decoder_->forward_async({
+            {"input_ids", tensor(&token, {1}, DType::kInt32)},
             {"position", tensor(&position, {1}, DType::kInt32)},
-            {"source_mask", tensor(source_mask.data(), {config_.source_capacity})}};
-        for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            const auto suffix = std::to_string(layer);
-            inputs["cross_k_" + suffix] = tensor(cross_k[layer].data(), {config_.source_capacity, config_.kv_width});
-            inputs["cross_v_" + suffix] = tensor(cross_v[layer].data(), {config_.source_capacity, config_.kv_width});
-            inputs["past_k_" + suffix] = tensor(keys[layer].data(), {config_.decoder_capacity, config_.kv_width});
-            inputs["past_v_" + suffix] = tensor(values[layer].data(), {config_.decoder_capacity, config_.kv_width});
-        }
-        const auto output = decoder_->forward(inputs);
-        const auto logits = copy(output, "logits", {1, config_.vocab_size});
+            {"source_mask", tensor(source_mask.data(), {config_.source_capacity})}});
+        check_cuda(cudaMemcpyAsync(logits.data(), logits_device, logits.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        if (!std::all_of(logits.begin(), logits.end(), [](float value) { return std::isfinite(value); }))
+            throw std::runtime_error("instructblip nonfinite decoder logits");
         token = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         result.token_ids.push_back(token);
-        if (token == eos)
+        if (token == eos || position + 1 == limit)
             break;
-        for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            keys[layer] = copy(output, "present_k_" + std::to_string(layer), {config_.decoder_capacity, config_.kv_width});
-            values[layer] = copy(output, "present_v_" + std::to_string(layer), {config_.decoder_capacity, config_.kv_width});
-        }
+        for (const auto& [past, present] : caches)
+            if (past != present)
+                check_cuda(cudaMemcpyAsync(past, present, bytes, cudaMemcpyDeviceToDevice, stream));
     }
     result.text = text_->decode(result.token_ids);
     return result;

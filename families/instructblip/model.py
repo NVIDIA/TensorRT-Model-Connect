@@ -18,6 +18,10 @@ import tensorrt as trt
 
 def relative_buckets(query_length, key_length, bidirectional, count, maximum):
     relative = np.arange(key_length)[None, :] - np.arange(query_length)[:, None]
+    return _bucket_relative_positions(relative, bidirectional, count, maximum)
+
+
+def _bucket_relative_positions(relative, bidirectional, count, maximum):
     buckets = np.zeros_like(relative)
     if bidirectional:
         count //= 2
@@ -240,9 +244,15 @@ class Graph:
         future = self.binary(indices, position, trt.ElementWiseOperation.GREATER)
         future = self.n.add_cast(future, trt.float32).get_output(0)
         mask = self.reshape(self.scale(future, -1e9), (1, 1, capacity))
-        tables = self.constant(self.position_bias(capacity, False).transpose(1, 0, 2))
-        bias = self.n.add_gather(tables, position, 0).get_output(0)
-        bias = self.reshape(bias, (cfg["num_heads"], 1, capacity))
+        by_distance = self.constant(_bucket_relative_positions(
+            -np.arange(capacity), False, cfg["relative_attention_num_buckets"],
+            cfg["relative_attention_max_distance"]), np.int32)
+        distance = self.binary(position, indices, trt.ElementWiseOperation.SUB)
+        distance = self.binary(distance, self.constant([0], np.int32), trt.ElementWiseOperation.MAX)
+        buckets = self.n.add_gather(by_distance, distance, 0).get_output(0)
+        table = self.weight("language_model.decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        bias = self.n.add_gather(table, buckets, 0).get_output(0)
+        bias = self.reshape(bias, (1, capacity, cfg["num_heads"]), (2, 0, 1))
         mask = self.binary(mask, bias)
         insert = self.reshape(self.binary(indices, position, trt.ElementWiseOperation.EQUAL), (capacity, 1))
         for layer in range(cfg["num_decoder_layers"]):
@@ -396,17 +406,18 @@ def required_shapes(config):
 def load_weights(root, config):
     shapes, weights = required_shapes(config), {}
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    for name in shapes:
+    tensors_by_shard = {}
+    for name, shape in shapes.items():
         if name not in index:
             raise ValueError(f"instructblip checkpoint index omits {name}")
-    for shard in sorted({index[name] for name in shapes}):
+        shard = index[name]
         if not isinstance(shard, str) or Path(shard).name != shard or not shard.endswith(".safetensors"):
             raise ValueError("instructblip checkpoint index contains an unsafe shard path")
+        tensors_by_shard.setdefault(shard, []).append((name, shape))
+    for shard, tensors in sorted(tensors_by_shard.items()):
         with safe_open(str(root / shard), framework="numpy") as source:
             keys = set(source.keys())
-            for name, shape in shapes.items():
-                if index[name] != shard:
-                    continue
+            for name, shape in tensors:
                 if name not in keys or tuple(source.get_slice(name).get_shape()) != shape:
                     raise ValueError(f"instructblip invalid tensor {name}, expected {shape}")
                 weights[name] = source.get_tensor(name).astype(np.float32, copy=False)

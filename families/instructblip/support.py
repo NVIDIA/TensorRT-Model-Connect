@@ -8,6 +8,9 @@ _describe = family_support(model_types=("instructblip",), tasks=("vision_languag
 
 
 def describe(metadata):
-    if metadata.config.get("text_config", {}).get("model_type") != "t5":
+    if metadata.model_type != "instructblip":
+        return None
+    text = metadata.config.get("text_config")
+    if not isinstance(text, dict) or text.get("model_type") != "t5":
         return None
     return _describe(metadata)

@@ -16,6 +16,8 @@
 #include <vector>
 #include <unicode/normalizer2.h>
 #include <unicode/unistr.h>
+#include <unicode/normalizer2.h>
+#include <unicode/unistr.h>
 #include <unicode/uchar.h>
 
 namespace trtmc::instructblip {
@@ -458,6 +460,16 @@ std::string bert_normalize(const std::string& text, const BertNormalizerConfig& 
         result = bert_clean_text(result);
     if (cfg.handle_chinese_chars)
         result = bert_handle_chinese(result);
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+    icu::UnicodeString normalized;
+    if (!nfc || U_FAILURE(status))
+        throw std::runtime_error("instructblip could not initialize NFC normalization");
+    nfc->normalize(icu::UnicodeString::fromUTF8(result), normalized, status);
+    if (U_FAILURE(status))
+        throw std::runtime_error("instructblip could not normalize instruction text");
+    result.clear();
+    normalized.toUTF8String(result);
     if (cfg.lowercase)
         result = bert_lowercase(result);
     // strip_accents: if explicitly set, use that; otherwise strip when lowercase is true
@@ -526,26 +538,27 @@ class WordPieceTokenizer final : public ITokenizer {
         }
 
         std::vector<int32_t> ids;
-        size_t start = 0;
-        while (start < text.size()) {
-            size_t next = std::string::npos;
-            int32_t special_id = -1;
-            size_t special_size = 0;
-            for (int32_t id : mRawSpecialIds) {
-                const auto& token = mIdToToken[id];
-                const auto pos = text.find(token, start);
-                if (pos < next || (pos == next && token.size() > special_size)) {
-                    next = pos;
-                    special_id = id;
-                    special_size = token.size();
+        size_t first = 0;
+        for (size_t offset = 0; offset < text.size();) {
+            int32_t id = -1;
+            size_t width = 0;
+            for (int32_t candidate : mRawSpecialIds) {
+                const auto& token = mIdToToken[candidate];
+                if (token.size() > width && text.compare(offset, token.size(), token) == 0) {
+                    id = candidate;
+                    width = token.size();
                 }
             }
-            encode_text(text.substr(start, next == std::string::npos ? next : next - start), ids);
-            if (next == std::string::npos)
-                break;
-            ids.push_back(special_id);
-            start = next + special_size;
+            if (width == 0) {
+                ++offset;
+                continue;
+            }
+            encode_text(text.substr(first, offset - first), ids);
+            ids.push_back(id);
+            offset += width;
+            first = offset;
         }
+        encode_text(text.substr(first), ids);
 
         if (mAddSpecialTokens) {
             ids = make_special_frame(ids);
@@ -778,11 +791,22 @@ class WordPieceTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+        const auto& added = j.at("added_tokens");
+        const auto size = mIdToToken.size() + added.size();
+        for (const auto& tok : added) {
+            std::string content = tok.at("content").get<std::string>();
+            const auto& index = tok.at("id");
+            if (content.empty() || !index.is_number_integer() || index < 0 || index >= size)
+                throw std::runtime_error("instructblip invalid WordPiece added token");
+            const auto id = index.get<int32_t>();
+            if (static_cast<size_t>(id) < mIdToToken.size() && !mIdToToken[id].empty() &&
+                mIdToToken[id] != content)
+                throw std::runtime_error("instructblip conflicting WordPiece added-token ID");
+            const auto current = mTokenToId.find(content);
+            if (current != mTokenToId.end() && current->second != id)
+                throw std::runtime_error("instructblip conflicting WordPiece added-token spelling");
 
-            if (id >= 0 && static_cast<size_t>(id) >= mIdToToken.size()) {
+            if (static_cast<size_t>(id) >= mIdToToken.size()) {
                 mIdToToken.resize(static_cast<size_t>(id) + 1);
             }
             if (id >= 0) {

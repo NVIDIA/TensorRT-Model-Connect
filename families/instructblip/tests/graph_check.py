@@ -5,8 +5,14 @@
 
 def check_graph():
     import torch
-    with torch.no_grad():
-        _check_graph()
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        with torch.no_grad(), torch.random.fork_rng():
+            _check_graph()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 def _check_graph():
     import numpy as np
