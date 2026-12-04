@@ -131,7 +131,8 @@ def text(g, config, capacity, debug=False):
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
     positions = g.n.add_input("image_indices", trt.int32, (1, capacity))
     last = g.n.add_input("last_index", trt.int32, (1,))
-    x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
+    embedding = g.constant(g.weight(p + ".embed_tokens.weight"))
+    x = g.n.add_gather(embedding, ids, 0).get_output(0)
     x = g.mul(x, c["embedding_multiplier"])
     mask = g.n.add_elementwise(
         ids, g.constant([[config["image_token_index"]]], np.int32), trt.ElementWiseOperation.EQUAL
@@ -182,7 +183,7 @@ def text(g, config, capacity, debug=False):
             g.output(x, f"text_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
     x = g.n.add_gather(x, last, 1).get_output(0)
-    weight = g.constant(g.weight(p + ".embed_tokens.weight")[None])
+    weight = g.reshape(embedding, (1, c["vocab_size"], h))
     logits = g.n.add_matrix_multiply(
         x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
@@ -283,6 +284,7 @@ def build(request, writer):
         or c["qformer_config"]["use_qformer_text_input"]
         or c["image_token_index"] != 100266
         or c["text_config"].get("eos_token_id") != 100257
+        or c["text_config"].get("vocab_size") != 100352
     ):
         raise ValueError("granite4_vision unsupported projector or decoder profile")
     processor = Granite4VisionProcessor.from_pretrained(

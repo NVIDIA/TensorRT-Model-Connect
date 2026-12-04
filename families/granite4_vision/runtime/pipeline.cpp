@@ -43,9 +43,12 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         !request.initial_latents.empty() || !request.condition_latents.empty() || !request.condition_mask.empty() ||
         !request.sampling_steps.empty() || !request.sde_noises.empty())
         throw std::invalid_argument("granite4_vision supports one-turn image-conditioned greedy chat");
+    constexpr std::size_t kMaximumPromptBytes = 8 * 1024;
+    if (prompt.size() > kMaximumPromptBytes || request.max_new_tokens <= 0 ||
+        request.max_new_tokens >= config_.capacity)
+        throw std::invalid_argument("granite4_vision prompt or generation budget exceeds its profile");
     auto ids = tokenizer_.encode_prompt(prompt);
-    if (request.max_new_tokens <= 0 || request.max_new_tokens > config_.capacity ||
-        ids.size() + static_cast<std::size_t>(request.max_new_tokens) > static_cast<std::size_t>(config_.capacity))
+    if (ids.size() > static_cast<std::size_t>(config_.capacity - request.max_new_tokens))
         throw std::invalid_argument("granite4_vision prompt and generation exceed the bundle sequence capacity");
     auto prepared = preprocess(pixels, height, width, config_.mean, config_.standard_deviation);
     const auto encoded = vision_->forward({{"pixel_values", tensor(prepared.data(), {2, 3, 384, 384})}});
