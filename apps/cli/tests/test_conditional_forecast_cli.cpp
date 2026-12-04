@@ -94,6 +94,13 @@ int main(int argc, char** argv) {
             const auto invalid = invoke(bad);
             check(invalid.code != 0 && invalid.out.empty(), "invalid forecast input accepted");
         }
+        for (const auto* entry : {"/past_values/0", "/observed_mask/0", "/static_real_features/0",
+                                  "/past_time_features/0/0", "/future_time_features/0/0"}) {
+            auto bad = request;
+            bad[json::json_pointer(entry)] = true;
+            const auto invalid = invoke(bad);
+            check(invalid.code != 0 && invalid.out.empty(), "boolean accepted as a forecast value");
+        }
         auto minimal = request;
         minimal.erase("observed_mask");
         minimal.erase("static_real_features");

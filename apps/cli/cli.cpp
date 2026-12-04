@@ -1648,15 +1648,23 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         for (const auto& item : json.items())
             if (std::find(fields.begin(), fields.end(), item.key()) == fields.end())
                 throw std::invalid_argument("unknown conditioned forecast input: " + item.key());
-        const auto values = json.at("past_values").get<std::vector<float>>();
-        const auto mask = json.value("observed_mask", std::vector<float>{});
-        const auto real = json.value("static_real_features", std::vector<float>{});
+        const auto numeric_array = [](const nlohmann::json& array, const char* name) {
+            if (!array.is_array() || !std::all_of(array.begin(), array.end(), [](const auto& item) {
+                    return item.is_number();
+                }))
+                throw std::invalid_argument(std::string(name) + " must contain only numbers");
+            auto values = array.get<std::vector<float>>();
+            require_finite(values, name);
+            return values;
+        };
+        const auto values = numeric_array(json.at("past_values"), "past_values");
+        const auto mask =
+            numeric_array(json.value("observed_mask", nlohmann::json::array()), "observed_mask");
+        const auto real = numeric_array(json.value("static_real_features", nlohmann::json::array()),
+                                        "static_real_features");
         if (values.empty() || (!mask.empty() && mask.size() != values.size()))
             throw std::invalid_argument(
                 "conditioned forecast past values and mask have incompatible sizes");
-        require_finite(values, "past values");
-        require_finite(mask, "observed mask");
-        require_finite(real, "static real features");
         std::vector<std::int32_t> categorical;
         const auto categories = json.value("static_categorical_features", nlohmann::json::array());
         if (!categories.is_array())
@@ -1682,10 +1690,9 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             for (const auto& row : rows) {
                 if (!row.is_array() || row.size() != columns)
                     throw std::invalid_argument(std::string(name) + " must be rectangular");
-                const auto values = row.get<std::vector<float>>();
+                const auto values = numeric_array(row, name);
                 data.insert(data.end(), values.begin(), values.end());
             }
-            require_finite(data, name);
             return ForecastFeatureMatrix{{data.data(), data.size()},
                                          checked_count(rows.size(), name),
                                          checked_count(columns, name)};
