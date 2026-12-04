@@ -601,7 +601,9 @@ class ITextGeneration : public virtual ITask {
     }
     TextResult generate_with_default_limit(const std::string& prompt) {
         TextGenerationConfig config;
-        config.max_new_tokens = default_request_max_new_tokens();
+        const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this);
+        config.max_new_tokens =
+            defaults ? defaults->default_max_new_tokens() : default_max_new_tokens();
         return generate(prompt, config);
     }
     virtual TextResult generate(const std::string& prompt,

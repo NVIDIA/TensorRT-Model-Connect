@@ -50,9 +50,16 @@ int main(int argc, char** argv) {
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");
         const auto recovered = task->generate(first.at("prompt"), config);
-        if (task->default_request_max_new_tokens() != config.max_new_tokens ||
+        constexpr std::int32_t expected_limit = 16;
+        if (config.max_new_tokens != expected_limit ||
+            task->default_request_max_new_tokens() != expected_limit ||
+            recovered.token_ids.size() != expected_limit ||
             task->generate_with_default_limit(first.at("prompt")).token_ids != recovered.token_ids)
             throw std::runtime_error("OLMoE did not apply its advertised generation limit");
+        ++config.max_new_tokens;
+        if (task->generate(first.at("prompt"), config).token_ids.size() !=
+            static_cast<std::size_t>(config.max_new_tokens))
+            throw std::runtime_error("OLMoE default-limit fixture must continue beyond its limit");
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("OLMoE request state leaked after rejection");
         std::cout << results.dump() << '\n';

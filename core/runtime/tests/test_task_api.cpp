@@ -56,8 +56,8 @@ class TextAndEmbedding final : public trtmc::ITextGeneration, public trtmc::IEmb
     std::int32_t default_max_new_tokens() const override { return 8; }
 
     trtmc::TextResult generate(const std::string& prompt,
-                               const trtmc::TextGenerationConfig&) override {
-        return {prompt, {1}};
+                               const trtmc::TextGenerationConfig& config) override {
+        return {prompt, {config.max_new_tokens}};
     }
 
     trtmc::EmbeddingResult embed(const std::string& text) override {
@@ -124,6 +124,9 @@ int main() {
     if (text == nullptr || embedding == nullptr)
         return 1;
     if (text->generate("hello").text != "hello")
+        return 1;
+    const auto default_result = text->generate_with_default_limit("hello");
+    if (default_result.token_ids != std::vector<std::int32_t>{text->default_max_new_tokens()})
         return 1;
     if (embedding->embed("abc").data != std::vector<float>{3.0F})
         return 1;
