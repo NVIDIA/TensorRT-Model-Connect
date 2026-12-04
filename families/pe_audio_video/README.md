@@ -20,7 +20,6 @@ python -m tensorrt_model_connect build CHECKPOINT -o pe-av.bundle \
   --max-sequence-length 64 --image-height 336 --image-width 336 --video-num-frames 2
 trtmc embed-av pe-av.bundle --text 'The sound and view of a car.'
 trtmc embed-av pe-av.bundle --audio clip.wav --frame first.png --frame second.png
-pytest families/pe_audio_video/tests --e2e-model pe_audio_video
 ```
 
 Native `IAudioVideoTextEmbedding` exposes text and paired-media methods returning
@@ -35,3 +34,13 @@ reversed frames, and the trained heads. Full-checkpoint tests cover real speech,
 synthetic audio, silence, both RGB formats, repeated requests, invalid-request
 recovery, and both CLI input forms. Quantization, parallel sharding, and KV caching
 are unsupported.
+
+For the E2E test, cache the pinned checkpoint or set
+`TRTMC_PE_AUDIO_VIDEO_MODEL_DIR` to its local directory. Set
+`TRTMC_RUNTIME_ROOT` to the native runtime directory. Configure the helper
+build with `TRTMC_BUILD_TESTS=ON` and set `TRTMC_NATIVE_BUILD_DIR` when that
+build tree is separate from the runtime directory.
+
+```bash
+pytest families/pe_audio_video/tests --e2e-model pe_audio_video
+```

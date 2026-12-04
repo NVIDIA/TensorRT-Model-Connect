@@ -92,6 +92,7 @@ def tiny_config():
         c.audio_video_config.video_config,
     ):
         config._attn_implementation = "eager"
+    c.text_config._attn_implementation = "sdpa"
     return c
 
 

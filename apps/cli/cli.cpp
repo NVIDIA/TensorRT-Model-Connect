@@ -931,10 +931,11 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                        embedding_json(embedding.embed_text(require_option(command, "--text"))));
             return EXIT_SUCCESS;
         }
-        if (command.frames.empty())
-            throw std::invalid_argument("embed-av requires ordered --frame inputs with --audio");
-        const auto audio = read_audio(require_option(command, "--audio"));
-        if (audio.num_channels != 1)
+        if (command.frames.size() != 2)
+            throw std::invalid_argument("embed-av requires two ordered --frame inputs with --audio");
+        const auto audio = io::read_wav_interleaved(require_option(command, "--audio"),
+                                                    std::numeric_limits<std::uint64_t>::max(), 96000);
+        if (audio.channels != 1)
             throw std::invalid_argument("embed-av requires mono audio");
         std::vector<io::LoadedImage> images;
         images.reserve(command.frames.size());
