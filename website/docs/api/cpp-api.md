@@ -334,5 +334,5 @@ execution belong to the family.
 `IAudioVideoTextEmbedding` exposes `embed_text(text)` and
 `embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
 The media method takes a mono PCM span and ordered `VideoFrameView` values.
-Synchronization, supported profiles, preprocessing, and model execution belong
-to the family.
+Callers synchronize the inputs and select the frames. The family defines its
+supported profiles and handles preprocessing, hidden-state alignment, and model execution.
