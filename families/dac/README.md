@@ -19,6 +19,13 @@ indices, original audio frame count, and an opaque codec/profile identity.
 The family validates identity, rate, channels, dimensions, length and every
 index before decoding. Returned token and waveform vectors own their storage.
 
+Each bundle build stores a fresh `dac-44khz-fp32:bundle-v1:` UUID with its pair
+of plans. Tokens are portable between copies of that bundle. Independently
+built bundles always have different identities, including builds from the same
+weights; decoding rejects their tokens before inference. Rebuilding therefore
+requires re-encoding tokens. Older bundles with the unverified revision-only
+label must also be rebuilt, and their tokens must be re-encoded.
+
 ```
 trtmc encode-audio dac.bundle --input input.wav --output codes.json
 trtmc decode-audio dac.bundle --input codes.json --output decoded.wav

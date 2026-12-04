@@ -23,20 +23,18 @@
 #include <vector>
 
 namespace trtmc::cli::io {
+namespace {
 
-void write_wav(const AudioResult& audio, const std::string& path) {
+void validate_audio_count(const AudioResult& audio) {
     // num_samples counts total scalar samples; zero means unspecified. The
     // interleaved writer validates the rest of the format.
     if (audio.num_samples < 0 ||
         (audio.num_samples != 0 &&
          static_cast<std::size_t>(audio.num_samples) != audio.samples.size()))
         throw std::runtime_error("write_wav: sample count does not match buffer");
-    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
-                          audio.num_channels, path);
 }
 
-void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
-                           std::int32_t channels, const std::string& path) {
+void validate_wav(Span<const float> samples, std::int32_t sample_rate, std::int32_t channels) {
     if (samples.empty())
         throw std::runtime_error("write_wav: empty audio");
     if (samples.data() == nullptr || sample_rate <= 0 || channels <= 0 ||
@@ -47,11 +45,36 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
         static_cast<std::uint64_t>(sample_rate) * channels * sizeof(float) >
             std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("write_wav: audio exceeds RIFF size limits");
+}
+} // namespace
 
+void write_wav(const AudioResult& audio, const std::string& path) {
+    validate_audio_count(audio);
+    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                          audio.num_channels, path);
+}
+
+void write_wav(const AudioResult& audio, std::ostream& output) {
+    validate_audio_count(audio);
+    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                          audio.num_channels, output);
+}
+
+void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
+                           std::int32_t channels, const std::string& path) {
+    validate_wav(samples, sample_rate, channels);
     std::ofstream output(path, std::ios::binary);
     if (!output)
         throw std::runtime_error("write_wav: cannot open " + path);
+    write_wav_interleaved(samples, sample_rate, channels, output);
+    output.close();
+    if (!output)
+        throw std::runtime_error("write_wav: failed to write " + path);
+}
 
+void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
+                           std::int32_t channels, std::ostream& output) {
+    validate_wav(samples, sample_rate, channels);
     const auto num_channels = static_cast<std::uint16_t>(channels);
     const std::uint16_t bits_per_sample = 32;
     const auto byte_rate = static_cast<std::uint32_t>(static_cast<std::uint64_t>(sample_rate) *
@@ -75,9 +98,8 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
     output.write("data", 4);
     output.write(reinterpret_cast<const char*>(&data_size), 4);
     output.write(reinterpret_cast<const char*>(samples.data()), data_size);
-    output.close();
     if (!output)
-        throw std::runtime_error("write_wav: failed to write " + path);
+        throw std::runtime_error("write_wav: failed to write output stream");
 }
 
 LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes) {

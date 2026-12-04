@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "cli/cli.h"
+#include "cli/codec_output.h"
 #include "cli/io.h"
 #include "task_runtime.h"
 
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -13,6 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <sys/resource.h>
 
 namespace {
 void check(bool condition, const char* message) {
@@ -46,6 +49,69 @@ class Codec final : public trtmc::IAudioCodec {
         return {captured, static_cast<std::int32_t>(captured.size()), 8000, 2};
     }
 };
+
+std::string contents(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void check_atomic_output(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    const auto output = root / "atomic.json", victim = root / "victim.json";
+    {
+        std::ofstream file(output);
+        file << "previous";
+    }
+    {
+        std::ofstream file(victim);
+        file << "untouched";
+    }
+    const auto detached = root / "detached-staging";
+    fs::path replacement;
+    trtmc::cli::detail::write_codec_output(output.string(), [&](std::ostream& stream) {
+        for (const auto& entry : fs::directory_iterator(root)) {
+            if (entry.path().filename().string().find("atomic.json.tmp.") == 0) {
+                replacement = entry.path();
+                fs::rename(replacement, detached);
+                fs::create_directory(replacement);
+                fs::create_symlink(fs::absolute(victim), replacement / "output");
+                break;
+            }
+        }
+        check(!replacement.empty(), "missing private codec staging directory");
+        stream << "replacement";
+    });
+    check(contents(victim) == "untouched" && contents(output) == "replacement" &&
+              !fs::is_symlink(output),
+          "staging replacement redirected a write or published an attacker's file");
+    fs::remove(replacement / "output");
+    fs::remove(replacement);
+    fs::remove(detached);
+
+    // Force a real write failure on the retained descriptor, after some bytes
+    // have been written. The previously committed file must remain intact.
+    struct rlimit previous{};
+    check(getrlimit(RLIMIT_FSIZE, &previous) == 0, "cannot read file size limit");
+    struct rlimit limited = previous;
+    limited.rlim_cur = 4;
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    check(setrlimit(RLIMIT_FSIZE, &limited) == 0, "cannot set file size limit");
+    bool rejected = false;
+    try {
+        trtmc::cli::detail::write_codec_output(output.string(), [](std::ostream& stream) {
+            stream << "cannot finish writing this payload";
+        });
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    const int restored = setrlimit(RLIMIT_FSIZE, &previous);
+    std::signal(SIGXFSZ, handler);
+    check(restored == 0, "cannot restore file size limit");
+    check(rejected && contents(output) == "replacement", "failed write replaced the old output");
+    for (const auto& entry : fs::directory_iterator(root))
+        check(entry.path().filename().string().find("atomic.json.tmp.") != 0,
+              "failed codec write leaked its staging directory");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -54,6 +120,7 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: test_audio_codec_cli TEMP_DIR");
         const std::filesystem::path root(argv[1]);
         std::filesystem::create_directories(root);
+        check_atomic_output(root);
         const auto wav = root / "input.wav", json_path = root / "codes.json",
                    output = root / "output.wav";
         const std::vector<float> samples{0.25F, -0.125F, 0.5F, -0.25F, 0.75F, -0.5F};

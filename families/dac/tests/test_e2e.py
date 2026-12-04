@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import uuid
 
 import numpy as np
 import pytest
@@ -216,7 +217,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
         assert observed["audio_frames"] == len(values) and observed["channels"] == 1
         assert observed["frames"] == (len(values) + case["hop_length"] - 1) // case["hop_length"]
-        assert observed["codec_id"] == "descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4"
+        assert observed["codec_id"] == actual[0]["codec_id"]
+        prefix = "dac-44khz-fp32:bundle-v1:"
+        assert observed["codec_id"].startswith(prefix)
+        assert uuid.UUID(hex=observed["codec_id"][len(prefix) :]).version == 4
         np.testing.assert_allclose(
             observed["pcm"], wanted["pcm"], atol=case["waveform_atol"], rtol=case["waveform_rtol"]
         )
@@ -241,6 +245,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         payload = json.loads(codes_file.read_text())
         assert payload["codes"] == expected[0]["codes"] and payload["audio_frames"] == len(audio[0])
+        assert payload["codec_id"] == actual[0]["codec_id"]
         record_evidence("commands", {"argv": command})
         command = [
             binary,

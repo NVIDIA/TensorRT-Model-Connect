@@ -5,6 +5,7 @@
 import json
 import math
 from pathlib import Path
+import uuid
 
 import numpy as np
 from safetensors.numpy import load_file
@@ -292,6 +293,8 @@ def build(request, writer):
             "codebook_size": 1024,
             "hop_length": 512,
             "max_samples": 65536,
-            "codec_id": "descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4",
+            # Tokens belong to this pair of plans, never to an unverified
+            # upstream revision label. Copies of the bundle retain this ID.
+            "codec_id": "dac-44khz-fp32:bundle-v1:" + uuid.uuid4().hex,
         },
     )
