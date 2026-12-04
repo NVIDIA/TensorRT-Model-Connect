@@ -11,15 +11,12 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <unicode/normalizer2.h>
-#include <unicode/unistr.h>
-#include <unicode/normalizer2.h>
-#include <unicode/unistr.h>
-#include <unicode/uchar.h>
 
 namespace trtmc::instructblip {
 namespace {
@@ -561,19 +558,22 @@ class WordPieceTokenizer final : public ITokenizer {
         std::string result;
         bool first = true;
         for (int32_t id : ids) {
-            if (mDecodeSkipIds.count(id)) continue;
+            if (mDecodeSkipIds.count(id))
+                continue;
             std::string token = token_for_id(id);
-            if (token.empty()) continue;
+            if (token.empty())
+                continue;
             if (!first) {
                 if (token.compare(0, mContinuingPrefix.size(), mContinuingPrefix) == 0)
                     token.erase(0, mContinuingPrefix.size());
-                else token.insert(0, " ");
+                else
+                    token.insert(0, " ");
             }
             if (mDecoderCleanup) {
                 const std::pair<const char*, const char*> replacements[] = {
-                    {" .", "."}, {" ?", "?"}, {" !", "!"}, {" ,", ","}, {" ' ", "'"},
-                    {" n't", "n't"}, {" 'm", "'m"}, {" do not", " don't"}, {" 's", "'s"},
-                    {" 've", "'ve"}, {" 're", "'re"}};
+                    {" .", "."},   {" ?", "?"},     {" !", "!"},    {" ,", ","},
+                    {" ' ", "'"},  {" n't", "n't"}, {" 'm", "'m"},  {" do not", " don't"},
+                    {" 's", "'s"}, {" 've", "'ve"}, {" 're", "'re"}};
                 for (const auto& replacement : replacements) {
                     const std::string from = replacement.first, to = replacement.second;
                     std::size_t position = 0;

@@ -14,7 +14,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("instructblip does not support --kv-cache-size");
     const auto value = nlohmann::json::parse(context.reader.read_section("runtime.json"));
     trtmc::instructblip::Config config;
-    config.preprocessing.input_image_h = config.preprocessing.input_image_w = value.at("image_size");
+    config.preprocessing.input_image_h = config.preprocessing.input_image_w =
+        value.at("image_size");
     config.preprocessing.resample = trtmc::InstructBlipResample::kBicubic;
     config.preprocessing.image_mean = value.at("image_mean").get<std::vector<float>>();
     config.preprocessing.image_std = value.at("image_std").get<std::vector<float>>();
@@ -30,12 +31,14 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.pad_token_id = value.at("pad_token_id");
     const auto tokenizer = context.reader.read_section("tokenizer.json");
     const auto instruction = context.reader.read_section("qformer_tokenizer.json");
-    auto text = trtmc::instructblip::CreateUnigramTokenizer(tokenizer.data(), tokenizer.size(), true);
-    auto words = trtmc::instructblip::CreateWordPieceTokenizer(instruction.data(), instruction.size(), true);
+    auto text =
+        trtmc::instructblip::CreateUnigramTokenizer(tokenizer.data(), tokenizer.size(), true);
+    auto words =
+        trtmc::instructblip::CreateWordPieceTokenizer(instruction.data(), instruction.size(), true);
     const auto encoder_plan = context.reader.read_section("encoder.plan");
     const auto decoder_plan = context.reader.read_section("decoder.plan");
     auto encoder = context.backend.create_module(encoder_plan.data(), encoder_plan.size(), {});
     auto decoder = context.backend.create_module(decoder_plan.data(), decoder_plan.size(), {});
     return new trtmc::instructblip::Pipeline(std::move(encoder), std::move(decoder),
-                                            std::move(text), std::move(words), std::move(config));
+                                             std::move(text), std::move(words), std::move(config));
 }

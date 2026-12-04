@@ -22,8 +22,9 @@ struct InstructBlipPreprocessConfig {
 };
 
 // InstructBLIP resizes both axes to the checkpoint dimensions before normalization.
-std::vector<float> preprocess_instructblip_image(const float* image_pixels, std::int32_t image_height,
-                                        std::int32_t image_width,
-                                        const InstructBlipPreprocessConfig& config);
+std::vector<float> preprocess_instructblip_image(const float* image_pixels,
+                                                 std::int32_t image_height,
+                                                 std::int32_t image_width,
+                                                 const InstructBlipPreprocessConfig& config);
 
 } // namespace trtmc

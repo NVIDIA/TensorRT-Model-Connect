@@ -28,14 +28,16 @@ class ImageTrace {
                                             std::vector<float>&) = 0;
 };
 
-class Pipeline final : public IVisionLanguageGeneration, public IVisionLanguageGenerationDefaults,
+class Pipeline final : public IVisionLanguageGeneration,
+                       public IVisionLanguageGenerationDefaults,
                        public ImageTrace {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
-             std::unique_ptr<ITokenizer> text, std::unique_ptr<ITokenizer> instruction, Config config);
+             std::unique_ptr<ITokenizer> text, std::unique_ptr<ITokenizer> instruction,
+             Config config);
     TextResult generate(const std::string& prompt, const float* image_pixels,
-        std::int32_t image_height, std::int32_t image_width,
-        const TextGenerationConfig& request) override;
+                        std::int32_t image_height, std::int32_t image_width,
+                        const TextGenerationConfig& request) override;
     using IVisionLanguageGeneration::generate;
     std::int32_t default_vision_max_new_tokens() const noexcept override;
     TextResult generate_with_pixels(const std::string&, const float*, std::int32_t, std::int32_t,
