@@ -953,6 +953,9 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             if (!box.is_array() || box.size() != 4)
                 throw std::invalid_argument(
                     "boxes must contain exactly four coordinates per rectangle");
+            if (!std::all_of(box.begin(), box.end(),
+                             [](const auto& value) { return value.is_number(); }))
+                throw std::invalid_argument("box coordinates must be numbers");
             request.boxes.push_back(box.get<std::array<float, 4>>());
         }
         const auto result = encoder.encode(request);

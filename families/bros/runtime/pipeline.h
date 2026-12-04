@@ -23,6 +23,9 @@ class Pipeline final : public IDocumentEncoding {
 
   private:
     std::mutex execution_;
+    // Keep uploads alive until after the engine's stream is torn down.
+    std::vector<std::int32_t> ids_, segments_;
+    std::vector<float> boxes_, mask_;
     std::unique_ptr<ITrtModule> engine_;
     Config c_;
 };

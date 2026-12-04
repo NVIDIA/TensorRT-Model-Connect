@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         check(result.at("tokens") == 2 && result.at("dim") == 2 &&
                   result.at("token_features") == std::vector<float>{1, 2, 3, 4},
               "feature dimensions changed");
-        for (int mode = 0; mode < 4; ++mode) {
+        for (int mode = 0; mode < 5; ++mode) {
             auto invalid = input;
             if (mode == 0)
                 invalid["token_ids"][0] = 4294967303ULL;
@@ -75,6 +75,8 @@ int main(int argc, char** argv) {
                 invalid["token_type_ids"][0] = -2147483649LL;
             if (mode == 3)
                 invalid["boxes"][0] = {0, 0, 0.5, 1, 0.5, 0, 0, 1};
+            if (mode == 4)
+                invalid["boxes"][0][0] = false;
             {
                 std::ofstream file(path);
                 file << invalid.dump();

@@ -23,9 +23,24 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, Config config)
     if (!engine_ || !engine_->ok() || c_.capacity != 128 || c_.hidden != 768 || c_.vocab != 30522 ||
         c_.types != 2 || c_.pad != 0)
         throw std::invalid_argument("bros unsupported engine or document profile");
+    if (engine_->input_info().size() != 4)
+        throw std::invalid_argument("bros engine must have four document inputs");
+    auto require_input = [&](const char* name, DType dtype,
+                             const std::vector<std::int64_t>& shape) {
+        if (!engine_->has_input(name) || engine_->input_is_dynamic(name) ||
+            engine_->tensor_dtype(name) != dtype || engine_->tensor_shape(name) != shape ||
+            !engine_->device_ptr(name))
+            throw std::invalid_argument(std::string("bros invalid engine input: ") + name);
+    };
+    require_input("input_ids", DType::kInt32, {1, c_.capacity});
+    require_input("token_type_ids", DType::kInt32, {1, c_.capacity});
+    require_input("bbox", DType::kFloat32, {1, c_.capacity, 4});
+    require_input("attention_mask", DType::kFloat32, {1, 1, 1, c_.capacity});
 }
 DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) {
     const std::lock_guard lock(execution_);
+    if (!engine_->ok())
+        throw std::runtime_error("bros engine is unavailable after an execution failure");
     const auto count = request.token_ids.size();
     if (count < 1 || count > static_cast<std::size_t>(c_.capacity) ||
         request.boxes.size() != count ||
@@ -33,9 +48,10 @@ DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) 
         (!request.token_type_ids.empty() && request.token_type_ids.size() != count))
         throw std::invalid_argument(
             "bros requires 1..128 tokens with matching boxes, masks and segments");
-    std::vector<std::int32_t> ids(c_.capacity, c_.pad), segments(c_.capacity, 0);
-    std::vector<float> boxes(c_.capacity * 4, 0),
-        mask(c_.capacity, -std::numeric_limits<float>::max());
+    ids_.assign(c_.capacity, c_.pad);
+    segments_.assign(c_.capacity, 0);
+    boxes_.assign(c_.capacity * 4, 0);
+    mask_.assign(c_.capacity, -std::numeric_limits<float>::max());
     bool attended = false;
     for (std::size_t i = 0; i < count; ++i) {
         const auto id = request.token_ids[i];
@@ -50,21 +66,21 @@ DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) 
             box[0] > box[2] || box[1] > box[3])
             throw std::invalid_argument(
                 "bros page boxes must be finite normalized corner rectangles");
-        ids[i] = id;
-        segments[i] = type;
-        std::copy(box.begin(), box.end(), boxes.begin() + i * 4);
+        ids_[i] = id;
+        segments_[i] = type;
+        std::copy(box.begin(), box.end(), boxes_.begin() + i * 4);
         if (active) {
-            mask[i] = 0;
+            mask_[i] = 0;
             attended = true;
         }
     }
     if (!attended)
         throw std::invalid_argument("bros requires at least one attended token");
     const auto outputs = engine_->forward(
-        {{"input_ids", tensor(ids.data(), {1, c_.capacity}, DType::kInt32)},
-         {"token_type_ids", tensor(segments.data(), {1, c_.capacity}, DType::kInt32)},
-         {"bbox", tensor(boxes.data(), {1, c_.capacity, 4}, DType::kFloat32)},
-         {"attention_mask", tensor(mask.data(), {1, 1, 1, c_.capacity}, DType::kFloat32)}});
+        {{"input_ids", tensor(ids_.data(), {1, c_.capacity}, DType::kInt32)},
+         {"token_type_ids", tensor(segments_.data(), {1, c_.capacity}, DType::kInt32)},
+         {"bbox", tensor(boxes_.data(), {1, c_.capacity, 4}, DType::kFloat32)},
+         {"attention_mask", tensor(mask_.data(), {1, 1, 1, c_.capacity}, DType::kFloat32)}});
     auto read = [&](const char* name, std::vector<std::int64_t> shape, std::size_t size) {
         const auto found = outputs.find(name);
         if (found == outputs.end() || !found->second.data ||

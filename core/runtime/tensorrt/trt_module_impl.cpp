@@ -245,6 +245,8 @@ void TrtModuleImpl::reset_execution_context() {
 }
 
 TrtModuleImpl::~TrtModuleImpl() {
+    if (stream_failed_)
+        (void)cudaStreamSynchronize(stream_);
     flush_timing_events();
     // CUDA Graphs may contain TensorRT collective launches that retain the
     // distributed communicator. Destroy the captured graph before member
@@ -595,14 +597,7 @@ void TrtModuleImpl::free_buffers() {
 // --- Forward pass (CPU → GPU → CPU) ---
 
 TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
-    try {
-        forward_async(inputs);
-    } catch (...) {
-        // A failed submission can leave earlier uploads using the caller's
-        // host buffers. Drain the stream before those buffers go out of scope.
-        sync();
-        throw;
-    }
+    forward_async(inputs);
     sync();
 
     // Download outputs — skip externally-bound buffers (they stay on device)
@@ -650,6 +645,20 @@ void TrtModuleImpl::enable_cuda_graph() {
 }
 
 void TrtModuleImpl::forward_async(const TensorMap& inputs) {
+    if (stream_failed_)
+        throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
+    try {
+        upload_host_inputs(inputs);
+        execute_enqueue();
+    } catch (...) {
+        // Callers can release host buffers when submission fails. Wait for
+        // any accepted uploads before the exception leaves this call.
+        sync();
+        throw;
+    }
+}
+
+void TrtModuleImpl::upload_host_inputs(const TensorMap& inputs) {
     // Upload inputs H2D, updating shapes for dynamic engines
     for (const auto& [name, tensor] : inputs) {
         auto it = buffers_.find(name);
@@ -681,8 +690,6 @@ void TrtModuleImpl::forward_async(const TensorMap& inputs) {
             }
         }
     }
-
-    execute_enqueue();
 }
 
 void TrtModuleImpl::execute_enqueue() {
@@ -817,14 +824,18 @@ void TrtModuleImpl::flush_timing_events() {
 void TrtModuleImpl::sync() {
     const auto status = cudaStreamSynchronize(stream_);
     collect_timing_events(false);
-    if (status != cudaSuccess)
+    if (status != cudaSuccess) {
+        stream_failed_ = true;
         throw std::runtime_error(std::string("TensorRT stream synchronization failed: ") +
                                  cudaGetErrorString(status));
+    }
 }
 
 // --- Forward device async (GPU → GPU, no sync) ---
 
 void TrtModuleImpl::forward_device_async(const DeviceTensorMap& inputs) {
+    if (stream_failed_)
+        throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
     // D2D copy input DeviceTensors into our buffers
     for (const auto& [name, dt_ptr] : inputs) {
         auto it = buffers_.find(name);
