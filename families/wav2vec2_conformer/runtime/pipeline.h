@@ -23,7 +23,10 @@ class Pipeline final : public ITranscription {
   public:
     Pipeline(std::unique_ptr<ITrtModule> module, Config config);
     TextResult transcribe(const float* audio_samples, std::int32_t num_samples,
-                          const TranscriptionConfig& config = {}) override;
+                          const TranscriptionConfig& config) override;
+
+    using ITranscription::transcribe;
+    std::int32_t default_max_output_tokens() const noexcept override;
 
   private:
     std::unique_ptr<ITrtModule> module_;

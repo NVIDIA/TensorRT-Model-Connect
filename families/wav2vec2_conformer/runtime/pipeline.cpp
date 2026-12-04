@@ -15,22 +15,30 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> module, Config config)
     : module_(std::move(module)), config_(std::move(config)) {
     if (!module_ || !module_->ok() || config_.labels.empty() || config_.blank_id < 0 ||
         static_cast<std::size_t>(config_.blank_id) >= config_.labels.size() ||
-        config_.max_frames <= 0 || config_.min_samples <= 0 || config_.max_samples < config_.min_samples ||
-        config_.sample_rate != 16000)
+        config_.max_frames <= 0 || config_.min_samples <= 0 ||
+        config_.max_samples < config_.min_samples || config_.sample_rate != 16000)
         throw std::invalid_argument("wav2vec2_conformer invalid CTC geometry");
 }
 
-TextResult Pipeline::transcribe(const float* samples, std::int32_t count, const TranscriptionConfig& request) {
+std::int32_t Pipeline::default_max_output_tokens() const noexcept {
+    return std::min(TranscriptionConfig{}.max_output_tokens, config_.max_frames);
+}
+
+TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
+                                const TranscriptionConfig& request) {
     if (!samples || count < config_.min_samples || count > config_.max_samples ||
         !std::all_of(samples, samples + count, [](float value) { return std::isfinite(value); }))
-        throw std::invalid_argument("wav2vec2_conformer requires finite mono audio within the bundle sample capacity");
+        throw std::invalid_argument(
+            "wav2vec2_conformer requires finite mono audio within the bundle sample capacity");
     if ((request.input_sample_rate != 0 && request.input_sample_rate != config_.sample_rate) ||
         request.beam_size != 1 || request.length_penalty != 1.0F || request.timestamps ||
         request.task != TranscriptionTask::kTranscribe || request.source_language != "en" ||
-        request.target_language != "en" || !request.punctuation || request.max_input_duration_seconds != 0.0F ||
-        request.segment_duration_seconds != 0.0F || request.segment_min_duration_seconds != 0.0F ||
-        request.segment_overlap_seconds != 0.0F || request.lcs_merge)
-        throw std::invalid_argument("wav2vec2_conformer supports unsegmented greedy English CTC at 16000 Hz");
+        request.target_language != "en" || !request.punctuation ||
+        request.max_input_duration_seconds != 0.0F || request.segment_duration_seconds != 0.0F ||
+        request.segment_min_duration_seconds != 0.0F || request.segment_overlap_seconds != 0.0F ||
+        request.lcs_merge)
+        throw std::invalid_argument(
+            "wav2vec2_conformer supports unsegmented greedy English CTC at 16000 Hz");
     if (request.max_output_tokens <= 0 || request.max_output_tokens > config_.max_frames)
         throw std::invalid_argument("wav2vec2_conformer output limit exceeds the bundle frame capacity");
     Tensor input;
