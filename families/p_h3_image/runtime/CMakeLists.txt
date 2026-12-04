@@ -19,7 +19,9 @@ target_include_directories(trtmc_model_p_h3_image PRIVATE ${PROJECT_SOURCE_DIR}
 target_include_directories(trtmc_model_p_h3_image SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_link_libraries(trtmc_model_p_h3_image PRIVATE trtmc_core nlohmann_json::nlohmann_json
   ${TRTMC_CUDART_LIBRARY} ICU::uc ICU::i18n)
-target_compile_options(trtmc_model_p_h3_image PRIVATE -Wall -Wextra -Wpedantic)
+# The reference evaluates the sampler's FP32 multiplies and adds separately.
+# Fused multiply-add changes the latents fed into each subsequent denoising step.
+target_compile_options(trtmc_model_p_h3_image PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
 set_target_properties(trtmc_model_p_h3_image PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_p_h3_image LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
