@@ -54,8 +54,17 @@ int main(int argc, char** argv) {
         constexpr std::int32_t expected_default = 16;
         if (config.max_new_tokens != expected_default ||
             task->default_max_new_tokens() != expected_default ||
-            task->generate_with_default_limit(prompt).token_ids != recovered.token_ids)
+            task->generate_with_default_limit(prompt).token_ids != recovered.token_ids ||
+            task->generate(prompt).token_ids != recovered.token_ids)
             throw std::runtime_error("Youtu did not apply its default generation limit");
+        bool rejected_explicit_default = false;
+        try {
+            task->generate(prompt, trtmc::TextGenerationConfig{});
+        } catch (const std::invalid_argument&) {
+            rejected_explicit_default = true;
+        }
+        if (!rejected_explicit_default)
+            throw std::runtime_error("Youtu accepted an explicit limit beyond remaining capacity");
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("Youtu request state leaked after rejection");
         std::cout << results.dump() << '\n';

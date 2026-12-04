@@ -601,7 +601,12 @@ class ITextGeneration : public virtual ITask {
         return generate(prompt, config);
     }
     virtual TextResult generate(const std::string& prompt,
-                                const TextGenerationConfig& config = {}) = 0;
+                                const TextGenerationConfig& config = omitted_config()) = 0;
+
+  protected:
+    // The shared object supplies a single value for an omitted config. Its
+    // contents retain the legacy defaults for Tasks without an override.
+    static const TextGenerationConfig& omitted_config() noexcept;
 };
 
 struct StructuredDecisionRequest {
