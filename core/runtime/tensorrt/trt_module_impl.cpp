@@ -19,6 +19,12 @@ namespace trtmc {
 
 namespace {
 
+void check_io_status(cudaError_t status, const char* operation, const std::string& name) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("TensorRT ") + operation + " failed for " + name +
+                                 ": " + cudaGetErrorString(status));
+}
+
 bool engine_has_io_tensor(nvinfer1::ICudaEngine* engine, const std::string& expected_name) {
     for (int32_t index = 0; index < engine->getNbIOTensors(); ++index) {
         const char* name = engine->getIOTensorName(index);
@@ -589,7 +595,14 @@ void TrtModuleImpl::free_buffers() {
 // --- Forward pass (CPU → GPU → CPU) ---
 
 TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
-    forward_async(inputs);
+    try {
+        forward_async(inputs);
+    } catch (...) {
+        // A failed submission can leave earlier uploads using the caller's
+        // host buffers. Drain the stream before those buffers go out of scope.
+        sync();
+        throw;
+    }
     sync();
 
     // Download outputs — skip externally-bound buffers (they stay on device)
@@ -616,9 +629,7 @@ TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
         auto& staging = host_output_staging_[name];
         const auto status =
             cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
-        if (status != cudaSuccess)
-            throw std::runtime_error("TensorRT output transfer failed for " + name + ": " +
-                                     cudaGetErrorString(status));
+        check_io_status(status, "output transfer", name);
 
         Tensor t;
         t.data = staging.data();
@@ -656,13 +667,17 @@ void TrtModuleImpl::forward_async(const TensorMap& inputs) {
 
         auto copy_bytes = std::min(tensor.nbytes(), entry.nbytes);
         if (copy_bytes > 0 && tensor.data) {
-            cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes, cudaMemcpyHostToDevice, stream_);
+            const auto status = cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes,
+                                                cudaMemcpyHostToDevice, stream_);
+            check_io_status(status, "input transfer", name);
             // A short upload must not inherit bytes from an earlier request.
             // External state and dynamically shaped buffers retain their own
             // lifetime and shape contracts.
             if (!entry.is_external && !entry.is_dynamic && copy_bytes < entry.nbytes) {
-                cudaMemsetAsync(static_cast<char*>(entry.d_ptr) + copy_bytes, 0,
-                                entry.nbytes - copy_bytes, stream_);
+                const auto clear_status =
+                    cudaMemsetAsync(static_cast<char*>(entry.d_ptr) + copy_bytes, 0,
+                                    entry.nbytes - copy_bytes, stream_);
+                check_io_status(clear_status, "input padding", name);
             }
         }
     }
