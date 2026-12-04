@@ -310,6 +310,7 @@ tasks:
   image_features: &image_features
     performance: {output_grader: parity_numeric, output_grader_params: {min_cosine: 0.99}}
   image_to_token_and_pooled_features: *image_features
+  image_to_token_features: *image_features
 
   object_detection:
     absolute: [coco]
@@ -441,6 +442,14 @@ tasks:
     supplementary: [{check: world_model_parity, suite: coco-initial-image-video-10, min_psnr_db: 30.0, min_ssim: 0.95}]
     performance: {<<: *media_policy, suite: coco-initial-image-video-1}
   text_to_audio_video:
+    reference: {precision: bf16}
+    supplementary: [{check: geneval, entry: vbench-objects, suite: vbench-objects-20, metric: clip_t, video: true,
+                     detector: google/owlv2-base-patch16-ensemble,
+                     detector_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d,
+                     clip_model: openai/clip-vit-large-patch14, clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41,
+                     detector_threshold: 0.2, gate: {margin: 1.0}}]
+    performance: *media_policy
+  text_to_video:
     reference: {precision: bf16}
     supplementary: [{check: geneval, entry: vbench-objects, suite: vbench-objects-20, metric: clip_t, video: true,
                      detector: google/owlv2-base-patch16-ensemble,
