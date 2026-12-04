@@ -40,6 +40,41 @@ def _list_option(config, name: str) -> set[str]:
     }
 
 
+def _collected_e2e_entries(items) -> tuple[list[tuple[str, set[str]]], set[str]]:
+    """Collect (case_name, owner_tokens) and family directory names from pytest items only."""
+    entries: list[tuple[str, set[str]]] = []
+    family_dirs: set[str] = set()
+    for item in items:
+        if not (item.originalname.startswith("test_") and item.originalname.endswith("e2e")):
+            continue
+        if not hasattr(item, "callspec"):
+            continue
+        params = item.callspec.params
+        cname = params.get("case_name")
+        if not isinstance(cname, str):
+            continue
+        owners: set[str] = {cname}
+        parts = Path(str(item.path)).parts
+        if "families" in parts:
+            fidx = parts.index("families")
+            if fidx + 1 < len(parts):
+                fam = parts[fidx + 1]
+                owners.add(fam)
+                family_dirs.add(fam)
+        for val in params.values():
+            if isinstance(val, str):
+                owners.add(val)
+            elif isinstance(val, dict):
+                for key in ("name", "model", "family"):
+                    if isinstance(val.get(key), str):
+                        owners.add(val[key])
+        if cname in CASES:
+            manifest, _ = CASES[cname]
+            owners.update({FAMILY, manifest["name"]})
+        entries.append((cname, owners))
+    return entries, family_dirs
+
+
 def _check_selection(request, case_name: str) -> None:
     config = request.config
     families = _list_option(config, "--e2e-model")
@@ -51,21 +86,16 @@ def _check_selection(request, case_name: str) -> None:
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _list_option(config, "--e2e-testcase")
-    e2e_items = [
-        item
-        for item in request.session.items
-        if item.originalname.startswith("test_") and item.originalname.endswith("e2e")
-    ]
-    if cases and not families:
-        all_cases = {
-            item.callspec.params.get("case_name")
-            for item in e2e_items
-            if hasattr(item, "callspec")
-        }
+    entries, collected_family_dirs = _collected_e2e_entries(request.session.items)
+
+    # Validate --e2e-testcase against all collected E2E items before any early skip so combined
+    # selectors like --e2e-model=other --e2e-testcase=not-a-case fail instead of skipping silently.
+    if cases:
+        all_cases = {cname for cname, _ in entries}
         if cases - all_cases:
             pytest.fail(f"Requested testcases were not collected: {sorted(cases - all_cases)}")
-    if families and not families.intersection({FAMILY, *MANIFESTS, *CASES}):
-        pytest.skip("Another model family was selected")
+
+    qwen4_tokens = {FAMILY, *MANIFESTS, *CASES}
     eligible = (
         set(CASES)
         if not families or FAMILY in families
@@ -77,39 +107,34 @@ def _check_selection(request, case_name: str) -> None:
     )
     if cases:
         eligible &= cases
-    if families and not eligible:
-        if cases:
-            for item in e2e_items:
-                if not hasattr(item, "callspec"):
-                    continue
-                other_case = item.callspec.params.get("case_name")
-                if other_case in CASES or other_case not in cases:
-                    continue
-                parts = Path(str(item.path)).parts
-                owner_tokens = {other_case}
-                if "families" in parts:
-                    fidx = parts.index("families")
-                    if fidx + 1 < len(parts):
-                        owner_family = parts[fidx + 1]
-                        owner_tokens.add(owner_family)
-                        mdir = Path(*parts[: fidx + 2]) / "tests" / "manifests"
-                        if mdir.is_dir():
-                            for mp in mdir.glob("*.json"):
-                                try:
-                                    md = json.loads(mp.read_text(encoding="utf-8"))
-                                except Exception:
-                                    continue
-                                if any(
-                                    tc.get("name") == other_case for tc in md.get("testcases", ())
-                                ) and isinstance(md.get("name"), str):
-                                    owner_tokens.add(md["name"])
-                if families.intersection(owner_tokens):
-                    pytest.skip("Another model family's testcase matched both selectors")
-        pytest.fail("No Qwen4-MoE case matches both --e2e-model and --e2e-testcase selectors")
-    if case_name not in eligible:
-        pytest.skip("Another testcase was selected")
-    if not families and not cases and os.environ.get("TRTMC_E2E") != "1":
-        pytest.skip("Select a Qwen4-MoE E2E testcase explicitly or set TRTMC_E2E=1")
+
+    if not families and not cases:
+        if os.environ.get("TRTMC_E2E") != "1":
+            pytest.skip("Select a Qwen4-MoE E2E testcase explicitly or set TRTMC_E2E=1")
+        return
+
+    if eligible:
+        if case_name not in eligible:
+            pytest.skip("Another testcase was selected")
+        return
+
+    if families and cases:
+        unresolved_model_tokens = families - qwen4_tokens - collected_family_dirs
+        other_matched = any(
+            other_case in cases
+            and (bool(families & other_owners) or bool(unresolved_model_tokens))
+            for other_case, other_owners in entries
+            if other_case not in CASES
+        )
+        if other_matched:
+            pytest.skip("Another model family's testcase matched both selectors")
+        pytest.fail("No collected E2E case matches both --e2e-model and --e2e-testcase selectors")
+
+    if families and not families.intersection(qwen4_tokens):
+        pytest.skip("Another model family was selected")
+    if cases:
+        pytest.skip("Another model family's testcase was selected")
+    pytest.fail("No Qwen4-MoE E2E testcase matched the requested selection")
 
 
 def _checkpoint(manifest: dict) -> Path:
