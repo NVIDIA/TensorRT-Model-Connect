@@ -13,13 +13,13 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unicode/normalizer2.h>
+#include <unicode/regex.h>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unicode/regex.h>
-#include <unicode/normalizer2.h>
-#include <unicode/unistr.h>
 
 namespace trtmc::hrm_text {
 namespace {
@@ -210,11 +210,10 @@ inline bool is_digit(char32_t cp) {
 
 inline bool is_whitespace(char32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C // VT, FF
-           || cp == 0xA0                   // non-breaking space
+           || cp == 0xA0                     // non-breaking space
            || (cp >= 0x2000 && cp <= 0x200A) // en quad through hair space
-           || cp == 0x85 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029
-           || cp == 0x202F || cp == 0x205F
-           || cp == 0x3000;                // ideographic space
+           || cp == 0x85 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+           cp == 0x205F || cp == 0x3000; // ideographic space
 }
 
 // BLOOM punctuation set: .,!?...
@@ -621,7 +620,8 @@ class BpeTokenizer final : public ITokenizer {
         }
         if (text.empty()) {
             if (mAddSpecialTokens)
-                for (const auto id : mPostEosIds) result.push_back(id);
+                for (const auto id : mPostEosIds)
+                    result.push_back(id);
             return result;
         }
         auto segments = split_added_tokens(text);
@@ -659,7 +659,6 @@ class BpeTokenizer final : public ITokenizer {
 
   private:
     BpeTokenizer() = default;
-
 
     std::string normalize_text(const std::string& source) const {
         std::string text = source;
@@ -950,9 +949,10 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& tok : added) {
             std::string content = tok.at("content").get<std::string>();
             const auto& token_id = tok.at("id");
-            if (!token_id.is_number_integer() || token_id < 0 ||
-                token_id >= id_limit || content.empty())
-                throw std::runtime_error("Invalid tokenizer.json: invalid added token ID or content");
+            if (!token_id.is_number_integer() || token_id < 0 || token_id >= id_limit ||
+                content.empty())
+                throw std::runtime_error(
+                    "Invalid tokenizer.json: invalid added token ID or content");
             const auto id = token_id.get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
@@ -1077,10 +1077,13 @@ class BpeTokenizer final : public ITokenizer {
             const auto& stage = stages[index];
             if (stage.value("type", "") != "Split" || stage.value("behavior", "") != "Isolated" ||
                 stage.value("invert", false) || !stage.at("pattern").contains("Regex"))
-                throw std::runtime_error("hrm_text requires isolated, non-inverted Unicode regex splits");
+                throw std::runtime_error(
+                    "hrm_text requires isolated, non-inverted Unicode regex splits");
             UErrorCode status = U_ZERO_ERROR;
-            const auto expression = icu::UnicodeString::fromUTF8(stage.at("pattern").at("Regex").get<std::string>());
-            std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(expression, 0, status));
+            const auto expression =
+                icu::UnicodeString::fromUTF8(stage.at("pattern").at("Regex").get<std::string>());
+            std::unique_ptr<icu::RegexPattern> pattern(
+                icu::RegexPattern::compile(expression, 0, status));
             if (U_FAILURE(status) || !pattern)
                 throw std::runtime_error("hrm_text cannot compile its Unicode split expression");
             mRegexSplits.push_back(std::move(pattern));
@@ -1088,7 +1091,8 @@ class BpeTokenizer final : public ITokenizer {
         const auto& bytelevel = stages[1];
         if (bytelevel.value("type", "") != "ByteLevel" || bytelevel.value("use_regex", true) ||
             bytelevel.value("add_prefix_space", false))
-            throw std::runtime_error("hrm_text requires ByteLevel without an additional regex or prefix space");
+            throw std::runtime_error(
+                "hrm_text requires ByteLevel without an additional regex or prefix space");
     }
 
     std::vector<std::string> unicode_pre_tokenize(const std::string& text) const {
@@ -1103,7 +1107,8 @@ class BpeTokenizer final : public ITokenizer {
                     throw std::runtime_error("hrm_text cannot initialize a Unicode split matcher");
                 std::int32_t cursor = 0;
                 auto append = [&](std::int32_t begin, std::int32_t end) {
-                    if (begin == end) return;
+                    if (begin == end)
+                        return;
                     std::string value;
                     source.tempSubStringBetween(begin, end).toUTF8String(value);
                     next.push_back(std::move(value));
@@ -1295,8 +1300,6 @@ class BpeTokenizer final : public ITokenizer {
     std::vector<int32_t> mPostEosIds;
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kMamba;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
-
-
 };
 
 } // namespace
@@ -1307,4 +1310,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::hrm_text

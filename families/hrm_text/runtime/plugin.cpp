@@ -15,7 +15,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("hrm_text does not support --kv-cache-size");
     auto section = [&](const char* name) {
         const auto* found = context.reader.find_section(name);
-        if (!found || found->length == 0) throw std::runtime_error(std::string("hrm_text missing section: ") + name);
+        if (!found || found->length == 0)
+            throw std::runtime_error(std::string("hrm_text missing section: ") + name);
         return context.reader.read_section(name);
     };
     const auto data = section("runtime.json");
@@ -29,6 +30,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.bos_token_id = json.at("bos_token_id");
     config.eos_token_id = json.at("eos_token_id");
     const auto plan = section("model.plan"), tokenizer = section("tokenizer.json");
-    return new trtmc::hrm_text::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+    return new trtmc::hrm_text::Pipeline(
+        context.backend.create_module(plan.data(), plan.size(), {}),
         trtmc::hrm_text::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }
