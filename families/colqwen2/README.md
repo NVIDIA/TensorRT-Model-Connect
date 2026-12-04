@@ -6,6 +6,7 @@ This family owns `vidore/colqwen2-v1.0-hf`, revision
 
 The FP32 profile supports one 224×224 RGB document image or a text query,
 with at most 128 tokens including the published prompt and augmentation tokens.
+Raw query text is limited to 16 KiB before tokenization.
 It returns every normalized 128-dimensional token vector. The family implements
 Qwen2-VL temporal patch projection, spatial rotary vision attention, patch
 merging, causal text decoding and projection through TensorRT. CPU preprocessing
