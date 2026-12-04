@@ -19,7 +19,7 @@ struct Config {
     std::int32_t sample_rate{16000};
 };
 
-class Pipeline final : public ITranscription {
+class Pipeline final : public ITranscription, public ITranscriptionDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> module, Config config);
     TextResult transcribe(const float* audio_samples, std::int32_t num_samples,

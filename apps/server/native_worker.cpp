@@ -837,6 +837,7 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
                     throw ProtocolError("config must be an object");
                 validate_fields(value, {"max_output_tokens"});
                 TranscriptionConfig config;
+                config.max_output_tokens = transcription->default_max_output_tokens();
                 assign(value, "max_output_tokens", config.max_output_tokens);
                 if (config.max_output_tokens <= 0)
                     throw ProtocolError("config.max_output_tokens must be positive");
