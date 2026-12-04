@@ -219,9 +219,9 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
-    capacity = request.max_sequence_length or 128
-    if not 1 <= capacity <= config["max_position_embeddings"]:
-        raise ValueError("hrm_text sequence capacity exceeds checkpoint positions")
+    capacity = 128 if request.max_sequence_length is None else request.max_sequence_length
+    if not 2 <= capacity <= config["max_position_embeddings"]:
+        raise ValueError("hrm_text sequence capacity must allow a prompt token and a continuation")
     weights = load_weights(root, config)
     writer.set_header(family="hrm_text", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", compile_engine(config, weights, capacity, request.verbose))

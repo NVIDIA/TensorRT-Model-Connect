@@ -595,14 +595,13 @@ class ITextGeneration : public virtual ITask {
     static constexpr const char* kTask = "text_generation";
     const char* task() const noexcept override { return kTask; }
     virtual std::int32_t default_max_new_tokens() const = 0;
-    virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
-    TextResult generate_with_default_limit(const std::string& prompt, TextGenerationConfig config) {
+    virtual TextResult generate(const std::string& prompt,
+                                const TextGenerationConfig& config = {}) = 0;
+    TextResult generate_with_default_limit(const std::string& prompt,
+                                           TextGenerationConfig config = {}) {
         if (auto* defaults = dynamic_cast<ITextGenerationRequestDefaults*>(this))
             return defaults->generate_with_default_limit(prompt, std::move(config));
         return generate(prompt, config);
-    }
-    TextResult generate(const std::string& prompt) {
-        return generate_with_default_limit(prompt, TextGenerationConfig{});
     }
 };
 
