@@ -20,7 +20,7 @@ MANIFEST = json.loads((Path(__file__).parent / "manifests/ddpm-cifar10.json").re
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     models = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if cases and case["name"] not in cases:
             continue
         marks = [] if models or cases else [pytest.mark.skip(reason="select DDPM E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -85,7 +85,8 @@ def _native_denoiser(plan, sample, timestep):
     return output.cpu().numpy()
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import torch
     from diffusers import DDPMScheduler, UNet2DModel
 
