@@ -28,5 +28,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.context_length = json.at("context_length");
     config.horizon_length = json.at("horizon_length");
     const auto plan = section("forecast.plan");
-    return new timesfm2_5::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}), config);
+    return new timesfm2_5::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+                                    config);
 }
