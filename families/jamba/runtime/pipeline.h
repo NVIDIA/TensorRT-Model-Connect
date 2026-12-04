@@ -27,7 +27,7 @@ struct Config {
     std::vector<StateSpec> states;
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);

@@ -623,7 +623,8 @@ class ITextGeneration : public virtual ITask {
     }
     TextResult generate(const std::string& prompt) {
         TextGenerationConfig config;
-        config.max_new_tokens = default_max_new_tokens();
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            config.max_new_tokens = defaults->default_max_new_tokens();
         return generate(prompt, config);
     }
     virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
