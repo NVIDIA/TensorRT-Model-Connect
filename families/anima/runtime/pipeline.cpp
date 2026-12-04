@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/anima/runtime/pipeline.h"
+
 #include "trtmc/internal/config.h"
 
 #include <algorithm>

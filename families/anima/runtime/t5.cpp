@@ -16,7 +16,7 @@ constexpr std::int32_t kUnknownId = 2;
 constexpr std::int32_t kEndId = 1;
 constexpr std::size_t kVocabularySize = 32100;
 constexpr std::string_view kWhitespace = " \t\n\r\f\v";
-}
+} // namespace
 
 T5Tokenizer::T5Tokenizer(const nlohmann::json& description) {
     const auto& model = description.at("model");
@@ -38,8 +38,8 @@ T5Tokenizer::T5Tokenizer(const nlohmann::json& description) {
         minimum_score = std::min(minimum_score, score);
         std::size_t node = 0;
         for (const char byte : token) {
-            const auto [next, inserted] = vocabulary_[node].children.try_emplace(
-                byte, vocabulary_.size());
+            const auto [next, inserted] =
+                vocabulary_[node].children.try_emplace(byte, vocabulary_.size());
             node = next->second;
             if (inserted)
                 vocabulary_.emplace_back();
