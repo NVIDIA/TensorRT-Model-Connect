@@ -9,6 +9,8 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
+#include <mutex>
+
 namespace trtmc::xmod {
 
 struct Config {
@@ -25,6 +27,7 @@ class Pipeline final : public IEncoding {
     EmbeddingResult encode(const std::string& text) override;
 
   private:
+    std::mutex encode_mutex_;
     std::unique_ptr<ITrtModule> encoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;

@@ -342,7 +342,10 @@ class UnigramTokenizer final : public ITokenizer {
         std::vector<int32_t> ids;
         auto encode_plain = [&](const std::string& span) {
             for (const auto& word : whitespace_split(span)) {
-                auto word_ids = viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
+                const auto piece = word.compare(0, kMetaspaceChar.size(), kMetaspaceChar) == 0
+                                       ? word
+                                       : kMetaspaceChar + word;
+                auto word_ids = viterbi_encode(piece, mTrie, mUnkId, mUnkScore);
                 ids.insert(ids.end(), word_ids.begin(), word_ids.end());
             }
         };
@@ -533,10 +536,6 @@ class UnigramTokenizer final : public ITokenizer {
             mLowercase = true;
             return;
         }
-        if (ntype == "Prepend") {
-            // Marian-style: prepend a string (e.g., "▁") to input
-            mAddPrefixSpace = true;
-        }
     }
 
     void parse_normalizer(const nlohmann::json& j) {
@@ -552,31 +551,20 @@ class UnigramTokenizer final : public ITokenizer {
     }
 
     void parse_pre_tokenizer(const nlohmann::json& j) {
-        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
-            return;
-        auto& pt = j["pre_tokenizer"];
-        std::string ptype = pt.value("type", "");
-
-        if (ptype == "Metaspace") {
-            if (pt.value("prepend_scheme", "always") != "always" ||
-                !pt.value("add_prefix_space", true))
-                throw std::runtime_error("xmod requires Metaspace to prepend on each word");
-            mAddPrefixSpace = pt.value("add_prefix_space", true);
-        } else if (ptype == "Sequence") {
-            // Look for Metaspace inside the sequence
-            if (pt.contains("pretokenizers")) {
-                for (auto& sub : pt["pretokenizers"]) {
-                    if (sub.value("type", "") == "Metaspace") {
-                        if (sub.value("prepend_scheme", "always") != "always" ||
-                            !sub.value("add_prefix_space", true))
-                            throw std::runtime_error(
-                                "xmod requires Metaspace to prepend on each word");
-                        mAddPrefixSpace = sub.value("add_prefix_space", true);
-                        break;
-                    }
-                }
-            }
+        const auto& pre = j.at("pre_tokenizer");
+        const auto* meta = &pre;
+        if (pre.value("type", "") == "Sequence") {
+            const auto& stages = pre.at("pretokenizers");
+            if (!stages.is_array() || stages.size() != 2 ||
+                stages[0].value("type", "") != "WhitespaceSplit")
+                throw std::runtime_error("xmod requires WhitespaceSplit followed by Metaspace");
+            meta = &stages[1];
         }
+        if (meta->value("type", "") != "Metaspace" ||
+            meta->value("replacement", "") != kMetaspaceChar ||
+            meta->value("prepend_scheme", "always") != "always" ||
+            !meta->value("add_prefix_space", true) || !meta->value("split", true))
+            throw std::runtime_error("xmod requires split Metaspace with its published prefix");
     }
 
     void parse_added_tokens(const nlohmann::json& j) {
@@ -623,14 +611,17 @@ class UnigramTokenizer final : public ITokenizer {
             }
             if (!item.contains("SpecialToken"))
                 continue;
-            std::string tok_str = item["SpecialToken"].value("id", "");
-            auto it = mTokenToId.find(tok_str);
-            if (it == mTokenToId.end())
-                continue;
+            const auto key = item.at("SpecialToken").at("id").get<std::string>();
+            const auto& ids = pp.at("special_tokens").at(key).at("ids");
+            if (!ids.is_array() || ids.size() != 1)
+                throw std::runtime_error("xmod requires single-token template specials");
+            const auto& id = ids.front();
+            if (!id.is_number_integer() || id < 0 || id >= mIdToToken.size())
+                throw std::runtime_error("xmod template special ID is outside the vocabulary");
             if (!seen_sequence && mBosId < 0)
-                mBosId = it->second;
+                mBosId = id.get<std::int32_t>();
             else
-                mEosId = it->second;
+                mEosId = id.get<std::int32_t>();
         }
     }
 
@@ -669,6 +660,8 @@ class UnigramTokenizer final : public ITokenizer {
             mBosId = find_id("<s>", "[CLS]");
         if (mEosId < 0)
             mEosId = find_id("</s>", "[SEP]");
+        if (mAddSpecialTokens && (mBosId < 0 || mEosId < 0))
+            throw std::runtime_error("xmod requires a CLS and EOS token frame");
         int32_t padId = find_id("<pad>", "[PAD]");
 
         // Build decode skip set
@@ -692,7 +685,6 @@ class UnigramTokenizer final : public ITokenizer {
     bool mAddSpecialTokens = true;
     std::unique_ptr<PrecompiledNormalizer> mPrecompiled;
     bool mLowercase = false;
-    bool mAddPrefixSpace = true;
 
     int32_t mBosId = -1;
     int32_t mEosId = -1;

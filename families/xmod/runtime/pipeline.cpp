@@ -32,6 +32,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokeniz
 }
 
 EmbeddingResult Pipeline::encode(const std::string& text) {
+    const std::lock_guard lock(encode_mutex_);
     auto ids = tokenizer_->encode(text);
     const auto length = config_.max_sequence_length;
     if (ids.empty() || ids.size() > static_cast<std::size_t>(length))

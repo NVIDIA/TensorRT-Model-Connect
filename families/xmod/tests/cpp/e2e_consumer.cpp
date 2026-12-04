@@ -5,6 +5,7 @@
 
 #include "families/xmod/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -17,7 +18,8 @@ int main(int argc, char** argv) {
         if (argc != 4)
             throw std::invalid_argument("usage: xmod_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
         std::ifstream input(argv[3]);
-        const auto requests = nlohmann::json::parse(input);
+        const auto payload = nlohmann::json::parse(input);
+        const auto& requests = payload.at("texts");
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IEncoding*>(model.get());
         if (!task || std::string(task->task()) != "encoding")
@@ -33,14 +35,16 @@ int main(int argc, char** argv) {
                                {"dim", result.dim},
                                {"source_ids", tokenizer->encode(text)}});
         }
+        const auto capacity = payload.at("capacity").get<std::size_t>();
+        const auto overflow = payload.at("overflow").get<std::string>();
+        if (tokenizer->encode(overflow).size() != capacity + 1)
+            throw std::runtime_error(
+                "X-MOD overflow fixture disagrees with the reference tokenizer");
         bool rejected = false;
         try {
-            std::string overflow;
-            for (int i = 0; i < 1024; ++i)
-                overflow += "overflow ";
             task->encode(overflow);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
+        } catch (const trtmc::internal::ConfigError& error) {
+            rejected = std::string_view(error.what()) == "xmod text exceeds the bundle capacity";
         }
         if (!rejected)
             throw std::runtime_error("X-MOD accepted text beyond its capacity");

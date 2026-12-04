@@ -75,6 +75,7 @@ def _reference(model_dir, texts, capacity):
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
+    from transformers import AutoTokenizer
     from families.xmod.tests.encoder_check import check_encoder
 
     assert case["reference_precision"] == "fp32"
@@ -90,7 +91,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(helper_build, check=True, timeout=1800)
     consumer = native_build / "xmod_e2e"
     assert consumer.is_file()
-    texts = [*case["texts"], case["texts"][0]]
+    capacity = MANIFEST["max_sequence_length"]
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+    boundary = " ".join(["test"] * (capacity - 2))
+    overflow = boundary + " test"
+    assert len(tokenizer.encode(boundary)) == capacity
+    assert len(tokenizer.encode(overflow)) == capacity + 1
+    texts = [*case["texts"], "▁hello", boundary, case["texts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})
@@ -104,7 +111,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                            MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
                            tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
-    requests.write_text(json.dumps(texts, ensure_ascii=False))
+    requests.write_text(json.dumps({"texts": texts, "overflow": overflow, "capacity": capacity},
+                                   ensure_ascii=False))
     with evidence_stage("native"):
         command = [str(consumer), str(bundle), str(runtime), str(requests)]
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)

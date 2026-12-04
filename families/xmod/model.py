@@ -199,6 +199,20 @@ def build(request, writer):
             or not isinstance(model.get("vocab"), list)):
         raise ValueError("xmod requires its upstream Unigram tokenizer")
     model["type"] = "Unigram"
+    meta = tokenizer.get("pre_tokenizer") or {}
+    if meta.get("type") == "Sequence":
+        stages = meta.get("pretokenizers", [])
+        if len(stages) != 2 or stages[0].get("type") != "WhitespaceSplit":
+            raise ValueError("xmod requires WhitespaceSplit followed by Metaspace")
+        meta = stages[1]
+    if (
+        meta.get("type") != "Metaspace"
+        or meta.get("replacement") != "▁"
+        or meta.get("prepend_scheme", "always") != "always"
+        or meta.get("add_prefix_space", True) is not True
+        or meta.get("split", True) is not True
+    ):
+        raise ValueError("xmod requires split Metaspace with its published prefix")
     weights = load_weights(root, config)
     plan = compile_engine(config, weights, capacity, request.verbose)
     writer.set_header(family="xmod", task=request.task, backend=request.backend)
