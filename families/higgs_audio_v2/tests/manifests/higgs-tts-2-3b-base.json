@@ -12,13 +12,6 @@
   "max_sequence_length": 512,
   "trust_remote_code": false,
   "bundle": "higgs-tts-2-3b-base.bundle",
-  "components": [
-    {
-      "hf_id": "bosonai/higgs-audio-v2-tokenizer",
-      "hf_revision": "815a03f1b57dcb5ae918db415f22cd0c8a6f0f54",
-      "local_dir": "audio_tokenizer"
-    }
-  ],
   "testcases": [
     {
       "name": "higgs-tts-2-3b-base-fp32",
