@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/instructblip-flan-t5-xl.json").read_tex
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select InstructBLIP E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -117,7 +117,8 @@ def _check_tokenizers(root, consumer, tmp_path):
     assert actual == expected
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
 
     from families.instructblip.tests.graph_check import check_graph
@@ -127,7 +128,12 @@ def test_official_checkpoint_e2e(case, tmp_path):
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    consumer = runtime / "instructblip_e2e"
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "instructblip_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    consumer = native_build / "instructblip_e2e"
     assert consumer.is_file()
     _check_tokenizers(root, consumer, tmp_path)
     images = _images()
