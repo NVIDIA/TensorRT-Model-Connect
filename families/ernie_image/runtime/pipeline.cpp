@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/ernie_image/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 #include "families/ernie_image/runtime/noise.h"
 #include <algorithm>
 #include <cmath>
@@ -42,21 +43,21 @@ ImageResult Pipeline::generate_image(const std::string& prompt, const ImageGener
     if (config.num_samples != 1 || (config.height != 0 && config.height != 64) ||
         (config.width != 0 && config.width != 64) || steps <= 0 || steps > 1000 ||
         !std::isfinite(guidance) || guidance < 0 || config.cfg_scale != -1 || config.sde_gamma != -1)
-        throw std::invalid_argument("ernie_image requires one 64x64 image, 1..1000 steps and finite guidance");
+        throw internal::ConfigError("ernie_image requires one 64x64 image, 1..1000 steps and finite guidance");
     constexpr std::size_t kMaximumPromptBytes = 8 * 1024;
     if (prompt.size() > kMaximumPromptBytes ||
         (guidance > 1 && config.negative_prompt.size() > kMaximumPromptBytes))
-        throw std::invalid_argument("ernie_image prompt exceeds 8 KiB");
+        throw internal::ConfigError("ernie_image prompt exceeds 8 KiB");
     auto ids = tokenizer_.encode(prompt);
     std::vector<std::int32_t> negative;
     if (guidance > 1)
         negative = tokenizer_.encode(config.negative_prompt);
     if (ids.size() > 128 || negative.size() > 128)
-        throw std::invalid_argument("ernie_image prompt exceeds 128 tokens");
+        throw internal::ConfigError("ernie_image prompt exceeds 128 tokens");
     auto sample = config.initial_latents;
     if (!sample.empty() && (sample.size() != 256 ||
         !std::all_of(sample.begin(), sample.end(), [](float x) { return std::isfinite(x); })))
-        throw std::invalid_argument("ernie_image initial_latents must contain 256 finite packed CHW values");
+        throw internal::ConfigError("ernie_image initial_latents must contain 256 finite packed CHW values");
     if (sample.empty()) {
         const auto seed = config.seed >= 0 ? static_cast<std::uint32_t>(config.seed) : std::random_device{}();
         sample = Noise(seed).normal(256);
