@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/olmoe-1b-7b.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select OLMoE E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -76,17 +76,23 @@ def _reference(model_dir, prompts, max_new_tokens):
     return results
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     from families.olmoe.tests.decoder_check import check_cached_decoder
     check_cached_decoder()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "olmoe"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "olmoe_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_olmoe.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "olmoe_e2e"
+    consumer = native_build / "olmoe_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
