@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/videomae/reference/adapter.py
+
+# Deterministic 224x224x16 box-masked reconstruction against VideoMAEForPreTraining (single-pass; no steps/guidance).
+request:
+  height: 224
+  width: 224
+  num_frames: 16
+  num_steps: null
+  guidance_scale: null
+  prompt: ""
+  mask: {kind: box, top: 64, left: 96, height: 96, width: 80}
