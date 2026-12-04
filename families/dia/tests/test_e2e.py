@@ -84,7 +84,7 @@ def processor(root):
     )
 
 
-def check_tokenizer(root, runtime, tmp_path):
+def check_tokenizer(root, native_build, tmp_path):
     from transformers import DiaTokenizer
 
     tokenizer = DiaTokenizer.from_pretrained(root, trust_remote_code=False)
@@ -100,7 +100,7 @@ def check_tokenizer(root, runtime, tmp_path):
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     actual = json.loads(
         subprocess.run(
-            [str(runtime / "dia_tokenizer"), str(inputs)],
+            [str(native_build / "dia_tokenizer"), str(inputs)],
             check=True,
             capture_output=True,
             text=True,
@@ -183,9 +183,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(tmp_path), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "dia_e2e", "dia_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "dia"
     assert (runtime / "libtrtmc_model_dia.so").is_file()
-    check_tokenizer(root, runtime, tmp_path)
+    check_tokenizer(root, native_build, tmp_path)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -224,7 +229,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "dia_e2e"), str(bundle), str(runtime), str(inputs), str(tmp_path)]
+        command = [str(native_build / "dia_e2e"), str(bundle), str(runtime), str(inputs), str(tmp_path)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -246,7 +251,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         output = tmp_path / "speech.wav"
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "generate-audio",
             str(bundle),
             "--runtime-root",
