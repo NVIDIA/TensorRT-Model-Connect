@@ -16,7 +16,7 @@ if(TRTMC_BUILD_TESTS)
   add_executable(ernie_image_e2e ${PROJECT_SOURCE_DIR}/families/ernie_image/tests/cpp/e2e_consumer.cpp)
   target_include_directories(ernie_image_e2e PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(ernie_image_e2e PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json)
+  target_link_libraries(ernie_image_e2e PRIVATE trtmc_runtime trtmc_core trtmc_c nlohmann_json::nlohmann_json)
   add_executable(ernie_image_inputs
     ${PROJECT_SOURCE_DIR}/families/ernie_image/tests/cpp/inputs_consumer.cpp tokenizer.cpp)
   target_include_directories(ernie_image_inputs PRIVATE ${PROJECT_SOURCE_DIR})

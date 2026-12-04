@@ -102,6 +102,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32" and not MANIFEST["trust_remote_code"]
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    if not (native_build / "CMakeCache.txt").is_file():
+        raise RuntimeError("ERNIE Image E2E requires TRTMC_NATIVE_BUILD_DIR for an installed runtime")
     helper_build = ["cmake", "--build", str(native_build), "--target", "ernie_image_e2e", "ernie_image_inputs"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
