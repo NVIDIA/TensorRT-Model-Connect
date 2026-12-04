@@ -28,7 +28,7 @@ PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/colqwen2/tes
 ```
 
 Point `TRTMC_RUNTIME_ROOT` at the directory containing `trtmc` and the runtime
-libraries. Build `test_colqwen2_e2e` with `TRTMC_BUILD_TESTS=ON` in
+libraries. Build `colqwen2_e2e` with `TRTMC_BUILD_TESTS=ON` in
 `TRTMC_NATIVE_BUILD_DIR`. Set `TRTMC_BINARY` if the executable is stored outside
 the runtime directory.
 
