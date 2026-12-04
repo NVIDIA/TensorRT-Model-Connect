@@ -48,8 +48,7 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
     for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first =
-            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
+        const auto first = static_cast<std::int32_t>(std::max(0.0, center - support + 0.5));
         const auto end = std::min<std::int32_t>(
             input_size,
             static_cast<std::int32_t>(std::min<double>(input_size, center + support + 0.5)));
@@ -83,14 +82,7 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
-                               const PillowSpan& span) {
-    std::int64_t sum = kPillowRounding;
-    for (std::size_t index = 0; index < span.weights.size(); ++index) {
-        sum += static_cast<std::int64_t>(
-                   source[(static_cast<std::size_t>(span.first) + index) * stride]) *
-               span.weights[index];
-    }
+std::uint8_t pillow_byte(std::int64_t sum) {
     if (sum <= 0)
         return 0;
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
@@ -99,41 +91,58 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
 std::vector<float> resize_pillow_bicubic(const float* source, std::int32_t input_h,
                                          std::int32_t input_w, std::int32_t output_h,
                                          std::int32_t output_w) {
-    std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
-    std::transform(source, source + input.size(), input.begin(), [](float value) {
-        if (!std::isfinite(value) || value < 0.0F || value > 1.0F)
-            throw std::invalid_argument("MetaCLIP 2 requires finite pixels in [0, 1]");
-        return static_cast<std::uint8_t>(std::lround(value * 255.0F));
-    });
-
+    const auto input_stride = static_cast<std::size_t>(input_w) * 3;
+    const auto output_stride = static_cast<std::size_t>(output_w) * 3;
     const auto horizontal_plan = make_pillow_plan(input_w, output_w);
-    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y) {
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            const auto& span = horizontal_plan[static_cast<std::size_t>(x)];
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(y) * input_w * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                horizontal[target] = apply_pillow_span(input.data() + source_offset, 3, span);
-            }
-        }
-    }
-
     const auto vertical_plan = make_pillow_plan(input_h, output_h);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y) {
-        const auto& span = vertical_plan[static_cast<std::size_t>(y)];
+    std::vector<std::uint8_t> input_row(input_stride);
+    std::vector<std::uint8_t> horizontal_row(output_stride);
+    std::vector<std::int64_t> vertical_sum(static_cast<std::size_t>(output_h) * output_stride,
+                                           kPillowRounding);
+    std::size_t first = 0;
+    std::size_t last = 0;
+
+    // Vertical supports are ordered by source row. Accumulate all affected output rows
+    // together so each input row is converted and filtered horizontally once.
+    for (std::size_t row = 0; row < static_cast<std::size_t>(input_h); ++row) {
+        const auto* pixels = source + row * input_stride;
+        std::transform(pixels, pixels + input_stride, input_row.begin(), [](float value) {
+            if (!std::isfinite(value) || value < 0.0F || value > 1.0F)
+                throw std::invalid_argument("MetaCLIP 2 requires finite pixels in [0, 1]");
+            return static_cast<std::uint8_t>(std::lround(value * 255.0F));
+        });
         for (std::int32_t x = 0; x < output_w; ++x) {
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset,
-                                     static_cast<std::size_t>(output_w) * 3, span)) /
-                                 255.0F;
+            const auto& horizontal = horizontal_plan[static_cast<std::size_t>(x)];
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                std::int64_t sum = kPillowRounding;
+                for (std::size_t tap = 0; tap < horizontal.weights.size(); ++tap) {
+                    const auto index =
+                        (static_cast<std::size_t>(horizontal.first) + tap) * 3 + channel;
+                    sum += static_cast<std::int64_t>(input_row[index]) * horizontal.weights[tap];
+                }
+                horizontal_row[static_cast<std::size_t>(x) * 3 + channel] = pillow_byte(sum);
             }
         }
+
+        while (first < vertical_plan.size() &&
+               static_cast<std::size_t>(vertical_plan[first].first) +
+                       vertical_plan[first].weights.size() <=
+                   row)
+            ++first;
+        while (last < vertical_plan.size() &&
+               static_cast<std::size_t>(vertical_plan[last].first) <= row)
+            ++last;
+        for (auto y = first; y < last; ++y) {
+            const auto& vertical = vertical_plan[y];
+            const auto weight = vertical.weights[row - static_cast<std::size_t>(vertical.first)];
+            auto* sum = vertical_sum.data() + y * output_stride;
+            for (std::size_t i = 0; i < output_stride; ++i)
+                sum[i] += static_cast<std::int64_t>(horizontal_row[i]) * weight;
+        }
     }
+    std::vector<float> output(vertical_sum.size());
+    std::transform(vertical_sum.begin(), vertical_sum.end(), output.begin(),
+                   [](std::int64_t sum) { return static_cast<float>(pillow_byte(sum)) / 255.0F; });
     return output;
 }
 
@@ -142,9 +151,12 @@ void validate(const ImagePreprocessConfig& config) {
         throw std::invalid_argument("MetaCLIP 2 input dimensions must be positive");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("MetaCLIP 2 image mean/std must contain three channels");
-    for (float value : config.image_std) {
-        if (value == 0.0F)
-            throw std::invalid_argument("MetaCLIP 2 image std must be non-zero");
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        const auto mean = config.image_mean[channel];
+        const auto stddev = config.image_std[channel];
+        if (!std::isfinite(stddev) || stddev <= 0 || !std::isfinite(-mean / stddev) ||
+            !std::isfinite((1.0F - mean) / stddev))
+            throw std::invalid_argument("MetaCLIP 2 normalization must produce finite pixels");
     }
 }
 

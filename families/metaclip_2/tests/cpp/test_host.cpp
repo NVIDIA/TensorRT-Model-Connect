@@ -9,6 +9,11 @@
 
 #include <array>
 #include <iostream>
+#ifdef __linux__
+#include <fstream>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -52,6 +57,28 @@ void test_preprocessing() {
     throw std::runtime_error("preprocessing accepted a nonfinite pixel");
 }
 
+void test_tall_image_workspace() {
+#ifdef __linux__
+    std::size_t pages = 0;
+    std::ifstream("/proc/self/statm") >> pages;
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    struct rlimit limit{};
+    expect(pages > 0 && page_size > 0 && getrlimit(RLIMIT_AS, &limit) == 0,
+           "could not read the address space limit");
+    const auto budget = pages * page_size + 32 * 1024 * 1024;
+    if (limit.rlim_cur > budget) {
+        limit.rlim_cur = budget;
+        expect(setrlimit(RLIMIT_AS, &limit) == 0, "could not limit the resize workspace");
+    }
+#endif
+    const std::vector<float> rgb(300'000, 0.5F);
+    const ImagePreprocessConfig config{2, 224, {0, 0, 0}, {1, 1, 1}};
+    const auto pixels = preprocess_image(rgb.data(), 100'000, 1, config);
+    expect(pixels.size() == 2 * 224 * 3, "tall image returned the wrong shape");
+    for (const float pixel : pixels)
+        expect(pixel == 128.0F / 255.0F, "tall image changed a constant pixel");
+}
+
 template <typename Function>
 void expect_rejected(Function function, std::string_view message) {
     try {
@@ -60,6 +87,22 @@ void expect_rejected(Function function, std::string_view message) {
         return;
     }
     throw std::runtime_error(std::string(message));
+}
+
+void test_normalization() {
+    const std::array<float, 3> rgb{0, 0, 0};
+    ImagePreprocessConfig config{1, 1, {0, 0, 0}, {1, 1, 1}};
+    config.image_mean[0] = std::numeric_limits<float>::infinity();
+    expect_rejected([&] { preprocess_image(rgb.data(), 1, 1, config); },
+                    "nonfinite normalization mean was accepted");
+    config.image_mean[0] = 0;
+    for (const float stddev :
+         {-1.0F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(),
+          std::numeric_limits<float>::denorm_min()}) {
+        config.image_std[0] = stddev;
+        expect_rejected([&] { preprocess_image(rgb.data(), 1, 1, config); },
+                        "invalid normalization standard deviation was accepted");
+    }
 }
 
 void test_tokenizer() {
@@ -79,6 +122,28 @@ void test_tokenizer() {
         return CreateUnigramTokenizer(json.data(), json.size());
     };
     const auto tokenizer = load(config);
+    auto positive_vocab = config;
+    const auto first = positive_vocab.find(R"(["<s>",0])");
+    const auto last = positive_vocab.find(R"(["▁b",-1])", first);
+    positive_vocab.replace(
+        first, last + std::string_view(R"(["▁b",-1])").size() - first,
+        R"(["<s>",20],["<pad>",20],["</s>",20],["<unk>",20],["▁",20],["▁x",25])");
+    expect(load(positive_vocab)->encode("x", 77) == std::vector<std::int32_t>{0, 4, 3, 2},
+           "positive Unigram minimum disagrees with the reference");
+    positive_vocab.insert(positive_vocab.find(R"(["▁x",25])") +
+                              std::string_view(R"(["▁x",25])").size(),
+                          R"(,["x",20])");
+    expect(load(positive_vocab)->encode("x", 77) == std::vector<std::int32_t>{0, 4, 6, 2},
+           "known one-character pieces disagree with the reference");
+
+    auto terminated = config;
+    terminated += '\0';
+    terminated += "{}";
+    expect_rejected([&] { load(terminated); }, "bundle JSON accepted a raw NUL terminator");
+    auto escaped = config;
+    escaped.insert(1, R"("extra":"\u0000",)");
+    expect(load(escaped) != nullptr, "bundle JSON rejected a NUL escape");
+
     auto duplicate = config;
     const auto model_key = duplicate.find(R"("unk_id":3)");
     duplicate.insert(model_key, R"("unk_id":3,)");
@@ -156,6 +221,8 @@ int main() {
         test_score();
         test_preprocessing();
         test_tokenizer();
+        test_normalization();
+        test_tall_image_workspace();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

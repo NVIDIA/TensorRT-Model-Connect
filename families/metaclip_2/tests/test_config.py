@@ -81,3 +81,118 @@ def test_tokenizer_rejects_left_padding_and_truncation(tmp_path, setting):
     path.write_text(json.dumps({setting: {"direction": "Left"}}))
     with pytest.raises(ValueError, match=f"right-sided tokenizer {setting}"):
         tokenizer_data(path, 901629)
+
+
+def _unigram_config(charsmap):
+    import base64
+
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+    words = ("<s>", "<pad>", "</s>", "<unk>", "▁", "x", "<mask>")
+    tokenizer = Tokenizer(models.Unigram([(word, 0) for word in words], 3))
+    tokenizer.pre_tokenizer = pre_tokenizers.Metaspace()
+    tokenizer.post_processor = processors.TemplateProcessing(
+        single="<s> $A </s>", special_tokens=[("<s>", 0), ("</s>", 2)]
+    )
+    config = json.loads(tokenizer.to_str())
+    config["normalizer"] = {
+        "type": "Sequence",
+        "normalizers": [
+            {"type": "Precompiled", "precompiled_charsmap": base64.b64encode(charsmap).decode()},
+            {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+        ],
+    }
+    return config
+
+
+def test_tokenizer_rejects_unterminated_precompiled_pool(tmp_path):
+    import struct
+
+    from tokenizers import Tokenizer
+
+    from families.metaclip_2.config import tokenizer_data
+
+    charsmap = struct.pack("<II", 1024, 1 << 10) + bytes(1020) + b"\0"
+    path = tmp_path / "tokenizer.json"
+    valid = json.dumps(_unigram_config(charsmap)).encode()
+    path.write_bytes(valid)
+    assert tokenizer_data(path, 7) == valid
+    malformed = json.dumps(_unigram_config(charsmap + b"x")).encode()
+    Tokenizer.from_buffer(malformed)
+    path.write_bytes(malformed)
+    with pytest.raises(ValueError, match="Precompiled charsmap string pool"):
+        tokenizer_data(path, 7)
+
+
+def test_tokenizer_rejects_added_token_normalized_to_empty(tmp_path):
+    import struct
+
+    from tokenizers import Tokenizer
+
+    from families.metaclip_2.config import tokenizer_data
+
+    units = [0] * 256
+    units[0] = 1 << 10
+    branch = 1 ^ ord("x")
+    units[branch] = (1 << 10) | 256 | ord("x")
+    units[branch ^ 1] = 0x80000000
+    charsmap = struct.pack("<257I", 1024, *units) + b"\0"
+    config = _unigram_config(charsmap)
+    config["added_tokens"] = [
+        {
+            "id": 5,
+            "content": "x",
+            "normalized": True,
+            "special": False,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+        }
+    ]
+    path = tmp_path / "tokenizer.json"
+    blob = json.dumps(config).encode()
+    assert Tokenizer.from_buffer(blob).normalizer.normalize_str("x") == ""
+    path.write_bytes(blob)
+    with pytest.raises(ValueError, match="normalizes to an empty string"):
+        tokenizer_data(path, 7)
+
+
+@pytest.mark.parametrize(
+    ("index", "unit", "pool", "message"),
+    [
+        (0, 0, b"\0", "root"),
+        (0, (1 << 10) | 256, b"\0", "root"),
+        (20, 256 << 10, b"\0", "trie offset"),
+        (20, 256, b"\0", "leaf"),
+        (20, 0x80000001, b"\0", "replacement offset"),
+        (20, 0x80000001, "é\0".encode(), "replacement offset"),
+    ],
+)
+def test_precompiled_charsmap_rejects_invalid_trie_units(index, unit, pool, message):
+    import base64
+    import struct
+
+    from families.metaclip_2.config import _validate_precompiled_charsmap
+
+    units = [0] * 256
+    units[0] = 1 << 10
+    units[index] = unit
+    charsmap = struct.pack("<257I", 1024, *units) + pool
+    with pytest.raises(ValueError, match=f"Precompiled charsmap {message}"):
+        _validate_precompiled_charsmap(base64.b64encode(charsmap).decode())
+
+
+def test_precompiled_charsmap_requires_canonical_base64():
+    import base64
+    import struct
+
+    from families.metaclip_2.config import _validate_precompiled_charsmap
+
+    charsmap = struct.pack("<II", 1024, 1 << 10) + bytes(1022)
+    encoded = base64.b64encode(charsmap).decode()
+    malformed = encoded[:-3] + "B=="
+    assert base64.b64decode(malformed, validate=True) == charsmap
+    with pytest.raises(ValueError, match="Precompiled charsmap header"):
+        _validate_precompiled_charsmap(malformed)
+    with pytest.raises(ValueError, match="Precompiled charsmap base64"):
+        _validate_precompiled_charsmap("!AAA")

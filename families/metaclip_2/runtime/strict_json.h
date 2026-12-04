@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,8 @@ namespace trtmc::metaclip_2 {
 
 template <typename Iterator>
 nlohmann::json parse_json(Iterator begin, Iterator end) {
+    if (std::find(begin, end, '\0') != end)
+        throw std::invalid_argument("raw NUL byte in MetaCLIP 2 bundle JSON");
     using Json = nlohmann::json;
     using Event = Json::parse_event_t;
     std::vector<std::unordered_set<std::string>> keys;

@@ -647,13 +647,7 @@ class UnigramTokenizer final : public ITokenizer {
         if (mIdToToken[mUnkId] != "<unk>")
             throw std::runtime_error("MetaCLIP 2 requires <unk> at token ID 3");
 
-        // UNK score: must be worse than ANY real vocab token for Viterbi
-        double min_score = 0.0;
-        for (double s : mScores) {
-            if (s < min_score)
-                min_score = s;
-        }
-        mUnkScore = min_score - 10.0;
+        mUnkScore = *std::min_element(mScores.begin(), mScores.end()) - 10.0;
     }
 
     void build_trie() {

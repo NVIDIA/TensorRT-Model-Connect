@@ -3,6 +3,7 @@
 
 """Validate the checkpoint topology and preprocessing before building."""
 
+import base64
 import json
 import math
 import struct
@@ -108,6 +109,41 @@ def tower(config, kind, expected_projection):
     )
 
 
+def _validate_precompiled_charsmap(encoded):
+    """Match the native loader's serialized trie and replacement pool checks."""
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise ValueError("Invalid Precompiled charsmap base64") from error
+    if base64.b64encode(data).decode("ascii") != encoded or len(data) <= 4:
+        raise ValueError("Invalid Precompiled charsmap header")
+    trie_bytes = struct.unpack_from("<I", data)[0]
+    if trie_bytes < 1024 or trie_bytes % 1024 or trie_bytes >= len(data) - 4:
+        raise ValueError("Invalid Precompiled charsmap trie size")
+    pool = data[4 + trie_bytes :]
+    if not pool.endswith(b"\0"):
+        raise ValueError("Invalid Precompiled charsmap string pool")
+    pool.decode("utf-8")
+    units = struct.unpack_from(f"<{trie_bytes // 4}I", data, 4)
+
+    def offset(unit):
+        return ((unit >> 10) << ((unit & 512) >> 6)) & 0xFFFFFFFF
+
+    if units[0] & 0x800001FF or offset(units[0]) == 0:
+        raise ValueError("Invalid Precompiled charsmap root")
+    for index, unit in enumerate(units):
+        if unit & 0x80000000:
+            replacement = unit & 0x7FFFFFFF
+            if replacement >= len(pool) or pool[replacement] & 0xC0 == 0x80:
+                raise ValueError("Invalid Precompiled charsmap replacement offset")
+        else:
+            child = index ^ offset(unit)
+            if (child | 255) >= len(units):
+                raise ValueError("Invalid Precompiled charsmap trie offset")
+            if unit & 256 and not units[child] & 0x80000000:
+                raise ValueError("Invalid Precompiled charsmap leaf")
+
+
 def tokenizer_data(path, vocabulary):
     """Check the serialized tokenizer against the native single-query contract."""
     from tokenizers import Tokenizer
@@ -147,6 +183,7 @@ def tokenizer_data(path, vocabulary):
         or steps[1] != {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}
     ):
         raise ValueError("MetaCLIP 2 requires precompiled normalization and space collapsing")
+    _validate_precompiled_charsmap(steps[0]["precompiled_charsmap"])
     frame = [
         {"SpecialToken": {"id": "<s>", "type_id": 0}},
         {"Sequence": {"id": "A", "type_id": 0}},
@@ -202,6 +239,10 @@ def tokenizer_data(path, vocabulary):
         tokenizer = Tokenizer.from_buffer(data)
     except Exception as error:
         raise ValueError("invalid MetaCLIP 2 tokenizer.json") from error
+    for token in config.get("added_tokens", []):
+        if token.get("normalized", not token.get("special", False)):
+            if not tokenizer.normalizer.normalize_str(token["content"]):
+                raise ValueError("MetaCLIP 2 added token normalizes to an empty string")
     special_ids = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": vocabulary - 1}
     if any(tokenizer.token_to_id(token) != index for token, index in special_ids.items()):
         raise ValueError("MetaCLIP 2 tokenizer has unexpected special IDs")
