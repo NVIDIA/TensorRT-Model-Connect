@@ -156,8 +156,8 @@ def build(request, writer):
         raise ValueError("pe_audio_video requires mono 48 kHz PCM")
     if (
         video_processor["size"] != {"height": 336, "width": 336}
-        or video_processor["image_mean"] != [0.5, 0.5, 0.5]
-        or video_processor["image_std"] != [0.5, 0.5, 0.5]
+        or tuple(video_processor["image_mean"]) != (0.5, 0.5, 0.5)
+        or tuple(video_processor["image_std"]) != (0.5, 0.5, 0.5)
         or video_processor["do_sample_frames"]
         or not video_processor["do_rescale"]
         or video_processor["rescale_factor"] != 1 / 255
