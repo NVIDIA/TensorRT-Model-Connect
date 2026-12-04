@@ -27,7 +27,8 @@ void write(const std::string& path, const std::vector<float>& values) {
 int main(int argc, char** argv) {
     try {
         if (argc != 9)
-            throw std::invalid_argument("usage: deplot_preprocess HEADER H W IMAGE H W OUTPUT_PREFIX MAX_PATCHES");
+            throw std::invalid_argument(
+                "usage: deplot_preprocess HEADER H W IMAGE H W OUTPUT_PREFIX MAX_PATCHES");
         trtmc::deplot::PreprocessConfig config;
         const auto header = read(argv[1]);
         config.header.assign(header.begin(), header.end());

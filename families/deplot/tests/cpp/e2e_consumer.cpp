@@ -18,12 +18,14 @@ int main(int argc, char** argv) {
         auto owner = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IVisionLanguageGeneration*>(owner.get());
         if (!task || std::string(task->task()) != "vision_language_generation")
-            throw std::runtime_error("deplot must expose the abstract vision-language generation Task");
+            throw std::runtime_error(
+                "deplot must expose the abstract vision-language generation Task");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
-            const auto height = request.at("height").get<std::int32_t>(), width = request.at("width").get<std::int32_t>();
+            const auto height = request.at("height").get<std::int32_t>(),
+                       width = request.at("width").get<std::int32_t>();
             const auto prompt = request.at("prompt").get<std::string>();
             std::vector<float> pixels(static_cast<std::size_t>(height) * width * 3);
             std::ifstream image(request.at("pixels").get<std::string>(), std::ios::binary);
@@ -35,21 +37,31 @@ int main(int argc, char** argv) {
             const auto result = task->generate(prompt, pixels.data(), height, width, config);
             results.push_back({{"token_ids", result.token_ids}, {"text", result.text}});
             bool rejected = false;
-            try { task->generate("unsupported question", pixels.data(), height, width, config); }
-            catch (const std::invalid_argument&) { rejected = true; }
+            try {
+                task->generate("unsupported question", pixels.data(), height, width, config);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
             if (!rejected)
-                throw std::runtime_error("deplot accepted a different question than its rendered instruction");
+                throw std::runtime_error(
+                    "deplot accepted a different question than its rendered instruction");
             config.max_new_tokens = 1000000;
             rejected = false;
-            try { task->generate(prompt, pixels.data(), height, width, config); }
-            catch (const std::invalid_argument&) { rejected = true; }
+            try {
+                task->generate(prompt, pixels.data(), height, width, config);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
             if (!rejected)
                 throw std::runtime_error("deplot accepted decoder overflow");
             config.max_new_tokens = request.at("max_new_tokens");
             pixels[0] = std::numeric_limits<float>::quiet_NaN();
             rejected = false;
-            try { task->generate(prompt, pixels.data(), height, width, config); }
-            catch (const std::invalid_argument&) { rejected = true; }
+            try {
+                task->generate(prompt, pixels.data(), height, width, config);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
             if (!rejected)
                 throw std::runtime_error("deplot accepted nonfinite input");
         }

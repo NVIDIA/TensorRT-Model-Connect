@@ -30,10 +30,12 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto header = context.reader.read_section("header.rgb");
     config.preprocessing.header.assign(header.begin(), header.end());
     const auto encoded_tokenizer = context.reader.read_section("tokenizer.json");
-    auto tokenizer = trtmc::deplot::CreateUnigramTokenizer(encoded_tokenizer.data(), encoded_tokenizer.size(), true);
+    auto tokenizer = trtmc::deplot::CreateUnigramTokenizer(encoded_tokenizer.data(),
+                                                           encoded_tokenizer.size(), true);
     const auto encoder_plan = context.reader.read_section("encoder.plan");
     const auto decoder_plan = context.reader.read_section("decoder.plan");
     auto encoder = context.backend.create_module(encoder_plan.data(), encoder_plan.size(), {});
     auto decoder = context.backend.create_module(decoder_plan.data(), decoder_plan.size(), {});
-    return new trtmc::deplot::Pipeline(std::move(encoder), std::move(decoder), std::move(tokenizer), std::move(config));
+    return new trtmc::deplot::Pipeline(std::move(encoder), std::move(decoder), std::move(tokenizer),
+                                       std::move(config));
 }
