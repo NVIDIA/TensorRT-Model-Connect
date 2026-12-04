@@ -68,7 +68,7 @@ def decoder_layer(
     """Compose one Qwen4-MoE decoder layer up to MoE routing (experts run via expert.plan)."""
     updated: dict[str, trt.ITensor] = {}
     if layer_idx + 1 in config.ple_layer_ids:
-        lexical, updated["new_lexical_history"] = lexical_injection(
+        hyper, updated["new_lexical_history"] = lexical_injection(
             g,
             state["lexical_embeddings"],
             hyper,
@@ -76,9 +76,6 @@ def decoder_layer(
             checkpoint,
             layer_idx,
             config,
-        )
-        hyper = g.cast(
-            g.add(g.cast(hyper, trt.float32), g.cast(lexical, trt.float32)), trt.bfloat16
         )
 
     kind = config.layer_types[layer_idx]
@@ -88,12 +85,12 @@ def decoder_layer(
         )
     elif kind == "full_attention":
         past = (state["key"], state["value"], state["index_key"])
-        hyper, (new_k, new_v, new_ik) = sparse_attention_sublayer(
+        hyper, (new_k_rows, new_v_rows, new_ik_rows) = sparse_attention_sublayer(
             g, hyper, state["position"], state["rotary"], past, checkpoint, layer_idx, config
         )
-        updated["new_key"] = new_k
-        updated["new_value"] = new_v
-        updated["new_index_key"] = new_ik
+        updated["new_key"] = new_k_rows
+        updated["new_value"] = new_v_rows
+        updated["new_index_key"] = new_ik_rows
     else:
         raise ValueError(f"Unsupported Qwen4-MoE attention type: {kind!r}")
 

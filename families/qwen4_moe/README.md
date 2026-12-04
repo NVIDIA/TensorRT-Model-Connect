@@ -12,6 +12,10 @@ Self-contained TensorRT-Model-Connect family for `Qwen4MoeForConditionalGenerati
   recurrent state, MoE router selection, PLE dilated convolution, and output logits)
 - Parallelism: single GPU (`tensor_parallel_size=1`, `context_parallel_size=1`,
   `max_batch_size=1`)
+- Visual profile and scratch space: visual token budget matches `max_input_length`
+  (`min(4096, max_sequence_length - 1)`); the 38.15 GiB host PLE lexical table is
+  extracted into an owner-only directory under the system temporary directory
+  (overrideable with `TMPDIR`) and removed on teardown.
 
 ## Architecture
 

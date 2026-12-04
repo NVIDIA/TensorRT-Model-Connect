@@ -2,46 +2,108 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "lexical_table.h"
+#include "families/qwen4_moe/runtime/lexical_table.h"
 
-#include "json_util.h"
+#include "families/qwen4_moe/runtime/json_util.h"
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <limits>
-#include <random>
+#include <ostream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace trtmc::qwen4_moe {
 namespace fs = std::filesystem;
+
+namespace {
+
+class FdOutBuf final : public std::streambuf {
+  public:
+    explicit FdOutBuf(int fd) : fd_(fd) {}
+
+  protected:
+    int_type overflow(int_type ch) override {
+        if (ch == traits_type::eof())
+            return traits_type::not_eof(ch);
+        const char c = traits_type::to_char_type(ch);
+        return write_all(&c, 1) ? ch : traits_type::eof();
+    }
+
+    std::streamsize xsputn(const char* s, std::streamsize count) override {
+        if (count <= 0)
+            return 0;
+        return write_all(s, static_cast<std::size_t>(count)) ? count : 0;
+    }
+
+  private:
+    bool write_all(const char* data, std::size_t len) {
+        std::size_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::write(fd_, data + done, len - done);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                return false;
+            }
+            done += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+    int fd_;
+};
+
+void pread_exact(int fd, void* dst, std::size_t len, std::uint64_t offset) {
+    auto* out = static_cast<char*>(dst);
+    std::size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, out + done, len - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            throw std::runtime_error("Failed to read Qwen4-MoE BF16 lexical table row");
+        }
+        if (n == 0)
+            throw std::runtime_error("Unexpected EOF reading Qwen4-MoE BF16 lexical table row");
+        done += static_cast<std::size_t>(n);
+    }
+}
+
+} // namespace
 
 std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_t section_start,
                                               std::uint64_t section_bytes, std::size_t head_dim,
                                               std::size_t num_heads,
                                               const std::vector<std::int64_t>& row_ids) {
-    if (head_dim == 0 || num_heads == 0 ||
-        head_dim > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t))
-        throw std::invalid_argument("Invalid Qwen4-MoE PLE head dimensions");
-    const std::size_t row_bytes = head_dim * sizeof(std::uint16_t);
-    constexpr std::uint64_t kMaxOff =
-        static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
-    if (section_bytes == 0 || section_bytes % row_bytes != 0 || section_start > kMaxOff ||
-        section_bytes > kMaxOff - section_start)
-        throw std::invalid_argument("Invalid Qwen4-MoE BF16 lexical table extent");
-    if (row_ids.empty() || row_ids.size() % num_heads != 0 ||
-        row_ids.size() > std::vector<std::uint16_t>().max_size() / head_dim)
-        throw std::invalid_argument("Invalid Qwen4-MoE lexical head-row count");
+    if (head_dim == 0 || num_heads == 0 || row_ids.size() % num_heads != 0)
+        throw std::invalid_argument("Invalid Qwen4-MoE lexical lookup geometry");
+    const std::uint64_t row_bytes = static_cast<std::uint64_t>(head_dim) * sizeof(std::uint16_t);
+    if (row_bytes == 0 || section_bytes % row_bytes != 0)
+        throw std::invalid_argument("Corrupt Qwen4-MoE lexical table size");
     const std::uint64_t table_rows = section_bytes / row_bytes;
-    for (const std::int64_t id : row_ids) {
-        if (id < 0 || static_cast<std::uint64_t>(id) >= table_rows)
-            throw std::out_of_range("Qwen4-MoE lexical row id outside table");
-    }
+    if (row_ids.size() > std::numeric_limits<std::size_t>::max() / head_dim)
+        throw std::invalid_argument("Qwen4-MoE lexical lookup buffer overflow");
+
     std::vector<std::uint16_t> result(row_ids.size() * head_dim);
+    const auto max_off = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
+    if (section_start > max_off || section_bytes > max_off - section_start)
+        throw std::overflow_error("Qwen4-MoE lexical table offset exceeds streamoff range");
     for (std::size_t i = 0; i < row_ids.size(); ++i) {
-        const std::uint64_t pos =
-            section_start + static_cast<std::uint64_t>(row_ids[i]) * row_bytes;
-        source.seekg(static_cast<std::streamoff>(pos));
-        if (!source.read(reinterpret_cast<char*>(result.data() + i * head_dim),
-                         static_cast<std::streamsize>(row_bytes)))
+        const std::int64_t id = row_ids[i];
+        if (id < 0 || static_cast<std::uint64_t>(id) >= table_rows)
+            throw std::out_of_range("Qwen4-MoE lexical row id out of range");
+        const std::uint64_t rel = static_cast<std::uint64_t>(id) * row_bytes;
+        const std::uint64_t offset = section_start + rel;
+        source.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        source.read(reinterpret_cast<char*>(result.data() + i * head_dim),
+                    static_cast<std::streamsize>(row_bytes));
+        if (!source)
             throw std::runtime_error("Failed to read Qwen4-MoE BF16 lexical table row");
     }
     return result;
@@ -66,46 +128,47 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
         throw std::runtime_error("Invalid Qwen4-MoE lexical table section length");
     bytes_ = section->length;
 
-    fs::path parent = fs::temp_directory_path();
+    // Extract exclusively inside the system temporary directory (overrideable via TMPDIR).
+    const fs::path parent = fs::temp_directory_path();
     std::error_code ec;
     const auto temp_space = fs::space(parent, ec);
     if (ec || temp_space.available < bytes_) {
-        const fs::path bundle_dir = fs::path(bundle.path()).parent_path();
-        ec.clear();
-        const auto fallback_space = fs::space(bundle_dir.empty() ? fs::path(".") : bundle_dir, ec);
-        if (!ec && fallback_space.available >= bytes_) {
-            parent = bundle_dir.empty() ? fs::path(".") : bundle_dir;
-        } else {
-            throw std::runtime_error(
-                "Not enough temporary disk space to extract Qwen4-MoE lexical table");
-        }
+        throw std::runtime_error("Not enough space in temporary directory (set TMPDIR) to extract "
+                                 "Qwen4-MoE lexical table");
     }
 
-    std::random_device rd;
-    for (int attempt = 0; attempt < 16 && directory_.empty(); ++attempt) {
-        const fs::path trial =
-            parent / ("trtmc-qwen4-ngram-" + std::to_string(rd()) + "-" + std::to_string(rd()));
-        std::error_code mkdir_ec;
-        if (fs::create_directory(trial, mkdir_ec))
-            directory_ = trial;
-    }
-    if (directory_.empty())
+    // Create scratch directory atomically with 0700 owner-only permissions via mkdtemp.
+    std::string tmpl = (parent / "trtmc-qwen4-ngram-XXXXXX").string();
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    char* created = ::mkdtemp(tmpl_buf.data());
+    if (created == nullptr)
         throw std::runtime_error("Cannot create temporary directory for Qwen4-MoE lexical table");
+    directory_ = fs::path(created);
 
+    int dir_fd = -1;
     try {
-        fs::permissions(directory_, fs::perms::owner_all, fs::perm_options::replace);
-        const fs::path file_path = directory_ / "rows.bin";
-        std::ofstream out(file_path, std::ios::binary);
-        if (!out)
-            throw std::runtime_error("Cannot open temporary file for Qwen4-MoE lexical table");
+        dir_fd = ::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_fd < 0)
+            throw std::runtime_error("Cannot open temporary directory for Qwen4-MoE lexical table");
+
+        fd_ = ::openat(dir_fd, "rows.bin", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+                       S_IRUSR | S_IWUSR);
+        ::close(dir_fd);
+        dir_fd = -1;
+        if (fd_ < 0)
+            throw std::runtime_error("Cannot create temporary file for Qwen4-MoE lexical table");
+
+        FdOutBuf fd_buf(fd_);
+        std::ostream out(&fd_buf);
         bundle.copy_section("ngram_bf16.bin", out);
-        out.close();
-        if (!out || fs::file_size(file_path) != bytes_)
+        out.flush();
+        struct stat st{};
+        if (!out || ::fstat(fd_, &st) != 0 || static_cast<std::uint64_t>(st.st_size) != bytes_)
             throw std::runtime_error("Incomplete Qwen4-MoE lexical table extraction");
-        stream_.open(file_path, std::ios::binary);
-        if (!stream_)
-            throw std::runtime_error("Cannot reopen extracted Qwen4-MoE lexical table");
     } catch (...) {
+        if (dir_fd >= 0)
+            ::close(dir_fd);
         cleanup();
         throw;
     }
@@ -116,16 +179,33 @@ LexicalTable::~LexicalTable() {
 }
 
 void LexicalTable::cleanup() noexcept {
-    if (stream_.is_open())
-        stream_.close();
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
     std::error_code ignored;
     if (!directory_.empty())
         fs::remove_all(directory_, ignored);
 }
 
 std::vector<std::uint16_t> LexicalTable::rows(const std::vector<std::int64_t>& ids) {
-    stream_.clear();
-    return read_ple_bf16_rows(stream_, 0, bytes_, head_dim_, num_heads_, ids);
+    if (head_dim_ == 0 || num_heads_ == 0 || ids.size() % num_heads_ != 0)
+        throw std::invalid_argument("Invalid Qwen4-MoE lexical lookup geometry");
+    const std::uint64_t row_bytes = static_cast<std::uint64_t>(head_dim_) * sizeof(std::uint16_t);
+    const std::uint64_t table_rows = bytes_ / row_bytes;
+    if (ids.size() > std::numeric_limits<std::size_t>::max() / head_dim_)
+        throw std::invalid_argument("Qwen4-MoE lexical lookup buffer overflow");
+    if (bytes_ > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+        throw std::overflow_error("Qwen4-MoE lexical table size exceeds off_t range");
+    std::vector<std::uint16_t> result(ids.size() * head_dim_);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const std::int64_t id = ids[i];
+        if (id < 0 || static_cast<std::uint64_t>(id) >= table_rows)
+            throw std::out_of_range("Qwen4-MoE lexical row id out of range");
+        pread_exact(fd_, result.data() + i * head_dim_, static_cast<std::size_t>(row_bytes),
+                    static_cast<std::uint64_t>(id) * row_bytes);
+    }
+    return result;
 }
 
 } // namespace trtmc::qwen4_moe

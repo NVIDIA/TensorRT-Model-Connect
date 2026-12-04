@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
         }
 
         trtmc::Config config;
-        config.add("max_new_tokens", request.at("max_new_tokens").get<std::int64_t>());
+        if (request.contains("max_new_tokens"))
+            config.add("max_new_tokens", request.at("max_new_tokens").get<std::int64_t>());
         config.add("temperature", request.value("temperature", 0.0));
         if (request.contains("top_k"))
             config.add("top_k", request.at("top_k").get<std::int64_t>());
@@ -62,12 +63,18 @@ int main(int argc, char** argv) {
             config.add("use_chat_template", request.at("use_chat_template").get<bool>());
 
         const std::string mode = request.value("mode", "images");
-        const std::string prompt = request.at("prompt").get<std::string>();
         const auto result = [&]() {
             if (mode == "text") {
+                if (request.contains("token_ids")) {
+                    const auto ids = request.at("token_ids").get<std::vector<std::int32_t>>();
+                    return model.task<trtmc::TextContinuation>().run(
+                        trtmc::TextContinuationRequest{ids}, config);
+                }
+                const std::string prompt = request.at("prompt").get<std::string>();
                 return model.task<trtmc::TextContinuation>().run(
                     trtmc::TextContinuationRequest{prompt}, config);
             }
+            const std::string prompt = request.at("prompt").get<std::string>();
             const trtmc::TextPart text{prompt};
             if (mode == "video") {
                 std::vector<double> timestamps;

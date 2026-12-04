@@ -123,9 +123,8 @@ def sparse_attention(
         current_rope,
         idx_dim,
     )
-    ik_cache = _scatter_update(
-        old_index, g.columns(idx_proj, idx_heads * idx_dim, (idx_heads + 1) * idx_dim)
-    )
+    ik_new = g.columns(idx_proj, idx_heads * idx_dim, (idx_heads + 1) * idx_dim)
+    ik_cache = _scatter_update(old_index, ik_new)
 
     blocks = g.reshape(g.cast(ik_cache, trt.float32), (groups, group_size, idx_dim))
     pooled = g.cast(
@@ -159,63 +158,119 @@ def sparse_attention(
     complete = g.elt(group_ids, visible_groups, trt.ElementWiseOperation.LESS)
 
     if groups > block_budget:
+        # Sparse path: gather only the selected block_budget*group_size + (group_size-1) KV slots
+        # before QK^T and P@V so main attention stays O(budget) instead of O(capacity).
         ranked = g.n.add_select(
             complete, scores, g.const(np.array([[-np.inf]], dtype=np.float32))
         ).get_output(0)
-        selected = g.n.add_topk(ranked, trt.TopKOperation.MAX, block_budget, 1 << 1).get_output(1)
-        zeros = g.cast(g.elt(complete, complete, trt.ElementWiseOperation.XOR), trt.int32)
-        ones = g.cast(g.elt(selected, selected, trt.ElementWiseOperation.EQUAL), trt.int32)
-        scatter = g.n.add_scatter(zeros, selected, ones, trt.ScatterMode.ELEMENT)
-        scatter.axis = 1
-        complete = g.elt(
-            complete, g.cast(scatter.get_output(0), trt.bool), trt.ElementWiseOperation.AND
+        topk_layer = g.n.add_topk(ranked, trt.TopKOperation.MAX, block_budget, 1 << 1)
+        top_scores = topk_layer.get_output(0)
+        selected_blocks = topk_layer.get_output(1)  # [T, block_budget]
+        block_valid = g.elt(
+            top_scores, g.const(np.array([[-np.inf]], dtype=np.float32)), trt.ElementWiseOperation.GREATER
+        )  # [T, block_budget]
+
+        offsets = g.const(np.arange(group_size, dtype=np.int32).reshape(1, 1, group_size))
+        blk_toks = g.add(
+            g.mul(
+                g.reshape(selected_blocks, (-1, block_budget, 1)),
+                g.const(np.array([[[group_size]]], dtype=np.int32)),
+            ),
+            offsets,
+        )
+        blk_toks = g.reshape(blk_toks, (-1, block_budget * group_size))
+        blk_mask = g.reshape(
+            g.concat([g.reshape(block_valid, (-1, block_budget, 1))] * group_size, axis=2),
+            (-1, block_budget * group_size),
         )
 
-    token_ids = np.arange(capacity, dtype=np.int32)
-    by_token = g.gather(complete, g.const(token_ids // group_size), 1)
-    partial = g.elt(
-        g.const((token_ids // group_size)[None, :]), visible_groups, trt.ElementWiseOperation.EQUAL
-    )
-    after = g.elt(g.const(token_ids[None, :]), physical, trt.ElementWiseOperation.GREATER)
-    not_after = g.unary(after, trt.UnaryOperation.NOT)
-    mask = g.elt(
-        by_token,
-        g.elt(partial, not_after, trt.ElementWiseOperation.AND),
-        trt.ElementWiseOperation.OR,
-    )
+        if group_size > 1:
+            tail_offsets = g.const(np.arange(group_size - 1, dtype=np.int32).reshape(1, group_size - 1))
+            tail_toks = g.add(
+                g.mul(visible_groups, g.const(np.array([[group_size]], dtype=np.int32))),
+                tail_offsets,
+            )
+            tail_mask = g.unary(
+                g.elt(tail_toks, physical, trt.ElementWiseOperation.GREATER),
+                trt.UnaryOperation.NOT,
+            )
+            cap_max = g.const(np.array([[capacity - 1]], dtype=np.int32))
+            tail_toks_safe = g.elt(tail_toks, cap_max, trt.ElementWiseOperation.MIN)
+            gathered_ids = g.concat([blk_toks, tail_toks_safe], axis=1)
+            gathered_mask = g.concat([blk_mask, tail_mask], axis=1)
+        else:
+            gathered_ids = blk_toks
+            gathered_mask = blk_mask
 
-    # Explicit FP32 QK^T -> scale -> mask -> softmax -> P@V to preserve full precision at head_dim=256.
-    query = g.reshape(
-        g.permute(g.reshape(g.cast(q, trt.float32), (0, kv_heads, gqa_group, head_dim)), (1, 0, 2, 3)),
-        (kv_heads, -1, head_dim),
-    )
-    k_t = g.permute(g.cast(k_cache, trt.float32), (1, 0, 2))
-    logits = g.n.add_matrix_multiply(
-        query, trt.MatrixOperation.NONE, k_t, trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
-    logits = g.mul(
-        g.reshape(logits, (kv_heads, -1, gqa_group, capacity)),
-        g.scalar(head_dim**-0.5, 4, np.float32),
-    )
-    masked = g.n.add_select(
-        g.reshape(mask, (1, -1, 1, capacity)),
-        logits,
-        g.scalar(-np.inf, 4, np.float32),
-    ).get_output(0)
-    softmax = g.n.add_softmax(masked)
-    softmax.axes = 1 << 3
-    prob = g.reshape(softmax.get_output(0), (kv_heads, -1, capacity))
-    v_t = g.permute(g.cast(v_cache, trt.float32), (1, 0, 2))
-    context = g.n.add_matrix_multiply(
-        prob, trt.MatrixOperation.NONE, v_t, trt.MatrixOperation.NONE
-    ).get_output(0)
-    context = g.reshape(
-        g.permute(g.reshape(context, (kv_heads, -1, gqa_group, head_dim)), (1, 0, 2, 3)),
-        (-1, n_heads * head_dim),
-    )
+        sel_len = block_budget * group_size + (group_size - 1)
+        # Gather K/V rows: [T, sel_len, kv_heads, head_dim] -> [kv_heads, T, sel_len, head_dim]
+        k_sel = g.permute(g.cast(g.gather(k_cache, gathered_ids, 0), trt.float32), (2, 0, 1, 3))
+        v_sel = g.permute(g.cast(g.gather(v_cache, gathered_ids, 0), trt.float32), (2, 0, 1, 3))
+        q_4d = g.permute(
+            g.reshape(g.cast(q, trt.float32), (0, kv_heads, gqa_group, head_dim)), (1, 0, 2, 3)
+        )
+        logits = g.n.add_matrix_multiply(
+            q_4d, trt.MatrixOperation.NONE, k_sel, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        logits = g.mul(logits, g.scalar(head_dim**-0.5, 4, np.float32))
+        masked = g.n.add_select(
+            g.reshape(gathered_mask, (1, -1, 1, sel_len)),
+            logits,
+            g.scalar(-np.inf, 4, np.float32),
+        ).get_output(0)
+        softmax = g.n.add_softmax(masked)
+        softmax.axes = 1 << 3
+        context_4d = g.n.add_matrix_multiply(
+            softmax.get_output(0), trt.MatrixOperation.NONE, v_sel, trt.MatrixOperation.NONE
+        ).get_output(0)
+        context = g.reshape(g.permute(context_4d, (1, 0, 2, 3)), (-1, n_heads * head_dim))
+    else:
+        token_ids = np.arange(capacity, dtype=np.int32)
+        by_token = g.gather(complete, g.const(token_ids // group_size), 1)
+        partial = g.elt(
+            g.const((token_ids // group_size)[None, :]), visible_groups, trt.ElementWiseOperation.EQUAL
+        )
+        after = g.elt(g.const(token_ids[None, :]), physical, trt.ElementWiseOperation.GREATER)
+        not_after = g.unary(after, trt.UnaryOperation.NOT)
+        mask = g.elt(
+            by_token,
+            g.elt(partial, not_after, trt.ElementWiseOperation.AND),
+            trt.ElementWiseOperation.OR,
+        )
+
+        # Explicit FP32 QK^T -> scale -> mask -> softmax -> P@V to preserve full precision at head_dim=256.
+        query = g.reshape(
+            g.permute(g.reshape(g.cast(q, trt.float32), (0, kv_heads, gqa_group, head_dim)), (1, 0, 2, 3)),
+            (kv_heads, -1, head_dim),
+        )
+        k_t = g.permute(g.cast(k_cache, trt.float32), (1, 0, 2))
+        logits = g.n.add_matrix_multiply(
+            query, trt.MatrixOperation.NONE, k_t, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        logits = g.mul(
+            g.reshape(logits, (kv_heads, -1, gqa_group, capacity)),
+            g.scalar(head_dim**-0.5, 4, np.float32),
+        )
+        masked = g.n.add_select(
+            g.reshape(mask, (1, -1, 1, capacity)),
+            logits,
+            g.scalar(-np.inf, 4, np.float32),
+        ).get_output(0)
+        softmax = g.n.add_softmax(masked)
+        softmax.axes = 1 << 3
+        prob = g.reshape(softmax.get_output(0), (kv_heads, -1, capacity))
+        v_t = g.permute(g.cast(v_cache, trt.float32), (1, 0, 2))
+        context = g.n.add_matrix_multiply(
+            prob, trt.MatrixOperation.NONE, v_t, trt.MatrixOperation.NONE
+        ).get_output(0)
+        context = g.reshape(
+            g.permute(g.reshape(context, (kv_heads, -1, gqa_group, head_dim)), (1, 0, 2, 3)),
+            (-1, n_heads * head_dim),
+        )
     gated = g.cast(g.mul(context, g.sigmoid(g.cast(gate, trt.float32))), trt.bfloat16)
     output = g.linear(gated, o_w, out_dtype=trt.bfloat16, fp32_accum=True)
-    return output, (k_cache, v_cache, ik_cache)
+    # Return only the newly computed [T, ...] cache rows instead of full capacity snapshots.
+    return output, (k_rot, v_raw, ik_new)
 
 
 def sparse_attention_sublayer(

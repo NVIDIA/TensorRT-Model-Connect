@@ -217,7 +217,12 @@ def lexical_injection(
     start = g.concat([tokens, g.const(np.array([0], dtype=coord_dtype))], axis=0)
     tail = g.n.add_slice(timeline, (0, 0), (hist_len, channels), (1, 1))
     tail.set_input(1, start)
-    out = g.cast(
-        g.add(g.cast(shared, trt.float32), g.cast(conv_silu, trt.float32)), trt.bfloat16
+    # Match reference order: (hyper.float() + shared.float() + conv.float()).to(bf16) with one cast.
+    updated_hyper = g.cast(
+        g.add(
+            g.add(g.cast(hyper_states, trt.float32), g.cast(shared, trt.float32)),
+            g.cast(conv_silu, trt.float32),
+        ),
+        trt.bfloat16,
     )
-    return out, tail.get_output(0)
+    return updated_hyper, tail.get_output(0)

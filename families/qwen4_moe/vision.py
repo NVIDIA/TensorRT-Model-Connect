@@ -186,17 +186,17 @@ def build_vision_engine(
             attn_bf16,
             weights[bp + "attn.proj.weight"],
             bias=weights[bp + "attn.proj.bias"],
-            out_dtype=trt.bfloat16,
+            out_dtype=trt.float32,
             fp32_accum=True,
         )
-        hidden = g.cast(g.add(g.cast(hidden, trt.float32), g.cast(proj_out, trt.float32)), trt.bfloat16)
+        hidden = g.cast(g.add(g.cast(hidden, trt.float32), proj_out), trt.bfloat16)
 
         norm2 = g.layer_norm(hidden, weights[bp + "norm2.weight"], weights[bp + "norm2.bias"])
         fc1 = g.linear(
             norm2,
             weights[bp + "mlp.linear_fc1.weight"],
             bias=weights[bp + "mlp.linear_fc1.bias"],
-            out_dtype=trt.bfloat16,
+            out_dtype=trt.float32,
             fp32_accum=True,
         )
         fc1 = _gelu(fc1, approximate=approx_block_gelu)
@@ -204,10 +204,10 @@ def build_vision_engine(
             fc1,
             weights[bp + "mlp.linear_fc2.weight"],
             bias=weights[bp + "mlp.linear_fc2.bias"],
-            out_dtype=trt.bfloat16,
+            out_dtype=trt.float32,
             fp32_accum=True,
         )
-        hidden = g.cast(g.add(g.cast(hidden, trt.float32), g.cast(fc2, trt.float32)), trt.bfloat16)
+        hidden = g.cast(g.add(g.cast(hidden, trt.float32), fc2), trt.bfloat16)
 
     merged_norm = g.layer_norm(hidden, weights["merger.norm.weight"], weights["merger.norm.bias"])
     merged = g.reshape(merged_norm, (-1, h * unit))
@@ -215,7 +215,7 @@ def build_vision_engine(
         merged,
         weights["merger.linear_fc1.weight"],
         bias=weights["merger.linear_fc1.bias"],
-        out_dtype=trt.bfloat16,
+        out_dtype=trt.float32,
         fp32_accum=True,
     )
     # PatchMerger always uses exact nn.GELU independent of block hidden_act.

@@ -25,7 +25,8 @@ from families.qwen4_moe.config import Qwen4MoeConfig, load_config
 
 
 def _bf16_tensor(arr: np.ndarray, device: torch.device) -> torch.Tensor:
-    raw = np.ascontiguousarray(arr).view(np.uint16)
+    # View as int16 so torch.from_numpy works across torch>=2.0 (including PyTorch 2.2.x).
+    raw = np.ascontiguousarray(arr).view(np.int16)
     return torch.from_numpy(raw.copy()).view(torch.bfloat16).to(device=device)
 
 

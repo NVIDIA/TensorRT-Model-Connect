@@ -65,21 +65,6 @@ def _check_selection(request, case_name: str) -> None:
         if cases - all_cases:
             pytest.fail(f"Requested testcases were not collected: {sorted(cases - all_cases)}")
     if families and not families.intersection({FAMILY, *MANIFESTS, *CASES}):
-        collected_owners: set[str] = set()
-        for item in e2e_items:
-            parts = Path(str(item.path)).parts
-            if "families" in parts:
-                fidx = parts.index("families")
-                if fidx + 1 < len(parts):
-                    collected_owners.add(parts[fidx + 1])
-            if hasattr(item, "callspec"):
-                for param_val in item.callspec.params.values():
-                    if isinstance(param_val, str):
-                        collected_owners.add(param_val)
-                    elif isinstance(param_val, dict) and isinstance(param_val.get("name"), str):
-                        collected_owners.add(param_val["name"])
-        if not families.intersection(collected_owners):
-            pytest.fail(f"Requested --e2e-model matched no collected E2E family/case: {sorted(families)}")
         pytest.skip("Another model family was selected")
     eligible = (
         set(CASES)
@@ -93,6 +78,14 @@ def _check_selection(request, case_name: str) -> None:
     if cases:
         eligible &= cases
     if families and not eligible:
+        if cases:
+            other_cases = {
+                item.callspec.params.get("case_name")
+                for item in e2e_items
+                if hasattr(item, "callspec") and item.callspec.params.get("case_name") not in CASES
+            }
+            if cases & other_cases:
+                pytest.skip("Another model family's testcase was selected")
         pytest.fail("No Qwen4-MoE case matches both --e2e-model and --e2e-testcase selectors")
     if case_name not in eligible:
         pytest.skip("Another testcase was selected")
@@ -102,16 +95,11 @@ def _check_selection(request, case_name: str) -> None:
 
 def _checkpoint(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
 
     repo_id = manifest["hf_id"]
     revision = manifest["hf_revision"]
-    try:
-        return Path(snapshot_download(repo_id, revision=revision, local_files_only=True))
-    except LocalEntryNotFoundError:
-        if os.environ.get("HF_HUB_OFFLINE") == "1":
-            raise
-        return Path(snapshot_download(repo_id, revision=revision))
+    offline = os.environ.get("HF_HUB_OFFLINE") == "1"
+    return Path(snapshot_download(repo_id, revision=revision, local_files_only=offline))
 
 
 def _encode_qwen4_chat_for_image(tokenizer_path: Path, cfg, prompt: str, num_image_tokens: int) -> tuple[list[int], list[tuple[int, int, int]], list[int], int]:
@@ -260,6 +248,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
                 "mode": "images",
                 "prompt": case["prompt"],
                 "max_new_tokens": case["max_new_tokens"],
+                "enable_thinking": False,
                 "files": [{"path": str(raw_rgb), "height": img_h, "width": img_w}],
             }),
             encoding="utf-8",

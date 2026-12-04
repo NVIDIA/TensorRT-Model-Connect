@@ -203,9 +203,10 @@ void test_tokenizer_and_chat_encoder() {
         expect_throw([&] { Tokenizer t(bad.dump(), 512); }, "mixed merges rejected");
     }
 
-    // Chat encoder anti-injection + reasoning_effort controls.
-    check(normalize_reasoning_effort(std::nullopt, std::nullopt) == "off", "default effort off");
+    // Chat encoder anti-injection + reasoning_effort controls (default omitted = "high").
+    check(normalize_reasoning_effort(std::nullopt, std::nullopt) == "high", "default effort high");
     check(normalize_reasoning_effort(true, std::nullopt) == "high", "thinking true -> high");
+    check(normalize_reasoning_effort(false, std::nullopt) == "off", "thinking false -> off");
     expect_throw([] { normalize_reasoning_effort(true, "off"); }, "conflict true+off");
     expect_throw([] { normalize_reasoning_effort(false, "high"); }, "conflict false+high");
 
@@ -332,6 +333,31 @@ void test_positions_and_visual() {
         const float v = bf16_to_float(bits);
         check(std::isfinite(v) && v >= -1.01F && v <= 1.01F, "gradient patch value in [-1, 1]");
     }
+
+    // Pillow RGB8 two-pass bicubic regression: 2x2 grayscale [[0, 255], [255, 255]] -> 32x32.
+    // Horizontal pass clips negative overshoot to 0 before the vertical pass, matching PIL.
+    const std::vector<std::uint8_t> edge2x2{
+        0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    };
+    trtmc::internal::ImageView edge_view{
+        edge2x2.data(), edge2x2.size(), 2, 2, 3, trtmc::internal::ImageFormat::UInt8};
+    const auto edge_in = native_visual_inputs(vc, {&edge_view, 1}, 32, 32);
+    // Top-left pixel (y=0, x=0) in patch 0, channel 0, temporal 0: Pillow outputs 0 -> norm = -1.0.
+    // Without horizontal uint8 clipping, bicubic overshoot would alter vertical samples along x=0.
+    check(std::abs(bf16_to_float(edge_in.patches[0]) - (-1.0F)) < 1e-3F,
+          "2x2 corner matches Pillow RGB8 bicubic");
+    // Single 2x2 merge block (32x32 -> gh=2, gw=2): patches (0,0), (0,1), (1,0), (1,1).
+    // Exact Pillow RGB8 bicubic values: (y=8,x=0)=4, (y=0,x=16)=123, (y=16,x=0)=137.
+    const auto expect_px = [](std::uint8_t byte) {
+        return bf16_to_float(float_to_bf16((static_cast<float>(byte) / 255.0F - 0.5F) / 0.5F));
+    };
+    const std::size_t patch_stride = 3U * 2U * 16U * 16U;
+    check(bf16_to_float(edge_in.patches[8U * 16U]) == expect_px(4),
+          "2x2 (y=8,x=0) exact Pillow RGB8 bicubic match");
+    check(bf16_to_float(edge_in.patches[1U * patch_stride]) == expect_px(123),
+          "2x2 (y=0,x=16) exact Pillow RGB8 bicubic match");
+    check(bf16_to_float(edge_in.patches[2U * patch_stride]) == expect_px(137),
+          "2x2 (y=16,x=0) exact Pillow RGB8 bicubic match");
 
     // Float pixel NaN must be rejected.
     std::vector<float> bad_f(64 * 64 * 3, 0.5F);

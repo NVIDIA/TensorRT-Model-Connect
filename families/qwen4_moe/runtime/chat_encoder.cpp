@@ -104,7 +104,8 @@ std::string normalize_reasoning_effort(std::optional<bool> enable_thinking,
                                         std::string(e));
     }
     if (!enable_thinking.has_value()) {
-        return reasoning_effort.has_value() ? std::string(*reasoning_effort) : std::string("off");
+        // Match Qwen4ChatEncoder reference default: omitted thinking controls select "high".
+        return reasoning_effort.has_value() ? std::string(*reasoning_effort) : std::string("high");
     }
     if (*enable_thinking) {
         if (reasoning_effort.has_value() && *reasoning_effort == "off")

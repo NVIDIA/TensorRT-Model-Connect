@@ -14,6 +14,31 @@ from .residual import gated_sublayer
 from .trt_ops import TrtGraph
 
 
+def compute_deltanet_decay(
+    g: TrtGraph,
+    a_raw: trt.ITensor,
+    a_log: np.ndarray,
+    v_heads: int,
+    *,
+    prefix: str = "linear_attn",
+) -> trt.ITensor:
+    """Compute stable FP32 Gated DeltaNet decay ``exp(-exp(clamp(A_log)) * softplus(a_raw))``."""
+    abs_a = g.unary(a_raw, trt.UnaryOperation.ABS)
+    exp_neg_abs = g.unary(g.unary(abs_a, trt.UnaryOperation.NEG), trt.UnaryOperation.EXP)
+    pos_a = g.n.add_activation(a_raw, trt.ActivationType.RELU).get_output(0)
+    softplus = g.add(
+        pos_a,
+        g.unary(g.add(g.scalar(1.0, 2, np.float32), exp_neg_abs), trt.UnaryOperation.LOG),
+    )
+    a_log_f64 = np.asarray(a_log, dtype=np.float64)
+    if not np.isfinite(a_log_f64).all():
+        raise ValueError(f"Non-finite A_log values in {prefix}")
+    # Clamp exp(A_log) to finite FP32 so softplus=0 * (-inf) can never produce NaN decay.
+    exp_a = np.exp(np.clip(a_log_f64, -80.0, 80.0))
+    neg_a = (-exp_a).astype(np.float32)
+    return g.unary(g.mul(softplus, g.const(neg_a.reshape(1, v_heads))), trt.UnaryOperation.EXP)
+
+
 def delta_attention(
     g: TrtGraph,
     hidden: trt.ITensor,
@@ -102,21 +127,7 @@ def delta_attention(
         g.linear(hidden, a_w, out_dtype=trt.float32, fp32_accum=True),
         g.const(dt_bias.reshape(1, v_heads)),
     )
-    # Numerically stable softplus: max(a, 0) + log(1 + exp(-|a|)) never overflows exp(a).
-    abs_a = g.unary(a_raw, trt.UnaryOperation.ABS)
-    exp_neg_abs = g.unary(g.unary(abs_a, trt.UnaryOperation.NEG), trt.UnaryOperation.EXP)
-    pos_a = g.n.add_activation(a_raw, trt.ActivationType.RELU).get_output(0)
-    softplus = g.add(
-        pos_a,
-        g.unary(g.add(g.scalar(1.0, 2, np.float32), exp_neg_abs), trt.UnaryOperation.LOG),
-    )
-    a_log_f64 = a_log.astype(np.float64)
-    if not np.isfinite(a_log_f64).all():
-        raise ValueError(f"Non-finite A_log values in {prefix}")
-    # Clamp exp(A_log) to finite FP32 so softplus=0 * (-inf) can never produce NaN decay.
-    exp_a = np.exp(np.clip(a_log_f64, -80.0, 80.0))
-    neg_a = (-exp_a).astype(np.float32)
-    decay = g.unary(g.mul(softplus, g.const(neg_a.reshape(1, v_heads))), trt.UnaryOperation.EXP)
+    decay = compute_deltanet_decay(g, a_raw, a_log, v_heads, prefix=prefix)
 
     # Pad chunk to max_chunk_tokens with neutral steps (decay=1, beta=q=k=v=0).
     def _pad(tensor: trt.ITensor, tail_shape: tuple[int, ...], fill_value: float = 0.0) -> trt.ITensor:

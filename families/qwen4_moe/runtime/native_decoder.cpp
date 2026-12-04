@@ -313,7 +313,13 @@ struct NativeDecoder::Impl {
             }
             for (const auto& [cname, saved] : c) {
                 check_io(*mod, lname, cname, saved.dtype, saved.shape, true);
-                check_io(*mod, lname, "new_" + cname, saved.dtype, saved.shape, false);
+                if (cname == "key" || cname == "value" || cname == "index_key") {
+                    auto delta_shape = saved.shape;
+                    delta_shape[0] = -1;
+                    check_io(*mod, lname, "new_" + cname, saved.dtype, delta_shape, false);
+                } else {
+                    check_io(*mod, lname, "new_" + cname, saved.dtype, saved.shape, false);
+                }
             }
             caches.push_back(std::move(c));
             layers.push_back(std::move(mod));
@@ -445,8 +451,15 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
 
         Cache layer_next;
         for (const auto& [name, prev] : d.caches[i]) {
-            layer_next.emplace(name,
-                               save_checked(routed.at("new_" + name), prev.dtype, prev.shape));
+            if (name == "key" || name == "value" || name == "index_key") {
+                auto delta_shape = prev.shape;
+                delta_shape[0] = n;
+                layer_next.emplace(name,
+                                   save_checked(routed.at("new_" + name), prev.dtype, delta_shape));
+            } else {
+                layer_next.emplace(name,
+                                   save_checked(routed.at("new_" + name), prev.dtype, prev.shape));
+            }
         }
         next_caches.push_back(std::move(layer_next));
     }
@@ -465,8 +478,22 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         std::memcpy(result.data(), logits.data, logits.nbytes());
     }
 
-    // Commit per-request state only after the complete forward pass succeeds.
-    d.caches.swap(next_caches);
+    // Commit per-layer cache deltas and recurrent states only after the complete forward pass
+    // succeeds.
+    const auto commit_offset = static_cast<std::size_t>(d.used);
+    for (std::size_t i = 0; i < d.caches.size(); ++i) {
+        for (auto& [name, next_tensor] : next_caches[i]) {
+            auto& dst = d.caches[i].at(name);
+            if (name == "key" || name == "value" || name == "index_key") {
+                const std::size_t row_bytes =
+                    dst.bytes.size() / static_cast<std::size_t>(d.capacity);
+                std::memcpy(dst.bytes.data() + commit_offset * row_bytes, next_tensor.bytes.data(),
+                            next_tensor.bytes.size());
+            } else {
+                dst = std::move(next_tensor);
+            }
+        }
+    }
     if (lexical_chunk.has_value())
         d.ngram_history = lexical_chunk->history;
     d.used += static_cast<std::int32_t>(n);

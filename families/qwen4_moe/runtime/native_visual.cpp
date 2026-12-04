@@ -52,39 +52,80 @@ double cubic_weight(double x) {
     return 0.0;
 }
 
-struct Tap {
+struct FixedTap {
     std::int32_t first{0};
-    std::vector<double> weights;
+    std::vector<std::int32_t> weights;
 };
 
-std::vector<Tap> build_bicubic_taps(std::int32_t src_len, std::int32_t dst_len) {
+struct FixedFilter {
+    int precision_bits{22};
+    std::vector<FixedTap> taps;
+};
+
+// Match Pillow's exact 8-bit fixed-point bicubic resampling (ImagingResampleHorizontal / Vertical).
+FixedFilter build_pillow_bicubic_filter(std::int32_t src_len, std::int32_t dst_len) {
     const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
-    const double support = std::max(1.0, scale);
-    std::vector<Tap> taps;
-    taps.reserve(static_cast<std::size_t>(dst_len));
+    const double filterscale = std::max(1.0, scale);
+    const double support = 2.0 * filterscale;
+    std::vector<std::pair<std::int32_t, std::vector<double>>> raw;
+    raw.reserve(static_cast<std::size_t>(dst_len));
+    double max_abs = 0.0;
     for (std::int32_t i = 0; i < dst_len; ++i) {
         const double center = scale * (static_cast<double>(i) + 0.5);
-        const std::int32_t first =
-            static_cast<std::int32_t>(std::max(0.0, std::floor(center - 2.0 * support + 0.5)));
-        const std::int32_t end = static_cast<std::int32_t>(
-            std::min(static_cast<double>(src_len), std::floor(center + 2.0 * support + 0.5)));
-        Tap tap{first, {}};
-        double sum = 0.0;
-        for (std::int32_t k = first; k < end; ++k) {
-            const double w = cubic_weight((static_cast<double>(k) - center + 0.5) / support);
-            tap.weights.push_back(w);
-            sum += w;
+        const std::int32_t xmin =
+            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
+        const std::int32_t xmax =
+            std::min<std::int32_t>(src_len, static_cast<std::int32_t>(center + support + 0.5));
+        std::vector<double> w;
+        w.reserve(static_cast<std::size_t>(std::max<std::int32_t>(1, xmax - xmin)));
+        double ww = 0.0;
+        for (std::int32_t k = xmin; k < xmax; ++k) {
+            const double val = cubic_weight((static_cast<double>(k) - center + 0.5) / filterscale);
+            w.push_back(val);
+            ww += val;
         }
-        if (sum == 0.0) {
-            tap.first = std::clamp(static_cast<std::int32_t>(center), 0, src_len - 1);
-            tap.weights = {1.0};
+        if (ww == 0.0) {
+            raw.push_back({std::clamp(static_cast<std::int32_t>(center), 0, src_len - 1), {1.0}});
+            max_abs = std::max(max_abs, 1.0);
         } else {
-            for (double& w : tap.weights)
-                w /= sum;
+            for (double& val : w) {
+                val /= ww;
+                max_abs = std::max(max_abs, std::abs(val));
+            }
+            raw.push_back({xmin, std::move(w)});
         }
-        taps.push_back(std::move(tap));
     }
-    return taps;
+    int precision_bits = 32 - 8 - 2; // Pillow normalize_coeffs_8bpc: start at 22 bits.
+    while (precision_bits > 0) {
+        const double scaled = max_abs * static_cast<double>(1LL << precision_bits);
+        if (scaled < static_cast<double>(1LL << 31))
+            break;
+        --precision_bits;
+    }
+    FixedFilter filt{precision_bits, {}};
+    filt.taps.reserve(raw.size());
+    const double mult = static_cast<double>(1LL << precision_bits);
+    for (const auto& [first, w] : raw) {
+        FixedTap tap{first, {}};
+        tap.weights.reserve(w.size());
+        for (double val : w) {
+            const double scaled = val * mult;
+            // Match Pillow's C cast truncation toward zero after +/- 0.5 bias.
+            tap.weights.push_back(
+                static_cast<std::int32_t>(scaled < 0.0 ? scaled - 0.5 : scaled + 0.5));
+        }
+        filt.taps.push_back(std::move(tap));
+    }
+    return filt;
+}
+
+std::uint8_t clip8_shift(std::int64_t acc, int shift) noexcept {
+    const std::int64_t v = acc >> shift;
+    if (v <= 0)
+        return 0;
+    if (v >= 255)
+        return 255;
+    return static_cast<std::uint8_t>(v);
 }
 
 std::vector<std::uint16_t> resize_and_normalize_bf16(const NativeVisionConfig& cfg,
@@ -96,12 +137,9 @@ std::vector<std::uint16_t> resize_and_normalize_bf16(const NativeVisionConfig& c
     const std::size_t count =
         static_cast<std::size_t>(src_h) * static_cast<std::size_t>(src_w) * 3U;
 
-    // Convert input pixels to [0, 1] double before separable antialiased bicubic resize.
-    std::vector<double> src(count);
+    std::vector<std::uint8_t> src(count);
     if (image.format == internal::ImageFormat::UInt8) {
-        const auto* bytes = static_cast<const std::uint8_t*>(image.data);
-        for (std::size_t i = 0; i < count; ++i)
-            src[i] = static_cast<double>(bytes[i]) / 255.0;
+        std::memcpy(src.data(), image.data, count);
     } else {
         const auto* raw = static_cast<const char*>(image.data);
         for (std::size_t i = 0; i < count; ++i) {
@@ -109,63 +147,85 @@ std::vector<std::uint16_t> resize_and_normalize_bf16(const NativeVisionConfig& c
             std::memcpy(&v, raw + i * sizeof(float), sizeof(float));
             if (!std::isfinite(v) || v < 0.0F || v > 1.0F)
                 throw std::invalid_argument("Qwen4-MoE float RGB pixels must be finite in [0, 1]");
-            src[i] = static_cast<double>(v);
+            src[i] = static_cast<std::uint8_t>(
+                std::clamp<std::int64_t>(round_half_even(static_cast<double>(v) * 255.0), 0, 255));
         }
     }
 
-    const auto h_taps = build_bicubic_taps(src_w, dst_w);
-    const auto v_taps = build_bicubic_taps(src_h, dst_h);
+    const auto h_filt = build_pillow_bicubic_filter(src_w, dst_w);
+    const auto v_filt = build_pillow_bicubic_filter(src_h, dst_h);
 
-    std::vector<double> horiz(static_cast<std::size_t>(src_h) * static_cast<std::size_t>(dst_w) *
-                              3U);
-    for (std::int32_t y = 0; y < src_h; ++y) {
-        for (std::int32_t x = 0; x < dst_w; ++x) {
-            const auto& tap = h_taps[static_cast<std::size_t>(x)];
-            double acc[3] = {0.0, 0.0, 0.0};
-            for (std::size_t j = 0; j < tap.weights.size(); ++j) {
-                const std::size_t sx = static_cast<std::size_t>(tap.first) + j;
-                const std::size_t base =
-                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(src_w) + sx) * 3U;
-                const double w = tap.weights[j];
-                acc[0] += w * src[base + 0U];
-                acc[1] += w * src[base + 1U];
-                acc[2] += w * src[base + 2U];
+    // Horizontal pass: clip and round to uint8 between passes, matching Pillow RGB8 resize.
+    const std::int64_t h_init =
+        (h_filt.precision_bits > 0) ? (1LL << (h_filt.precision_bits - 1)) : 0;
+    std::vector<std::uint8_t> horiz(static_cast<std::size_t>(src_h) *
+                                    static_cast<std::size_t>(dst_w) * 3U);
+    if (src_w == dst_w) {
+        horiz = src;
+    } else {
+        for (std::int32_t y = 0; y < src_h; ++y) {
+            for (std::int32_t x = 0; x < dst_w; ++x) {
+                const auto& tap = h_filt.taps[static_cast<std::size_t>(x)];
+                std::int64_t acc[3] = {h_init, h_init, h_init};
+                for (std::size_t j = 0; j < tap.weights.size(); ++j) {
+                    const std::size_t sx = static_cast<std::size_t>(tap.first) + j;
+                    const std::size_t base =
+                        (static_cast<std::size_t>(y) * static_cast<std::size_t>(src_w) + sx) * 3U;
+                    const std::int64_t w = tap.weights[j];
+                    acc[0] += w * static_cast<std::int64_t>(src[base + 0U]);
+                    acc[1] += w * static_cast<std::int64_t>(src[base + 1U]);
+                    acc[2] += w * static_cast<std::int64_t>(src[base + 2U]);
+                }
+                const std::size_t out_base =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) +
+                     static_cast<std::size_t>(x)) *
+                    3U;
+                horiz[out_base + 0U] = clip8_shift(acc[0], h_filt.precision_bits);
+                horiz[out_base + 1U] = clip8_shift(acc[1], h_filt.precision_bits);
+                horiz[out_base + 2U] = clip8_shift(acc[2], h_filt.precision_bits);
             }
-            const std::size_t out_base =
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) +
-                 static_cast<std::size_t>(x)) *
-                3U;
-            horiz[out_base + 0U] = acc[0];
-            horiz[out_base + 1U] = acc[1];
-            horiz[out_base + 2U] = acc[2];
         }
     }
 
+    // Vertical pass + FP32 normalization to BF16.
+    const std::int64_t v_init =
+        (v_filt.precision_bits > 0) ? (1LL << (v_filt.precision_bits - 1)) : 0;
     std::vector<std::uint16_t> out(static_cast<std::size_t>(dst_h) *
                                    static_cast<std::size_t>(dst_w) * 3U);
     for (std::int32_t y = 0; y < dst_h; ++y) {
-        const auto& tap = v_taps[static_cast<std::size_t>(y)];
+        const auto& tap = v_filt.taps[static_cast<std::size_t>(y)];
         for (std::int32_t x = 0; x < dst_w; ++x) {
-            double acc[3] = {0.0, 0.0, 0.0};
-            for (std::size_t j = 0; j < tap.weights.size(); ++j) {
-                const std::size_t sy = static_cast<std::size_t>(tap.first) + j;
+            std::uint8_t px[3];
+            if (src_h == dst_h) {
                 const std::size_t base =
-                    (sy * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x)) * 3U;
-                const double w = tap.weights[j];
-                acc[0] += w * horiz[base + 0U];
-                acc[1] += w * horiz[base + 1U];
-                acc[2] += w * horiz[base + 2U];
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) +
+                     static_cast<std::size_t>(x)) *
+                    3U;
+                px[0] = horiz[base + 0U];
+                px[1] = horiz[base + 1U];
+                px[2] = horiz[base + 2U];
+            } else {
+                std::int64_t acc[3] = {v_init, v_init, v_init};
+                for (std::size_t j = 0; j < tap.weights.size(); ++j) {
+                    const std::size_t sy = static_cast<std::size_t>(tap.first) + j;
+                    const std::size_t base =
+                        (sy * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x)) * 3U;
+                    const std::int64_t w = tap.weights[j];
+                    acc[0] += w * static_cast<std::int64_t>(horiz[base + 0U]);
+                    acc[1] += w * static_cast<std::int64_t>(horiz[base + 1U]);
+                    acc[2] += w * static_cast<std::int64_t>(horiz[base + 2U]);
+                }
+                px[0] = clip8_shift(acc[0], v_filt.precision_bits);
+                px[1] = clip8_shift(acc[1], v_filt.precision_bits);
+                px[2] = clip8_shift(acc[2], v_filt.precision_bits);
             }
             const std::size_t out_base =
                 (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) +
                  static_cast<std::size_t>(x)) *
                 3U;
             for (int c = 0; c < 3; ++c) {
-                // Match PIL/Qwen2VLImageProcessorFast uint8 quantization and FP32 normalization.
-                const double clamped = std::clamp(acc[c], 0.0, 1.0);
-                const float quantized =
-                    static_cast<float>(round_half_even(clamped * 255.0)) / 255.0F;
-                const float norm = (quantized - cfg.mean[c]) / cfg.stddev[c];
+                const float norm =
+                    (static_cast<float>(px[c]) / 255.0F - cfg.mean[c]) / cfg.stddev[c];
                 out[out_base + static_cast<std::size_t>(c)] = float_to_bf16(norm);
             }
         }
@@ -343,16 +403,36 @@ NativeVisualEncoder::NativeVisualEncoder(std::unique_ptr<ITrtModule> module,
                                          NativeVisionConfig config)
     : module_(std::move(module)), config_(config) {
     config_.validate();
-    if (!module_ || !module_->ok() || !module_->has_output("visual_features") ||
-        module_->tensor_dtype("visual_features") != DType::kBFloat16)
+    if (!module_ || !module_->ok())
         throw std::runtime_error("Invalid Qwen4-MoE native visual engine");
-    const auto max_shape =
-        module_->input_profile_shape("patches", module_->profile_idx(), ProfileShapeSelector::kMax);
-    const std::vector<std::int64_t> expected{
-        static_cast<std::int64_t>(config_.max_tokens) * config_.merge * config_.merge,
-        static_cast<std::int64_t>(3) * config_.temporal * config_.patch * config_.patch};
-    if (max_shape != expected)
-        throw std::runtime_error("Qwen4-MoE visual engine profile disagrees with runtime.json");
+    const std::int64_t unit = static_cast<std::int64_t>(config_.merge) * config_.merge;
+    const std::int64_t max_patches = static_cast<std::int64_t>(config_.max_tokens) * unit;
+    const std::int64_t patch_dim =
+        static_cast<std::int64_t>(3) * config_.temporal * config_.patch * config_.patch;
+    const auto check_in = [&](const char* name, DType dtype,
+                              const std::vector<std::int64_t>& min_exp,
+                              const std::vector<std::int64_t>& max_exp) {
+        if (!module_->has_input(name) || module_->tensor_dtype(name) != dtype ||
+            module_->input_profile_shape(name, module_->profile_idx(),
+                                         ProfileShapeSelector::kMin) != min_exp ||
+            module_->input_profile_shape(name, module_->profile_idx(),
+                                         ProfileShapeSelector::kMax) != max_exp) {
+            throw std::runtime_error(
+                std::string("Qwen4-MoE visual engine input contract mismatch: ") + name);
+        }
+    };
+    check_in("patches", DType::kBFloat16, {unit, patch_dim}, {max_patches, patch_dim});
+    check_in("rotary_angles", DType::kFloat32, {unit, config_.head_dim / 2},
+             {max_patches, config_.head_dim / 2});
+    check_in("position_indices", DType::kInt32, {4, unit}, {4, max_patches});
+    check_in("position_weights", DType::kFloat32, {4, unit}, {4, max_patches});
+    if (!module_->has_output("visual_features") ||
+        module_->tensor_dtype("visual_features") != DType::kBFloat16)
+        throw std::runtime_error("Invalid Qwen4-MoE native visual engine output");
+    const auto out_shape = module_->tensor_shape("visual_features");
+    if (out_shape.size() != 2 || out_shape[0] < 1 || out_shape[1] != config_.hidden)
+        throw std::runtime_error(
+            "Qwen4-MoE visual engine output shape disagrees with runtime.json");
 }
 
 std::vector<NativeVisualGroup> NativeVisualEncoder::encode(const internal::ImageView& image,

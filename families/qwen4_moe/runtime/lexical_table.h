@@ -8,7 +8,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <istream>
 #include <vector>
 
@@ -36,7 +35,7 @@ class LexicalTable {
     void cleanup() noexcept;
 
     std::filesystem::path directory_;
-    std::ifstream stream_;
+    int fd_{-1};
     std::uint64_t bytes_{0};
     std::size_t head_dim_{0};
     std::size_t num_heads_{0};

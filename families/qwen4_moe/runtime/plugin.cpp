@@ -45,9 +45,9 @@ std::string read_text(const BundleReader& reader, const char* name) {
 }
 
 struct RunOptions {
-    std::int32_t max_new_tokens{128};
+    std::optional<std::int32_t> max_new_tokens;
     SamplingParams sampling{};
-    std::string reasoning_effort{"off"};
+    std::string reasoning_effort{"high"};
     bool use_chat_template{false};
 };
 
@@ -79,7 +79,7 @@ Span<const ConfigField> option_schema(bool multimodal) {
     return {chosen.data(), chosen.size()};
 }
 
-RunOptions parse_options(ConfigView supplied, bool multimodal, std::int32_t default_budget) {
+RunOptions parse_options(ConfigView supplied, bool multimodal) {
     const auto schema = option_schema(multimodal);
     validate_config(schema, supplied);
     auto bounded_i32 = [&](const char* name, std::int32_t fallback, std::int32_t low,
@@ -90,7 +90,11 @@ RunOptions parse_options(ConfigView supplied, bool multimodal, std::int32_t defa
         return static_cast<std::int32_t>(val);
     };
     RunOptions opts;
-    opts.max_new_tokens = bounded_i32("max_new_tokens", default_budget, 1, 262144);
+    if (const auto max_tok = config_get<std::int64_t>(supplied, schema, "max_new_tokens")) {
+        if (*max_tok < 1 || *max_tok > 262144)
+            throw std::invalid_argument("Qwen4-MoE option out of range: max_new_tokens");
+        opts.max_new_tokens = static_cast<std::int32_t>(*max_tok);
+    }
     opts.sampling.temperature = *config_get<double>(supplied, schema, "temperature");
     opts.sampling.top_k = bounded_i32("top_k", 0, 0, std::numeric_limits<std::int32_t>::max());
     opts.sampling.top_p = *config_get<double>(supplied, schema, "top_p");
@@ -228,20 +232,31 @@ class Pipeline final : public IModel,
 
     TextResult run(const TextContinuationRequest& req, ConfigView cfg) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto opts = parse_options(cfg, false, default_budget());
-        const auto* prefix = std::get_if<std::string_view>(&req.prefix);
-        if (!prefix)
-            throw std::invalid_argument("Qwen4-MoE text_continuation requires a UTF-8 text prefix");
+        const auto opts = parse_options(cfg, false);
         std::vector<std::int32_t> prompt_ids;
-        if (opts.use_chat_template) {
-            ChatMessage user;
-            user.role = ChatRole::User;
-            user.parts.push_back(ChatPart{false, std::string(*prefix), {}});
-            prompt_ids =
-                encode_chat_messages(tokenizer_, special_ids_, {user}, opts.reasoning_effort, true,
-                                     static_cast<std::size_t>(input_limit_));
+        if (const auto* prefix = std::get_if<std::string_view>(&req.prefix)) {
+            if (opts.use_chat_template) {
+                ChatMessage user;
+                user.role = ChatRole::User;
+                user.parts.push_back(ChatPart{false, std::string(*prefix), {}});
+                prompt_ids =
+                    encode_chat_messages(tokenizer_, special_ids_, {user}, opts.reasoning_effort,
+                                         true, static_cast<std::size_t>(input_limit_));
+            } else {
+                prompt_ids = tokenizer_.encode_ordinary(*prefix);
+            }
+        } else if (const auto* ids = std::get_if<Span<const std::int32_t>>(&req.prefix)) {
+            if (opts.use_chat_template)
+                throw std::invalid_argument(
+                    "Qwen4-MoE use_chat_template requires a UTF-8 text prefix, not token IDs");
+            prompt_ids.assign(ids->data(), ids->data() + ids->size());
+            for (const std::int32_t tid : prompt_ids) {
+                if (tid < 0 || tid >= vocab_size_)
+                    throw std::invalid_argument("Qwen4-MoE prefix token ID is outside vocabulary");
+            }
         } else {
-            prompt_ids = tokenizer_.encode_ordinary(*prefix);
+            throw std::invalid_argument(
+                "Qwen4-MoE text_continuation requires a UTF-8 string or token-ID prefix");
         }
         return run_tokens(prompt_ids, {}, opts);
     }
@@ -252,7 +267,7 @@ class Pipeline final : public IModel,
             throw std::invalid_argument("Qwen4-MoE bundle was built without a visual encoder");
         if (!req.tools.empty())
             throw std::invalid_argument("Qwen4-MoE images_text_to_text does not accept tools");
-        const auto opts = parse_options(cfg, true, default_budget());
+        const auto opts = parse_options(cfg, true);
         if (req.messages.empty())
             throw std::invalid_argument("Qwen4-MoE requires at least one message");
 
@@ -300,7 +315,7 @@ class Pipeline final : public IModel,
             throw std::invalid_argument("Qwen4-MoE bundle was built without a visual encoder");
         if (!req.tools.empty())
             throw std::invalid_argument("Qwen4-MoE video_text_to_text does not accept tools");
-        const auto opts = parse_options(cfg, true, default_budget());
+        const auto opts = parse_options(cfg, true);
         if (req.messages.empty())
             throw std::invalid_argument("Qwen4-MoE requires at least one message");
 
@@ -343,15 +358,18 @@ class Pipeline final : public IModel,
     }
 
   private:
-    std::int32_t default_budget() const noexcept {
-        return std::min<std::int32_t>(128, decoder_->capacity() - 1);
-    }
-
     TextResult run_tokens(const std::vector<std::int32_t>& prompt_ids,
                           const std::vector<NativeVisualGroup>& groups, const RunOptions& opts) {
-        if (prompt_ids.empty() || prompt_ids.size() > static_cast<std::size_t>(input_limit_) ||
-            opts.max_new_tokens >
-                decoder_->capacity() - static_cast<std::int32_t>(prompt_ids.size()))
+        if (prompt_ids.empty() || prompt_ids.size() > static_cast<std::size_t>(input_limit_))
+            throw std::invalid_argument("Qwen4-MoE prompt is empty or exceeds max_input_length");
+        const std::int32_t remaining_capacity =
+            decoder_->capacity() - static_cast<std::int32_t>(prompt_ids.size());
+        if (remaining_capacity < 1)
+            throw std::invalid_argument("Qwen4-MoE prompt leaves no room for generation");
+        const std::int32_t max_new = opts.max_new_tokens.has_value()
+                                         ? *opts.max_new_tokens
+                                         : std::min<std::int32_t>(128, remaining_capacity);
+        if (max_new > remaining_capacity)
             throw std::invalid_argument(
                 "Qwen4-MoE prompt + max_new_tokens exceeds bundle capacity");
 
@@ -425,12 +443,12 @@ class Pipeline final : public IModel,
 
         Sampler sampler(opts.sampling);
         std::vector<std::int32_t> generated;
-        generated.reserve(static_cast<std::size_t>(opts.max_new_tokens));
+        generated.reserve(static_cast<std::size_t>(max_new));
         const auto decode_start = Clock::now();
-        for (std::int32_t step = 0; step < opts.max_new_tokens; ++step) {
+        for (std::int32_t step = 0; step < max_new; ++step) {
             const std::int32_t next_id = sampler.next(logits.data(), tokenizer_.vocab_size());
             generated.push_back(next_id);
-            if (eos_ids_.count(next_id) != 0 || step + 1 == opts.max_new_tokens)
+            if (eos_ids_.count(next_id) != 0 || step + 1 == max_new)
                 break;
             const std::int32_t next_pos = pos.next + step;
             logits = decoder_->forward({next_id}, {{next_pos, next_pos, next_pos}}, {}, {}, true);

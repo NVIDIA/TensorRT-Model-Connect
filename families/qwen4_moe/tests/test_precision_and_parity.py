@@ -109,44 +109,58 @@ def test_stable_softplus_large_positive_a():
     """Large positive linear-attention gate a=100 overflows naive log(1 + exp(a)); stable form stays exact."""
     import tensorrt as trt
 
+    from families.qwen4_moe.delta_attention import compute_deltanet_decay
     from families.qwen4_moe.trt_ops import TrtGraph
 
-    a_in = np.array([[100.0, -100.0, 0.0, 2.5]], dtype=np.float32)
-
-    def _build(network):
-        g = TrtGraph(network)
-        a = network.add_input("a", trt.float32, (1, 4))
-        abs_a = g.unary(a, trt.UnaryOperation.ABS)
-        exp_neg = g.unary(g.unary(abs_a, trt.UnaryOperation.NEG), trt.UnaryOperation.EXP)
-        pos = network.add_activation(a, trt.ActivationType.RELU).get_output(0)
-        sp = g.add(pos, g.unary(g.add(g.scalar(1.0, 2, np.float32), exp_neg), trt.UnaryOperation.LOG))
-        return {"sp": sp}
-
-    out = _run_trt_network(_build, {"a": a_in})["sp"]
-    expected = np.array([[100.0, 0.0, np.log(2.0), np.log1p(np.exp(2.5))]], dtype=np.float32)
-    assert np.isfinite(out).all()
-    assert np.allclose(out, expected, atol=1e-5)
-
-    # Extreme A_log=100 paired with a=-100 (softplus=0): clamped exp(A_log) prevents 0 * -inf = NaN.
-    a_log_extreme = np.array([100.0, -100.0, 0.0, 2.0], dtype=np.float32)
-    exp_clamped = np.exp(np.clip(a_log_extreme.astype(np.float64), -80.0, 80.0))
-    neg_a = (-exp_clamped).astype(np.float32)
+    # Drive the production compute_deltanet_decay helper with both large positive a (+100, where
+    # naive log(1+exp(a)) overflows to inf) and extreme A_log=+100 paired with a=-100 (softplus=0,
+    # where unclamped exp(A_log)=inf would produce 0 * -inf = NaN).
+    a_log_extreme = np.array([100.0, 0.0, 0.0, 2.0], dtype=np.float32)
 
     def _build_decay(network):
         g = TrtGraph(network)
         a = network.add_input("a", trt.float32, (1, 4))
-        abs_a = g.unary(a, trt.UnaryOperation.ABS)
-        exp_neg = g.unary(g.unary(abs_a, trt.UnaryOperation.NEG), trt.UnaryOperation.EXP)
-        pos = network.add_activation(a, trt.ActivationType.RELU).get_output(0)
-        sp = g.add(pos, g.unary(g.add(g.scalar(1.0, 2, np.float32), exp_neg), trt.UnaryOperation.LOG))
-        decay = g.unary(g.mul(sp, g.const(neg_a.reshape(1, 4))), trt.UnaryOperation.EXP)
-        return {"decay": decay}
+        return {"decay": compute_deltanet_decay(g, a, a_log_extreme, 4)}
 
-    decay_out = _run_trt_network(
-        _build_decay, {"a": np.array([[-100.0, -100.0, 0.0, 2.5]], dtype=np.float32)}
-    )["decay"]
+    a_in = np.array([[-100.0, 100.0, 0.0, 2.5]], dtype=np.float32)
+    decay_out = _run_trt_network(_build_decay, {"a": a_in})["decay"]
     assert np.isfinite(decay_out).all()
     assert decay_out[0, 0] == pytest.approx(1.0, abs=1e-6)
+    assert decay_out[0, 1] == pytest.approx(0.0, abs=1e-6)
+    assert decay_out[0, 2] == pytest.approx(0.5, abs=1e-5)
+    assert decay_out[0, 3] == pytest.approx(
+        float(np.exp(-np.exp(2.0) * np.log1p(np.exp(2.5)))), abs=1e-6
+    )
+
+    # Also verify FP32-before-BF16 rounding in PLE residual sum (hyper=-1, shared=1, conv=1/512)
+    # and vision residual / GELU (1 + 1/512) preserves sub-ULP increments instead of cancelling to 0.
+    def _build_fp32_sum(network):
+        g = TrtGraph(network)
+        h = network.add_input("h", trt.bfloat16, (1, 2))
+        s = network.add_input("s", trt.bfloat16, (1, 2))
+        c = network.add_input("c", trt.bfloat16, (1, 2))
+        out = g.cast(
+            g.add(g.add(g.cast(h, trt.float32), g.cast(s, trt.float32)), g.cast(c, trt.float32)),
+            trt.bfloat16,
+        )
+        x = network.add_input("x", trt.float32, (1, 2))
+        gelu_out = g.cast(
+            network.add_activation(x, trt.ActivationType.GELU_ERF).get_output(0), trt.bfloat16
+        )
+        return {"ple_sum": out, "gelu": gelu_out}
+
+    prec = _run_trt_network(
+        _build_fp32_sum,
+        {
+            "h": np.array([[-1.0, 1.0]], dtype=ml_dtypes.bfloat16),
+            "s": np.array([[1.0, -1.0]], dtype=ml_dtypes.bfloat16),
+            "c": np.array([[1.0 / 512.0, 1.0 / 1024.0]], dtype=ml_dtypes.bfloat16),
+            "x": np.array([[1.0 + 1.0 / 512.0, 1.0]], dtype=np.float32),
+        },
+    )
+    assert float(prec["ple_sum"][0, 0]) == pytest.approx(1.0 / 512.0, abs=1e-6)
+    assert float(prec["ple_sum"][0, 1]) == pytest.approx(1.0 / 1024.0, abs=1e-6)
+    assert float(prec["gelu"][0, 0]) == pytest.approx(0.84375, abs=1e-5)
 
 
 @covers_variant(precision="bf16")
@@ -228,6 +242,29 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
         assert float((logits_b8 - logits_b4).abs().max().item()) > 1e-4
     assert native_text["token_ids"] == ref_text_ids
 
+    # 1b. Token-ID prefix + omitted max_new_tokens default budget must succeed and match text prefix.
+    tok_out = tmp_path / "tok_out.json"
+    req_path.write_text(
+        json.dumps({"mode": "text", "token_ids": text_ids, "max_new_tokens": 6, "use_chat_template": False}),
+        encoding="utf-8",
+    )
+    res_tok = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(tok_out)],
+                             capture_output=True, text=True, env=env, check=False)
+    assert res_tok.returncode == 0, res_tok.stderr
+    assert json.loads(tok_out.read_text(encoding="utf-8"))["token_ids"] == ref_text_ids
+
+    # Omitted max_new_tokens on a 128-capacity bundle must clamp default budget to remaining capacity.
+    default_out = tmp_path / "default_out.json"
+    req_path.write_text(
+        json.dumps({"mode": "text", "token_ids": text_ids * 17, "use_chat_template": False}),
+        encoding="utf-8",
+    )
+    res_def = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(default_out)],
+                             capture_output=True, text=True, env=env, check=False)
+    assert res_def.returncode == 0, res_def.stderr
+    def_ids = json.loads(default_out.read_text(encoding="utf-8"))["token_ids"]
+    assert 1 <= len(def_ids) <= 128 - len(text_ids) * 17
+
     # 2. Negative control: sampling error (top_p=0) rejected before running inference.
     bad_out = tmp_path / "bad_out.json"
     req_path.write_text(
@@ -239,13 +276,14 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     assert bad.returncode == 1
     assert not bad_out.exists()
 
-    # 3. Multimodal images_text_to_text end-to-end vs PyTorch reference.
+    # 3. Multimodal images_text_to_text end-to-end vs PyTorch reference (explicit non-thinking mode).
     img_out = tmp_path / "img_out.json"
     req_path.write_text(
         json.dumps({
             "mode": "images",
             "prompt": "hello",
             "max_new_tokens": 6,
+            "enable_thinking": False,
             "files": [{"path": str(raw_img), "height": 32, "width": 32}],
         }),
         encoding="utf-8",
@@ -316,6 +354,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
             "mode": "video",
             "prompt": "hello",
             "max_new_tokens": 4,
+            "enable_thinking": False,
             "files": [
                 {"path": str(raw_img), "height": 32, "width": 32},
                 {"path": str(raw_img), "height": 32, "width": 32},
@@ -364,13 +403,18 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
             media_features=v_feats,
             sample_vocab_size=tok.get_vocab_size(),
         )
-        # Verify step-0 exact argmax and every native video token within 0.02 of reference max logit.
-        assert native_vid["token_ids"][0] == ref_vid_ids[0]
-        tf_ids = list(vid_prompt_ids) + native_vid["token_ids"][:-1]
-        tf_pos = list(vid_pos) + [(vcur + s, vcur + s, vcur + s) for s in range(len(native_vid["token_ids"]) - 1)]
-        tf_mask = list(vid_mask) + [0] * (len(native_vid["token_ids"]) - 1)
+        # Verify step-0 exact argmax, valid stop/budget length, and every native video token within 0.02 of reference max logit.
+        vid_ids = native_vid["token_ids"]
+        eos_set = set(ref.cfg.eos_token_ids)
+        assert 1 <= len(vid_ids) <= 4
+        assert all(tid not in eos_set for tid in vid_ids[:-1])
+        assert len(vid_ids) == 4 or vid_ids[-1] in eos_set
+        assert vid_ids[0] == ref_vid_ids[0]
+        tf_ids = list(vid_prompt_ids) + vid_ids[:-1]
+        tf_pos = list(vid_pos) + [(vcur + s, vcur + s, vcur + s) for s in range(len(vid_ids) - 1)]
+        tf_mask = list(vid_mask) + [0] * (len(vid_ids) - 1)
         tf_logits = ref.forward_full(tf_ids, tf_pos, tf_mask, v_feats)[:, : tok.get_vocab_size()]
-        for step_idx, chosen in enumerate(native_vid["token_ids"]):
+        for step_idx, chosen in enumerate(vid_ids):
             row = tf_logits[len(vid_prompt_ids) - 1 + step_idx]
             gap = float(row.max().item() - row[chosen].item())
             assert gap <= 0.02, f"video step {step_idx}: chosen {chosen} gap {gap:.5f} > 0.02"

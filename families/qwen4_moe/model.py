@@ -14,7 +14,6 @@ from .support import TASKS
 
 _DEFAULT_CAPACITY = 4096
 _DEFAULT_CHUNK = 16
-_MAX_VISUAL_TOKENS = 1024
 _QWEN4_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -284,7 +283,9 @@ def build(request, writer) -> None:
         if request.task in ("images_text_to_text", "video_text_to_text"):
             vis = cfg.vision
             vp = cfg.visual_processor
-            max_visual = min(_MAX_VISUAL_TOKENS, input_limit)
+            # Match the visual profile maximum to the language prompt budget so any image that fits
+            # the context window (such as 1024x1536 -> 1536 tokens at 4096 context) is accepted.
+            max_visual = input_limit
             meta["visual"] = {
                 "max_tokens": max_visual,
                 "image_min_pixels": vp.image_min_pixels,
