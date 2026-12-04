@@ -48,10 +48,11 @@ class _FalconMambaModel:
         hidden = config.hidden_size
         vocab = config.vocab_size
         num_layers = config.num_hidden_layers
-        d_inner = config.raw.get("intermediate_size", config.raw.get("d_inner", hidden * 2))
+        d_inner = _positive_int(config.intermediate_size, "intermediate_size")
         state_size = config.raw.get("state_size", 16)
         conv_kernel = config.raw.get("conv_kernel", 4)
-        dt_rank = config.raw.get("time_step_rank", 48)
+        rank = config.raw.get("time_step_rank", "auto")
+        dt_rank = (hidden + 15) // 16 if rank == "auto" else _positive_int(rank, "time_step_rank")
 
         weights = WeightDict()
         weights["_mixer_rms_eps"] = float(config.raw.get("mixer_rms_eps", 1e-6))
@@ -489,13 +490,9 @@ def _add_falcon_mamba_layer(
     if dt_fp32.dtype != trt.float32:
         dt_fp32 = network.add_cast(dt_fp32, trt.float32).get_output(0)
 
-    # Softplus: log(1 + exp(x))
-    # For numerical stability: softplus(x) = x when x > 20, else log(1+exp(x))
-    # In TRT: exp -> add 1 -> log
-    dt_exp = network.add_unary(dt_fp32, trt.UnaryOperation.EXP)
-    one = graph_ops.add_constant(network, (1, 1), np.array([1.0], dtype=np.float32))
-    dt_exp_p1 = network.add_elementwise(dt_exp.get_output(0), one, trt.ElementWiseOperation.SUM)
-    dt_softplus = network.add_unary(dt_exp_p1.get_output(0), trt.UnaryOperation.LOG)
+    dt_softplus = network.add_activation(dt_fp32, trt.ActivationType.SOFTPLUS)
+    dt_softplus.alpha = 1.0
+    dt_softplus.beta = 1.0
     dt_final = dt_softplus.get_output(0)  # [1, d_inner]
 
     # ===== 6. Selective scan =====
@@ -640,7 +637,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("falcon_mamba requires unbiased projections and biased convolution")
     if config.hidden_act != "silu":
         raise NotImplementedError("falcon_mamba requires hidden_act=silu")
-    capacity = _positive_int(request.max_sequence_length or 256, "max_sequence_length")
+    capacity = 256 if request.max_sequence_length is None else request.max_sequence_length
+    if type(capacity) is not int or not 2 <= capacity <= np.iinfo(np.int32).max:
+        raise ValueError("falcon_mamba max_sequence_length must be in 2..INT32_MAX")
+    if _positive_int(config.raw.get("conv_kernel", 4), "conv_kernel") < 2:
+        raise ValueError("falcon_mamba requires a convolution kernel width of at least two")
+    for key, token in (("bos_token_id", config.bos_token_id), ("eos_token_id", config.eos_token_id)):
+        if type(token) is not int or not 0 <= token < config.vocab_size:
+            raise ValueError(f"falcon_mamba {key} must be a token in the checkpoint vocabulary")
     model = _FalconMambaModel()
     weights = model.load_weights(str(root), config)
     plan = model.build_engine(config, weights, capacity, precision="fp32", verbose=request.verbose)
@@ -651,5 +655,5 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         "schema_version": 1, "vocab_size": config.vocab_size, "num_layers": config.num_hidden_layers,
         "intermediate_size": weights["_d_inner"], "state_size": weights["_state_size"],
         "conv_kernel": weights["_conv_kernel"], "max_sequence_length": capacity,
-        "bos_token_id": config.raw.get("bos_token_id", 0), "eos_token_id": config.raw.get("eos_token_id", -1),
+        "bos_token_id": config.bos_token_id, "eos_token_id": config.eos_token_id,
     })

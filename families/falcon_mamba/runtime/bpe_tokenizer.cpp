@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <unicode/unistr.h>
 
 namespace trtmc::falcon_mamba {
 namespace {
@@ -86,20 +87,20 @@ inline char32_t read_utf8(const char*& p, const char* end) {
         ++p;
         return c;
     }
-    if ((c & 0xE0) == 0xC0 && p + 1 < end) {
+    if ((c & 0xE0) == 0xC0 && end - p >= 2) {
         char32_t cp =
             (static_cast<char32_t>(c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F);
         p += 2;
         return cp;
     }
-    if ((c & 0xF0) == 0xE0 && p + 2 < end) {
+    if ((c & 0xF0) == 0xE0 && end - p >= 3) {
         char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
                       (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 6) |
                       (static_cast<unsigned char>(p[2]) & 0x3F);
         p += 3;
         return cp;
     }
-    if ((c & 0xF8) == 0xF0 && p + 3 < end) {
+    if ((c & 0xF8) == 0xF0 && end - p >= 4) {
         char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
                       (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 12) |
                       (static_cast<char32_t>(static_cast<unsigned char>(p[2]) & 0x3F) << 6) |
@@ -381,7 +382,7 @@ inline int match_contraction_suffix(const char* p, const char* end) {
     char c = *p;
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
         return 1;
-    if (p + 1 < end && is_two_char_contraction(c, p[1]))
+    if (end - p >= 2 && is_two_char_contraction(c, p[1]))
         return 2;
     return 0;
 }
@@ -1009,7 +1010,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1131,9 +1134,17 @@ class BpeTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+        const auto& added = j.at("added_tokens");
+        if (!added.is_array())
+            throw std::runtime_error("Invalid tokenizer.json: added_tokens must be an array");
+        const auto id_limit = mVocab.size() + added.size();
+        for (const auto& tok : added) {
+            std::string content = tok.at("content").get<std::string>();
+            const auto& token_id = tok.at("id");
+            if (!token_id.is_number_integer() || token_id < 0 ||
+                token_id >= id_limit || content.empty())
+                throw std::runtime_error("Invalid tokenizer.json: invalid added token ID or content");
+            const auto id = token_id.get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
@@ -1256,6 +1267,7 @@ class BpeTokenizer final : public ITokenizer {
         std::string pt_type = pt.value("type", "");
 
         if (pt_type == "ByteLevel") {
+            mUsePreTokenizer = pt.value("use_regex", true);
             mPreTokenizerVariant = pretok::Variant::kMamba;
         } else if (pt_type == "Sequence") {
             int digit_group = 0;

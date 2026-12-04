@@ -47,17 +47,20 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("falcon_mamba supports raw greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
+    if (prompt.size() > kMaximumPromptBytes || limit >= config_.max_sequence_length)
+        throw std::invalid_argument("falcon_mamba request exceeds the prompt or generation capacity");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    if (limit > config_.max_sequence_length ||
-        ids.size() > static_cast<std::size_t>(config_.max_sequence_length - limit))
+    if (ids.size() > static_cast<std::size_t>(config_.max_sequence_length - limit))
         throw std::invalid_argument("falcon_mamba request exceeds bundle sequence capacity");
     if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("falcon_mamba tokenizer emitted invalid token IDs");

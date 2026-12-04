@@ -138,10 +138,8 @@ class ModelConfig:
         num_layers = (d.get("num_hidden_layers", 0) or d.get("n_layer", 0)
                       or d.get("num_layers", 0) or d.get("n_layers", 0))
         intermediate = (d.get("intermediate_size", 0)
-                        or d.get("n_inner", 0)
-                        or d.get("ffn_dim", 0)
-                        or d.get("hidden_dim", 0)
-                        or hidden_size * 4)
+                        or d.get("d_inner", 0)
+                        or hidden_size * d.get("expand", 2))
 
         # Norm epsilon: try rms_norm_eps, then layer_norm_epsilon, then
         # layer_norm_eps, then norm_epsilon, then norm_eps.
@@ -184,10 +182,10 @@ class ModelConfig:
             num_key_value_heads=d.get("num_key_value_heads", num_heads),
             rms_norm_eps=eps,
             rope_theta=rope_theta,
-            bos_token_id=d.get("bos_token_id", -1) or -1,
-            eos_token_id=d.get("eos_token_id", -1) or -1,
+            bos_token_id=d.get("bos_token_id", 0),
+            eos_token_id=d.get("eos_token_id", 0),
             pad_token_id=d.get("pad_token_id", -1) or -1,
-            tie_word_embeddings=d.get("tie_word_embeddings", False),
+            tie_word_embeddings=d.get("tie_word_embeddings", True),
             max_position_embeddings=d.get("max_position_embeddings",
                                           d.get("n_positions", 8192)),
             hidden_act=d.get("hidden_act", "") or d.get("activation_function", ""),
