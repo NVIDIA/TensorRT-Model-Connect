@@ -47,10 +47,16 @@ def test_no_missing_or_unsupported_geometry():
         validate_config(dict(model_type="bros", dim_bbox=4))
 
 
-def test_rejects_checkpoint_geometry_that_runtime_cannot_load(tmp_path):
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("hidden_size", 384), ("vocab_size", 127), ("type_vocab_size", 3), ("pad_token_id", 1)],
+)
+def test_rejects_checkpoint_geometry_that_runtime_cannot_load(tmp_path, field, value):
     from transformers import BrosConfig
 
-    BrosConfig(hidden_size=64, num_attention_heads=4, vocab_size=127).save_pretrained(tmp_path)
+    profile = dict(hidden_size=768, vocab_size=30522, type_vocab_size=2, pad_token_id=0)
+    profile[field] = value
+    BrosConfig(**profile).save_pretrained(tmp_path)
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "bros", "document_encoding", "fp32")
     with pytest.raises(ValueError, match="runtime requires"):
         build(request, None)
