@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/granite_speech_plus/runtime/mel.h"
+#include "trtmc/internal/config.h"
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -38,10 +39,14 @@ void fft_radix2_inplace(std::vector<std::complex<double>>& values) {
 
 }
 std::vector<float> mel_features(const float* samples,int count,const MelConfig& c) {
-    if(!samples || count!=66560 || c.window.size()!=400 || c.filters.size()!=80*257)
-        throw std::invalid_argument("granite_speech_plus requires exactly 66560 mono samples");
-    if(!std::all_of(samples,samples+count,[](float v){return std::isfinite(v) && v>=-1 && v<=1;}))
-        throw std::invalid_argument("granite_speech_plus requires finite audio in [-1,1]");
+    if (c.window.size() != 400 || c.filters.size() != 80 * 257)
+        throw std::invalid_argument("granite_speech_plus invalid mel coefficients");
+    if (!samples || count != 66560)
+        throw internal::ConfigError("granite_speech_plus requires exactly 66560 mono samples");
+    if (!std::all_of(samples, samples + count, [](float value) {
+            return std::isfinite(value) && value >= -1 && value <= 1;
+        }))
+        throw internal::ConfigError("granite_speech_plus requires finite audio in [-1,1]");
     std::vector<float> values(417*80),power(257);std::vector<std::complex<double>> buffer(512);
     float maximum=-std::numeric_limits<float>::infinity();
     for(int frame=0;frame<417;++frame) {

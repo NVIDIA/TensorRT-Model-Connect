@@ -38,7 +38,8 @@ def audio(g, c, frames=208, debug=False):
     features = g.n.add_input("input_features", trt.float32, (1, frames, ec["input_dim"]))
     x = g.linear(features, p + ".input_linear")
     exported = []
-    if 0 in ec["cat_hidden_layers"]:
+    export_layers = ec.get("cat_hidden_layers") or ()
+    if 0 in export_layers:
         exported.append(x)
     if debug:
         g.output(x, "input_projection")
@@ -109,13 +110,13 @@ def audio(g, c, frames=208, debug=False):
         x = g.norm(g.add(x, g.mul(ff(x, b + ".ff2"), 0.5)), b + ".post_norm", 1e-5)
         if debug:
             g.output(x, f"encoder_layer_{i}")
-        if i + 1 in ec["cat_hidden_layers"]:
-            exported.append(x)
         if i + 1 == ec["num_layers"] // 2:
             logits = g.linear(x, p + ".out")
             sm = g.n.add_softmax(logits)
             sm.axes = 4
             x = g.add(x, g.linear(sm.get_output(0), p + ".out_mid"))
+        if i + 1 in export_layers:
+            exported.append(x)
     if exported:
         x = g.cat([*exported, x], 2)
     if debug:
@@ -194,7 +195,15 @@ def rotary_parameters(config):
     inv = (np.float32(1) / (np.float32(factor) * frequencies)) * ramp + (
         np.float32(1) / frequencies
     ) * (np.float32(1) - ramp)
-    return inv, np.float32(r.get("attention_factor") or (1 + 0.1 * math.log(factor)))
+    attention_factor = r.get("attention_factor")
+    if attention_factor is None:
+        log_scale = 0.1 * math.log(max(factor, 1))
+        mscale, mscale_all_dim = r.get("mscale"), r.get("mscale_all_dim")
+        if mscale and mscale_all_dim:
+            attention_factor = (1 + log_scale * mscale) / (1 + log_scale * mscale_all_dim)
+        else:
+            attention_factor = 1 + log_scale
+    return inv, np.float32(attention_factor)
 
 
 def text(g, c, capacity=256, frames=208, debug=False):
@@ -403,6 +412,8 @@ def build(request, writer):
     ids = inputs.input_ids[0].tolist()
     if ids.count(c["audio_token_index"]) != 42:
         raise ValueError("granite_speech_plus unexpected audio placeholder count")
+    if len(ids) + 128 > 256:
+        raise ValueError("granite_speech_plus prompt leaves fewer than 128 output tokens")
     weights = load_weights(root)
     writer.set_header(family="granite_speech_plus", task=request.task, backend=request.backend)
     for mode in ("audio", "text"):

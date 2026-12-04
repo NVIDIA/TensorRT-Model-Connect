@@ -245,7 +245,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    assert actual == expected
+        record_evidence("native", actual)
+        assert actual == expected
     wav = tmp_path / "audio.wav"
     with wave.open(str(wav), "wb") as f:
         f.setnchannels(1)
@@ -268,4 +269,3 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         cli = json.loads(p.stdout.strip().splitlines()[-1])
         assert cli["text"] == expected[0]["text"] and cli["token_ids"] == expected[0]["token_ids"]
         record_evidence("commands", dict(argv=command))
-    record_evidence("native", actual)
