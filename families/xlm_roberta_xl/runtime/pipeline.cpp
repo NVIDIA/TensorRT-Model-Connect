@@ -4,6 +4,7 @@
  */
 
 #include "families/xlm_roberta_xl/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +33,7 @@ EmbeddingResult Pipeline::encode(const std::string& text) {
     auto ids = tokenizer_->encode(text);
     const auto length = config_.max_sequence_length;
     if (ids.empty() || ids.size() > static_cast<std::size_t>(length))
-        throw std::invalid_argument("xlm_roberta_xl text exceeds the bundle capacity");
+        throw internal::ConfigError("xlm_roberta_xl text exceeds the bundle capacity");
     if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("xlm_roberta_xl tokenizer emitted invalid IDs");
     std::vector<float> mask(length, 0.0F);
