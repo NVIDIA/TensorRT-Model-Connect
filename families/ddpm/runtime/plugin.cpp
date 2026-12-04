@@ -28,5 +28,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("ddpm cumulative alphas do not match training steps");
     const auto plan = section("unet.plan");
     return new trtmc::ddpm::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-                                    json.at("image_size"), std::move(alphas));
+                                     json.at("image_size"), std::move(alphas));
 }
