@@ -6,8 +6,10 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <array>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <utility>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("sapiens2 does not support --kv-cache-size");
@@ -19,10 +21,18 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     };
     const auto data = section("runtime.json");
     const auto c = nlohmann::json::parse(data.begin(), data.end());
-    if (c.at("schema_version").get<int>() != 1 || c.at("height").get<int>() != 1024 ||
-        c.at("width").get<int>() != 768 || c.at("heatmap_height").get<int>() != 256 ||
-        c.at("heatmap_width").get<int>() != 192 || c.at("keypoints").get<int>() != 308)
-        throw std::invalid_argument("sapiens2 unsupported runtime schema or pose geometry");
+    for (const auto& [field, expected] :
+         std::array<std::pair<const char*, int>, 6>{{{"schema_version", 1},
+                                                     {"height", 1024},
+                                                     {"width", 768},
+                                                     {"heatmap_height", 256},
+                                                     {"heatmap_width", 192},
+                                                     {"keypoints", 308}}}) {
+        const auto& value = c.at(field);
+        if (!value.is_number_integer() || value != expected)
+            throw std::invalid_argument(std::string("sapiens2 unsupported runtime field: ") +
+                                        field);
+    }
     auto module = [&](const char* name) {
         const auto bytes = section(name);
         return context.backend.create_module(bytes.data(), bytes.size(), {});

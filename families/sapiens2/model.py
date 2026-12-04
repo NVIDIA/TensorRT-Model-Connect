@@ -361,6 +361,7 @@ def build(request, writer):
     processor = json.loads((root / "preprocessor_config.json").read_text())
     if (
         processor.get("size") != {"height": 1024, "width": 768}
+        or processor.get("do_center_crop", False)
         or not processor.get("do_normalize", True)
         or not processor.get("do_rescale", True)
         or processor.get("rescale_factor", 1 / 255) != 1 / 255
