@@ -1639,8 +1639,12 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         const auto json = nlohmann::json::parse(input);
         if (!json.is_object())
             throw std::invalid_argument("conditioned forecast input must be an object");
-        const std::vector<std::string> fields{"past_values", "observed_mask", "past_time_features",
-            "future_time_features", "static_categorical_features", "static_real_features"};
+        const std::vector<std::string> fields{"past_values",
+                                              "observed_mask",
+                                              "past_time_features",
+                                              "future_time_features",
+                                              "static_categorical_features",
+                                              "static_real_features"};
         for (const auto& item : json.items())
             if (std::find(fields.begin(), fields.end(), item.key()) == fields.end())
                 throw std::invalid_argument("unknown conditioned forecast input: " + item.key());
@@ -1648,17 +1652,25 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         const auto mask = json.value("observed_mask", std::vector<float>{});
         const auto real = json.value("static_real_features", std::vector<float>{});
         if (values.empty() || (!mask.empty() && mask.size() != values.size()))
-            throw std::invalid_argument("conditioned forecast past values and mask have incompatible sizes");
-        require_finite(values, "past values"); require_finite(mask, "observed mask");
+            throw std::invalid_argument(
+                "conditioned forecast past values and mask have incompatible sizes");
+        require_finite(values, "past values");
+        require_finite(mask, "observed mask");
         require_finite(real, "static real features");
         std::vector<std::int32_t> categorical;
         const auto categories = json.value("static_categorical_features", nlohmann::json::array());
         if (!categories.is_array())
             throw std::invalid_argument("static categorical features must be an array");
         for (const auto& value : categories) {
-            if (!value.is_number_integer() || value < std::numeric_limits<std::int32_t>::min() ||
-                value > std::numeric_limits<std::int32_t>::max())
+            constexpr auto low = std::numeric_limits<std::int32_t>::min();
+            constexpr auto high = std::numeric_limits<std::int32_t>::max();
+            if (value.is_number_unsigned()) {
+                if (value.get<std::uint64_t>() > static_cast<std::uint64_t>(high))
+                    throw std::invalid_argument("static categorical features must be int32 values");
+            } else if (!value.is_number_integer() || value.get<std::int64_t>() < low ||
+                       value.get<std::int64_t>() > high) {
                 throw std::invalid_argument("static categorical features must be int32 values");
+            }
             categorical.push_back(value.get<std::int32_t>());
         }
         std::vector<float> past, future;
@@ -1674,17 +1686,23 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                 data.insert(data.end(), values.begin(), values.end());
             }
             require_finite(data, name);
-            return ForecastFeatureMatrix{{data.data(), data.size()}, checked_count(rows.size(), name),
-                                          checked_count(columns, name)};
+            return ForecastFeatureMatrix{{data.data(), data.size()},
+                                         checked_count(rows.size(), name),
+                                         checked_count(columns, name)};
         };
         const auto past_matrix = matrix("past_time_features", past);
         const auto future_matrix = matrix("future_time_features", future);
         if (past_matrix.rows != checked_count(values.size(), "past values") ||
             past_matrix.columns != future_matrix.columns)
             throw std::invalid_argument("conditioned forecast time feature dimensions differ");
-        const ConditionalForecastRequest request{{values.data(), values.size()}, {mask.data(), mask.size()},
-            past_matrix, future_matrix, {categorical.data(), categorical.size()}, {real.data(), real.size()}};
-        const auto result = require_interface<IConditionalTimeSeriesForecast>(task).forecast(request);
+        const ConditionalForecastRequest request{{values.data(), values.size()},
+                                                 {mask.data(), mask.size()},
+                                                 past_matrix,
+                                                 future_matrix,
+                                                 {categorical.data(), categorical.size()},
+                                                 {real.data(), real.size()}};
+        const auto result =
+            require_interface<IConditionalTimeSeriesForecast>(task).forecast(request);
         require_finite(result.values, "forecast values");
         write_json(output, {{"values", result.values}, {"shape", result.shape}});
         return EXIT_SUCCESS;
