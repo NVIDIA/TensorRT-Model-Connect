@@ -171,6 +171,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_postprocess()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "sapiens2_e2e", "sapiens2_frontend"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_sapiens2.so").is_file()
     requests = fixtures()
@@ -203,7 +208,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             front.write_text(json.dumps(spec))
             out = tmp_path / f"pixels-{i}-{j}.f32"
             subprocess.run(
-                [str(runtime / "sapiens2_frontend"), str(front), str(out)], check=True, timeout=60
+                [str(native_build / "sapiens2_frontend"), str(front), str(out)], check=True, timeout=60
             )
             native = np.fromfile(out, dtype=np.float32).reshape(1, 3, 1024, 768)
             np.testing.assert_allclose(
@@ -224,7 +229,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(descriptions))
     with evidence_stage("native"):
-        command = [str(runtime / "sapiens2_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "sapiens2_e2e"), str(bundle), str(runtime), str(inputs)]
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -235,7 +240,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(requests[0][0]).save(png)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "detect-keypoints",
             str(bundle),
             "--runtime-root",
