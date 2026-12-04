@@ -796,7 +796,11 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
         request["right_image_path"] = _semantic_asset(case, root, "right_image_path", "right_image")
     else:
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
-        if task == "image_state_to_action_chunk":
+        if task == "image_trimap_to_alpha":
+            trimap = _explicit(case, "trimap_path", "trimap")
+            if isinstance(trimap, str) and trimap:
+                request["trimap_path"] = str(_asset(trimap, root))
+        elif task == "image_state_to_action_chunk":
             request["state_path"] = _semantic_asset(case, root, "state_path", "state")
         elif task in {"image_points_to_masks", "image_text_to_instance_masks",
                       "image_text_to_boxes"}:
