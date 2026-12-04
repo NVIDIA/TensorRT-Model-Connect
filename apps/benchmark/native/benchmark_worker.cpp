@@ -5585,13 +5585,14 @@ Session open_session(const Json& request) {
         if (!explicit_task) {
             // Serve requests may differ from the startup payload in whether they carry an image.
             // Keep the default for one-shot reports and select from the live request in dispatch.
-            session.generate_with_optional_image =
-                operation == "generate" && primary == trtmc::ImagesTextToText::kTask &&
-                model.supports<trtmc::TextContinuation>();
+            session.generate_with_optional_image = operation == "generate" &&
+                                                   primary == trtmc::ImagesTextToText::kTask &&
+                                                   model.supports<trtmc::TextContinuation>();
             if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
                 model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
-            else if (session.generate_with_optional_image && !operation_request.contains("image_path"))
+            else if (session.generate_with_optional_image &&
+                     !operation_request.contains("image_path"))
                 selected = trtmc::TextContinuation::kTask;
             // These existing operations already selected a single typed contract
             // independently of the bundle primary; retain that behavior.
@@ -5675,7 +5676,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             const auto generation_task =
                 session.generate_with_optional_image
                     ? (operation_request.contains("image_path") ? trtmc::ImagesTextToText::kTask
-                                                               : trtmc::TextContinuation::kTask)
+                                                                : trtmc::TextContinuation::kTask)
                     : std::string_view(selected);
             measured = run_generate(model, operation_request, timing, std::string(generation_task));
         } else if (operation == "translate")
