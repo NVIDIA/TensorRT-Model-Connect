@@ -191,7 +191,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "idefics2"
     assert (runtime / "libtrtmc_model_idefics2.so").is_file()
-    processor = Idefics2Processor.from_pretrained(root)
+    processor = Idefics2Processor.from_pretrained(root, use_fast=False)
     images = fixtures()
     check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
