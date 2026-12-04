@@ -88,7 +88,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(helper_build, check=True, timeout=1800)
     consumer = native_build / "xlm_roberta_xl_e2e"
     assert consumer.is_file()
-    texts = [*case["texts"], case["texts"][0]]
+    texts = [*case["texts"], "Hello  ", " ", "one <mask> two", case["texts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})

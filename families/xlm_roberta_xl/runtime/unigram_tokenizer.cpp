@@ -341,10 +341,16 @@ class UnigramTokenizer final : public ITokenizer {
 
         std::vector<int32_t> ids;
         auto encode_plain = [&](const std::string& span) {
-            for (const auto& word : whitespace_split(span)) {
-                auto word_ids = viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
-                ids.insert(ids.end(), word_ids.begin(), word_ids.end());
-            }
+            auto append_span = [&](const std::string& value) {
+                auto pieces = viterbi_encode(value, mTrie, mUnkId, mUnkScore);
+                ids.insert(ids.end(), pieces.begin(), pieces.end());
+            };
+            for (const auto& word : whitespace_split(span))
+                append_span(kMetaspaceChar + word);
+            // The checkpoint normalizer collapses trailing whitespace to one space.
+            // Standalone Metaspace preserves that space as a final piece.
+            if (!span.empty() && span.back() == ' ')
+                append_span(kMetaspaceChar);
         };
         auto encode_normalized = [&](const std::string& span) {
             auto normalized = mPrecompiled ? mPrecompiled->normalize(span) : span;
