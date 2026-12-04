@@ -38,6 +38,7 @@ Pipeline::Pipeline(Modules modules, Tokenizer tokenizer)
             throw std::invalid_argument("pe_audio_video requires five valid TensorRT engines");
 }
 EmbeddingResult Pipeline::embed_text(const std::string& text) {
+    const std::lock_guard<std::mutex> lock(execution_mutex_);
     const auto ids = tokenizer_.encode(text);
     if (ids.size() > 64)
         throw std::invalid_argument("pe_audio_video text exceeds the 64-token profile");
@@ -53,6 +54,7 @@ EmbeddingResult Pipeline::embed_text(const std::string& text) {
 }
 EmbeddingResult Pipeline::embed_audio_video(Span<const float> samples, std::int32_t rate,
                                             Span<const VideoFrameView> frames) {
+    const std::lock_guard<std::mutex> lock(execution_mutex_);
     if (rate != 48000 || samples.size() != 96000 || !samples.data())
         throw std::invalid_argument("pe_audio_video requires 96000 mono samples at 48000 Hz");
     if (!std::all_of(samples.data(), samples.data() + samples.size(),

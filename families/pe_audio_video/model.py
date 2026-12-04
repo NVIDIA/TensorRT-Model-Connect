@@ -89,7 +89,7 @@ def build(request, writer):
         or request.video_num_frames not in (None, 2)
     ):
         raise ValueError("pe_audio_video requires two ordered 336x336 RGB frames")
-    from transformers import PeAudioVideoConfig, AutoTokenizer
+    from transformers import PeAudioVideoConfig, PeAudioVideoProcessor
 
     root = Path(request.model_dir)
     c = PeAudioVideoConfig.from_pretrained(root, local_files_only=True).to_dict()
@@ -110,6 +110,7 @@ def build(request, writer):
             )
             != (1792, layers, 14, 14, 128)
             or config["hidden_act"] != "silu"
+            or config.get("attention_bias", False)
             or config["rope_parameters"]["rope_type"] != "default"
             or config["rope_parameters"]["rope_theta"] != 20000
         ):
@@ -144,8 +145,9 @@ def build(request, writer):
         or t["pad_token_id"] != 50283
     ):
         raise ValueError("pe_audio_video unsupported ModernBERT topology")
-    audio_processor = json.loads((root / "preprocessor_config.json").read_text())
-    video_processor = json.loads((root / "video_preprocessor_config.json").read_text())
+    processor = PeAudioVideoProcessor.from_pretrained(root, trust_remote_code=False, local_files_only=True)
+    audio_processor = processor.feature_extractor.to_dict()
+    video_processor = processor.video_processor.to_dict()
     if (
         audio_processor["sampling_rate"] != 48000
         or audio_processor["hop_length"] != 1920
@@ -158,15 +160,16 @@ def build(request, writer):
         or video_processor["image_std"] != [0.5, 0.5, 0.5]
         or video_processor["do_sample_frames"]
         or not video_processor["do_rescale"]
+        or video_processor["rescale_factor"] != 1 / 255
         or not video_processor["do_normalize"]
     ):
         raise ValueError("pe_audio_video unsupported video preprocessing")
-    tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
-    description = json.loads(tokenizer.backend_tokenizer.to_str())
+    description = json.loads(processor.tokenizer.backend_tokenizer.to_str())
     if (
         description["normalizer"] != {"type": "NFC"}
         or description["pre_tokenizer"]["type"] != "ByteLevel"
         or not description["pre_tokenizer"]["use_regex"]
+        or description["pre_tokenizer"]["add_prefix_space"]
     ):
         raise ValueError("pe_audio_video requires the published byte BPE tokenizer")
     weights = load_file(str(root / "model.safetensors"))

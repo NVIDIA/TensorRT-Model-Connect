@@ -37,7 +37,8 @@ void write_wav(const AudioResult& audio, const std::string& path);
 void write_wav(const AudioResult& audio, std::ostream& output);
 LoadedAudio
 read_wav_interleaved(const std::string& path,
-                     std::uint64_t max_riff_bytes = std::numeric_limits<std::uint64_t>::max());
+                     std::uint64_t max_riff_bytes = std::numeric_limits<std::uint64_t>::max(),
+                     std::size_t max_samples = 0);
 void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
                            std::int32_t channels, const std::string& path);
 void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,

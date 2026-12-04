@@ -8,7 +8,7 @@ from .temporal import interleaved_rotary
 
 
 def vision(g, c, frames=2, debug=False):
-    args = c.get("model_args", {})
+    args = c.get("model_args") or {}
     hidden, heads, depth = (
         args.get("embed_dim", 1024),
         args.get("num_heads", 16),
