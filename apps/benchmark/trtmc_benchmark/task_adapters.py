@@ -463,9 +463,18 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if task == "images_text_to_text":
             request["image_path"] = _image_path(case, root)
         elif task == "video_text_to_text":
-            if _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-                request["image_path"] = _image_path(case, root)
-            request["num_frames"] = int(case.get("num_frames", 4))
+            frames = _explicit(case, "frame_paths")
+            if frames is not _MISSING:
+                if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
+                    raise BenchmarkError("frame_paths must be a nonempty list of paths")
+                request["frame_paths"] = [str(_asset(p, root)) for p in frames]
+            elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
+                request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
+            num_frames = _explicit(case, "num_frames")
+            if num_frames is not _MISSING:
+                request["num_frames"] = int(num_frames)
+            elif "frame_paths" not in request:
+                request["num_frames"] = 4
         return request
     # No video: the worker runs the same bundle's image-text Task (or text continuation without an image).
     if task == "image_video_text_to_text":
@@ -523,7 +532,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         "document_layout",
         "image_features",
     }:
-        request: dict[str, Any] = {"image_path": _image_path(case, root), "batch_size": 1}
+        request: dict[str, Any] = {
+            "image_path": _semantic_asset(case, root, "image_path", "test_image", "image")
+            if task == "document_layout"
+            else _image_path(case, root),
+            "batch_size": 1,
+        }
         if task == "prompted_segmentation":
             request.update(
                 point_x=float(case.get("point_x", 0.5)),
