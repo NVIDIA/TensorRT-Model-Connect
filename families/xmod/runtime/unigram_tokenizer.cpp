@@ -552,14 +552,13 @@ class UnigramTokenizer final : public ITokenizer {
 
     void parse_pre_tokenizer(const nlohmann::json& j) {
         const auto& pre = j.at("pre_tokenizer");
-        const auto* meta = &pre;
-        if (pre.value("type", "") == "Sequence") {
-            const auto& stages = pre.at("pretokenizers");
-            if (!stages.is_array() || stages.size() != 2 ||
-                stages[0].value("type", "") != "WhitespaceSplit")
-                throw std::runtime_error("xmod requires WhitespaceSplit followed by Metaspace");
-            meta = &stages[1];
-        }
+        if (pre.value("type", "") != "Sequence")
+            throw std::runtime_error("xmod requires WhitespaceSplit followed by Metaspace");
+        const auto& stages = pre.at("pretokenizers");
+        if (!stages.is_array() || stages.size() != 2 ||
+            stages[0].value("type", "") != "WhitespaceSplit")
+            throw std::runtime_error("xmod requires WhitespaceSplit followed by Metaspace");
+        const auto* meta = &stages[1];
         if (meta->value("type", "") != "Metaspace" ||
             meta->value("replacement", "") != kMetaspaceChar ||
             meta->value("prepend_scheme", "always") != "always" ||
