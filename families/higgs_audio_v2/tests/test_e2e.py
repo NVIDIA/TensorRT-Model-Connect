@@ -51,14 +51,14 @@ def checkpoint(tmp_path):
             )
         )
     codec, = MANIFEST["components"]
-    if (primary / codec["local_dir"]).is_dir():
-        return primary
     tokenizer = Path(snapshot_download(
         repo_id=codec["hf_id"], revision=codec["hf_revision"], local_files_only=True
     ))
     root = tmp_path / "checkpoint"
     root.mkdir()
     for source in primary.iterdir():
+        if source.name == codec["local_dir"]:
+            continue
         (root / source.name).symlink_to(source.resolve(), target_is_directory=source.is_dir())
     (root / codec["local_dir"]).symlink_to(tokenizer.resolve(), target_is_directory=True)
     return root

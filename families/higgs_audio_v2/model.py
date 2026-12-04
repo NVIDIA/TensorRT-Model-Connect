@@ -212,6 +212,9 @@ def build(request, writer):
         upsampling_ratios=codec.acoustic_model_config.upsampling_ratios,
     )
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
+    tokenizer_json = tokenizer.backend_tokenizer.to_str()
+    if json.loads(tokenizer_json).get("normalizer") is not None:
+        raise ValueError("higgs_audio_v2 requires a tokenizer without a normalizer")
     probe = tokenizer.apply_chat_template(
         [
             dict(role="system", content="Generate audio following instruction."),
@@ -236,7 +239,7 @@ def build(request, writer):
         "codec.plan",
         compile_codec(load_file(str(codec_root / "model.safetensors")), cc, request.verbose),
     )
-    writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
+    writer.add_bytes("tokenizer.json", tokenizer_json.encode())
     writer.add_json(
         "runtime.json",
         dict(
