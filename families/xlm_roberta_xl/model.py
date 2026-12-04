@@ -170,6 +170,8 @@ def build(request, writer):
     model = tokenizer.get("model", {})
     if model.get("type", "Unigram") != "Unigram" or not isinstance(model.get("vocab"), list):
         raise ValueError("xlm_roberta_xl requires its upstream Unigram tokenizer")
+    if len(model["vocab"]) > config["vocab_size"]:
+        raise ValueError("xlm_roberta_xl base tokenizer exceeds the checkpoint vocabulary")
     model["type"] = "Unigram"
     pre = tokenizer.get("pre_tokenizer") or {}
     norm = tokenizer.get("normalizer") or {}
