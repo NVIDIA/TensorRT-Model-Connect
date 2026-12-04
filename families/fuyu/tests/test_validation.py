@@ -9,6 +9,7 @@ import sys
 import pytest
 from tokenizers import Tokenizer, decoders, models, normalizers
 
+from families.fuyu import tokenizer as tokenizer_module
 from families.fuyu.config import FuyuConfig
 from families.fuyu.tests.test_e2e import _assert_semantic_answer
 from families.fuyu.tokenizer import tokenizer_asset
@@ -38,7 +39,7 @@ def test_unknown_testcase_fails_with_comment_only_models_file(tmp_path, markers)
     assert "Fuyu E2E selection matched no testcase" in result.stderr
 
 
-def test_tokenizer_rejects_unknown_format_version(tmp_path):
+def _tokenizer_fixture(tmp_path):
     vocab = [("<unk>", 0.0), ("<s>", 0.0), ("|ENDOFTEXT|", 0.0), ("|SPEAKER|", 0.0),
              ("|NEWLINE|", 0.0), ("▁", -1.0)]
     vocab += [(f"<0x{i:02X}>", -10.0) for i in range(256)]
@@ -55,8 +56,38 @@ def test_tokenizer_rejects_unknown_format_version(tmp_path):
     config = FuyuConfig(16, 20, 2, 1, len(vocab), 64, 2, 1, 2, 3, 1e-5, 25000, 4)
     payload = json.loads(tokenizer.to_str())
     path.write_text(json.dumps(payload), encoding="utf-8")
+    return path, config, payload
+
+
+def test_tokenizer_rejects_unknown_format_version(tmp_path):
+    path, config, payload = _tokenizer_fixture(tmp_path)
     assert tokenizer_asset(path, config)[1:] == (4, 10)
     payload["version"] = "2.0"
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="version"):
         tokenizer_asset(path, config)
+
+
+def test_fuyu_model_with_valid_and_misspelled_case_is_rejected():
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(Path(__file__).with_name("test_e2e.py")),
+         "--collect-only", "--e2e-model", "fuyu", "--e2e-testcase", "fuyu-8b-bf16-ocr",
+         "--e2e-testcase", "fuyu-8b-bf16-colro", "-q"],
+        text=True, capture_output=True, timeout=60,
+    )
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "fuyu-8b-bf16-colro" in result.stderr
+
+
+def test_tokenizer_limits_encoded_asset_size(tmp_path, monkeypatch):
+    path, config, payload = _tokenizer_fixture(tmp_path)
+    vocab = payload["model"]["vocab"]
+    vocab.append(["\\" * 200, -10.0])
+    config = type(config)(**{**vars(config), "vocab": len(vocab)})
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    encoded = json.dumps(vocab, ensure_ascii=False, separators=(",", ":")).encode()
+    monkeypatch.setattr(tokenizer_module, "MAX_ASSET_BYTES", len(encoded) - 1, raising=False)
+    with pytest.raises(ValueError, match="tokenizer asset"):
+        tokenizer_asset(path, config)
+    monkeypatch.setattr(tokenizer_module, "MAX_ASSET_BYTES", len(encoded))
+    assert tokenizer_asset(path, config)[0] == encoded

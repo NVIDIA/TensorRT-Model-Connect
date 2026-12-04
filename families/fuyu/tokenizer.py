@@ -3,11 +3,14 @@
 
 """Validate tokenizer.json and export the vocabulary consumed by the native Unigram tokenizer."""
 
+import json
 import math
 
 from tokenizers import Tokenizer
 
 from .config import read_json
+
+MAX_ASSET_BYTES = 64 * 1024**2
 
 _SPACE = "\u2581"
 _NORMALIZER = {
@@ -101,4 +104,7 @@ def tokenizer_asset(path, config):
         or any(f"<0x{byte:02X}>" not in ids for byte in range(256))
     ):
         raise ValueError("Fuyu tokenizer markers disagree with the model configuration")
-    return vocab, ids["|NEWLINE|"], ids["<0x04>"]
+    asset = json.dumps(vocab, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(asset) > MAX_ASSET_BYTES:
+        raise ValueError("Fuyu tokenizer asset exceeds the native size limit")
+    return asset, ids["|NEWLINE|"], ids["<0x04>"]

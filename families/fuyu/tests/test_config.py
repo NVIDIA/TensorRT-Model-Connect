@@ -93,3 +93,21 @@ def test_processor_patch_size_defaults_independently_of_the_model():
     with pytest.raises(ValueError, match="processor patch size"):
         processor_shape({}, 2)
     assert processor_shape({"patch_size": {"height": 2, "width": 2}}, 2) == (1080, 1920)
+
+
+def test_processor_explicit_size_overrides_legacy_defaults():
+    assert processor_shape({"size": {"height": 720, "width": 1260}}, 30) == (720, 1260)
+    with pytest.raises(ValueError, match="size"):
+        processor_shape({"size": {"height": 720, "width": 1260}, "target_width": 1920}, 30)
+    with pytest.raises(ValueError, match="height"):
+        processor_shape({"size": {"height": 720.0, "width": 1260}}, 30)
+
+
+def test_legacy_model_generation_settings_reject_logits_filters():
+    raw = checkpoint_config()
+    config = FuyuConfig.from_json(raw)
+    validate_generation_config(raw, config, from_model_config=True)
+    with pytest.raises(ValueError, match="suppress_tokens"):
+        validate_generation_config(dict(raw, suppress_tokens=[12]), config, from_model_config=True)
+    with pytest.raises(ValueError, match="forced_eos_token_id"):
+        validate_generation_config(dict(raw, text_config={"forced_eos_token_id": 2}), config, from_model_config=True)

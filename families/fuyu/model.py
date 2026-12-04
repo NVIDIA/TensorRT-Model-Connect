@@ -34,7 +34,8 @@ def build(request, writer):
     from .tokenizer import tokenizer_asset
 
     root = Path(request.model_dir)
-    config = FuyuConfig.from_json(read_json(root / "config.json"))
+    raw_config = read_json(root / "config.json")
+    config = FuyuConfig.from_json(raw_config)
     height, width = processor_shape(read_json(root / "preprocessor_config.json"), config.patch_size)
     capacity = request.max_sequence_length
     if capacity is None:
@@ -44,11 +45,13 @@ def build(request, writer):
     generation = root / "generation_config.json"
     if generation.exists():
         validate_generation_config(read_json(generation), config)
+    else:
+        validate_generation_config(raw_config, config, from_model_config=True)
 
     vocab, newline, answer = tokenizer_asset(root / "tokenizer.json", config)
     weights = FuyuWeights(root, config)
     writer.set_header(family="fuyu", task=request.task, backend=request.backend)
-    writer.add_json("tokenizer.json", vocab)
+    writer.add_bytes("tokenizer.json", vocab)
     writer.add_json("runtime.json", {
         "format": 1,
         "capacity": capacity,

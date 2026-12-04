@@ -14,7 +14,9 @@ from families.fuyu.tests.test_e2e import _models, _selection
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     cases = _selection(config, "--e2e-testcase")
-    if not cases or _models(config):
+    if _models(config):
+        cases = {case for case in cases if case.startswith("fuyu-8b-")}
+    if not cases:
         return
     fuyu_e2e = Path(__file__).with_name("test_e2e.py")
     if not any(item.path == fuyu_e2e for item in items):

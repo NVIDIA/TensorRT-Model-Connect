@@ -14,7 +14,7 @@ includes the image, prompt and generated tokens. Quantization, tool calls and
 grounding coordinate prompts are outside this implementation.
 
 ```bash
-trtmc build --model-dir /path/to/fuyu-8b --task images_text_to_text --precision bf16 --output fuyu.bundle
+trtmc build /path/to/fuyu-8b --task images_text_to_text --precision bf16 --output fuyu.bundle
 trtmc run fuyu.bundle --image example.png --prompt $'What is shown in the image?\n' --max-new-tokens 16
 ```
 

@@ -142,20 +142,39 @@ def processor_shape(root: dict, patch_size: int) -> tuple[int, int]:
         value = root.get(key, expected)
         if type(value) not in (int, float) or value != expected:
             raise ValueError(f"Unsupported Fuyu processor {key}: {value!r}")
-    height = _integer(root, "target_height", 1080, patch_size, 1080)
-    width = _integer(root, "target_width", 1920, patch_size, 1920)
-    if "size" in root and root["size"] != {"height": height, "width": width}:
+    size = root.get("size", {})
+    if not isinstance(size, dict) or ("size" in root and size.keys() != {"height", "width"}):
+        raise ValueError("Fuyu processor size must contain height and width")
+    height = _integer(size, "height", 1080, patch_size, 1080)
+    width = _integer(size, "width", 1920, patch_size, 1920)
+    target_height = _integer(root, "target_height", height, patch_size, 1080)
+    target_width = _integer(root, "target_width", width, patch_size, 1920)
+    if size and (height, width) != (target_height, target_width):
         raise ValueError("Fuyu processor size differs from the target dimensions")
+    height, width = target_height, target_width
     processor_patch = root.get("patch_size", {"height": 30, "width": 30})
-    if processor_patch != {"height": patch_size, "width": patch_size}:
+    if not isinstance(processor_patch, dict) or processor_patch.keys() != {"height", "width"}:
+        raise ValueError("Fuyu processor patch size must contain height and width")
+    if any(type(value) is not int or value != patch_size for value in processor_patch.values()):
         raise ValueError("Fuyu processor patch size differs from the model")
     if height % patch_size or width % patch_size:
         raise ValueError("Fuyu processor target dimensions must be a multiple of patch_size")
     return height, width
 
 
-def validate_generation_config(generation: dict, config: FuyuConfig) -> None:
+def validate_generation_config(
+    generation: dict, config: FuyuConfig, *, from_model_config: bool = False,
+) -> None:
     """The native Task implements greedy generation and the model's stop token."""
+    if from_model_config:
+        from transformers import GenerationConfig
+
+        # use_cache is already validated as part of the decoder topology.
+        generation_keys = GenerationConfig().to_dict().keys() - {"use_cache"}
+        nested = generation.get("text_config", {})
+        inherited = {key: nested[key] for key in generation_keys & nested.keys()}
+        inherited.update({key: generation[key] for key in generation_keys & generation.keys()})
+        generation = inherited
     supported = {
         "bos_token_id", "eos_token_id", "pad_token_id", "do_sample",
         "_from_model_config", "transformers_version",
