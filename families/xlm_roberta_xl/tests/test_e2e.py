@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/xlm-roberta-xl.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select XLM-RoBERTa-XL E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -71,7 +71,8 @@ def _reference(model_dir, texts, capacity):
     return results
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
     from families.xlm_roberta_xl.tests.encoder_check import check_encoder
 
@@ -80,7 +81,12 @@ def test_official_checkpoint_e2e(case, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "xlm_roberta_xl"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    consumer = runtime / "xlm_roberta_xl_e2e"
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "xlm_roberta_xl_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    consumer = native_build / "xlm_roberta_xl_e2e"
     assert consumer.is_file()
     texts = [*case["texts"], case["texts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
