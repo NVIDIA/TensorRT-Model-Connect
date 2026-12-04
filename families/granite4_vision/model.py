@@ -359,11 +359,13 @@ def build(request, writer):
         raise ValueError("granite4_vision unsupported image preprocessing")
     tokenizer = processor.tokenizer.backend_tokenizer.to_str().encode()
     validate_tokenizer(json.loads(tokenizer), c["text_config"]["vocab_size"], c["image_token_index"])
-    encoded_image = processor(
+    prepared_image = processor(
         text=processor.image_token, images=Image.new("RGB", (384, 384)), return_tensors="np"
-    )["input_ids"]
-    if np.count_nonzero(encoded_image == c["image_token_index"]) != 300:
+    )
+    if np.count_nonzero(prepared_image["input_ids"] == c["image_token_index"]) != 300:
         raise ValueError("granite4_vision requires exactly 300 image placeholders")
+    if prepared_image["pixel_values"].shape[-4:] != (2, 3, 384, 384):
+        raise ValueError("granite4_vision requires a global image and one 384x384 tile")
     writer.set_header(family="granite4_vision", task=request.task, backend=request.backend)
     weights = load_weights(root)
     for mode in ("vision", "text"):
