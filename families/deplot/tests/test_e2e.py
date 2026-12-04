@@ -3,6 +3,7 @@
 
 """Pinned Deplot checkpoint -> TensorRT bundle -> native Task -> exact image-conditioned text."""
 
+from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -174,6 +175,21 @@ def _reference(root, processor, inputs, limit):
     return results
 
 
+def _numeric_rows(text):
+    rows = {}
+    for line in text.replace("<0x0A>", "\n").splitlines():
+        columns = [column.strip() for column in line.split("|")]
+        if len(columns) != 2 or not columns[0]:
+            continue
+        try:
+            value = Decimal(columns[1])
+        except InvalidOperation:
+            continue
+        if value.is_finite():
+            rows.setdefault(columns[0], set()).add(value)
+    return rows
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     from families.deplot.tests.graph_check import check_graph
@@ -206,8 +222,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
     with evidence_stage("reference"):
         expected = _reference(root, processor, inputs, case["max_new_tokens"])
-    for reference, rows in zip(expected[:2], case["expected_rows"]):
-        assert all(row in reference["text"] for row in rows)
+    for reference, rows in zip(expected[:2], case["expected_rows"], strict=True):
+        actual_rows = _numeric_rows(reference["text"])
+        for row in rows:
+            label, value = (part.strip() for part in row.split("|"))
+            assert actual_rows.get(label) == {Decimal(value)}, reference["text"]
     assert expected[0]["token_ids"] != expected[1]["token_ids"], (
         "reference must respond to the chart values"
     )
