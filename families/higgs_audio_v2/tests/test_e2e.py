@@ -50,17 +50,15 @@ def checkpoint(tmp_path):
                 repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
             )
         )
-    codec, = MANIFEST["components"]
-    tokenizer = Path(snapshot_download(
-        repo_id=codec["hf_id"], revision=codec["hf_revision"], local_files_only=True
-    ))
+    (codec_snapshot,) = MANIFEST["hf_dependencies"]
+    tokenizer = Path(snapshot_download(local_files_only=True, **codec_snapshot))
     root = tmp_path / "checkpoint"
     root.mkdir()
+    codec_dir = root / "audio_tokenizer"
     for source in primary.iterdir():
-        if source.name == codec["local_dir"]:
-            continue
-        (root / source.name).symlink_to(source.resolve(), target_is_directory=source.is_dir())
-    (root / codec["local_dir"]).symlink_to(tokenizer.resolve(), target_is_directory=True)
+        if source.name != codec_dir.name:
+            (root / source.name).symlink_to(source.resolve(), target_is_directory=source.is_dir())
+    codec_dir.symlink_to(tokenizer.resolve(), target_is_directory=True)
     return root
 
 
@@ -211,11 +209,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32" and case["exact_tokens"]
-    assert MANIFEST["components"] == [
+    assert MANIFEST["hf_dependencies"] == [
         dict(
-            hf_id="bosonai/higgs-audio-v2-tokenizer",
-            hf_revision="815a03f1b57dcb5ae918db415f22cd0c8a6f0f54",
-            local_dir="audio_tokenizer",
+            repo_id="bosonai/higgs-audio-v2-tokenizer",
+            revision="815a03f1b57dcb5ae918db415f22cd0c8a6f0f54",
         )
     ]
     check_stages()
