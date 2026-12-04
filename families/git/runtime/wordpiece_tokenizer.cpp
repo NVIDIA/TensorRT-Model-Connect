@@ -551,7 +551,7 @@ class WordPieceTokenizer final : public ITokenizer {
         std::string result;
         bool first = true;
         for (int32_t id : ids) {
-            if (mDecodeSkipIds.count(id))
+            if (mSpecialIds.count(id))
                 continue;
             std::string token = token_for_id(id);
             if (token.empty())
@@ -789,7 +789,6 @@ class WordPieceTokenizer final : public ITokenizer {
 
             if (tok.value("special", false)) {
                 mSpecialIds.insert(id);
-                mDecodeSkipIds.insert(id);
                 // BERT's raw special tokens must bypass lowercasing and punctuation splitting.
                 if (id >= 0 && !content.empty() && !tok.value("normalized", false) &&
                     !tok.value("single_word", false))
@@ -852,12 +851,10 @@ class WordPieceTokenizer final : public ITokenizer {
         for (int32_t id : {mClsId, mSepId, mPadId}) {
             if (id >= 0) {
                 mSpecialIds.insert(id);
-                mDecodeSkipIds.insert(id);
             }
         }
         if (mMaskId >= 0) {
             mSpecialIds.insert(mMaskId);
-            mDecodeSkipIds.insert(mMaskId);
         }
     }
 
@@ -872,7 +869,6 @@ class WordPieceTokenizer final : public ITokenizer {
     std::unordered_map<std::string, int32_t> mTokenToId;
     std::unordered_set<int32_t> mSpecialIds;
     std::vector<int32_t> mRawSpecialIds;
-    std::unordered_set<int32_t> mDecodeSkipIds; // tokens to filter during decode
 
     std::string mUnkToken = "[UNK]";
     std::string mContinuingPrefix = "##";
