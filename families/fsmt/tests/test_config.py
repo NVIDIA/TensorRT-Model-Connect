@@ -81,3 +81,9 @@ def test_explicit_generation_file_uses_reference_defaults_and_requires_decoder_t
 def test_rejects_unsupported_inherited_generation_options(option):
     with pytest.raises(ValueError, match=option):
         Config.parse({**MODEL, option: 2}, None, None)
+
+
+@pytest.mark.parametrize("saved_length, expected", [(30, 30), (32, 31), (20, 20)])
+def test_saved_generation_limit_matches_implicit_transformers_generation(saved_length, expected):
+    config = Config.parse(MODEL, {**GENERATION, "max_length": saved_length}, None)
+    assert config.default_new_tokens == expected

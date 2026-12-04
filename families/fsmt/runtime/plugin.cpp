@@ -140,10 +140,8 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
 
         const auto length = static_cast<std::int64_t>(ids.size());
         auto pos = positions(ids);
-        std::vector<std::int32_t> mask;
-        mask.reserve(ids.size());
-        for (const auto token : ids)
-            mask.push_back(token != 1);
+        auto mask =
+            source_attention_mask(ids, std::holds_alternative<std::string_view>(request.source));
         const TensorMap encoder_inputs{
             {"ids", {ids.data(), {length}, kInt}},
             {"positions", {pos.data(), {length}, kInt}},

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import Config
@@ -59,3 +60,4 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         },
     )
     writer.add_json("tokenizer.json", tokenizer)
+    writer.add_bytes("notices/sacremoses.txt", Path(__file__).with_name("NOTICE").read_bytes())

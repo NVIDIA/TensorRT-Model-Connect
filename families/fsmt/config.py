@@ -126,7 +126,7 @@ class Config:
             raise ValueError(f"FSMT max_sequence_length must be in [2, {positions}]")
         beams = integer(effective, "num_beams", 1, 1, min(5, tgt_vocab))
         max_length = integer(effective, "max_length", 20, 2, 1025)
-        generation_limit = min(20, positions - 1) if max_length == 20 else max_length - 1
+        generation_limit = min(max_length, positions - 1)
         return cls(
             width,
             integer(model, "encoder_layers", 12, 1, 12),

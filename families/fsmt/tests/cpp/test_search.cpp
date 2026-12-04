@@ -25,6 +25,22 @@ int main() {
         }
     }
 
+    std::string corrupt = R"({"vocab": 4})";
+    corrupt.push_back('\0');
+    corrupt += "junk";
+    try {
+        (void)trtmc::fsmt::parse_bundle_json(corrupt);
+        return 8;
+    } catch (const std::invalid_argument&) {
+    }
+    const auto escaped = trtmc::fsmt::parse_bundle_json(R"json({"value": "\u0000"})json");
+    if (escaped.at("value").get<std::string>() != std::string(1, '\0'))
+        return 9;
+
+    const std::vector<std::int32_t> ids{1, 20, 2, 1};
+    if (trtmc::fsmt::source_attention_mask(ids, true) != std::vector<std::int32_t>{1, 1, 1, 1} ||
+        trtmc::fsmt::source_attention_mask(ids, false) != std::vector<std::int32_t>{0, 1, 1, 0})
+        return 10;
     trtmc::fsmt::require_encoder_geometry({1024, 16}, 1024, 16);
     try {
         trtmc::fsmt::require_encoder_geometry({2, 16}, 1024, 16);

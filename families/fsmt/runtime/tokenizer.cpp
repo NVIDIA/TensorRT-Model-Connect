@@ -383,7 +383,12 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& tokens) const {
         bool left = matches(impl_->punctuation, value) || (prior_cjk && cjk);
         bool right = matches(impl_->currency, value);
         if (matches(impl_->quotes, value)) {
-            const auto key = part == "„" || part == "“" ? "\"" : part;
+            bool german = true;
+            for (std::int32_t i = 0; i < value.length() && german; i = value.moveIndex32(i, 1)) {
+                const auto cp = value.char32At(i);
+                german = cp == 0x201E || cp == 0x201C || cp == 0x201D;
+            }
+            const auto key = german ? "\"" : part;
             auto& active = active_quotes[key];
             left = active;
             right = !active;

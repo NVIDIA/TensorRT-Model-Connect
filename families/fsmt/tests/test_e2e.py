@@ -95,8 +95,11 @@ def _prompt(case):
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory):
     import torch
+    from sacremoses import MosesDetokenizer
     from huggingface_hub import snapshot_download
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 
     from families.fsmt.config import Config
     from families.fsmt.tokenizer import tokenizer_config
@@ -114,14 +117,28 @@ def checkpoint(tmp_path_factory):
     output = tmp_path_factory.mktemp("fsmt")
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
     prompts = [_prompt(case)[1] for case in CASES.values()]
-    prompts.extend(["I can’t believe it! Mr. Müller paid $5,300.", "<s>Berlin.</s>", "你好，world!"])
+    prompts.extend(["I can’t believe it! Mr. Müller paid $5,300.", "<s>Berlin.</s>", "你好，world!", "<pad>"])
     cfg = Config.from_directory(directory, MANIFEST["max_sequence_length"])
     tokenizer_path = output / "tokenizer.json"
     tokenizer_path.write_text(json.dumps(tokenizer_config(directory, cfg)), encoding="utf-8")
     native = _run_json([native_dir / "test_fsmt_tokenizer", tokenizer_path], runtime, json.dumps({
         "vocab": cfg.target_vocab, "prompts": prompts, "tokens": [],
     }))
-    assert native["ids"] == [tokenizer(prompt).input_ids for prompt in prompts]
+    expected = [tokenizer(prompt) for prompt in prompts]
+    assert native["ids"] == [source.input_ids for source in expected]
+    assert native["masks"] == [source.attention_mask for source in expected]
+
+    quotes = ["„„", "Hallo", "“", "weiter"]
+    special = ["<s>", "<pad>", "</s>", "<unk>"]
+    quote_vocabulary = special + [word + "</w>" for word in quotes]
+    quote_payload = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+    quote_payload.update(source=quote_vocabulary, target=quote_vocabulary)
+    quote_path = output / "quote-tokenizer.json"
+    quote_path.write_text(json.dumps(quote_payload), encoding="utf-8")
+    decoded = _run_json([native_dir / "test_fsmt_tokenizer", quote_path], runtime, json.dumps({
+        "vocab": len(quote_vocabulary), "prompts": [], "tokens": [[4, 5, 6, 7]],
+    }))
+    assert decoded["text"] == [MosesDetokenizer(lang="de").detokenize(quotes)]
     bundle = output / MANIFEST["bundle"]
     build(BuildRequest(
         model_dir=directory, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
@@ -129,6 +146,12 @@ def checkpoint(tmp_path_factory):
         max_sequence_length=MANIFEST["max_sequence_length"],
         tensor_parallel_size=MANIFEST["tensor_parallel_size"],
     ))
+    notice = _run_json([binary, "inspect", bundle], runtime)["sections"]["notices/sacremoses.txt"]
+    with bundle.open("rb") as stream:
+        assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        header_size = int.from_bytes(stream.read(8), "little")
+        stream.seek(header_size + notice["offset"], 1)
+        assert stream.read(notice["length"]) == (ROOT.parent / "NOTICE").read_bytes()
     prior_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
@@ -142,7 +165,7 @@ def checkpoint(tmp_path_factory):
         torch.set_float32_matmul_precision(prior_precision)
 
 
-def _check_sdk(tmp_path, label, native, reference):
+def _check_translation(tmp_path, label, native, reference):
     native_path = tmp_path / f"{label}-native.json"
     reference_path = tmp_path / f"{label}-reference.json"
     native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
@@ -197,8 +220,8 @@ def test_fsmt_reference_e2e(case_name, request, tmp_path):
         ], runtime)
     native_ids, native_text = native["token_ids"], native["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
-    assert native_ids == reference_ids
-    assert native_text == reference_text
+    _check_translation(tmp_path, "cli", {"token_ids": native_ids, "text": native_text},
+                       {"token_ids": reference_ids, "text": reference_text})
 
     # Reuse one loaded C++ Task, including a changed source profile and mask.
     padded = [1, *input_ids, 1]
@@ -228,7 +251,7 @@ def test_fsmt_reference_e2e(case_name, request, tmp_path):
         (reference_ids, padded_reference, forced_reference),
         strict=True,
     ):
-        _check_sdk(tmp_path, label, actual, {
+        _check_translation(tmp_path, label, actual, {
             "text": tokenizer.decode(expected_ids, skip_special_tokens=True),
             "token_ids": expected_ids,
         })

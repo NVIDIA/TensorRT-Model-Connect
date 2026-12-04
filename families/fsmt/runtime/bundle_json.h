@@ -15,6 +15,8 @@
 namespace trtmc::fsmt {
 
 inline nlohmann::json parse_bundle_json(std::string_view text) {
+    if (text.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("Raw NUL in FSMT bundle JSON");
     using Json = nlohmann::json;
     using Event = Json::parse_event_t;
     std::vector<std::unordered_set<std::string>> objects;
