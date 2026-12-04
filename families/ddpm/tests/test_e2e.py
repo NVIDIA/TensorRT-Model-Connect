@@ -95,8 +95,13 @@ def test_official_checkpoint_e2e(case, tmp_path):
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "ddpm_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert (runtime / "libtrtmc_model_ddpm.so").is_file()
-    consumer = runtime / "ddpm_e2e"
+    consumer = native_build / "ddpm_e2e"
     assert consumer.is_file()
     sample = np.random.default_rng(2026).standard_normal((1, 3, 32, 32), dtype=np.float32)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case, "initial_latents": sample})
