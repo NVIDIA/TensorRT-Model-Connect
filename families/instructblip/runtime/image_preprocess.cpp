@@ -52,7 +52,8 @@ double filter_support(InstructBlipResample resample) {
 }
 
 double apply_filter(InstructBlipResample resample, double value) {
-    return resample == InstructBlipResample::kBicubic ? pillow_bicubic(value) : pillow_bilinear(value);
+    return resample == InstructBlipResample::kBicubic ? pillow_bicubic(value)
+                                                      : pillow_bilinear(value);
 }
 
 std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size,
@@ -111,9 +112,9 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h, std::int32_t input_w,
-                                 std::int32_t output_h, std::int32_t output_w,
-                                 InstructBlipResample resample) {
+std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h,
+                                           std::int32_t input_w, std::int32_t output_h,
+                                           std::int32_t output_w, InstructBlipResample resample) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
@@ -165,8 +166,8 @@ std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std:
             for (std::int32_t channel = 0; channel < 3; ++channel)
                 transposed[(static_cast<std::size_t>(x) * input_h + y) * 3U + channel] =
                     source[(static_cast<std::size_t>(y) * input_w + x) * 3U + channel];
-    const auto resized = resize_horizontal_first(transposed.data(), input_w, input_h,
-                                                  output_w, output_h, resample);
+    const auto resized =
+        resize_horizontal_first(transposed.data(), input_w, input_h, output_w, output_h, resample);
     std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
     for (std::int32_t y = 0; y < output_h; ++y)
         for (std::int32_t x = 0; x < output_w; ++x)
@@ -185,15 +186,17 @@ void validate(const InstructBlipPreprocessConfig& config) {
         if (value == 0.0F)
             throw std::invalid_argument("instructblip image std must be non-zero");
     }
-    if (config.resample != InstructBlipResample::kBilinear && config.resample != InstructBlipResample::kBicubic)
+    if (config.resample != InstructBlipResample::kBilinear &&
+        config.resample != InstructBlipResample::kBicubic)
         throw std::invalid_argument("instructblip supports bilinear and bicubic resize only");
 }
 
 } // namespace
 
-std::vector<float> preprocess_instructblip_image(const float* image_pixels, std::int32_t image_height,
-                                        std::int32_t image_width,
-                                        const InstructBlipPreprocessConfig& config) {
+std::vector<float> preprocess_instructblip_image(const float* image_pixels,
+                                                 std::int32_t image_height,
+                                                 std::int32_t image_width,
+                                                 const InstructBlipPreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("instructblip source image must be non-empty");
     validate(config);

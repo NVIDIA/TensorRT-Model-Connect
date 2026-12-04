@@ -469,7 +469,8 @@ class UnigramTokenizer final : public ITokenizer {
             const auto& entry = vocab.at(i);
             if (!entry.is_array() || entry.size() != 2 || !entry.at(0).is_string() ||
                 !entry.at(1).is_number())
-                throw std::runtime_error("instructblip invalid Unigram vocabulary row " + std::to_string(i));
+                throw std::runtime_error("instructblip invalid Unigram vocabulary row " +
+                                         std::to_string(i));
             std::string token = entry[0].get<std::string>();
             float score = entry[1].get<float>();
 
