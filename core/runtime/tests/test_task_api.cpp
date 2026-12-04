@@ -50,7 +50,8 @@ static_assert(!std::is_same_v<trtmc::AudioGenerationConfig, trtmc::SpeechToSpeec
 
 namespace {
 
-class TextAndEmbedding final : public trtmc::ITextGeneration, public trtmc::IEmbedding {
+class TextAndEmbedding final : public trtmc::ITextGeneration, public trtmc::ITextGenerationDefaults,
+                               public trtmc::IEmbedding {
   public:
     const char* task() const noexcept override { return trtmc::ITextGeneration::kTask; }
     std::int32_t default_max_new_tokens() const override { return 8; }
@@ -62,6 +63,16 @@ class TextAndEmbedding final : public trtmc::ITextGeneration, public trtmc::IEmb
 
     trtmc::EmbeddingResult embed(const std::string& text) override {
         return {{static_cast<float>(text.size())}, 1};
+    }
+};
+
+class LegacyText final : public trtmc::ITextGeneration {
+  public:
+    std::int32_t default_max_new_tokens() const override { return 512; }
+
+    trtmc::TextResult generate(const std::string& prompt,
+                               const trtmc::TextGenerationConfig& config) override {
+        return {prompt, {config.max_new_tokens}};
     }
 };
 
@@ -122,6 +133,10 @@ int main() {
     auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
     auto* embedding = dynamic_cast<trtmc::IEmbedding*>(task.get());
     if (text == nullptr || embedding == nullptr)
+        return 1;
+    LegacyText legacy;
+    auto& legacy_task = static_cast<trtmc::ITextGeneration&>(legacy);
+    if (legacy_task.generate("hello").token_ids != std::vector<std::int32_t>{128})
         return 1;
     const auto default_result = text->generate("hello");
     if (default_result.text != "hello" || default_result.token_ids != std::vector<std::int32_t>{8})
