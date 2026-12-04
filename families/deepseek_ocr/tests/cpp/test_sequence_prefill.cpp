@@ -8,6 +8,7 @@
 #include "families/deepseek_ocr/runtime/tokenizer.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <array>
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <iostream>
@@ -203,10 +204,20 @@ void test_sequence_prefill_uses_one_text_launch(cudaStream_t stream) {
 
     float pixels[2 * 2 * 3] = {0.5F, 0.5F, 0.5F, 0.4F, 0.4F, 0.4F,
                                0.3F, 0.3F, 0.3F, 0.2F, 0.2F, 0.2F};
-    trtmc::TextGenerationConfig generation;
-    generation.max_new_tokens = 1;
-    generation.eos_token_id = 2;
-    const auto result = pipeline.generate("test", pixels, 2, 2, generation);
+    const std::array<trtmc::internal::ConfigEntry, 2> cfg_entries{{
+        {"max_new_tokens", std::int64_t{1}},
+        {"eos_token_id", std::int64_t{2}},
+    }};
+    const std::array<trtmc::internal::ImagesTextPart, 2> parts{{
+        trtmc::internal::TextPartView{"test"},
+        trtmc::internal::ImageView{pixels, 2, 2, 3, 2 * 2 * 3},
+    }};
+    const trtmc::internal::ImagesTextMessage message{
+        trtmc::internal::MessageRole::User,
+        {parts.data(), parts.size()},
+    };
+    const trtmc::internal::ImagesTextToTextRequest request{{&message, 1}};
+    const auto result = pipeline.run(request, {cfg_entries.data(), cfg_entries.size()});
 
     check(result.token_ids == std::vector<std::int32_t>{2},
           "sequence prefill: output remains correct");
@@ -241,9 +252,7 @@ int main() {
     cudaStream_t stream = nullptr;
     if (cudaStreamCreate(&stream) != cudaSuccess)
         return 77;
-    {
-        test_sequence_prefill_uses_one_text_launch(stream);
-    }
+    { test_sequence_prefill_uses_one_text_launch(stream); }
     cudaStreamDestroy(stream);
     return failures == 0 ? 0 : 1;
 }
