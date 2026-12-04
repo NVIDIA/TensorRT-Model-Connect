@@ -87,6 +87,18 @@ def _reference(root, images):
     return results
 
 
+def _evidence_outputs(outputs):
+    return [
+        {
+            "pixels": output["pixels"],
+            "logits_shape": list(output["logits"].shape),
+            "logits_top_left": output["logits"][..., :8, :8],
+            "mask": output["mask"],
+        }
+        for output in outputs
+    ]
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
@@ -111,7 +123,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                                    "hf_revision": MANIFEST["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(root, images)
-    record_evidence("reference", expected)
+    record_evidence("reference", _evidence_outputs(expected))
     assert not np.array_equal(expected[0]["mask"], expected[1]["mask"])
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -137,8 +149,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             name: np.fromfile(f"{output_prefix}{index}.{name}", dtype=dtype).reshape(reference[name].shape)
             for name, dtype in (("pixels", np.float32), ("logits", np.float32), ("mask", np.int32))
         })
-    record_evidence("native", observed)
+    record_evidence("native", _evidence_outputs(observed))
     agreements = []
+    logit_errors = []
     with evidence_stage("compare"):
         for native, reference, image, outputs in zip(results, expected, images, observed, strict=True):
             assert native == {"height": image.height, "width": image.width}
@@ -150,7 +163,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             agreement = float(np.mean(mask == reference["mask"]))
             assert agreement >= case["minimum_mask_agreement"]
             agreements.append(agreement)
+            logit_errors.append(float(np.max(np.abs(logits - reference["logits"]))))
         first = np.fromfile(str(output_prefix) + "0.mask", dtype=np.int32)
         repeated = np.fromfile(str(output_prefix) + f"{len(images) - 1}.mask", dtype=np.int32)
         np.testing.assert_array_equal(first, repeated)
     record_evidence("mask_agreements", agreements)
+    record_evidence("full_logits_max_abs_errors", logit_errors)
