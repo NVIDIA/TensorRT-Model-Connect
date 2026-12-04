@@ -91,9 +91,26 @@ class Pipeline final : public internal::IModel, public internal::IMaskedTextToTo
             selected = std::move(real);
 
         const std::lock_guard lock(mutex_);
-        const auto outputs = encoder_->forward(
-            {{"input_ids", {input.data(), {config_.length}, DType::kInt32}},
-             {"attention_mask", {attention.data(), {config_.length}, DType::kInt32}}});
+        if (failed_)
+            throw std::runtime_error("FlauBERT engine is unavailable after a failed execution");
+
+        const TensorMap inputs{
+            {"input_ids", {input.data(), {config_.length}, DType::kInt32}},
+            {"attention_mask", {attention.data(), {config_.length}, DType::kInt32}}};
+        TensorMap outputs;
+        try {
+            outputs = encoder_->forward(inputs);
+        } catch (...) {
+            failed_ = true;
+            try {
+                encoder_->sync();
+            } catch (...) {
+                // Keep the original error and retain the upload buffers until module teardown.
+                failed_input_.swap(input);
+                failed_attention_.swap(attention);
+            }
+            throw;
+        }
         const auto& logits = outputs.at("logits");
         if (logits.dtype != DType::kFloat32 || logits.shape != output_shape() ||
             logits.data == nullptr) {
@@ -124,7 +141,11 @@ class Pipeline final : public internal::IModel, public internal::IMaskedTextToTo
   private:
     std::vector<std::int64_t> output_shape() const { return {config_.length, config_.vocabulary}; }
 
+    // Destroy the module before the buffers from an unconfirmed upload.
+    std::vector<std::int32_t> failed_input_;
+    std::vector<std::int32_t> failed_attention_;
     std::unique_ptr<ITrtModule> encoder_;
+    bool failed_{false};
     Config config_;
     std::mutex mutex_;
 };
