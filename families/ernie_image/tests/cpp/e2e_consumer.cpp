@@ -2,8 +2,10 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "trtmc/image.hpp"
 #include "trtmc/runtime/family_loader.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -20,6 +22,10 @@ int main(int argc, char** argv) {
         auto* task = dynamic_cast<trtmc::IImageGeneration*>(loaded.get());
         if (!task || std::string(task->task()) != "image_generation")
             throw std::runtime_error("ernie_image does not expose IImageGeneration");
+        trtmc::LoadOptions options;
+        options.runtime_root = argv[2];
+        const auto sdk_model = trtmc::Model::load(argv[1], options);
+        const auto sdk = sdk_model.task<trtmc::TextToImage>();
         auto run = [&](const nlohmann::json& request) {
             trtmc::ImageGenerationConfig c;
             c.height = c.width = 64;
@@ -29,7 +35,20 @@ int main(int argc, char** argv) {
             c.negative_prompt = request.at("negative_prompt");
             if (request.contains("initial_latents"))
                 c.initial_latents = request.at("initial_latents").get<std::vector<float>>();
-            return task->generate_image(request.at("prompt"), c);
+            const auto prompt = request.at("prompt").get<std::string>();
+            auto native = task->generate_image(prompt, c);
+            trtmc::Config config;
+            config.add("seed", static_cast<std::int64_t>(c.seed));
+            config.add("num_steps", static_cast<std::int64_t>(c.num_steps));
+            config.add("guidance_scale", static_cast<double>(c.guidance_scale));
+            config.add("negative_prompt", c.negative_prompt);
+            const auto result =
+                sdk.run({prompt, {c.initial_latents.data(), c.initial_latents.size()}}, config);
+            const auto pixels = result.pixels();
+            if (!std::equal(pixels.begin(), pixels.end(), native.pixels.begin(),
+                            native.pixels.end()))
+                throw std::runtime_error("ernie_image SDK output differs from the legacy task");
+            return native;
         };
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {

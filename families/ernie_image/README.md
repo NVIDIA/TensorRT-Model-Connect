@@ -26,5 +26,7 @@ Build `trtmc`, `trtmc_backend_trt`, the family DSO, and the
 `ernie_image_e2e` / `ernie_image_inputs` targets, then run
 `pytest families/ernie_image/tests --e2e-model ernie_image -q` with
 `TRTMC_ERNIE_IMAGE_MODEL_DIR`, `TRTMC_RUNTIME_ROOT`, and `TRTMC_BINARY` configured.
+Set `TRTMC_NATIVE_BUILD_DIR` to the configured CMake build tree when the runtime
+libraries are installed in a separate directory.
 FP16, quantization, sharding, dynamic KV caching, and other component profiles
 are rejected.

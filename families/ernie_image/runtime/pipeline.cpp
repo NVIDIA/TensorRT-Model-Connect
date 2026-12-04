@@ -8,12 +8,24 @@
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
 namespace trtmc::ernie_image {
 namespace {
+constexpr std::array<internal::ConfigField, 6> kImageFields{{
+    {"seed", internal::ConfigKind::I64, std::int64_t{-1}, "Seed of the initial latents"},
+    {"num_steps", internal::ConfigKind::I64, std::int64_t{50}, "Number of denoising steps"},
+    {"guidance_scale", internal::ConfigKind::F64, 4.0, "Classifier-free guidance"},
+    {"negative_prompt", internal::ConfigKind::String, std::string_view{}, "Negative prompt"},
+    {"height", internal::ConfigKind::I64, std::int64_t{64}, "Fixed image height"},
+    {"width", internal::ConfigKind::I64, std::int64_t{64}, "Fixed image width"},
+}};
+constexpr Span<const internal::ConfigField> kImageConfig{kImageFields.data(), kImageFields.size()};
+
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType type = DType::kFloat32) {
     Tensor t;
     t.data = data;
@@ -45,6 +57,34 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> text, std::unique_ptr<ITrtModule>
         throw std::invalid_argument("ernie_image requires three loaded engines");
 }
 
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextToImage>(*this, kImageConfig)};
+}
+
+ImageResult Pipeline::run(const internal::TextToImageRequest& request,
+                          internal::ConfigView values) {
+    internal::validate_config(kImageConfig, values);
+    const auto seed = *internal::config_get<std::int64_t>(values, kImageConfig, "seed");
+    const auto steps = *internal::config_get<std::int64_t>(values, kImageConfig, "num_steps");
+    const auto guidance = *internal::config_get<double>(values, kImageConfig, "guidance_scale");
+    if (seed < -1 || seed > std::numeric_limits<std::int32_t>::max() || steps < 1 || steps > 1000 ||
+        !std::isfinite(guidance) || guidance < 0 || guidance > std::numeric_limits<float>::max() ||
+        *internal::config_get<std::int64_t>(values, kImageConfig, "height") != 64 ||
+        *internal::config_get<std::int64_t>(values, kImageConfig, "width") != 64)
+        throw internal::ConfigError("ernie_image invalid text-to-image configuration");
+    ImageGenerationConfig config;
+    config.seed = static_cast<std::int32_t>(seed);
+    config.height = config.width = 64;
+    config.num_steps = static_cast<std::int32_t>(steps);
+    config.guidance_scale = static_cast<float>(guidance);
+    config.negative_prompt =
+        *internal::config_get<std::string_view>(values, kImageConfig, "negative_prompt");
+    if (!request.initial_latents.empty())
+        config.initial_latents.assign(request.initial_latents.begin(),
+                                      request.initial_latents.end());
+    return generate_image(std::string(request.prompt), config);
+}
+
 ImageResult Pipeline::generate_image(const std::string& prompt,
                                      const ImageGenerationConfig& config) {
     const int steps = config.num_steps == -1 ? 50 : config.num_steps;
@@ -59,6 +99,7 @@ ImageResult Pipeline::generate_image(const std::string& prompt,
     if (prompt.size() > kMaximumPromptBytes ||
         (guidance > 1 && config.negative_prompt.size() > kMaximumPromptBytes))
         throw internal::ConfigError("ernie_image prompt exceeds 8 KiB");
+    const std::lock_guard lock(generation_mutex_);
     auto ids = tokenizer_.encode(prompt);
     std::vector<std::int32_t> negative;
     if (guidance > 1)
