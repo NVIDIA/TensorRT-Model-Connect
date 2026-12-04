@@ -16,6 +16,7 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/dia-1.6b-0626.json").read_text())
+(CODEC_SNAPSHOT,) = MANIFEST["hf_dependencies"]
 
 
 def pytest_generate_tests(metafunc):
@@ -56,8 +57,8 @@ def checkpoint(tmp_path):
         return primary
     codec = Path(
         snapshot_download(
-            repo_id=MANIFEST["codec_hf_id"],
-            revision=MANIFEST["codec_hf_revision"],
+            repo_id=CODEC_SNAPSHOT["repo_id"],
+            revision=CODEC_SNAPSHOT["revision"],
             local_files_only=True,
         )
     )
@@ -198,8 +199,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             model_dir=str(root),
             hf_id=MANIFEST["hf_id"],
             hf_revision=MANIFEST["hf_revision"],
-            codec_hf_id=MANIFEST["codec_hf_id"],
-            codec_hf_revision=MANIFEST["codec_hf_revision"],
+            codec_hf_id=CODEC_SNAPSHOT["repo_id"],
+            codec_hf_revision=CODEC_SNAPSHOT["revision"],
         ),
     )
     with evidence_stage("reference"):
