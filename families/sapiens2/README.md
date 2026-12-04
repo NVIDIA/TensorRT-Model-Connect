@@ -18,6 +18,15 @@ threshold matches the selected upstream postprocessing option.
 
 ```bash
 trtmc detect-keypoints model.bundle --image person.png --regions regions.json
+```
+
+For the E2E test, cache the pinned checkpoint or point
+`TRTMC_SAPIENS2_MODEL_DIR` at its local directory. Set `TRTMC_RUNTIME_ROOT`
+to the native runtime directory, and configure the helper build with
+`TRTMC_BUILD_TESTS=ON`. If that build tree is separate from the runtime,
+set `TRTMC_NATIVE_BUILD_DIR`.
+
+```bash
 python -m pytest families/sapiens2/tests --e2e-model sapiens2 -q
 ```
 

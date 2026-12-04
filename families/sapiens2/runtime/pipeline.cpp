@@ -26,6 +26,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> pose,std::unique_ptr<ITrtModule> 
             throw std::invalid_argument("sapiens2 invalid normalization constants");
 }
 KeypointDetectionResult Pipeline::detect_keypoints(const KeypointDetectionRequest& request) {
+    const std::lock_guard<std::mutex> lock(pose_mutex_);
     if (!request.pixels.data() || request.height<2 || request.width<2 || request.height>8192 || request.width>8192 ||
         request.pixels.size()!=static_cast<std::size_t>(request.height)*request.width*3 || request.regions.size()>16)
         throw std::invalid_argument("sapiens2 requires a 2..8192 pixel RGB image and at most sixteen regions");

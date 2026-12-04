@@ -981,26 +981,51 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         const auto image = read_image(require_option(command, "--image"));
         KeypointDetectionRequest request;
         request.pixels = {image.pixels.data(), image.pixels.size()};
-        request.height = image.height; request.width = image.width;
+        request.height = image.height;
+        request.width = image.width;
         if (has_option(command, "--regions")) {
-            std::ifstream file(command.options.at("--regions"));
-            if (!file) throw std::invalid_argument("cannot read keypoint regions JSON");
-            request.regions = nlohmann::json::parse(file).get<std::vector<std::array<float, 4>>>();
+            std::ifstream file(command.options.at("--regions"), std::ios::binary | std::ios::ate);
+            const auto size = file.tellg();
+            if (!file || size < 0 || size > 16 * 1024)
+                throw std::invalid_argument("keypoint regions JSON must be readable and at most 16 KiB");
+            std::string contents(static_cast<std::size_t>(size), '\0');
+            file.seekg(0);
+            if (!file.read(contents.data(), size))
+                throw std::invalid_argument("cannot read keypoint regions JSON");
+            const auto regions = nlohmann::json::parse(contents);
+            if (!regions.is_array() || regions.size() > 16)
+                throw std::invalid_argument("keypoint regions must be an array of up to sixteen regions");
+            for (const auto& region : regions) {
+                if (!region.is_array() || region.size() != 4 ||
+                    !std::all_of(region.begin(), region.end(),
+                                 [](const auto& value) { return value.is_number(); }))
+                    throw std::invalid_argument(
+                        "each keypoint region requires four numeric coordinates");
+            }
+            request.regions = regions.get<std::vector<std::array<float, 4>>>();
         }
         const auto result = require_interface<IKeypointDetection>(task).detect_keypoints(request);
         auto instances = nlohmann::json::array();
         for (const auto& instance : result.instances) {
             auto points = nlohmann::json::array();
             for (const auto& point : instance.keypoints) {
-                if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.score))
-                    throw std::runtime_error("keypoint detection returned nonfinite coordinates or scores");
-                points.push_back({{"x", point.x}, {"y", point.y}, {"score", point.score}, {"label", point.label}});
+                if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+                    !std::isfinite(point.score))
+                    throw std::runtime_error(
+                        "keypoint detection returned nonfinite coordinates or scores");
+                points.push_back({{"x", point.x},
+                                  {"y", point.y},
+                                  {"score", point.score},
+                                  {"label", point.label}});
             }
             for (float coordinate : instance.box)
-                if (!std::isfinite(coordinate)) throw std::runtime_error("keypoint detection returned a nonfinite region");
+                if (!std::isfinite(coordinate))
+                    throw std::runtime_error("keypoint detection returned a nonfinite region");
             instances.push_back({{"keypoints", std::move(points)}, {"box", instance.box}});
         }
-        write_json(output, {{"instances", std::move(instances)}, {"height", result.height}, {"width", result.width}});
+        write_json(output, {{"instances", std::move(instances)},
+                            {"height", result.height},
+                            {"width", result.width}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDetect: {
