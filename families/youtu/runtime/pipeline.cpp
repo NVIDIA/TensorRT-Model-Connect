@@ -20,17 +20,17 @@ Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::
     return value;
 }
 
-std::vector<float> copy_output(const TensorMap& outputs, const std::string& name,
-                               const std::vector<std::int64_t>& shape) {
-    const auto found = outputs.find(name);
-    if (found == outputs.end() || found->second.dtype != DType::kFloat32 ||
-        found->second.shape != shape || !found->second.data)
-        throw std::runtime_error("youtu invalid engine output: " + name);
-    const auto* start = static_cast<const float*>(found->second.data);
-    std::vector<float> result(start, start + found->second.numel());
-    if (!std::all_of(result.begin(), result.end(), [](float value) { return std::isfinite(value); }))
-        throw std::runtime_error("youtu nonfinite engine output: " + name);
-    return result;
+void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("youtu CUDA: ") + cudaGetErrorString(status));
+}
+
+void* fp32_buffer(ITrtModule& module, const std::string& name,
+                  const std::vector<std::int64_t>& shape) {
+    auto* address = module.device_ptr(name);
+    if (!address || module.tensor_shape(name) != shape || module.tensor_dtype(name) != DType::kFloat32)
+        throw std::runtime_error("youtu invalid device tensor: " + name);
+    return address;
 }
 
 } // namespace
@@ -46,12 +46,16 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("youtu supports raw greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
+    if (prompt.size() > kMaximumPromptBytes)
+        throw std::invalid_argument("youtu prompt exceeds 64 KiB");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
@@ -65,27 +69,43 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         throw std::invalid_argument("youtu invalid EOS override");
     const auto width = config_.key_width;
     const auto value_width = config_.value_width;
-    const auto count = static_cast<std::size_t>(capacity) * width;
-    const auto value_count = static_cast<std::size_t>(capacity) * value_width;
-    std::vector<std::vector<float>> keys(config_.num_layers, std::vector<float>(count));
-    std::vector<std::vector<float>> values(config_.num_layers, std::vector<float>(value_count));
+    const auto stream = decoder_->stream();
+    struct Cache {
+        void* past;
+        const void* present;
+        std::size_t bytes;
+    };
+    std::vector<Cache> caches;
+    auto add_cache = [&](const std::string& name, std::int32_t stride) {
+        const std::vector<std::int64_t> shape{capacity, stride};
+        const auto bytes = static_cast<std::size_t>(capacity) * stride * sizeof(float);
+        auto* past = fp32_buffer(*decoder_, "past_" + name, shape);
+        const auto* present = fp32_buffer(*decoder_, "present_" + name, shape);
+        check_cuda(cudaMemsetAsync(past, 0, bytes, stream));
+        caches.push_back({past, present, bytes});
+    };
+    for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
+        add_cache("k_" + std::to_string(layer), width);
+        add_cache("v_" + std::to_string(layer), value_width);
+    }
+    const auto* device_logits = fp32_buffer(*decoder_, "logits", {1, config_.vocab_size});
     std::int32_t position = 0;
     auto step = [&](std::int32_t token) {
-        TensorMap inputs{
+        decoder_->forward_async({
             {"input_ids", tensor(&token, {1}, DType::kInt32)},
             {"position", tensor(&position, {1}, DType::kInt32)},
-        };
-        for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            inputs["past_k_" + std::to_string(layer)] = tensor(keys[layer].data(), {capacity, width});
-            inputs["past_v_" + std::to_string(layer)] = tensor(values[layer].data(), {capacity, value_width});
-        }
-        const auto outputs = decoder_->forward(inputs);
-        for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            keys[layer] = copy_output(outputs, "present_k_" + std::to_string(layer), {capacity, width});
-            values[layer] = copy_output(outputs, "present_v_" + std::to_string(layer), {capacity, value_width});
-        }
+        });
+        std::vector<float> result(config_.vocab_size);
+        check_cuda(cudaMemcpyAsync(result.data(), device_logits, result.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        for (const auto& cache : caches)
+            if (cache.past != cache.present)
+                check_cuda(cudaMemcpyAsync(cache.past, cache.present, cache.bytes, cudaMemcpyDeviceToDevice, stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        if (!std::all_of(result.begin(), result.end(), [](float value) { return std::isfinite(value); }))
+            throw std::runtime_error("youtu nonfinite engine logits");
         ++position;
-        return copy_output(outputs, "logits", {1, config_.vocab_size});
+        return result;
     };
     std::vector<float> logits;
     for (auto id : ids)
