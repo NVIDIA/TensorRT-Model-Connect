@@ -48,7 +48,11 @@ int main(int argc, char** argv) {
         const auto& first = requests.at(0);
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");
-        const auto recovered = task->generate(first.at("prompt"), config);
+        const auto prompt = first.at("prompt").get<std::string>();
+        const auto recovered = task->generate(prompt, config);
+        if (config.max_new_tokens == task->default_max_new_tokens() &&
+            task->generate(prompt).token_ids != recovered.token_ids)
+            throw std::runtime_error("Youtu did not apply its default generation limit");
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("Youtu request state leaked after rejection");
         std::cout << results.dump() << '\n';
