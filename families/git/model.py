@@ -263,6 +263,9 @@ def build(request, writer):
         raise NotImplementedError("git requires its bicubic CLIP resize, center crop and channel normalization")
     if processor.get("rescale_factor", 1 / 255) != 1 / 255 or processor["crop_size"] != {"height": vision["image_size"], "width": vision["image_size"]}:
         raise ValueError("git processor crop or rescale disagrees with the checkpoint")
+    shortest_edge = processor.get("size", {}).get("shortest_edge")
+    if type(shortest_edge) is not int or shortest_edge < vision["image_size"]:
+        raise ValueError("git resize cannot cover the center crop")
     weights = load_weights(root, config)
     writer.set_header(family="git", task=request.task, backend=request.backend)
     for component in ("vision", "prefill", "decoder"):
@@ -271,5 +274,5 @@ def build(request, writer):
     writer.add_json("runtime.json", {"schema_version": 1, "hidden_size": config["hidden_size"],
         "num_layers": config["num_hidden_layers"], "visual_tokens": patches, "max_sequence_length": capacity,
         "vocab_size": config["vocab_size"], "bos_token_id": config["bos_token_id"], "eos_token_id": config["eos_token_id"],
-        "image_size": vision["image_size"], "shortest_edge": processor["size"]["shortest_edge"],
+        "image_size": vision["image_size"], "shortest_edge": shortest_edge,
         "image_mean": processor["image_mean"], "image_std": processor["image_std"], "resample": 3})

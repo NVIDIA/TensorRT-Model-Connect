@@ -551,19 +551,22 @@ class WordPieceTokenizer final : public ITokenizer {
         std::string result;
         bool first = true;
         for (int32_t id : ids) {
-            if (mDecodeSkipIds.count(id)) continue;
+            if (mDecodeSkipIds.count(id))
+                continue;
             std::string token = token_for_id(id);
-            if (token.empty()) continue;
+            if (token.empty())
+                continue;
             if (!first) {
                 if (token.compare(0, mContinuingPrefix.size(), mContinuingPrefix) == 0)
                     token.erase(0, mContinuingPrefix.size());
-                else token.insert(0, " ");
+                else
+                    token.insert(0, " ");
             }
             if (mDecoderCleanup) {
                 const std::pair<const char*, const char*> replacements[] = {
-                    {" .", "."}, {" ?", "?"}, {" !", "!"}, {" ,", ","}, {" ' ", "'"},
-                    {" n't", "n't"}, {" 'm", "'m"}, {" do not", " don't"}, {" 's", "'s"},
-                    {" 've", "'ve"}, {" 're", "'re"}};
+                    {" .", "."},   {" ?", "?"},     {" !", "!"},    {" ,", ","},
+                    {" ' ", "'"},  {" n't", "n't"}, {" 'm", "'m"},  {" do not", " don't"},
+                    {" 's", "'s"}, {" 've", "'ve"}, {" 're", "'re"}};
                 for (const auto& replacement : replacements) {
                     const std::string from = replacement.first, to = replacement.second;
                     std::size_t position = 0;
@@ -786,6 +789,7 @@ class WordPieceTokenizer final : public ITokenizer {
 
             if (tok.value("special", false)) {
                 mSpecialIds.insert(id);
+                mDecodeSkipIds.insert(id);
                 // BERT's raw special tokens must bypass lowercasing and punctuation splitting.
                 if (id >= 0 && !content.empty() && !tok.value("normalized", false) &&
                     !tok.value("single_word", false))
@@ -851,8 +855,10 @@ class WordPieceTokenizer final : public ITokenizer {
                 mDecodeSkipIds.insert(id);
             }
         }
-        if (mMaskId >= 0)
+        if (mMaskId >= 0) {
             mSpecialIds.insert(mMaskId);
+            mDecodeSkipIds.insert(mMaskId);
+        }
     }
 
     void parse_post_processor(const nlohmann::json& j) {
