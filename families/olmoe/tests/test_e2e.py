@@ -77,6 +77,9 @@ def _reference(model_dir, prompts, max_new_tokens):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
+    import gc
+    import torch
+
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     from families.olmoe.tests.decoder_check import check_cached_decoder
@@ -100,6 +103,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                                     "hf_revision": MANIFEST["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
+        gc.collect()
+        torch.cuda.empty_cache()
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     record_evidence("reference", expected)
     bundle = tmp_path / MANIFEST["bundle"]
