@@ -947,6 +947,9 @@ class BpeTokenizer final : public ITokenizer {
             throw std::runtime_error("Invalid tokenizer.json: added_tokens must be an array");
         const auto id_limit = mVocab.size() + added.size();
         for (const auto& tok : added) {
+            if (tok.value("single_word", false) || tok.value("lstrip", false) ||
+                tok.value("rstrip", false) || tok.value("normalized", false))
+                throw std::runtime_error("hrm_text does not support added-token matching options");
             std::string content = tok.at("content").get<std::string>();
             const auto& token_id = tok.at("id");
             if (!token_id.is_number_integer() || token_id < 0 || token_id >= id_limit ||
@@ -1153,6 +1156,8 @@ class BpeTokenizer final : public ITokenizer {
         if (!model.contains("merges") || !model["merges"].is_array())
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
+        if (model.value("ignore_merges", false))
+            throw std::runtime_error("hrm_text BPE requires vocabulary merges");
         if (model.value("byte_fallback", false))
             throw std::runtime_error("hrm_text requires ByteLevel BPE without byte fallback");
         if (const auto suffix = model.find("end_of_word_suffix");
