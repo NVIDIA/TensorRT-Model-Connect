@@ -89,7 +89,7 @@ def fixtures():
     ]
 
 
-def check_inputs(root, runtime, tmp_path, processor, audios, videos):
+def check_inputs(root, native_build, tmp_path, processor, audios, videos):
     texts = [
         "",
         "a car",
@@ -108,7 +108,7 @@ def check_inputs(root, runtime, tmp_path, processor, audios, videos):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "pe_audio_video_tokenizer"), str(root / "tokenizer.json"), str(inputs)],
+        [str(native_build / "pe_audio_video_tokenizer"), str(root / "tokenizer.json"), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -123,7 +123,7 @@ def check_inputs(root, runtime, tmp_path, processor, audios, videos):
             source, destination = tmp_path / f"pre-{i}.{kind}", tmp_path / f"pre-{i}-{kind}.out"
             (video if kind == "u8" else video.astype(np.float32) / np.float32(255)).tofile(source)
             subprocess.run(
-                [str(runtime / "pe_audio_video_preprocess"), str(source), kind, str(destination)],
+                [str(native_build / "pe_audio_video_preprocess"), str(source), kind, str(destination)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -236,11 +236,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "pe_audio_video_e2e", "pe_audio_video_preprocess", "pe_audio_video_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "pe_audio_video"
     assert (runtime / "libtrtmc_model_pe_audio_video.so").is_file()
     processor = PeAudioVideoProcessor.from_pretrained(root, trust_remote_code=False)
     audios, videos = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, audios, videos)
+    check_inputs(root, native_build, tmp_path, processor, audios, videos)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -286,7 +291,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "pe_audio_video_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "pe_audio_video_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -312,7 +317,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             ("text", ["--text", case["texts"][0]]),
         ]:
             command = [
-                str(runtime / "trtmc"),
+                str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
                 "embed-av",
                 str(bundle),
                 "--runtime-root",
