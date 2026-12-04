@@ -37,13 +37,24 @@ int main(int argc, char** argv) {
                                {"source_ids", tokenizer->encode(prompt)}});
         }
         // An invalid request must leave this same loaded Task usable.
+        const auto metadata = bundle.read_section("runtime.json");
+        const auto capacity = nlohmann::json::parse(metadata.begin(), metadata.end())
+                                  .at("max_sequence_length")
+                                  .get<std::int32_t>();
+        std::string long_prompt;
+        for (int i = 0; i < capacity / 2; ++i)
+            long_prompt += " test";
+        const auto prefix = static_cast<std::int32_t>(tokenizer->encode(long_prompt).size());
+        if (prefix < 2 || prefix >= capacity)
+            throw std::runtime_error("Falcon-Mamba capacity probe has an invalid prefix");
         trtmc::TextGenerationConfig overflow;
-        overflow.max_new_tokens = 1000000;
+        overflow.max_new_tokens = capacity - prefix + 1;
         bool rejected = false;
         try {
-            task->generate("overflow", overflow);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
+            task->generate(long_prompt, overflow);
+        } catch (const std::invalid_argument& error) {
+            rejected = std::string_view(error.what()) ==
+                       "falcon_mamba request exceeds bundle sequence capacity";
         }
         if (!rejected)
             throw std::runtime_error("Falcon-Mamba accepted cache overflow");

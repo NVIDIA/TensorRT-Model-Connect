@@ -9,6 +9,7 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
+#include <algorithm>
 #include <mutex>
 
 namespace trtmc::falcon_mamba {
@@ -29,7 +30,9 @@ class Pipeline final : public ITextGeneration {
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
-    std::int32_t default_max_new_tokens() const override { return 16; }
+    std::int32_t default_max_new_tokens() const override {
+        return std::min<std::int32_t>(16, config_.max_sequence_length - 1);
+    }
 
   private:
     std::mutex generation_mutex_;
