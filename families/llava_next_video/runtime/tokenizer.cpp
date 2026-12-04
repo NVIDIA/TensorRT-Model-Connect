@@ -22,7 +22,8 @@ const std::array<std::pair<std::string_view, std::int32_t>, 5> specials{
     {{"<unk>", 0}, {"<s>", 1}, {"</s>", 2}, {"<video>", 32000}, {"<image>", 32001}}};
 
 [[noreturn]] void invalid_model() {
-    throw std::invalid_argument("llava_next_video requires its 32000-piece SentencePiece BPE model");
+    throw std::invalid_argument(
+        "llava_next_video requires its 32000-piece SentencePiece BPE model");
 }
 
 std::uint64_t read_varint(std::string_view& source) {
@@ -57,10 +58,17 @@ Field read_field(std::string_view& source) {
     }
     std::uint64_t size = 0;
     switch (field.wire_type) {
-    case 1: size = 8; break;
-    case 2: size = read_varint(source); break;
-    case 5: size = 4; break;
-    default: invalid_model();
+    case 1:
+        size = 8;
+        break;
+    case 2:
+        size = read_varint(source);
+        break;
+    case 5:
+        size = 4;
+        break;
+    default:
+        invalid_model();
     }
     if (size > source.size())
         invalid_model();
@@ -108,8 +116,8 @@ bool identity_normalizer(std::string_view source) {
         if (field.number >= 3 && field.number <= 5 && field.wire_type == 0)
             identity_flags[field.number - 3] = field.integer == 0;
     }
-    return name == "identity" &&
-           std::all_of(identity_flags.begin(), identity_flags.end(), [](bool flag) { return flag; });
+    return name == "identity" && std::all_of(identity_flags.begin(), identity_flags.end(),
+                                             [](bool flag) { return flag; });
 }
 } // namespace
 
@@ -156,8 +164,8 @@ Tokenizer::Tokenizer(std::string_view model) {
                 invalid_model();
             const auto* first = piece.text.data() + 3;
             const auto parsed = std::from_chars(first, first + 2, piece.byte, 16);
-            if (parsed.ec != std::errc{} || parsed.ptr != first + 2 ||
-                piece.byte < 0 || piece.byte >= 256 || byte_ids_[piece.byte] >= 0)
+            if (parsed.ec != std::errc{} || parsed.ptr != first + 2 || piece.byte < 0 ||
+                piece.byte >= 256 || byte_ids_[piece.byte] >= 0)
                 invalid_model();
             byte_ids_[piece.byte] = id;
         } else if (type != 1) {
@@ -187,8 +195,9 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<std::int32_t>
         UChar32 cp;
         U8_NEXT(text.data(), offset, text_size, cp);
         const auto index = static_cast<std::int32_t>(symbols.size());
-        symbols.push_back({static_cast<std::size_t>(begin), static_cast<std::size_t>(offset - begin),
-                           index - 1, offset < text_size ? index + 1 : -1});
+        symbols.push_back({static_cast<std::size_t>(begin),
+                           static_cast<std::size_t>(offset - begin), index - 1,
+                           offset < text_size ? index + 1 : -1});
     }
     if (symbols.empty())
         return;
@@ -275,8 +284,9 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
         }
         const auto suffix = input.substr(offset);
         const auto selected =
-            std::find_if(specials.begin(), specials.end(),
-                         [&](const auto& special) { return suffix.compare(0, special.first.size(), special.first) == 0; });
+            std::find_if(specials.begin(), specials.end(), [&](const auto& special) {
+                return suffix.compare(0, special.first.size(), special.first) == 0;
+            });
         if (selected == specials.end()) {
             ++offset;
             continue;
