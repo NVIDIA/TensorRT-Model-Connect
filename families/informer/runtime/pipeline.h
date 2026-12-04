@@ -5,12 +5,15 @@
 #pragma once
 #include "trtmc/task.h"
 #include "trtmc/runtime/trt_module.h"
+
+#include <mutex>
 namespace trtmc::informer {
 class Pipeline final : public IConditionalTimeSeriesForecast {
   public:
     Pipeline(std::unique_ptr<ITrtModule>,std::vector<std::unique_ptr<ITrtModule>>);
     ForecastResult forecast(const ConditionalForecastRequest&) override;
   private:
+    std::mutex forecast_mutex_;
     std::unique_ptr<ITrtModule> encoder_;
     std::vector<std::unique_ptr<ITrtModule>> decoders_;
 };

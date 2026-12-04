@@ -57,6 +57,7 @@ ForecastResult Pipeline::forecast(const ConditionalForecastRequest& request) {
     std::vector<float> values(request.past_values.begin(),request.past_values.end());
     std::vector<float> past_values(past.values.begin(),past.values.end()),future_values(future.values.begin(),future.values.end());
     std::int32_t category=request.static_categorical_features[0];
+    const std::lock_guard lock(forecast_mutex_);
     const auto encoded=encoder_->forward({{"past_values",tensor(values.data(),{1,61})},
         {"observed_mask",tensor(observed.data(),{1,61})},{"past_time_features",tensor(past_values.data(),{1,61,2})},
         {"future_time_features",tensor(future_values.data(),{1,24,2})},
