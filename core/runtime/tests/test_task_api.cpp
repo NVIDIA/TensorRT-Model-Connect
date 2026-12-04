@@ -123,7 +123,13 @@ int main() {
     auto* embedding = dynamic_cast<trtmc::IEmbedding*>(task.get());
     if (text == nullptr || embedding == nullptr)
         return 1;
-    if (text->generate("hello").text != "hello")
+    const auto default_result = text->generate("hello");
+    if (default_result.text != "hello" || default_result.token_ids != std::vector<std::int32_t>{8})
+        return 1;
+    trtmc::TextGenerationConfig explicit_config;
+    explicit_config.max_new_tokens = 128;
+    const auto explicit_result = text->generate("hello", explicit_config);
+    if (explicit_result.token_ids != std::vector<std::int32_t>{128})
         return 1;
     const auto default_result = text->generate_with_default_limit("hello");
     if (default_result.token_ids != std::vector<std::int32_t>{text->default_max_new_tokens()})
