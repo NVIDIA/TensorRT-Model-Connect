@@ -13,7 +13,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: higgs_audio_v2_e2e BUNDLE ROOT INPUTS OUTPUT_DIRECTORY");
+            throw std::invalid_argument(
+                "usage: higgs_audio_v2_e2e BUNDLE ROOT INPUTS OUTPUT_DIRECTORY");
         std::ifstream file(argv[3]);
         const auto requests = nlohmann::json::parse(file);
         auto model = trtmc::load_task(argv[1], argv[2]);
