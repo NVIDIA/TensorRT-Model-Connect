@@ -26,4 +26,4 @@ The manifest pins the checkpoint revision. Validation checks small-model vision
 and decoder boundaries, exact published tokenizer behavior, both frame formats,
 full-checkpoint greedy tokens and text, repeated and reversed inputs, invalid
 requests followed by recovery, and the command-line frame ordering contract.
-Native builds require ICU and SentencePiece development libraries.
+Native builds require ICU. The family reads the bundle’s SentencePiece BPE model directly.
