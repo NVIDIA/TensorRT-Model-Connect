@@ -1110,6 +1110,7 @@ if(TRTMC_BUILD_TESTS)
       trtmc_api_test_text_family
       trtmc_api_test_language_family
       trtmc_api_test_numeric_family
+      trtmc_dataset_test_family
     )
     add_test(NAME benchmark_worker_e2e
       COMMAND test_benchmark_worker_e2e

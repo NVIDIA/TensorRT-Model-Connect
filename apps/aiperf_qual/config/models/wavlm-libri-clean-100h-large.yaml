@@ -1,4 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Allocate 35 seconds of 16 kHz audio for the longest LibriSpeech test-clean clips.
+candidate:
+  build: {max_sequence_length: 560000}
+
 absolute: [{name: librispeech, request: {max_new_tokens: null}}]
