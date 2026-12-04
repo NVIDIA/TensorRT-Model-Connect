@@ -61,13 +61,12 @@ void validate(const FbankConfig& config) {
                                              static_cast<std::size_t>(config.n_fft / 2 + 1),
             "mel filter bank does not match the spectrum");
     require(config.mel_floor > 0.0F, "mel floor must be positive");
-
 }
 
 } // namespace
 
 std::int64_t compute_fun_asr_nano_frame_count(std::int64_t num_samples, std::int32_t frame_length,
-                                     std::int32_t frame_shift) {
+                                              std::int32_t frame_shift) {
     // Kaldi's snip_edges: only frames that fit entirely inside the waveform.
     // A clip shorter than one frame yields none at all.
     if (frame_length <= 0 || frame_shift <= 0 || num_samples < frame_length)
@@ -94,7 +93,8 @@ void compute_fun_asr_nano_frame(const float* samples, const FbankConfig& config,
     }
 }
 
-std::vector<float> compute_fun_asr_nano_power_spectrum(const float* frame, const FbankConfig& config) {
+std::vector<float> compute_fun_asr_nano_power_spectrum(const float* frame,
+                                                       const FbankConfig& config) {
     const auto size = static_cast<std::size_t>(config.n_fft);
     std::vector<std::complex<double>> buffer(size, {0.0, 0.0});
     for (std::size_t i = 0; i < static_cast<std::size_t>(config.frame_length); ++i)
@@ -111,7 +111,7 @@ std::vector<float> compute_fun_asr_nano_power_spectrum(const float* frame, const
 }
 
 std::vector<float> compute_fun_asr_nano_features(const float* samples, std::int64_t num_samples,
-                                        const FbankConfig& config) {
+                                                 const FbankConfig& config) {
     validate(config);
     const std::int64_t available =
         compute_fun_asr_nano_frame_count(num_samples, config.frame_length, config.frame_shift);
@@ -127,8 +127,8 @@ std::vector<float> compute_fun_asr_nano_features(const float* samples, std::int6
     std::vector<float> features(static_cast<std::size_t>(config.max_length) * mels, 0.0F);
     std::vector<float> frame(static_cast<std::size_t>(config.frame_length));
     for (std::size_t index = 0; index < used; ++index) {
-        compute_fun_asr_nano_frame(samples + index * static_cast<std::size_t>(config.frame_shift), config,
-                          frame.data());
+        compute_fun_asr_nano_frame(samples + index * static_cast<std::size_t>(config.frame_shift),
+                                   config, frame.data());
         const auto power = compute_fun_asr_nano_power_spectrum(frame.data(), config);
         float* row = features.data() + index * mels;
         for (std::size_t mel = 0; mel < mels; ++mel) {
@@ -143,11 +143,13 @@ std::vector<float> compute_fun_asr_nano_features(const float* samples, std::int6
 }
 
 std::vector<float> compute_lfr_features(const float* samples, std::int64_t count,
-                                       const FbankConfig& config) {
-    const auto frames = compute_fun_asr_nano_frame_count(count, config.frame_length, config.frame_shift);
+                                        const FbankConfig& config) {
+    const auto frames =
+        compute_fun_asr_nano_frame_count(count, config.frame_length, config.frame_shift);
     if (frames < 1 || frames > config.max_length)
         throw std::invalid_argument("fun_asr_nano audio exceeds the analysis profile");
-    auto local = config; local.max_length = static_cast<std::int32_t>(frames);
+    auto local = config;
+    local.max_length = static_cast<std::int32_t>(frames);
     const auto fbank = compute_fun_asr_nano_features(samples, count, local);
     const auto rows = (frames + 5) / 6;
     std::vector<float> result(static_cast<std::size_t>(rows) * 7 * config.num_mel_bins);

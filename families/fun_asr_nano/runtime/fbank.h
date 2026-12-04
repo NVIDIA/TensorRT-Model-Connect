@@ -30,7 +30,7 @@ struct FbankConfig {
 // Frames the waveform the way Kaldi's snip_edges does: whole frames only, with
 // no centring and no padding at either end.
 std::int64_t compute_fun_asr_nano_frame_count(std::int64_t num_samples, std::int32_t frame_length,
-                                     std::int32_t frame_shift);
+                                              std::int32_t frame_shift);
 
 // One frame, in Kaldi's order: remove the DC offset, pre-emphasise against the
 // frame's own replicated first sample, then window. Writes frame_length values.
@@ -38,15 +38,16 @@ void compute_fun_asr_nano_frame(const float* samples, const FbankConfig& config,
 
 // Power spectrum of a real signal zero-padded to config.n_fft, which Kaldi has
 // already rounded up to a power of two. Returns n_fft / 2 + 1 values.
-std::vector<float> compute_fun_asr_nano_power_spectrum(const float* frame, const FbankConfig& config);
+std::vector<float> compute_fun_asr_nano_power_spectrum(const float* frame,
+                                                       const FbankConfig& config);
 
 // Raw log-mel features in frame-major order, without cepstral normalization.
 std::vector<float> compute_fun_asr_nano_features(const float* samples, std::int64_t num_samples,
-                                        const FbankConfig& config);
+                                                 const FbankConfig& config);
 
 // Kaldi frame features stacked in seven-frame windows at stride six, repeating
 // edge frames. Returns only valid LFR rows; the runtime pads for its engine.
 std::vector<float> compute_lfr_features(const float* samples, std::int64_t count,
-                                       const FbankConfig& config);
+                                        const FbankConfig& config);
 
 } // namespace trtmc::fun_asr_nano
