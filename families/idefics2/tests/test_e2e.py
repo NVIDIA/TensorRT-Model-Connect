@@ -99,7 +99,7 @@ def check_inputs(root, native_build, tmp_path, processor, images):
     actual = json.loads(result.stdout)
     for i, prompt in enumerate(prompts):
         expected = processor(
-            text="<image>" + prompt, images=Image.fromarray(images[0]), return_tensors="np"
+            text="<image>" + prompt, images=Image.fromarray(images[0]), return_tensors="pt"
         )["input_ids"][0].tolist()
         assert actual["ids"][i] == expected
         assert actual["decoded"][i] == processor.tokenizer.decode(ids[i], skip_special_tokens=True)
@@ -119,9 +119,9 @@ def check_inputs(root, native_build, tmp_path, processor, images):
             text=True,
             timeout=60,
         )
-        expected = processor.image_processor(images=Image.fromarray(image), return_tensors="np")[
+        expected = processor.image_processor(images=Image.fromarray(image), return_tensors="pt")[
             "pixel_values"
-        ]
+        ].numpy()
         actual = np.fromfile(destination, np.float32).reshape(expected.shape)
         np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
 
