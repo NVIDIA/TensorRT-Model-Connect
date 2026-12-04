@@ -43,14 +43,21 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_ANIMA_MODEL_DIR"):
-        return Path(path)
+        return Path(path), {
+            "source": "local_override",
+            "expected_hf_id": MANIFEST["hf_id"],
+            "expected_hf_revision": MANIFEST["hf_revision"],
+        }
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
+    root = snapshot_download(
+        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
     )
+    return Path(root), {
+        "source": "hub_snapshot",
+        "hf_id": MANIFEST["hf_id"],
+        "hf_revision": MANIFEST["hf_revision"],
+    }
 
 
 def check_tokenizers(root, native_build, tmp_path):
@@ -141,7 +148,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     check_vae()
     check_step_and_latent_transform()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root, checkpoint_identity = checkpoint()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     helper_build = ["cmake", "--build", str(native_build), "--target", "anima_e2e", "anima_tokenizer"]
     with evidence_stage("native_helpers"):
@@ -157,7 +165,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
+        dict(model_dir=str(root), **checkpoint_identity),
     )
     with evidence_stage("reference"):
         expected = reference(root, case, initial, tmp_path)
@@ -246,7 +254,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         json.loads(result.stdout.strip().splitlines()[-1])
-        image = np.asarray(Image.open(output).convert("RGB"), dtype=np.float32) / np.float32(255)
+        with Image.open(output) as png:
+            assert png.format == "PNG" and png.mode == "RGB"
+            image = np.asarray(png, dtype=np.float32) / np.float32(255)
         assert image.shape == (64, 64, 3)
         np.testing.assert_allclose(
             image.reshape(-1),

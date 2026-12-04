@@ -54,10 +54,18 @@ Pipeline::Pipeline(Modules modules, BpeTokenizer qwen, T5Tokenizer t5, Schedules
         const auto it = schedules_.find(steps);
         if (it == schedules_.end() || it->second.size() != static_cast<std::size_t>(steps))
             throw std::invalid_argument("anima invalid scheduler profile");
-        for (const auto& entry : it->second)
-            if (!std::isfinite(entry[0]) || !std::isfinite(entry[1]) || entry[0] <= 0 ||
-                entry[0] > 1 || entry[1] >= 0 || entry[1] < -1)
+        const auto& schedule = it->second;
+        constexpr float kSchedulerTolerance = 2e-7F;
+        if (std::abs(schedule.front()[0] - 1.F) > kSchedulerTolerance)
+            throw std::invalid_argument("anima Euler profile must start at timestep 1");
+        for (std::size_t i = 0; i < schedule.size(); ++i) {
+            const auto [timestep, delta] = schedule[i];
+            const float next = i + 1 < schedule.size() ? schedule[i + 1][0] : 0.F;
+            if (!std::isfinite(timestep) || !std::isfinite(delta) || timestep <= next ||
+                !std::isfinite(next) || timestep > 1 || delta >= 0 || delta < -1 ||
+                std::abs(delta - (next - timestep)) > kSchedulerTolerance)
                 throw std::invalid_argument("anima invalid scheduler coefficients");
+        }
     }
 }
 Pipeline::Tokens Pipeline::tokenize(const std::string& text) const {
