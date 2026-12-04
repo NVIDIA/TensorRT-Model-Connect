@@ -4,6 +4,7 @@
  */
 
 #include "families/olmoe/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,19 +52,19 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("olmoe supports raw greedy generation");
+        throw internal::ConfigError("olmoe supports raw greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
     const auto capacity = config_.max_sequence_length;
     if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
-        throw std::invalid_argument("olmoe request exceeds the bundle cache capacity");
+        throw internal::ConfigError("olmoe request exceeds the bundle cache capacity");
     if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("olmoe tokenizer emitted invalid token IDs");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
-        throw std::invalid_argument("olmoe invalid EOS override");
+        throw internal::ConfigError("olmoe invalid EOS override");
     const auto width = config_.kv_width;
     const auto stream = decoder_->stream();
     struct Cache {
