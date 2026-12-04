@@ -44,6 +44,7 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
         IMonocularDepth::kTask,
         IMonocularGeometry::kTask,
         IImageClassification::kTask,
+        IVideoClassification::kTask,
         IObjectDetection::kTask,
         IDocumentLayout::kTask,
         IPoseHypothesisRefinement::kTask,

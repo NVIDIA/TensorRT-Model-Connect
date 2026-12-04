@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/nemotron3_diarization/reference/adapter.py
+  requirements: families/nemotron3_diarization/requirements.txt
+
+# Compare frame-level speaker logits on 20 LibriSpeech test-clean clips against the official reference.
+absolute: [diarization_parity]
+benchmarks:
+  diarization_parity:
+    suite: diarization-logit-parity
+    suite_definition: librispeech-test-clean-speech-20
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+performance:
+  suite: {from_benchmark: diarization-logit-parity}

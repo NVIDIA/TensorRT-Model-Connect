@@ -4,3 +4,5 @@ torch
 transformers==5.20.0
 scipy==1.18.1
 torchaudio
+datasets
+soundfile

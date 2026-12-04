@@ -543,6 +543,13 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_audio_codec_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
   target_compile_options(test_audio_codec_cli PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME audio_codec_cli COMMAND test_audio_codec_cli ${CMAKE_BINARY_DIR}/audio-codec-cli-data)
+  add_executable(test_video_classification_cli apps/cli/tests/test_video_classification_cli.cpp)
+  target_include_directories(test_video_classification_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_video_classification_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_video_classification_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME video_classification_cli COMMAND test_video_classification_cli
+    ${CMAKE_BINARY_DIR}/video-classification-cli-test)
+
   add_executable(test_document_encoding_cli apps/cli/tests/test_document_encoding_cli.cpp)
   target_include_directories(test_document_encoding_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
   target_link_libraries(test_document_encoding_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)

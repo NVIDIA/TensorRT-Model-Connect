@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/pika_h3_flex/reference/adapter.py
+  requirements: families/pika_h3_flex/tests/requirements.txt
+  options: {height: 480, width: 832, num_frames: 120}
+
+# Pika-H3-Flex runs a fixed 6-step distilled schedule at 480x832x120 with no guidance control.
+request:
+  height: 480
+  width: 832
+  num_frames: 120
+  num_steps: null
+  guidance_scale: null
