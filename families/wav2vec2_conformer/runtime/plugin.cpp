@@ -32,5 +32,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.max_samples = json.at("max_samples");
     config.sample_rate = json.at("sample_rate");
     const auto plan = section("model.plan");
-    return new conformer::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}), std::move(config));
+    return new conformer::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+                                   std::move(config));
 }

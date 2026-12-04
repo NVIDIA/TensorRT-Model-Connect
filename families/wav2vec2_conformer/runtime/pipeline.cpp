@@ -40,7 +40,8 @@ TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
         throw std::invalid_argument(
             "wav2vec2_conformer supports unsegmented greedy English CTC at 16000 Hz");
     if (request.max_output_tokens <= 0 || request.max_output_tokens > config_.max_frames)
-        throw std::invalid_argument("wav2vec2_conformer output limit exceeds the bundle frame capacity");
+        throw std::invalid_argument(
+            "wav2vec2_conformer output limit exceeds the bundle frame capacity");
     Tensor input;
     input.data = const_cast<float*>(samples);
     input.shape = {count};
