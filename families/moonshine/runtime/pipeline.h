@@ -26,6 +26,7 @@ struct Config {
 };
 
 class Pipeline final : public ITranscription,
+                       public ITranscriptionDefaults,
                        public internal::IModel,
                        public internal::ISpeechTranscription {
   public:

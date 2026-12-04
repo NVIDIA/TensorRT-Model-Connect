@@ -699,13 +699,22 @@ class IMultichannelStreamingAudioGeneration {
                                                   std::int32_t chunk_frames) = 0;
 };
 
+// Optional request defaults supplied by models with a profile-specific limit.
+class ITranscriptionDefaults {
+  public:
+    virtual ~ITranscriptionDefaults() = default;
+    virtual std::int32_t default_max_output_tokens() const noexcept = 0;
+};
+
 class ITranscription : public virtual ITask {
   public:
     static constexpr const char* kTask = "transcription";
     const char* task() const noexcept override { return kTask; }
     virtual TextResult transcribe(const float* audio_samples, std::int32_t num_samples,
                                   const TranscriptionConfig& config) = 0;
-    virtual std::int32_t default_max_output_tokens() const noexcept {
+    std::int32_t default_max_output_tokens() const noexcept {
+        if (const auto* defaults = dynamic_cast<const ITranscriptionDefaults*>(this))
+            return defaults->default_max_output_tokens();
         return TranscriptionConfig{}.max_output_tokens;
     }
     TextResult transcribe(const float* audio_samples, std::int32_t num_samples) {
