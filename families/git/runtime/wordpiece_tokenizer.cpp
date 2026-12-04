@@ -331,12 +331,14 @@ class WordPieceTokenizer final : public ITokenizer {
         for (std::size_t offset = 0; offset < text.size();) {
             std::int32_t special_id = -1;
             std::size_t special_size = 0;
-            for (const auto id : mRawSpecialIds) {
+            for (const auto& [id, single_word] : mRawSpecialTokens) {
                 const auto& token = mIdToToken[id];
-                if (token.size() > special_size && text.compare(offset, token.size(), token) == 0) {
-                    special_id = id;
-                    special_size = token.size();
-                }
+                if (token.size() <= special_size || text.compare(offset, token.size(), token) != 0)
+                    continue;
+                if (single_word && !at_word_boundaries(text, offset, offset + token.size()))
+                    continue;
+                special_id = id;
+                special_size = token.size();
             }
             if (special_id < 0) {
                 ++offset;
@@ -464,6 +466,21 @@ class WordPieceTokenizer final : public ITokenizer {
         ids.insert(ids.end(), sub_ids.begin(), sub_ids.end());
     }
 
+    static bool is_word_char(char32_t cp) {
+        const auto type = u_charType(cp);
+        return u_hasBinaryProperty(cp, UCHAR_ALPHABETIC) ||
+               u_hasBinaryProperty(cp, UCHAR_JOIN_CONTROL) ||
+               type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK ||
+               type == U_ENCLOSING_MARK || type == U_DECIMAL_DIGIT_NUMBER ||
+               type == U_CONNECTOR_PUNCTUATION;
+    }
+
+    static bool at_word_boundaries(const std::string& text, std::size_t start, std::size_t end) {
+        auto previous = shrink_utf8(text, 0, start);
+        return (start == 0 || !is_word_char(utf8_to_char32(text, previous))) &&
+               (end == text.size() || !is_word_char(utf8_to_char32(text, end)));
+    }
+
     // Shrink end position by one UTF-8 codepoint
     static size_t shrink_utf8(const std::string& s, size_t start, size_t end) {
         if (end <= start)
@@ -526,10 +543,16 @@ class WordPieceTokenizer final : public ITokenizer {
         mMaxCharsPerWord = model.value("max_input_chars_per_word", 100);
     }
 
-    void register_token(const std::string& content, std::int64_t id) {
+    static std::int32_t checked_token_id(const nlohmann::json& value) {
         constexpr std::int32_t kMaximumTokenId = 1048575;
-        if (id < 0 || id > kMaximumTokenId || content.empty())
-            throw std::invalid_argument("git invalid WordPiece token ID or spelling");
+        if (!value.is_number_integer() || value < 0 || value > kMaximumTokenId)
+            throw std::invalid_argument("git invalid WordPiece token ID");
+        return value.get<std::int32_t>();
+    }
+
+    void register_token(const std::string& content, std::int32_t id) {
+        if (content.empty())
+            throw std::invalid_argument("git empty WordPiece token spelling");
         if (static_cast<std::size_t>(id) >= mIdToToken.size())
             mIdToToken.resize(static_cast<std::size_t>(id) + 1);
         auto& indexed = mIdToToken[id];
@@ -541,7 +564,7 @@ class WordPieceTokenizer final : public ITokenizer {
 
     void parse_vocab(const nlohmann::json& j) {
         for (const auto& [token, id] : j.at("model").at("vocab").items())
-            register_token(token, id.get<std::int64_t>());
+            register_token(token, checked_token_id(id));
     }
 
     void parse_normalizer(const nlohmann::json& j) {
@@ -589,14 +612,16 @@ class WordPieceTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            const auto id = tok.at("id").get<std::int64_t>();
+            const auto id = checked_token_id(tok.at("id"));
             register_token(content, id);
             if (tok.value("special", false)) {
                 mSpecialIds.insert(id);
                 // BERT's raw special tokens must bypass lowercasing and punctuation splitting.
-                if (!tok.value("normalized", false) &&
-                    !tok.value("single_word", false))
-                    mRawSpecialIds.push_back(id);
+                if (!tok.value("normalized", false)) {
+                    if (tok.value("lstrip", false) || tok.value("rstrip", false))
+                        throw std::invalid_argument("git unsupported raw WordPiece whitespace stripping");
+                    mRawSpecialTokens.emplace_back(id, tok.value("single_word", false));
+                }
             }
         }
     }
@@ -609,10 +634,16 @@ class WordPieceTokenizer final : public ITokenizer {
     }
 
     // Extract ID from a post_processor cls/sep array: ["<token>", id]
-    static int32_t extract_pp_id(const nlohmann::json& pp, const char* key) {
-        if (pp.contains(key) && pp[key].is_array() && pp[key].size() >= 2)
-            return pp[key][1].get<int32_t>();
-        return -1;
+    std::int32_t extract_pp_id(const nlohmann::json& pp, const char* key) const {
+        if (!pp.contains(key))
+            return -1;
+        const auto& entry = pp.at(key);
+        if (!entry.is_array() || entry.size() != 2 || !entry[0].is_string())
+            throw std::invalid_argument("git invalid WordPiece framing token");
+        const auto id = checked_token_id(entry[1]);
+        if (id_for_token(entry[0].get_ref<const std::string&>()) != id)
+            throw std::invalid_argument("git WordPiece framing token does not match the vocabulary");
+        return id;
     }
 
     // Try to find CLS/SEP from post_processor (BERT, RoBERTa, Template styles)
@@ -666,7 +697,7 @@ class WordPieceTokenizer final : public ITokenizer {
     std::vector<std::string> mIdToToken;
     std::unordered_map<std::string, int32_t> mTokenToId;
     std::unordered_set<int32_t> mSpecialIds;
-    std::vector<int32_t> mRawSpecialIds;
+    std::vector<std::pair<std::int32_t, bool>> mRawSpecialTokens;
 
     std::string mUnkToken = "[UNK]";
     std::string mContinuingPrefix = "##";
