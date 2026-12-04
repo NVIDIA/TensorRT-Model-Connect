@@ -22,8 +22,15 @@ position IDs, sharding, quantization and generation are outside the first profil
 ```sh
 trtmc retrieve-embeddings model.bundle --query "What does this chart show?"
 trtmc retrieve-embeddings model.bundle --image document.png
+TRTMC_RUNTIME_ROOT=/path/to/native/runtime \
+TRTMC_NATIVE_BUILD_DIR=/path/to/native/build \
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/colqwen2/tests --e2e-model colqwen2 -q
 ```
+
+Point `TRTMC_RUNTIME_ROOT` at the directory containing `trtmc` and the runtime
+libraries. Build `test_colqwen2_e2e` with `TRTMC_BUILD_TESTS=ON` in
+`TRTMC_NATIVE_BUILD_DIR`. Set `TRTMC_BINARY` if the executable is stored outside
+the runtime directory.
 
 Tests check native preprocessing and query/document tokenization, every loaded
 checkpoint parameter, small-model layer outputs, all token vectors, late

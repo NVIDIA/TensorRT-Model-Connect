@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -217,13 +219,30 @@ AudioResult read_wav(const std::string& path) {
     return result;
 }
 
-LoadedImage read_image(const std::string& path) {
+LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::fopen(path.c_str(), "rb"), std::fclose);
+    if (!file)
+        return {};
+
     int width = 0;
     int height = 0;
     int channels = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &width, &height, &channels, 3);
-    if (raw == nullptr)
+    const auto validate_shape = [&] {
+        if ((expected_height > 0 && height != expected_height) ||
+            (expected_width > 0 && width != expected_width))
+            throw std::invalid_argument("image dimensions do not match the model profile: " + path);
+    };
+    if (expected_height > 0 || expected_width > 0) {
+        if (!stbi_info_from_file(file.get(), &width, &height, &channels))
+            return {};
+        validate_shape();
+    }
+    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
+        stbi_load_from_file(file.get(), &width, &height, &channels, 3), stbi_image_free);
+    if (!raw)
         return {};
+    validate_shape();
 
     LoadedImage result;
     result.width = width;
@@ -231,8 +250,7 @@ LoadedImage read_image(const std::string& path) {
     const auto count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U;
     result.pixels.resize(count);
     for (std::size_t index = 0; index < count; ++index)
-        result.pixels[index] = static_cast<float>(raw[index]) / 255.0F;
-    stbi_image_free(raw);
+        result.pixels[index] = static_cast<float>(raw.get()[index]) / 255.0F;
     return result;
 }
 

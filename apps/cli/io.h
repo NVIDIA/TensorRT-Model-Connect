@@ -43,7 +43,7 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
 void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
                            std::int32_t channels, std::ostream& output);
 
-LoadedImage read_image(const std::string& path);
+LoadedImage read_image(const std::string& path, int expected_height = 0, int expected_width = 0);
 void save_png(const std::string& path, const std::vector<float>& pixels, int width, int height,
               int channels = 3);
 void save_png(const std::string& path, Span<const float> pixels, int width, int height,
