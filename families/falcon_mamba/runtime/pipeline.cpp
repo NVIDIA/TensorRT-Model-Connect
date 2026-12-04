@@ -53,35 +53,44 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("falcon_mamba supports raw greedy generation");
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
     if (prompt.size() > kMaximumPromptBytes || limit >= config_.max_sequence_length)
-        throw std::invalid_argument("falcon_mamba request exceeds the prompt or generation capacity");
+        throw std::invalid_argument(
+            "falcon_mamba request exceeds the prompt or generation capacity");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
     if (ids.size() > static_cast<std::size_t>(config_.max_sequence_length - limit))
         throw std::invalid_argument("falcon_mamba request exceeds bundle sequence capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("falcon_mamba tokenizer emitted invalid token IDs");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
         throw std::invalid_argument("falcon_mamba invalid EOS override");
     const auto inner = config_.intermediate_size;
-    std::vector<std::vector<float>> conv(config_.num_layers,
+    std::vector<std::vector<float>> conv(
+        config_.num_layers,
         std::vector<float>(static_cast<std::size_t>(inner) * config_.conv_kernel));
-    std::vector<std::vector<float>> state(config_.num_layers,
+    std::vector<std::vector<float>> state(
+        config_.num_layers,
         std::vector<float>(static_cast<std::size_t>(inner) * config_.state_size));
     auto step = [&](std::int32_t token) {
         TensorMap inputs{{"token_id", tensor(&token, {1}, DType::kInt32)}};
         for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            inputs["conv_state_" + std::to_string(layer)] = tensor(conv[layer].data(), {inner, config_.conv_kernel});
-            inputs["ssm_state_" + std::to_string(layer)] = tensor(state[layer].data(), {inner, config_.state_size});
+            inputs["conv_state_" + std::to_string(layer)] =
+                tensor(conv[layer].data(), {inner, config_.conv_kernel});
+            inputs["ssm_state_" + std::to_string(layer)] =
+                tensor(state[layer].data(), {inner, config_.state_size});
         }
         const auto outputs = decoder_->forward(inputs);
         for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
-            conv[layer] = copy_output(outputs, "present_conv_" + std::to_string(layer), {inner, config_.conv_kernel});
-            state[layer] = copy_output(outputs, "present_ssm_" + std::to_string(layer), {inner, config_.state_size});
+            conv[layer] = copy_output(outputs, "present_conv_" + std::to_string(layer),
+                                      {inner, config_.conv_kernel});
+            state[layer] = copy_output(outputs, "present_ssm_" + std::to_string(layer),
+                                       {inner, config_.state_size});
         }
         return copy_output(outputs, "logits", {1, config_.vocab_size});
     };
@@ -90,7 +99,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         logits = step(id);
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
-        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                                    logits.begin());
         result.token_ids.push_back(next);
         if (next == eos)
             break;

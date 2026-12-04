@@ -15,7 +15,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 4)
-            throw std::invalid_argument("usage: falcon_mamba_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
+            throw std::invalid_argument(
+                "usage: falcon_mamba_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         auto model = trtmc::load_task(argv[1], argv[2]);
@@ -31,7 +32,8 @@ int main(int argc, char** argv) {
             config.max_new_tokens = request.at("max_new_tokens");
             const auto prompt = request.at("prompt").get<std::string>();
             const auto result = task->generate(prompt, config);
-            results.push_back({{"token_ids", result.token_ids}, {"text", result.text},
+            results.push_back({{"token_ids", result.token_ids},
+                               {"text", result.text},
                                {"source_ids", tokenizer->encode(prompt)}});
         }
         // An invalid request must leave this same loaded Task usable.
