@@ -321,10 +321,11 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
 class UnigramTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<UnigramTokenizer> Create(const char* json_data, std::size_t json_size,
+                                                    std::int32_t vocab_size,
                                                     bool add_special_tokens) {
         auto tok = std::unique_ptr<UnigramTokenizer>(new UnigramTokenizer());
         tok->mAddSpecialTokens = add_special_tokens;
-        tok->parse_tokenizer_json(json_data, json_size);
+        tok->parse_tokenizer_json(json_data, json_size, vocab_size);
         return tok;
     }
 
@@ -347,7 +348,7 @@ class UnigramTokenizer final : public ITokenizer {
                 append_span(kMetaspaceChar);
         };
         auto encode_normalized = [&](const std::string& span) {
-            auto normalized = mPrecompiled ? mPrecompiled->normalize(span) : span;
+            auto normalized = normalize(span);
             encode_with_added_tokens(normalized, true, ids, encode_plain);
         };
         encode_with_added_tokens(text, false, ids, encode_normalized);
@@ -383,6 +384,19 @@ class UnigramTokenizer final : public ITokenizer {
 
   private:
     UnigramTokenizer() = default;
+
+    std::string normalize(const std::string& text) const {
+        auto content = mPrecompiled->normalize(text);
+        auto output = content.begin();
+        bool previous_space = false;
+        for (const auto ch : content) {
+            if (ch != ' ' || !previous_space)
+                *output++ = ch;
+            previous_space = ch == ' ';
+        }
+        content.erase(output, content.end());
+        return content;
+    }
 
     struct AddedToken {
         std::string content;
@@ -453,7 +467,8 @@ class UnigramTokenizer final : public ITokenizer {
 
     // ─── JSON parsing ───
 
-    void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
+    void parse_tokenizer_json(const char* json_data, std::size_t json_size,
+                              std::int32_t vocab_size) {
         nlohmann::json j;
         try {
             j = nlohmann::json::parse(json_data, json_data + json_size);
@@ -462,11 +477,14 @@ class UnigramTokenizer final : public ITokenizer {
         }
 
         validate_model(j);
+        if (vocab_size <= 0 ||
+            j.at("model").at("vocab").size() > static_cast<std::size_t>(vocab_size))
+            throw std::invalid_argument("xlm_roberta_xl tokenizer exceeds encoder vocabulary");
         parse_vocab(j);
         build_trie();
         parse_normalizer(j);
         parse_pre_tokenizer(j);
-        parse_added_tokens(j);
+        parse_added_tokens(j, vocab_size);
         parse_post_processor(j);
         resolve_special_ids();
     }
@@ -538,13 +556,17 @@ class UnigramTokenizer final : public ITokenizer {
             throw std::invalid_argument("xlm_roberta_xl requires its upstream Metaspace profile");
     }
 
-    void parse_added_tokens(const nlohmann::json& j) {
+    void parse_added_tokens(const nlohmann::json& j, std::int32_t vocab_size) {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            int32_t tok_id = tok.value("id", -1);
+            const auto& id = tok.at("id");
+            if (!id.is_number_integer() || id < 0 || id >= vocab_size)
+                throw std::invalid_argument(
+                    "xlm_roberta_xl added token exceeds encoder vocabulary");
+            const auto tok_id = id.get<std::int32_t>();
             std::string content = tok.value("content", "");
-            if (tok_id >= 0 && !content.empty()) {
+            if (!content.empty()) {
                 if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
                     mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
                     mScores.resize(static_cast<size_t>(tok_id) + 1, 0.0f);
@@ -555,8 +577,7 @@ class UnigramTokenizer final : public ITokenizer {
                     throw std::runtime_error(
                         "xlm_roberta_xl does not support single-word added tokens");
                 const bool normalized = tok.value("normalized", true);
-                auto pattern =
-                    normalized && mPrecompiled ? mPrecompiled->normalize(content) : content;
+                auto pattern = normalized ? normalize(content) : content;
                 if (pattern.empty())
                     throw std::runtime_error("xlm_roberta_xl added token normalizes to empty text");
                 mAddedTokens.push_back({std::move(pattern), tok_id, normalized,
@@ -658,8 +679,10 @@ class UnigramTokenizer final : public ITokenizer {
 
 std::unique_ptr<ITokenizer> CreateUnigramTokenizer(const char* tokenizer_json_data,
                                                    std::size_t tokenizer_json_size,
+                                                   std::int32_t vocab_size,
                                                    bool add_special_tokens) {
-    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
+    return UnigramTokenizer::Create(tokenizer_json_data, tokenizer_json_size, vocab_size,
+                                    add_special_tokens);
 }
 
 } // namespace trtmc::xlm_roberta_xl

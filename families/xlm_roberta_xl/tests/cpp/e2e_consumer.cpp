@@ -5,6 +5,7 @@
 
 #include "families/xlm_roberta_xl/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -25,8 +26,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("XLM-RoBERTa-XL must expose the abstract encoding Task");
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
-        auto tokenizer =
-            trtmc::xlm_roberta_xl::CreateUnigramTokenizer(data.data(), data.size(), true);
+        const auto metadata = bundle.read_section("runtime.json");
+        const auto runtime = nlohmann::json::parse(metadata.begin(), metadata.end());
+        auto tokenizer = trtmc::xlm_roberta_xl::CreateUnigramTokenizer(
+            data.data(), data.size(), runtime.at("vocab_size").get<std::int32_t>(), true);
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             const auto text = request.get<std::string>();
@@ -41,7 +44,9 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 1024; ++i)
                 overflow += "overflow ";
             task->encode(overflow);
-        } catch (const std::invalid_argument&) {
+        } catch (const trtmc::internal::ConfigError& error) {
+            if (std::string_view(error.what()) != "xlm_roberta_xl text exceeds the bundle capacity")
+                throw;
             rejected = true;
         }
         if (!rejected)

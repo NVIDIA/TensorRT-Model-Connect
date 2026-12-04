@@ -158,10 +158,13 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
-    capacity = request.max_sequence_length or 256
+    pad_id = config["pad_token_id"]
+    if type(pad_id) is not int or not 0 <= pad_id < config["vocab_size"]:
+        raise ValueError("xlm_roberta_xl padding token must belong to the checkpoint vocabulary")
+    capacity = 256 if request.max_sequence_length is None else request.max_sequence_length
     if capacity < 2:
         raise ValueError("xlm_roberta_xl sequence capacity must fit BOS and EOS")
-    if capacity > config["max_position_embeddings"] - config["pad_token_id"] - 1:
+    if capacity > config["max_position_embeddings"] - pad_id - 1:
         raise ValueError("xlm_roberta_xl sequence capacity exceeds checkpoint positions")
     tokenizer = json.loads((root / "tokenizer.json").read_text())
     model = tokenizer.get("model", {})
@@ -182,6 +185,11 @@ def build(request, writer):
         or steps[1] != {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}
     ):
         raise ValueError("xlm_roberta_xl requires its upstream normalizer and Metaspace profile")
+    for token in tokenizer.get("added_tokens", []):
+        if token.get("single_word", False):
+            raise ValueError("xlm_roberta_xl does not support single-word added tokens")
+        if type(token.get("id")) is not int or not 0 <= token["id"] < config["vocab_size"]:
+            raise ValueError("xlm_roberta_xl added token ID is outside the checkpoint vocabulary")
     weights = load_weights(root, config)
     writer.set_header(family="xlm_roberta_xl", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose))
