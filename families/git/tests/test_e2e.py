@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/git-base.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select GIT E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -67,7 +67,7 @@ def _images():
     return np.asarray(sign), np.asarray(tree)
 
 
-def _check_tokenizer(model_dir, runtime, tmp_path):
+def _check_tokenizer(model_dir, native_build, tmp_path):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
@@ -77,7 +77,7 @@ def _check_tokenizer(model_dir, runtime, tmp_path):
             tokenizer.convert_tokens_to_ids("tree"), tokenizer.sep_token_id]]
     requests = tmp_path / "tokenizer.json"
     requests.write_text(json.dumps({"texts": texts, "ids": ids}, ensure_ascii=False))
-    command = [str(runtime / "git_tokenizer"), str(model_dir / "tokenizer.json"), str(requests)]
+    command = [str(native_build / "git_tokenizer"), str(model_dir / "tokenizer.json"), str(requests)]
     output = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
     assert json.loads(output.stdout) == {"encoded": [tokenizer.encode(text) for text in texts],
         "decoded": [tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False) for tokens in ids]}
@@ -109,7 +109,8 @@ def _reference(model_dir, requests, limit):
     return expected
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
     from families.git.tests.math_check import check_math
 
@@ -118,7 +119,12 @@ def test_official_checkpoint_e2e(case, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "git"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    _check_tokenizer(model_dir, runtime, tmp_path)
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "git_e2e", "git_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
     inputs = [(first, ""), (second, ""), (first, case["prefix"]), (first, "")]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
@@ -137,7 +143,7 @@ def test_official_checkpoint_e2e(case, tmp_path):
         "pixels": (image.astype(np.float32) / 255).reshape(-1).tolist(), "max_new_tokens": case["max_new_tokens"]}
         for image, prompt in inputs]))
     with evidence_stage("native"):
-        command = [str(runtime / "git_e2e"), str(bundle), str(runtime), str(requests), str(tmp_path)]
+        command = [str(native_build / "git_e2e"), str(bundle), str(runtime), str(requests), str(tmp_path)]
         output = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
         record_evidence("commands", {"argv": command})
         actual = json.loads(output.stdout.strip().splitlines()[-1])
