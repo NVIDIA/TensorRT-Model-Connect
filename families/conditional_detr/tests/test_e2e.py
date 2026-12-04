@@ -16,6 +16,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 from .reference import reference_detections
+from .selection import selection
 
 FAMILY = "conditional_detr"
 TASKS = frozenset({"image_to_boxes"})
@@ -25,27 +26,10 @@ MANIFEST = json.loads((TEST_ROOT / "manifests/fashion-object-detection.json").re
 CASE_NAME = CASE["name"]
 
 
-def _values(options):
-    return {value.strip() for item in options or [] for value in item.split(",") if value.strip()}
-
-
-def _selection(config):
-    models = _values(config.getoption("--e2e-model", default=[]))
-    models_file = config.getoption("--e2e-models-file", default=None)
-    if models_file:
-        models.update(
-            name
-            for line in Path(models_file).read_text(encoding="utf-8").splitlines()
-            if (name := line.strip()) and not name.startswith("#")
-        )
-    cases = _values(config.getoption("--e2e-testcase", default=[]))
-    return models, cases
-
-
 def pytest_generate_tests(metafunc):
     if "case_name" not in metafunc.fixturenames:
         return
-    models, cases = _selection(metafunc.config)
+    models, cases = selection(metafunc.config)
     own_names = {FAMILY, MANIFEST["name"], CASE_NAME}
     selected = (not models or bool(own_names & models)) and (not cases or CASE_NAME in cases)
     if not selected and own_names & models:
@@ -66,16 +50,22 @@ def test_other_model_selection_excludes_this_family():
     assert parameters == {"case_name": []}
 
 
-def test_testcase_selection_matches_a_collected_case(request):
-    models, cases = _selection(request.config)
-    if cases and not models:
-        names = {
-            item.callspec.params["case_name"]
-            for item in request.session.items
-            if (getattr(item, "originalname", None) or "").endswith("e2e")
-            and "case_name" in getattr(getattr(item, "callspec", None), "params", {})
-        }
-        assert cases <= names, f"Unknown E2E testcase selection: {sorted(cases - names)}"
+def test_collection_prefers_case_names_and_accepts_sibling_ids(tmp_path):
+    from .conftest import pytest_collection_modifyitems
+
+    model_file = tmp_path / "models.txt"
+    model_file.write_text("# No model filters\n", encoding="utf-8")
+    options = {"--e2e-models-file": str(model_file), "--e2e-testcase": ["requested"]}
+    config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+    item = SimpleNamespace(
+        originalname="test_other_e2e",
+        callspec=SimpleNamespace(id="requested", params={"case_name": "actual"}),
+    )
+    with pytest.raises(pytest.UsageError, match="requested"):
+        pytest_collection_modifyitems(config, [item])
+
+    item.callspec.params = {"manifest": {}}
+    pytest_collection_modifyitems(config, [item])
 
 
 def _required_path(name):

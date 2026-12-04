@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace trtmc::conditional_detr {
@@ -23,9 +24,14 @@ void validate_preprocess_config(const PreprocessConfig& config) {
     if (config.input_image_h <= 0 || config.input_image_w <= 0) {
         throw std::invalid_argument("Conditional DETR input dimensions must be positive");
     }
-    if (config.shortest_edge <= 0 || config.longest_edge <= 0) {
-        throw std::invalid_argument("Conditional DETR resize edges must be positive");
-    }
+    if (config.shortest_edge <= 0 || config.longest_edge < config.shortest_edge ||
+        config.longest_edge > 1333 || config.input_image_h > config.longest_edge ||
+        config.input_image_w > config.longest_edge)
+        throw std::invalid_argument("Invalid Conditional DETR resize or profile limits");
+    // The rounded capped resize can preserve a one-pixel short side.
+    if (std::min(config.input_image_h, config.input_image_w) < config.shortest_edge &&
+        3 * std::max(config.input_image_h, config.input_image_w) <= 2 * config.longest_edge)
+        throw std::invalid_argument("Conditional DETR image profile cannot fit a resized image");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3) {
         throw std::invalid_argument("Conditional DETR image mean/std must contain three channels");
     }
@@ -113,10 +119,13 @@ std::vector<float> preprocess_image(const float* image_pixels, int32_t image_hei
     const auto resize_shape = compute_resize_shape(image_height, image_width, config);
     const int32_t resized_h = resize_shape.height;
     const int32_t resized_w = resize_shape.width;
-    if (resized_h <= 0 || resized_w <= 0 || resized_h > config.input_image_h ||
-        resized_w > config.input_image_w) {
+    if (resized_h <= 0 || resized_w <= 0)
+        throw std::invalid_argument("Conditional DETR resize produced an empty image");
+    if (resized_h > config.input_image_h || resized_w > config.input_image_w) {
         throw std::invalid_argument(
-            "Conditional DETR input resize dimensions exceed the engine input dimensions");
+            "Conditional DETR resized image " + std::to_string(resized_h) + "x" +
+            std::to_string(resized_w) + " exceeds the engine input limit " +
+            std::to_string(config.input_image_h) + "x" + std::to_string(config.input_image_w));
     }
     const auto width = static_cast<std::size_t>(image_width);
     const auto height = static_cast<std::size_t>(image_height);

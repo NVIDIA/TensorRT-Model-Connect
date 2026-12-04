@@ -9,6 +9,8 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -53,6 +55,35 @@ void check_invalid_inputs() {
                       "overflowing FP32 normalization was accepted");
 }
 
+void check_resize_limits() {
+    using namespace trtmc::conditional_detr;
+    PreprocessConfig config;
+    config.input_image_h = 640;
+    config.input_image_w = 1332;
+    const auto fit = compute_resize_shape(400, 1332, config);
+    if (fit.height != 400 || fit.width != 1332)
+        throw std::runtime_error("capped resize must preserve the fitting original image");
+
+    config.input_image_w = 640;
+    require_rejection([&] { validate_preprocess_config(config); },
+                      "impossible profile was accepted");
+
+    config.input_image_h = 1333;
+    config.input_image_w = 1333;
+    const auto oversized = compute_resize_shape(600, 1334, config);
+    if (oversized.height != 600 || oversized.width != 1334)
+        throw std::runtime_error("capped resize changed the reference dimensions");
+    const std::vector<float> pixels(600U * 1334 * 3);
+    try {
+        preprocess_image(pixels.data(), 600, 1334, config);
+        throw std::runtime_error("oversized resize was accepted");
+    } catch (const std::invalid_argument& error) {
+        if (std::string(error.what()).find("600x1334 exceeds the engine input limit 1333x1333") ==
+            std::string::npos)
+            throw;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -72,4 +103,5 @@ int main() {
         throw std::runtime_error("the processor retains at most 100 query/class pairs");
 
     check_invalid_inputs();
+    check_resize_limits();
 }

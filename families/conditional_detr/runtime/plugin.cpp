@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/conditional_detr/runtime/normalization_json.h"
 #include "families/conditional_detr/runtime/pipeline.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
@@ -56,14 +57,8 @@ PreprocessConfig parse_config(const nlohmann::json& json) {
     config.input_image_w = positive_dimension(json, "input_image_w");
     config.shortest_edge = positive_dimension(json, "shortest_edge");
     config.longest_edge = positive_dimension(json, "longest_edge");
-    config.image_mean = json.at("image_mean").get<std::vector<float>>();
-    config.image_std = json.at("image_std").get<std::vector<float>>();
-    if (config.longest_edge < config.shortest_edge || config.longest_edge > 1333 ||
-        config.input_image_h > config.longest_edge || config.input_image_w > config.longest_edge ||
-        (std::min(config.input_image_h, config.input_image_w) < config.shortest_edge &&
-         std::max(config.input_image_h, config.input_image_w) < config.longest_edge) ||
-        config.image_mean.size() != 3 || config.image_std.size() != 3)
-        throw std::runtime_error("Invalid Conditional DETR runtime image configuration");
+    config.image_mean = normalization_channels(json.at("image_mean"));
+    config.image_std = normalization_channels(json.at("image_std"));
     validate_preprocess_config(config);
     return config;
 }

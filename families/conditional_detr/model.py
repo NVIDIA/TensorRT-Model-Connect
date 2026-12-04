@@ -8,6 +8,21 @@ from pathlib import Path
 from .checkpoint import read_config
 
 
+def _image_profile(config, image_height, image_width):
+    longest = config.preprocessing["longest_edge"]
+    height = longest if image_height is None else image_height
+    width = longest if image_width is None else image_width
+    if not 0 < height <= longest or not 0 < width <= longest:
+        raise ValueError(
+            "Conditional DETR image profile limits must be within the processor's longest edge"
+        )
+    shortest = config.preprocessing["shortest_edge"]
+    # A one-pixel short side remains unchanged when rounding longest / long_side gives 1.
+    if min(height, width) < shortest and 3 * max(height, width) <= 2 * longest:
+        raise ValueError("Conditional DETR image profile cannot fit a resized image")
+    return height, width
+
+
 def build(request, writer):
     if request.task != "image_to_boxes" or request.backend != "trt":
         raise ValueError("Conditional DETR requires task=image_to_boxes and backend=trt")
@@ -29,17 +44,8 @@ def build(request, writer):
 
     model_dir = Path(request.model_dir)
     config = read_config(model_dir)
-    longest = config.preprocessing["longest_edge"]
-    height = longest if request.image_height is None else request.image_height
-    width = longest if request.image_width is None else request.image_width
-    if not 0 < height <= longest or not 0 < width <= longest:
-        raise ValueError(
-            "Conditional DETR image profile limits must be within the processor's longest edge"
-        )
+    height, width = _image_profile(config, request.image_height, request.image_width)
     shortest = config.preprocessing["shortest_edge"]
-    # The profile must fit the normal short-edge resize or a long-edge-capped image.
-    if min(height, width) < shortest and max(height, width) < longest:
-        raise ValueError("Conditional DETR image profile cannot fit a resized image")
 
     import tensorrt as trt
     from .weights import load_weights

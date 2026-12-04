@@ -190,3 +190,11 @@ def test_explicit_null_is_not_a_processor_default(tmp_path, name):
     path.write_text(json.dumps(processor), encoding="utf-8")
     with pytest.raises(ValueError):
         read_config(tmp_path)
+
+
+@pytest.mark.parametrize("width", [889, 1332])
+def test_profile_accepts_an_unchanged_capped_image(tmp_path, width):
+    from families.conditional_detr.model import _image_profile
+
+    _write_config(tmp_path)
+    assert _image_profile(read_config(tmp_path), 640, width) == (640, width)

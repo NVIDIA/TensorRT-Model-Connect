@@ -58,6 +58,14 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME conditional_detr_decode COMMAND test_conditional_detr_decode)
   set_tests_properties(conditional_detr_decode PROPERTIES LABELS "cpu")
 
+  add_executable(test_conditional_detr_normalization_json ../tests/cpp/test_normalization_json.cpp)
+  target_include_directories(test_conditional_detr_normalization_json PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_conditional_detr_normalization_json PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_conditional_detr_normalization_json PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME conditional_detr_normalization_json COMMAND test_conditional_detr_normalization_json)
+  set_tests_properties(conditional_detr_normalization_json PROPERTIES LABELS "cpu")
+  add_dependencies(test_conditional_detr_decode test_conditional_detr_normalization_json)
+
   foreach(_language IN ITEMS c cpp)
     add_executable(test_conditional_detr_sdk_${_language}
       ../tests/sdk_consumer.${_language}
