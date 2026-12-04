@@ -587,8 +587,12 @@ class ITextGeneration : public virtual ITask {
     static constexpr const char* kTask = "text_generation";
     const char* task() const noexcept override { return kTask; }
     virtual std::int32_t default_max_new_tokens() const = 0;
-    virtual TextResult generate(const std::string& prompt,
-                                const TextGenerationConfig& config = {}) = 0;
+    TextResult generate(const std::string& prompt) {
+        TextGenerationConfig config;
+        config.max_new_tokens = default_max_new_tokens();
+        return generate(prompt, config);
+    }
+    virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
 };
 
 struct StructuredDecisionRequest {
