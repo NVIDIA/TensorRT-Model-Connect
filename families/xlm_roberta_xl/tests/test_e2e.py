@@ -53,21 +53,28 @@ def _checkpoint():
 
 def _reference(model_dir, texts, capacity):
     import torch
-    from transformers import AutoTokenizer, XLMRobertaXLModel
+    from tokenizers import Tokenizer
+    from transformers import XLMRobertaXLModel
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+    # The bundle carries this serialized checkpoint tokenizer. The Transformers
+    # convenience class constructs a different whitespace pre-tokenizer.
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
     model = XLMRobertaXLModel.from_pretrained(
         model_dir, dtype=torch.float32, trust_remote_code=False, attn_implementation="eager",
         add_pooling_layer=False,
     ).cuda().eval()
     results = []
     for text in texts:
-        inputs = tokenizer(text, return_tensors="pt", padding="max_length", max_length=capacity).to("cuda")
+        ids = tokenizer.encode(text).ids
+        assert len(ids) <= capacity
+        padding = capacity - len(ids)
+        token_ids = torch.tensor([ids + [model.config.pad_token_id] * padding], device="cuda")
+        attention_mask = torch.tensor([[1] * len(ids) + [0] * padding], device="cuda")
         with torch.inference_mode():
-            output = model(**inputs).last_hidden_state[0, 0].float().cpu().tolist()
-        results.append({"source_ids": tokenizer.encode(text), "data": output, "dim": model.config.hidden_size})
+            output = model(input_ids=token_ids, attention_mask=attention_mask).last_hidden_state[0, 0]
+        results.append({"source_ids": ids, "data": output.float().cpu().tolist(), "dim": model.config.hidden_size})
     return results
 
 
