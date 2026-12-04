@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/cosmos2_5/reference/adapter.py
+  requirements: families/cosmos2_5/requirements.txt
+  options:
+    num_frames: 93
+    controlnet_revision: 8af466a4bbd893916cb24c7b232f2d83034fb6f4
+
+request:
+  height: 704
+  width: 960
+  num_frames: 93
