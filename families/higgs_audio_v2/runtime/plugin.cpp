@@ -30,6 +30,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto codec = section("codec.plan");
     auto codec_module = context.backend.create_module(codec.data(), codec.size(), {});
     const auto model = section("tokenizer.json");
-    return new trtmc::higgs_audio_v2::Pipeline(std::move(decoder_module), std::move(codec_module),
-        trtmc::higgs_audio_v2::Tokenizer(nlohmann::json::parse(model.begin(),model.end())));
+    return new trtmc::higgs_audio_v2::Pipeline(
+        std::move(decoder_module), std::move(codec_module),
+        trtmc::higgs_audio_v2::Tokenizer(nlohmann::json::parse(model.begin(), model.end())));
 }

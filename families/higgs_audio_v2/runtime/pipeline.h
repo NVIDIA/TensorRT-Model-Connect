@@ -3,19 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "families/higgs_audio_v2/runtime/tokenizer.h"
 #include "trtmc/internal/audio.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
+#include "trtmc/task.h"
 
 #include <mutex>
-#include "trtmc/task.h"
-#include "families/higgs_audio_v2/runtime/tokenizer.h"
 namespace trtmc::higgs_audio_v2 {
 struct Codes {
     std::vector<std::int32_t> values;
     std::int32_t frames{0};
 };
-class Pipeline final : public IAudioGeneration, public internal::IModel, public internal::ITextToAudio {
+class Pipeline final : public IAudioGeneration,
+                       public internal::IModel,
+                       public internal::ITextToAudio {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITrtModule> codec, Tokenizer);
     AudioResult generate_audio(const std::string&, const AudioGenerationConfig& = {}) override;
