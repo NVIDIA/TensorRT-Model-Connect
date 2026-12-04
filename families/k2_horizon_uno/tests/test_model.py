@@ -271,7 +271,7 @@ def test_build_resolves_separate_base_and_adapter_and_writes_exact_sections(
         ("tensor_parallel_size", 2),
         ("context_parallel_size", 2),
         ("backend", "trt_rtx"),
-        ("quantization", "fp8"),
+        ("quantization", "nvfp4"),
         ("fp32_layers", (0,)),
     ],
 )

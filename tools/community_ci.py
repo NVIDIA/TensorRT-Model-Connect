@@ -82,7 +82,7 @@ class CommunityCI:
         )
         return summary
 
-    def unit(self) -> None:
+    def unit(self, stage: str = "premerge-unit") -> None:
         image = self._ensure_cpu_image()
         runner_temp = Path(self.env.get("RUNNER_TEMP", tempfile.gettempdir())).resolve()
         runner_temp.mkdir(parents=True, exist_ok=True)
@@ -103,9 +103,9 @@ class CommunityCI:
             }
             try:
                 CiContainer(container_env).start()
-                return_code = ContainerStageRunner("premerge-unit", container_env).run()
+                return_code = ContainerStageRunner(stage, container_env).run()
                 if return_code:
-                    raise CiError(f"Community CPU unit stage failed with exit code {return_code}")
+                    raise CiError(f"Community CPU {stage} stage failed with exit code {return_code}")
             finally:
                 self.commands.run(
                     ["docker", "rm", "-f", container_name],
@@ -153,6 +153,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--base")
 
     commands.add_parser("unit", help="Run the complete source-only unit suite")
+    commands.add_parser("unit-python", help="Run the source-only Python unit suite")
+    commands.add_parser("unit-cpp", help="Run the source-only C++ unit suite")
     return parser
 
 
@@ -165,7 +167,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif arguments.command == "impact":
             runner.impact(arguments.base)
         elif arguments.command == "unit":
-            runner.unit()
+            runner.unit("premerge-unit")
+        elif arguments.command == "unit-python":
+            runner.unit("premerge-unit-python")
+        elif arguments.command == "unit-cpp":
+            runner.unit("premerge-unit-cpp")
     except CiError as error:
         print(f"ERROR: {error}")
         return 1

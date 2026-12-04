@@ -30,11 +30,27 @@ def _validate_tokenizer(tokenizer):
         )
 
 
-def build_engine(weights, cfg, length, verbose=False):
+_PRECISIONS = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
+
+def build_engine(weights, cfg, length, precision="bf16", verbose=False):
+    """Serialize the fixed-length encoder plan.
+
+    Linears, rotary embedding, attention and the residual stream run in the
+    working precision (bf16 by default, as stored in the checkpoint). bf16 uses
+    the fused attention layer with a boolean key mask. RMSNorm
+    statistics, SiLU, the final norm, mean pooling and the L2 normalization stay
+    in float32, and the embedding output is float32. fp16 is not offered: its
+    accuracy changed between builds of the same graph.
+    """
     from transformers import Ministral3Config
     from transformers.models.ministral3.modeling_ministral3 import Ministral3RotaryEmbedding
+    import ml_dtypes
     import torch
 
+    if precision not in _PRECISIONS:
+        raise ValueError(f"Nemotron embedding builds fp32 or bf16 engines, got {precision!r}")
+    work = _PRECISIONS[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -45,10 +61,21 @@ def build_engine(weights, cfg, length, verbose=False):
     heads = cfg["num_attention_heads"]
     kv_heads = cfg["num_key_value_heads"]
     dim = cfg["head_dim"]
+    keep = []
 
-    def const(value, shape=None):
-        value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(tuple(value.shape) if shape is None else shape, value).get_output(0)
+    def const(value, shape=None, dtype=None):
+        dtype = work if dtype is None else dtype
+        if dtype == trt.bfloat16:
+            array = np.ascontiguousarray(np.asarray(value, np.float32).astype(ml_dtypes.bfloat16))
+            data = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+        else:
+            array = np.ascontiguousarray(value, dtype=np.float32)
+            data = trt.Weights(array)
+        keep.append(array)
+        return net.add_constant(tuple(array.shape) if shape is None else shape, data).get_output(0)
+
+    def cast(x, dtype):
+        return x if x.dtype == dtype else net.add_cast(x, dtype).get_output(0)
 
     def op(left, right, kind):
         return net.add_elementwise(left, right, kind).get_output(0)
@@ -59,27 +86,29 @@ def build_engine(weights, cfg, length, verbose=False):
     def mul(left, right):
         return op(left, right, trt.ElementWiseOperation.PROD)
 
-    def linear(x, key):
-        value = weights[key + ".weight"]
+    def linear(x, keys):
+        value = np.concatenate([weights[key + ".weight"] for key in keys], axis=0)
         return net.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, const(value), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
 
-    def norm(x, key):
-        square = mul(x, x)
-        mean = net.add_reduce(square, trt.ReduceOperation.AVG, 2, True).get_output(0)
-        rsqrt = net.add_unary(
-            add(mean, const(np.array([[cfg["rms_norm_eps"]]]))), trt.UnaryOperation.SQRT
-        ).get_output(0)
-        return mul(
-            op(x, rsqrt, trt.ElementWiseOperation.DIV), const(weights[key + ".weight"], (1, width))
-        )
+    def columns(x, start, size):
+        return net.add_slice(x, (0, start), (length, size), (1, 1)).get_output(0)
+
+    def norm(x, key, dtype):
+        x = cast(x, trt.float32)
+        mean = net.add_reduce(mul(x, x), trt.ReduceOperation.AVG, 2, True).get_output(0)
+        epsilon = const(np.array([[cfg["rms_norm_eps"]]]), dtype=trt.float32)
+        rsqrt = net.add_unary(add(mean, epsilon), trt.UnaryOperation.SQRT).get_output(0)
+        normalized = cast(op(x, rsqrt, trt.ElementWiseOperation.DIV), dtype)
+        return mul(normalized, const(weights[key + ".weight"], (1, width), dtype))
 
     rotary = Ministral3RotaryEmbedding(Ministral3Config(**cfg))
     with torch.no_grad():
         cosine, sine = rotary(torch.empty(1, length, width), torch.arange(length).reshape(1, -1))
     cosine = const(cosine.numpy(), (1, 1, length, dim))
     sine = const(sine.numpy(), (1, 1, length, dim))
+    scale = const(np.array([1 / np.sqrt(dim)]), (1, 1, 1, 1))
 
     def split(x, nheads):
         layer = net.add_shuffle(x)
@@ -105,50 +134,80 @@ def build_engine(weights, cfg, length, verbose=False):
         const(weights["language_model.embed_tokens.weight"]), ids, 0
     ).get_output(0)
     valid_float = net.add_cast(valid, trt.float32).get_output(0)
-    mask = mul(
-        op(const(np.ones(1)), valid_float, trt.ElementWiseOperation.SUB), const(np.array([-1e9]))
-    )
-    reshape = net.add_shuffle(mask)
-    reshape.reshape_dims = (1, 1, 1, 1, length)
+    # Padded keys are excluded from every query row; padded rows are excluded from pooling.
+    if work == trt.float32:
+        # The fp32 engine keeps the explicit grouped attention: it is faster than
+        # the fused attention layer in fp32 and builds on TensorRT 11.1.
+        mask = mul(
+            op(const(np.ones(1)), valid_float, trt.ElementWiseOperation.SUB),
+            const(np.array([-1e9])),
+        )
+        reshape = net.add_shuffle(mask)
+        reshape.reshape_dims = (1, 1, 1, 1, length)
+    else:
+        reshape = net.add_shuffle(net.add_cast(valid, trt.bool).get_output(0))
+        reshape.reshape_dims = (1, 1, 1, length)
     mask = reshape.get_output(0)
+    q_width = heads * dim
 
     def grouped(x, groups):
         layer = net.add_shuffle(x)
         layer.reshape_dims = (1, kv_heads, groups, length, dim)
         return layer.get_output(0)
 
+    def attend(query, key, value):
+        """Bidirectional attention over the valid keys, returned as ``[length, q_width]`` rows."""
+        if work == trt.float32:
+            query = grouped(query, heads // kv_heads)
+            scores = net.add_matrix_multiply(
+                query, trt.MatrixOperation.NONE, grouped(key, 1), trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+            scores = add(mul(scores, const(np.array([1 / np.sqrt(dim)]), (1, 1, 1, 1, 1))), mask)
+            probability = net.add_softmax(scores)
+            probability.axes = 1 << 4
+            attended = net.add_matrix_multiply(
+                probability.get_output(0),
+                trt.MatrixOperation.NONE,
+                grouped(value, 1),
+                trt.MatrixOperation.NONE,
+            ).get_output(0)
+            transpose = (0, 3, 1, 2, 4)
+        else:
+            layer = net.add_attention(
+                mul(query, scale), key, value, trt.AttentionNormalizationOp.SOFTMAX, False
+            )
+            layer.decomposable = True
+            layer.mask = mask
+            attended = layer.get_output(0)
+            transpose = (0, 2, 1, 3)
+        reshape = net.add_shuffle(attended)
+        reshape.first_transpose = transpose
+        reshape.reshape_dims = (length, q_width)
+        return reshape.get_output(0)
+
+    kv_width = kv_heads * dim
+    inner = cfg["intermediate_size"]
+
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"language_model.layers.{index}"
-        normalized = norm(hidden, prefix + ".input_layernorm")
-        query = rope(split(linear(normalized, prefix + ".self_attn.q_proj"), heads), heads)
-        key = rope(split(linear(normalized, prefix + ".self_attn.k_proj"), kv_heads), kv_heads)
-        value = split(linear(normalized, prefix + ".self_attn.v_proj"), kv_heads)
-        query = grouped(query, heads // kv_heads)
-        key = grouped(key, 1)
-        value = grouped(value, 1)
-        scores = net.add_matrix_multiply(
-            query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
-        scores = add(mul(scores, const(np.array([1 / np.sqrt(dim)]), (1, 1, 1, 1, 1))), mask)
-        probability = net.add_softmax(scores)
-        probability.axes = 16
-        attended = net.add_matrix_multiply(
-            probability.get_output(0), trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
-        ).get_output(0)
-        reshape = net.add_shuffle(attended)
-        reshape.first_transpose = (0, 3, 1, 2, 4)
-        reshape.reshape_dims = (length, heads * dim)
-        hidden = add(hidden, linear(reshape.get_output(0), prefix + ".self_attn.o_proj"))
-        normalized = norm(hidden, prefix + ".post_attention_layernorm")
-        gate = linear(normalized, prefix + ".mlp.gate_proj")
-        gate = mul(gate, net.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0))
+        normalized = norm(hidden, prefix + ".input_layernorm", work)
+        qkv = linear(normalized, [f"{prefix}.self_attn.{name}_proj" for name in "qkv"])
+        query = rope(split(columns(qkv, 0, q_width), heads), heads)
+        key = rope(split(columns(qkv, q_width, kv_width), kv_heads), kv_heads)
+        value = split(columns(qkv, q_width + kv_width, kv_width), kv_heads)
+        context = attend(query, key, value)
+        hidden = add(hidden, linear(context, [prefix + ".self_attn.o_proj"]))
+        normalized = norm(hidden, prefix + ".post_attention_layernorm", work)
+        gate_up = linear(normalized, [prefix + ".mlp.gate_proj", prefix + ".mlp.up_proj"])
+        gate = cast(columns(gate_up, 0, inner), trt.float32)
+        gate = cast(
+            mul(gate, net.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)), work
+        )
         hidden = add(
             hidden,
-            linear(
-                mul(gate, linear(normalized, prefix + ".mlp.up_proj")), prefix + ".mlp.down_proj"
-            ),
+            linear(mul(gate, columns(gate_up, inner, inner)), [prefix + ".mlp.down_proj"]),
         )
-    hidden = norm(hidden, "language_model.norm")
+    hidden = norm(hidden, "language_model.norm", trt.float32)
     reshape = net.add_shuffle(valid_float)
     reshape.reshape_dims = (length, 1)
     total = net.add_reduce(
@@ -175,7 +234,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("nemotron_embed does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in _PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -187,7 +246,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Nemotron text embedding supports a single fp32 sequence")
+        raise NotImplementedError("Nemotron text embedding supports a single fp32 or bf16 sequence")
     directory = Path(request.model_dir)
     raw = json.loads((directory / "config.json").read_text())
     cfg = raw["text_config"]
@@ -220,7 +279,9 @@ def build(request, writer):
     tokenizer = AutoTokenizer.from_pretrained(directory)
     prompts = json.loads((directory / "config_sentence_transformers.json").read_text())["prompts"]
     writer.set_header(family="nemotron_embed", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, length, request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, length, request.precision, request.verbose)
+    )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
@@ -229,6 +290,7 @@ def build(request, writer):
             hidden_size=cfg["hidden_size"],
             pad_token_id=cfg["pad_token_id"],
             vocab_size=cfg["vocab_size"],
+            precision=request.precision,
             prompts=prompts,
         ),
     )

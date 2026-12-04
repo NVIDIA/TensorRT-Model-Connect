@@ -1,14 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MusicGen's FP32 mathematical graph primitives; TensorRT owns lowering."""
+"""MusicGen's mathematical graph primitives; TensorRT owns lowering.
+
+Tensors are FP32 unless a caller passes a 16-bit ``dtype`` to ``linear`` and
+``attention``; the network is strongly typed, so every cast is explicit.
+"""
 
 import numpy as np
 import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, verbose=False):
+    def __init__(self, verbose=False, tf32=False):
+        # tf32 lets the FP32 matmuls of this network use TF32 tensor cores.
+        self.tf32 = tf32
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -31,17 +37,33 @@ class Graph:
     def op(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.net.add_elementwise(x, y, operation).get_output(0)
 
-    def scalar(self, x, value):
-        return self.const(np.full((1,) * len(x.shape), value))
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
 
-    def linear(self, x, weight, bias=None):
+    def typed_const(self, data, dtype):
+        """A constant of ``dtype``; bfloat16 is cast in the network, which TensorRT folds."""
+        if dtype == trt.float16:
+            return self.const(np.asarray(data, dtype=np.float32), np.float16)
+        return self.cast(self.const(data), dtype)
+
+    def scalar(self, x, value):
+        return self.typed_const(np.full((1,) * len(x.shape), value), x.dtype)
+
+    def linear(self, x, weight, bias=None, dtype=trt.float32):
+        """``x @ weight.T`` with input, weight and result in ``dtype``."""
         w = np.asarray(weight)
-        w = self.const(w.T.reshape((1,) * (len(x.shape) - 2) + w.T.shape))
+        x = self.cast(x, dtype)
+        w = self.typed_const(w.T.reshape((1,) * (len(x.shape) - 2) + w.T.shape), dtype)
         y = self.net.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.NONE
         ).get_output(0)
         if bias is not None:
-            y = self.op(y, self.const(np.asarray(bias).reshape((1,) * (len(x.shape) - 1) + (-1,))))
+            y = self.op(
+                y,
+                self.typed_const(
+                    np.asarray(bias).reshape((1,) * (len(x.shape) - 1) + (-1,)), dtype
+                ),
+            )
         return y
 
     def norm(self, x, weight, bias=None, epsilon=1e-6):
@@ -59,6 +81,8 @@ class Graph:
         return x if bias is None else self.op(x, self.const(np.asarray(bias).reshape(shape)))
 
     def attention(self, q, k, v, heads, mask, scale):
+        """Scores, softmax and the value matmul run in the dtype of ``q``, ``k`` and ``v``."""
+        mask = self.cast(mask, q.dtype)
         batch, length, width = q.shape
         source = k.shape[1]
         depth = width // heads
@@ -85,7 +109,10 @@ class Graph:
         self.net.mark_output(output)
         config = self.builder.create_builder_config()
         config.builder_optimization_level = 1
-        config.clear_flag(trt.BuilderFlag.TF32)
+        if self.tf32:
+            config.set_flag(trt.BuilderFlag.TF32)
+        else:
+            config.clear_flag(trt.BuilderFlag.TF32)
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
         plan = self.builder.build_serialized_network(self.net, config)
         if plan is None:

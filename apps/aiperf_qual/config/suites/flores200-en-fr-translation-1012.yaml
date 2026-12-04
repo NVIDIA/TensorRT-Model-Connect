@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# FLORES-200 devtest en->fr (all 1,012 sentences) for the semantic text_translation Task
+# (operation ``translate``): ``source_text`` with ISO-639-3 language codes (eng -> fra).
+suite: flores200-en-fr-translation-1012
+version: 1
+source:
+  kind: json_manifest
+  path: FLORES200_en_fr/flores200_en_fr_task_eval.json
+  sha256: a797a331fa208a48f6a168c3172e741795c92f70655726f20d8065665bd00534
+  records: requests
+  label_field: answer
+  extract: {field: prompt, pattern: 'translation of the sentence: (.*)</s>\n<s>Assistant'}
+selection: {method: first, count: 1012}
+fields: {source_text: prompt}
+request:
+  source_language: eng
+  target_language: fra
+  max_new_tokens: 64

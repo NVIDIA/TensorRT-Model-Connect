@@ -57,3 +57,17 @@ embedding, l2-normalized (`pooling = "class_token"`, `normalization = "l2"`,
 `tests/official_reference.py` exports the upstream checkpoint to the builder
 contract, `uni3d.onnx` plus `config.json`. The export fixes the precision, and
 the build refuses a request whose precision differs from it.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The manifest already builds fp16 (the mini-PointNet and
+the ViT). An FP8 recipe would cover the 12 EVA02-B blocks on 513 tokens (512
+groups and the class token): about 85M parameters, about 170 MB in fp16, which
+read in about 0.02 ms at about 8 TB/s, so at batch 1 the call is not bound by
+weight reads. Farthest point sampling (a sequential loop over the 512 centers,
+up to 10,000 points) and kNN grouping run in fp32 and are not GEMMs, so FP8
+does not change them. The precision is fixed at export (see Model directory),
+so FP8 would also need quantize and dequantize nodes in the export. The
+closest measured precedent is `vit` (ViT-B, 197 tokens): FP8 was 1.05x (B200)
+and 1.26x (B300) faster than fp16 at batch 1, and NVFP4 was not tried there.
