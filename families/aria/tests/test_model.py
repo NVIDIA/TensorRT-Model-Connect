@@ -379,6 +379,25 @@ def test_config_rejects_malformed_json_and_unsupported_options(tmp_path: Path):
         ModelConfig.from_dir(model_dir)
     proc_path.write_text(saved_proc, encoding="utf-8")
 
+    # Accept num_key_value_heads=None (defaults to num_attention_heads) and image_token_id alias.
+    ok_alias = json.loads(json.dumps(base_cfg))
+    ok_alias["text_config"]["num_key_value_heads"] = None
+    del ok_alias["image_token_index"]
+    ok_alias["image_token_id"] = 3
+    cfg_path.write_text(json.dumps(ok_alias), encoding="utf-8")
+    alias_cfg = ModelConfig.from_dir(model_dir)
+    assert alias_cfg.text.num_key_value_heads == alias_cfg.text.num_attention_heads
+    assert alias_cfg.image_token_index == 3
+
+    # Reject moe_topk exceeding TensorRT add_topk limit (3840).
+    bad = json.loads(json.dumps(base_cfg))
+    bad["text_config"]["moe_num_experts"] = 4096
+    bad["text_config"]["moe_topk"] = 3841
+    bad["text_config"]["num_experts_per_tok"] = 3841
+    cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="3840"):
+        ModelConfig.from_dir(model_dir)
+
     # Reject conflicting legacy attention_heads when num_attention_heads is omitted (default 16).
     bad = json.loads(json.dumps(base_cfg))
     del bad["vision_config"]["num_attention_heads"]
@@ -424,10 +443,12 @@ def test_tokenizer_contract_rejects_bad_schemas(tmp_path: Path):
     with pytest.raises(ValueError, match="duplicate merge"):
         check_tokenizer_contract(model_dir, 300, 3)
 
+    # Replace <0x00> with a filler token at the same ID so the byte-fallback check (not contiguous ID) triggers.
     bad = json.loads(json.dumps(base))
-    del bad["model"]["vocab"]["<0x00>"]
+    byte0_id = bad["model"]["vocab"].pop("<0x00>")
+    bad["model"]["vocab"]["<not_byte_0>"] = byte0_id
     tok_path.write_text(json.dumps(bad), encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="missing non-special byte token <0x00>"):
         check_tokenizer_contract(model_dir, 300, 3)
 
     # Missing pre_tokenizer key must be rejected (C++ runtime requires the key explicitly).
@@ -582,6 +603,14 @@ def test_rope_tables_detects_non_finite_angles():
     cos, sin = rope_tables(16, _Cfg())
     assert cos.shape == (16, 8) and sin.shape == (16, 8)
     assert np.all(np.isfinite(cos)) and np.all(np.isfinite(sin))
+
+    class _OverflowCfg:
+        head_dim = 64
+        rope_theta = 1e-38
+
+    with np.errstate(over="ignore"):
+        with pytest.raises(ValueError, match="angles overflow float32"):
+            rope_tables(64, _OverflowCfg())
 
 
 class _FakeTensor:
@@ -772,6 +801,12 @@ def test_vision_and_decoder_enforce_fp32_precision_boundaries(tmp_path: Path, mo
         build_decoder_network(dnet, dec_w, cfg.text, capacity=32, work=fake_trt.bfloat16)
         assert dnet.outputs["logits"].dtype == fake_trt.float32
         assert dnet.outputs["logits"].shape == (1, 300)
+        # LM-head matmul itself must execute in FP32 (both operands FP32), not cast after BF16 GEMM.
+        logits_layer = next(
+            l for l in dnet.layers if l.kind == "matmul" and l.outputs[0] is dnet.outputs["logits"]
+        )
+        assert logits_layer.inputs[0].dtype == fake_trt.float32
+        assert logits_layer.inputs[1].dtype == fake_trt.float32
         topk_indices = [i for i, l in enumerate(dnet.layers) if l.kind == "topk"]
         softmax_indices = [i for i, l in enumerate(dnet.layers) if l.kind == "softmax"]
         assert len(topk_indices) == 2

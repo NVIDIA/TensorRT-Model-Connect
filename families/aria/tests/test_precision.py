@@ -239,9 +239,14 @@ def test_graph_fp32_boundaries_hold_on_adversarial_inputs(monkeypatch):
         _EvalTensor(nearly_const, "float32"), w_raw, np.zeros(4, dtype=np.float32), 1e38
     )
     # Centered scaled diffs are ~[-2.5e-7, -2.5e-7, -2.5e-7, +7.5e-7], var_s ~ 1.875e-13 << 1e-10,
-    # so denominator is dominated by sqrt(1e-10) = 1e-5 -> output << 1 (not +-sqrt(3)).
+    # so denominator is dominated by sqrt(1e-10) = 1e-5 -> output is ~0.075 (not 0 and not sqrt(3)).
     assert np.all(np.isfinite(out_eps_order.data))
-    assert abs(float(out_eps_order.data[0, 3])) < 0.2
+    expected_ext = (nearly_const - np.mean(nearly_const, dtype=np.float64)) / math.sqrt(
+        float(np.mean((nearly_const - np.mean(nearly_const, dtype=np.float64)) ** 2, dtype=np.float64))
+        + 1e38
+    )
+    assert abs(float(out_eps_order.data[0, 3]) - float(expected_ext[0, 3])) < 0.01
+    assert float(out_eps_order.data[0, 3]) > 0.05
 
     # 2b. Attention scales Q and K before matmul so 64-dim 3e18 vectors stay finite, and -inf masks out keys even for large negative valid scores.
     q_big = _EvalTensor(np.full((1, 1, 1, 64), 3e18, dtype=np.float32), "bfloat16")
@@ -288,9 +293,11 @@ def test_graph_fp32_boundaries_hold_on_adversarial_inputs(monkeypatch):
     assert abs(float(asym_out.data[0, 3]) - math.sqrt(3.0)) < 0.05
     assert np.all(np.isfinite(bf16_var.data.astype(np.float32)))
 
-    # 3. Non-finite checkpoint constant overflow check in BF16 rejects 3.4e38 FP32 weights.
+    # 3. Non-finite checkpoint constant checks reject both FP32 overflow and native BF16 NaN.
     with pytest.raises(ValueError, match="overflows bfloat16"):
         g.const(np.array([3.4e38], dtype=np.float32), fake_trt.bfloat16)
+    with pytest.raises(ValueError, match="non-finite"):
+        g.const(np.array([np.nan], dtype=np.float32).astype(ml_dtypes.bfloat16), fake_trt.bfloat16)
 
     # 4. SwiGLU product via silu_f32 * f32(gate) stays FP32 through the product, matching FP32 reference.
     proj_t = _EvalTensor(np.array([[10.0, -5.0, 2.5, 0.5]], dtype=np.float32), "bfloat16")

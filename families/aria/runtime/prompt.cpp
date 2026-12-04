@@ -44,7 +44,8 @@ Span<const internal::ConfigField> request_config_fields() {
         {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
          "Generated token budget; defaults to up to 128 within decoder capacity"},
         {"temperature", internal::ConfigKind::F64, 1.0, "Sampling temperature"},
-        {"top_k", internal::ConfigKind::I64, int64_t{1}, "Top-k sampling; 1 selects greedy"},
+        {"top_k", internal::ConfigKind::I64, int64_t{1},
+         "Top-k sampling; 1 selects greedy unless top_p < 1.0"},
         {"top_p", internal::ConfigKind::F64, 1.0, "Nucleus sampling"},
         {"seed", internal::ConfigKind::I64, int64_t{-1}, "Sampling seed; -1 leaves unspecified"},
     };

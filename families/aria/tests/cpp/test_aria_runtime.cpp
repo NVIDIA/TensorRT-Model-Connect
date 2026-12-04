@@ -224,10 +224,18 @@ void test_tokenizer() {
                   "rejects mixed pair and string merges");
 
     auto missing_byte = make_minimal_tokenizer_json();
+    const int32_t byte0_id = missing_byte["model"]["vocab"]["<0x00>"].get<int32_t>();
     missing_byte["model"]["vocab"].erase("<0x00>");
+    missing_byte["model"]["vocab"]["<not_byte_0>"] = byte0_id;
     const std::string mb_s = missing_byte.dump();
-    expect_throws([&] { CreateTokenizer(mb_s.data(), mb_s.size()); },
-                  "rejects missing byte-fallback token");
+    bool saw_missing_byte = false;
+    try {
+        CreateTokenizer(mb_s.data(), mb_s.size());
+    } catch (const std::invalid_argument& err) {
+        saw_missing_byte = std::string(err.what()).find("byte-fallback") != std::string::npos ||
+                           std::string(err.what()).find("byte") != std::string::npos;
+    }
+    check(saw_missing_byte, "rejects missing byte-fallback token with contiguous vocab");
 
     auto dup_merge = make_minimal_tokenizer_json();
     dup_merge["model"]["merges"].push_back(Json::array({"\xE2\x96\x81", "a"}));
@@ -439,6 +447,27 @@ void test_prompt_and_sampler() {
         }
     }
     check(saw_high_index, "top_k=0 samples across full vocabulary");
+
+    // top_p < 1.0 with default top_k=1 uses full-vocabulary nucleus rather than greedy argmax.
+    Sampler nucleus_default_k(SamplingConfig{1.0, 1, 0.9, 123});
+    bool saw_non_zero_nucleus = false;
+    std::vector<float> tied_three{1.0F, 1.0F, 1.0F};
+    for (int i = 0; i < 64; ++i) {
+        if (nucleus_default_k.sample(tied_three) != 0) {
+            saw_non_zero_nucleus = true;
+            break;
+        }
+    }
+    check(saw_non_zero_nucleus, "top_p alone (default top_k=1) samples across nucleus");
+
+    // Default top_k=1 and top_p=1.0 remains strictly greedy argmax.
+    Sampler default_greedy(SamplingConfig{1.0, 1, 1.0, 123});
+    bool always_zero = true;
+    for (int i = 0; i < 16; ++i) {
+        if (default_greedy.sample(tied_three) != 0)
+            always_zero = false;
+    }
+    check(always_zero, "default top_k=1 and top_p=1.0 stays greedy argmax");
 }
 
 } // namespace

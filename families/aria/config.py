@@ -41,23 +41,28 @@ _PROCESSOR_KNOWN = frozenset(
 )
 
 
-def load_strict_json(path: Path) -> dict[str, Any]:
-    """Parse one JSON object, rejecting duplicate keys and non-object roots."""
-    if not path.is_file():
-        raise FileNotFoundError(f"aria requires {path.name} in {path.parent}")
+def parse_strict_json_bytes(data: bytes, name: str) -> dict[str, Any]:
+    """Parse one UTF-8 JSON object from bytes, rejecting duplicate keys and non-object roots."""
 
     def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"aria {path.name} contains duplicate key {key!r}")
+                raise ValueError(f"aria {name} contains duplicate key {key!r}")
             result[key] = value
         return result
 
-    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
+    raw = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates)
     if not isinstance(raw, dict):
-        raise ValueError(f"aria {path.name} root must be a JSON object")
+        raise ValueError(f"aria {name} root must be a JSON object")
     return raw
+
+
+def load_strict_json(path: Path) -> dict[str, Any]:
+    """Parse one JSON object, rejecting duplicate keys and non-object roots."""
+    if not path.is_file():
+        raise FileNotFoundError(f"aria requires {path.name} in {path.parent}")
+    return parse_strict_json_bytes(path.read_bytes(), path.name)
 
 
 def _require_int(
@@ -357,9 +362,12 @@ class ModelConfig:
             text_raw, "num_hidden_layers", minimum=1, maximum=256, context="text_config"
         )
         num_heads = _require_int(text_raw, "num_attention_heads", minimum=1, context="text_config")
-        num_kv_heads = _require_int(
-            text_raw, "num_key_value_heads", default=num_heads, minimum=1, context="text_config"
-        )
+        if text_raw.get("num_key_value_heads") is None:
+            num_kv_heads = num_heads
+        else:
+            num_kv_heads = _require_int(
+                text_raw, "num_key_value_heads", minimum=1, context="text_config"
+            )
         if num_heads % num_kv_heads != 0:
             raise ValueError("aria text_config.num_attention_heads must be divisible by num_key_value_heads")
         if "head_dim" in text_raw and text_raw["head_dim"] is not None:
@@ -406,15 +414,16 @@ class ModelConfig:
         moe_num_experts = _require_int(
             text_raw, "moe_num_experts", default=8, minimum=1, context="text_config"
         )
+        max_trt_topk = min(moe_num_experts, 3840)
         moe_topk = _require_int(
-            text_raw, "moe_topk", default=2, minimum=1, maximum=moe_num_experts, context="text_config"
+            text_raw, "moe_topk", default=2, minimum=1, maximum=max_trt_topk, context="text_config"
         )
         if "num_experts_per_tok" in text_raw:
             alt_topk = _require_int(
                 text_raw,
                 "num_experts_per_tok",
                 minimum=1,
-                maximum=moe_num_experts,
+                maximum=max_trt_topk,
                 context="text_config",
             )
             if alt_topk != moe_topk:
@@ -440,9 +449,27 @@ class ModelConfig:
             tie_word_embeddings=False,
         )
 
-        image_token_index = _require_int(
-            raw, "image_token_index", default=9, minimum=0, maximum=vocab_size - 1, context="config"
-        )
+        if "image_token_index" in raw and "image_token_id" in raw:
+            image_token_index = _require_int(
+                raw, "image_token_index", minimum=0, maximum=vocab_size - 1, context="config"
+            )
+            alt_img_id = _require_int(
+                raw, "image_token_id", minimum=0, maximum=vocab_size - 1, context="config"
+            )
+            if alt_img_id != image_token_index:
+                raise ValueError("aria config image_token_index disagrees with image_token_id")
+        elif "image_token_index" in raw:
+            image_token_index = _require_int(
+                raw, "image_token_index", minimum=0, maximum=vocab_size - 1, context="config"
+            )
+        elif "image_token_id" in raw:
+            image_token_index = _require_int(
+                raw, "image_token_id", minimum=0, maximum=vocab_size - 1, context="config"
+            )
+        else:
+            image_token_index = 9
+            if not 0 <= image_token_index < vocab_size:
+                raise ValueError(f"aria default image_token_index=9 outside vocab_size={vocab_size}")
         vfl = _require_int(raw, "vision_feature_layer", default=-1, context="config")
         if vfl < 0:
             active_layers = vision.num_hidden_layers + 1 + vfl

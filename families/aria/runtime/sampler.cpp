@@ -55,7 +55,8 @@ int32_t Sampler::sample(const std::vector<float>& logits) {
                      [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("Aria decoder produced non-finite logits");
 
-    if (config_.top_k == 1 || config_.temperature == 0.0) {
+    const bool nucleus_active = config_.top_p > 0.0 && config_.top_p < 1.0;
+    if (config_.temperature == 0.0 || (config_.top_k == 1 && !nucleus_active)) {
         return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) -
                                     logits.begin());
     }
@@ -63,7 +64,7 @@ int32_t Sampler::sample(const std::vector<float>& logits) {
     std::vector<int32_t> order(logits.size());
     std::iota(order.begin(), order.end(), 0);
     std::size_t keep = order.size();
-    if (config_.top_k > 0)
+    if (config_.top_k > 1)
         keep = std::min<std::size_t>(keep, static_cast<std::size_t>(config_.top_k));
 
     const auto cmp = [&](int32_t a, int32_t b) {

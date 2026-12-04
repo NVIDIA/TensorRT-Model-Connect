@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .config import load_strict_json
+from .config import load_strict_json, parse_strict_json_bytes
 
 _EXPECTED_NORMALIZER = {
     "type": "Sequence",
@@ -98,10 +98,15 @@ def check_tokenizer_contract(
     vocab_size: int,
     image_token_index: int,
     eos_token_ids: tuple[int, ...] = (),
+    raw_bytes: bytes | None = None,
 ) -> dict[str, int]:
     """Validate tokenizer.json and chat_template.json match the C++ runtime contract."""
     root = Path(model_dir)
-    raw = load_strict_json(root / "tokenizer.json")
+    raw = (
+        load_strict_json(root / "tokenizer.json")
+        if raw_bytes is None
+        else parse_strict_json_bytes(raw_bytes, "tokenizer.json")
+    )
     if raw.get("version") != "1.0":
         raise ValueError(f"aria requires tokenizer.json version '1.0', got {raw.get('version')!r}")
     if raw.get("truncation") is not None:

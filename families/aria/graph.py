@@ -52,6 +52,8 @@ class Graph:
         if dtype == trt.bfloat16:
             if arr.dtype == ml_dtypes.bfloat16:
                 buf = np.ascontiguousarray(arr)
+                if not np.all(np.isfinite(buf)):
+                    raise ValueError("Aria checkpoint constant contains non-finite values")
             else:
                 f32 = np.asarray(arr, dtype=np.float32)
                 if not np.all(np.isfinite(f32)):

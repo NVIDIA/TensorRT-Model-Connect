@@ -92,20 +92,31 @@ def build(request, writer) -> None:
     vision = config.vision
     proc = config.processor
 
+    min_capacity = max(16, proc.tokens_per_image + 8)
     max_capacity = min(text.max_position_embeddings, _MAX_RUNTIME_CAPACITY)
+    if min_capacity > max_capacity:
+        raise ValueError(
+            f"aria max_position_embeddings={text.max_position_embeddings} cannot fit one image "
+            f"({proc.tokens_per_image} visual tokens)"
+        )
     if request.max_sequence_length is None:
-        capacity = min(_DEFAULT_CAPACITY, max_capacity)
+        capacity = min(max(_DEFAULT_CAPACITY, min_capacity), max_capacity)
     else:
         capacity = request.max_sequence_length
-    if type(capacity) is not int or not 16 <= capacity <= max_capacity:
+    if type(capacity) is not int or not min_capacity <= capacity <= max_capacity:
         raise ValueError(
-            f"aria max_sequence_length must be an integer in [16, {max_capacity}]"
+            f"aria max_sequence_length must be an integer in [{min_capacity}, {max_capacity}]"
         )
     # Verify RoPE angles stay finite through the full decoder capacity before compiling.
     rope_tables(capacity + 1, text)
 
+    tokenizer_bytes = (model_dir / "tokenizer.json").read_bytes()
     token_ids = check_tokenizer_contract(
-        model_dir, text.vocab_size, config.image_token_index, config.eos_token_ids
+        model_dir,
+        text.vocab_size,
+        config.image_token_index,
+        config.eos_token_ids,
+        raw_bytes=tokenizer_bytes,
     )
     writer.set_header(family="aria", task=request.task, backend=request.backend)
 
@@ -176,7 +187,10 @@ def build(request, writer) -> None:
             },
         },
     )
+    writer.add_bytes("tokenizer.json", tokenizer_bytes)
     for filename in _BUNDLE_FILES:
+        if filename == "tokenizer.json":
+            continue
         path = model_dir / filename
         if path.is_file():
             writer.add_bytes(filename, path.read_bytes())

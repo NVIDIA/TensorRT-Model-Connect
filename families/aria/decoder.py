@@ -225,7 +225,9 @@ def build_decoder_network(
         hidden_state = g.add(residual, _moe(g, normed, layer, config))
 
     final_hidden = g.rms_norm(hidden_state, weights["final_norm"], config.rms_norm_eps)
-    logits = g.f32(g.linear(final_hidden, weights["lm_head"]))
+    # Run the LM-head projection in FP32 so BF16 rounding cannot collapse logit ranking before sampling.
+    lm_head_f32 = g.const(weights["lm_head"], g.trt.float32)
+    logits = g.matmul(g.f32(final_hidden), lm_head_f32, transpose_b=True)
     logits.name = "logits"
     network.mark_output(logits)
 
