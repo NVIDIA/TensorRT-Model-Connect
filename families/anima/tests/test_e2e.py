@@ -53,7 +53,7 @@ def checkpoint():
     )
 
 
-def check_tokenizers(root, runtime, tmp_path):
+def check_tokenizers(root, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.anima.tokenizers import t5_model
 
@@ -73,7 +73,7 @@ def check_tokenizers(root, runtime, tmp_path):
     model.write_bytes(t5_model(root))
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     command = [
-        str(runtime / "anima_tokenizer"),
+        str(native_build / "anima_tokenizer"),
         str(root / "tokenizer/tokenizer.json"),
         str(root / "t5_tokenizer/tokenizer.json"),
         str(model),
@@ -142,9 +142,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_vae()
     check_step_and_latent_transform()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "anima_e2e", "anima_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "anima"
     assert (runtime / "libtrtmc_model_anima.so").is_file()
-    check_tokenizers(root, runtime, tmp_path)
+    check_tokenizers(root, native_build, tmp_path)
     initial = [
         np.random.default_rng(seed).standard_normal((1, 16, 1, 8, 8), dtype=np.float32)
         for seed in case["seeds"]
@@ -192,7 +197,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [
-            str(runtime / "anima_e2e"),
+            str(native_build / "anima_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -219,7 +224,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         output = tmp_path / "image.png"
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "generate-image",
             str(bundle),
             "--runtime-root",
