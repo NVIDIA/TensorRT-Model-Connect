@@ -104,6 +104,7 @@ TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
     std::vector<float> mask(config_.encoder_frames, 0.0F);
     for (std::int32_t index = 0; index < config_.encoder_frames; ++index)
         mask[index] = index * 384 < count ? 1.0F : 0.0F;
+    const std::lock_guard lock(transcription_mutex_);
     auto encoded =
         copy_output(encoder_->forward({
                         {"input_values", tensor(audio.data(), {1, 1, config_.max_samples, 1})},

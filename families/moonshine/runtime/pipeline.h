@@ -11,6 +11,8 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
+#include <mutex>
+
 namespace trtmc::moonshine {
 
 struct Config {
@@ -41,6 +43,7 @@ class Pipeline final : public ITranscription,
     TextResult run(const internal::SpeechTranscriptionRequest&, internal::ConfigView) override;
 
   private:
+    std::mutex transcription_mutex_;
     std::unique_ptr<ITrtModule> encoder_;
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
