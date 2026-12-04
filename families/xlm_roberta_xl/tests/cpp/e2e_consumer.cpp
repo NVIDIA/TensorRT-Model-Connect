@@ -15,7 +15,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 4)
-            throw std::invalid_argument("usage: xlm_roberta_xl_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
+            throw std::invalid_argument(
+                "usage: xlm_roberta_xl_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         auto model = trtmc::load_task(argv[1], argv[2]);
@@ -24,12 +25,15 @@ int main(int argc, char** argv) {
             throw std::runtime_error("XLM-RoBERTa-XL must expose the abstract encoding Task");
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
-        auto tokenizer = trtmc::xlm_roberta_xl::CreateUnigramTokenizer(data.data(), data.size(), true);
+        auto tokenizer =
+            trtmc::xlm_roberta_xl::CreateUnigramTokenizer(data.data(), data.size(), true);
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             const auto text = request.get<std::string>();
             const auto result = task->encode(text);
-            results.push_back({{"data", result.data}, {"dim", result.dim}, {"source_ids", tokenizer->encode(text)}});
+            results.push_back({{"data", result.data},
+                               {"dim", result.dim},
+                               {"source_ids", tokenizer->encode(text)}});
         }
         bool rejected = false;
         try {

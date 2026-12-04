@@ -150,7 +150,6 @@ class PrecompiledNormalizer {
     std::string mReplacements;
 };
 
-
 // ─── Metaspace Pre-tokenizer ───
 // Replaces spaces with ▁ (U+2581) and optionally adds prefix space.
 
@@ -534,8 +533,8 @@ class UnigramTokenizer final : public ITokenizer {
     void parse_pre_tokenizer(const nlohmann::json& j) {
         const auto& pre = j.at("pre_tokenizer");
         if (pre.at("type") != "Metaspace" || pre.at("replacement") != kMetaspaceChar ||
-            !pre.value("add_prefix_space", true) || pre.value("prepend_scheme", "always") != "always" ||
-            !pre.value("split", true))
+            !pre.value("add_prefix_space", true) ||
+            pre.value("prepend_scheme", "always") != "always" || !pre.value("split", true))
             throw std::invalid_argument("xlm_roberta_xl requires its upstream Metaspace profile");
     }
 

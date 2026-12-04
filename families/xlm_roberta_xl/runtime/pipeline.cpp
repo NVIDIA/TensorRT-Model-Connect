@@ -4,6 +4,7 @@
  */
 
 #include "families/xlm_roberta_xl/runtime/pipeline.h"
+
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
@@ -21,7 +22,8 @@ Tensor tensor(void* data, std::int32_t length, DType dtype) {
 }
 } // namespace
 
-Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokenizer> tokenizer, Config config)
+Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokenizer> tokenizer,
+                   Config config)
     : encoder_(std::move(encoder)), tokenizer_(std::move(tokenizer)), config_(config) {
     if (!encoder_ || !encoder_->ok() || !tokenizer_ || config_.vocab_size <= 0 ||
         config_.hidden_size <= 0 || config_.max_sequence_length < 2 || config_.pad_token_id < 0 ||
@@ -37,7 +39,8 @@ EmbeddingResult Pipeline::encode(const std::string& text) {
     const auto length = config_.max_sequence_length;
     if (ids.empty() || ids.size() > static_cast<std::size_t>(length))
         throw internal::ConfigError("xlm_roberta_xl text exceeds the bundle capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("xlm_roberta_xl tokenizer emitted invalid IDs");
     std::vector<float> mask(length, 0.0F);
     std::fill_n(mask.begin(), ids.size(), 1.0F);
@@ -61,7 +64,8 @@ EmbeddingResult Pipeline::encode(const std::string& text) {
     // The text-encoding contract returns the final CLS representation.
     result.dim = config_.hidden_size;
     result.data.assign(values, values + result.dim);
-    if (!std::all_of(result.data.begin(), result.data.end(), [](float x) { return std::isfinite(x); }))
+    if (!std::all_of(result.data.begin(), result.data.end(),
+                     [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("xlm_roberta_xl nonfinite encoder result");
     return result;
 }

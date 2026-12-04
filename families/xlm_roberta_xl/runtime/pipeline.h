@@ -20,7 +20,8 @@ struct Config {
 
 class Pipeline final : public IEncoding {
   public:
-    Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
+    Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokenizer> tokenizer,
+             Config config);
     EmbeddingResult encode(const std::string& text) override;
 
   private:
