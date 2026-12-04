@@ -5,6 +5,7 @@
 #include "families/ernie_image/runtime/pipeline.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
+
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
@@ -12,7 +13,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("ernie_image does not support --kv-cache-size");
     auto section = [&](const char* name) {
         const auto* found = context.reader.find_section(name);
-        if (!found || found->length == 0) throw std::runtime_error(std::string("ernie_image missing ") + name);
+        if (!found || found->length == 0)
+            throw std::runtime_error(std::string("ernie_image missing ") + name);
         return context.reader.read_section(name);
     };
     const auto bytes = section("runtime.json");
@@ -27,6 +29,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         return context.backend.create_module(plan.data(), plan.size(), {});
     };
     auto text = module("text.plan"), dit = module("dit.plan"), decoder = module("decode.plan");
-    return new trtmc::ernie_image::Pipeline(std::move(text), std::move(dit), std::move(decoder),
+    return new trtmc::ernie_image::Pipeline(
+        std::move(text), std::move(dit), std::move(decoder),
         trtmc::ernie_image::Tokenizer(nlohmann::json::parse(tokenizer.begin(), tokenizer.end())));
 }

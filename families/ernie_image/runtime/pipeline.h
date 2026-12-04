@@ -12,7 +12,9 @@ class Pipeline final : public IImageGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> text, std::unique_ptr<ITrtModule> dit,
              std::unique_ptr<ITrtModule> decoder, Tokenizer tokenizer);
-    ImageResult generate_image(const std::string& prompt, const ImageGenerationConfig& config) override;
+    ImageResult generate_image(const std::string& prompt,
+                               const ImageGenerationConfig& config) override;
+
   private:
     std::unique_ptr<ITrtModule> text_, dit_, decoder_;
     Tokenizer tokenizer_;

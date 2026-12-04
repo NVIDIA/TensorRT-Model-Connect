@@ -22,15 +22,18 @@ class Noise {
     std::vector<float> normal(std::size_t count) {
         std::vector<float> result(count);
         if (count < 16) {
-            for (auto& value : result) value = scalar();
+            for (auto& value : result)
+                value = scalar();
             return result;
         }
-        for (auto& value : result) value = uniform_float();
+        for (auto& value : result)
+            value = uniform_float();
         for (std::size_t offset = 0; offset + 16 <= count; offset += 16)
             transform(result.data() + offset);
         if (count % 16) {
             auto* tail = result.data() + count - 16;
-            for (std::size_t i = 0; i < 16; ++i) tail[i] = uniform_float();
+            for (std::size_t i = 0; i < 16; ++i)
+                tail[i] = uniform_float();
             transform(tail);
         }
         return result;
@@ -43,11 +46,13 @@ class Noise {
     double uniform_double() {
         const std::uint64_t high = engine_(), low = engine_();
         return static_cast<double>(((high << 32) | low) & 0x1fffffffffffffULL) *
-            (1.0 / 9007199254740992.0);
+               (1.0 / 9007199254740992.0);
     }
     float scalar() {
         if (spare_) {
-            const auto value = *spare_; spare_.reset(); return static_cast<float>(value);
+            const auto value = *spare_;
+            spare_.reset();
+            return static_cast<float>(value);
         }
         const auto angle_uniform = uniform_double(), radius_uniform = uniform_double();
         const double radius = std::sqrt(-2.0 * std::log1p(-radius_uniform));
