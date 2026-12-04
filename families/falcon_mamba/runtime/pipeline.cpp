@@ -20,6 +20,13 @@ Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::
     return result;
 }
 
+void require_binding(const ITrtModule& module, const std::string& name, bool input,
+                     std::vector<std::int64_t> shape, DType type = DType::kFloat32) {
+    if (!(input ? module.has_input(name) : module.has_output(name)) ||
+        module.tensor_shape(name) != shape || module.tensor_dtype(name) != type)
+        throw std::invalid_argument("falcon_mamba unexpected engine binding: " + name);
+}
+
 std::vector<float> copy_output(const TensorMap& outputs, const std::string& name,
                                const std::vector<std::int64_t>& shape) {
     const auto it = outputs.find(name);
@@ -40,10 +47,24 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
     : decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)), config_(config) {
     if (!decoder_ || !decoder_->ok() || !tokenizer_ || config_.vocab_size <= 0 ||
         config_.num_layers <= 0 || config_.intermediate_size <= 0 || config_.state_size <= 0 ||
-        config_.conv_kernel < 2 || config_.max_sequence_length <= 0 || config_.bos_token_id < 0 ||
+        config_.conv_kernel < 2 || config_.max_sequence_length < 2 || config_.bos_token_id < 0 ||
         config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 ||
         config_.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("falcon_mamba invalid modules or recurrent geometry");
+    const auto count = 1 + 2 * static_cast<std::size_t>(config_.num_layers);
+    if (decoder_->input_info().size() != count || decoder_->output_info().size() != count)
+        throw std::invalid_argument("falcon_mamba recurrent binding count disagrees with the plan");
+    require_binding(*decoder_, "token_id", true, {1}, DType::kInt32);
+    require_binding(*decoder_, "logits", false, {1, config_.vocab_size});
+    for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
+        const auto suffix = std::to_string(layer);
+        const std::vector<std::int64_t> conv{config_.intermediate_size, config_.conv_kernel};
+        const std::vector<std::int64_t> state{config_.intermediate_size, config_.state_size};
+        require_binding(*decoder_, "conv_state_" + suffix, true, conv);
+        require_binding(*decoder_, "present_conv_" + suffix, false, conv);
+        require_binding(*decoder_, "ssm_state_" + suffix, true, state);
+        require_binding(*decoder_, "present_ssm_" + suffix, false, state);
+    }
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {

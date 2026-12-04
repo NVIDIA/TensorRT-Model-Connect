@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <nlohmann/json.hpp>
 #include <queue>
@@ -645,16 +646,15 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
-        std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
-            return byte_decode(joined);
+            return decode_bytelevel(ids);
         case DecoderType::kMetaspace:
-            return decode_metaspace(joined);
+            return decode_metaspace(join_vocab_tokens(ids));
         case DecoderType::kSequence:
-            return decode_sequence(joined);
+            return decode_sequence(join_vocab_tokens(ids));
         }
-        return byte_decode(joined);
+        return decode_bytelevel(ids);
     }
 
     int32_t id_for_token(std::string_view token) const override {
@@ -838,7 +838,9 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_bytelevel(std::string text, std::vector<int32_t>& result) const {
+        if (mAddByteLevelPrefixSpace && !text.empty() && text.front() != ' ')
+            text.insert(text.begin(), ' ');
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
             words = fallback_pre_tokenize(text);
@@ -994,25 +996,29 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    static std::string byte_decode(const std::string& text) {
-        const auto& tables = byte_tables();
-        std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t start = pos;
-            char32_t cp = utf8_to_char32(text, pos);
-            auto it = tables.cp_to_byte.find(cp);
-            if (it != tables.cp_to_byte.end()) {
-                result.push_back(static_cast<char>(it->second));
-            } else {
-                // Not a GPT-2 byte-encoded codepoint — pass through raw UTF-8
-                result.append(text, start, pos - start);
-            }
+    static std::string byte_decode_piece(const std::string& text) {
+        const auto& table = byte_tables().cp_to_byte;
+        std::string bytes;
+        bytes.reserve(text.size());
+        std::size_t position = 0;
+        while (position < text.size()) {
+            const auto cp = utf8_to_char32(text, position);
+            const auto entry = table.find(cp);
+            if (entry == table.end())
+                return text;
+            bytes.push_back(static_cast<char>(entry->second));
         }
-        std::string decoded;
-        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
-        return decoded;
+        return bytes;
+    }
+
+    std::string decode_bytelevel(const std::vector<std::int32_t>& ids) const {
+        std::string bytes;
+        for (const auto id : ids)
+            if (!mSpecialIds.count(id) && id >= 0 && static_cast<std::size_t>(id) < mVocab.size())
+                bytes += byte_decode_piece(mVocab[id]);
+        std::string result;
+        icu::UnicodeString::fromUTF8(bytes).toUTF8String(result);
+        return result;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1027,56 +1033,60 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── BPE merge algorithm ───
 
-    struct MergeCandidate {
-        int rank;
-        std::string first;
-        std::string second;
-    };
-
-    MergeCandidate find_best_merge(const std::vector<std::string>& tokens) const {
-        MergeCandidate best{INT_MAX, "", ""};
-        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-            auto it =
-                mMergeRank.find(std::make_pair(std::cref(tokens[i]), std::cref(tokens[i + 1])));
-            if (it != mMergeRank.end() && it->second < best.rank) {
-                best = {it->second, tokens[i], tokens[i + 1]};
-            }
-        }
-        return best;
-    }
-
-    static std::vector<std::string> merge_all_pairs(std::vector<std::string> tokens,
-                                                    const std::string& first,
-                                                    const std::string& second) {
-        std::string merged = first + second;
-        std::vector<std::string> result;
-        result.reserve(tokens.size());
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (i + 1 < tokens.size() && tokens[i] == first && tokens[i + 1] == second) {
-                result.push_back(merged);
-                ++i; // skip next
-            } else {
-                result.push_back(std::move(tokens[i]));
-            }
-        }
-        return result;
-    }
-
-    // Optimized: merge ALL occurrences of the best pair per pass.
     std::vector<std::string> apply_merges(std::vector<std::string> tokens) const {
-        if (tokens.size() <= 1)
+        if (tokens.size() < 2)
             return tokens;
+        constexpr auto end = std::numeric_limits<std::size_t>::max();
+        struct Symbol {
+            std::size_t previous, next;
+            std::size_t revision{0};
+        };
+        struct Candidate {
+            int rank;
+            std::size_t left, right, left_revision, right_revision;
+            bool operator<(const Candidate& other) const {
+                return rank == other.rank ? left > other.left : rank > other.rank;
+            }
+        };
 
-        while (true) {
-            auto best = find_best_merge(tokens);
-            if (best.rank == INT_MAX)
-                break;
-            tokens = merge_all_pairs(std::move(tokens), best.first, best.second);
-            if (tokens.size() <= 1)
-                break;
+        std::vector<Symbol> links;
+        links.reserve(tokens.size());
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+            links.push_back({i == 0 ? end : i - 1, i + 1 == tokens.size() ? end : i + 1});
+        std::priority_queue<Candidate> queue;
+        const auto enqueue = [&](std::size_t left) {
+            if (left == end || links[left].next == end)
+                return;
+            const auto right = links[left].next;
+            const auto pair =
+                mMergeRank.find(std::make_pair(std::cref(tokens[left]), std::cref(tokens[right])));
+            if (pair != mMergeRank.end())
+                queue.push(
+                    {pair->second, left, right, links[left].revision, links[right].revision});
+        };
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+            enqueue(i);
+        while (!queue.empty()) {
+            const auto merge = queue.top();
+            queue.pop();
+            auto& left = links[merge.left];
+            auto& right = links[merge.right];
+            if (left.next != merge.right || left.revision != merge.left_revision ||
+                right.revision != merge.right_revision)
+                continue;
+            tokens[merge.left] += tokens[merge.right];
+            ++left.revision;
+            ++right.revision;
+            left.next = right.next;
+            if (left.next != end)
+                links[left.next].previous = merge.left;
+            enqueue(left.previous);
+            enqueue(merge.left);
         }
-
-        return tokens;
+        std::vector<std::string> result;
+        for (std::size_t i = 0; i != end; i = links[i].next)
+            result.push_back(std::move(tokens[i]));
+        return result;
     }
 
     // ─── JSON parsing helpers ───
@@ -1091,11 +1101,13 @@ class BpeTokenizer final : public ITokenizer {
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+            if (!id.is_number_integer() || id < 0 || id >= vocab_size || token.empty())
+                throw std::runtime_error("falcon_mamba requires a dense, integer BPE vocabulary");
+            const auto token_id = id.get<std::int32_t>();
+            if (!mVocab[token_id].empty())
+                throw std::runtime_error("falcon_mamba duplicate BPE vocabulary ID");
+            mVocab[token_id] = token;
+            mTokenToId[token] = token_id;
         }
     }
 
@@ -1269,8 +1281,13 @@ class BpeTokenizer final : public ITokenizer {
 
         if (pt_type == "ByteLevel") {
             mUsePreTokenizer = pt.value("use_regex", true);
+            mAddByteLevelPrefixSpace = pt.value("add_prefix_space", false);
             mPreTokenizerVariant = pretok::Variant::kMamba;
         } else if (pt_type == "Sequence") {
+            for (const auto& step : pt.at("pretokenizers"))
+                if (step.value("type", "") == "ByteLevel" && step.value("add_prefix_space", false))
+                    throw std::runtime_error(
+                        "falcon_mamba does not support prefix space inside a sequence");
             int digit_group = 0;
             mPreTokenizerVariant = detect_split_variant(pt, digit_group);
             mPreTokenizerDigitGroup = digit_group;
@@ -1555,6 +1572,7 @@ class BpeTokenizer final : public ITokenizer {
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kMamba;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
 
+    bool mAddByteLevelPrefixSpace{false};
     DecoderType mDecoderType = DecoderType::kByteLevel;
 
     // Sequence decoder config (parsed from tokenizer.json decoder field)
