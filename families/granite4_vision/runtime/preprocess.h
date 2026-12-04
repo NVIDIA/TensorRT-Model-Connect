@@ -5,5 +5,6 @@
 #pragma once
 #include <vector>
 namespace trtmc::granite4_vision {
-std::vector<float> preprocess(const float*, int, int, const std::vector<float>&, const std::vector<float>&);
+std::vector<float> preprocess(const float*, int, int, const std::vector<float>&,
+                              const std::vector<float>&);
 }

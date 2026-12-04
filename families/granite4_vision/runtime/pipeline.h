@@ -10,7 +10,8 @@
 #include <mutex>
 namespace trtmc::granite4_vision {
 struct Config {
-    int capacity{512}, hidden_size{2560}, vocab_size{100352}, image_token_id{100266}, eos_token_id{100257};
+    int capacity{512}, hidden_size{2560}, vocab_size{100352}, image_token_id{100266},
+        eos_token_id{100257};
     std::vector<int> feature_layers;
     std::vector<float> mean, standard_deviation;
 };
@@ -19,10 +20,11 @@ class Pipeline final : public IVisionLanguageGeneration {
     Pipeline(std::unique_ptr<ITrtModule>, std::unique_ptr<ITrtModule>, Tokenizer, Config);
     TextResult generate(const std::string&, const float*, std::int32_t, std::int32_t,
                         const TextGenerationConfig& = {}) override;
+
   private:
     std::mutex generation_mutex_;
     std::unique_ptr<ITrtModule> vision_, text_;
     Tokenizer tokenizer_;
     Config config_;
 };
-}
+} // namespace trtmc::granite4_vision
