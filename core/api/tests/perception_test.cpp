@@ -337,6 +337,9 @@ void masks_and_geometry(const trtmc::Model& model, const trtmc::ImageInput& imag
     first_match_pixels[0] = 0.75F;
     rejects([&] { matching.run(pair); }, TRTMC_INTERNAL_ERROR,
             "nonfinite match score from the family is rejected");
+    first_match_pixels[0] = 0.25F;
+    rejects([&] { matching.run(pair); }, TRTMC_INTERNAL_ERROR,
+            "out-of-bounds original-image coordinate from the family is rejected");
     auto geometry = model.task<trtmc::ImageToMetricGeometry>().run({image}, {{"fov_x", 42.0}});
     const auto g = geometry.view();
     check(g.point_value_count == 18 && g.pixel_count == 6 && !g.valid[0] &&

@@ -10,6 +10,8 @@ The family supports one FP32 pair per request on TensorRT. It resizes the
 images independently to 480×640 and enforces a maximum of 2,048 detector
 candidates per image. It returns an error if that maximum is exceeded.
 Original images can differ in extent and may be up to 4,096 pixels per side.
+Normalized Float32 RGB is converted to RGB bytes by truncating each channel
+after multiplication by 255, before the same Pillow-style resize as UInt8.
 
 The upstream model card documents the checkpoint's noncommercial research
 terms. The checkpoint weights are distributed by the upstream model authors.

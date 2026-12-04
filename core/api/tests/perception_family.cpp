@@ -258,10 +258,14 @@ class PerceptionModel final : public IModel,
         if (first == 0)
             return {};
         KeypointMatch match{{1.5F, 1.0F}, {4.0F, 3.0F}, 1, 2, first + second};
-        if (first == 1.0F)
+        if (first == 1.0F) {
             match.second_index = 3;
+            match.score = 0.5F;
+        }
         if (first == 0.75F)
             match.score = std::numeric_limits<float>::quiet_NaN();
+        if (first == 0.25F)
+            match.second.x = static_cast<float>(request.second.width);
         return {{match}, 2, 3};
     }
     MetricGeometryResult run(const ImageToMetricGeometryRequest& request,

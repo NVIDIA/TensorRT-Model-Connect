@@ -22,7 +22,7 @@ struct Filter {
     std::vector<double> weights;
 };
 
-inline std::vector<Filter> bilinear_filters(int length, int output_length, bool byte) {
+inline std::vector<Filter> bilinear_filters(int length, int output_length) {
     constexpr double coefficient_scale = 1 << 22;
     const double step = static_cast<double>(length) / output_length;
     const double support = std::max(step, 1.0);
@@ -39,11 +39,8 @@ inline std::vector<Filter> bilinear_filters(int length, int output_length, bool 
             filter.weights.push_back(weight);
             total += weight;
         }
-        for (auto& weight : filter.weights) {
-            weight /= total;
-            if (byte)
-                weight = std::floor(weight * coefficient_scale + 0.5) / coefficient_scale;
-        }
+        for (auto& weight : filter.weights)
+            weight = std::floor(weight / total * coefficient_scale + 0.5) / coefficient_scale;
     }
     return filters;
 }
@@ -71,11 +68,12 @@ inline std::vector<float> grayscale(const internal::ImageView& image) {
         std::memcpy(&value, bytes + index * sizeof(float), sizeof(value));
         if (!std::isfinite(value) || value < 0 || value > 1)
             throw std::invalid_argument("LightGlue floating-point RGB pixels must be in [0, 1]");
-        return value;
+        // Pillow RGB resizing works on bytes. Convert normalized RGB before interpolation.
+        return static_cast<float>(static_cast<unsigned char>(value * 255.0F));
     };
 
-    const auto horizontal = bilinear_filters(static_cast<int>(image.width), kWidth, is_byte);
-    const auto vertical = bilinear_filters(static_cast<int>(image.height), kHeight, is_byte);
+    const auto horizontal = bilinear_filters(static_cast<int>(image.width), kWidth);
+    const auto vertical = bilinear_filters(static_cast<int>(image.height), kHeight);
     std::vector<float> rows(static_cast<std::size_t>(image.height) * kWidth * 3);
     for (std::size_t y = 0; y < image.height; ++y) {
         for (int x = 0; x < kWidth; ++x) {
@@ -87,8 +85,7 @@ inline std::vector<float> grayscale(const internal::ImageView& image) {
                     rgb[channel] += pixel(source + channel) * filter.weights[i];
             }
             for (std::size_t channel = 0; channel < 3; ++channel)
-                rows[(y * kWidth + x) * 3 + channel] =
-                    is_byte ? round_byte(rgb[channel]) : static_cast<float>(rgb[channel]);
+                rows[(y * kWidth + x) * 3 + channel] = round_byte(rgb[channel]);
         }
     }
 
@@ -106,8 +103,8 @@ inline std::vector<float> grayscale(const internal::ImageView& image) {
                 for (std::size_t channel = 0; channel < 3; ++channel)
                     rgb[channel] += rows[source + channel] * filter.weights[i];
             }
-            const auto cast = [is_byte](double value) {
-                return static_cast<float>(is_byte ? round_byte(value) / 255.0 : value);
+            const auto cast = [](double value) {
+                return static_cast<float>(round_byte(value) / 255.0);
             };
             const Rgb pixel{cast(rgb[0]), cast(rgb[1]), cast(rgb[2])};
             resized[y * kWidth + x] = pixel;

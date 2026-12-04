@@ -28,17 +28,27 @@ int main() {
             << "A gray pixel in a color image did not use the reference grayscale transform\n";
         return 1;
     }
-    const float nan = std::numeric_limits<float>::quiet_NaN();
-    const std::array<float, 3> invalid_rgb{0, nan, 1};
-    bool rejected = false;
-    try {
-        (void)grayscale({invalid_rgb.data(), sizeof(invalid_rgb), 1, 1, 3, ImageFormat::Float32});
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    if (!rejected) {
-        std::cerr << "Nonfinite pixel was accepted\n";
+    const std::array<float, 6> float_rgb{0.25F, 0.25F, 0.25F, 0.90F, 0.50F, 1.0F};
+    const std::array<unsigned char, 6> byte_rgb{63, 63, 63, 229, 127, 255};
+    if (grayscale({float_rgb.data(), sizeof(float_rgb), 1, 2, 3, ImageFormat::Float32}) !=
+        grayscale({byte_rgb.data(), byte_rgb.size(), 1, 2, 3, ImageFormat::UInt8})) {
+        std::cerr << "Normalized float RGB does not match its Pillow byte input\n";
         return 1;
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (float invalid_value : {nan, -0.01F, 1.01F}) {
+        const std::array<float, 3> invalid_rgb{0, invalid_value, 1};
+        bool rejected = false;
+        try {
+            (void)grayscale(
+                {invalid_rgb.data(), sizeof(invalid_rgb), 1, 1, 3, ImageFormat::Float32});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            std::cerr << "Out-of-range or nonfinite pixel was accepted\n";
+            return 1;
+        }
     }
     std::array<float, 2> values{1e30F, -1e30F};
     normalize(values);

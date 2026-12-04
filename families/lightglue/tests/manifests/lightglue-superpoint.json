@@ -5,6 +5,8 @@
   "family": "lightglue",
   "task": "images_to_keypoint_matches",
   "precision": "fp32",
+  "backend": "trt",
+  "tensor_parallel_size": 1,
   "bundle": "lightglue-superpoint.bundle",
   "testcases": [
     {

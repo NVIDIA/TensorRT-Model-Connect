@@ -59,7 +59,7 @@ def _require_selected(request, case_name):
         collected = {
             item.callspec.params.get("case_name")
             for item in request.session.items
-            if hasattr(item, "callspec")
+            if hasattr(item, "callspec") and "e2e" in (item.originalname or "")
         }
         if not models and not testcases.isdisjoint(collected):
             pytest.skip("The selected case belongs to another family")
@@ -226,7 +226,17 @@ def lightglue_bundle(tmp_path_factory):
         )
     )
     bundle = tmp_path_factory.mktemp(FAMILY) / MANIFEST["bundle"]
-    build(BuildRequest(model_dir, bundle, FAMILY, MANIFEST["task"], MANIFEST["precision"]))
+    build(
+        BuildRequest(
+            model_dir,
+            bundle,
+            FAMILY,
+            MANIFEST["task"],
+            MANIFEST["precision"],
+            backend=MANIFEST["backend"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        )
+    )
     return model_dir, bundle
 
 
