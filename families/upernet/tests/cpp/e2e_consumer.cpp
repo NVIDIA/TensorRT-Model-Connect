@@ -16,7 +16,8 @@
 template <typename T>
 void write(const std::string& path, const T* data, std::size_t count) {
     std::ofstream output(path, std::ios::binary);
-    output.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(T)));
+    output.write(reinterpret_cast<const char*>(data),
+                 static_cast<std::streamsize>(count * sizeof(T)));
     if (!output)
         throw std::runtime_error("upernet failed to write test output");
 }
@@ -24,7 +25,8 @@ void write(const std::string& path, const T* data, std::size_t count) {
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: upernet_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_PREFIX");
+            throw std::invalid_argument(
+                "usage: upernet_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_PREFIX");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         auto owner = trtmc::load_task(argv[1], argv[2]);
@@ -38,14 +40,18 @@ int main(int argc, char** argv) {
         preprocessing.input_image_w = config.at("width");
         preprocessing.image_mean = config.at("image_mean").get<std::vector<float>>();
         preprocessing.image_std = config.at("image_std").get<std::vector<float>>();
-        std::unique_ptr<trtmc::IBackend, decltype(&trtmc_destroy_backend)> backend(trtmc_create_backend(), trtmc_destroy_backend);
+        std::unique_ptr<trtmc::IBackend, decltype(&trtmc_destroy_backend)> backend(
+            trtmc_create_backend(), trtmc_destroy_backend);
         const auto plan = bundle.read_section("engine.plan");
         auto module = backend->create_module(plan.data(), plan.size(), {});
         if (!module || !module->ok())
             throw std::runtime_error("upernet test could not load its engine through the backend");
         bool rejected = false;
-        try { task->segment(nullptr, 0, 0); }
-        catch (const std::invalid_argument&) { rejected = true; }
+        try {
+            task->segment(nullptr, 0, 0);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
         if (!rejected)
             throw std::runtime_error("upernet accepted an empty image");
         nlohmann::json results = nlohmann::json::array();
@@ -60,14 +66,17 @@ int main(int argc, char** argv) {
             if (!image)
                 throw std::runtime_error("upernet test image is truncated");
             const auto result = task->segment(pixels.data(), height, width);
-            if (result.height != height || result.width != width || result.mask.size() != static_cast<std::size_t>(height) * width)
+            if (result.height != height || result.width != width ||
+                result.mask.size() != static_cast<std::size_t>(height) * width)
                 throw std::runtime_error("upernet returned wrong mask dimensions");
-            if (index == 0) first = result.mask;
+            if (index == 0)
+                first = result.mask;
             if (index + 1 == requests.size() && result.mask != first)
                 throw std::runtime_error("upernet retained image state between requests");
             const auto prefix = std::string(argv[4]) + std::to_string(index);
             write(prefix + ".mask", result.mask.data(), result.mask.size());
-            auto values = trtmc::preprocess_upernet_image(pixels.data(), height, width, preprocessing);
+            auto values =
+                trtmc::preprocess_upernet_image(pixels.data(), height, width, preprocessing);
             write(prefix + ".pixels", values.data(), values.size());
             trtmc::Tensor tensor;
             tensor.data = values.data();
@@ -79,8 +88,11 @@ int main(int argc, char** argv) {
             results.push_back({{"height", result.height}, {"width", result.width}});
             pixels[0] = std::numeric_limits<float>::quiet_NaN();
             rejected = false;
-            try { task->segment(pixels.data(), height, width); }
-            catch (const std::invalid_argument&) { rejected = true; }
+            try {
+                task->segment(pixels.data(), height, width);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
             if (!rejected)
                 throw std::runtime_error("upernet accepted a nonfinite image");
         }

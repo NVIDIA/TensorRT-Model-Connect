@@ -23,7 +23,7 @@ struct UpernetPreprocessConfig {
 
 // UperNet resizes both axes to the checkpoint dimensions before normalization.
 std::vector<float> preprocess_upernet_image(const float* image_pixels, std::int32_t image_height,
-                                        std::int32_t image_width,
-                                        const UpernetPreprocessConfig& config);
+                                            std::int32_t image_width,
+                                            const UpernetPreprocessConfig& config);
 
 } // namespace trtmc
