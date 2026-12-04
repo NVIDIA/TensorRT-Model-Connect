@@ -85,11 +85,14 @@ def _charts(case):
 
 def _preprocessing(root, images, native_build, tmp_path, tolerance):
     import numpy as np
+    from huggingface_hub import hf_hub_download
     from transformers import AutoProcessor
 
-    from families.deplot.model import DEFAULT_PROMPT, FONT_REVISION, font_path, header_image
+    from families.deplot.model import DEFAULT_PROMPT, font_path, header_image
 
-    assert FONT_REVISION == MANIFEST["font_revision"]
+    (font_snapshot,) = MANIFEST["hf_dependencies"]
+    reference_font = hf_hub_download(filename="Arial.TTF", local_files_only=True, **font_snapshot)
+    assert Path(font_path()).resolve() == Path(reference_font).resolve()
     processor = AutoProcessor.from_pretrained(root, trust_remote_code=False, use_fast=False)
     header = header_image()
     header_path = tmp_path / "header.rgb"
@@ -99,7 +102,7 @@ def _preprocessing(root, images, native_build, tmp_path, tolerance):
         path = tmp_path / f"image{index}.f32"
         (np.asarray(image).astype(np.float32) / 255).tofile(path)
         expected = processor.image_processor.preprocess(
-            images=image, header_text=DEFAULT_PROMPT, font_path=font_path(), return_tensors="pt"
+            images=image, header_text=DEFAULT_PROMPT, font_path=reference_font, return_tensors="pt"
         )
         prefix = tmp_path / f"preprocessing{index}"
         command = [

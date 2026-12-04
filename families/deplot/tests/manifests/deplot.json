@@ -2,7 +2,6 @@
   "name": "deplot",
   "hf_id": "google/deplot",
   "hf_revision": "6e76d62430da16986be3426bae32301fb9115397",
-  "font_revision": "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b",
   "hf_dependencies": [
     {"repo_id": "ybelkada/fonts", "revision": "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b"}
   ],
