@@ -564,23 +564,23 @@ int main(int argc, char** argv) {
             std::ofstream inputs(serve_inputs);
             inputs << Json{{"id", "text"}, {"request", {{"prompt", "Hello"}}}} << '\n'
                    << Json{{"id", "image"},
-                           {"request", {{"prompt", "Describe"}, {"image_path", image_path.string()}}}}
+                           {"request",
+                            {{"prompt", "Describe"}, {"image_path", image_path.string()}}}}
                    << '\n'
                    << Json{{"id", "text-again"}, {"request", {{"prompt", "Again"}}}} << '\n';
         }
-        const auto serve_command = shell_quote(argv[1]) + " --serve " +
-                                   shell_quote(request_path.string()) + " < " +
-                                   shell_quote(serve_inputs.string()) + " > " +
-                                   shell_quote(output_path.string());
+        const auto serve_command =
+            shell_quote(argv[1]) + " --serve " + shell_quote(request_path.string()) + " < " +
+            shell_quote(serve_inputs.string()) + " > " + shell_quote(output_path.string());
         check(std::system(serve_command.c_str()) == 0, "mixed-modality serving completed");
         {
             std::ifstream replies(output_path);
             Json message;
             replies >> message;
             check(message.at("event") == "ready", "mixed-modality session opened");
-            for (const auto& [id, expected] : {std::tuple{"text", "Hello"},
-                                               std::tuple{"image", "image received"},
-                                               std::tuple{"text-again", "Again"}}) {
+            for (const auto& [id, expected] :
+                 {std::tuple{"text", "Hello"}, std::tuple{"image", "image received"},
+                  std::tuple{"text-again", "Again"}}) {
                 replies >> message;
                 check(message.at("id") == id && message.at("ok").get<bool>() &&
                           message.at("observation").at("text").get<std::string>().find(expected) !=
