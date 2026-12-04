@@ -39,16 +39,29 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
-    if path := os.environ.get("TRTMC_HIGGS_AUDIO_V2_MODEL_DIR"):
-        return Path(path)
+def checkpoint(tmp_path):
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+    if path := os.environ.get("TRTMC_HIGGS_AUDIO_V2_MODEL_DIR"):
+        primary = Path(path)
+    else:
+        primary = Path(
+            snapshot_download(
+                repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            )
         )
-    )
+    codec, = MANIFEST["components"]
+    if (primary / codec["local_dir"]).is_dir():
+        return primary
+    tokenizer = Path(snapshot_download(
+        repo_id=codec["hf_id"], revision=codec["hf_revision"], local_files_only=True
+    ))
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    for source in primary.iterdir():
+        (root / source.name).symlink_to(source.resolve(), target_is_directory=source.is_dir())
+    (root / codec["local_dir"]).symlink_to(tokenizer.resolve(), target_is_directory=True)
+    return root
 
 
 def conversation(prompt):
@@ -206,7 +219,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
     ]
     check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root, runtime = checkpoint(tmp_path), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     helper_build = ["cmake", "--build", str(native_build), "--target", "higgs_audio_v2_e2e", "higgs_audio_v2_tokenizer"]
     with evidence_stage("native_helpers"):
