@@ -124,6 +124,12 @@ fields to the owning family, which validates its codebook identity, index
 ranges, frame geometry, sample rate, and channel support. Zero codebooks selects
 the family's declared default; the CLI does not infer a bitrate or resample audio.
 
+Use token files only with bundles carrying the same family-validated codec
+identity; the model recipe defines compatibility across builds. Both commands
+limit input files to 8 MiB and write through an exclusively created descriptor
+in a private staging directory. They replace the destination after the write
+and checked close complete, preserving an existing output when writing fails.
+
 `F32` inputs are raw binary float32 files. Media inputs are decoded by private
 CLI code under `apps/cli/`; these file formats are not part of the C++ Task API.
 

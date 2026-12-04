@@ -6,6 +6,7 @@
 #include "cli/cli.h"
 
 #include "bundle_provenance.h"
+#include "cli/codec_output.h"
 #include "cli/family_cli.h"
 #include "cli/io.h"
 #include "cli/sdk_dispatch.h"
@@ -378,31 +379,6 @@ io::LoadedImage read_image(const std::string& path) {
 }
 
 constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
-
-template <typename Writer>
-void write_codec_output(const std::string& path, const Writer& write) {
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(path, error);
-    const auto message = "unable to write codec output: " + path;
-    if ((error && error != std::errc::no_such_file_or_directory) ||
-        (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)))
-        throw std::runtime_error(message);
-    std::string temporary = path + ".tmp.XXXXXX";
-    const int fd = mkstemp(temporary.data());
-    if (fd < 0)
-        throw std::runtime_error(message);
-    try {
-        if (close(fd) != 0)
-            throw std::runtime_error(message);
-        write(temporary);
-        std::filesystem::rename(temporary, path, error);
-        if (error)
-            throw std::runtime_error(message);
-    } catch (...) {
-        std::filesystem::remove(temporary, error);
-        throw;
-    }
-}
 
 AudioResult read_audio(const std::string& path) {
     AudioResult audio = io::read_wav(path);
@@ -1227,13 +1203,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                                {"channels", tokens.channels},
                                {"codec_id", tokens.codec_id}};
         const auto path = require_option(command, "--output");
-        write_codec_output(path, [&](const std::string& temporary) {
-            std::ofstream file(temporary);
-            file << encoded.dump() << '\n';
-            file.close();
-            if (!file)
-                throw std::runtime_error("unable to write codec output: " + path);
-        });
+        write_codec_output(path, [&](std::ostream& file) { file << encoded.dump() << '\n'; });
         write_json(output,
                    {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
         return EXIT_SUCCESS;
@@ -1276,8 +1246,7 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             tokens.codes.push_back(integer32(code));
         const auto audio = codec.decode(tokens);
         const auto path = require_option(command, "--output");
-        write_codec_output(path,
-                           [&](const std::string& temporary) { io::write_wav(audio, temporary); });
+        write_codec_output(path, [&](std::ostream& file) { io::write_wav(audio, file); });
         write_json(output, {{"output", path},
                             {"sample_rate", audio.sample_rate},
                             {"channels", audio.num_channels},

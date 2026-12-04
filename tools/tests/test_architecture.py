@@ -948,6 +948,7 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
             module = "families." + ".".join(relative_path.with_suffix("").parts)
             package = module if path.name == "__init__.py" else module.rsplit(".", 1)[0]
             owner_module = f"families.{family.name}"
+            is_test = "tests" in path.relative_to(family).parts
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level:
                     relative_module = "." * node.level + (node.module or "")
@@ -964,7 +965,6 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
                                 f"{relative_module}->{resolved}"
                             )
 
-                is_test = "tests" in path.relative_to(family).parts
                 modules: list[str] = []
                 if isinstance(node, ast.Import):
                     modules.extend(alias.name for alias in node.names)
