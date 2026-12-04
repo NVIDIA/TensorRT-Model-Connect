@@ -18,6 +18,13 @@ Tensor tensor(void* p, std::vector<std::int64_t> shape, DType dtype = DType::kFl
     t.dtype = dtype;
     return t;
 }
+void require_binding(const ITrtModule& module, const std::string& name, bool input,
+                     std::vector<std::int64_t> shape, DType type = DType::kFloat32) {
+    if (!(input ? module.has_input(name) : module.has_output(name)) ||
+        module.tensor_shape(name) != shape || module.tensor_dtype(name) != type)
+        throw std::invalid_argument("granite_speech_plus unexpected engine binding: " + name);
+}
+
 std::vector<float> output(const TensorMap& values, const std::string& name,
                           const std::vector<std::int64_t>& shape) {
     const auto i = values.find(name);
@@ -80,6 +87,14 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> audio, std::unique_ptr<ITrtModule
         c_.prompt_ids.empty() ||
         std::count(c_.prompt_ids.begin(), c_.prompt_ids.end(), c_.audio_token_id) != 42)
         throw std::invalid_argument("granite_speech_plus invalid runtime profile");
+
+    require_binding(*audio_, "input_features", true, {1, 208, 160});
+    require_binding(*audio_, "audio_features", false, {1, 42, c_.hidden_size});
+    require_binding(*text_, "input_ids", true, {1, 256}, DType::kInt32);
+    require_binding(*text_, "audio_indices", true, {1, 256}, DType::kInt32);
+    require_binding(*text_, "audio_features", true, {42, c_.hidden_size});
+    require_binding(*text_, "last_index", true, {1}, DType::kInt32);
+    require_binding(*text_, "logits", false, {1, 1, c_.vocab_size});
 }
 TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
                                 const TranscriptionConfig& c) {

@@ -175,18 +175,14 @@ def rotary_parameters(config):
         raise ValueError("granite_speech_plus unsupported rotary scaling")
     factor = r["factor"]
     original = r["original_max_position_embeddings"]
-    low = max(
-        0,
-        math.floor(
-            dim * math.log(original / (r.get("beta_fast", 32) * 2 * math.pi)) / (2 * math.log(base))
-        ),
-    )
-    high = min(
-        dim - 1,
-        math.ceil(
-            dim * math.log(original / (r.get("beta_slow", 1) * 2 * math.pi)) / (2 * math.log(base))
-        ),
-    )
+    def correction(beta):
+        return dim * math.log(original / (beta * 2 * math.pi)) / (2 * math.log(base))
+
+    low = correction(r.get("beta_fast", 32))
+    high = correction(r.get("beta_slow", 1))
+    if r.get("truncate", True):
+        low, high = math.floor(low), math.ceil(high)
+    low, high = max(0, low), min(dim - 1, high)
     if high == low:
         high += 0.001
     ramp = np.clip(
@@ -373,6 +369,8 @@ def build(request, writer):
         or c["encoder_config"]["conv_kernel_size"] < 1
         or c["encoder_config"]["conv_kernel_size"] % 2 == 0
         or not c["tie_word_embeddings"]
+        or c["projector_config"]["hidden_act"] != "gelu"
+        or c["text_config"].get("attention_bias", False)
     ):
         raise ValueError("granite_speech_plus unsupported speech profile")
     text_config = c["text_config"]

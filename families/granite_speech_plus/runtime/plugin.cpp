@@ -6,6 +6,8 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <algorithm>
+#include <cmath>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
@@ -35,6 +37,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto f = nlohmann::json::parse(front.begin(), front.end());
     c.mel.window = f.at("window").get<std::vector<float>>();
     c.mel.filters = f.at("mel_filters").get<std::vector<float>>();
+    const auto finite = [](float value) { return std::isfinite(value); };
+    if (c.mel.window.size() != 400 || c.mel.filters.size() != 80 * 257 ||
+        !std::all_of(c.mel.window.begin(), c.mel.window.end(), finite) ||
+        !std::all_of(c.mel.filters.begin(), c.mel.filters.end(), finite))
+        throw std::invalid_argument("granite_speech_plus invalid frontend coefficients");
     const auto a = section("audio.plan"), t = section("text.plan");
     auto am = context.backend.create_module(a.data(), a.size(), {});
     auto tm = context.backend.create_module(t.data(), t.size(), {});

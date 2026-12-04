@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -63,7 +64,7 @@ int main(int argc, char** argv) {
             try {
                 task->transcribe(mode == 0 ? nullptr : samples.data(), mode == 1 ? 66559 : 66560,
                                  c);
-            } catch (const std::exception&) {
+            } catch (const trtmc::internal::ConfigError&) {
                 rejected = true;
             }
             if (!rejected)
