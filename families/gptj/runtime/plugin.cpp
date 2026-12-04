@@ -34,5 +34,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
     return new gptj::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-        gptj::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+                              gptj::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
+                              config);
 }
