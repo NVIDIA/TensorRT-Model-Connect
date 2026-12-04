@@ -55,7 +55,8 @@ EmbeddingResult Pipeline::embed_text(const std::string& text) {
 EmbeddingResult Pipeline::embed_audio_video(Span<const float> samples, std::int32_t rate,
                                             Span<const VideoFrameView> frames) {
     const std::lock_guard<std::mutex> lock(execution_mutex_);
-    if (rate != 48000 || samples.size() != 96000 || !samples.data())
+    if (rate != kAudioProfile.sample_rate || samples.size() != kAudioProfile.sample_count ||
+        !samples.data())
         throw std::invalid_argument("pe_audio_video requires 96000 mono samples at 48000 Hz");
     if (!std::all_of(samples.data(), samples.data() + samples.size(),
                      [](float x) { return std::isfinite(x) && x >= -1 && x <= 1; }))
