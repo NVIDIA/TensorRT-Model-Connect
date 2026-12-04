@@ -4,6 +4,7 @@
  */
 
 #include "families/olmoe/runtime/pipeline.h"
+
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
@@ -29,7 +30,8 @@ void check_cuda(cudaError_t status) {
 void* fp32_buffer(ITrtModule& module, const std::string& name,
                   const std::vector<std::int64_t>& shape) {
     auto* address = module.device_ptr(name);
-    if (!address || module.tensor_shape(name) != shape || module.tensor_dtype(name) != DType::kFloat32)
+    if (!address || module.tensor_shape(name) != shape ||
+        module.tensor_dtype(name) != DType::kFloat32)
         throw std::runtime_error("olmoe invalid device tensor: " + name);
     return address;
 }
@@ -52,7 +54,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw internal::ConfigError("olmoe supports raw greedy generation");
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     const auto capacity = config_.max_sequence_length;
     constexpr std::size_t kMaximumPromptBytes = 16384;
     if (prompt.size() > kMaximumPromptBytes)
@@ -69,7 +72,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         ids.push_back(config_.bos_token_id);
     if (ids.size() > static_cast<std::size_t>(capacity - limit))
         throw internal::ConfigError("olmoe request exceeds the bundle cache capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("olmoe tokenizer emitted invalid token IDs");
     const auto width = config_.kv_width;
     const auto stream = decoder_->stream();
@@ -103,9 +107,11 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                                    cudaMemcpyDeviceToHost, stream));
         for (const auto& cache : caches)
             if (cache.past != cache.present)
-                check_cuda(cudaMemcpyAsync(cache.past, cache.present, cache.bytes, cudaMemcpyDeviceToDevice, stream));
+                check_cuda(cudaMemcpyAsync(cache.past, cache.present, cache.bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
         check_cuda(cudaStreamSynchronize(stream));
-        if (!std::all_of(result.begin(), result.end(), [](float value) { return std::isfinite(value); }))
+        if (!std::all_of(result.begin(), result.end(),
+                         [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("olmoe nonfinite engine logits");
         ++position;
         return result;
@@ -115,7 +121,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         logits = step(id);
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
-        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                                    logits.begin());
         result.token_ids.push_back(next);
         if (next == eos)
             break;
