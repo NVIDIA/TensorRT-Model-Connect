@@ -40,7 +40,11 @@ def geometry(config):
         raise NotImplementedError("jamba supports full-context causal attention")
     if {kind for kind, _ in layout(config)} != {"mamba", "attention"}:
         raise NotImplementedError("jamba requires a hybrid attention/Mamba layer layout")
-    return config["hidden_size"] // config["num_attention_heads"]
+    default_dim = config["hidden_size"] // config["num_attention_heads"]
+    dim = config.get("head_dim", default_dim)
+    if type(dim) is not int or dim <= 0:
+        raise ValueError("jamba requires a positive attention head dimension")
+    return dim
 
 
 def state_specs(config, capacity):
@@ -133,7 +137,7 @@ class Graph:
     def norm(self, x, name):
         square = self.binary(x, x, trt.ElementWiseOperation.PROD)
         variance = self.n.add_reduce(square, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
-        variance = self.binary(variance, self.constant([[self.c.get("rms_norm_eps", 1e-5)]]))
+        variance = self.binary(variance, self.constant([[self.c.get("rms_norm_eps", 1e-6)]]))
         root = self.n.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
         inverse = self.n.add_unary(root, trt.UnaryOperation.RECIP).get_output(0)
         normal = self.binary(x, inverse, trt.ElementWiseOperation.PROD)
@@ -191,7 +195,10 @@ class Graph:
         time = self.norm(time, prefix + ".dt_layernorm")
         b = self.norm(b, prefix + ".b_layernorm")
         c = self.norm(c, prefix + ".c_layernorm")
-        time = self.n.add_activation(self.linear(time, prefix + ".dt_proj"), trt.ActivationType.SOFTPLUS).get_output(0)
+        softplus = self.n.add_activation(self.linear(time, prefix + ".dt_proj"), trt.ActivationType.SOFTPLUS)
+        softplus.alpha = 1.0
+        softplus.beta = 1.0
+        time = softplus.get_output(0)
         time = self.reshape(time, (inner, 1))
         a = self.constant(-np.exp(self.w[prefix + ".A_log"]))
         decay = self.n.add_unary(self.binary(a, time, trt.ElementWiseOperation.PROD), trt.UnaryOperation.EXP).get_output(0)

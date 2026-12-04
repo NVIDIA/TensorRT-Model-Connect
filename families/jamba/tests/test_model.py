@@ -42,15 +42,16 @@ def test_checkpoint_expert_packing_and_required_selective_norm(tmp_path):
         prefix = f"model.layers.{layer}.feed_forward"
         gate_up = state.pop(prefix + ".experts.gate_up_proj")
         down = state.pop(prefix + ".experts.down_proj")
-        packed[prefix] = gate_up.numpy().transpose(0, 2, 1)
+        packed[prefix] = (gate_up.numpy().transpose(0, 2, 1), down.numpy().transpose(0, 2, 1))
         for expert in range(experts):
             state[f"{prefix}.experts.{expert}.gate_proj.weight"] = gate_up[expert, :24].contiguous()
             state[f"{prefix}.experts.{expert}.up_proj.weight"] = gate_up[expert, 24:].contiguous()
             state[f"{prefix}.experts.{expert}.down_proj.weight"] = down[expert].contiguous()
     save_file(state, tmp_path / "model.safetensors")
     weights = load_weights(tmp_path, config.to_dict())
-    for prefix, expected in packed.items():
-        np.testing.assert_array_equal(weights[prefix + ".gate_up"], expected)
+    for prefix, (gate_up, down) in packed.items():
+        np.testing.assert_array_equal(weights[prefix + ".gate_up"], gate_up)
+        np.testing.assert_array_equal(weights[prefix + ".down"], down)
     del state["model.layers.0.mamba.b_layernorm.weight"]
     save_file(state, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match="b_layernorm.weight"):

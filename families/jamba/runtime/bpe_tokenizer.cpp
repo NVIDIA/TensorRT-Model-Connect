@@ -15,6 +15,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -626,7 +627,8 @@ class BpeTokenizer final : public ITokenizer {
 
         if (text.empty()) {
             if (mAddSpecialTokens)
-                for (const auto id : mPostEosIds) result.push_back(id);
+                for (const auto id : mPostEosIds)
+                    result.push_back(id);
             return result;
         }
         auto segments = split_added_tokens(text);
@@ -646,16 +648,15 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
-        std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
-            return byte_decode(joined);
+            return byte_decode(join_vocab_tokens(ids));
         case DecoderType::kMetaspace:
-            return decode_metaspace(joined);
+            return decode_metaspace(join_vocab_tokens(ids));
         case DecoderType::kSequence:
-            return decode_sequence(joined);
+            return decode_sequence(ids);
         }
-        return byte_decode(joined);
+        return byte_decode(join_vocab_tokens(ids));
     }
 
     int32_t id_for_token(std::string_view token) const override {
@@ -905,21 +906,44 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
+    std::string decode_sequence(const std::vector<int32_t>& ids) const {
+        std::string text;
+        std::string bytes;
+        auto flush = [&]() {
+            const auto length = static_cast<int32_t>(bytes.size());
+            int32_t offset = 0;
+            while (offset < length) {
+                UChar32 codepoint;
+                U8_NEXT(bytes.data(), offset, length, codepoint);
+                if (codepoint < 0) {
+                    for (std::size_t i = 0; i < bytes.size(); ++i) {
+                        text += "\xef\xbf\xbd";
+                    }
+                    bytes.clear();
+                    return;
+                }
+            }
+            text += bytes;
+            bytes.clear();
+        };
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<std::size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            auto token = mVocab[id];
+            for (const auto& replace : mSeqDecoderReplaces)
+                token = string_replace_all(token, replace.pattern, replace.content);
+            const auto byte =
+                mSeqDecoderByteFallback && token.size() == 6 ? try_parse_byte_token(token, 0) : -1;
+            if (byte >= 0) {
+                bytes.push_back(static_cast<char>(byte));
+            } else {
+                flush();
+                text += token;
+            }
         }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
-        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
+        flush();
+        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ')
             text.erase(0, 1);
-        }
         return text;
     }
 
@@ -964,23 +988,6 @@ class BpeTokenizer final : public ITokenizer {
         if (h < 0 || l < 0)
             return -1;
         return (h << 4) | l;
-    }
-
-    static std::string apply_byte_fallback(const std::string& text) {
-        std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            int byte_val = try_parse_byte_token(text, pos);
-            if (byte_val >= 0) {
-                result.push_back(static_cast<char>(byte_val));
-                pos += 6;
-            } else {
-                result.push_back(text[pos]);
-                ++pos;
-            }
-        }
-        return result;
     }
 
     // ─── Byte-level encoding ───
@@ -1133,9 +1140,9 @@ class BpeTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+        for (const auto& tok : j.at("added_tokens")) {
+            std::string content = tok.at("content").get<std::string>();
+            int32_t id = tok.at("id").get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
@@ -1564,4 +1571,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::jamba
