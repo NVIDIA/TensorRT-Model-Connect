@@ -34,6 +34,7 @@ MAX_ABS_PROB_ERROR = 1e-3
 MAX_ABS_LOG_ODDS_ERROR = 2.0
 MAX_SDK_LOG_ODDS_DIFF = 1e-4
 MAX_SDK_REL_PROB_DIFF = 1e-5
+POLICY_VIOLATION_THRESHOLD = 0.5
 
 
 def _values(config, option):
@@ -90,6 +91,34 @@ def _probabilities_to_log_odds(probs: np.ndarray) -> np.ndarray:
     p = np.asarray(probs, dtype=np.float64)
     assert np.all((p > 0.0) & (p < 1.0)), f"log-odds requires open-interval probabilities, got {p}"
     return np.log(p) - np.log1p(-p)
+
+
+def _summarize_safety_scores(
+    labels: list[str],
+    probs: np.ndarray,
+    log_odds: np.ndarray,
+    *,
+    threshold: float = POLICY_VIOLATION_THRESHOLD,
+) -> tuple[str, list[str], str]:
+    """Build multi-label safety verdict, flagged policy list, and single-line summary text."""
+    flagged = [
+        lbl for lbl, prob in zip(labels, probs, strict=True) if float(prob) >= threshold
+    ]
+    details = ", ".join(
+        f"{lbl}={float(prob):.2e} (log-odds {float(lo):.2f})"
+        for lbl, prob, lo in zip(labels, probs, log_odds, strict=True)
+    )
+    if not flagged:
+        verdict = "safe"
+        summary = f"safe (no policy >= {threshold:g}): {details}"
+    else:
+        verdict = "flagged: " + ", ".join(flagged)
+        summary = f"flagged ({', '.join(flagged)} >= {threshold:g}): {details}"
+    return verdict, flagged, summary
+
+
+def _flagged_policy_mismatches(native_flagged: list[str], ref_flagged: list[str]) -> int:
+    return len(set(native_flagged) ^ set(ref_flagged))
 
 
 def _reference(model_dir: Path, image_path: Path) -> tuple[np.ndarray, np.ndarray, list[str]]:
@@ -290,6 +319,7 @@ def test_e2e(case_name, request, tmp_path):
     assert cpp_subset["labels"] == ["violence"]
     violence_idx = ref_labels.index("violence")
     subset_score = np.asarray(cpp_subset["scores"], dtype=np.float32)
+    assert subset_score.shape == (1,)
     subset_log_odds = _probabilities_to_log_odds(subset_score)
     assert abs(float(subset_log_odds[0]) - float(native_log_odds[violence_idx])) <= MAX_SDK_LOG_ODDS_DIFF
     np.testing.assert_allclose(
@@ -304,13 +334,19 @@ def test_e2e(case_name, request, tmp_path):
     np.save(native_path, native_log_odds.astype(np.float32))
     np.save(ref_path, ref_log_odds.astype(np.float32))
 
-    native_top = int(scores.argmax())
-    ref_top = int(expected.argmax())
+    native_verdict, native_flagged, native_summary = _summarize_safety_scores(
+        ref_labels, scores, native_log_odds
+    )
+    ref_verdict, ref_flagged, ref_summary = _summarize_safety_scores(
+        ref_labels, expected, ref_log_odds
+    )
+    flagged_mismatches = _flagged_policy_mismatches(native_flagged, ref_flagged)
     record_evidence(
         "native",
         {
-            "label": ref_labels[native_top],
-            "top_class": native_top,
+            "verdict": native_verdict,
+            "flagged_policies": native_flagged,
+            "text": native_summary,
             "scores": {lbl: float(s) for lbl, s in zip(ref_labels, scores, strict=True)},
             "log_odds": {
                 lbl: float(v) for lbl, v in zip(ref_labels, native_log_odds, strict=True)
@@ -321,8 +357,9 @@ def test_e2e(case_name, request, tmp_path):
     record_evidence(
         "reference",
         {
-            "label": ref_labels[ref_top],
-            "top_class": ref_top,
+            "verdict": ref_verdict,
+            "flagged_policies": ref_flagged,
+            "text": ref_summary,
             "scores": {lbl: float(s) for lbl, s in zip(ref_labels, expected, strict=True)},
             "log_odds": {lbl: float(v) for lbl, v in zip(ref_labels, ref_log_odds, strict=True)},
             "probabilities": expected,
@@ -346,12 +383,12 @@ def test_e2e(case_name, request, tmp_path):
             max_log_odds_err <= MAX_ABS_LOG_ODDS_ERROR,
         ),
         (
-            "top_class",
-            "Highest-scoring policy index",
-            native_top,
+            "flagged_policy_mismatches",
+            f"Flagged policy set mismatches (threshold >= {POLICY_VIOLATION_THRESHOLD:g})",
+            flagged_mismatches,
             "==",
-            ref_top,
-            native_top == ref_top,
+            0,
+            flagged_mismatches == 0 and native_flagged == ref_flagged,
         ),
     ]
     record_evidence(
@@ -376,6 +413,9 @@ def test_e2e(case_name, request, tmp_path):
             ],
         },
     )
+    assert native_flagged == ref_flagged, (
+        f"Flagged policy mismatch: native={native_flagged} ref={ref_flagged}"
+    )
     assert all(c[-1] for c in checks), (
         f"ShieldGemma 2 parity failed: native_probs={scores.tolist()} "
         f"ref_probs={expected.tolist()} native_log_odds={native_log_odds.tolist()} "
@@ -384,6 +424,5 @@ def test_e2e(case_name, request, tmp_path):
     print(
         f"ShieldGemma 2 BF16: max_abs_prob_err={max_abs_err:.6g}, "
         f"max_abs_log_odds_err={max_log_odds_err:.4f}, "
-        f"native_probs={dict(zip(ref_labels, scores.tolist(), strict=True))}, "
-        f"ref_probs={dict(zip(ref_labels, expected.tolist(), strict=True))}"
+        f"native={native_summary} | ref={ref_summary}"
     )
