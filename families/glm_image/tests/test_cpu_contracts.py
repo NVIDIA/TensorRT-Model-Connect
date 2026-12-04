@@ -76,6 +76,48 @@ def test_safetensors_header_validation_rejects_wrong_shape_and_dtype(tmp_path: P
     with pytest.raises(KeyError, match="missing required tensor"):
         validate_expected_tensors(comp, {"missing": (1,)})
 
+    # Reject non-integer / boolean / string tensor dimensions in safetensors headers.
+    import json
+    import struct
+
+    for bad_shape in ([4.5, 8], [True, 8], ["4", 8], [-1, 8]):
+        bad_dir = tmp_path / f"bad_shape_{type(bad_shape[0]).__name__}_{bad_shape[0]}"
+        bad_dir.mkdir()
+        hdr = json.dumps(
+            {"a": {"dtype": "F32", "shape": bad_shape, "data_offsets": [0, 128]}}
+        ).encode()
+        (bad_dir / "model.safetensors").write_bytes(
+            struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 128
+        )
+        with pytest.raises(ValueError, match="dimension"):
+            inspect_headers(bad_dir)
+
+    # Reject shard path traversal (../ and absolute paths) in safetensors index files.
+    for idx_i, bad_shard in enumerate(("../outside.safetensors", "/etc/passwd")):
+        trav_dir = tmp_path / f"trav_{idx_i}"
+        trav_dir.mkdir()
+        (trav_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": bad_shard}}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="escapes"):
+            inspect_headers(trav_dir)
+
+    # Sharded checkpoint opened via relative Path(".") must succeed.
+    rel_dir = tmp_path / "rel_sharded"
+    rel_dir.mkdir()
+    save_file({"w": np.zeros((2, 2), dtype=np.float32)}, str(rel_dir / "part-01.safetensors"))
+    (rel_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "part-01.safetensors"}}), encoding="utf-8"
+    )
+    import os
+
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(rel_dir)
+        assert inspect_headers(Path(".")) == {"w": ("F32", (2, 2))}
+    finally:
+        os.chdir(old_cwd)
+
 
 def test_real_checkpoint_parsers_accept_official_glm_image_config() -> None:
     # Exact config dicts of zai-org/GLM-Image @ 2c433cc0.
@@ -144,6 +186,42 @@ def test_real_checkpoint_parsers_accept_official_glm_image_config() -> None:
             "time_embed_dim": 512,
         }
     )
+    pinned_mean = [
+        -0.2080078125,
+        1.875,
+        -0.470703125,
+        -1.265625,
+        -1.421875,
+        0.77734375,
+        -0.3671875,
+        -0.9453125,
+        0.318359375,
+        0.7734375,
+        -0.1884765625,
+        -0.022216796875,
+        -0.220703125,
+        -1.59375,
+        -0.81640625,
+        -0.255859375,
+    ]
+    pinned_std = [
+        3.0625,
+        2.203125,
+        2.265625,
+        4.84375,
+        2.5,
+        3.9375,
+        2.203125,
+        3.03125,
+        2.1875,
+        2.046875,
+        2.71875,
+        2.390625,
+        2.390625,
+        2.453125,
+        2.25,
+        2.15625,
+    ]
     vae_cfg = parse_vae_config(
         {
             "_class_name": "AutoencoderKL",
@@ -152,8 +230,8 @@ def test_real_checkpoint_parsers_accept_official_glm_image_config() -> None:
             "force_upcast": True,
             "in_channels": 3,
             "latent_channels": 16,
-            "latents_mean": [0.0] * 16,
-            "latents_std": [1.0] * 16,
+            "latents_mean": pinned_mean,
+            "latents_std": pinned_std,
             "layers_per_block": 3,
             "mid_block_add_attention": False,
             "norm_num_groups": 32,
@@ -162,6 +240,8 @@ def test_real_checkpoint_parsers_accept_official_glm_image_config() -> None:
             "use_post_quant_conv": False,
         }
     )
+    assert list(vae_cfg.latents_mean) == pinned_mean
+    assert list(vae_cfg.latents_std) == pinned_std
     sched_cfg = parse_scheduler_config(
         {
             "_class_name": "FlowMatchEulerDiscreteScheduler",

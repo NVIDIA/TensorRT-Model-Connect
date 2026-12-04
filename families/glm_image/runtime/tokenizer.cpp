@@ -518,7 +518,8 @@ GlmBpeTokenizer::GlmBpeTokenizer(const char* json_bytes, std::size_t json_size,
         if (it_l == base_vocab_.end() || it_r == base_vocab_.end() || it_m == base_vocab_.end())
             throw std::runtime_error("glm_image BPE merge references token outside base vocab");
         const std::uint64_t key = pack_pair(it_l->second, it_r->second);
-        merges_.emplace(key, std::make_pair(rank, it_m->second));
+        // Match Hugging Face tokenizers: later occurrences overwrite earlier ranks.
+        merges_[key] = std::make_pair(rank, it_m->second);
         ++rank;
     }
 
@@ -839,19 +840,31 @@ std::vector<std::int32_t> GlmBpeTokenizer::encode(std::string_view text,
         return ids;
 
     // Split around added tokens (left-most, longest match at equal position), keeping added
-    // tokens strictly outside base BPE.
+    // tokens strictly outside base BPE. Cache each token's next occurrence so absent or later
+    // tokens are never rescanned across repeated matches.
+    std::vector<std::size_t> next_pos(added_tokens_.size(), 0);
+    std::vector<bool> initialized(added_tokens_.size(), false);
     std::size_t pos = 0;
     while (pos < text.size()) {
+        if (ids.size() >= max_tokens)
+            throw std::invalid_argument("glm_image prompt exceeds max_ar_seq_len token budget");
         std::size_t best_pos = std::string_view::npos;
         const AddedToken* best_tok = nullptr;
-        for (const auto& tok : added_tokens_) {
-            const std::size_t found = text.find(tok.content, pos);
+        for (std::size_t idx = 0; idx < added_tokens_.size(); ++idx) {
+            if (!initialized[idx]) {
+                next_pos[idx] = text.find(added_tokens_[idx].content, pos);
+                initialized[idx] = true;
+            } else if (next_pos[idx] != std::string_view::npos && next_pos[idx] < pos) {
+                next_pos[idx] = text.find(added_tokens_[idx].content, pos);
+            }
+            const std::size_t found = next_pos[idx];
             if (found == std::string_view::npos)
                 continue;
-            if (found < best_pos || (found == best_pos && best_tok != nullptr &&
-                                     tok.content.size() > best_tok->content.size())) {
+            if (found < best_pos ||
+                (found == best_pos && best_tok != nullptr &&
+                 added_tokens_[idx].content.size() > best_tok->content.size())) {
                 best_pos = found;
-                best_tok = &tok;
+                best_tok = &added_tokens_[idx];
                 if (best_pos == pos)
                     break; // sorted longest-first, so first match at pos is optimal
             }

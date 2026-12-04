@@ -407,15 +407,76 @@ void test_runtime_config_validation() {
     check_throws([&] { (void)parse_runtime_config(bad_theta.dump()); },
                  "reject rope_theta underflowing to float32 zero");
 
-    // Reject duplicate JSON keys in runtime.json and tokenizer.json.
-    check_throws([&] { (void)parse_runtime_config(R"({"format":1,"format":2})"); },
-                 "reject duplicate JSON keys in runtime_config");
-    check_throws(
-        [&] {
-            const std::string dup = R"({"version":"1.0","version":"1.0"})";
-            (void)GlmBpeTokenizer(dup.data(), dup.size(), 16);
-        },
-        "reject duplicate JSON keys in tokenizer.json");
+    // Repeated BPE merge pair: last rank wins matching Hugging Face tokenizers.
+    // Rules (a,b), (b,c), (a,b) give (a,b) rank 2 > (b,c) rank 1, so "abc" -> [a, bc].
+    {
+        json j_dup_merge = make_base_tokenizer_json(false);
+        j_dup_merge["model"]["vocab"]["ab"] = 256;
+        j_dup_merge["model"]["vocab"]["bc"] = 257;
+        j_dup_merge["model"]["merges"] = json::array({"a b", "b c", "a b"});
+        const auto s = j_dup_merge.dump();
+        GlmBpeTokenizer tok_rep(s.data(), s.size(), 264);
+        check(tok_rep.encode("abc", 16) == std::vector<std::int32_t>{'a', 257},
+              "repeated BPE pair uses last rank matching Hugging Face tokenizers");
+    }
+
+    // Nested opening curly quotes scan in linear time and emit only the innermost span.
+    {
+        std::string nested;
+        for (int i = 0; i < 4000; ++i)
+            nested += "\xE2\x80\x9C";
+        nested += "INNER\xE2\x80\x9D";
+        check(extract_glyph_texts(nested) == std::vector<std::string>{"INNER"},
+              "nested opening curly quotes extract innermost span in linear time");
+    }
+
+    // Reject duplicate JSON keys using otherwise-valid fixtures with identical duplicate values.
+    {
+        const std::string valid_str = valid.dump();
+        const auto valid_cfg = parse_runtime_config(valid_str);
+        check(valid_cfg.image_height == 512, "non-duplicate control runtime.json parses");
+        // Insert duplicate identical key inside the valid object.
+        const std::string dup_rt = "{\"format\":1," + valid_str.substr(1);
+        bool saw_dup_rt = false;
+        try {
+            (void)parse_runtime_config(dup_rt);
+        } catch (const std::exception& e) {
+            saw_dup_rt = std::string(e.what()).find("duplicate") != std::string::npos;
+        }
+        check(saw_dup_rt, "reject duplicate JSON key in otherwise-valid runtime.json");
+
+        const std::string valid_tok = make_base_tokenizer_json(true).dump();
+        (void)GlmBpeTokenizer(valid_tok.data(), valid_tok.size(), 264);
+        const std::string dup_tok = "{\"version\":\"1.0\"," + valid_tok.substr(1);
+        bool saw_dup_tok = false;
+        try {
+            (void)GlmBpeTokenizer(dup_tok.data(), dup_tok.size(), 264);
+        } catch (const std::exception& e) {
+            saw_dup_tok = std::string(e.what()).find("duplicate") != std::string::npos;
+        }
+        check(saw_dup_tok, "reject duplicate JSON key in otherwise-valid tokenizer.json");
+    }
+
+    // Reject max_ar_seq_len that leaves fewer than 5 tokens for the fixed prompt suffix.
+    {
+        auto tight = valid;
+        tight["max_ar_seq_len"] = 514;
+        check_throws([&] { (void)parse_runtime_config(tight.dump()); },
+                     "reject max_ar_seq_len too small for AR prompt suffix");
+    }
+
+    // SplitMix64::next_open_unit() must stay strictly in (0, 1) even when next_u64() returns
+    // 0xFFFFFFFFFFFFFFFF (all upper 53 bits set; old 53-bit scaling rounded this draw to 1.0).
+    {
+        constexpr std::uint64_t kAllOnesSeed = 0x31628AF67B2131ABULL;
+        SplitMix64 check_u64(kAllOnesSeed);
+        check(check_u64.next_u64() == 0xFFFFFFFFFFFFFFFFULL,
+              "inverse SplitMix64 seed produces all-ones draw");
+        SplitMix64 max_rng(kAllOnesSeed);
+        const double max_u = max_rng.next_open_unit();
+        check(max_u > 0.0 && max_u < 1.0,
+              "SplitMix64::next_open_unit stays strictly below 1.0 on all-ones 64-bit output");
+    }
 
     // Verify 3D M-RoPE decode positions for 512x512 (preview 16x16, target 16x16, EOS).
     const auto pos = build_ar_decode_positions(10, cfg);

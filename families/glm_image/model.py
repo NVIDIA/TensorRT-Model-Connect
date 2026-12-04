@@ -25,6 +25,7 @@ from .config import (
     parse_ar_text_config,
     parse_byt5_config,
     parse_dit_config,
+    parse_json_object_bytes,
     parse_prompt_tokens_config,
     parse_scheduler_config,
     parse_vae_config,
@@ -99,7 +100,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if not tokenizer_path.is_file():
         raise FileNotFoundError(f"GLM-Image checkpoint is missing {tokenizer_path}")
     tokenizer_bytes = tokenizer_path.read_bytes()
-    tokenizer_raw = load_json_object(tokenizer_path)
+    tokenizer_raw = parse_json_object_bytes(tokenizer_bytes, str(tokenizer_path))
     token_to_id = validate_ar_tokenizer_json(tokenizer_raw, ar_config.vocab_size)
     prompt_tokens = parse_prompt_tokens_config(model_dir / "processor", token_to_id, ar_config)
     del tokenizer_raw, token_to_id

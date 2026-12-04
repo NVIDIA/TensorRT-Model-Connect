@@ -20,9 +20,11 @@ std::uint64_t SplitMix64::next_u64() noexcept {
 }
 
 double SplitMix64::next_open_unit() noexcept {
-    // 53 random bits mapped strictly into (0, 1): ((bits + 0.5) * 2^-53).
-    constexpr double kScale = 1.0 / 9007199254740992.0; // 2^-53
-    const std::uint64_t bits = next_u64() >> 11;
+    // 52 random bits mapped strictly into (0, 1): ((bits + 0.5) * 2^-52).
+    // Both endpoints (0.5 * 2^-52 and (2^52 - 0.5) * 2^-52) are exact in binary64, so this
+    // never rounds to 0.0 or 1.0 (avoiding zero radius in Box-Muller).
+    constexpr double kScale = 1.0 / 4503599627370496.0; // 2^-52
+    const std::uint64_t bits = next_u64() >> 12;
     return (static_cast<double>(bits) + 0.5) * kScale;
 }
 

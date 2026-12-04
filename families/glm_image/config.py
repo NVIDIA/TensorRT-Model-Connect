@@ -59,14 +59,34 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_lone_surrogates(value: Any, *, context: str) -> None:
+    if isinstance(value, str):
+        for ch in value:
+            if 0xD800 <= ord(ch) <= 0xDFFF:
+                raise ValueError(f"{context} contains unpaired Unicode surrogate")
+    elif isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item, context=context)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_lone_surrogates(k, context=context)
+            _reject_lone_surrogates(v, context=context)
+
+
+def parse_json_object_bytes(raw_bytes: bytes, context: str) -> dict[str, Any]:
+    """Parse UTF-8 JSON bytes into a dict while rejecting duplicate keys and lone surrogates."""
+    raw = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context} must contain a JSON object")
+    _reject_lone_surrogates(raw, context=context)
+    return raw
+
+
 def load_json_object(path: Path) -> dict[str, Any]:
-    """Read a JSON object while rejecting duplicate keys and non-object roots."""
+    """Read a JSON object while rejecting duplicate keys, lone surrogates, and non-object roots."""
     if not path.is_file():
         raise FileNotFoundError(f"GLM-Image checkpoint is missing {path}")
-    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} must contain a JSON object")
-    return raw
+    return parse_json_object_bytes(path.read_bytes(), str(path))
 
 
 def require_bool(obj: dict[str, Any], key: str, *, context: str) -> bool:
@@ -555,11 +575,11 @@ def parse_ar_generation_config(path: Path, ar_config: ArTextConfig) -> ArGenerat
         if val is None:
             continue
         raise ValueError(f"unsupported generation_config.{key}={val!r} in GLM-Image AR decoder")
-    do_sample = (
+    # Validate do_sample type if present, but keep pipeline default True (diffusers 0.42.1
+    # GlmImagePipeline passes do_sample=True explicitly; callers can override via ar_do_sample).
+    if "do_sample" in raw:
         require_bool(raw, "do_sample", context="generation_config")
-        if "do_sample" in raw
-        else PIPELINE_DEFAULT_DO_SAMPLE
-    )
+    do_sample = PIPELINE_DEFAULT_DO_SAMPLE
     temperature = (
         require_float(raw, "temperature", context="generation_config", minimum=0.0)
         if "temperature" in raw

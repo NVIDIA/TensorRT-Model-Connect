@@ -35,7 +35,8 @@ std::vector<std::array<std::int32_t, 3>> build_ar_decode_positions(std::int32_t 
 RotaryTable build_ar_step_rope(const std::array<std::int32_t, 3>& pos, const ArRuntimeConfig& ar);
 
 // Samples or argmax-selects one vision token in [0, vision_vocab_size).
-// top_k == 0 selects full vocabulary; !do_sample or temperature == 0 or top_k == 1 is greedy.
+// !do_sample or temperature == 0 is greedy argmax. When sampling, top_k == 0 uses the full
+// vocabulary and top_k >= 1 retains all candidates >= the kth-largest logit (preserving ties).
 std::int32_t sample_ar_token(const float* logits, std::int32_t vocab_size, bool do_sample,
                              double temperature, double top_p, std::int32_t top_k, SplitMix64& rng);
 

@@ -16,27 +16,46 @@ namespace {
 
 void collect_delimited(std::string_view text, std::string_view open, std::string_view close,
                        std::vector<std::string>& out) {
-    // Matches re.findall(f"{open}([^{open}{close}]*){close}", text) non-overlapping left-to-right.
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        const std::size_t start = text.find(open, pos);
-        if (start == std::string_view::npos)
-            break;
-        const std::size_t content_start = start + open.size();
-        const std::size_t end = text.find(close, content_start);
-        if (end == std::string_view::npos)
-            break;
-        // When open != close, check whether another open appears before close (excluded char
-        // class).
-        if (open != close) {
-            const std::size_t inner_open = text.find(open, content_start);
-            if (inner_open != std::string_view::npos && inner_open < end) {
-                pos = inner_open;
-                continue;
-            }
+    // Matches re.findall(f"{open}([^{open}{close}]*){close}", text) in linear time.
+    if (open == close) {
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            const std::size_t start = text.find(open, pos);
+            if (start == std::string_view::npos)
+                break;
+            const std::size_t content_start = start + open.size();
+            const std::size_t end = text.find(close, content_start);
+            if (end == std::string_view::npos)
+                break;
+            out.emplace_back(text.substr(content_start, end - content_start));
+            pos = end + close.size();
         }
-        out.emplace_back(text.substr(content_start, end - content_start));
-        pos = end + close.size();
+        return;
+    }
+
+    // Asymmetric delimiters: strict O(N) scan — each cursor only searches forward when passed.
+    std::size_t pos = 0;
+    std::size_t active_content = std::string_view::npos;
+    std::size_t next_open = text.find(open, 0);
+    std::size_t next_close = text.find(close, 0);
+    while (next_open != std::string_view::npos || next_close != std::string_view::npos) {
+        if (next_open != std::string_view::npos &&
+            (next_close == std::string_view::npos || next_open < next_close)) {
+            active_content = next_open + open.size();
+            pos = active_content;
+            next_open = text.find(open, pos);
+            if (next_close != std::string_view::npos && next_close < pos)
+                next_close = text.find(close, pos);
+        } else {
+            if (active_content != std::string_view::npos) {
+                out.emplace_back(text.substr(active_content, next_close - active_content));
+                active_content = std::string_view::npos;
+            }
+            pos = next_close + close.size();
+            next_close = text.find(close, pos);
+            if (next_open != std::string_view::npos && next_open < pos)
+                next_open = text.find(open, pos);
+        }
     }
 }
 

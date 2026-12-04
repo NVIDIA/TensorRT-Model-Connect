@@ -499,4 +499,5 @@ def test_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> 
         text=True,
         check=False,
     )
-    assert bad_proc.returncode != 0
+    assert bad_proc.returncode > 0
+    assert "rebuild for another resolution" in bad_proc.stderr

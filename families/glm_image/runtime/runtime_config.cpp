@@ -270,8 +270,11 @@ RuntimeConfig parse_runtime_config(const std::string& json_text) {
 
     if (cfg.image_seq_len() > cfg.scheduler.max_image_seq_len)
         throw std::runtime_error("glm_image image_seq_len exceeds scheduler.max_image_seq_len");
-    if (static_cast<std::int64_t>(cfg.ar_max_new_tokens()) + 1 > cfg.max_ar_seq_len)
-        throw std::runtime_error("glm_image max_ar_seq_len cannot fit AR generation tokens");
+    // Prompt suffix always emits at least 5 marker tokens (<sop>, grid_h, grid_w, <eop>, <bos>).
+    // Exact tokenized suffix capacity is also verified against the loaded tokenizer in Pipeline.
+    if (static_cast<std::int64_t>(cfg.ar_max_new_tokens()) + 5 > cfg.max_ar_seq_len)
+        throw std::runtime_error(
+            "glm_image max_ar_seq_len cannot fit AR generation tokens and suffix");
 
     return cfg;
 }

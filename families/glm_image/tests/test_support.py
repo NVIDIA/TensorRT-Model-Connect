@@ -176,6 +176,19 @@ def test_generation_config_uses_transformers_defaults_and_byt5_rejects_custom_to
     assert defaults.top_p == 1.0
     assert defaults.top_k == 50
 
+    # Even when generation_config.json sets do_sample=false, bundle keeps Diffusers pipeline default True.
+    gen_path.write_text(json.dumps({"do_sample": False}), encoding="utf-8")
+    assert parse_ar_generation_config(gen_path, ar_cfg).do_sample is True
+
+    # Lone UTF-16 surrogates in JSON keys or values must be rejected before bundle build.
+    from families.glm_image.config import parse_json_object_bytes
+
+    with pytest.raises(ValueError, match="surrogate"):
+        parse_json_object_bytes(b'{"a": "\\uD800"}', "surrogate_test")
+    assert parse_json_object_bytes(b'{"ok": "\\uD83D\\uDE00"}', "valid_pair") == {
+        "ok": "\U0001f600"
+    }
+
     for bad_gen in (
         {"repetition_penalty": 2.0},
         {"min_new_tokens": 5},
@@ -375,9 +388,19 @@ def test_unicode_tables_generator_produces_valid_header(tmp_path) -> None:
     for table in ("kLetters", "kNumbers", "kSpaces"):
         assert f"constexpr Range {table}[]" in gen_text
         assert f"constexpr Range {table}[]" in checked_in
-    # Both generated and checked-in headers must carry valid non-overlapping hex ranges.
+    # Parse each table independently and verify strictly increasing, non-overlapping ranges.
     pair_re = re.compile(r"\{0x([0-9A-Fa-f]+)u,\s*0x([0-9A-Fa-f]+)u\}")
     for text in (gen_text, checked_in):
-        pairs = [(int(a, 16), int(b, 16)) for a, b in pair_re.findall(text)]
-        assert len(pairs) > 500
-        assert all(lo <= hi for lo, hi in pairs)
+        total = 0
+        for table in ("kLetters", "kNumbers", "kSpaces"):
+            m = re.search(rf"constexpr Range {table}\[\]\s*=\s*\{{(.*?)\}};", text, flags=re.S)
+            assert m is not None, f"missing table {table}"
+            pairs = [(int(a, 16), int(b, 16)) for a, b in pair_re.findall(m.group(1))]
+            assert len(pairs) >= 5
+            prev_hi = -1
+            for lo, hi in pairs:
+                assert lo <= hi
+                assert prev_hi < lo, f"{table} out of order or overlapping: {prev_hi:#x} >= {lo:#x}"
+                prev_hi = hi
+            total += len(pairs)
+        assert total > 500

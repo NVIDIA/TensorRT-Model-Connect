@@ -6,12 +6,30 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 
 _ALLOWED_DTYPES = frozenset({"BF16", "F32", "F16"})
+
+
+def _validated_shard_path(component_dir: Path, shard_name: object, index_path: Path) -> Path:
+    if not isinstance(shard_name, str) or not shard_name:
+        raise ValueError(f"invalid shard filename {shard_name!r} in {index_path}")
+    if "\\" in shard_name or "\x00" in shard_name:
+        raise ValueError(f"unsafe shard filename {shard_name!r} in {index_path}")
+    rel = PurePosixPath(shard_name)
+    if rel.is_absolute() or any(part in ("..", "") for part in rel.parts):
+        raise ValueError(f"shard filename {shard_name!r} escapes {component_dir}")
+    # Lexical containment check via abspath (without resolving symlinks) so relative dirs like
+    # Path(".") and Hugging Face snapshot symlinks both work.
+    base_abs = os.path.abspath(os.fspath(component_dir))
+    joined_abs = os.path.abspath(os.path.join(base_abs, *rel.parts))
+    if os.path.commonpath([base_abs, joined_abs]) != base_abs or joined_abs == base_abs:
+        raise ValueError(f"shard filename {shard_name!r} escapes {component_dir}")
+    return component_dir.joinpath(*rel.parts)
 
 
 def _shard_paths(component_dir: Path) -> list[Path]:
@@ -30,10 +48,17 @@ def _shard_paths(component_dir: Path) -> list[Path]:
     for index_path in index_candidates:
         if index_path.is_file():
             raw = json.loads(index_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError(f"invalid index JSON in {index_path}")
             weight_map = raw.get("weight_map")
             if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError(f"invalid weight_map in {index_path}")
-            shards = sorted({component_dir / str(shard) for shard in weight_map.values()})
+            shards = sorted(
+                {
+                    _validated_shard_path(component_dir, shard, index_path)
+                    for shard in weight_map.values()
+                }
+            )
             for shard in shards:
                 if not shard.is_file():
                     raise FileNotFoundError(f"missing safetensors shard {shard}")
@@ -75,11 +100,22 @@ def inspect_headers(component_dir: Path) -> dict[str, tuple[str, tuple[int, ...]
         for name, meta in _read_header(shard).items():
             if name in info:
                 raise ValueError(f"duplicate tensor {name!r} across shards in {component_dir}")
-            dtype = str(meta["dtype"])
-            shape = tuple(int(dim) for dim in meta["shape"])
-            if dtype not in _ALLOWED_DTYPES:
+            if not isinstance(meta, dict) or "dtype" not in meta or "shape" not in meta:
+                raise ValueError(f"malformed header entry for tensor {name!r} in {shard}")
+            dtype = meta["dtype"]
+            if not isinstance(dtype, str) or dtype not in _ALLOWED_DTYPES:
                 raise ValueError(f"unsupported dtype {dtype!r} for tensor {name!r} in {shard}")
-            info[name] = (dtype, shape)
+            raw_shape = meta["shape"]
+            if not isinstance(raw_shape, list):
+                raise ValueError(f"tensor {name!r} shape must be a list in {shard}")
+            dims: list[int] = []
+            for dim in raw_shape:
+                if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+                    raise ValueError(
+                        f"tensor {name!r} has invalid non-integer/negative dimension {dim!r} in {shard}"
+                    )
+                dims.append(dim)
+            info[name] = (dtype, tuple(dims))
     return info
 
 

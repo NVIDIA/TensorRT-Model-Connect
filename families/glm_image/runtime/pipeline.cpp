@@ -99,13 +99,23 @@ Pipeline::Pipeline(Engines engines, std::unique_ptr<GlmBpeTokenizer> tokenizer,
         throw std::invalid_argument("glm_image requires four engines and a tokenizer");
     }
 
-    // Validate tokenizer IDs against runtime.json.
+    // Validate tokenizer IDs and fixed T2I prompt suffix capacity against runtime.json.
     if (tokenizer_->token_id(config_.ar.bos_token) != config_.ar.bos_token_id ||
         tokenizer_->token_id(config_.ar.eos_token) != config_.ar.eos_token_id ||
         tokenizer_->token_id(config_.ar.grid_bos_token) != config_.ar.grid_bos_token_id ||
         tokenizer_->token_id(config_.ar.grid_eos_token) != config_.ar.grid_eos_token_id ||
         tokenizer_->total_vocab_size() > config_.ar.vocab_size) {
         throw std::runtime_error("glm_image tokenizer.json disagrees with runtime.json");
+    }
+    const std::int32_t max_new = config_.ar_max_new_tokens();
+    if (max_new >= config_.max_ar_seq_len)
+        throw std::runtime_error("glm_image max_ar_seq_len cannot fit AR generation tokens");
+    const auto suffix_ids =
+        tokenizer_->encode(format_ar_t2i_prompt("", config_),
+                           static_cast<std::size_t>(config_.max_ar_seq_len - max_new));
+    if (suffix_ids.empty() ||
+        static_cast<std::int64_t>(suffix_ids.size()) + max_new > config_.max_ar_seq_len) {
+        throw std::runtime_error("glm_image max_ar_seq_len cannot fit required AR prompt suffix");
     }
 
     // Validate AR embedding table byte size.
@@ -244,7 +254,8 @@ Pipeline::Pipeline(Engines engines, std::unique_ptr<GlmBpeTokenizer> tokenizer,
         {"ar_top_p", ConfigKind::F64, config_.ar.default_top_p,
          "Nucleus top-p probability cutoff for the AR stage in (0, 1]"},
         {"ar_top_k", ConfigKind::I64, std::int64_t{config_.ar.default_top_k},
-         "Top-k cutoff for the AR stage (>= 0; 0 uses full vision vocab, 1 selects greedy)"},
+         "Top-k cutoff for the AR stage (>= 0; 0 uses full vision vocab; retains ties at the "
+         "cutoff)"},
     };
 }
 

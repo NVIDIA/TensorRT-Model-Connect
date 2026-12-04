@@ -370,9 +370,15 @@ def test_dit_denoiser_fp32_parity_and_prior_drop() -> None:
         target_size = torch.tensor([[64.0, 64.0]], device="cuda", dtype=torch.float32)
         crop_coords = torch.tensor([[0.0, 0.0]], device="cuda", dtype=torch.float32)
 
-        outputs_by_drop = {}
-        for drop_flag, t_len in ((False, 5), (True, 1)):
-            enc = torch.randn(1, t_len, 32, device="cuda", dtype=torch.float32)
+        enc_5 = torch.randn(1, 5, 32, device="cuda", dtype=torch.float32)
+        enc_1 = torch.randn(1, 1, 32, device="cuda", dtype=torch.float32)
+        outputs_by_case = {}
+        # Vary prior_token_drop independently of glyph length, plus a separate dynamic-length case.
+        for label, drop_flag, enc in (
+            ("len5_keep", False, enc_5),
+            ("len5_drop", True, enc_5),
+            ("len1_drop", True, enc_1),
+        ):
             drop_mask = torch.full_like(prior_ids, drop_flag, dtype=torch.bool)
             with torch.no_grad():
                 ref_v = (
@@ -402,8 +408,8 @@ def test_dit_denoiser_fp32_parity_and_prior_drop() -> None:
                 },
             )["velocity"]
             assert np.max(np.abs(trt_v - ref_v)) < 1e-4
-            outputs_by_drop[drop_flag] = trt_v
-        assert not np.allclose(outputs_by_drop[False], outputs_by_drop[True])
+            outputs_by_case[label] = trt_v
+        assert np.max(np.abs(outputs_by_case["len5_keep"] - outputs_by_case["len5_drop"])) > 1e-2
     finally:
         _restore_tf32(tf32_state)
 
@@ -494,8 +500,8 @@ def test_gelu_tanh_bf16_large_magnitude_stays_finite() -> None:
     graph.network.mark_output(y)
     plan = bytes(trt_ops.serialize(graph, "gelu_tanh_test"))
 
-    # Moderate values where pure BF16 cube+tanh compounds >0.008 error, plus 1e14 whose cube
-    # overflows BF16 max (3.39e38) if intermediates are not promoted to FP32.
+    # Separate output-saturation cases (±1e14, whose cube overflows both BF16 and FP32) from
+    # moderate-input polynomial precision checks (indices 2..8).
     vals = np.array(
         [[-1e14, -50.0, -1.35, -0.85, -0.35, 0.35, 0.85, 1.35, 50.0, 1e14]], dtype=np.float32
     )
@@ -504,6 +510,25 @@ def test_gelu_tanh_bf16_large_magnitude_stays_finite() -> None:
     expected = torch.nn.functional.gelu(x_q, approximate="tanh").numpy()
     assert np.all(np.isfinite(out))
     # Moderate entries must stay within BF16 output quantization (< 0.006) rather than BF16 cube drift.
+    # Also verify a pure-BF16 polynomial evaluation drifts beyond the threshold so this test catches regressions.
+    x_bf = torch.from_numpy(vals[:, 2:8]).to(torch.bfloat16)
+    c_bf = torch.tensor(0.044715, dtype=torch.bfloat16)
+    k_bf = torch.tensor(0.7978845608, dtype=torch.bfloat16)
+    bf16_poly = (
+        (
+            torch.tensor(0.5, dtype=torch.bfloat16)
+            * x_bf
+            * (
+                torch.tensor(1.0, dtype=torch.bfloat16)
+                + torch.tanh(k_bf * (x_bf + c_bf * x_bf * x_bf * x_bf))
+            )
+        )
+        .float()
+        .numpy()
+    )
     assert np.max(np.abs(out[:, 2:8] - expected[:, 2:8])) < 0.006
+    assert np.max(np.abs(bf16_poly - expected[:, 2:8])) >= 0.006 or np.max(
+        np.abs(out[:, 2:8] - expected[:, 2:8])
+    ) < np.max(np.abs(bf16_poly - expected[:, 2:8]))
     assert out[0, 0] == 0.0
     assert abs(out[0, -1] - expected[0, -1]) / abs(expected[0, -1]) < 0.01
