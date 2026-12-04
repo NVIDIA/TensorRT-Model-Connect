@@ -20,6 +20,12 @@ def geometry(config):
                 "max_position_embeddings", "vocab_size", "type_vocab_size"):
         if type(config.get(key)) is not int or config[key] <= 0:
             raise ValueError(f"xmod requires positive integer {key}")
+    padding = config.get("pad_token_id")
+    if type(padding) is not int or not 0 <= padding < config["vocab_size"]:
+        raise ValueError("xmod requires a valid pad_token_id")
+    epsilon = config.get("layer_norm_eps")
+    if type(epsilon) not in (float, int) or not np.isfinite(epsilon) or epsilon <= 0:
+        raise ValueError("xmod requires a positive finite layer_norm_eps")
     if config["hidden_size"] % config["num_attention_heads"]:
         raise ValueError("xmod hidden width must be divisible by the head count")
     if config.get("hidden_act", "gelu") != "gelu" or config.get("position_embedding_type", "absolute") != "absolute":
@@ -54,7 +60,7 @@ def required_shapes(config):
         for name, shape in (("intermediate.dense.weight", (inner, width)), ("intermediate.dense.bias", (inner,)),
                             ("output.dense.weight", (width, inner)), ("output.dense.bias", (width,))):
             required[prefix + name] = shape
-        bottleneck = width // config["adapter_reduction_factor"]
+        bottleneck = width // config.get("adapter_reduction_factor", 2)
         for name, shape in (("dense1.weight", (bottleneck, width)), ("dense1.bias", (bottleneck,)),
                             ("dense2.weight", (width, bottleneck)), ("dense2.bias", (width,))):
             required[prefix + "output.adapter_modules.en_XX." + name] = shape
@@ -64,6 +70,8 @@ def required_shapes(config):
 def load_weights(root, config):
     required = required_shapes(config)
     path = root / "pytorch_model.bin"
+    if torch.__version__ < "2.10.0":
+        raise RuntimeError("xmod requires PyTorch 2.10 or later for legacy checkpoint loading")
     state = torch.load(path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path))
     weights = {}
     for name, shape in required.items():
@@ -182,16 +190,19 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
-    capacity = request.max_sequence_length or 256
-    if capacity > config["max_position_embeddings"] - config["pad_token_id"] - 1:
-        raise ValueError("xmod sequence capacity exceeds checkpoint positions")
-    weights = load_weights(root, config)
-    writer.set_header(family="xmod", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    capacity = 256 if request.max_sequence_length is None else request.max_sequence_length
+    if type(capacity) is not int or not 2 <= capacity <= config["max_position_embeddings"] - config["pad_token_id"] - 1:
+        raise ValueError("xmod sequence capacity must fit checkpoint positions and include at least two tokens")
     tokenizer = json.loads((root / "tokenizer.json").read_text())
-    if not isinstance(tokenizer.get("model", {}).get("vocab"), list):
+    model = tokenizer.get("model")
+    if (not isinstance(model, dict) or model.get("type", "Unigram") != "Unigram"
+            or not isinstance(model.get("vocab"), list)):
         raise ValueError("xmod requires its upstream Unigram tokenizer")
-    tokenizer["model"]["type"] = "Unigram"
+    model["type"] = "Unigram"
+    weights = load_weights(root, config)
+    plan = compile_engine(config, weights, capacity, request.verbose)
+    writer.set_header(family="xmod", task=request.task, backend=request.backend)
+    writer.add_bytes("encoder.plan", plan)
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "adapter_language": "en_XX", "hidden_size": config["hidden_size"], "max_sequence_length": capacity, "pad_token_id": config["pad_token_id"]})

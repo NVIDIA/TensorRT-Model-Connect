@@ -312,7 +312,9 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
             ids.push_back(unk_id);
             break;
         }
-        ids.push_back(best[pos].token_id);
+        const auto id = best[pos].token_id;
+        if (id != unk_id || ids.empty() || ids.back() != unk_id)
+            ids.push_back(id);
         pos = best[pos].prev_pos;
     }
 
@@ -337,20 +339,20 @@ class UnigramTokenizer final : public ITokenizer {
             return mAddSpecialTokens ? make_special_frame({}) : std::vector<int32_t>{};
         }
 
-        // Normalize
-        std::string normalized = mPrecompiled ? mPrecompiled->normalize(text) : text;
-        if (mLowercase)
-            normalized = lowercase_ascii(std::move(normalized));
-
-        // Pre-tokenize: WhitespaceSplit → Metaspace
-        auto words = whitespace_split(normalized);
         std::vector<int32_t> ids;
-        for (size_t i = 0; i < words.size(); ++i) {
-            // Metaspace: prepend ▁ to each word
-            std::string processed = kMetaspaceChar + words[i];
-            auto word_ids = viterbi_encode(processed, mTrie, mUnkId, mUnkScore);
-            ids.insert(ids.end(), word_ids.begin(), word_ids.end());
-        }
+        auto encode_plain = [&](const std::string& span) {
+            for (const auto& word : whitespace_split(span)) {
+                auto word_ids = viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
+                ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+            }
+        };
+        auto encode_normalized = [&](const std::string& span) {
+            auto normalized = mPrecompiled ? mPrecompiled->normalize(span) : span;
+            if (mLowercase)
+                normalized = lowercase_ascii(std::move(normalized));
+            encode_with_added_tokens(normalized, true, ids, encode_plain);
+        };
+        encode_with_added_tokens(text, false, ids, encode_normalized);
 
         if (mAddSpecialTokens)
             ids = make_special_frame(ids);
@@ -383,6 +385,46 @@ class UnigramTokenizer final : public ITokenizer {
 
   private:
     UnigramTokenizer() = default;
+
+    struct AddedToken {
+        std::string content;
+        std::int32_t id;
+        bool normalized;
+        bool lstrip;
+        bool rstrip;
+    };
+
+    template <typename EncodePlain>
+    void encode_with_added_tokens(const std::string& text, bool normalized,
+                                  std::vector<int32_t>& ids, EncodePlain encode_plain) const {
+        auto whitespace = [](unsigned char value) { return std::isspace(value) != 0; };
+        std::size_t first = 0;
+        for (std::size_t pos = 0; pos < text.size();) {
+            const auto added = std::find_if(
+                mAddedTokens.begin(), mAddedTokens.end(), [&](const AddedToken& token) {
+                    return token.normalized == normalized &&
+                           text.compare(pos, token.content.size(), token.content) == 0;
+                });
+            if (added == mAddedTokens.end()) {
+                pos += std::min(utf8_char_len(text, pos), text.size() - pos);
+                continue;
+            }
+            auto last = pos;
+            if (added->lstrip)
+                while (last > first && whitespace(text[last - 1]))
+                    --last;
+            if (last > first)
+                encode_plain(text.substr(first, last - first));
+            ids.push_back(added->id);
+            pos += added->content.size();
+            if (added->rstrip)
+                while (pos < text.size() && whitespace(text[pos]))
+                    ++pos;
+            first = pos;
+        }
+        if (first < text.size())
+            encode_plain(text.substr(first));
+    }
 
     static std::string decode_metaspace(const std::string& text) {
         std::string result;
@@ -447,7 +489,11 @@ class UnigramTokenizer final : public ITokenizer {
         mUnkId = j["model"].value("unk_id", 0);
 
         for (size_t i = 0; i < vocab.size(); ++i) {
-            auto& entry = vocab[i];
+            const auto& entry = vocab[i];
+            if (!entry.is_array() || entry.size() != 2 || !entry.at(0).is_string() ||
+                !entry.at(1).is_number())
+                throw std::runtime_error(
+                    "Invalid tokenizer.json: expected a Unigram token and score");
             std::string token = entry[0].get<std::string>();
             float score = entry[1].get<float>();
 
@@ -512,12 +558,18 @@ class UnigramTokenizer final : public ITokenizer {
         std::string ptype = pt.value("type", "");
 
         if (ptype == "Metaspace") {
+            if (pt.value("prepend_scheme", "always") != "always" ||
+                !pt.value("add_prefix_space", true))
+                throw std::runtime_error("xmod requires Metaspace to prepend on each word");
             mAddPrefixSpace = pt.value("add_prefix_space", true);
         } else if (ptype == "Sequence") {
             // Look for Metaspace inside the sequence
             if (pt.contains("pretokenizers")) {
                 for (auto& sub : pt["pretokenizers"]) {
                     if (sub.value("type", "") == "Metaspace") {
+                        if (sub.value("prepend_scheme", "always") != "always" ||
+                            !sub.value("add_prefix_space", true))
+                            throw std::runtime_error("xmod requires Metaspace to prepend on each word");
                         mAddPrefixSpace = sub.value("add_prefix_space", true);
                         break;
                     }
@@ -539,8 +591,24 @@ class UnigramTokenizer final : public ITokenizer {
                 }
                 mIdToToken[tok_id] = content;
                 mTokenToId[content] = tok_id;
+                if (tok.value("single_word", false))
+                    throw std::runtime_error(
+                        "xmod does not support single-word added tokens");
+                const bool normalized = tok.value("normalized", true);
+                auto pattern =
+                    normalized && mPrecompiled ? mPrecompiled->normalize(content) : content;
+                if (normalized && mLowercase)
+                    pattern = lowercase_ascii(std::move(pattern));
+                if (pattern.empty())
+                    throw std::runtime_error("xmod added token normalizes to empty text");
+                mAddedTokens.push_back({std::move(pattern), tok_id, normalized,
+                                        tok.value("lstrip", false), tok.value("rstrip", false)});
             }
         }
+        std::stable_sort(mAddedTokens.begin(), mAddedTokens.end(),
+                         [](const auto& lhs, const auto& rhs) {
+                             return lhs.content.size() > rhs.content.size();
+                         });
     }
 
     // Extract BOS/EOS from TemplateProcessing "single" array
@@ -612,6 +680,7 @@ class UnigramTokenizer final : public ITokenizer {
 
     // ─── Data members ───
 
+    std::vector<AddedToken> mAddedTokens;
     std::vector<std::string> mIdToToken;
     std::vector<float> mScores;
     std::unordered_map<std::string, int32_t> mTokenToId;
