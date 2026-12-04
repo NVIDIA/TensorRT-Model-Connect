@@ -99,8 +99,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    if not os.environ.get("TRTMC_OLMOE_MODEL_DIR"):
+        checkpoint.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+    record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
         gc.collect()

@@ -31,7 +31,20 @@ def geometry(config):
         raise NotImplementedError("olmoe requires SiLU and unbiased attention")
     if config.get("clip_qkv") is not None or config.get("rope_scaling") is not None or config.get("sliding_window") is not None:
         raise NotImplementedError("olmoe supports unclipped full-context attention and unscaled rotary positions")
+    rope_theta(config)
     return hidden // heads
+
+
+def rope_theta(config):
+    parameters = config.get("rope_parameters")
+    if parameters is None:
+        parameters = {}
+    if not isinstance(parameters, dict) or parameters.get("rope_type", "default") != "default":
+        raise NotImplementedError("olmoe supports only default rotary parameters")
+    theta = parameters.get("rope_theta", config.get("rope_theta", 10000.0))
+    if type(theta) not in (int, float) or not np.isfinite(theta) or theta <= 0:
+        raise ValueError("olmoe requires a positive finite rotary base")
+    return theta
 
 
 def rotary_tables(length, dim, theta):
@@ -170,7 +183,7 @@ class Graph:
         position = self.n.add_input("position", trt.int32, (1,))
         x = self.n.add_gather(self.constant(self.w["model.embed_tokens.weight"]), ids, 0).get_output(0)
         cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
-                                 (1, 1, dim)) for table in rotary_tables(self.capacity, dim, self.c.get("rope_theta", 10000.0))]
+                                 (1, 1, dim)) for table in rotary_tables(self.capacity, dim, rope_theta(self.c))]
         indices = self.constant(np.arange(self.capacity), np.int32)
         future = self.binary(indices, position, trt.ElementWiseOperation.GREATER)
         future = self.n.add_cast(future, trt.float32).get_output(0)
@@ -247,6 +260,7 @@ def build(request, writer):
     writer.set_header(family="olmoe", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
+    bos = config.get("bos_token_id")
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "kv_width": config["hidden_size"], "max_sequence_length": capacity,
-        "bos_token_id": config.get("bos_token_id") or config["eos_token_id"], "eos_token_id": config["eos_token_id"]})
+        "bos_token_id": config["eos_token_id"] if bos is None else bos, "eos_token_id": config["eos_token_id"]})
