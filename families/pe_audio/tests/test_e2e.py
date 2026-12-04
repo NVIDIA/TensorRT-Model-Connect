@@ -145,6 +145,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "pe_audio_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_pe_audio.so").is_file()
     audio = fixtures(case)
@@ -184,7 +189,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(paths))
     with evidence_stage("native"):
-        command = [str(runtime / "pe_audio_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "pe_audio_e2e"), str(bundle), str(runtime), str(inputs)]
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -202,7 +207,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     write_pcm16(wav, audio[0], case["sample_rate"])
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "extract-audio-features",
             str(bundle),
             "--runtime-root",
