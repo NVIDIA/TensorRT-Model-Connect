@@ -180,6 +180,7 @@ def build(request, writer):
         or t5_description["model"]["type"] != "Unigram"
     ):
         raise ValueError("anima requires its published Qwen and T5 tokenizers")
+    step_profiles = schedules(root)
     writer.set_header(family="anima", task=request.task, backend=request.backend)
     for component, mode, name in (
         ("text_encoder", "text", "model.safetensors"),
@@ -213,7 +214,7 @@ def build(request, writer):
             latent_channels=16,
             latent_side=8,
             image_size=64,
-            step_profiles=schedules(root),
+            step_profiles=step_profiles,
             default_steps=4,
             default_guidance=4.0,
         ),

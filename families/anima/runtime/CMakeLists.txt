@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-find_path(SENTENCEPIECE_INCLUDE_DIR sentencepiece_processor.h REQUIRED)
-find_library(SENTENCEPIECE_LIBRARY NAMES sentencepiece REQUIRED)
+find_path(SENTENCEPIECE_INCLUDE_DIR sentencepiece_processor.h)
+find_library(SENTENCEPIECE_LIBRARY NAMES sentencepiece)
+if(NOT SENTENCEPIECE_INCLUDE_DIR OR NOT SENTENCEPIECE_LIBRARY)
+  message(STATUS "Skipping anima: native SentencePiece headers and library are required")
+  return()
+endif()
 add_library(trtmc_model_anima SHARED pipeline.cpp plugin.cpp bpe.cpp t5.cpp)
 target_include_directories(trtmc_model_anima PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include ${SENTENCEPIECE_INCLUDE_DIR})
 target_link_libraries(trtmc_model_anima PRIVATE trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n ${SENTENCEPIECE_LIBRARY})
