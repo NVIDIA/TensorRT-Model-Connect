@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/hrm-text-1b.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select HRM-Text E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -82,7 +82,7 @@ def _reference(model_dir, prompts, max_new_tokens):
     return results
 
 
-def _check_native_tokenizer(model_dir, runtime, tmp_path):
+def _check_native_tokenizer(model_dir, native_build, tmp_path):
     from transformers import AutoTokenizer
 
     texts = ["The capital of France is", "NASA'S isn't an ordinary contraction.",
@@ -91,23 +91,29 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     path = tmp_path / "tokenizer-texts.json"
     path.write_text(json.dumps(texts, ensure_ascii=False))
-    command = [str(runtime / "hrm_text_tokenizer"), str(model_dir / "tokenizer.json"), str(path)]
+    command = [str(native_build / "hrm_text_tokenizer"), str(model_dir / "tokenizer.json"), str(path)]
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     from families.hrm_text.tests.math_check import check_math
     check_math()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "hrm_text"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    _check_native_tokenizer(model_dir, runtime, tmp_path)
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "hrm_text_e2e", "hrm_text_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    _check_native_tokenizer(model_dir, native_build, tmp_path)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_hrm_text.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "hrm_text_e2e"
+    consumer = native_build / "hrm_text_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
