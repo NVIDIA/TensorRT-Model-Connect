@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/moonshine_streaming/reference/adapter.py  # takes input_values + attention_mask
+  requirements: families/moonshine_streaming/requirements.txt
+  options: {max_samples: 384000}  # 24 s at 16 kHz (manifest max_samples)
+
+# Drop LibriSpeech clips longer than the bundle's 24-second window on both sides.
+absolute: [{name: librispeech, max_audio_seconds: 24.0}]
