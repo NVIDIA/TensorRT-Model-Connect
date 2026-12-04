@@ -12,13 +12,19 @@ import tensorrt as trt
 
 def normalize_weights(raw):
     result = {}
+
+    def store(key, value):
+        if key in result:
+            raise ValueError("sapiens2 duplicate normalized weight " + key)
+        result[key] = np.ascontiguousarray(value, dtype=np.float32)
+
     for name, value in raw.items():
         # Transformers regenerates inverse frequencies from rope_theta and
         # explicitly ignores the original checkpoint's rounded periods buffer.
         if name == "backbone.rope_embed.periods":
             continue
         if not name.startswith("backbone.") and not name.startswith("decode_head."):
-            result[name] = value
+            store(name, value)
             continue
         if name.startswith("backbone."):
             tail = name[len("backbone.") :]
@@ -47,8 +53,8 @@ def normalize_weights(raw):
                     key = key.replace(old, new)
                 if "ffn.w12." in key:
                     gate, up = np.split(value, 2, axis=0)
-                    result[key.replace("ffn.w12.", "mlp.gate_proj.")] = gate
-                    result[key.replace("ffn.w12.", "mlp.up_proj.")] = up
+                    store(key.replace("ffn.w12.", "mlp.gate_proj."), gate)
+                    store(key.replace("ffn.w12.", "mlp.up_proj."), up)
                     continue
         else:
             key = name
@@ -63,9 +69,7 @@ def normalize_weights(raw):
                 key,
             )
             key = key.replace("decode_head.conv_pose.", "decode_head.predictor.")
-        if key in result:
-            raise ValueError("sapiens2 duplicate normalized weight " + key)
-        result[key] = np.ascontiguousarray(value, dtype=np.float32)
+        store(key, value)
     return result
 
 
@@ -341,6 +345,11 @@ def build(request, writer):
     ):
         raise ValueError("sapiens2 unsupported patch, attention or head profile")
     weights = normalize_weights(load_file(str(root / "model.safetensors")))
+    head = [f"conv_layers.{i}.convolution" for i in range(3)] + ["predictor"]
+    for layer in head:
+        weight = weights[f"decode_head.{layer}.weight"]
+        if weight.ndim != 4 or weight.shape[2:] != (1, 1):
+            raise ValueError(f"sapiens2 requires a 1x1 head kernel for {layer}")
     labels = weights["decode_head.predictor.weight"].shape[0]
     if labels != 308:
         raise ValueError("sapiens2 requires the 308-point pose head")
@@ -351,6 +360,13 @@ def build(request, writer):
         or not processor.get("do_rescale", True)
     ):
         raise ValueError("sapiens2 requires the published crop normalization")
+    for field in ("image_mean", "image_std"):
+        values = processor.get(field)
+        if (not isinstance(values, list) or len(values) != 3
+                or any(type(v) not in (float, int) or not np.isfinite(v)
+                       or abs(v) > np.finfo(np.float32).max for v in values)
+                or (field == "image_std" and any(np.float32(v) <= 0 for v in values))):
+            raise ValueError(f"sapiens2 invalid crop normalization {field}")
     writer.set_header(family="sapiens2", task=request.task, backend=request.backend)
     writer.add_bytes("pose.plan", compile_engine(c, weights, request.verbose))
 

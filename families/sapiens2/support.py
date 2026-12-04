@@ -12,7 +12,7 @@ _describe = family_support(
 
 
 def describe(metadata):
-    architectures = metadata.config.get("architectures", [])
-    if architectures and architectures != ["Sapiens2ForPoseEstimation"]:
+    if (metadata.model_type != "sapiens2"
+            or metadata.config.get("architectures") != ["Sapiens2ForPoseEstimation"]):
         return None
     return _describe(metadata)

@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "trtmc/task.h"
+#include <mutex>
 #include "families/sapiens2/runtime/image_preprocess.h"
 #include "trtmc/runtime/trt_module.h"
 #include <memory>
@@ -14,6 +15,7 @@ class Pipeline final : public IKeypointDetection {
              std::array<float,3> mean,std::array<float,3> std);
     KeypointDetectionResult detect_keypoints(const KeypointDetectionRequest& request) override;
  private:
+    std::mutex pose_mutex_;
     std::unique_ptr<ITrtModule> pose_,post_;
     std::array<float,3> mean_,std_;
 };
