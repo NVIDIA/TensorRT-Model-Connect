@@ -14,7 +14,7 @@ struct Config {
     int hidden_size{2048},vocab_size{100353},audio_token_id{100352},eos_token_id{100257};
 };
 std::string decode_tokens(const std::vector<std::int32_t>&,const Config&);
-class Pipeline final : public ITranscription {
+class Pipeline final : public ITranscription, public ITranscriptionDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule>,std::unique_ptr<ITrtModule>,Config);
     using ITranscription::transcribe;
