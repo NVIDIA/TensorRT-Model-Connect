@@ -35,9 +35,9 @@ occupies one prompt token (`<|image|>`); its 6,404 keys (4 tiles x 1,601
 patches) live in separate cross-attention buffers. Longer requests fail instead
 of being shortened. The bundle holds two TensorRT engines built directly with
 the TensorRT Python API, `vision.plan` (1.8 GiB) and `decoder.plan`
-(18.1 GiB), the checkpoint's `tokenizer.json` and `runtime.json`; a build
-takes about 4 minutes on one GB300 and needs about 20 GB of free disk for the
-bundle. Building needs `safetensors` and `torch` to read weights (see
+(19.1 GiB, of which the FP32 language-model head is 2 GiB), the checkpoint's
+`tokenizer.json` and `runtime.json`; a build takes about 3 minutes on one
+GB300 and needs about 21 GB of free disk for the bundle. Building needs `safetensors` and `torch` to read weights (see
 `requirements.txt`). Both transformers 4.x and 5.x checkpoint layouts are
 accepted. The build renders the checkpoint's chat template on every
 conversation shape the runtime accepts and refuses it unless the result equals
@@ -71,8 +71,9 @@ processor, `MllamaImageProcessor`:
 - The vision engine computes each cross-attention layer's image keys (with the
   key RMSNorm) and values once per request; the decoder engine serves both
   the prompt and each generated token over a fixed self-attention cache.
-  Attention scores and softmax, normalization statistics and activations run
-  in FP32; matrix products and the residual stream are BF16.
+  Attention scores and softmax, normalization statistics, activations and the
+  language-model head (FP32 weights, FP32 logits) run in FP32; the other matrix
+  products and the residual stream are BF16.
 - Decoding is greedy and stops at the checkpoint's EOS ids (128001, 128008,
   128009) or after `max_new_tokens` (default 64). Special tokens are skipped
   in the decoded text and, as the released `tokenizer_config.json` requests

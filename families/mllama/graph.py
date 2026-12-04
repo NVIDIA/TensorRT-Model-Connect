@@ -104,6 +104,10 @@ class _Graph:
             result = self.add(result, self.constant(bias.reshape(shape)))
         return result
 
+    def linear_fp32(self, value, weight):
+        """``value @ weight.T`` as an FP32 GEMM with an FP32 weight and output."""
+        return self.matmul(self.cast(value, trt.float32), self.constant(weight, trt.float32), True)
+
     def mean(self, value):
         axis = len(value.shape) - 1
         return self.network.add_reduce(value, trt.ReduceOperation.AVG, 1 << axis, True).get_output(0)
@@ -383,5 +387,7 @@ def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool 
     last = g.cast(g.binary(first, one, trt.ElementWiseOperation.SUB), trt.int32)
     x = n.add_gather(x, last, 0).get_output(0)
     x = g.rms_norm(x, weights["text.norm.weight"], text.rms_norm_eps)
-    g.output(g.linear(x, weights["lm_head.weight"]), "logits", trt.float32)
+    # The language-model head is an FP32 GEMM. BF16 logits are 0.125 apart at
+    # typical top logits (16 to 32), which turns FP32 near ties into exact ties.
+    g.output(g.linear_fp32(x, weights["lm_head.weight"]), "logits")
     return g.finish("decoder")
