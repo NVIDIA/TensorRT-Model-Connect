@@ -53,7 +53,7 @@ def checkpoint():
     )
 
 
-def check_native_inputs(root, runtime, tmp_path, tokenizer):
+def check_native_inputs(root, native_build, tmp_path, tokenizer):
     import torch
     from families.ernie_image.model import runtime_tokenizer
 
@@ -78,7 +78,7 @@ def check_native_inputs(root, runtime, tmp_path, tokenizer):
     tokenizer_file.write_text(json.dumps(runtime_tokenizer(root)))
     inputs.write_text(json.dumps({"prompts": prompts, "seeds": seeds}, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "ernie_image_inputs"), str(tokenizer_file), str(inputs)],
+        [str(native_build / "ernie_image_inputs"), str(tokenizer_file), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -101,10 +101,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32" and not MANIFEST["trust_remote_code"]
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "ernie_image_e2e", "ernie_image_inputs"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_ernie_image.so").is_file()
     check_stages(root)
-    check_nonzero_sampling(root, runtime, tmp_path, case["max_pixel_atol"], case["max_pixel_rtol"])
+    check_nonzero_sampling(root, runtime, native_build, tmp_path, case["max_pixel_atol"], case["max_pixel_rtol"])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -117,7 +122,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("reference"):
         pipe = ErnieImagePipeline.from_pretrained(root, torch_dtype=torch.float32).to("cuda")
         pipe.set_progress_bar_config(disable=True)
-        check_native_inputs(root, runtime, tmp_path, pipe.tokenizer)
+        check_native_inputs(root, native_build, tmp_path, pipe.tokenizer)
         expected = []
         with (
             torch.inference_mode(),
@@ -160,7 +165,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(case["requests"]))
     with evidence_stage("native"):
-        command = [str(runtime / "ernie_image_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "ernie_image_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -176,7 +181,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         output = tmp_path / "output.png"
         request = case["requests"][0]
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "generate-image",
             str(bundle),
             "--runtime-root",

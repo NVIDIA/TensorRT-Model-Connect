@@ -5,7 +5,7 @@
 import json
 
 
-def check_nonzero_sampling(root, runtime, tmp_path, pixel_atol, pixel_rtol):
+def check_nonzero_sampling(root, runtime, native_build, tmp_path, pixel_atol, pixel_rtol):
     """Exercise native CFG and Euler updates when the synthetic prediction is nonzero."""
     import subprocess
     import numpy as np
@@ -50,7 +50,7 @@ def check_nonzero_sampling(root, runtime, tmp_path, pixel_atol, pixel_rtol):
     inputs = tmp_path / "nonzero-requests.json"
     inputs.write_text(json.dumps(requests))
     result = subprocess.run(
-        [str(runtime / "ernie_image_e2e"), str(bundle), str(runtime), str(inputs)],
+        [str(native_build / "ernie_image_e2e"), str(bundle), str(runtime), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
