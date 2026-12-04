@@ -9,6 +9,8 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
+#include <mutex>
+
 namespace trtmc::youtu {
 
 struct Config {
@@ -28,6 +30,7 @@ class Pipeline final : public ITextGeneration {
     std::int32_t default_max_new_tokens() const override { return 16; }
 
   private:
+    std::mutex generation_mutex_;
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;

@@ -93,7 +93,7 @@ class Graph:
 
     def linear(self, x, name):
         x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+            self.constant(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x

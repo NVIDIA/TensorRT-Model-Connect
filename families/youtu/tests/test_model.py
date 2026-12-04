@@ -29,6 +29,7 @@ def test_independent_key_value_widths_and_rotary():
 
 
 def test_checkpoint_tied_head_and_required_latent_norm(tmp_path):
+    import torch
     from safetensors.torch import save_file
     from transformers import YoutuConfig, YoutuForCausalLM
 
@@ -36,11 +37,13 @@ def test_checkpoint_tied_head_and_required_latent_norm(tmp_path):
         num_hidden_layers=1, vocab_size=32, q_lora_rank=12, kv_lora_rank=8,
         qk_nope_head_dim=8, qk_rope_head_dim=8, qk_head_dim=16, v_head_dim=8,
         initializer_range=0.02, embedding_initializer_range=0.04, tie_word_embeddings=True)
-    state = {name: tensor.clone() for name, tensor in YoutuForCausalLM(config).state_dict().items()}
+    state = {name: tensor.to(torch.bfloat16).clone()
+             for name, tensor in YoutuForCausalLM(config).state_dict().items()}
     del state["lm_head.weight"]
     save_file(state, tmp_path / "model.safetensors")
     weights = load_weights(tmp_path, config.to_dict())
     np.testing.assert_array_equal(weights["lm_head.weight"], weights["model.embed_tokens.weight"])
+    np.testing.assert_array_equal(weights["model.embed_tokens.weight"], state["model.embed_tokens.weight"].float().numpy())
     del state["model.layers.0.self_attn.kv_a_layernorm.weight"]
     save_file(state, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match="kv_a_layernorm.weight"):
