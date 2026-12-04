@@ -66,7 +66,7 @@ def fixtures():
     return ["What is shown in the picture?", "Café café 中文 한국어 K"], [image, checker]
 
 
-def check_inputs(root, runtime, tmp_path, processor, queries, images):
+def check_inputs(root, native_build, tmp_path, processor, queries, images):
     from PIL import Image
 
     prompts = queries + [
@@ -82,7 +82,7 @@ def check_inputs(root, runtime, tmp_path, processor, queries, images):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(dict(queries=prompts), ensure_ascii=False))
     p = subprocess.run(
-        [str(runtime / "colqwen2_tokenizer"), str(tokenizer), str(inputs)],
+        [str(native_build / "colqwen2_tokenizer"), str(tokenizer), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -100,7 +100,7 @@ def check_inputs(root, runtime, tmp_path, processor, queries, images):
         destination = tmp_path / f"patches-{i}.f32"
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
-            [str(runtime / "colqwen2_preprocess"), str(source), str(destination)],
+            [str(native_build / "colqwen2_preprocess"), str(source), str(destination)],
             check=True,
             capture_output=True,
             text=True,
@@ -192,13 +192,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "colqwen2_e2e", "colqwen2_preprocess", "colqwen2_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "colqwen2"
     assert (runtime / "libtrtmc_model_colqwen2.so").is_file()
     processor = ColQwen2Processor.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     )
     queries, images = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, queries, images)
+    check_inputs(root, native_build, tmp_path, processor, queries, images)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -233,7 +238,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests, ensure_ascii=False))
     with evidence_stage("native"):
-        command = [str(runtime / "colqwen2_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "colqwen2_e2e"), str(bundle), str(runtime), str(inputs)]
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -249,7 +254,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         for options, index in [(["--query", queries[0]], 0), (["--image", str(image)], 2)]:
             command = [
-                str(runtime / "trtmc"),
+                str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
                 "retrieve-embeddings",
                 str(bundle),
                 "--runtime-root",
