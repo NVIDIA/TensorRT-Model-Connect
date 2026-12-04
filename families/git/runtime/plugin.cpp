@@ -21,7 +21,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     };
     const auto data = section("runtime.json");
     const auto json = nlohmann::json::parse(data.begin(), data.end());
-    if (json.at("schema_version").get<int>() != 1)
+    const auto& schema_version = json.at("schema_version");
+    if (!schema_version.is_number_integer() || schema_version != 1)
         throw std::invalid_argument("git unsupported runtime schema");
     trtmc::git::Config config;
     config.hidden_size = json.at("hidden_size");

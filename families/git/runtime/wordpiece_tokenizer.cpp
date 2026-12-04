@@ -410,7 +410,7 @@ class WordPieceTokenizer final : public ITokenizer {
     // ─── Greedy longest-match WordPiece encoding ───
 
     void encode_text(const std::string& text, std::vector<int32_t>& ids) const {
-        auto words = bert_pre_tokenize(bert_normalize(text, mNormConfig));
+        auto words = bert_pre_tokenize(mHasNormalizer ? bert_normalize(text, mNormConfig) : text);
         for (const auto& word : words)
             tokenize_word(word, ids);
     }
@@ -572,7 +572,8 @@ class WordPieceTokenizer final : public ITokenizer {
         auto& norm = j["normalizer"];
         std::string norm_type = norm.value("type", "");
         if (norm_type != "BertNormalizer" && norm_type != "Sequence")
-            return;
+            throw std::invalid_argument("git requires BERT normalization or a null normalizer");
+        mHasNormalizer = true;
 
         if (norm_type == "Sequence") {
             // Some models wrap normalizer in a Sequence
@@ -611,6 +612,8 @@ class WordPieceTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
+            if (!tok.value("special", false) || tok.value("normalized", false))
+                throw std::invalid_argument("git supports only raw special WordPiece added tokens");
             const auto id = checked_token_id(tok.at("id"));
             register_token(content, id);
             if (tok.value("special", false)) {
@@ -708,6 +711,7 @@ class WordPieceTokenizer final : public ITokenizer {
     bool mDecoderCleanup = true;
 
     BertNormalizerConfig mNormConfig;
+    bool mHasNormalizer{false};
 
     int32_t mClsId = -1;
     int32_t mSepId = -1;

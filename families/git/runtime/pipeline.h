@@ -23,14 +23,16 @@ struct Config {
     std::int32_t eos_token_id{102};
 };
 
-class Pipeline final : public IVisionLanguageGeneration {
+class Pipeline final : public IVisionLanguageGeneration, public IVisionLanguageGenerationDefaults {
   public:
+    using IVisionLanguageGeneration::generate;
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> prefill,
              std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
     TextResult generate(const std::string& prompt, const float* image_pixels,
                         std::int32_t image_height, std::int32_t image_width,
-                        const TextGenerationConfig& config = {}) override;
+                        const TextGenerationConfig& config) override;
+    std::int32_t default_vision_max_new_tokens() const noexcept override;
 
   private:
     std::unique_ptr<ITrtModule> vision_, prefill_, decoder_;

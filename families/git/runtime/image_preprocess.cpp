@@ -56,18 +56,18 @@ double apply_filter(GitResample resample, double value) {
 }
 
 std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size,
+                                         std::int32_t crop_start, std::int32_t crop_size,
                                          GitResample resample) {
     const double scale = static_cast<double>(input_size) / output_size;
     const double filter_scale = std::max(scale, 1.0);
     const double support = filter_support(resample) * filter_scale;
     const double inverse_filter_scale = 1.0 / filter_scale;
-    std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
-    for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
-        const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first =
-            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
+    std::vector<PillowSpan> plan(static_cast<std::size_t>(crop_size));
+    for (std::int32_t output_index = 0; output_index < crop_size; ++output_index) {
+        const double center = (static_cast<double>(crop_start) + output_index + 0.5) * scale;
+        const auto first = static_cast<std::int32_t>(std::max(0.0, center - support + 0.5));
         const auto end =
-            std::min<std::int32_t>(input_size, static_cast<std::int32_t>(center + support + 0.5));
+            static_cast<std::int32_t>(std::min<double>(input_size, center + support + 0.5));
         if (end <= first)
             throw std::runtime_error("git Pillow resize produced empty support");
 
@@ -98,82 +98,62 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
-                               const PillowSpan& span) {
+std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
+                               const PillowSpan& span, std::int32_t input_start) {
     std::int64_t sum = kPillowRounding;
-    for (std::size_t index = 0; index < span.weights.size(); ++index) {
-        sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
-               span.weights[index];
-    }
+    const auto offset = static_cast<std::size_t>(span.first - input_start);
+    for (std::size_t index = 0; index < span.weights.size(); ++index)
+        sum += static_cast<std::int64_t>(source[(offset + index) * stride]) * span.weights[index];
     if (sum <= 0)
         return 0;
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h,
-                                           std::int32_t input_w, std::int32_t output_h,
-                                           std::int32_t output_w, GitResample resample) {
-    std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
-    std::transform(source, source + input.size(), input.begin(), [](float value) {
-        return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
-    });
+struct Axis {
+    std::int32_t input;
+    std::int32_t resized;
+    std::int32_t crop;
+    std::size_t source_stride;
+};
 
-    const auto horizontal_plan = make_pillow_plan(input_w, output_w, resample);
-    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y) {
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            const auto& span = horizontal_plan[static_cast<std::size_t>(x)];
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(y) * input_w * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                horizontal[target] = apply_pillow_span(input.data() + source_offset, 3, span);
-            }
+std::vector<float> resize_crop(const float* source, Axis rows, Axis columns, GitResample resample) {
+    const auto plan = [resample](Axis axis) {
+        return make_pillow_plan(axis.input, axis.resized, (axis.resized - axis.crop) / 2, axis.crop,
+                                resample);
+    };
+    const auto horizontal = plan(columns), vertical = plan(rows);
+    const auto first_row = vertical.front().first, first_column = horizontal.front().first;
+    const auto covered_rows = static_cast<std::size_t>(vertical.back().first - first_row) +
+                              vertical.back().weights.size();
+    const auto covered_columns = static_cast<std::size_t>(horizontal.back().first - first_column) +
+                                 horizontal.back().weights.size();
+    const auto stride = static_cast<std::size_t>(columns.crop) * 3;
+    if (covered_rows > std::numeric_limits<std::size_t>::max() / stride ||
+        covered_columns > std::numeric_limits<std::size_t>::max() / 3)
+        throw std::invalid_argument("git resize scratch size overflow");
+    std::vector<std::uint8_t> row(covered_columns * 3);
+    std::vector<std::uint8_t> intermediate(covered_rows * stride);
+    for (std::size_t y = 0; y < covered_rows; ++y) {
+        for (std::size_t x = 0; x < covered_columns; ++x) {
+            const auto offset =
+                (y + first_row) * rows.source_stride + (x + first_column) * columns.source_stride;
+            for (std::size_t c = 0; c < 3; ++c)
+                row[x * 3 + c] = static_cast<std::uint8_t>(
+                    std::lround(std::clamp(source[offset + c], 0.0F, 1.0F) * 255.0F));
         }
+        for (std::size_t x = 0; x < horizontal.size(); ++x)
+            for (std::size_t c = 0; c < 3; ++c)
+                intermediate[y * stride + x * 3 + c] =
+                    apply_pillow_span(row.data() + c, 3, horizontal[x], first_column);
     }
 
-    const auto vertical_plan = make_pillow_plan(input_h, output_h, resample);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y) {
-        const auto& span = vertical_plan[static_cast<std::size_t>(y)];
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, output_w * 3, span)) /
-                                 255.0F;
-            }
-        }
-    }
-    return output;
-}
-
-std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std::int32_t input_w,
-                                 std::int32_t output_h, std::int32_t output_w,
-                                 GitResample resample) {
-    // Pillow's resampler chooses the first axis from the shrink in each
-    // dimension. The intermediate image uses bytes, so pass order changes
-    // rounding even though the underlying filter is separable.
-    const auto shrink_y = static_cast<std::int64_t>(input_h) - output_h;
-    const auto shrink_x = static_cast<std::int64_t>(input_w) - output_w;
-    if (shrink_y <= 0 || shrink_y <= 2 * shrink_x)
-        return resize_horizontal_first(source, input_h, input_w, output_h, output_w, resample);
-    std::vector<float> transposed(static_cast<std::size_t>(input_h) * input_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y)
-        for (std::int32_t x = 0; x < input_w; ++x)
-            for (std::int32_t channel = 0; channel < 3; ++channel)
-                transposed[(static_cast<std::size_t>(x) * input_h + y) * 3U + channel] =
-                    source[(static_cast<std::size_t>(y) * input_w + x) * 3U + channel];
-    const auto resized =
-        resize_horizontal_first(transposed.data(), input_w, input_h, output_w, output_h, resample);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y)
-        for (std::int32_t x = 0; x < output_w; ++x)
-            for (std::int32_t channel = 0; channel < 3; ++channel)
-                output[(static_cast<std::size_t>(y) * output_w + x) * 3U + channel] =
-                    resized[(static_cast<std::size_t>(x) * output_h + y) * 3U + channel];
-    return output;
+    std::vector<float> result(static_cast<std::size_t>(rows.crop) * stride);
+    for (std::size_t y = 0; y < vertical.size(); ++y)
+        for (std::size_t x = 0; x < stride; ++x)
+            result[y * stride + x] = static_cast<float>(apply_pillow_span(
+                                         intermediate.data() + x, stride, vertical[y], first_row)) /
+                                     255.0F;
+    return result;
 }
 
 void validate(const GitPreprocessConfig& config) {
@@ -200,29 +180,37 @@ std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t 
 
     const auto shortest = std::min(image_height, image_width);
     const auto longest = std::max(image_height, image_width);
-    const auto scaled_longest = static_cast<std::int32_t>(
-        static_cast<std::int64_t>(config.shortest_edge) * longest / shortest);
+    const auto scaled = static_cast<std::int64_t>(config.shortest_edge) * longest / shortest;
+    if (scaled < 1 || scaled > std::numeric_limits<std::int32_t>::max() ||
+        static_cast<std::size_t>(image_height) >
+            std::numeric_limits<std::size_t>::max() / image_width / 3)
+        throw std::invalid_argument("git resize geometry exceeds its coordinate range");
+    const auto scaled_longest = static_cast<std::int32_t>(scaled);
     const auto resized_h = image_height <= image_width ? config.shortest_edge : scaled_longest;
     const auto resized_w = image_width <= image_height ? config.shortest_edge : scaled_longest;
     if (resized_h < config.input_image_h || resized_w < config.input_image_w)
         throw std::invalid_argument("git resized image cannot cover its center crop");
-    const auto resized = resize_pillow(image_pixels, image_height, image_width, resized_h,
-                                       resized_w, config.resample);
-    const auto crop_y = (resized_h - config.input_image_h) / 2;
-    const auto crop_x = (resized_w - config.input_image_w) / 2;
 
-    const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
-    std::vector<float> pixel_values(3U * plane);
-    for (std::int32_t y = 0; y < config.input_image_h; ++y) {
-        for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source =
-                static_cast<std::size_t>(((crop_y + y) * resized_w + crop_x + x) * 3);
-            for (std::int32_t c = 0; c < 3; ++c) {
-                const auto channel = static_cast<std::size_t>(c);
-                pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +
-                             x] = (resized[source + channel] - config.image_mean[channel]) /
-                                  config.image_std[channel];
-            }
+    const Axis rows{image_height, resized_h, config.input_image_h,
+                    static_cast<std::size_t>(image_width) * 3};
+    const Axis columns{image_width, resized_w, config.input_image_w, 3};
+    // Pillow rounds between its separable passes. Preserve its pass order
+    // while computing only the spans needed by the final center crop.
+    const auto shrink_y = static_cast<std::int64_t>(image_height) - resized_h;
+    const auto shrink_x = static_cast<std::int64_t>(image_width) - resized_w;
+    const bool transpose = shrink_y > 0 && shrink_y > 2 * shrink_x;
+    const auto plane = static_cast<std::size_t>(rows.crop) * columns.crop;
+    if (plane > std::vector<float>{}.max_size() / 3)
+        throw std::invalid_argument("git crop size overflow");
+    const auto crop = transpose ? resize_crop(image_pixels, columns, rows, config.resample)
+                                : resize_crop(image_pixels, rows, columns, config.resample);
+    std::vector<float> pixel_values(3 * plane);
+    for (std::size_t y = 0; y < static_cast<std::size_t>(rows.crop); ++y) {
+        for (std::size_t x = 0; x < static_cast<std::size_t>(columns.crop); ++x) {
+            const auto source = transpose ? (x * rows.crop + y) * 3 : (y * columns.crop + x) * 3;
+            for (std::size_t c = 0; c < 3; ++c)
+                pixel_values[c * plane + y * columns.crop + x] =
+                    (crop[source + c] - config.image_mean[c]) / config.image_std[c];
         }
     }
     return pixel_values;

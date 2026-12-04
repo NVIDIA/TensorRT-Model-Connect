@@ -42,10 +42,14 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
       tokenizer_(std::move(tokenizer)), config_(std::move(config)) {
     if (!vision_ || !vision_->ok() || !prefill_ || !prefill_->ok() || !decoder_ ||
         !decoder_->ok() || !tokenizer_ || config_.hidden_size <= 0 || config_.num_layers <= 0 ||
-        config_.visual_tokens <= 0 || config_.max_sequence_length <= 0 || config_.vocab_size <= 0 ||
+        config_.visual_tokens <= 0 || config_.max_sequence_length <= 1 || config_.vocab_size <= 0 ||
         config_.bos_token_id < 0 || config_.bos_token_id >= config_.vocab_size ||
         config_.eos_token_id < 0 || config_.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("git invalid vision or decoder geometry");
+}
+
+std::int32_t Pipeline::default_vision_max_new_tokens() const noexcept {
+    return std::min<std::int32_t>(16, config_.max_sequence_length - 1);
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const float* source, std::int32_t height,
@@ -69,7 +73,8 @@ TextResult Pipeline::generate(const std::string& prompt, const float* source, st
     if (ids.size() < 2 || ids.front() != config_.bos_token_id || ids.back() != config_.eos_token_id)
         throw std::runtime_error("git tokenizer must frame its caption prefix with CLS and SEP");
     ids.pop_back();
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : 16;
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_vision_max_new_tokens();
     const auto capacity = config_.max_sequence_length;
     if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
         throw std::invalid_argument("git request exceeds the bundle text capacity");
