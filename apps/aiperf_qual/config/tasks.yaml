@@ -168,6 +168,8 @@ benchmarks:
           gate: {margin: 1.0}}
   flores_nllb: {suite: flores200-en-fr, suite_definition: flores200-en-fr-nllb-1012, metric: chrf, fit_prompt: true, min_new_tokens: 16,
           gate: {margin: 1.0}}
+  flores_translation: {suite: flores200-en-fr-translation, suite_definition: flores200-en-fr-translation-1012,
+          metric: chrf, fit_prompt: true, min_new_tokens: 16, gate: {margin: 1.0}}
   # RefCOCO grounding: the first box of the answer against the gold box (IoU >= 0.5).
   refcoco: {suite: refcoco, suite_definition: refcoco-val-1500, metric: box_iou50,
             gate: {margin: 1.5}}
@@ -250,6 +252,15 @@ tasks:
   text_to_token_features:
     <<: *encode
     reference: {options: {all_tokens: true}}
+  # Token/head-level classification logits (EuroBERT, privacy filter): conversion parity of the flat
+  # ``values`` logit tensor against the family's Transformers TokenClassification reference.
+  text_to_head_scores:
+    absolute: [encoder_parity]
+    performance: {output_grader: parity_vector}
+  text_translation:
+    absolute: [flores_translation]
+    performance: {suite: {from_benchmark: flores200-en-fr-translation},
+                  output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
   embedding: &embed
     absolute: [sts, retrieval]
     performance: {output_grader: parity_vector}
@@ -303,6 +314,12 @@ tasks:
                      gate: {margin: 2.0, relative_margin: 0.10}}]
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   text_to_audio: *generate_audio
+  text_to_speech:
+    supplementary: [{check: tts_intelligibility, suite: seedtts-en-200-plain, asr_model: openai/whisper-large-v3-turbo,
+                     asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9,
+                     gate: {margin: 2.0, relative_margin: 0.10}}]
+    performance: {suite: seedtts-en-200-plain, output_grader: parity_audio,
+                  measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   speech_to_speech:
     absolute: [speech_parity]
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
