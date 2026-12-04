@@ -97,6 +97,7 @@ _OPERATIONS = (
     ),
     OperationSpec(name="encode_spectrogram", rate_metrics=(RateMetric("encoded_spectrograms", "spectrograms_per_s"),)),
     OperationSpec(name="encode_document", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
+    OperationSpec(name="encode_document_tokens", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
     OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="video_relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="encode_video", rate_metrics=(RateMetric("encoded_videos", "videos_per_s"),)),

@@ -95,6 +95,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "audio_text_to_text": ("generate", 1, 10),
     "video_text_to_text": ("generate", 1, 10),
     "document_layout": ("analyze_layout", 10, 100),
+    "document_encoding": ("encode_document_tokens", 10, 100),
     "audio_video_text_to_text": ("generate", 1, 10),
     "speech_session": ("speech_session", 1, 5),
     "audio_codec": ("codec_audio", 10, 100),
@@ -668,6 +669,26 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         codebooks = _explicit(case, "num_codebooks", "codebooks")
         if codebooks is not _MISSING:
             req["num_codebooks"] = int(codebooks)
+        return req
+    if task == "document_encoding":
+        token_ids = _explicit(case, "token_ids")
+        boxes = _explicit(case, "boxes")
+        if token_ids is _MISSING and boxes is _MISSING:
+            return {
+                "token_ids": [101, 7592, 102],
+                "boxes": [[0.0, 0.0, 0.0, 0.0], [0.1, 0.1, 0.3, 0.2], [0.0, 0.0, 0.0, 0.0]],
+            }
+        if not isinstance(token_ids, list) or not token_ids:
+            raise BenchmarkError("document_encoding requires nonempty token_ids")
+        if not isinstance(boxes, list) or len(boxes) != len(token_ids):
+            raise BenchmarkError("document_encoding boxes must match token_ids length")
+        req = {"token_ids": [int(v) for v in token_ids], "boxes": [list(b) for b in boxes]}
+        for key in ("attention_mask", "token_type_ids"):
+            val = _explicit(case, key)
+            if val is not _MISSING:
+                if not isinstance(val, list) or len(val) != len(token_ids):
+                    raise BenchmarkError(f"document_encoding {key} must match token_ids length")
+                req[key] = [int(v) for v in val]
         return req
     if task == "video_classification":
         req = {}
