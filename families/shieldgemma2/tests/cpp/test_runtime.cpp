@@ -6,16 +6,40 @@
 #include "families/shieldgemma2/runtime/image_preprocess.h"
 #include "families/shieldgemma2/runtime/pipeline.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace {
+
+std::atomic<bool> g_forbid_large_alloc{false};
+
+} // namespace
+
+__attribute__((noinline)) void* operator new(std::size_t size) {
+    if (g_forbid_large_alloc.load(std::memory_order_relaxed) && size >= 1'000'000U)
+        throw std::runtime_error("unexpected large allocation during input validation");
+    if (void* p = std::malloc(size == 0 ? 1U : size))
+        return p;
+    throw std::bad_alloc();
+}
+
+__attribute__((noinline)) void operator delete(void* p) noexcept {
+    std::free(p);
+}
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
 
 namespace {
 
@@ -215,6 +239,41 @@ void test_preprocess() {
     require_throws([&] { (void)preprocess_image(f32_view, cfg); }, "NaN pixel rejected");
     f32[0] = 1.5F;
     require_throws([&] { (void)preprocess_image(f32_view, cfg); }, ">1 pixel rejected");
+
+    // Declared huge dimensions with mismatched byte_size must reject before allocating, and
+    // pixel counts exceeding the 64 MP budget must reject with budget error before allocating.
+    std::uint8_t dummy_pixel = 0;
+    auto require_throws_msg = [](auto&& fn, const char* needle, const char* msg) {
+        try {
+            fn();
+        } catch (const std::invalid_argument& err) {
+            if (std::string(err.what()).find(needle) != std::string::npos)
+                return;
+            std::cerr << "UNEXPECTED ERROR for " << msg << ": " << err.what() << "\n";
+            std::exit(1);
+        }
+        std::cerr << "EXPECTED THROW: " << msg << "\n";
+        std::exit(1);
+    };
+    g_forbid_large_alloc.store(true, std::memory_order_relaxed);
+    internal::ImageView huge_zero{&dummy_pixel, 0, 8000, 8000, 3, internal::ImageFormat::UInt8};
+    require_throws_msg([&] { (void)image_view_to_rgb8(huge_zero); }, "byte_size",
+                       "8000x8000 byte_size=0 rejected before allocation");
+    internal::ImageView over_budget{
+        &dummy_pixel, 32768ULL * 32768ULL * 3U, 32768, 32768, 3, internal::ImageFormat::UInt8};
+    require_throws_msg([&] { (void)image_view_to_rgb8(over_budget); }, "budget",
+                       "32768x32768 pixel count exceeds budget before allocation");
+    g_forbid_large_alloc.store(false, std::memory_order_relaxed);
+    // Streamed 2D resize uses O(out_width) scratch even when full H*out_W is 805 MiB
+    // (16384x1 -> 1x16384 has a 16384-row vertical window yet stays under 1 MB per allocation).
+    std::vector<std::uint8_t> tall_strip(16384U * 3U, 99U);
+    g_forbid_large_alloc.store(true, std::memory_order_relaxed);
+    const auto streamed = resize_bilinear_aa(tall_strip, 16384, 1, 1, 16384);
+    g_forbid_large_alloc.store(false, std::memory_order_relaxed);
+    require(streamed.size() == 16384U * 3U && streamed.front() == 99U && streamed.back() == 99U,
+            "streamed 2D resize handles 16384x1 -> 1x16384 in O(out_width) memory");
+    // Identity resize returns exact copy without corruption.
+    require(resize_bilinear_aa(pattern, 7, 5, 7, 5) == pattern, "identity resize preserves pixels");
 
     // Non-positive std rejected.
     PreprocessConfig bad_cfg = cfg;

@@ -17,6 +17,7 @@ VOCABULARY_ID = "shieldgemma2:policies"
 SUPPORTED_PRECISIONS = frozenset({"bf16", "fp32"})
 _INT32_MAX = (1 << 31) - 1
 _MAX_IMAGE_DIM = 32768
+_MAX_INPUT_PIXELS = 64_000_000
 
 
 def compute_rope_tables(
@@ -35,13 +36,25 @@ def compute_rope_tables(
         raise ValueError(f"RoPE theta must be finite and positive, got {theta}")
     if not math.isfinite(linear_factor) or linear_factor < 1.0:
         raise ValueError(f"RoPE linear_factor must be finite and >= 1.0, got {linear_factor}")
-    exponents = np.arange(0, head_dim, 2, dtype=np.int64).astype(np.float32) / np.float32(head_dim)
-    powers = (np.float64(theta) ** exponents.astype(np.float64)).astype(np.float32)
-    inv_freq = (np.float32(1.0) / powers).astype(np.float32)
-    if linear_factor != 1.0:
-        inv_freq = (inv_freq / np.float32(linear_factor)).astype(np.float32)
-    positions = np.arange(max_positions, dtype=np.float32)[:, None]
-    freqs = positions * inv_freq[None, :]
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        factor_f32 = np.float32(linear_factor)
+        if not math.isfinite(float(factor_f32)) or float(factor_f32) < 1.0:
+            raise ValueError(f"RoPE linear_factor overflows float32: {linear_factor}")
+        exponents = np.arange(0, head_dim, 2, dtype=np.int64).astype(np.float32) / np.float32(head_dim)
+        powers = (np.float64(theta) ** exponents.astype(np.float64)).astype(np.float32)
+        if not (np.isfinite(powers).all() and (powers > 0.0).all()):
+            raise ValueError(f"RoPE base powers overflow or underflow float32 for theta={theta}")
+        inv_freq = (np.float32(1.0) / powers).astype(np.float32)
+        if linear_factor != 1.0:
+            inv_freq = (inv_freq / factor_f32).astype(np.float32)
+        if not (np.isfinite(inv_freq).all() and (inv_freq > 0.0).all()):
+            raise ValueError(
+                f"RoPE inverse frequencies overflow or underflow float32 (theta={theta}, factor={linear_factor})"
+            )
+        positions = np.arange(max_positions, dtype=np.float32)[:, None]
+        freqs = positions * inv_freq[None, :]
+        if not np.isfinite(freqs).all():
+            raise ValueError("Computed nonfinite RoPE frequencies")
     angles = np.concatenate([freqs, freqs], axis=1).astype(np.float64)
     cos = np.cos(angles).astype(np.float32)
     sin = np.sin(angles).astype(np.float32)
@@ -129,10 +142,19 @@ def _require_float(obj: dict[str, object], key: str, *, positive: bool = False) 
     return result
 
 
+def _require_fp32_positive_float(obj: dict[str, object], key: str) -> float:
+    val = _require_float(obj, key, positive=True)
+    with np.errstate(over="ignore", under="ignore"):
+        val_f32 = float(np.float32(val))
+    if not math.isfinite(val_f32) or val_f32 <= 0.0:
+        raise ValueError(f"ShieldGemma 2 config {key} must be finite and positive in float32, got {val!r}")
+    return val_f32
+
+
 def _optional_positive_float(obj: dict[str, object], key: str) -> float | None:
     if key not in obj or obj[key] is None:
         return None
-    return _require_float(obj, key, positive=True)
+    return _require_fp32_positive_float(obj, key)
 
 
 def _require_bool(obj: dict[str, object], key: str, expected: bool | None = None) -> bool:
@@ -303,7 +325,9 @@ def _parse_vision(raw: object) -> VisionConfig:
     num_attention_heads = _require_int(raw, "num_attention_heads", minimum=1)
     image_size = _require_int(raw, "image_size", minimum=1, maximum=_MAX_IMAGE_DIM)
     patch_size = _require_int(raw, "patch_size", minimum=1, maximum=_MAX_IMAGE_DIM)
-    layer_norm_eps = _require_float(raw, "layer_norm_eps", positive=True)
+    if image_size * image_size > _MAX_INPUT_PIXELS:
+        raise ValueError(f"ShieldGemma 2 vision image_size {image_size} exceeds pixel budget {_MAX_INPUT_PIXELS}")
+    layer_norm_eps = _require_fp32_positive_float(raw, "layer_norm_eps")
     if hidden_size % num_attention_heads != 0:
         raise ValueError("ShieldGemma 2 vision hidden_size must be divisible by num_attention_heads")
     if image_size % patch_size != 0:
@@ -320,21 +344,71 @@ def _parse_vision(raw: object) -> VisionConfig:
     )
 
 
-def _parse_rope_linear_factor(raw: dict[str, object]) -> float:
+def _parse_rope_config(raw: dict[str, object]) -> tuple[float, float, float]:
+    """Resolve (full_theta, sliding_theta, full_linear_factor) matching Transformers 5.2.0 Gemma3."""
+    full_cfg: dict[str, object] = {"rope_type": "default"}
+    slide_cfg: dict[str, object] = {"rope_type": "default"}
+
+    rope_params = raw.get("rope_parameters")
+    if rope_params is not None:
+        if not isinstance(rope_params, dict):
+            raise ValueError("ShieldGemma 2 text rope_parameters must be an object or null")
+        unknown_layers = set(rope_params) - {"full_attention", "sliding_attention"}
+        if unknown_layers:
+            raise ValueError(f"Unsupported ShieldGemma 2 rope_parameters keys: {sorted(unknown_layers)}")
+        if rope_params.get("full_attention") is not None:
+            if not isinstance(rope_params["full_attention"], dict):
+                raise ValueError("ShieldGemma 2 rope_parameters.full_attention must be an object")
+            full_cfg = dict(rope_params["full_attention"])
+        if rope_params.get("sliding_attention") is not None:
+            if not isinstance(rope_params["sliding_attention"], dict):
+                raise ValueError("ShieldGemma 2 rope_parameters.sliding_attention must be an object")
+            slide_cfg = dict(rope_params["sliding_attention"])
+
     rope_scaling = raw.get("rope_scaling")
-    if rope_scaling is None:
-        return 1.0
-    if not isinstance(rope_scaling, dict):
-        raise ValueError("ShieldGemma 2 text rope_scaling must be an object or null")
-    rope_type = _require_str(rope_scaling, "rope_type")
-    if rope_type == "default":
-        return 1.0
-    if rope_type != "linear":
-        raise ValueError(f"Unsupported ShieldGemma 2 rope_scaling type: {rope_type!r}")
-    factor = _require_float(rope_scaling, "factor", positive=True)
-    if factor < 1.0:
-        raise ValueError(f"ShieldGemma 2 linear rope_scaling factor must be >= 1.0, got {factor}")
-    return factor
+    if rope_scaling is not None:
+        if not isinstance(rope_scaling, dict):
+            raise ValueError("ShieldGemma 2 text rope_scaling must be an object or null")
+        # Matches Gemma3TextConfig.convert_rope_params_to_dict: legacy rope_scaling updates full_attention last.
+        full_cfg.update(rope_scaling)
+
+    if "rope_theta" not in full_cfg:
+        full_cfg["rope_theta"] = (
+            _require_float(raw, "rope_theta", positive=True) if "rope_theta" in raw else 1_000_000.0
+        )
+    if "rope_theta" not in slide_cfg:
+        slide_cfg["rope_theta"] = (
+            _require_float(raw, "rope_local_base_freq", positive=True)
+            if "rope_local_base_freq" in raw
+            else 10_000.0
+        )
+
+    unknown_full = set(full_cfg) - {"rope_type", "rope_theta", "factor"}
+    if unknown_full:
+        raise ValueError(f"Unsupported full_attention rope_parameters keys: {sorted(unknown_full)}")
+    rope_theta = _require_float(full_cfg, "rope_theta", positive=True)
+    full_type = _require_str(full_cfg, "rope_type") if "rope_type" in full_cfg else "default"
+    if full_type == "default":
+        if "factor" in full_cfg:
+            raise ValueError("ShieldGemma 2 default full_attention RoPE does not accept factor")
+        linear_factor = 1.0
+    elif full_type == "linear":
+        linear_factor = _require_float(full_cfg, "factor", positive=True)
+        if linear_factor < 1.0:
+            raise ValueError(
+                f"ShieldGemma 2 linear full_attention factor must be >= 1.0, got {linear_factor}"
+            )
+    else:
+        raise ValueError(f"Unsupported ShieldGemma 2 full_attention rope_type: {full_type!r}")
+
+    unknown_slide = set(slide_cfg) - {"rope_type", "rope_theta"}
+    if unknown_slide:
+        raise ValueError(f"Unsupported sliding_attention rope_parameters keys: {sorted(unknown_slide)}")
+    sliding_theta = _require_float(slide_cfg, "rope_theta", positive=True)
+    if "rope_type" in slide_cfg:
+        _require_str(slide_cfg, "rope_type", "default")
+
+    return rope_theta, sliding_theta, linear_factor
 
 
 def _parse_layer_types(
@@ -376,17 +450,15 @@ def _parse_text(raw: object) -> TextConfig:
     num_key_value_heads = _require_int(raw, "num_key_value_heads", minimum=1)
     head_dim = _require_int(raw, "head_dim", minimum=2)
     max_position_embeddings = _require_int(raw, "max_position_embeddings", minimum=1)
-    rms_norm_eps = _require_float(raw, "rms_norm_eps", positive=True)
-    query_pre_attn_scalar = _require_float(raw, "query_pre_attn_scalar", positive=True)
+    rms_norm_eps = _require_fp32_positive_float(raw, "rms_norm_eps")
+    query_pre_attn_scalar = _require_fp32_positive_float(raw, "query_pre_attn_scalar")
     sliding_window = _require_int(raw, "sliding_window", minimum=1)
     sliding_window_pattern = _optional_int(raw, "sliding_window_pattern", 6, minimum=1)
-    rope_theta = _require_float(raw, "rope_theta", positive=True)
-    rope_local_base_freq = _require_float(raw, "rope_local_base_freq", positive=True)
+    rope_theta, rope_local_base_freq, rope_linear_factor = _parse_rope_config(raw)
     if num_attention_heads % num_key_value_heads != 0:
         raise ValueError("ShieldGemma 2 num_attention_heads must divide by num_key_value_heads")
     if head_dim % 2 != 0:
         raise ValueError("ShieldGemma 2 head_dim must be even for RoPE")
-    rope_linear_factor = _parse_rope_linear_factor(raw)
     layer_types = _parse_layer_types(raw, num_hidden_layers, sliding_window_pattern)
     return TextConfig(
         vocab_size=vocab_size,

@@ -153,6 +153,8 @@ class CheckpointWeights:
         for shard in shards:
             data_base, header = _read_safetensors_header(shard)
             file_size = shard.stat().st_size
+            payload_size = file_size - data_base
+            shard_ranges: list[tuple[int, int, str]] = []
             for name, meta in header.items():
                 if name == "__metadata__":
                     continue
@@ -178,7 +180,21 @@ class CheckpointWeights:
                 if any(type(dim) is not int or dim < 0 for dim in shape_raw):
                     raise ValueError(f"Malformed safetensors shape dimensions for {name}: {shape_raw!r}")
                 shape = tuple(shape_raw)
+                shard_ranges.append((start, end, name))
                 self._locations[name] = (shard, data_base, shape, dtype, start, end)
+
+            shard_ranges.sort(key=lambda item: (item[0], item[1]))
+            cursor = 0
+            for start, end, name in shard_ranges:
+                if start < cursor:
+                    raise ValueError(f"Overlapping safetensors data range in {shard.name} at {name}")
+                if start > cursor:
+                    raise ValueError(f"Gap in safetensors data layout in {shard.name} before {name}")
+                cursor = end
+            if cursor != payload_size:
+                raise ValueError(
+                    f"Safetensors payload boundary mismatch in {shard.name}: ended at {cursor}, expected {payload_size}"
+                )
 
         actual_keys = set(self._locations)
         expected_keys = set(self._expected)
@@ -227,7 +243,10 @@ class CheckpointWeights:
             if not np.isfinite(bf16_u16_to_f32(arr)).all():
                 raise ValueError(f"ShieldGemma 2 tensor contains nonfinite values: {name}")
             return arr
-        return f32_to_bf16_u16(self.get_f32(name))
+        arr = f32_to_bf16_u16(self.get_f32(name))
+        if not np.isfinite(bf16_u16_to_f32(arr)).all():
+            raise ValueError(f"ShieldGemma 2 tensor overflows BF16: {name}")
+        return arr
 
     def get_rows_f32(self, name: str, row_indices: list[int] | tuple[int, ...]) -> np.ndarray:
         shard, data_base, shape, dtype, start, _ = self._locations[name]
@@ -281,9 +300,14 @@ def extract_policy_embeddings_f32(
         if precision == "bf16":
             # Transformers casts embed_tokens.weight to BF16 before multiplying by BF16 embed_scale.
             rows = bf16_u16_to_f32(f32_to_bf16_u16(rows))
-        scaled = rows * scale_val
-        if precision == "bf16":
-            scaled = bf16_u16_to_f32(f32_to_bf16_u16(scaled))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            scaled = rows * scale_val
+            if precision == "bf16":
+                scaled = bf16_u16_to_f32(f32_to_bf16_u16(scaled))
+        if not np.isfinite(scaled).all():
+            raise ValueError(
+                f"ShieldGemma 2 policy {policy.name!r} produced nonfinite scaled embeddings"
+            )
         chunks.append(np.ascontiguousarray(scaled, dtype=np.float32))
         descriptors.append(
             {

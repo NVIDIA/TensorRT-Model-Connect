@@ -202,21 +202,31 @@ def test_chat_template_trim_blocks_and_bf16_f32_embed_rounding(tmp_path):
     )
 
     # F32 checkpoint with non-BF16-exact embedding values must round weights to BF16 before scaling.
-    cfg_orig = load_config(tmp_path)
-    shapes = expected_weight_shapes(cfg_orig)
+    # Use hidden_size=9 (exact BF16 scale 3.0) with 1.00390625:
+    # pre-rounded BF16(1.00390625) * 3.0 == 1.0 * 3.0 == 3.0, whereas late-only rounding gives
+    # BF16(1.00390625 * 3.0) == BF16(3.01171875) == 3.015625 != 3.0.
+    raw_cfg = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    raw_cfg["text_config"]["hidden_size"] = 9
+    (tmp_path / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+    cfg_scale3 = load_config(tmp_path)
+    shapes = expected_weight_shapes(cfg_scale3)
     tensors = {name: np.zeros(shape, dtype=np.float32) for name, shape in shapes.items()}
-    # 1.00390625 is halfway between BF16 1.0 and 1.0078125; round-to-nearest-even -> 1.0,
-    # whereas unrounded 1.00390625 * 4.0 = 4.015625 (BF16 4.03125 vs 4.0!).
     tensors["model.language_model.model.embed_tokens.weight"][:] = np.float32(1.00390625)
     save_file(tensors, str(tmp_path / "model.safetensors"))
-    weights = CheckpointWeights(tmp_path, cfg_orig)
-    policies = encode_policies(tmp_path, cfg_orig)
-    embs, _ = extract_policy_embeddings_f32(weights, cfg_orig, policies, "bf16")
-    # hidden_size=16 -> scale=4.0; pre-rounded 1.0 * 4.0 = 4.0 (unrounded would give 4.03125).
+    weights = CheckpointWeights(tmp_path, cfg_scale3)
+    policies = encode_policies(tmp_path, cfg_scale3)
+    embs, _ = extract_policy_embeddings_f32(weights, cfg_scale3, policies, "bf16")
     expected_val = float(
-        bf16_u16_to_f32(f32_to_bf16_u16(np.asarray([1.00390625], dtype=np.float32)))[0] * np.float32(4.0)
+        bf16_u16_to_f32(f32_to_bf16_u16(np.asarray([1.00390625], dtype=np.float32)))[0] * np.float32(3.0)
     )
-    assert float(embs[0, 0]) == expected_val == 4.0
+    assert float(embs[0, 0]) == expected_val == 3.0
+
+    # Embedding values that overflow after embed_scale multiplication must fail with policy name.
+    tensors["model.language_model.model.embed_tokens.weight"][:] = np.float32(2e38)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    weights_ovf = CheckpointWeights(tmp_path, cfg_scale3)
+    with pytest.raises(ValueError, match="dangerous.*nonfinite"):
+        extract_policy_embeddings_f32(weights_ovf, cfg_scale3, policies, "bf16")
 
 
 @pytest.mark.parametrize(
@@ -229,9 +239,27 @@ def test_chat_template_trim_blocks_and_bf16_f32_embed_rounding(tmp_path):
         ("config.json", lambda d: d["text_config"].__setitem__("head_dim", 7)),
         ("config.json", lambda d: d["text_config"].__setitem__("sliding_window", 1 << 31)),
         ("config.json", lambda d: d["text_config"].__setitem__("hidden_size", 1 << 31)),
+        ("config.json", lambda d: d["text_config"].__setitem__("rms_norm_eps", 1e-50)),
+        ("config.json", lambda d: d["text_config"].__setitem__("rms_norm_eps", 1e39)),
+        ("config.json", lambda d: d["text_config"].__setitem__("query_pre_attn_scalar", 1e-50)),
+        ("config.json", lambda d: d["text_config"].__setitem__("attn_logit_softcapping", 1e-50)),
+        ("config.json", lambda d: d["text_config"].__setitem__("final_logit_softcapping", 1e39)),
         ("config.json", lambda d: d["text_config"].__setitem__("rope_theta", 10**400)),
         ("config.json", lambda d: d["text_config"].__setitem__("rope_scaling", {"rope_type": "yarn", "factor": 2.0})),
+        (
+            "config.json",
+            lambda d: d["text_config"].__setitem__(
+                "rope_parameters", {"sliding_attention": {"rope_type": "linear", "factor": 2.0}}
+            ),
+        ),
+        (
+            "config.json",
+            lambda d: d["text_config"].__setitem__(
+                "rope_parameters", {"unknown_layer": {"rope_type": "default", "rope_theta": 100.0}}
+            ),
+        ),
         ("config.json", lambda d: d["vision_config"].__setitem__("vision_use_head", True)),
+        ("config.json", lambda d: d["vision_config"].__setitem__("layer_norm_eps", 1e-50)),
         ("config.json", lambda d: d["vision_config"].__setitem__("image_size", 65536)),
         ("preprocessor_config.json", lambda d: d.__setitem__("resample", 3)),
         ("preprocessor_config.json", lambda d: d.__setitem__("do_pan_and_scan", True)),
@@ -291,6 +319,14 @@ def test_corrupted_safetensors_shape_or_nan_rejected(tmp_path):
     with pytest.raises(ValueError, match="nonfinite"):
         w.get_f32("model.language_model.model.norm.weight")
 
+    # Finite F32 weight near FLT_MAX that rounds to BF16 inf must be rejected by get_bf16_u16.
+    bad_bf16 = {k: np.zeros(s, dtype=np.float32) for k, s in shapes.items()}
+    bad_bf16["model.language_model.model.norm.weight"][0] = np.float32(3.4028235e38)
+    save_file(bad_bf16, str(tmp_path / "model.safetensors"))
+    w_bf16 = CheckpointWeights(tmp_path, cfg)
+    with pytest.raises(ValueError, match="overflows BF16"):
+        w_bf16.get_bf16_u16("model.language_model.model.norm.weight")
+
     # Huge declared safetensors header length rejected before allocating.
     (tmp_path / "model.safetensors").write_bytes((1 << 62).to_bytes(8, "little") + b"{}")
     with pytest.raises(ValueError, match="header length"):
@@ -322,6 +358,85 @@ def test_corrupted_safetensors_shape_or_nan_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="Duplicate"):
         CheckpointWeights(tmp_path, cfg)
+
+    # Overlapping safetensors data ranges, gaps, and trailing payload bytes must be rejected.
+    overlap_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            "b": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        }
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(
+        len(overlap_hdr).to_bytes(8, "little") + overlap_hdr + bytes(16)
+    )
+    with pytest.raises(ValueError, match="Overlapping"):
+        CheckpointWeights(tmp_path, cfg)
+
+    leading_gap_hdr = json.dumps(
+        {"a": {"dtype": "F32", "shape": [4], "data_offsets": [4, 20]}}
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(
+        len(leading_gap_hdr).to_bytes(8, "little") + leading_gap_hdr + bytes(20)
+    )
+    with pytest.raises(ValueError, match="Gap"):
+        CheckpointWeights(tmp_path, cfg)
+
+    trailing_hdr = json.dumps(
+        {"a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(
+        len(trailing_hdr).to_bytes(8, "little") + trailing_hdr + bytes(24)
+    )
+    with pytest.raises(ValueError, match="payload boundary"):
+        CheckpointWeights(tmp_path, cfg)
+
+
+def test_rope_parameters_precedence_and_defaults(tmp_path):
+    _write_tiny_checkpoint(tmp_path, with_weights=False)
+    cfg_path = tmp_path / "config.json"
+
+    # 1. With both rope_parameters and legacy rope_scaling, legacy rope_scaling updates
+    #    full_attention last (matching Gemma3TextConfig.convert_rope_params_to_dict).
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["text_config"]["rope_parameters"] = {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 100.0},
+        "full_attention": {"rope_type": "linear", "rope_theta": 500000.0, "factor": 4.0},
+    }
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    cfg = load_config(tmp_path)
+    assert cfg.text.rope_local_base_freq == 100.0
+    assert cfg.text.rope_theta == 500000.0
+    assert cfg.text.rope_linear_factor == 8.0
+
+    # 2. Without legacy rope_scaling, rope_parameters.full_attention controls factor.
+    raw["text_config"].pop("rope_scaling")
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    cfg2 = load_config(tmp_path)
+    assert cfg2.text.rope_linear_factor == 4.0
+
+    # 3. Omitting rope_theta and rope_local_base_freq defaults to Gemma3's 1_000_000 / 10_000.
+    raw["text_config"].pop("rope_parameters")
+    raw["text_config"].pop("rope_theta")
+    raw["text_config"].pop("rope_local_base_freq")
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    cfg3 = load_config(tmp_path)
+    assert cfg3.text.rope_theta == 1_000_000.0
+    assert cfg3.text.rope_local_base_freq == 10_000.0
+    assert cfg3.text.rope_linear_factor == 1.0
+
+
+def test_vision_pixel_budget_rejected_with_consistent_preprocessor(tmp_path):
+    _write_tiny_checkpoint(tmp_path, with_weights=False)
+    cfg_path = tmp_path / "config.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["vision_config"]["image_size"] = 8192
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    prep_path = tmp_path / "preprocessor_config.json"
+    prep = json.loads(prep_path.read_text(encoding="utf-8"))
+    prep["size"] = {"height": 8192, "width": 8192}
+    prep_path.write_text(json.dumps(prep), encoding="utf-8")
+    with pytest.raises(ValueError, match="pixel budget"):
+        load_config(tmp_path)
 
 
 def test_sharded_hf_cache_symlink_and_path_traversal(tmp_path):

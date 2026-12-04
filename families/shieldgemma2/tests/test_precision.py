@@ -52,6 +52,8 @@ def test_linear_rope_scaling_divides_inv_freq_by_factor():
         (10000.0, 255, 16, 1.0),
         (10000.0, 256, 0, 1.0),
         (10000.0, 256, 16, 0.5),
+        (10000.0, 256, 16, 1e39),
+        (1e39, 256, 16, 1.0),
     ],
 )
 def test_compute_rope_tables_rejects_invalid_arguments(theta, head_dim, max_pos, factor):
@@ -122,12 +124,18 @@ def test_trt_gemma3_rmsnorm_geglu_and_fp32_head_no_tf32():
     g = _Graph("bf16", verbose=False)
     inp = g.network.add_input("x", trt.float32, (1, dim))
     y = g.gemma3_rms_norm(g.cast(inp, g.dtype), _MemWeights({"w": w_rms}), "w", 1e-6)
-    # Structural check: every REDUCE / UNARY(SQRT) / DIV inside gemma3_rms_norm must output FP32.
+    # Structural check: every REDUCE, UNARY (sqrt), and ELEMENTWISE (x^2, +eps, div, scale)
+    # inside gemma3_rms_norm must output FP32.
     norm_layers = [g.network.get_layer(i) for i in range(g.network.num_layers)]
-    fp32_types = {trt.LayerType.REDUCE, trt.LayerType.UNARY}
-    for layer in norm_layers:
-        if layer.type in fp32_types:
-            assert layer.get_output(0).dtype == trt.float32
+    reduce_layers = [layer for layer in norm_layers if layer.type == trt.LayerType.REDUCE]
+    unary_layers = [layer for layer in norm_layers if layer.type == trt.LayerType.UNARY]
+    ew_norm_layers = [layer for layer in norm_layers if layer.type == trt.LayerType.ELEMENTWISE]
+    assert len(reduce_layers) >= 1 and all(layer.get_output(0).dtype == trt.float32 for layer in reduce_layers)
+    assert len(unary_layers) >= 1 and all(layer.get_output(0).dtype == trt.float32 for layer in unary_layers)
+    # Four elementwise ops: x*x, ms+eps, x/rms (DIV), and norm*(1+w).
+    assert len(ew_norm_layers) >= 4 and all(
+        layer.get_output(0).dtype == trt.float32 for layer in ew_norm_layers
+    )
     y_f32 = g.cast(y, trt.float32)
     y_f32.name = "y"
     g.network.mark_output(y_f32)

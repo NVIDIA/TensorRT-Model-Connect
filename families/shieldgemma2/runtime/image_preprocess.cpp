@@ -26,6 +26,7 @@ namespace {
 
 constexpr std::int32_t kResampleBilinear = 2;
 constexpr std::int32_t kMaxImageDim = 32768;
+constexpr std::size_t kMaxInputPixels = 64'000'000U;
 
 struct Taps {
     std::int64_t first{0};
@@ -47,8 +48,9 @@ std::size_t checked_rgb_elements(std::int32_t height, std::int32_t width) {
         throw std::invalid_argument("shieldgemma2 image dimensions are out of supported range");
     const auto h = static_cast<std::size_t>(height);
     const auto w = static_cast<std::size_t>(width);
-    if (h > std::numeric_limits<std::size_t>::max() / w / 3U / sizeof(float))
-        throw std::invalid_argument("shieldgemma2 image size overflows host allocation");
+    if (h > kMaxInputPixels / w ||
+        h > std::numeric_limits<std::size_t>::max() / w / 3U / sizeof(float))
+        throw std::invalid_argument("shieldgemma2 image pixel count exceeds supported budget");
     return h * w * 3U;
 }
 
@@ -102,36 +104,59 @@ ResamplePlan build_bilinear_plan(std::int64_t in_size, std::int64_t out_size) {
     return plan;
 }
 
-std::vector<std::uint8_t> resample_axis(const std::vector<std::uint8_t>& src, std::int32_t height,
-                                        std::int32_t width, const ResamplePlan& plan,
-                                        bool along_width) {
-    const auto out_height = along_width ? height : static_cast<std::int32_t>(plan.rows.size());
-    const auto out_width = along_width ? static_cast<std::int32_t>(plan.rows.size()) : width;
-    std::vector<std::uint8_t> out(checked_rgb_elements(out_height, out_width));
+void resample_row_horizontal(const std::uint8_t* src_row, const ResamplePlan& plan,
+                             std::vector<std::uint8_t>& out) {
+    const auto out_width = plan.rows.size();
+    out.resize(out_width * 3U);
     const std::int64_t half = plan.precision > 0 ? std::int64_t{1} << (plan.precision - 1) : 0;
-    for (std::int32_t y = 0; y < out_height; ++y) {
-        for (std::int32_t x = 0; x < out_width; ++x) {
-            const auto& row = plan.rows[static_cast<std::size_t>(along_width ? x : y)];
-            for (std::int32_t c = 0; c < 3; ++c) {
-                std::int64_t sum = half;
-                for (std::size_t tap = 0; tap < row.weights.size(); ++tap) {
-                    const auto source = static_cast<std::int64_t>(tap) + row.first;
-                    const auto sy = along_width ? std::int64_t{y} : source;
-                    const auto sx = along_width ? source : std::int64_t{x};
-                    sum += static_cast<std::int64_t>(
-                               src[(static_cast<std::size_t>(sy) * static_cast<std::size_t>(width) +
-                                    static_cast<std::size_t>(sx)) *
-                                       3U +
-                                   static_cast<std::size_t>(c)]) *
-                           row.weights[tap];
-                }
-                out[(static_cast<std::size_t>(y) * static_cast<std::size_t>(out_width) +
-                     static_cast<std::size_t>(x)) *
-                        3U +
-                    static_cast<std::size_t>(c)] =
-                    static_cast<std::uint8_t>(
-                        std::clamp<std::int64_t>(sum >> plan.precision, 0, 255));
+    for (std::size_t x = 0; x < out_width; ++x) {
+        const auto& row = plan.rows[x];
+        for (std::size_t c = 0; c < 3U; ++c) {
+            std::int64_t sum = half;
+            for (std::size_t tap = 0; tap < row.weights.size(); ++tap) {
+                const auto sx =
+                    static_cast<std::size_t>(static_cast<std::int64_t>(tap) + row.first);
+                sum += static_cast<std::int64_t>(src_row[sx * 3U + c]) * row.weights[tap];
             }
+            out[x * 3U + c] =
+                static_cast<std::uint8_t>(std::clamp<std::int64_t>(sum >> plan.precision, 0, 255));
+        }
+    }
+}
+
+std::vector<std::uint8_t> resample_2d_streamed(const std::vector<std::uint8_t>& src,
+                                               std::int32_t height, std::int32_t width,
+                                               std::int32_t out_height, std::int32_t out_width) {
+    const bool do_h = (out_width != width);
+    const auto hplan = do_h ? build_bilinear_plan(width, out_width) : ResamplePlan{};
+    const auto vplan = build_bilinear_plan(height, out_height);
+    const auto out_row_elems = static_cast<std::size_t>(out_width) * 3U;
+    const auto in_stride = static_cast<std::size_t>(width) * 3U;
+    std::vector<std::uint8_t> out(checked_rgb_elements(out_height, out_width));
+    const std::int64_t vhalf = vplan.precision > 0 ? std::int64_t{1} << (vplan.precision - 1) : 0;
+
+    // Constant O(out_width) scratch memory regardless of vertical filter window size.
+    std::vector<std::int64_t> accum(out_row_elems);
+    std::vector<std::uint8_t> hrow_buf;
+    for (std::int32_t y = 0; y < out_height; ++y) {
+        const auto& vtaps = vplan.rows[static_cast<std::size_t>(y)];
+        std::fill(accum.begin(), accum.end(), vhalf);
+        for (std::size_t tap = 0; tap < vtaps.weights.size(); ++tap) {
+            const auto sy = static_cast<std::int64_t>(tap) + vtaps.first;
+            const auto* src_row = src.data() + static_cast<std::size_t>(sy) * in_stride;
+            const std::uint8_t* hrow = src_row;
+            if (do_h) {
+                resample_row_horizontal(src_row, hplan, hrow_buf);
+                hrow = hrow_buf.data();
+            }
+            const auto w = static_cast<std::int64_t>(vtaps.weights[tap]);
+            for (std::size_t i = 0; i < out_row_elems; ++i)
+                accum[i] += static_cast<std::int64_t>(hrow[i]) * w;
+        }
+        auto* dst_row = out.data() + static_cast<std::size_t>(y) * out_row_elems;
+        for (std::size_t i = 0; i < out_row_elems; ++i) {
+            dst_row[i] = static_cast<std::uint8_t>(
+                std::clamp<std::int64_t>(accum[i] >> vplan.precision, 0, 255));
         }
     }
     return out;
@@ -171,16 +196,20 @@ Rgb8Image image_view_to_rgb8(const internal::ImageView& image) {
     const auto height = static_cast<std::int32_t>(image.height);
     const auto width = static_cast<std::int32_t>(image.width);
     const auto count = checked_rgb_elements(height, width);
-    Rgb8Image result{std::vector<std::uint8_t>(count), height, width};
+    // Validate format and byte_size before allocating pixel storage.
     if (image.format == internal::ImageFormat::UInt8) {
         if (image.byte_size != count)
             throw std::invalid_argument("shieldgemma2 UInt8 image byte_size does not match shape");
+        Rgb8Image result{std::vector<std::uint8_t>(count), height, width};
         const auto* src = static_cast<const std::uint8_t*>(image.data);
         std::copy(src, src + count, result.pixels.begin());
-    } else if (image.format == internal::ImageFormat::Float32) {
+        return result;
+    }
+    if (image.format == internal::ImageFormat::Float32) {
         if (image.byte_size != count * sizeof(float))
             throw std::invalid_argument(
                 "shieldgemma2 Float32 image byte_size does not match shape");
+        Rgb8Image result{std::vector<std::uint8_t>(count), height, width};
         const auto* src = static_cast<const float*>(image.data);
         for (std::size_t i = 0; i < count; ++i) {
             const float v = src[i];
@@ -190,10 +219,9 @@ Rgb8Image image_view_to_rgb8(const internal::ImageView& image) {
                 static_cast<std::int32_t>(std::floor(static_cast<double>(v) * 255.0 + 0.5));
             result.pixels[i] = static_cast<std::uint8_t>(std::clamp(rounded, 0, 255));
         }
-    } else {
-        throw std::invalid_argument("shieldgemma2 unsupported image pixel format");
+        return result;
     }
-    return result;
+    throw std::invalid_argument("shieldgemma2 unsupported image pixel format");
 }
 
 std::vector<std::uint8_t> resize_bilinear_aa(const std::vector<std::uint8_t>& rgb,
@@ -203,14 +231,24 @@ std::vector<std::uint8_t> resize_bilinear_aa(const std::vector<std::uint8_t>& rg
     (void)checked_rgb_elements(out_height, out_width);
     if (rgb.size() != expected)
         throw std::invalid_argument("shieldgemma2 resize input buffer size does not match shape");
-    auto image = rgb;
-    if (out_width != width)
-        image = resample_axis(image, height, width, build_bilinear_plan(width, out_width), true);
-    if (out_height != height) {
-        image =
-            resample_axis(image, height, out_width, build_bilinear_plan(height, out_height), false);
+    if (out_width == width && out_height == height)
+        return rgb;
+    if (out_height == height) {
+        const auto hplan = build_bilinear_plan(width, out_width);
+        const auto in_stride = static_cast<std::size_t>(width) * 3U;
+        const auto out_stride = static_cast<std::size_t>(out_width) * 3U;
+        std::vector<std::uint8_t> out(checked_rgb_elements(height, out_width));
+        std::vector<std::uint8_t> row;
+        for (std::int32_t y = 0; y < height; ++y) {
+            resample_row_horizontal(rgb.data() + static_cast<std::size_t>(y) * in_stride, hplan,
+                                    row);
+            std::copy(row.begin(), row.end(),
+                      out.begin() +
+                          static_cast<std::ptrdiff_t>(static_cast<std::size_t>(y) * out_stride));
+        }
+        return out;
     }
-    return image;
+    return resample_2d_streamed(rgb, height, width, out_height, out_width);
 }
 
 std::vector<float> preprocess_image(const internal::ImageView& image,
