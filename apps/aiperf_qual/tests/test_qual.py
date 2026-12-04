@@ -406,13 +406,25 @@ def test_a_benchmark_without_its_suite_is_a_configuration_error_of_the_profile(t
         resolve_model("qwen3-0.6b-fp16", Environment({"repo": str(REPOSITORY)}), root=root)
 
 
-def test_text_encoders_the_generic_references_cannot_serve_are_excluded_with_a_reason():
+def test_text_encoders_that_need_custom_framing_or_pooling_use_family_adapters():
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.models import resolve_model
     from trtmc_aiperf_qual.selection import catalog
 
     excluded = {profile.name: profile.excluded for profile in catalog(REPOSITORY)}
-    assert all(excluded[name] for name in ("gte-base-en-v1_5", "gte-base-en-v1_5-fp16", "gte-base-en-v1_5-fp8",
-                                           "nomic-embed-text-v1_5", "nomic-embed-text-v1_5-fp16",
-                                           "deberta-v3-base", "deberta-v3-base-fp16"))
+    env = Environment({"repo": str(REPOSITORY)})
+    expected = {
+        "gte-base-en-v1_5": "families/gte/reference/adapter.py",
+        "gte-base-en-v1_5-fp16": "families/gte/reference/adapter.py",
+        "gte-base-en-v1_5-fp8": "families/gte/reference/adapter.py",
+        "nomic-embed-text-v1_5": "families/nomic_bert/reference/adapter.py",
+        "nomic-embed-text-v1_5-fp16": "families/nomic_bert/reference/adapter.py",
+        "deberta-v3-base": "families/deberta_v2/reference/adapter.py",
+        "deberta-v3-base-fp16": "families/deberta_v2/reference/adapter.py",
+    }
+    for name, adapter in expected.items():
+        assert excluded[name] is None
+        assert resolve_model(name, env)["reference"]["adapter"] == adapter
     assert not any(excluded[name] for name in ("nemotron-embed-vl-1b-v2", "albert-base-token-features"))
 
 
