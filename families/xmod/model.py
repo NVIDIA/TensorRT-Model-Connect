@@ -5,12 +5,12 @@
 
 import json
 from pathlib import Path
-
-import numpy as np
 import zipfile
 
-import torch
+import numpy as np
+from packaging.version import Version
 import tensorrt as trt
+import torch
 
 
 def geometry(config):
@@ -70,7 +70,7 @@ def required_shapes(config):
 def load_weights(root, config):
     required = required_shapes(config)
     path = root / "pytorch_model.bin"
-    if torch.__version__ < "2.10.0":
+    if Version(torch.__version__) < Version("2.10.0"):
         raise RuntimeError("xmod requires PyTorch 2.10 or later for legacy checkpoint loading")
     state = torch.load(path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path))
     weights = {}
