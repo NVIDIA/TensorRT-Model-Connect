@@ -934,8 +934,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         if (!has_option(command, "--audio") || command.frames.empty())
             throw std::invalid_argument("embed-av requires --audio and at least one --frame");
         constexpr std::uint64_t kMaxMediaWavBytes = 16 * 1024 * 1024;
-        const auto audio = io::read_wav_interleaved(require_option(command, "--audio"),
-                                                    kMaxMediaWavBytes);
+        const auto audio =
+            io::read_wav_interleaved(require_option(command, "--audio"), kMaxMediaWavBytes);
         if (audio.channels != 1)
             throw std::invalid_argument("embed-av requires mono audio");
         std::vector<io::LoadedImage> images;
