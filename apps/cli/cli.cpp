@@ -374,11 +374,15 @@ std::vector<std::uint32_t> parse_seeds(const std::string& text) {
     return seeds;
 }
 
-io::LoadedImage read_image(const std::string& path) {
-    io::LoadedImage image = io::read_image(path);
+io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+    io::LoadedImage image = io::read_image(path, expected_height, expected_width);
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
+}
+
+io::LoadedImage read_image(const std::string& path) {
+    return read_image(path, 0, 0);
 }
 
 constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
@@ -889,10 +893,13 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             throw std::invalid_argument("retrieve-embeddings requires exactly one of --query or --image");
         auto& retrieval = require_interface<IMultiVectorRetrieval>(task);
         MultiVectorEmbeddingResult result;
-        if (has_option(command, "--query")) result = retrieval.embed_query(require_option(command, "--query"));
-        else {
-            const auto image = read_image(require_option(command, "--image"));
-            result = retrieval.embed_document({image.pixels.data(), image.pixels.size()}, image.height, image.width);
+        if (has_option(command, "--query")) {
+            result = retrieval.embed_query(require_option(command, "--query"));
+        } else {
+            const auto [height, width] = retrieval.document_image_shape();
+            const auto image = read_image(require_option(command, "--image"), height, width);
+            result = retrieval.embed_document({image.pixels.data(), image.pixels.size()},
+                                              image.height, image.width);
         }
         require_finite(result.data, "retrieval embeddings");
         if (result.num_vectors <= 0 || result.dim <= 0 ||

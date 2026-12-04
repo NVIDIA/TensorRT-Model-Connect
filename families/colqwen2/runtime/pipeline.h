@@ -18,6 +18,9 @@ class Pipeline final : public IMultiVectorRetrieval {
   public:
     Pipeline(std::unique_ptr<ITrtModule>, std::unique_ptr<ITrtModule>, Tokenizer, Config);
     MultiVectorEmbeddingResult embed_query(const std::string&) override;
+    std::pair<std::int32_t, std::int32_t> document_image_shape() const noexcept override {
+        return {224, 224};
+    }
     MultiVectorEmbeddingResult embed_document(Span<const float>, int, int) override;
 
   private:

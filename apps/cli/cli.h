@@ -28,7 +28,6 @@ enum class CommandKind {
     kRun,
     kEncode,
     kEmbed,
-    kRetrieveEmbeddings,
     kRerank,
     kClassify,
     kDetect,
@@ -59,6 +58,7 @@ enum class CommandKind {
     kDecodeAudio,
     kClassifyVideo,
     kEncodeDocument,
+    kRetrieveEmbeddings,
 };
 
 struct Command {

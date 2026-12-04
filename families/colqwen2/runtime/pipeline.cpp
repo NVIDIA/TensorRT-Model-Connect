@@ -45,16 +45,17 @@ MultiVectorEmbeddingResult Pipeline::embed_query(const std::string& query) {
         query.find("<|image_pad|>") != std::string::npos)
         throw std::invalid_argument(
             "colqwen2 requires a nonempty text query up to 16 KiB without image placeholders");
+    const auto ids = tokenizer_.encode_query(query);
     const std::lock_guard<std::mutex> lock(mutex_);
-    return encode(tokenizer_.encode_query(query), std::vector<float>(64 * config_.hidden_size),
-                  false);
+    return encode(ids, std::vector<float>(64 * config_.hidden_size), false);
 }
 MultiVectorEmbeddingResult Pipeline::embed_document(Span<const float> rgb, int height, int width) {
     auto pixels = preprocess(rgb, height, width, config_.mean, config_.standard_deviation);
+    const auto ids = tokenizer_.encode_document();
     const std::lock_guard<std::mutex> lock(mutex_);
     auto features = output(vision_->forward({{"pixel_values", tensor(pixels.data(), {256, 1176})}}),
                            "image_features", {1, 64, config_.hidden_size});
-    return encode(tokenizer_.encode_document(), std::move(features), true);
+    return encode(ids, std::move(features), true);
 }
 MultiVectorEmbeddingResult Pipeline::encode(const std::vector<std::int32_t>& ids,
                                             std::vector<float> features, bool image) {
