@@ -33,6 +33,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
 }
 TextResult Pipeline::generate(const std::string& prompt, const float* pixels, int height, int width,
                               const TextGenerationConfig& request) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.top_p != 1 || request.min_p != 0 || request.temperature != 1 ||
         request.repetition_penalty != 1 || request.use_chat_template || !request.system_prompt.empty() ||
         !request.lora_adapter_id.empty() || request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||

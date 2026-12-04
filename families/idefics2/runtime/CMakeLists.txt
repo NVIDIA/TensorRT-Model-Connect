@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 find_package(ICU REQUIRED COMPONENTS uc)
-find_path(SENTENCEPIECE_INCLUDE_DIR sentencepiece_processor.h REQUIRED)
-find_library(SENTENCEPIECE_LIBRARY NAMES sentencepiece REQUIRED)
+find_path(SENTENCEPIECE_INCLUDE_DIR sentencepiece_processor.h)
+find_library(SENTENCEPIECE_LIBRARY NAMES sentencepiece)
+if(NOT SENTENCEPIECE_INCLUDE_DIR OR NOT SENTENCEPIECE_LIBRARY)
+  message(STATUS "Skipping idefics2: native SentencePiece headers and library are required")
+  return()
+endif()
 add_library(trtmc_model_idefics2 SHARED pipeline.cpp plugin.cpp tokenizer.cpp preprocess.cpp)
 target_include_directories(trtmc_model_idefics2 PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include ${SENTENCEPIECE_INCLUDE_DIR})
 target_link_libraries(trtmc_model_idefics2 PRIVATE trtmc_core nlohmann_json::nlohmann_json ICU::uc ${SENTENCEPIECE_LIBRARY})
