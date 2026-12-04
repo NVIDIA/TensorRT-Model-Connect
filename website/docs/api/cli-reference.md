@@ -104,7 +104,7 @@ Common load options are:
 | Task | Command and primary inputs |
 | --- | --- |
 | Text or vision-language generation | `run` with `--prompt`, and optional `--image` |
-| Encoding and embedding | `encode --text TEXT`, `embed --text TEXT` |
+| Encoding and embedding | `encode --text TEXT`, `encode-document --input JSON`, `embed --text TEXT` |
 | Reranking | `rerank --query TEXT --document TEXT` |
 | Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
@@ -171,3 +171,9 @@ status. Run `trtmc help` for the compiled executable's concise synopsis and
 `classify-video BUNDLE --frame first.png --frame second.png` preserves argument
 order and returns `logits`, `top_class`, and `top_score` as JSON. Supply all
 frames required by the family; each family owns its frame count and preprocessing.
+
+`encode-document BUNDLE --input page.json` accepts `token_ids`, one normalized
+`[left, top, right, bottom]` rectangle per token in `boxes`, and optional
+`attention_mask` and `token_type_ids` integer arrays. The family owns token
+vocabulary, length and mask validation. The output contains token-major
+`token_features`, `pooled_features`, `tokens`, and feature width `dim`.

@@ -95,6 +95,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kEncode,
           {"--text", "--text-pair", "--token-ids", "--segment-ids", "--attention-mask",
            "--blocked-attention", "--prediction-positions"}}},
+        {"encode-document", {CommandKind::kEncodeDocument, {"--input"}}},
         {"embed",
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
@@ -886,6 +887,60 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         if (!std::isfinite(score))
             throw std::runtime_error("reranking returned a non-finite score");
         write_json(output, {{"score", score}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kEncodeDocument: {
+        auto& encoder = require_interface<IDocumentEncoding>(task);
+        constexpr std::streamoff kMaxDocumentBytes = 1024 * 1024;
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxDocumentBytes)
+            throw std::invalid_argument("document JSON must be nonempty and at most 1 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::invalid_argument("cannot read document JSON");
+        const auto input = nlohmann::json::parse(bytes);
+        auto integers = [&](const char* name, bool required) {
+            std::vector<std::int32_t> values;
+            if (!input.contains(name) && !required)
+                return values;
+            const auto& array = input.at(name);
+            if (!array.is_array())
+                throw std::invalid_argument(std::string(name) + " must be an integer array");
+            for (const auto& value : array) {
+                if (!value.is_number_integer() ||
+                    (value.is_number_unsigned() && value.get<std::uint64_t>() > 2147483647ULL) ||
+                    (!value.is_number_unsigned() && (value.get<std::int64_t>() < -2147483648LL ||
+                                                     value.get<std::int64_t>() > 2147483647LL)))
+                    throw std::invalid_argument(std::string(name) +
+                                                " requires signed 32-bit integers");
+                values.push_back(value.get<std::int32_t>());
+            }
+            return values;
+        };
+        DocumentEncodingRequest request;
+        request.token_ids = integers("token_ids", true);
+        request.attention_mask = integers("attention_mask", false);
+        request.token_type_ids = integers("token_type_ids", false);
+        const auto& boxes = input.at("boxes");
+        if (!boxes.is_array())
+            throw std::invalid_argument("boxes must be an array of rectangles");
+        for (const auto& box : boxes) {
+            if (!box.is_array() || box.size() != 4)
+                throw std::invalid_argument(
+                    "boxes must contain exactly four coordinates per rectangle");
+            if (!std::all_of(box.begin(), box.end(),
+                             [](const auto& value) { return value.is_number(); }))
+                throw std::invalid_argument("box coordinates must be numbers");
+            request.boxes.push_back(box.get<std::array<float, 4>>());
+        }
+        const auto result = encoder.encode(request);
+        require_finite(result.token_features, "document token features");
+        require_finite(result.pooled_features, "document pooled features");
+        write_json(output, {{"token_features", result.token_features},
+                            {"pooled_features", result.pooled_features},
+                            {"tokens", result.tokens},
+                            {"dim", result.dim}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kClassify: {
@@ -1730,7 +1785,8 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, detect, layout, extract-features,\n"
+              "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
+              "extract-features,\n"
               "  classify-video,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
@@ -1760,6 +1816,7 @@ void print_usage(std::ostream& output) {
               "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
+              "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"

@@ -332,3 +332,13 @@ test('maps ordered video classification to its implemented command', () => {
   const [profile] = collectModelSupportInventory(root).modelProfiles;
   assert.deepEqual(profile.cliCommands, ['classify-video']);
 });
+
+test('maps document encoding to its structured-input CLI', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'document_encoding';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['encode-document']);
+});

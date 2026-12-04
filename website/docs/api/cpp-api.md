@@ -275,3 +275,12 @@ counts, and source dimensions. The caller owns storage throughout `classify()`.
 The family validates supported clip geometry and returns `ClassificationResult`
 with class logits, a top-class index and its score. The CLI equivalent uses
 `classify-video` with repeated `--frame FILE` arguments in time order.
+
+### Document encoding bundles
+
+The release-coupled `IDocumentEncoding` Task accepts a `DocumentEncodingRequest`
+with token IDs, normalized page rectangles, and optional attention and segment
+IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
+and explicit token and feature dimensions. The family owns vocabulary,
+geometry and supported-length validation. Keep a loaded Task alive while using
+it, as with the other `load_task()` interfaces.

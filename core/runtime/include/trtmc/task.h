@@ -151,6 +151,23 @@ struct EmbeddingResult {
     std::int32_t dim{0};
 };
 
+// Token IDs and corresponding page rectangles in normalized coordinates.
+// Each box is [left, top, right, bottom], one per token including special tokens.
+// Optional masks and segment IDs default according to the owning family.
+struct DocumentEncodingRequest {
+    std::vector<std::int32_t> token_ids;
+    std::vector<std::array<float, 4>> boxes;
+    std::vector<std::int32_t> attention_mask;
+    std::vector<std::int32_t> token_type_ids;
+};
+
+struct DocumentEncodingResult {
+    std::vector<float> token_features; // token-major, tokens x dim
+    std::vector<float> pooled_features;
+    std::int32_t tokens{0};
+    std::int32_t dim{0};
+};
+
 struct SegmentResult {
     std::vector<std::int32_t> mask;
     std::int32_t height{0};
@@ -752,6 +769,13 @@ class IEncoding : public virtual ITask {
     static constexpr const char* kTask = "encoding";
     const char* task() const noexcept override { return kTask; }
     virtual EmbeddingResult encode(const std::string& text) = 0;
+};
+
+class IDocumentEncoding : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "document_encoding";
+    const char* task() const noexcept override { return kTask; }
+    virtual DocumentEncodingResult encode(const DocumentEncodingRequest& request) = 0;
 };
 
 class IReranking : public virtual ITask {
