@@ -4,8 +4,9 @@ This family owns `ibm-granite/granite-vision-4.1-4b`, revision
 `37d591f06319e8f1638b5adcf58bdf50e0f84f7a`, through the native
 `IVisionLanguageGeneration` Task and `trtmc run --image`.
 
-The first profile uses FP32, one 384×384 RGB image, a 512-token full prefix,
-and greedy generation. The family applies the published one-turn chat template and its default system
+The first profile uses FP32 and one 384×384 RGB image. The encoded prefix
+(including image and chat-template tokens) and requested greedy output share a
+512-token capacity. The family applies the published one-turn chat template and its default system
 message to the supplied prompt. The published processor produces two identical
 views at this size. All four layerwise and four spatial Q-Former projectors,
 image newline packing, eight deepstack injections and scaled Granite decoder
@@ -13,7 +14,14 @@ run through TensorRT. CPU image conversion and byte BPE are family owned.
 Custom system messages, tag expansion, larger or nonsquare images, sampling, sharding and quantization
 are outside this profile. Native execution requires no Python or PyTorch.
 
-Install the family requirements and test requirements, then run:
+Install the family requirements and test requirements and cache the pinned
+checkpoint or set `TRTMC_GRANITE4_VISION_MODEL_DIR` to its local directory.
+Configure the native project with `TRTMC_BUILD_TESTS=ON`. Build `trtmc`,
+`trtmc_backend_trt`, `trtmc_model_granite4_vision`, `granite4_vision_e2e`,
+`granite4_vision_tokenizer`, and `granite4_vision_preprocess`. Set
+`TRTMC_RUNTIME_ROOT` to the directory containing the runtime libraries and
+CLI. If the test helpers or CLI live elsewhere, set `TRTMC_NATIVE_BUILD_DIR`
+or `TRTMC_BINARY` respectively. Then run:
 
 ```sh
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/granite4_vision/tests --e2e-model granite4_vision -q

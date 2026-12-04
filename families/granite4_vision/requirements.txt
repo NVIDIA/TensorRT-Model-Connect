@@ -4,3 +4,4 @@ numpy>=2.0
 safetensors>=0.5
 ml_dtypes>=0.5
 transformers==5.19.0
+Pillow

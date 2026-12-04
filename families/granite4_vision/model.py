@@ -211,20 +211,23 @@ def compile_engine(weights, config, mode, capacity=512, verbose=False, debug=Fal
 
 def load_weights(root):
     index = json.loads((root / "model.safetensors.index.json").read_text())
-    weights = {}
-    for shard in sorted(set(index["weight_map"].values())):
+    shard_names = {}
+    for name, shard in index["weight_map"].items():
         if Path(shard).name != shard:
             raise ValueError("granite4_vision unsafe checkpoint shard")
-        for name, value in load_file(root / shard).items():
-            if name in weights:
-                raise ValueError("granite4_vision duplicate checkpoint tensor")
-            weights[name] = value
-    if weights.keys() != index["weight_map"].keys():
-        raise ValueError("granite4_vision checkpoint index disagrees with shards")
-    return {
-        name.replace("model.vision_tower.vision_model.", "model.vision_tower."): value
-        for name, value in weights.items()
-    }
+        shard_names.setdefault(shard, set()).add(name)
+
+    weights = {}
+    for shard, assigned in sorted(shard_names.items()):
+        tensors = load_file(root / shard)
+        if tensors.keys() != assigned:
+            raise ValueError(f"granite4_vision checkpoint index disagrees with shard {shard}")
+        for name, value in tensors.items():
+            normalized = name.replace("model.vision_tower.vision_model.", "model.vision_tower.")
+            if normalized in weights:
+                raise ValueError(f"granite4_vision duplicate normalized checkpoint tensor {normalized}")
+            weights[normalized] = value
+    return weights
 
 
 def build(request, writer):
@@ -279,6 +282,7 @@ def build(request, writer):
         or c["qformer_config"]["hidden_size"] != c["vision_config"]["hidden_size"]
         or c["qformer_config"]["use_qformer_text_input"]
         or c["image_token_index"] != 100266
+        or c["text_config"].get("eos_token_id") != 100257
     ):
         raise ValueError("granite4_vision unsupported projector or decoder profile")
     processor = Granite4VisionProcessor.from_pretrained(
