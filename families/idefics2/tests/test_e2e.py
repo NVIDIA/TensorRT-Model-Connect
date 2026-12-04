@@ -66,7 +66,7 @@ def fixtures():
     return [image, checker, image.copy(), image.copy()]
 
 
-def check_inputs(root, runtime, tmp_path, processor, images):
+def check_inputs(root, native_build, tmp_path, processor, images):
     from PIL import Image
     from families.idefics2.model import tokenizer_model
 
@@ -90,7 +90,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps({"prompts": prompts, "decode": ids}, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "idefics2_tokenizer"), str(model), str(inputs)],
+        [str(native_build / "idefics2_tokenizer"), str(model), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -109,7 +109,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
             [
-                str(runtime / "idefics2_preprocess"),
+                str(native_build / "idefics2_preprocess"),
                 str(source),
                 *map(str, image.shape[:2]),
                 str(destination),
@@ -184,11 +184,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "idefics2_e2e", "idefics2_preprocess", "idefics2_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "idefics2"
     assert (runtime / "libtrtmc_model_idefics2.so").is_file()
     processor = Idefics2Processor.from_pretrained(root)
     images = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, images)
+    check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -233,7 +238,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "idefics2_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "idefics2_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -242,7 +247,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "run",
             str(bundle),
             "--runtime-root",
