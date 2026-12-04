@@ -94,6 +94,37 @@ struct AudioResult {
     std::int32_t num_channels{1};
 };
 
+// Borrowed interleaved PCM; samples counts scalar values. A codec owns its
+// supported rates, channels, codebook counts, padding and numerical policy.
+struct AudioCodecRequest {
+    Span<const float> samples;
+    std::int32_t sample_rate{0};
+    std::int32_t channels{1};
+    // Zero selects the codec's declared default.
+    std::int32_t num_codebooks{0};
+};
+
+struct AudioCodecTokens {
+    // Contiguous codebook-major integer indices, codebooks x frames.
+    std::vector<std::int32_t> codes;
+    std::int32_t codebooks{0};
+    std::int64_t frames{0};
+    // Original PCM frames per channel, before codec padding.
+    std::int64_t audio_frames{0};
+    std::int32_t sample_rate{0};
+    std::int32_t channels{1};
+    // Opaque owner-defined codebook/profile identity, checked by the decoder.
+    std::string codec_id;
+};
+
+class IAudioCodec : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_codec";
+    const char* task() const noexcept override { return kTask; }
+    virtual AudioCodecTokens encode(const AudioCodecRequest& request) = 0;
+    virtual AudioResult decode(const AudioCodecTokens& tokens) = 0;
+};
+
 struct TranscriptionStreamConfig {
     std::int32_t input_sample_rate{16000};
     std::int32_t max_new_tokens{224};

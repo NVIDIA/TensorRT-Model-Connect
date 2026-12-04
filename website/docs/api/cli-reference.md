@@ -110,10 +110,19 @@ Common load options are:
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
 | Audio | `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
+| Audio codecs | `encode-audio --input WAV --output CODES.json [--num-codebooks N]`, `decode-audio --input CODES.json --output WAV` |
 | Transcription | `transcribe --input WAV`, repeatable-input `transcribe-batch`, or `transcribe-streaming --input WAV` |
 | Image and video generation | `generate-image`, `generate-image-batch`, or `generate-video`, each with the command-specific prompt/output options |
 | Numeric tasks | `solve --branch F32 [--trunk F32]`, `forecast --input F32 [--mask F32]` |
 | Robotics and world models | `control --image PATH --state F32`, `generate-world --prompt TEXT --image PATH --output DIR` |
+
+Audio codec bundles expose the native `IAudioCodec` Task. Encoding preserves
+interleaved PCM channel and sample-rate metadata and returns codebook-major
+integer indices. The JSON payload also carries the original audio frame count
+before padding and an opaque codec/profile identity. Decoding passes these
+fields to the owning family, which validates its codebook identity, index
+ranges, frame geometry, sample rate, and channel support. Zero codebooks selects
+the family's declared default; the CLI does not infer a bitrate or resample audio.
 
 `F32` inputs are raw binary float32 files. Media inputs are decoded by private
 CLI code under `apps/cli/`; these file formats are not part of the C++ Task API.
