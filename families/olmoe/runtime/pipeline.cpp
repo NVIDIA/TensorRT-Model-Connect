@@ -47,24 +47,30 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw internal::ConfigError("olmoe supports raw greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    auto ids = tokenizer_->encode(prompt);
-    if (ids.empty())
-        ids.push_back(config_.bos_token_id);
     const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
+    constexpr std::size_t kMaximumPromptBytes = 16384;
+    if (prompt.size() > kMaximumPromptBytes)
+        throw internal::ConfigError("olmoe prompt exceeds the tokenizer byte budget");
+    if (limit >= capacity)
         throw internal::ConfigError("olmoe request exceeds the bundle cache capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("olmoe tokenizer emitted invalid token IDs");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
         throw internal::ConfigError("olmoe invalid EOS override");
+
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
+    auto ids = tokenizer_->encode(prompt);
+    if (ids.empty())
+        ids.push_back(config_.bos_token_id);
+    if (ids.size() > static_cast<std::size_t>(capacity - limit))
+        throw internal::ConfigError("olmoe request exceeds the bundle cache capacity");
+    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("olmoe tokenizer emitted invalid token IDs");
     const auto width = config_.kv_width;
     const auto stream = decoder_->stream();
     struct Cache {
