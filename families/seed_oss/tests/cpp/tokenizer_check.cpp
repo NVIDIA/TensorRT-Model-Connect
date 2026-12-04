@@ -85,6 +85,18 @@ void check_cpu_contract() {
     logits[261] = 2.0F;
     if (trtmc::seed_oss::greedy_token(logits.data(), 262) != 261)
         throw std::runtime_error("Seed-OSS excluded the top model ID without a tokenizer mapping");
+    for (const auto size : {0, -1}) {
+        try {
+            static_cast<void>(trtmc::seed_oss::greedy_token(logits.data(), size));
+            throw std::logic_error("Seed-OSS accepted an empty or negative logits extent");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    try {
+        static_cast<void>(trtmc::seed_oss::greedy_token(nullptr, 262));
+        throw std::logic_error("Seed-OSS accepted a missing logits buffer");
+    } catch (const std::invalid_argument&) {
+    }
     logits[261] = std::numeric_limits<float>::quiet_NaN();
     try {
         static_cast<void>(trtmc::seed_oss::greedy_token(logits.data(), 262));

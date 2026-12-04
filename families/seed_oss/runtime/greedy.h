@@ -12,6 +12,8 @@
 namespace trtmc::seed_oss {
 
 inline std::int32_t greedy_token(const float* logits, std::int32_t model_vocab_size) {
+    if (logits == nullptr || model_vocab_size <= 0)
+        throw std::invalid_argument("Seed-OSS requires a nonempty logits row");
     const auto* end = logits + model_vocab_size;
     if (std::any_of(logits, end, [](float value) { return !std::isfinite(value); }))
         throw std::runtime_error("Non-finite Seed-OSS logits");
