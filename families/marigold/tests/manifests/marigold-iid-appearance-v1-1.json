@@ -1,0 +1,22 @@
+{
+  "name": "marigold-iid-appearance-v1-1",
+  "hf_id": "prs-eth/marigold-iid-appearance-v1-1",
+  "hf_revision": "e7280a0a0fc5a0df0b36050882b3d8b77da22fd9",
+  "bundle": "marigold-iid-appearance-v1-1.bundle",
+  "family": "marigold",
+  "task": "images_text_to_image_edit",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "image_height": 384,
+  "image_width": 640,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "marigold-iid-appearance-v1-1",
+      "premerge": true,
+      "image": "data/test_img.jpeg",
+      "seed": 19,
+      "num_steps": 4
+    }
+  ]
+}

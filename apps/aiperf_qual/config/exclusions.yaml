@@ -15,6 +15,8 @@ exclude:
     reason: the generic embed reference mean-pools and L2-normalizes; GTE pools the CLS token without normalizing, and its catalog testcase has no prompt
   - profile: nomic-embed-text-v1_5*
     reason: the generic embed reference sends unprefixed text; nomic-embed needs a query or document role, and its catalog testcase has no prompt
+  - profile: marigold-iid-appearance-v1-1
+    reason: intrinsic-map decomposition requires an empty prompt and a native reference adapter that reads intrinsic predictions
   - profile: minicpm-v-4.7-35b-a3b
     reason: the native reference needs Transformers 5.22 for MiniCPM-V 4.7 (the family pins it) while the qualification's reference environment has an older one; it needs its own adapter and environment
   - profile: hunyuanocr-*
