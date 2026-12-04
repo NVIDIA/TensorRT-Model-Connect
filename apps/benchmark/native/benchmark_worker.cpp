@@ -1081,6 +1081,89 @@ Json run_analyze_layout(trtmc::ITask& task, const Json& request, const Timing& t
         });
 }
 
+Json run_codec_audio(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& codec = require_interface<trtmc::IAudioCodec>(task, "IAudioCodec");
+    const std::string path = request.at("audio_path").get<std::string>();
+    const auto num_codebooks = optional_value<std::int32_t>(request, "num_codebooks", 0);
+    std::optional<Audio> cached;
+    if (!timing.asset_loading_included)
+        cached = read_wav(path);
+    auto write_audio = [prefix = request.at("_artifact_prefix").get<std::string>(),
+                        iteration = std::uint64_t{0}](const trtmc::AudioResult& result) mutable {
+        const auto out = prefix + "." + std::to_string(++iteration) + ".wav";
+        trtmc::cli::io::write_wav(result, out);
+        return std::filesystem::path(out).filename().string();
+    };
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Audio> loaded;
+            if (!cached)
+                loaded = read_wav(path);
+            const Audio& audio = cached ? *cached : *loaded;
+            trtmc::AudioCodecRequest req;
+            req.samples = {audio.samples.data(), audio.samples.size()};
+            req.sample_rate = audio.sample_rate;
+            req.channels = 1;
+            req.num_codebooks = num_codebooks;
+            auto tokens = codec.encode(req);
+            auto decoded = codec.decode(tokens);
+            return std::tuple<trtmc::AudioResult, std::int32_t, std::int64_t, double>{
+                std::move(decoded), tokens.codebooks, tokens.frames,
+                static_cast<double>(audio.samples.size()) / audio.sample_rate};
+        },
+        [&](const auto& value) {
+            const auto& [audio_out, codebooks, frames, input_seconds] = value;
+            auto output = audio_observation(audio_out);
+            output["input_audio_seconds"] = input_seconds;
+            output["codebooks"] = codebooks;
+            output["frames"] = frames;
+            if (!audio_out.samples.empty() && audio_out.sample_rate > 0)
+                output["audio_artifact"] = write_audio(audio_out);
+            return output;
+        });
+}
+
+Json run_classify_video(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& cls = require_interface<trtmc::IVideoClassification>(task, "IVideoClassification");
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{32});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoClassificationRequest req;
+            req.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                req.frames.push_back({frame.pixels.data(), frame.pixels.size(), frame.height,
+                                      frame.width, trtmc::VideoFrameFormat::kRgbFloat32});
+            return cls.classify(req);
+        },
+        [](const trtmc::ClassificationResult& result) {
+            return Json{{"classified_videos", 1},
+                        {"top_class", result.top_class},
+                        {"top_score", result.top_score},
+                        {"logits", result.logits}};
+        });
+}
+
 Json run_speech_session(trtmc::ITask& task, const Json& request, const Timing& timing) {
     auto& provider =
         require_interface<trtmc::ISpeechSessionProvider>(task, "ISpeechSessionProvider");
@@ -5395,7 +5478,8 @@ void inject_artifact_paths(const std::string& operation, Json& operation_request
                            const std::string& output_path) {
     if (operation == "generate_audio" || operation == "speak" || operation == "generate_image" ||
         operation == "speech_dialogue" || operation == "vocode" ||
-        operation == "decode_audio_codes" || operation == "speech_session") {
+        operation == "decode_audio_codes" || operation == "speech_session" ||
+        operation == "codec_audio") {
         std::filesystem::path artifact(output_path);
         artifact.replace_extension(operation == "generate_image" ? ".image" : ".audio");
         operation_request["_artifact_prefix"] = artifact.string();
@@ -5664,12 +5748,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"generate_image", run_generate_image},
             {"generate_audio", run_generate_audio},
             {"speak", run_speak},
+            {"codec_audio", run_codec_audio},
             {"speech_session", run_speech_session},
             {"transcribe", run_transcribe},
             {"segment", run_segment},
             {"segment_video", run_segment_video},
             {"segment_prompted", run_segment_prompted},
             {"classify", run_classify},
+            {"classify_video", run_classify_video},
             {"detect", run_detect},
             {"analyze_layout", run_analyze_layout},
             {"extract_features", run_extract_features},
