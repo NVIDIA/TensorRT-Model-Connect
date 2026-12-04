@@ -57,6 +57,9 @@ TextResult Pipeline::generate(const std::string& prompt, const float* source, st
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() || request.source_language_token_id >= 0 ||
         request.forced_bos_token_id >= 0 || (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("git supports raw greedy image captioning with an optional caption prefix");
+    constexpr std::size_t kMaximumPrefixBytes = 16384;
+    if (prompt.size() > kMaximumPrefixBytes)
+        throw std::invalid_argument("git caption prefix exceeds the tokenizer byte budget");
     auto ids = tokenizer_->encode(prompt);
     if (ids.size() < 2 || ids.front() != config_.bos_token_id || ids.back() != config_.eos_token_id)
         throw std::runtime_error("git tokenizer must frame its caption prefix with CLS and SEP");

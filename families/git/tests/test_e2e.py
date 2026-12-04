@@ -72,6 +72,7 @@ def _check_tokenizer(model_dir, native_build, tmp_path):
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     texts = ["", "an image of", "A CAFÉ e\u0301 picture.", "中文 captions 123!", "[CLS]A[MASK] "]
+    texts.extend(["cat\U0002B820", "cat\U0002B920", "1\u20e3", "Việt", "Vie\u0323\u0302t", "ẞ"])
     ids = [tokenizer.encode("a word, isn't it?"), tokenizer.encode("unaffable trees."),
            [tokenizer.convert_tokens_to_ids("##ing"), tokenizer.convert_tokens_to_ids("a"),
             tokenizer.convert_tokens_to_ids("tree"), tokenizer.sep_token_id]]
