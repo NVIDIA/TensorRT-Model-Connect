@@ -97,7 +97,9 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "document_layout": ("analyze_layout", 10, 100),
     "audio_video_text_to_text": ("generate", 1, 10),
     "speech_session": ("speech_session", 1, 5),
+    "audio_codec": ("codec_audio", 10, 100),
     "video_segmentation": ("segment_video", 1, 10),
+    "video_classification": ("classify_video", 10, 100),
     "image_video_text_to_text": ("generate", 1, 10),
     "series_to_point_forecast": ("solve", 50, 500),
     "series_to_quantile_forecast": ("solve", 50, 500),
@@ -658,6 +660,30 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             "seed": int(case.get("seed", 0)),
             "tail_frames": int(_inputs(case).get("tail_frames", -1)),
         }
+    if task == "audio_codec":
+        req: dict[str, Any] = {}
+        if _explicit(case, "audio_path", "test_input_audio", "audio",
+                     "speech_source_relative_path") is not _MISSING:
+            req["audio_path"] = _audio_path(case, root)
+        codebooks = _explicit(case, "num_codebooks", "codebooks")
+        if codebooks is not _MISSING:
+            req["num_codebooks"] = int(codebooks)
+        return req
+    if task == "video_classification":
+        req = {}
+        frames = _explicit(case, "frame_paths")
+        if frames is not _MISSING:
+            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
+                raise BenchmarkError("frame_paths must be a nonempty list of paths")
+            req["frame_paths"] = [str(_asset(p, root)) for p in frames]
+        elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
+            req["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
+        num_frames = _explicit(case, "num_frames", "frames")
+        if num_frames is not _MISSING:
+            req["num_frames"] = int(num_frames)
+        elif "frame_paths" not in req:
+            req["num_frames"] = 32
+        return req
     if task == "video_segmentation":
         prompt = _explicit(case, "prompt", "test_prompt", "source_text")
         request = {"prompt": "" if prompt is _MISSING else str(prompt)}

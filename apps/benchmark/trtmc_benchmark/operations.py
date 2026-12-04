@@ -171,6 +171,21 @@ _OPERATIONS = (
         ),
     ),
     OperationSpec(
+        name="codec_audio",
+        rate_metrics=(
+            RateMetric(
+                "input_audio_seconds",
+                "input_audio_seconds_per_s",
+                inverse_result_name="input_realtime_factor",
+            ),
+            RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="classify_video",
+        rate_metrics=(RateMetric("classified_videos", "videos_per_s"),),
+    ),
+    OperationSpec(
         name="segment_video",
         rate_metrics=(RateMetric("segmented_frames", "frames_per_s"),),
     ),
