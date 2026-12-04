@@ -29,6 +29,8 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("higgs_audio_v2 unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
+        if (content.empty())
+            throw std::invalid_argument("higgs_audio_v2 added-token content must not be empty");
         added_[content] = id; pieces_.at(id) = content;
         added_id_.at(id) = true; special_.at(id) = added.at("special");
     }
@@ -68,14 +70,18 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
         UErrorCode status = U_ZERO_ERROR;
         const auto input = icu::UnicodeString::fromUTF8(chunk);
         std::unique_ptr<icu::RegexMatcher> matcher(pattern_->matcher(input, status));
-        if (U_FAILURE(status)) throw std::runtime_error("higgs_audio_v2 tokenizer regex failed");
-        while (matcher->find(status)) {
+        if (U_FAILURE(status) || !matcher)
+            throw std::runtime_error("higgs_audio_v2 tokenizer regex failed");
+        auto append = [&](std::int32_t first, std::int32_t last) {
+            if (first == last)
+                return;
             std::string raw;
-            matcher->group(status).toUTF8String(raw);
+            input.tempSubStringBetween(first, last).toUTF8String(raw);
             std::string encoded;
             for (unsigned char byte : raw) encoded += symbols_[byte];
             if (const auto found = vocab_.find(encoded); found != vocab_.end()) {
-                result.push_back(found->second); continue;
+                result.push_back(found->second);
+                return;
             }
             std::vector<std::int32_t> ids;
             for (unsigned char byte : raw) ids.push_back(bytes_[byte]);
@@ -92,8 +98,20 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
                 ids[position] = replacement; ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(position + 1));
             }
             result.insert(result.end(), ids.begin(), ids.end());
+        };
+        std::int32_t cursor = 0;
+        while (matcher->find(status)) {
+            const auto first = matcher->start(status);
+            const auto last = matcher->end(status);
+            if (U_FAILURE(status))
+                throw std::runtime_error("higgs_audio_v2 tokenizer matching failed");
+            append(cursor, first);
+            append(first, last);
+            cursor = last;
         }
-        if (U_FAILURE(status)) throw std::runtime_error("higgs_audio_v2 tokenizer matching failed");
+        if (U_FAILURE(status))
+            throw std::runtime_error("higgs_audio_v2 tokenizer matching failed");
+        append(cursor, input.length());
     };
     std::size_t offset = 0;
     while (offset < text.size()) {
