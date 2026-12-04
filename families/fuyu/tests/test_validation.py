@@ -105,3 +105,14 @@ def test_tokenizer_rejects_post_processor_that_repeats_prompt(tmp_path):
     tokenizer.save(str(path))
     with pytest.raises(ValueError, match="post-processor"):
         tokenizer_asset(path, config)
+
+
+@pytest.mark.parametrize("case", ["fuyu-8b-bf16-ocr", "fuyu-8b-bf16-colro"])
+def test_unrelated_model_selection_skips_fuyu_cases(case):
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(Path(__file__).with_name("test_e2e.py")),
+         "--e2e-model", "llama", "--e2e-testcase", case, "-q"],
+        text=True, capture_output=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 skipped" in result.stdout

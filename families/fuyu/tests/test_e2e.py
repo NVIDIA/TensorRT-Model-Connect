@@ -40,7 +40,7 @@ def pytest_generate_tests(metafunc):
     family_selected = bool(models & {FAMILY, MANIFEST["name"]})
     selected = [name for name in CASES if (not models or family_selected or name in models)
                 and (not cases or name in cases)]
-    named_case = any(name.startswith("fuyu-8b-") for name in models | cases)
+    named_case = any(name.startswith("fuyu-8b-") for name in (models or cases))
     if (family_selected or named_case) and not selected:
         raise pytest.UsageError("Fuyu selection matched no testcase")
     if not models and not cases:

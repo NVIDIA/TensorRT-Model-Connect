@@ -8,13 +8,16 @@ import re
 
 import pytest
 
-from families.fuyu.tests.test_e2e import _models, _selection
+from families.fuyu.tests.test_e2e import CASES, FAMILY, MANIFEST, _models, _selection
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     cases = _selection(config, "--e2e-testcase")
-    if _models(config):
+    models = _models(config)
+    if models:
+        if not models.intersection({FAMILY, MANIFEST["name"], *CASES}):
+            return
         cases = {case for case in cases if case.startswith("fuyu-8b-")}
     if not cases:
         return
