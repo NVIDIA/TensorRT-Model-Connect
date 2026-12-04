@@ -21,7 +21,7 @@ image framing are outside this profile.
 Install `requirements.txt` and `tests/requirements.txt`. Transformers 4.52.4
 preserves this checkpoint's distinct embedding and output matrices; the
 reference uses unmodified upstream models with eager FP32 attention. Build
-`trtmc_model_instructblip` and `instructblip_e2e`, set `TRTMC_RUNTIME_ROOT` to
+`trtmc_backend_trt`, `trtmc_model_instructblip`, and `instructblip_e2e`, set `TRTMC_RUNTIME_ROOT` to
 the native build directory, and set `TRTMC_INSTRUCTBLIP_MODEL_DIR` to the pinned
 local checkpoint.
 

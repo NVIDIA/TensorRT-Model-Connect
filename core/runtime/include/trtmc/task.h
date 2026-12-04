@@ -626,7 +626,16 @@ class IVisionLanguageGeneration : public virtual ITask {
     const char* task() const noexcept override { return kTask; }
     virtual TextResult generate(const std::string& prompt, const float* image_pixels,
                                 std::int32_t image_height, std::int32_t image_width,
-                                const TextGenerationConfig& config = {}) = 0;
+                                const TextGenerationConfig& config) = 0;
+    virtual std::int32_t default_vision_max_new_tokens() const noexcept {
+        return TextGenerationConfig{}.max_new_tokens;
+    }
+    TextResult generate(const std::string& prompt, const float* image_pixels,
+                        std::int32_t image_height, std::int32_t image_width) {
+        TextGenerationConfig config;
+        config.max_new_tokens = default_vision_max_new_tokens();
+        return generate(prompt, image_pixels, image_height, image_width, config);
+    }
 };
 
 class IImageGeneration : public virtual ITask {

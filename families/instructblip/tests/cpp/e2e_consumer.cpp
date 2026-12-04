@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/instructblip/runtime/pipeline.h"
 #include "families/instructblip/runtime/image_preprocess.h"
 #include "families/instructblip/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
@@ -40,15 +41,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: instructblip_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_PREFIX");
         auto owner = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IVisionLanguageGeneration*>(owner.get());
-        if (!task || std::string(task->task()) != "vision_language_generation")
+        auto* trace = dynamic_cast<trtmc::instructblip::ImageTrace*>(owner.get());
+        if (!task || !trace || std::string(task->task()) != "vision_language_generation")
             throw std::runtime_error("instructblip must expose the abstract vision-language generation Task");
         trtmc::BundleReader bundle(argv[1]);
-        const auto config = nlohmann::json::parse(bundle.read_section("runtime.json"));
-        trtmc::InstructBlipPreprocessConfig preprocessing;
-        preprocessing.input_image_h = preprocessing.input_image_w = config.at("image_size");
-        preprocessing.resample = trtmc::InstructBlipResample::kBicubic;
-        preprocessing.image_mean = config.at("image_mean").get<std::vector<float>>();
-        preprocessing.image_std = config.at("image_std").get<std::vector<float>>();
         const auto text_data = bundle.read_section("tokenizer.json"), word_data = bundle.read_section("qformer_tokenizer.json");
         auto text = trtmc::instructblip::CreateUnigramTokenizer(text_data.data(), text_data.size(), true);
         auto words = trtmc::instructblip::CreateWordPieceTokenizer(word_data.data(), word_data.size(), true);
@@ -66,10 +62,10 @@ int main(int argc, char** argv) {
             std::memcpy(pixels.data(), raw.data(), raw.size());
             trtmc::TextGenerationConfig options;
             options.max_new_tokens = request.at("max_new_tokens");
-            const auto result = task->generate(prompt, pixels.data(), height, width, options);
+            std::vector<float> processed;
+            const auto result = trace->generate_with_pixels(prompt, pixels.data(), height, width, options, processed);
             results.push_back({{"token_ids", result.token_ids}, {"text", result.text},
                                {"text_ids", text->encode(prompt)}, {"qformer_ids", words->encode(prompt)}});
-            const auto processed = trtmc::preprocess_instructblip_image(pixels.data(), height, width, preprocessing);
             std::ofstream output(std::string(argv[4]) + std::to_string(index) + ".pixels", std::ios::binary);
             output.write(reinterpret_cast<const char*>(processed.data()), processed.size() * sizeof(float));
             if (!output)

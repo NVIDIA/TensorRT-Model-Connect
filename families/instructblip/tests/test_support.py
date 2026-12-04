@@ -13,4 +13,9 @@ def test_support_requires_instructblip_t5():
     assert support.tasks == ("vision_language_generation",)
     assert support.default_precision == "fp32"
     assert describe(ModelMetadata(config={"model_type": "instructblip", "text_config": {"model_type": "opt"}}, model_index={})) is None
-    assert describe(ModelMetadata(config={"model_type": "t5"}, model_index={})) is None
+    for config in (
+        {"model_type": "t5", "text_config": {"model_type": "t5"}},
+        {"model_type": "instructblip", "text_config": None},
+        {"model_type": "InstructBLIP", "text_config": {"model_type": "t5"}},
+    ):
+        assert describe(ModelMetadata(config=config, model_index={})) is None

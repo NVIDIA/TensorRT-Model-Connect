@@ -732,8 +732,8 @@ int dispatch_run(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     const io::LoadedImage image = read_image(require_option(command, "--image"));
-    config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
     auto& interface = require_interface<IVisionLanguageGeneration>(task);
+    config.max_new_tokens = int_option(command, "--max-new-tokens", interface.default_vision_max_new_tokens(), 1);
     write_json(output, text_json(interface.generate(prompt, image.pixels.data(), image.height,
                                                     image.width, config)));
     return EXIT_SUCCESS;
