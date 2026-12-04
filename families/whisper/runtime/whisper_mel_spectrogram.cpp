@@ -10,6 +10,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace trtmc {
@@ -181,6 +182,18 @@ std::vector<float> compute_mel_spectrogram(const std::vector<float>& padded,
     std::vector<float> frame_power(n_freq_bins);
     std::vector<float> frame_mel(n_mel_bins);
     RfftPowerPlan fft_plan(n_fft);
+    std::vector<std::pair<int32_t, int32_t>> filter_ranges;
+    filter_ranges.reserve(n_freq_bins);
+    for (int32_t f = 0; f < n_freq_bins; ++f) {
+        const float* row = mel_filters + static_cast<std::size_t>(f) * n_mel_bins;
+        int32_t first = 0;
+        while (first < n_mel_bins && row[first] == 0.0F)
+            ++first;
+        int32_t last = n_mel_bins;
+        while (last > first && row[last - 1] == 0.0F)
+            --last;
+        filter_ranges.emplace_back(first, last);
+    }
 
     const int32_t computed_frames = std::clamp(frames_to_compute, 0, n_frames_raw);
     for (int32_t t = 0; t < computed_frames; ++t) {
@@ -199,7 +212,10 @@ std::vector<float> compute_mel_spectrogram(const std::vector<float>& padded,
                 continue;
             }
             const float* filter_row = mel_filters + static_cast<std::size_t>(f) * n_mel_bins;
-            for (int32_t m = 0; m < n_mel_bins; ++m) {
+            // Note (Jiaxin Deng): Zero weights still propagate nonfinite FFT powers.
+            const auto range = std::isfinite(p) ? filter_ranges[static_cast<std::size_t>(f)]
+                                                : std::pair<int32_t, int32_t>{0, n_mel_bins};
+            for (int32_t m = range.first; m < range.second; ++m) {
                 frame_mel[static_cast<std::size_t>(m)] +=
                     p * filter_row[static_cast<std::size_t>(m)];
             }
