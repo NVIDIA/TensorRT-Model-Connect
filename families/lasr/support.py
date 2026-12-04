@@ -3,11 +3,9 @@
 
 """Exact checkpoint identity and Task support for LASR CTC."""
 
-from tensorrt_model_connect.model_support import Variant, family_support
+from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, Variant
 
-describe = family_support(
-    model_types=("lasr_ctc",),
-    architectures=("LasrForCTC",),
+_SUPPORT = FamilySupport(
     tasks=("speech_transcription",),
     default_task="speech_transcription",
     default_precision="fp32",
@@ -16,3 +14,12 @@ describe = family_support(
         Variant(precision="bf16"),
     ),
 )
+
+
+def describe(metadata: ModelMetadata) -> FamilySupport | None:
+    """Match LASR CTC checkpoints using the same identity rules as config.resolve."""
+    if metadata.model_type.strip().lower() != "lasr_ctc":
+        return None
+    if metadata.architectures and metadata.architectures != ("LasrForCTC",):
+        return None
+    return _SUPPORT

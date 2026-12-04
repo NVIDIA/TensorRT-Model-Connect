@@ -311,6 +311,7 @@ def test_first_argmax_flags_nonfinite_logits_and_prescaled_attention_avoids_over
 
         y = _run_trt(_build_attn, {"x": ((1, 32), (4, 32), (8, 32))}, {"x": x_large}, precision="fp32")["y"]
     assert np.all(np.isfinite(y)), "pre-scaled FP32 attention produced non-finite output"
+    np.testing.assert_allclose(y, x_large, rtol=1e-5, atol=0.0)
     # Verify an unscaled TRT matmul->softmax control actually produces non-finite scores/output.
     def _build_unscaled_control(g: Graph):
         inp = g.network.add_input("x", trt.float32, (-1, 32))

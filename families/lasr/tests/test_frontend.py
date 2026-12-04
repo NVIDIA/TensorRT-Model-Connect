@@ -61,6 +61,8 @@ def test_dft_and_mel_filterbank_match_transformers_lasr_feature_extractor():
 
 
 def test_rope_tables_match_reference_and_reject_invalid_shapes():
+    import math
+
     cos, sin = rope_tables(128, 64, 10000.0)
     assert cos.shape == (128, 64) and sin.shape == (128, 64)
     assert np.all(np.isfinite(cos)) and np.all(np.isfinite(sin))
@@ -70,6 +72,17 @@ def test_rope_tables_match_reference_and_reject_invalid_shapes():
     # Second half repeats first half frequencies.
     assert np.array_equal(cos[:, :32], cos[:, 32:])
     assert np.array_equal(sin[:, :32], sin[:, 32:])
+    # Verify nonzero positions across multiple frequency columns against independent formula.
+    for pos in (1, 7, 63, 127):
+        for col in (0, 5, 16, 31):
+            angle = pos / (10000.0 ** (2.0 * col / 64.0))
+            assert abs(float(cos[pos, col]) - math.cos(angle)) < 1e-5
+            assert abs(float(sin[pos, col]) - math.sin(angle)) < 1e-5
+            assert abs(float(cos[pos, col + 32]) - math.cos(angle)) < 1e-5
+            assert abs(float(sin[pos, col + 32]) - math.sin(angle)) < 1e-5
+    # Ensure non-constant rotation (fails if tables are constant cos=1, sin=0).
+    assert abs(float(cos[1, 0]) - 1.0) > 0.1
+    assert abs(float(sin[1, 0])) > 0.5
     with pytest.raises(ValueError, match="even"):
         rope_tables(16, 63, 10000.0)
     with pytest.raises(ValueError, match="positive"):

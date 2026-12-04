@@ -80,8 +80,25 @@ void test_geometry() {
     check(g.output_frames(373040) == 580, "output_frames for librispeech clip");
 
     check_throws([] { Geometry::from_json("[]"); }, "non-object runtime.json");
-    check_throws([] { Geometry::from_json(R"({"precision":"fp32","precision":"bf16"})"); },
-                 "duplicate key runtime.json");
+    try {
+        Geometry::from_json(R"({
+          "precision": "fp32",
+          "precision": "bf16",
+          "sample_rate": 16000,
+          "win_length": 400,
+          "hop_length": 160,
+          "subsampling_conv_kernel_size": 5,
+          "subsampling_conv_stride": 2,
+          "min_samples": 2320,
+          "max_samples": 960000,
+          "vocab_size": 512
+        })");
+        std::printf("FAIL: duplicate key in complete runtime.json did not throw\n");
+        ++failures;
+    } catch (const std::exception& error) {
+        check(std::string(error.what()).find("repeats the key") != std::string::npos,
+              "duplicate key throws repeats the key");
+    }
     check_throws(
         [] {
             Geometry::from_json(R"({

@@ -124,6 +124,7 @@ def test_bad_top_config_rejected(tmp_path: Path, overrides, exc, match):
 @pytest.mark.parametrize("overrides,exc,match", [
     ({"hidden_act": "gelu"}, NotImplementedError, "hidden_act"),
     ({"num_attention_heads": 7, "num_key_value_heads": 7}, NotImplementedError, "not divisible"),
+    ({"num_attention_heads": 8, "num_key_value_heads": 4}, NotImplementedError, "differs from num_attention_heads"),
     ({"head_dim": 63}, NotImplementedError, "even for RoPE"),
     ({"head_dim": None}, ValueError, "must not be null"),
     ({"head_dim": 2147483646}, ValueError, "up to"),
@@ -149,6 +150,21 @@ def test_disagreeing_preprocessor_and_processor_rejected(tmp_path: Path):
     root = _write_minimal_dir(tmp_path, pre_overrides={"hop_length": 320})
     with pytest.raises(ValueError, match="disagree"):
         cfg_mod.resolve(root, _PIECES)
+
+
+def test_non_16khz_sampling_rate_rejected(tmp_path: Path):
+    d1 = tmp_path / "proc_22k"
+    d1.mkdir()
+    _write_minimal_dir(d1, fe_overrides={"sampling_rate": 22050})
+    with pytest.raises(NotImplementedError, match="16000 Hz"):
+        cfg_mod.resolve(d1, _PIECES)
+
+    d2 = tmp_path / "pre_only_22k"
+    d2.mkdir()
+    _write_minimal_dir(d2, pre_overrides={"sampling_rate": 22050})
+    (d2 / "processor_config.json").unlink()
+    with pytest.raises(NotImplementedError, match="16000 Hz"):
+        cfg_mod.resolve(d2, _PIECES)
 
 
 def test_omitted_vs_null_tokenizer_pad_token(tmp_path: Path):

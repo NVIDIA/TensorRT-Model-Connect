@@ -261,8 +261,8 @@ def _encoder(section: object) -> Encoder:
     heads = _int(section, "num_attention_heads", 8, where)
     kv_heads = _int(section, "num_key_value_heads", None, where, nullable=True)
     kv_heads = heads if kv_heads is None else kv_heads
-    _require(heads % kv_heads == 0,
-             f"num_attention_heads {heads} is not divisible by num_key_value_heads {kv_heads}")
+    _require(kv_heads == heads,
+             f"num_key_value_heads {kv_heads} differs from num_attention_heads {heads} (LasrEncoderConfig forces equal counts)")
     if "head_dim" in section:
         head_dim = _int(section, "head_dim", None, where, nullable=False)
     else:
@@ -334,8 +334,7 @@ def _parse_front_end(section: dict, where: str) -> FrontEnd:
     assert padding_value is not None
     _require(n_fft % 2 == 0, f"odd n_fft {n_fft}")
     _require(win_length <= n_fft, f"win_length {win_length} above n_fft {n_fft}")
-    _require(sample_rate / 2.0 >= MEL_UPPER_HZ,
-             f"sampling_rate {sample_rate} has Nyquist below the fixed {MEL_UPPER_HZ} Hz mel ceiling")
+    _require(sample_rate == 16000, f"sampling_rate {sample_rate} (only 16000 Hz is supported)")
     _require(n_mels <= n_fft // 2, f"{n_mels} mel bins over {n_fft // 2} non-DC spectrogram bins")
     return FrontEnd(
         sample_rate=sample_rate,

@@ -153,17 +153,59 @@ def _extra_id_index(token: str) -> int | None:
     return int(digits)
 
 
+_LEGACY_BOOL_FLAGS = ("single_word", "lstrip", "rstrip", "normalized")
+
+
+def _normalize_legacy_token(value, where: str):
+    """Normalize a special_tokens_map.json token object (which omits __type) as Transformers 5.2.0 does."""
+    if not isinstance(value, dict):
+        return value
+    if "special" in value:
+        # Transformers calls AddedToken(**value, special=True) and rejects a duplicate special key.
+        raise ValueError(f"lasr {where} sets special itself (Transformers refuses it): {value!r}")
+    content = value.get("content")
+    if not isinstance(content, str) or not content:
+        raise ValueError(f"lasr {where} is not a valid legacy token object: {value!r}")
+    for flag in _LEGACY_BOOL_FLAGS:
+        if flag in value and not isinstance(value[flag], bool):
+            raise ValueError(f"lasr {where}.{flag} must be a boolean, not {value[flag]!r}")
+    return {"__type": "AddedToken", "content": content}
+
+
 def _registered_special(config: dict, legacy: dict | None, ctc_tokens: set[str]) -> set[str]:
     """Special token strings declared by tokenizer_config.json with LasrTokenizer's defaults applied."""
     kwargs = dict(config)
-    if "additional_special_tokens" in kwargs and not kwargs.get("extra_special_tokens"):
-        kwargs["extra_special_tokens"] = kwargs.pop("additional_special_tokens")
+    if "additional_special_tokens" in kwargs:
+        alias_extra = kwargs.pop("additional_special_tokens")
+        kwargs.setdefault("extra_special_tokens", alias_extra)
+    specific = {
+        key: kwargs.pop(key) for key in list(kwargs)
+        if key not in _NAMED_SPECIAL and key.endswith("_token") and isinstance(kwargs[key], str)
+    }
+    if isinstance(kwargs.get("extra_special_tokens"), dict):
+        specific.update(kwargs.pop("extra_special_tokens"))
+    if specific:
+        kwargs["model_specific_special_tokens"] = specific
     if legacy is not None:
         for key, value in legacy.items():
             if key == "extra_special_tokens" and isinstance(value, list):
                 existing = list(kwargs.get("extra_special_tokens") or [])
-                value = existing + [item for item in value if item not in existing]
-            kwargs[key] = value
+                normalized = [_normalize_legacy_token(item, f"special_tokens_map.{key}") for item in value]
+                kwargs["extra_special_tokens"] = existing + [item for item in normalized if item not in existing]
+            elif key == "additional_special_tokens" and isinstance(value, list):
+                # Legacy additional_special_tokens passes through to LasrTokenizer.__init__, which injects sentinels.
+                kwargs["additional_special_tokens"] = [
+                    _normalize_legacy_token(item, f"special_tokens_map.{key}") for item in value
+                ]
+            elif key in ("extra_special_tokens", "additional_special_tokens") and isinstance(value, dict):
+                existing_specific = dict(kwargs.get("model_specific_special_tokens") or {})
+                for k, v in value.items():
+                    existing_specific[k] = _normalize_legacy_token(v, f"special_tokens_map.{key}.{k}")
+                kwargs["model_specific_special_tokens"] = existing_specific
+            elif value is not None:
+                kwargs[key] = _normalize_legacy_token(value, f"special_tokens_map.{key}")
+            else:
+                kwargs[key] = None
     # Apply LasrTokenizer.__init__ defaults for omitted special tokens.
     kwargs.setdefault("eos_token", "</s>")
     kwargs.setdefault("unk_token", "<unk>")
@@ -171,7 +213,15 @@ def _registered_special(config: dict, legacy: dict | None, ctc_tokens: set[str])
     raw_extra_ids = kwargs.get("extra_ids", 100)
     if not isinstance(raw_extra_ids, int) or isinstance(raw_extra_ids, bool) or raw_extra_ids < 0:
         raise ValueError(f"lasr tokenizer_config.json extra_ids must be a non-negative integer, not {raw_extra_ids!r}")
+    explicit = kwargs.pop("model_specific_special_tokens", None)
+    if explicit is not None:
+        if not isinstance(explicit, dict):
+            raise ValueError("lasr model_specific_special_tokens must be an object")
+        for key in list(explicit):
+            if key in _NAMED_SPECIAL:
+                kwargs[key] = explicit.pop(key)
     registered: set[str] = set()
+    legacy_additional_tokens: list[str] = []
     for key, value in kwargs.items():
         if key in _NAMED_SPECIAL and value is not None:
             if not _is_token(value):
@@ -181,29 +231,31 @@ def _registered_special(config: dict, legacy: dict | None, ctc_tokens: set[str])
             if not isinstance(value, (list, dict)):
                 raise ValueError(f"lasr {key} must be a list or object, not {value!r}")
             items = value.values() if isinstance(value, dict) else value
-            registered.update(_content(item, key) for item in items)
+            tokens = [_content(item, key) for item in items]
+            registered.update(tokens)
+            if key == "additional_special_tokens" and isinstance(value, list):
+                legacy_additional_tokens.extend(tokens)
         elif key not in _NAMED_SPECIAL and key.endswith("_token") and _is_token(value):
             registered.add(_content(value, key))
-    explicit = kwargs.pop("model_specific_special_tokens", None)
     if explicit is not None:
-        if not isinstance(explicit, dict):
-            raise ValueError("lasr model_specific_special_tokens must be an object")
         for key, value in explicit.items():
             if not _is_token(value):
                 raise ValueError(f"lasr model_specific_special_tokens.{key} must be a token, not {value!r}")
             registered.add(_content(value, f"model_specific_special_tokens.{key}"))
-    declared_extra = [token for token in registered if "<extra_id_" in token]
+    explicit_extra_list = isinstance(kwargs.get("extra_special_tokens"), list)
+    declared_legacy_extra = [token for token in legacy_additional_tokens if "<extra_id_" in token]
     if raw_extra_ids > 0:
-        if not declared_extra:
+        if declared_legacy_extra:
+            if len(declared_legacy_extra) != raw_extra_ids:
+                raise ValueError(
+                    f"lasr special_tokens_map.json declares {len(declared_legacy_extra)} <extra_id_*> tokens "
+                    f"for extra_ids={raw_extra_ids} (LasrTokenizer refuses a mismatch)")
+        elif not explicit_extra_list:
             # Check only sentinel tokens actually present in the CTC vocabulary (O(|ctc_tokens|) memory).
             for token in ctc_tokens:
                 idx = _extra_id_index(token)
                 if idx is not None and idx < raw_extra_ids:
                     registered.add(token)
-        elif len(declared_extra) != raw_extra_ids:
-            raise ValueError(
-                f"lasr tokenizer_config.json declares {len(declared_extra)} <extra_id_*> tokens "
-                f"for extra_ids={raw_extra_ids} (LasrTokenizer refuses a mismatch)")
     return registered
 
 
@@ -229,20 +281,23 @@ def _check_added_tokens_json(model_dir: Path, by_id: dict[int, str], vocab_size:
 
 def check_tokenizer_config(model_dir: Path, tokenizer: dict, by_id: dict[int, str], special: set[str],
                            vocab_size: int) -> None:
-    """Refuse tokenizer_config.json / added_tokens.json metadata that would alter CTC decoding."""
+    """Refuse tokenizer_config.json / legacy sidecar metadata that would alter CTC decoding."""
     model_dir = Path(model_dir)
-    _check_added_tokens_json(model_dir, by_id, vocab_size)
     config_path = model_dir / "tokenizer_config.json"
     legacy_path = model_dir / "special_tokens_map.json"
     config = read_json(config_path) if config_path.is_file() else {}
-    legacy = read_json(legacy_path) if "added_tokens_decoder" not in config and legacy_path.is_file() else None
+    has_modern_decoder = "added_tokens_decoder" in config
+    if not has_modern_decoder:
+        # Transformers 5.2.0 only applies added_tokens.json when added_tokens_decoder is absent.
+        _check_added_tokens_json(model_dir, by_id, vocab_size)
+    legacy = read_json(legacy_path) if not has_modern_decoder and legacy_path.is_file() else None
     ctc_tokens = {by_id[i] for i in range(vocab_size) if i in by_id}
     registered = _registered_special(config, legacy, ctc_tokens)
     extra = (registered & ctc_tokens) - special
     if extra:
         raise NotImplementedError(
             f"lasr tokenizer configuration marks CTC tokens {sorted(extra)} special, which tokenizer.json does not")
-    if "added_tokens_decoder" not in config:
+    if not has_modern_decoder:
         return
     entries = config["added_tokens_decoder"]
     if not isinstance(entries, dict):
@@ -252,12 +307,17 @@ def check_tokenizer_config(model_dir: Path, tokenizer: dict, by_id: dict[int, st
     for key, entry in entries.items():
         if not (key.isascii() and key.isdigit() and (key == "0" or not key.startswith("0"))):
             raise ValueError(f"lasr tokenizer_config.json added_tokens_decoder key {key!r} is not a canonical decimal id")
+        if not isinstance(entry, dict):
+            raise ValueError(f"lasr tokenizer_config.json added_tokens_decoder[{key}] must be an object")
+        content = entry.get("content")
+        if not isinstance(content, str) or not content:
+            raise ValueError(f"lasr tokenizer_config.json added_tokens_decoder[{key}] content must be a non-empty string")
+        for flag in ("single_word", "lstrip", "rstrip", "normalized", "special"):
+            if flag in entry and not isinstance(entry[flag], bool):
+                raise ValueError(f"lasr tokenizer_config.json added_tokens_decoder[{key}].{flag} must be a boolean")
         token_id = int(key)
-        content = entry.get("content") if isinstance(entry, dict) else None
         if token_id >= vocab_size:
-            if not isinstance(entry, dict):
-                raise ValueError(f"lasr tokenizer_config.json added_tokens_decoder[{key}] must be an object")
-            if isinstance(content, str) and content in ctc_tokens:
+            if content in ctc_tokens:
                 raise NotImplementedError(
                     f"lasr tokenizer_config.json added_tokens_decoder entry {key} collides with CTC token {content!r}")
             continue
@@ -320,6 +380,9 @@ def read_vocabulary(model_dir: Path, vocab_size: int, blank_id: int) -> Vocabula
         if token in special:
             entries.append((SKIP, ""))
         else:
+            if not token:
+                raise NotImplementedError(
+                    f"lasr vocabulary does not support empty non-special piece at id {token_id}")
             entries.append((TEXT, token.replace(SPACE_MARK, " ")))
     if not 0 <= blank_id < vocab_size:
         raise ValueError(f"lasr blank_id {blank_id} is outside [0, {vocab_size})")

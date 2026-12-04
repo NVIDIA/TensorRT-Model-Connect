@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401  # registers bfloat16 with numpy for safetensors loading
 import numpy as np
+import torch
 
 from .config import LasrConfig, read_json
 
@@ -24,7 +24,7 @@ _COUNTER = "num_batches_tracked"
 def _open(path: Path):
     from safetensors import safe_open
 
-    return safe_open(str(path), framework="numpy")
+    return safe_open(str(path), framework="pt", device="cpu")
 
 
 def inventory(cfg: LasrConfig) -> dict[str, tuple[int, ...]]:
@@ -156,10 +156,11 @@ class Checkpoint:
                 raise NotImplementedError(f"lasr tensor {name} has shape {stored}, not {shape}")
 
     def tensor(self, name: str) -> np.ndarray:
-        """Read one floating tensor as float32; reject non-finite values."""
+        """Read one floating tensor as float32 (supporting F32/F16/BF16); reject non-finite values."""
         if name.endswith(_COUNTER):
             raise KeyError(f"lasr never reads {name}")
-        value = np.asarray(self._handle(name).get_tensor(name), dtype=np.float32)
+        raw = self._handle(name).get_tensor(name)
+        value = np.asarray(raw.to(dtype=torch.float32).numpy(), dtype=np.float32)
         if not np.all(np.isfinite(value)):
             raise ValueError(f"lasr tensor {name} holds non-finite values")
         return value
