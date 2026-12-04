@@ -68,15 +68,16 @@ def test_tokenizer_rejects_unknown_format_version(tmp_path):
         tokenizer_asset(path, config)
 
 
-def test_fuyu_model_with_valid_and_misspelled_case_is_rejected():
+@pytest.mark.parametrize("invalid", ["fuyu-8b-bf16-colro", "unknown-testcase"])
+def test_fuyu_model_with_valid_and_misspelled_case_is_rejected(invalid):
     result = subprocess.run(
         [sys.executable, "-m", "pytest", str(Path(__file__).with_name("test_e2e.py")),
          "--collect-only", "--e2e-model", "fuyu", "--e2e-testcase", "fuyu-8b-bf16-ocr",
-         "--e2e-testcase", "fuyu-8b-bf16-colro", "-q"],
+         "--e2e-testcase", invalid, "-q"],
         text=True, capture_output=True, timeout=60,
     )
     assert result.returncode == 4, result.stdout + result.stderr
-    assert "fuyu-8b-bf16-colro" in result.stderr
+    assert invalid in result.stderr
 
 
 def test_tokenizer_limits_encoded_asset_size(tmp_path, monkeypatch):

@@ -18,7 +18,6 @@ def pytest_collection_modifyitems(config, items):
     if models:
         if not models.intersection({FAMILY, MANIFEST["name"], *CASES}):
             return
-        cases = {case for case in cases if case.startswith("fuyu-8b-")}
     if not cases:
         return
     fuyu_e2e = Path(__file__).with_name("test_e2e.py")
