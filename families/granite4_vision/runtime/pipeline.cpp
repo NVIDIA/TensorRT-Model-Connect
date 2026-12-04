@@ -28,7 +28,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
                    Tokenizer tokenizer, Config config)
     : vision_(std::move(vision)), text_(std::move(text)), tokenizer_(std::move(tokenizer)), config_(std::move(config)) {
     if (!vision_ || !vision_->ok() || !text_ || !text_->ok() || config_.capacity != 512 ||
-        config_.hidden_size <= 0 || config_.vocab_size != 100352 || config_.feature_layers != std::vector<int>{9, 6, 3, 0, 12, 15, 18, 21} || config_.mean.size() != 3 || config_.standard_deviation.size() != 3)
+        config_.hidden_size <= 0 || config_.vocab_size != 100352 ||
+        config_.image_token_id != 100266 || config_.eos_token_id != 100257 || config_.feature_layers != std::vector<int>{9, 6, 3, 0, 12, 15, 18, 21} || config_.mean.size() != 3 || config_.standard_deviation.size() != 3)
         throw std::invalid_argument("granite4_vision invalid engine or multimodal geometry");
 }
 TextResult Pipeline::generate(const std::string& prompt, const float* pixels, int height, int width,
@@ -50,7 +51,10 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
     auto ids = tokenizer_.encode_prompt(prompt);
     if (ids.size() > static_cast<std::size_t>(config_.capacity - request.max_new_tokens))
         throw std::invalid_argument("granite4_vision prompt and generation exceed the bundle sequence capacity");
+    if (std::count(ids.begin(), ids.end(), config_.image_token_id) != 300)
+        throw std::invalid_argument("granite4_vision requires exactly 300 image placeholders");
     auto prepared = preprocess(pixels, height, width, config_.mean, config_.standard_deviation);
+    const std::lock_guard lock(generation_mutex_);
     const auto encoded = vision_->forward({{"pixel_values", tensor(prepared.data(), {2, 3, 384, 384})}});
     std::vector<std::vector<float>> features;
     for (int layer : config_.feature_layers) {
@@ -64,7 +68,6 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         int visual = 0;
         for (std::size_t i = 0; i < ids.size(); ++i)
             if (input[i] == config_.image_token_id) positions[i] = visual++;
-        if (visual != 300) throw std::invalid_argument("granite4_vision requires exactly 300 image placeholders");
         std::int32_t last = static_cast<std::int32_t>(ids.size()) - 1;
         TensorMap inputs{
             {"input_ids", tensor(input.data(), {1, config_.capacity}, DType::kInt32)},
@@ -74,6 +77,7 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
             inputs["features_" + std::to_string(config_.feature_layers[i])] =
                 tensor(features[i].data(), {300, config_.hidden_size});
         auto logits = output(text_->forward(inputs), "logits", {1, 1, config_.vocab_size});
+        logits[config_.image_token_id] = -std::numeric_limits<float>::infinity();
         const auto id = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         result.token_ids.push_back(id);
         if (id == config_.eos_token_id) break;

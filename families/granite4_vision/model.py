@@ -231,6 +231,50 @@ def load_weights(root):
     return weights
 
 
+
+def validate_tokenizer(description, vocab_size, image_token_id):
+    model = description["model"]
+    if (
+        model["type"] != "BPE"
+        or model["unk_token"] is not None
+        or model.get("dropout") is not None
+        or model.get("continuing_subword_prefix")
+        or model.get("end_of_word_suffix")
+        or model.get("byte_fallback")
+        or model.get("ignore_merges")
+        or description["normalizer"] is not None
+    ):
+        raise ValueError("granite4_vision unsupported BPE model")
+    pre = description.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers", [])
+    if pre.get("type") != "Sequence" or len(steps) != 2:
+        raise ValueError("granite4_vision unsupported pre-tokenizer")
+    split, byte_level = steps
+    if (
+        split.get("type") != "Split"
+        or split.get("behavior") != "Removed"
+        or not split.get("invert")
+        or not split.get("pattern", {}).get("Regex")
+        or byte_level.get("type") != "ByteLevel"
+        or byte_level.get("add_prefix_space")
+        or byte_level.get("use_regex")
+        or (description.get("decoder") or {}).get("type") != "ByteLevel"
+    ):
+        raise ValueError("granite4_vision unsupported byte-level tokenization")
+    if any(not 0 <= token_id < vocab_size for token_id in model["vocab"].values()):
+        raise ValueError("granite4_vision tokenizer ID exceeds the decoder vocabulary")
+    added = description["added_tokens"]
+    if any(
+        not token["content"]
+        or not 0 <= token["id"] < vocab_size
+        or any(token[flag] for flag in ("single_word", "normalized", "lstrip", "rstrip"))
+        for token in added
+    ):
+        raise ValueError("granite4_vision unsupported added-token policy")
+    if not any(token["content"] == "<image>" and token["id"] == image_token_id for token in added):
+        raise ValueError("granite4_vision tokenizer image marker must match the decoder")
+
+
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("granite4_vision does not support dynamic_kv_cache")
@@ -258,6 +302,7 @@ def build(request, writer):
         raise ValueError("granite4_vision uses a 512-token profile")
     if request.quantization not in (None, "none"):
         raise NotImplementedError("granite4_vision does not support quantization")
+    from PIL import Image
     from transformers import Granite4VisionConfig, Granite4VisionProcessor
 
     root = Path(request.model_dir)
@@ -287,6 +332,9 @@ def build(request, writer):
         or c["text_config"].get("vocab_size") != 100352
     ):
         raise ValueError("granite4_vision unsupported projector or decoder profile")
+    rope = c["text_config"].get("rope_parameters") or {}
+    if rope.get("rope_type", "default") != "default":
+        raise ValueError("granite4_vision supports default RoPE")
     processor = Granite4VisionProcessor.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     )
@@ -309,11 +357,18 @@ def build(request, writer):
         }.items()
     ):
         raise ValueError("granite4_vision unsupported image preprocessing")
+    tokenizer = processor.tokenizer.backend_tokenizer.to_str().encode()
+    validate_tokenizer(json.loads(tokenizer), c["text_config"]["vocab_size"], c["image_token_index"])
+    encoded_image = processor(
+        text=processor.image_token, images=Image.new("RGB", (384, 384)), return_tensors="np"
+    )["input_ids"]
+    if np.count_nonzero(encoded_image == c["image_token_index"]) != 300:
+        raise ValueError("granite4_vision requires exactly 300 image placeholders")
     writer.set_header(family="granite4_vision", task=request.task, backend=request.backend)
     weights = load_weights(root)
     for mode in ("vision", "text"):
         writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
-    writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
+    writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json(
         "runtime.json",
         dict(
