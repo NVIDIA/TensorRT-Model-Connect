@@ -18,6 +18,9 @@ add_executable(test_got_ocr2_preprocessing
 target_include_directories(test_got_ocr2_preprocessing PRIVATE
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include ${PROJECT_SOURCE_DIR}/core/api/include)
 target_link_libraries(test_got_ocr2_preprocessing PRIVATE nlohmann_json::nlohmann_json)
+# The premerge family job builds selected CTest targets against installed plugins.
+# The Python E2E also invokes these standalone SDK consumers.
+add_dependencies(test_got_ocr2_preprocessing test_got_ocr2_sdk_c test_got_ocr2_sdk_cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(test_got_ocr2_preprocessing PRIVATE -ffp-contract=fast)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
