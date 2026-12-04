@@ -16,6 +16,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -166,54 +167,16 @@ enum class Variant { kMamba, kQwen3, kBloom, kDeepSeek, kClip };
 
 // ── Character classification ──
 
-struct UnicodeRange {
-    char32_t lo, hi;
-};
-
-constexpr UnicodeRange kLetterRanges[] = {
-    {'A', 'Z'},         {'a', 'z'},       {0xB5, 0xB5},   // µ (micro sign, treated as letter)
-    {0xC0, 0xD6},       {0xD8, 0xF6},     {0xF8, 0x1BA},  // Latin-1 + Extended A/B
-    {0x1BC, 0x1BF},     {0x1C4, 0x293},   {0x295, 0x2AF}, // Latin Extended B cont.
-    {0x370, 0x373},     {0x376, 0x377},   {0x37B, 0x37D},   {0x37F, 0x37F}, // Greek
-    {0x386, 0x386},     {0x388, 0x38A},   {0x38C, 0x38C},   {0x38E, 0x3A1},
-    {0x3A3, 0x3F5},     {0x3F7, 0x481},   {0x48A, 0x52F},   // Greek + Cyrillic
-    {0x531, 0x556},     {0x559, 0x559},                     // Armenian
-    {0x560, 0x588},                                         // Armenian lowercase
-    {0x600, 0x6FF},                                         // Arabic
-    {0x900, 0x97F},                                         // Devanagari
-    {0xE00, 0xE7F},                                         // Thai
-    {0x10A0, 0x10C5},                                       // Georgian
-    {0x13A0, 0x13F5},                                       // Cherokee
-    {0x1C90, 0x1CBA},   {0x1CBD, 0x1CBF},                   // Georgian Extended
-    {0x1D00, 0x1D2B},   {0x1D6B, 0x1D77}, {0x1D79, 0x1D9A}, // Phonetic Extensions
-    {0x1E00, 0x1F15},   {0x1F18, 0x1F1D}, {0x1F20, 0x1F45}, // Latin Ext. Additional + Greek Ext.
-    {0x2C00, 0x2C5F},                                       // Glagolitic
-    {0x3040, 0x309F},                                       // Hiragana
-    {0x30A0, 0x30FF},                                       // Katakana
-    {0x3400, 0x4DBF},                                       // CJK Extension A
-    {0x4E00, 0x9FFF},                                       // CJK Unified Ideographs
-    {0xAC00, 0xD7AF},                                       // Hangul Syllables
-    {0xFB00, 0xFDFF},   // Alphabetic Presentation Forms + Arabic Forms
-    {0x10000, 0x1007F}, // Linear B Syllabary
-};
-
 inline bool is_letter(char32_t cp) {
-    for (const auto& r : kLetterRanges) {
-        if (cp >= r.lo && cp <= r.hi)
-            return true;
-    }
-    return false;
+    return (U_GET_GC_MASK(static_cast<UChar32>(cp)) & U_GC_L_MASK) != 0;
 }
 
 inline bool is_digit(char32_t cp) {
-    return (cp >= '0' && cp <= '9');
+    return (U_GET_GC_MASK(static_cast<UChar32>(cp)) & U_GC_N_MASK) != 0;
 }
 
 inline bool is_whitespace(char32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C // VT, FF
-           || cp == 0xA0                   // non-breaking space
-           || cp == 0x2000 || cp == 0x200A // en space through hair space
-           || cp == 0x3000;                // ideographic space
+    return u_isUWhiteSpace(static_cast<UChar32>(cp));
 }
 
 // BLOOM punctuation set: .,!?...
@@ -621,16 +584,12 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> result;
-        if (text.empty())
-            return result;
-
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
                 result.push_back(bos_id);
         }
 
-        auto segments = split_added_tokens(text);
-        for (const auto& seg : segments) {
+        for (const auto& seg : split_added_tokens(text)) {
             if (seg.added_id >= 0)
                 result.push_back(seg.added_id);
             else
@@ -652,7 +611,7 @@ class BpeTokenizer final : public ITokenizer {
         case DecoderType::kMetaspace:
             return decode_metaspace(join_vocab_tokens(ids));
         case DecoderType::kSequence:
-            return decode_sequence(join_vocab_tokens(ids));
+            return decode_sequence(ids);
         }
         return decode_bytelevel(ids);
     }
@@ -711,12 +670,38 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
+    struct AddedToken {
+        std::string content;
+        int32_t id;
+        bool single_word;
+    };
+
+    static bool word_character(char32_t cp) {
+        const auto character = static_cast<UChar32>(cp);
+        const auto categories = U_GET_GC_MASK(character);
+        return (categories & (U_GC_M_MASK | U_GC_ND_MASK | U_GC_PC_MASK)) != 0 ||
+               u_hasBinaryProperty(character, UCHAR_ALPHABETIC) ||
+               u_hasBinaryProperty(character, UCHAR_JOIN_CONTROL);
+    }
+
+    static bool has_word_boundaries(const std::string& text, size_t start, size_t end) {
+        if (start != 0) {
+            size_t previous = start - 1;
+            while (previous != 0 && (static_cast<unsigned char>(text[previous]) & 0xC0) == 0x80)
+                --previous;
+            if (word_character(utf8_to_char32(text, previous)))
+                return false;
+        }
+        return end == text.size() || !word_character(utf8_to_char32(text, end));
+    }
+
     std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
         int32_t best_id = -1;
         size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
+        for (const auto& [content, id, single_word] : mAddedTokenPatterns) {
             if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
+                text.compare(pos, content.size(), content) == 0 &&
+                (!single_word || has_word_boundaries(text, pos, pos + content.size()))) {
                 best_id = id;
                 best_len = content.size();
             }
@@ -726,6 +711,8 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
         std::vector<Segment> segments;
+        if (text.empty())
+            return segments;
         if (mAddedTokenPatterns.empty()) {
             segments.push_back({text, -1});
             return segments;
@@ -906,21 +893,17 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
-        }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
-        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
+    std::string replace_decoder_text(std::string text) const {
+        for (const auto& replacement : mSeqDecoderReplaces)
+            text = string_replace_all(text, replacement.pattern, replacement.content);
+        return text;
+    }
+
+    std::string decode_sequence(const std::vector<int32_t>& ids) const {
+        std::string text = mSeqDecoderByteFallback ? decode_fallback_runs(ids)
+                                                   : replace_decoder_text(join_vocab_tokens(ids));
+        if (mSeqDecoderStripLeft && !text.empty() && text.front() == ' ')
             text.erase(0, 1);
-        }
         return text;
     }
 
@@ -953,34 +936,44 @@ class BpeTokenizer final : public ITokenizer {
         return -1;
     }
 
-    // Try to parse <0xXX> at position pos. Returns parsed byte or -1.
-    static int try_parse_byte_token(const std::string& text, size_t pos) {
-        if (pos + 6 > text.size())
+    static int try_parse_byte_token(std::string_view token) {
+        if (token.size() != 6 || token.substr(0, 3) != "<0x" || token.back() != '>')
             return -1;
-        if (text[pos] != '<' || text[pos + 1] != '0' || text[pos + 2] != 'x' ||
-            text[pos + 5] != '>')
-            return -1;
-        int h = hex_char_value(text[pos + 3]);
-        int l = hex_char_value(text[pos + 4]);
-        if (h < 0 || l < 0)
-            return -1;
-        return (h << 4) | l;
+        const auto high = hex_char_value(token[3]);
+        const auto low = hex_char_value(token[4]);
+        return high < 0 || low < 0 ? -1 : (high << 4) | low;
     }
 
-    static std::string apply_byte_fallback(const std::string& text) {
+    static void append_fallback_run(std::string& result, std::string& bytes) {
+        if (bytes.empty())
+            return;
+        std::string utf8;
+        icu::UnicodeString::fromUTF8(bytes).toUTF8String(utf8);
+        if (utf8 == bytes) {
+            result += bytes;
+        } else {
+            for (size_t i = 0; i < bytes.size(); ++i)
+                result += "\xef\xbf\xbd";
+        }
+        bytes.clear();
+    }
+
+    std::string decode_fallback_runs(const std::vector<int32_t>& ids) const {
         std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            int byte_val = try_parse_byte_token(text, pos);
-            if (byte_val >= 0) {
-                result.push_back(static_cast<char>(byte_val));
-                pos += 6;
+        std::string bytes;
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            const auto token = replace_decoder_text(mVocab[id]);
+            const auto byte = try_parse_byte_token(token);
+            if (byte >= 0) {
+                bytes.push_back(static_cast<char>(byte));
             } else {
-                result.push_back(text[pos]);
-                ++pos;
+                append_fallback_run(result, bytes);
+                result += token;
             }
         }
+        append_fallback_run(result, bytes);
         return result;
     }
 
@@ -1091,10 +1084,6 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── JSON parsing helpers ───
 
-    static bool is_eos_content(const std::string& s) {
-        return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
-    }
-
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
@@ -1172,99 +1161,51 @@ class BpeTokenizer final : public ITokenizer {
             mVocab[id] = content;
             mTokenToId[content] = id;
 
-            if (tok.value("special", false)) {
-                mSpecialTokens[content] = id;
+            if (tok.value("special", false))
                 mSpecialIds.insert(id);
-                if (is_eos_content(content))
-                    mEosId = id;
-            }
-            // All added tokens (special and non-special) participate in pre-split
-            // matching during encode, matching HuggingFace's AddedToken behavior.
-            // The special flag only controls decode filtering (mSpecialIds) and
-            // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            mAddedTokenPatterns.push_back(
+                {std::move(content), id, tok.value("single_word", false)});
         }
-        // Sort by length descending for longest-match-first
         std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+                  [](const auto& a, const auto& b) { return a.content.size() > b.content.size(); });
     }
 
-    // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
-    // Returns 0 if no digit grouping found (single digit or unlimited).
-    static int parse_digit_group(const std::string& regex) {
-        // Search for "\p{N}{" — the standalone grouped variant, not [^\p{N}]
-        auto pos = regex.find("\\p{N}{");
-        if (pos == std::string::npos)
-            return 0;
-        auto open = pos + 6; // after "\\p{N}{"
-        auto close = regex.find('}', open);
-        if (close == std::string::npos)
-            return 0;
-        auto comma = regex.find(',', open);
-        if (comma == std::string::npos || comma >= close)
-            return 0;
-        return std::stoi(regex.substr(comma + 1, close - comma - 1));
+    static bool is_bytelevel_step(const nlohmann::json& step, bool use_regex) {
+        return step.value("type", "") == "ByteLevel" && !step.value("add_prefix_space", false) &&
+               step.value("use_regex", true) == use_regex;
     }
 
-    static bool is_clip_split_regex(const std::string& regex) {
-        const bool has_boundary_token = regex.find("startoftext") != std::string::npos ||
-                                        regex.find("endoftext") != std::string::npos;
-        return has_boundary_token && regex.find("\\p{L}") != std::string::npos &&
-               regex.find("\\p{N}") != std::string::npos;
+    static std::string isolated_regex(const nlohmann::json& step) {
+        if (step.value("type", "") != "Split" || step.value("behavior", "") != "Isolated" ||
+            step.value("invert", false) || !step.at("pattern").contains("Regex"))
+            return {};
+        return step.at("pattern").at("Regex").get<std::string>();
     }
 
-    static pretok::Variant classify_clip_split(const nlohmann::json& split) {
-        const auto behavior = split.value("behavior", "");
-        const bool invert = split.value("invert", false);
-        if (behavior == "Removed" && invert)
-            return pretok::Variant::kClip;
-        if (behavior == "Isolated" && invert)
-            return pretok::Variant::kMamba;
-        throw std::runtime_error("Unsupported CLIP Split contract: behavior=" + behavior +
-                                 ", invert=" + (invert ? "true" : "false"));
+    static bool is_checkpoint_sequence(const nlohmann::json& steps) {
+        return steps.size() == 4 && steps[0].value("type", "") == "Punctuation" &&
+               steps[0].value("behavior", "") == "Contiguous" &&
+               is_bytelevel_step(steps[1], true) && steps[2].value("type", "") == "Digits" &&
+               !steps[2].value("individual_digits", true) &&
+               isolated_regex(steps[3]) == "[0-9][0-9][0-9]";
     }
 
-    static bool is_qwen3_split_regex(const std::string& regex) {
-        return regex.find("[^\r\n") != std::string::npos ||
-               regex.find("[^\\r\\n") != std::string::npos;
-    }
-
-    static bool is_bloom_split_regex(const std::string& regex) {
-        return regex.find("[^(\\s") != std::string::npos ||
-               regex.find("[^(\\\\s") != std::string::npos;
-    }
-
-    // Classify one Split pre-tokenizer from both its pattern and contract.
-    static pretok::Variant classify_split(const nlohmann::json& split, int& digit_group_out) {
-        const auto regex = split["pattern"]["Regex"].get<std::string>();
-        if (is_clip_split_regex(regex))
-            return classify_clip_split(split);
-        if (is_qwen3_split_regex(regex)) {
-            digit_group_out = parse_digit_group(regex);
-            return pretok::Variant::kQwen3;
-        }
-        if (is_bloom_split_regex(regex)) {
-            return pretok::Variant::kBloom;
-        }
-        if (regex.find("\\s?[A-Za-z") != std::string::npos) {
-            return pretok::Variant::kDeepSeek;
-        }
-        return pretok::Variant::kMamba;
-    }
-
-    // Detect variant from the Split inside a Sequence pre_tokenizer.
-    static pretok::Variant detect_split_variant(const nlohmann::json& pt, int& digit_group_out) {
-        digit_group_out = 0;
-        if (!pt.contains("pretokenizers"))
-            return pretok::Variant::kMamba;
-        for (auto& sub : pt["pretokenizers"]) {
-            if (sub.value("type", "") != "Split")
-                continue;
-            if (!sub.contains("pattern") || !sub["pattern"].contains("Regex"))
-                continue;
-            return classify_split(sub, digit_group_out);
-        }
-        return pretok::Variant::kMamba;
+    void configure_pretokenizer_sequence(const nlohmann::json& steps) {
+        if (is_checkpoint_sequence(steps))
+            return;
+        if (steps.size() != 2 || !is_bytelevel_step(steps[1], false))
+            throw std::runtime_error("falcon_mamba unsupported pre-tokenizer sequence");
+        const auto pattern = isolated_regex(steps[0]);
+        constexpr std::string_view gpt2 =
+            R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
+        if (pattern == gpt2)
+            return;
+        const std::string prefix = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N})";
+        const std::string suffix = R"(| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+        if (pattern != prefix + suffix && pattern != prefix + "{1,3}" + suffix)
+            throw std::runtime_error("falcon_mamba unsupported Split regex or options");
+        mPreTokenizerVariant = pretok::Variant::kQwen3;
+        mPreTokenizerDigitGroup = pattern == prefix + suffix ? 1 : 3;
     }
 
     static bool is_space_split_pre_tokenizer(const nlohmann::json& pt, const std::string& pt_type) {
@@ -1275,22 +1216,6 @@ class BpeTokenizer final : public ITokenizer {
         return pt["pattern"]["String"].get<std::string>() == " ";
     }
 
-    bool check_bytelevel(const nlohmann::json& step, bool nested) const {
-        const auto type = step.value("type", "");
-        if (type == "ByteLevel") {
-            if (nested && step.value("add_prefix_space", false))
-                throw std::runtime_error(
-                    "falcon_mamba does not support prefix space inside a sequence");
-            return true;
-        }
-        if (type != "Sequence")
-            return false;
-        bool found = false;
-        for (const auto& child : step.at("pretokenizers"))
-            found = check_bytelevel(child, true) || found;
-        return found;
-    }
-
     void detect_pre_tokenizer(const nlohmann::json& j) {
         mUsePreTokenizer = true;
         mPreTokenizerVariant = pretok::Variant::kMamba;
@@ -1298,23 +1223,22 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
             return;
         const auto* pre_tokenizer = &j["pre_tokenizer"];
-        if (pre_tokenizer->value("type", "") == "Sequence") {
+        while (pre_tokenizer->value("type", "") == "Sequence") {
             const auto& steps = pre_tokenizer->at("pretokenizers");
-            if (steps.size() == 1 && steps.front().value("type", "") == "ByteLevel")
-                pre_tokenizer = &steps.front();
+            if (!steps.is_array() || steps.size() != 1)
+                break;
+            pre_tokenizer = &steps.front();
         }
         const auto& pt = *pre_tokenizer;
         const auto pt_type = pt.value("type", "");
-        mExplicitByteLevel = check_bytelevel(pt, false);
+        mExplicitByteLevel = pt_type == "ByteLevel" || pt_type == "Sequence";
 
         if (pt_type == "ByteLevel") {
             mUsePreTokenizer = pt.value("use_regex", true);
             mAddByteLevelPrefixSpace = pt.value("add_prefix_space", false);
             mPreTokenizerVariant = pretok::Variant::kMamba;
         } else if (pt_type == "Sequence") {
-            int digit_group = 0;
-            mPreTokenizerVariant = detect_split_variant(pt, digit_group);
-            mPreTokenizerDigitGroup = digit_group;
+            configure_pretokenizer_sequence(pt.at("pretokenizers"));
         } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
             // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
             // pre-tokenizer with spaces already normalized to U+2581.
@@ -1407,6 +1331,9 @@ class BpeTokenizer final : public ITokenizer {
         if (!model.contains("merges") || !model["merges"].is_array())
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
+        if (model.contains("unk_token") && !model.at("unk_token").is_null())
+            throw std::runtime_error(
+                "falcon_mamba does not support a configured BPE unknown token");
         mByteFallback = model.value("byte_fallback", false);
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
@@ -1526,34 +1453,38 @@ class BpeTokenizer final : public ITokenizer {
         }
     }
 
-    int32_t resolve_special_token_id(const nlohmann::json& entry) const {
-        if (!entry.contains("SpecialToken"))
-            return -1;
-        std::string token_id = entry["SpecialToken"].value("id", "");
-        if (token_id.empty())
-            return -1;
-        auto it = mSpecialTokens.find(token_id);
-        return it != mSpecialTokens.end() ? it->second : -1;
+    void append_template_special_ids(const nlohmann::json& mapping, const nlohmann::json& entry,
+                                     std::vector<int32_t>& destination) const {
+        const auto alias = entry.at("SpecialToken").at("id").get<std::string>();
+        const auto& ids = mapping.at(alias).at("ids");
+        if (!ids.is_array() || ids.empty())
+            throw std::runtime_error("falcon_mamba invalid template special token IDs");
+        for (const auto& id : ids) {
+            if (!id.is_number_integer() || id < 0 || id >= mVocab.size() ||
+                mVocab[id.get<size_t>()].empty())
+                throw std::runtime_error("falcon_mamba template special token ID is out of range");
+            destination.push_back(id.get<int32_t>());
+        }
     }
 
     void parse_template_post_processor(const nlohmann::json& pp) {
-        if (!pp.contains("single"))
-            return;
+        const auto& entries = pp.at("single");
+        const auto& mapping = pp.at("special_tokens");
+        if (!entries.is_array() || !mapping.is_object())
+            throw std::runtime_error("falcon_mamba invalid single-input template");
         bool seen_sequence = false;
-        for (auto& entry : pp["single"]) {
+        for (const auto& entry : entries) {
             if (entry.contains("Sequence")) {
-                seen_sequence = true;
-                continue;
-            }
-            int32_t id = resolve_special_token_id(entry);
-            if (id < 0)
-                continue;
-            if (seen_sequence) {
-                mPostEosIds.push_back(id);
+                if (std::exchange(seen_sequence, true) || entry.at("Sequence").at("id") != "A")
+                    throw std::runtime_error(
+                        "falcon_mamba requires one input in the single template");
             } else {
-                mPostBosIds.push_back(id);
+                append_template_special_ids(mapping, entry,
+                                            seen_sequence ? mPostEosIds : mPostBosIds);
             }
         }
+        if (!seen_sequence)
+            throw std::runtime_error("falcon_mamba template has no input sequence");
     }
 
     // ─── Data members ───
@@ -1571,12 +1502,8 @@ class BpeTokenizer final : public ITokenizer {
 
     std::unordered_map<std::pair<std::string, std::string>, int, PairHash> mMergeRank;
 
-    std::unordered_map<std::string, int32_t> mSpecialTokens;
-    std::unordered_set<int32_t> mSpecialIds; // O(1) lookup in decode()
-    int32_t mEosId = -1;
-
-    // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::unordered_set<int32_t> mSpecialIds;
+    std::vector<AddedToken> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;
