@@ -837,15 +837,20 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
                     throw ProtocolError("config must be an object");
                 validate_fields(value, {"max_output_tokens"});
                 TranscriptionConfig config;
+                config.max_output_tokens = transcription->default_max_output_tokens();
                 assign(value, "max_output_tokens", config.max_output_tokens);
                 if (config.max_output_tokens <= 0)
                     throw ProtocolError("config.max_output_tokens must be positive");
                 config.input_sample_rate = audio.sample_rate;
                 return timed_transcription(
                     [&] {
-                        return transcription->transcribe(
-                            audio.samples.data(), static_cast<std::int32_t>(audio.samples.size()),
-                            config);
+                        try {
+                            return transcription->transcribe(
+                                audio.samples.data(), static_cast<std::int32_t>(audio.samples.size()),
+                                config);
+                        } catch (const std::invalid_argument& error) {
+                            throw ProtocolError(error.what());
+                        }
                     },
                     [](const TextResult& result) { return result.text; });
             },

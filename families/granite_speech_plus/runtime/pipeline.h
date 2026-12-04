@@ -17,7 +17,9 @@ std::string decode_tokens(const std::vector<std::int32_t>&,const Config&);
 class Pipeline final : public ITranscription {
   public:
     Pipeline(std::unique_ptr<ITrtModule>,std::unique_ptr<ITrtModule>,Config);
-    TextResult transcribe(const float*,std::int32_t,const TranscriptionConfig& = {}) override;
+    using ITranscription::transcribe;
+    TextResult transcribe(const float*, std::int32_t, const TranscriptionConfig&) override;
+    std::int32_t default_max_output_tokens() const noexcept override { return 128; }
   private:
     std::unique_ptr<ITrtModule> audio_,text_;
     Config c_;

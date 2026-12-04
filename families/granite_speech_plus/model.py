@@ -361,9 +361,16 @@ def build(request, writer):
         or c["downsample_rate"] != 5
         or c["encoder_config"]["input_dim"] != 160
         or c["encoder_config"]["context_size"] != 200
+        or c["encoder_config"]["conv_kernel_size"] < 1
+        or c["encoder_config"]["conv_kernel_size"] % 2 == 0
         or not c["tie_word_embeddings"]
     ):
         raise ValueError("granite_speech_plus unsupported speech profile")
+    text_config = c["text_config"]
+    if (c["audio_token_index"], text_config["eos_token_id"], text_config["vocab_size"]) != (
+        100352, 100257, 100353
+    ):
+        raise ValueError("granite_speech_plus requires the native audio, EOS and vocabulary IDs")
     processor = GraniteSpeechProcessor.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     )

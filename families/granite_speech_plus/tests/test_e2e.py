@@ -191,7 +191,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    assert os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "set TRTMC_NATIVE_BUILD_DIR to a CMake build tree with tests enabled"
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     helper_build = ["cmake", "--build", str(native_build), "--target", "granite_speech_plus_e2e", "granite_speech_plus_frontend"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
@@ -207,10 +208,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert all(s.shape == (case["num_samples"],) for s in signals)
     check_inputs(processor, native_build, tmp_path, signals, case)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
-    record_evidence(
-        "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
-    )
+    source = {"model_dir": str(root), "source": "local_override"}
+    if not os.environ.get("TRTMC_GRANITE_SPEECH_PLUS_MODEL_DIR"):
+        source.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+    record_evidence("checkpoint", source)
     with evidence_stage("reference"):
         expected = reference(root, processor, signals, case)
     assert (
