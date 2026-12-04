@@ -31,9 +31,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     for (const auto& [name, profile] : j.at("step_profiles").items())
         schedules.emplace(std::stoi(name), profile.get<std::vector<std::array<float, 2>>>());
     trtmc::anima::BpeTokenizer qwen(json("qwen-tokenizer.json"));
-    const auto model = section("t5.model");
-    trtmc::anima::T5Tokenizer t5(std::string(model.begin(), model.end()),
-                                 json("t5-tokenizer.json"));
+    trtmc::anima::T5Tokenizer t5(json("t5-tokenizer.json"));
     trtmc::anima::Modules modules;
     const char* names[]{"text.plan", "conditioner.plan", "denoiser.plan", "step.plan", "vae.plan"};
     for (int i = 0; i < 5; ++i) {

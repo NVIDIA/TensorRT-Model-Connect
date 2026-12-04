@@ -55,7 +55,6 @@ def checkpoint():
 
 def check_tokenizers(root, native_build, tmp_path):
     from transformers import AutoTokenizer
-    from families.anima.tokenizers import t5_model
 
     texts = [
         "a red house",
@@ -67,16 +66,17 @@ def check_tokenizers(root, native_build, tmp_path):
         "<pad> </s> <unk>",
         "<|endoftext|>hello",
         "▁ hello",
+        "K\u0301▁",
+        "🫠🫠 hello",
+        "K\u0301　<extra_id_1> red house",
         "1234567?!  (blue)",
     ]
-    model, inputs = tmp_path / "t5.model", tmp_path / "tokenizer-inputs.json"
-    model.write_bytes(t5_model(root))
+    inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     command = [
         str(native_build / "anima_tokenizer"),
         str(root / "tokenizer/tokenizer.json"),
         str(root / "t5_tokenizer/tokenizer.json"),
-        str(model),
         str(inputs),
     ]
     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)

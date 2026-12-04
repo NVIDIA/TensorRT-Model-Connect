@@ -14,7 +14,6 @@ from .text import qwen
 from .conditioner import conditioner
 from .cosmos import denoiser
 from .vae import vae
-from .tokenizers import t5_model
 
 
 def compile_engine(
@@ -178,6 +177,10 @@ def build(request, writer):
         qwen_description["model"]["type"] != "BPE"
         or qwen_description["normalizer"] != dict(type="NFC")
         or t5_description["model"]["type"] != "Unigram"
+        or t5_description["model"]["unk_id"] != 2
+        or t5_description["model"]["byte_fallback"]
+        or len(t5_description["model"]["vocab"]) != 32100
+        or t5_description["normalizer"]["type"] != "Precompiled"
     ):
         raise ValueError("anima requires its published Qwen and T5 tokenizers")
     step_profiles = schedules(root)
@@ -202,7 +205,6 @@ def build(request, writer):
     writer.add_bytes("step.plan", compile_engine({}, {}, "step", verbose=request.verbose))
     writer.add_json("qwen-tokenizer.json", qwen_description)
     writer.add_json("t5-tokenizer.json", t5_description)
-    writer.add_bytes("t5.model", t5_model(root))
     writer.add_json(
         "runtime.json",
         dict(

@@ -3,21 +3,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "families/anima/runtime/t5_charsmap.h"
+
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <nlohmann/json.hpp>
-#include <sentencepiece_processor.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 namespace trtmc::anima {
 class T5Tokenizer {
   public:
-    T5Tokenizer(const std::string&, const nlohmann::json&);
+    explicit T5Tokenizer(const nlohmann::json& description);
     std::vector<std::int32_t> encode(const std::string&) const;
 
   private:
-    std::unique_ptr<sentencepiece::SentencePieceProcessor> processor_;
+    struct PieceNode {
+        std::unordered_map<char, std::size_t> children;
+        std::int32_t id{-1};
+        float score{0.0F};
+    };
+
+    std::vector<std::int32_t> encode_piece(const std::string& piece) const;
+
+    CharsMap chars_map_;
+    std::vector<PieceNode> vocabulary_{{}};
+    float unknown_score_{-10.0F};
     std::map<std::string, std::int32_t> added_;
 };
 } // namespace trtmc::anima

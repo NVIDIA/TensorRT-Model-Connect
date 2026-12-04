@@ -7,16 +7,14 @@
 
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <stdexcept>
 int main(int argc, char** argv) {
     try {
-        if (argc != 5)
-            throw std::invalid_argument("usage: anima_tokenizer QWEN_JSON T5_JSON T5_MODEL INPUTS");
-        std::ifstream a(argv[1]), b(argv[2]), c(argv[3], std::ios::binary), input(argv[4]);
+        if (argc != 4)
+            throw std::invalid_argument("usage: anima_tokenizer QWEN_JSON T5_JSON INPUTS");
+        std::ifstream a(argv[1]), b(argv[2]), input(argv[3]);
         trtmc::anima::BpeTokenizer qwen(nlohmann::json::parse(a));
-        trtmc::anima::T5Tokenizer t5(std::string((std::istreambuf_iterator<char>(c)), {}),
-                                     nlohmann::json::parse(b));
+        trtmc::anima::T5Tokenizer t5(nlohmann::json::parse(b));
         auto results =
             nlohmann::json{{"qwen", nlohmann::json::array()}, {"t5", nlohmann::json::array()}};
         for (const auto& text : nlohmann::json::parse(input)) {

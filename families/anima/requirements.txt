@@ -5,4 +5,3 @@ transformers==5.19.0
 diffusers==0.43.0
 accelerate>=1.0
 sentencepiece==0.2.0
-protobuf>=4
