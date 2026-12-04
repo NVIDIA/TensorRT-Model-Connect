@@ -9,6 +9,7 @@
 #include "families/glm_image/runtime/scheduler.h"
 #include "families/glm_image/runtime/tokenizer.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -421,13 +422,23 @@ void test_runtime_config_validation() {
     }
 
     // Nested opening curly quotes scan in linear time and emit only the innermost span.
+    // 150,000 opening quotes before one closing quote takes < 50 ms in O(N) vs many seconds in
+    // O(N^2).
     {
         std::string nested;
-        for (int i = 0; i < 4000; ++i)
+        nested.reserve(150000u * 3u + 8u);
+        for (int i = 0; i < 150000; ++i)
             nested += "\xE2\x80\x9C";
         nested += "INNER\xE2\x80\x9D";
-        check(extract_glyph_texts(nested) == std::vector<std::string>{"INNER"},
-              "nested opening curly quotes extract innermost span in linear time");
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto spans = extract_glyph_texts(nested);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        check(spans == std::vector<std::string>{"INNER"},
+              "nested opening curly quotes extract innermost span");
+        check(elapsed_ms < 500,
+              "nested opening curly quotes complete within linear-time budget (< 500 ms)");
     }
 
     // Reject duplicate JSON keys using otherwise-valid fixtures with identical duplicate values.

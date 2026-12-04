@@ -501,16 +501,16 @@ def test_gelu_tanh_bf16_large_magnitude_stays_finite() -> None:
     plan = bytes(trt_ops.serialize(graph, "gelu_tanh_test"))
 
     # Separate output-saturation cases (±1e14, whose cube overflows both BF16 and FP32) from
-    # moderate-input polynomial precision checks (indices 2..8).
+    # moderate-input polynomial precision checks (indices 2..8: exact BF16 values 1.25, 1.5, 1.90625
+    # where pure BF16 x^3+tanh drifts >0.008 while FP32 intermediates stay <=0.0015).
     vals = np.array(
-        [[-1e14, -50.0, -1.35, -0.85, -0.35, 0.35, 0.85, 1.35, 50.0, 1e14]], dtype=np.float32
+        [[-1e14, -50.0, -1.5, -1.25, 1.25, 1.5, 1.8203125, 1.90625, 50.0, 1e14]], dtype=np.float32
     )
     out = _run_trt_engine(plan, {"x": vals})["y"]
     x_q = torch.from_numpy(vals).to(torch.bfloat16).float()
     expected = torch.nn.functional.gelu(x_q, approximate="tanh").numpy()
     assert np.all(np.isfinite(out))
-    # Moderate entries must stay within BF16 output quantization (< 0.006) rather than BF16 cube drift.
-    # Also verify a pure-BF16 polynomial evaluation drifts beyond the threshold so this test catches regressions.
+    # Moderate entries must stay within 0.005 (pure BF16 polynomial drifts > 0.008 on these inputs).
     x_bf = torch.from_numpy(vals[:, 2:8]).to(torch.bfloat16)
     c_bf = torch.tensor(0.044715, dtype=torch.bfloat16)
     k_bf = torch.tensor(0.7978845608, dtype=torch.bfloat16)
@@ -526,9 +526,7 @@ def test_gelu_tanh_bf16_large_magnitude_stays_finite() -> None:
         .float()
         .numpy()
     )
-    assert np.max(np.abs(out[:, 2:8] - expected[:, 2:8])) < 0.006
-    assert np.max(np.abs(bf16_poly - expected[:, 2:8])) >= 0.006 or np.max(
-        np.abs(out[:, 2:8] - expected[:, 2:8])
-    ) < np.max(np.abs(bf16_poly - expected[:, 2:8]))
+    assert np.max(np.abs(bf16_poly - expected[:, 2:8])) > 0.005
+    assert np.max(np.abs(out[:, 2:8] - expected[:, 2:8])) < 0.005
     assert out[0, 0] == 0.0
     assert abs(out[0, -1] - expected[0, -1]) / abs(expected[0, -1]) < 0.01
