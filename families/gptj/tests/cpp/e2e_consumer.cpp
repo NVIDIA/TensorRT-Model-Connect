@@ -49,6 +49,10 @@ int main(int argc, char** argv) {
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");
         const auto recovered = task->generate(first.at("prompt"), config);
+        const auto prompt = first.at("prompt").get<std::string>();
+        config.max_new_tokens = task->default_max_new_tokens();
+        if (task->generate(prompt).token_ids != task->generate(prompt, config).token_ids)
+            throw std::runtime_error("GPT-J did not apply its default generation limit");
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("GPT-J request state leaked after rejection");
         std::cout << results.dump() << '\n';
