@@ -801,13 +801,7 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
         if (!encoder)
             throw std::invalid_argument("bundle does not implement encoding");
         return run_embedding_protocol(
-            [&](const std::string& text) {
-                try {
-                    return encoder->encode(text);
-                } catch (const std::invalid_argument& error) {
-                    throw ProtocolError(error.what());
-                }
-            },
+            [&](const std::string& text) { return encoder->encode(text); },
             checked_embedding_values, input, output);
     }
     if (std::string_view(task.task()) == IEmbedding::kTask) {
