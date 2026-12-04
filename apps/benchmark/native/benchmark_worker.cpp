@@ -5767,7 +5767,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             throw std::invalid_argument("semantic benchmark operation is not implemented: " +
                                         operation);
     } else {
-        if (operation_request.contains("token_ids"))
+        if (operation_request.contains("token_ids") && operation != "encode_document_tokens")
             throw std::invalid_argument("token_ids requires a semantic TextSource Task");
 
         using Runner = Json (*)(trtmc::ITask&, const Json&, const Timing&);
