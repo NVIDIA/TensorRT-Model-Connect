@@ -40,11 +40,10 @@ def _list_option(config, name: str) -> set[str]:
     }
 
 
-def pytest_generate_tests(metafunc) -> None:
-    """Parametrize only Qwen4-MoE cases matching both --e2e-model and --e2e-testcase."""
-    if "case_name" not in metafunc.fixturenames:
-        return
-    config = metafunc.config
+_UNMATCHED = "__qwen4_moe_unmatched__"
+
+
+def _selected_filters(config) -> tuple[set[str], set[str]]:
     models = _list_option(config, "--e2e-model")
     names_file = config.getoption("--e2e-models-file", default=None)
     if names_file:
@@ -54,6 +53,42 @@ def pytest_generate_tests(metafunc) -> None:
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _list_option(config, "--e2e-testcase")
+    return models, cases
+
+
+def _has_other_runnable_e2e(items, models: set[str], cases: set[str]) -> bool:
+    """Return True if another collected E2E test matches the active selectors (no sibling file reads)."""
+    for item in items:
+        if not (item.originalname.startswith("test_") and item.originalname.endswith("e2e")):
+            continue
+        if item.get_closest_marker("skip") is not None:
+            continue
+        if not hasattr(item, "callspec"):
+            continue
+        cname = item.callspec.params.get("case_name")
+        if not isinstance(cname, str) or cname == _UNMATCHED or cname in CASES:
+            continue
+        # Collection-time filtered sibling: a non-skipped collected item already matched both flags.
+        if hasattr(getattr(item, "module", None), "pytest_generate_tests"):
+            return True
+        if cases and cname not in cases:
+            continue
+        parts = Path(str(item.path)).parts
+        owners = {cname}
+        if "families" in parts:
+            fidx = len(parts) - 1 - parts[::-1].index("families")
+            if fidx + 1 < len(parts):
+                owners.add(parts[fidx + 1])
+        if not models or models.intersection(owners):
+            return True
+    return False
+
+
+def pytest_generate_tests(metafunc) -> None:
+    """Parametrize only Qwen4-MoE cases matching both --e2e-model and --e2e-testcase."""
+    if "case_name" not in metafunc.fixturenames:
+        return
+    models, cases = _selected_filters(metafunc.config)
     enabled = bool(models or cases) or os.environ.get("TRTMC_E2E") == "1"
     names = [
         cname
@@ -61,6 +96,11 @@ def pytest_generate_tests(metafunc) -> None:
         if (not models or models.intersection({FAMILY, CASES[cname][0]["name"], cname}))
         and (not cases or cname in cases)
     ]
+    if not names and (models or cases):
+        # Emit a sentinel instead of an empty parameter set (which pytest skips with exit 0)
+        # so explicit selectors matching zero E2E cases across the session still fail.
+        metafunc.parametrize("case_name", [pytest.param(_UNMATCHED, id="unmatched-selector")])
+        return
     metafunc.parametrize(
         "case_name",
         [
@@ -154,7 +194,12 @@ def _strip_eos(ids: list[int], eos_set: set[int]) -> list[int]:
 
 
 @covers_variant(precision="bf16")
-def test_e2e(case_name: str, tmp_path: Path) -> None:
+def test_e2e(case_name: str, request, tmp_path: Path) -> None:
+    if case_name == _UNMATCHED:
+        models, cases = _selected_filters(request.config)
+        if _has_other_runnable_e2e(request.session.items, models, cases):
+            pytest.skip("Another model family's E2E testcase matched the requested selection")
+        pytest.fail("No collected E2E testcase matched --e2e-model / --e2e-testcase selectors")
     manifest, case = CASES[case_name]
     assert manifest["family"] == FAMILY
     assert manifest["tensor_parallel_size"] == 1

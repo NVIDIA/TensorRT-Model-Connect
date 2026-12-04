@@ -198,8 +198,14 @@ def test_pytorch_reference_cpu_forward(tmp_path):
 
 
 def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
-    """Verify pytest_generate_tests filters Qwen4-MoE cases locally with zero cross-family access."""
-    from families.qwen4_moe.tests.test_e2e import pytest_generate_tests
+    """Verify collection-time parametrization + unmatched sentinel fail typos and allow sibling runs."""
+    from pathlib import Path
+
+    from families.qwen4_moe.tests.test_e2e import (
+        _UNMATCHED,
+        _has_other_runnable_e2e,
+        pytest_generate_tests,
+    )
 
     class _FakeConfig:
         def __init__(self, models=(), cases=()):
@@ -216,7 +222,7 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
         recorded = []
 
         class _FakeMetafunc:
-            fixturenames = ("case_name", "tmp_path")
+            fixturenames = ("case_name", "request", "tmp_path")
             config = _FakeConfig(models, cases)
 
             @staticmethod
@@ -227,6 +233,16 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
         pytest_generate_tests(_FakeMetafunc())
         return recorded
 
+    def _item(family_dir: str, case_name: str, *, gen_hook: bool = False, skipped: bool = False):
+        mod = SimpleNamespace(pytest_generate_tests=object()) if gen_hook else SimpleNamespace()
+        return SimpleNamespace(
+            originalname="test_e2e",
+            path=Path(f"/nonexistent/families/{family_dir}/tests/test_e2e.py"),
+            module=mod,
+            callspec=SimpleNamespace(params={"case_name": case_name}),
+            get_closest_marker=lambda name: object() if (skipped and name == "skip") else None,
+        )
+
     # 1. Exact Qwen4 selections collect the runnable case (unmarked string).
     assert _collect(models=["qwen4_moe"]) == ["qwen4-35b-a3b-bf16-image"]
     assert _collect(models=["qwen4-35b-a3b-bf16"]) == ["qwen4-35b-a3b-bf16-image"]
@@ -235,23 +251,34 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
         "qwen4-35b-a3b-bf16-image"
     ]
 
-    # 2. All non-matching / mismatched / other-family / typo combinations collect 0 Qwen4 tests,
-    #    so pytest fails (exit 5) when no family matches and runs sibling tests cleanly when they do.
-    for models, cases in (
-        (["typo"], ["qwen35-4b"]),
-        (["qwen3_5"], ["not-a-case"]),
-        (["qwen4_moe"], ["qwen35-4b"]),
-        (["qwen4_moe,typo"], ["qwen35-4b"]),
-        (["qwen4-35b-a3b-bf16"], ["qwen35-4b"]),
-        (["qwen4_moe,qwen3-vl-30b-a3b-instruct"], ["qwen3-vl-moe-vehicle"]),
-        (["qwen3_vl_moe,qwen4_moe"], ["qwen3-vl-moe-vehicle"]),
-        (["qwen3_vl_moe"], []),
-        (["qwen3-vl-30b-a3b-instruct"], []),
-        ([], ["qwen35-4b"]),
-    ):
-        assert _collect(models=models, cases=cases) == []
+    # 2. Unmatched selections emit the _UNMATCHED sentinel instead of pytest's skipped empty set.
+    unmatched = _collect(models=["typo"], cases=["qwen35-4b"])
+    assert len(unmatched) == 1 and getattr(unmatched[0], "values", None) == (_UNMATCHED,)
 
-    # 3. Default collection with no selector and TRTMC_E2E unset marks the case skipped.
+    # 3. Regression for --e2e-model=typo --e2e-testcase=qwen35-4b: runtime-filtered qwen3_5 item
+    #    does not match models={"typo"} and skipped collection-filtered sibling is ignored -> False (fails!).
+    items_typo = [
+        _item("qwen4_moe", _UNMATCHED),
+        _item("qwen3_5", "qwen35-4b", gen_hook=False),
+        _item("qwen3_vl_moe", "NOTSET", gen_hook=True, skipped=True),
+    ]
+    assert not _has_other_runnable_e2e(items_typo, {"typo"}, {"qwen35-4b"})
+    assert not _has_other_runnable_e2e(items_typo, {"qwen3_5"}, {"not-a-case"})
+    assert not _has_other_runnable_e2e(items_typo, {"qwen4_moe"}, {"qwen35-4b"})
+    assert not _has_other_runnable_e2e(items_typo, {"qwen4_moe", "typo"}, {"qwen35-4b"})
+    assert _has_other_runnable_e2e(items_typo, {"qwen3_5"}, {"qwen35-4b"})
+
+    # 4. Regression for --e2e-model=qwen4_moe,qwen3-vl-30b-a3b-instruct --e2e-testcase=qwen3-vl-moe-vehicle:
+    #    qwen3_vl_moe collected a non-skipped item via its own pytest_generate_tests -> True (skips Qwen4!).
+    items_qwen3vl = [
+        _item("qwen4_moe", _UNMATCHED),
+        _item("qwen3_vl_moe", "qwen3-vl-moe-vehicle", gen_hook=True, skipped=False),
+    ]
+    assert _has_other_runnable_e2e(
+        items_qwen3vl, {"qwen4_moe", "qwen3-vl-30b-a3b-instruct"}, {"qwen3-vl-moe-vehicle"}
+    )
+
+    # 5. Default collection with no selector and TRTMC_E2E unset marks the case skipped.
     default_items = _collect()
     assert len(default_items) == 1
     assert getattr(default_items[0], "values", None) == ("qwen4-35b-a3b-bf16-image",)
