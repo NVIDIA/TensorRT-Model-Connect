@@ -839,9 +839,11 @@ class IMultiVectorRetrieval : public virtual ITask {
     const char* task() const noexcept override { return kTask; }
     virtual MultiVectorEmbeddingResult embed_query(const std::string& query) = 0;
     // Returns the required (height, width), or zeroes when the shape is flexible.
-    virtual std::pair<std::int32_t, std::int32_t> document_image_shape() const noexcept { return {}; }
+    virtual std::pair<std::int32_t, std::int32_t> document_image_shape() const noexcept {
+        return {};
+    }
     virtual MultiVectorEmbeddingResult embed_document(Span<const float> rgb_pixels,
-                                                       std::int32_t height, std::int32_t width) = 0;
+                                                      std::int32_t height, std::int32_t width) = 0;
 };
 
 class IEmbedding : public virtual ITask {

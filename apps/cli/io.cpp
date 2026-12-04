@@ -225,8 +225,8 @@ AudioResult read_wav(const std::string& path) {
 }
 
 LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
-        std::fopen(path.c_str(), "rb"), std::fclose);
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"),
+                                                                  std::fclose);
     if (!file)
         return {};
 
