@@ -68,11 +68,11 @@ def _has_other_runnable_e2e(items, models: set[str], cases: set[str]) -> bool:
         cname = item.callspec.params.get("case_name")
         if not isinstance(cname, str) or cname == _UNMATCHED or cname in CASES:
             continue
-        # Collection-time filtered sibling: a non-skipped collected item already matched both flags.
-        if hasattr(getattr(item, "module", None), "pytest_generate_tests"):
-            return True
+        # Always enforce --e2e-testcase even for siblings whose pytest_generate_tests unions flags.
         if cases and cname not in cases:
             continue
+        if hasattr(getattr(item, "module", None), "pytest_generate_tests"):
+            return True
         parts = Path(str(item.path)).parts
         owners = {cname}
         if "families" in parts:

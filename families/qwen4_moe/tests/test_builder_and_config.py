@@ -197,7 +197,7 @@ def test_pytorch_reference_cpu_forward(tmp_path):
         assert torch.isfinite(logits).all()
 
 
-def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
+def test_e2e_selection_checks_both_filters_without_reading_sibling_files(monkeypatch):
     """Verify collection-time parametrization + unmatched sentinel fail typos and allow sibling runs."""
     from pathlib import Path
 
@@ -206,6 +206,8 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
         _has_other_runnable_e2e,
         pytest_generate_tests,
     )
+
+    monkeypatch.delenv("TRTMC_E2E", raising=False)
 
     class _FakeConfig:
         def __init__(self, models=(), cases=()):
@@ -269,7 +271,9 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
     assert _has_other_runnable_e2e(items_typo, {"qwen3_5"}, {"qwen35-4b"})
 
     # 4. Regression for --e2e-model=qwen4_moe,qwen3-vl-30b-a3b-instruct --e2e-testcase=qwen3-vl-moe-vehicle:
-    #    qwen3_vl_moe collected a non-skipped item via its own pytest_generate_tests -> True (skips Qwen4!).
+    #    qwen3_vl_moe collected a non-skipped item matching cases -> True (skips Qwen4!).
+    #    Regression for --e2e-model=boltz2 --e2e-testcase=not-a-case: even when a sibling has
+    #    pytest_generate_tests, its collected case does not match cases -> False (fails!).
     items_qwen3vl = [
         _item("qwen4_moe", _UNMATCHED),
         _item("qwen3_vl_moe", "qwen3-vl-moe-vehicle", gen_hook=True, skipped=False),
@@ -277,8 +281,15 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
     assert _has_other_runnable_e2e(
         items_qwen3vl, {"qwen4_moe", "qwen3-vl-30b-a3b-instruct"}, {"qwen3-vl-moe-vehicle"}
     )
+    items_boltz2 = [
+        _item("qwen4_moe", _UNMATCHED),
+        _item("boltz2", "boltz2-protein-ligand", gen_hook=True, skipped=False),
+    ]
+    assert not _has_other_runnable_e2e(items_boltz2, {"boltz2"}, {"not-a-case"})
 
-    # 5. Default collection with no selector and TRTMC_E2E unset marks the case skipped.
+    # 5. Default collection with TRTMC_E2E unset marks the case skipped; with TRTMC_E2E=1 it runs.
     default_items = _collect()
     assert len(default_items) == 1
     assert getattr(default_items[0], "values", None) == ("qwen4-35b-a3b-bf16-image",)
+    monkeypatch.setenv("TRTMC_E2E", "1")
+    assert _collect() == ["qwen4-35b-a3b-bf16-image"]
