@@ -28,7 +28,8 @@ class ImageTrace {
                                             std::vector<float>&) = 0;
 };
 
-class Pipeline final : public IVisionLanguageGeneration, public ImageTrace {
+class Pipeline final : public IVisionLanguageGeneration, public IVisionLanguageGenerationDefaults,
+                       public ImageTrace {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
              std::unique_ptr<ITokenizer> text, std::unique_ptr<ITokenizer> instruction, Config config);

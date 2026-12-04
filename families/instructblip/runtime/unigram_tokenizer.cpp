@@ -349,26 +349,25 @@ class UnigramTokenizer final : public ITokenizer {
             }
         };
         std::size_t start = 0;
-        while (start < text.size()) {
-            auto next = std::string::npos;
+        for (std::size_t offset = 0; offset < text.size();) {
             std::size_t length = 0;
             std::int32_t special = -1;
             for (const auto& [token, id] : mAddedTokens) {
-                const auto position = text.find(token, start);
-                if (position < next || (position == next && token.size() > length)) {
-                    next = position;
+                if (token.size() > length && text.compare(offset, token.size(), token) == 0) {
                     length = token.size();
                     special = id;
                 }
             }
-            if (next == std::string::npos) {
-                fragment(text.substr(start));
-                break;
+            if (special < 0) {
+                ++offset;
+                continue;
             }
-            fragment(text.substr(start, next - start));
+            fragment(text.substr(start, offset - start));
             ids.push_back(special);
-            start = next + length;
+            offset += length;
+            start = offset;
         }
+        fragment(text.substr(start));
 
         if (mAddSpecialTokens)
             ids = make_special_frame(ids);
@@ -553,9 +552,13 @@ class UnigramTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            int32_t tok_id = tok.value("id", -1);
+            constexpr std::int64_t kMaximumVocabulary = 32128;
+            const auto serialized_id = tok.at("id").get<std::int64_t>();
+            if (serialized_id < 0 || serialized_id >= kMaximumVocabulary)
+                throw std::invalid_argument("instructblip added token exceeds the T5 vocabulary");
+            const auto tok_id = static_cast<std::int32_t>(serialized_id);
             std::string content = tok.value("content", "");
-            if (tok_id >= 0 && !content.empty()) {
+            if (!content.empty()) {
                 if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
                     mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
                     mScores.resize(static_cast<size_t>(tok_id) + 1, 0.0f);

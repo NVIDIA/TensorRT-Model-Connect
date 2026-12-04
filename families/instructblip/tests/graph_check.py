@@ -41,8 +41,9 @@ def _check_graph():
     weights = {name: value.numpy() for name,value in model.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engines = {}
+    cache_capacity = 32
     for mode in ('encoder','decoder'):
-        plan = owned.compile_engine(config.to_dict(),weights,16,8,12,mode,debug=True)
+        plan = owned.compile_engine(config.to_dict(),weights,16,8,cache_capacity,mode,debug=True)
         engine = runtime.deserialize_cuda_engine(plan)
         assert engine is not None
         engines[mode] = (engine,engine.create_execution_context())
@@ -86,8 +87,9 @@ def _check_graph():
                 expected=getattr(cross,name)(hidden)[0]
                 torch.testing.assert_close(actual[f'cross_{name}_{layer}'],expected,atol=5e-5,rtol=5e-5)
                 state[f'cross_{name}_{layer}']=actual[f'cross_{name}_{layer}']
-                state[f'past_{name}_{layer}']=torch.zeros(12,32,device='cuda')
-        prefix=[0,3,7,13,17,9,2,5]
+                state[f'past_{name}_{layer}']=torch.zeros(cache_capacity,32,device='cuda')
+        # Include distances greater than 15 to exercise logarithmic T5 bias buckets.
+        prefix = [0, *rng.integers(0, 71, 23).tolist()]
         for position,token in enumerate(prefix):
             current=run('decoder',{**state,'input_ids':torch.tensor([token],device='cuda',dtype=torch.int32),
                 'position':torch.tensor([position],device='cuda',dtype=torch.int32),'source_mask':smask})
