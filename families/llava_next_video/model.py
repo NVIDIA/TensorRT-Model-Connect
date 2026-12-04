@@ -78,9 +78,11 @@ def text(g, c, capacity=512, frames=2, debug=False):
     last = g.n.add_input("last_index", trt.int32, (1,))
     features = g.n.add_input("video_features", trt.float32, (count, h))
     x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
-    video = g.n.add_gather(features, indices, 0).get_output(0)
+    zero = g.constant([[0]], np.int32)
+    gather_indices = g.n.add_elementwise(indices, zero, trt.ElementWiseOperation.MAX).get_output(0)
+    video = g.n.add_gather(features, gather_indices, 0).get_output(0)
     mask = g.n.add_elementwise(
-        ids, g.constant([[c["video_token_index"]]], np.int32), trt.ElementWiseOperation.EQUAL
+        indices, g.constant([[-1]], np.int32), trt.ElementWiseOperation.GREATER
     ).get_output(0)
     x = g.n.add_select(g.reshape(mask, (1, capacity, 1)), video, x).get_output(0)
     rope = t.get("rope_parameters") or dict(
@@ -237,6 +239,7 @@ def build(request, writer):
         or c["vision_config"]["hidden_act"] != "quick_gelu"
         or c["projector_hidden_act"] != "gelu"
         or c["text_config"]["hidden_act"] != "silu"
+        or c["text_config"].get("eos_token_id") != 2
     ):
         raise ValueError("llava_next_video unsupported visual or text topology")
     tokenizer = AutoTokenizer.from_pretrained(
@@ -276,7 +279,7 @@ def build(request, writer):
     writer.add_json(
         "runtime.json",
         dict(
-            schema_version=1,
+            schema_version=2,
             capacity=512,
             num_frames=2,
             image_size=336,

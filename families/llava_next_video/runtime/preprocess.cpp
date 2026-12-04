@@ -5,6 +5,7 @@
 #include "families/llava_next_video/runtime/preprocess.h"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 namespace trtmc::llava_next_video {
 std::vector<float> preprocess(Span<const VideoFrameView> frames, const std::vector<float>& mean,
@@ -35,7 +36,12 @@ std::vector<float> preprocess(Span<const VideoFrameView> frames, const std::vect
                 }
                 if (!std::isfinite(deviation[c]) || deviation[c] <= 0 || !std::isfinite(mean[c]))
                     throw std::invalid_argument("llava_next_video invalid normalization");
-                result[(f * 3 + c) * plane + i] = (raw - mean[c] * 255.F) / (deviation[c] * 255.F);
+                const double normalized =
+                    (static_cast<double>(raw) / 255.0 - mean[c]) / deviation[c];
+                if (std::abs(normalized) > std::numeric_limits<float>::max())
+                    throw std::invalid_argument(
+                        "llava_next_video normalization exceeds FP32 range");
+                result[(f * 3 + c) * plane + i] = static_cast<float>(normalized);
             }
     }
     return result;

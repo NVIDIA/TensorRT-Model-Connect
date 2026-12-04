@@ -4,8 +4,11 @@
  */
 #include "families/llava_next_video/runtime/tokenizer.h"
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <stdexcept>
+#include <string_view>
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
@@ -29,52 +32,91 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
         text += "<video>";
     text += "\n" + prompt + " ASSISTANT:";
     bool initial = true;
-    auto ordinary = [&](std::string chunk) {
-        std::size_t offset = 0;
-        while ((offset = chunk.find(' ', offset)) != std::string::npos) {
-            chunk.replace(offset, 1, "▁");
-            offset += 3;
+    auto ordinary = [&](std::string_view source) {
+        std::string chunk;
+        chunk.reserve(source.size());
+        if (initial && !source.empty())
+            chunk += "▁";
+        for (const char c : source) {
+            if (c == ' ')
+                chunk += "▁";
+            else
+                chunk.push_back(c);
         }
-        if (initial && !chunk.empty())
-            chunk = "▁" + chunk;
         initial = false;
         std::vector<int> values;
         if (!processor_->Encode(chunk, &values).ok())
             throw std::invalid_argument("llava_next_video tokenization failed");
         ids.insert(ids.end(), values.begin(), values.end());
     };
-    std::size_t offset = 0;
-    while (offset < text.size()) {
-        const std::pair<std::string, int>* selected = nullptr;
-        std::size_t first = std::string::npos;
-        for (const auto& special : specials) {
-            const auto found = text.find(special.first, offset);
-            if (found < first) {
-                first = found;
-                selected = &special;
-            }
+    const std::string_view input{text};
+    std::size_t first = 0;
+    for (std::size_t offset = 0; offset < input.size();) {
+        if (input[offset] != '<') {
+            ++offset;
+            continue;
         }
-        if (!selected) {
-            ordinary(text.substr(offset));
-            break;
+        const auto suffix = input.substr(offset);
+        const auto selected =
+            std::find_if(specials.begin(), specials.end(),
+                         [&](const auto& special) { return suffix.compare(0, special.first.size(), special.first) == 0; });
+        if (selected == specials.end()) {
+            ++offset;
+            continue;
         }
-        ordinary(text.substr(offset, first - offset));
+        ordinary(input.substr(first, offset - first));
         ids.push_back(selected->second);
-        offset = first + selected->first.size();
+        offset += selected->first.size();
+        first = offset;
     }
+    if (first < input.size())
+        ordinary(input.substr(first));
     return ids;
 }
 std::string Tokenizer::decode(const std::vector<std::int32_t>& ids) const {
-    std::vector<int> ordinary;
+    std::string text;
+    std::string bytes;
+    auto flush_bytes = [&]() {
+        const auto length = static_cast<std::int32_t>(bytes.size());
+        std::int32_t offset = 0;
+        while (offset < length) {
+            UChar32 cp;
+            U8_NEXT(bytes.data(), offset, length, cp);
+            if (cp < 0) {
+                for (std::size_t i = 0; i < bytes.size(); ++i)
+                    text += "\xef\xbf\xbd";
+                bytes.clear();
+                return;
+            }
+        }
+        text += bytes;
+        bytes.clear();
+    };
+    constexpr std::string_view metaspace = "▁";
     for (const auto id : ids) {
         if (id < 0 || id >= 32064)
             throw std::invalid_argument("llava_next_video token outside vocabulary");
-        if (id > 2 && id < 32000)
-            ordinary.push_back(id);
+        if (id <= 2 || id >= 32000)
+            continue;
+        std::string_view piece = processor_->IdToPiece(id);
+        if (processor_->IsByte(id) && piece.size() == 6) {
+            unsigned int byte = 0;
+            const auto parsed = std::from_chars(piece.data() + 3, piece.data() + 5, byte, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != piece.data() + 5)
+                throw std::runtime_error("llava_next_video invalid SentencePiece byte token");
+            bytes.push_back(static_cast<char>(byte));
+            continue;
+        }
+        flush_bytes();
+        for (std::size_t position = piece.find(metaspace); position != std::string_view::npos;
+             position = piece.find(metaspace)) {
+            text += piece.substr(0, position);
+            text.push_back(' ');
+            piece.remove_prefix(position + metaspace.size());
+        }
+        text += piece;
     }
-    std::string text;
-    if (!processor_->Decode(ordinary, &text).ok())
-        throw std::runtime_error("llava_next_video decoding failed");
+    flush_bytes();
     if (!text.empty() && text.front() == ' ')
         text.erase(0, 1);
     return text;

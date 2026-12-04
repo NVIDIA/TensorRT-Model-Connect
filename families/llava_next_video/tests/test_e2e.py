@@ -92,6 +92,7 @@ def check_inputs(root, native_build, tmp_path, processor, videos):
         "▁ hello",
     ]
     decoded = [processor.tokenizer.encode(text, add_special_tokens=False) for text in prompts]
+    decoded.extend(([229, 68], [232, 146, 174]))
     model = tmp_path / "tokenizer.model"
     model.write_bytes(tokenizer_model(root))
     inputs = tmp_path / "tokenizer-inputs.json"
@@ -109,9 +110,9 @@ def check_inputs(root, native_build, tmp_path, processor, videos):
             text=chat_text(processor, prompt), videos=videos[0], return_tensors="np"
         )["input_ids"][0].tolist()
         assert actual["ids"][i] == expected, prompt
-        assert actual["decoded"][i] == processor.tokenizer.decode(
-            decoded[i], skip_special_tokens=True
-        ), prompt
+    assert actual["decoded"] == [
+        processor.tokenizer.decode(ids, skip_special_tokens=True) for ids in decoded
+    ]
     for i, video in enumerate(videos[:3]):
         expected = processor.video_processor(videos=video, return_tensors="np")[
             "pixel_values_videos"

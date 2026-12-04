@@ -19,11 +19,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     };
     const auto bytes = section("runtime.json");
     const auto j = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (j.at("schema_version") != 1 || j.at("capacity") != 512 || j.at("num_frames") != 2 ||
+    const auto schema = j.at("schema_version").get<int>();
+    if ((schema != 1 && schema != 2) || j.at("capacity") != 512 || j.at("num_frames") != 2 ||
         j.at("image_size") != 336 || j.at("video_tokens") != 288 ||
         j.at("video_token_id") != 32000 || j.at("eos_token_id") != 2)
         throw std::invalid_argument("llava_next_video unsupported runtime schema");
     trtmc::llava_next_video::Config c;
+    c.indexed_video_positions = schema == 2;
     c.hidden_size = j.at("hidden_size");
     c.vocab_size = j.at("vocab_size");
     c.mean = j.at("mean").get<std::vector<float>>();
