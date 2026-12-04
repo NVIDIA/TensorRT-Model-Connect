@@ -1297,8 +1297,14 @@ class BpeTokenizer final : public ITokenizer {
 
         if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
             return;
-        auto& pt = j["pre_tokenizer"];
-        std::string pt_type = pt.value("type", "");
+        const auto* pre_tokenizer = &j["pre_tokenizer"];
+        if (pre_tokenizer->value("type", "") == "Sequence") {
+            const auto& steps = pre_tokenizer->at("pretokenizers");
+            if (steps.size() == 1 && steps.front().value("type", "") == "ByteLevel")
+                pre_tokenizer = &steps.front();
+        }
+        const auto& pt = *pre_tokenizer;
+        const auto pt_type = pt.value("type", "");
         mExplicitByteLevel = check_bytelevel(pt, false);
 
         if (pt_type == "ByteLevel") {

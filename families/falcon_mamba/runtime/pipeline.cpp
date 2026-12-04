@@ -69,6 +69,9 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
     const std::lock_guard<std::mutex> lock(generation_mutex_);
+    if (!decoder_->ok())
+        throw std::runtime_error(
+            "falcon_mamba decoder is unusable; reload the task before retrying");
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
