@@ -150,11 +150,6 @@ class PrecompiledNormalizer {
     std::string mReplacements;
 };
 
-std::string lowercase_ascii(std::string text) {
-    std::transform(text.begin(), text.end(), text.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return text;
-}
 
 // ─── Metaspace Pre-tokenizer ───
 // Replaces spaces with ▁ (U+2581) and optionally adds prefix space.
@@ -354,8 +349,6 @@ class UnigramTokenizer final : public ITokenizer {
         };
         auto encode_normalized = [&](const std::string& span) {
             auto normalized = mPrecompiled ? mPrecompiled->normalize(span) : span;
-            if (mLowercase)
-                normalized = lowercase_ascii(std::move(normalized));
             encode_with_added_tokens(normalized, true, ids, encode_plain);
         };
         encode_with_added_tokens(text, false, ids, encode_normalized);
@@ -526,56 +519,24 @@ class UnigramTokenizer final : public ITokenizer {
         }
     }
 
-    void apply_normalizer_config(const nlohmann::json& norm) {
-        const std::string ntype = norm.value("type", "");
-        if (ntype == "Precompiled") {
-            if (!norm.contains("precompiled_charsmap") ||
-                !norm.at("precompiled_charsmap").is_string())
-                throw std::runtime_error("Precompiled normalizer requires precompiled_charsmap");
-            mPrecompiled = std::make_unique<PrecompiledNormalizer>(norm.at("precompiled_charsmap"));
-            return;
-        }
-        if (ntype == "Lowercase") {
-            mLowercase = true;
-            return;
-        }
-        if (ntype == "Prepend") {
-            // Marian-style: prepend a string (e.g., "▁") to input
-            mAddPrefixSpace = true;
-        }
-    }
-
     void parse_normalizer(const nlohmann::json& j) {
-        if (!j.contains("normalizer") || j["normalizer"].is_null())
-            return;
-        const auto& norm = j["normalizer"];
-        if (norm.value("type", "") == "Sequence" && norm.contains("normalizers")) {
-            for (const auto& sub : norm["normalizers"])
-                apply_normalizer_config(sub);
-            return;
-        }
-        apply_normalizer_config(norm);
+        const auto& norm = j.at("normalizer");
+        const auto& steps = norm.at("normalizers");
+        const auto replacement = nlohmann::json{
+            {"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", " "}};
+        if (norm.at("type") != "Sequence" || steps.size() != 2 ||
+            steps.at(0).at("type") != "Precompiled" || steps.at(1) != replacement)
+            throw std::invalid_argument("xlm_roberta_xl requires its upstream normalizer");
+        mPrecompiled = std::make_unique<PrecompiledNormalizer>(
+            steps.at(0).at("precompiled_charsmap").get<std::string>());
     }
 
     void parse_pre_tokenizer(const nlohmann::json& j) {
-        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
-            return;
-        auto& pt = j["pre_tokenizer"];
-        std::string ptype = pt.value("type", "");
-
-        if (ptype == "Metaspace") {
-            mAddPrefixSpace = pt.value("add_prefix_space", true);
-        } else if (ptype == "Sequence") {
-            // Look for Metaspace inside the sequence
-            if (pt.contains("pretokenizers")) {
-                for (auto& sub : pt["pretokenizers"]) {
-                    if (sub.value("type", "") == "Metaspace") {
-                        mAddPrefixSpace = sub.value("add_prefix_space", true);
-                        break;
-                    }
-                }
-            }
-        }
+        const auto& pre = j.at("pre_tokenizer");
+        if (pre.at("type") != "Metaspace" || pre.at("replacement") != kMetaspaceChar ||
+            !pre.value("add_prefix_space", true) || pre.value("prepend_scheme", "always") != "always" ||
+            !pre.value("split", true))
+            throw std::invalid_argument("xlm_roberta_xl requires its upstream Metaspace profile");
     }
 
     void parse_added_tokens(const nlohmann::json& j) {
@@ -597,8 +558,6 @@ class UnigramTokenizer final : public ITokenizer {
                 const bool normalized = tok.value("normalized", true);
                 auto pattern =
                     normalized && mPrecompiled ? mPrecompiled->normalize(content) : content;
-                if (normalized && mLowercase)
-                    pattern = lowercase_ascii(std::move(pattern));
                 if (pattern.empty())
                     throw std::runtime_error("xlm_roberta_xl added token normalizes to empty text");
                 mAddedTokens.push_back({std::move(pattern), tok_id, normalized,
@@ -691,8 +650,6 @@ class UnigramTokenizer final : public ITokenizer {
     float mUnkScore = -100.0f;
     bool mAddSpecialTokens = true;
     std::unique_ptr<PrecompiledNormalizer> mPrecompiled;
-    bool mLowercase = false;
-    bool mAddPrefixSpace = true;
 
     int32_t mBosId = -1;
     int32_t mEosId = -1;

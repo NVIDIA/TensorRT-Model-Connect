@@ -30,6 +30,9 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokeniz
 }
 
 EmbeddingResult Pipeline::encode(const std::string& text) {
+    constexpr std::size_t kMaximumTextBytes = 16384;
+    if (text.size() > kMaximumTextBytes)
+        throw internal::ConfigError("xlm_roberta_xl text exceeds the tokenizer byte budget");
     auto ids = tokenizer_->encode(text);
     const auto length = config_.max_sequence_length;
     if (ids.empty() || ids.size() > static_cast<std::size_t>(length))

@@ -163,13 +163,28 @@ def build(request, writer):
         raise ValueError("xlm_roberta_xl sequence capacity must fit BOS and EOS")
     if capacity > config["max_position_embeddings"] - config["pad_token_id"] - 1:
         raise ValueError("xlm_roberta_xl sequence capacity exceeds checkpoint positions")
+    tokenizer = json.loads((root / "tokenizer.json").read_text())
+    model = tokenizer.get("model", {})
+    if model.get("type", "Unigram") != "Unigram" or not isinstance(model.get("vocab"), list):
+        raise ValueError("xlm_roberta_xl requires its upstream Unigram tokenizer")
+    model["type"] = "Unigram"
+    pre = tokenizer.get("pre_tokenizer") or {}
+    norm = tokenizer.get("normalizer") or {}
+    steps = norm.get("normalizers", [])
+    if (
+        pre.get("type") != "Metaspace" or pre.get("replacement") != "▁"
+        or pre.get("add_prefix_space", True) is not True
+        or pre.get("prepend_scheme", "always") != "always"
+        or pre.get("split", True) is not True
+        or norm.get("type") != "Sequence" or len(steps) != 2
+        or steps[0].get("type") != "Precompiled"
+        or not isinstance(steps[0].get("precompiled_charsmap"), str)
+        or steps[1] != {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}
+    ):
+        raise ValueError("xlm_roberta_xl requires its upstream normalizer and Metaspace profile")
     weights = load_weights(root, config)
     writer.set_header(family="xlm_roberta_xl", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose))
-    tokenizer = json.loads((root / "tokenizer.json").read_text())
-    if not isinstance(tokenizer.get("model", {}).get("vocab"), list):
-        raise ValueError("xlm_roberta_xl requires its upstream Unigram tokenizer")
-    tokenizer["model"]["type"] = "Unigram"
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "hidden_size": config["hidden_size"], "max_sequence_length": capacity, "pad_token_id": config["pad_token_id"]})
