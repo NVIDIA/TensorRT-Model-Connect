@@ -582,6 +582,13 @@ class ISpeechToolSession {
                                       const std::string& output) = 0;
 };
 
+// Optional model-specific budget for the omitted-config C++ call.
+class ITextGenerationDefaults {
+  public:
+    virtual ~ITextGenerationDefaults() = default;
+    virtual std::int32_t default_max_new_tokens() const = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
@@ -589,7 +596,8 @@ class ITextGeneration : public virtual ITask {
     virtual std::int32_t default_max_new_tokens() const = 0;
     TextResult generate(const std::string& prompt) {
         TextGenerationConfig config;
-        config.max_new_tokens = default_max_new_tokens();
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            config.max_new_tokens = defaults->default_max_new_tokens();
         return generate(prompt, config);
     }
     virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
