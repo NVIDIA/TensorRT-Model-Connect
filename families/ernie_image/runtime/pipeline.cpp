@@ -43,7 +43,14 @@ ImageResult Pipeline::generate_image(const std::string& prompt, const ImageGener
         (config.width != 0 && config.width != 64) || steps <= 0 || steps > 1000 ||
         !std::isfinite(guidance) || guidance < 0 || config.cfg_scale != -1 || config.sde_gamma != -1)
         throw std::invalid_argument("ernie_image requires one 64x64 image, 1..1000 steps and finite guidance");
-    auto ids = tokenizer_.encode(prompt), negative = tokenizer_.encode(config.negative_prompt);
+    constexpr std::size_t kMaximumPromptBytes = 8 * 1024;
+    if (prompt.size() > kMaximumPromptBytes ||
+        (guidance > 1 && config.negative_prompt.size() > kMaximumPromptBytes))
+        throw std::invalid_argument("ernie_image prompt exceeds 8 KiB");
+    auto ids = tokenizer_.encode(prompt);
+    std::vector<std::int32_t> negative;
+    if (guidance > 1)
+        negative = tokenizer_.encode(config.negative_prompt);
     if (ids.size() > 128 || negative.size() > 128)
         throw std::invalid_argument("ernie_image prompt exceeds 128 tokens");
     auto sample = config.initial_latents;

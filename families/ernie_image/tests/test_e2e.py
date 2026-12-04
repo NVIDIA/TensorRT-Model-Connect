@@ -85,9 +85,9 @@ def check_native_inputs(root, native_build, tmp_path, tokenizer):
         timeout=60,
     )
     actual = json.loads(result.stdout)
-    for text, ids in zip(prompts, actual["ids"]):
+    for text, ids in zip(prompts, actual["ids"], strict=True):
         assert ids == (tokenizer.encode(text, add_special_tokens=True) or [tokenizer.bos_token_id])
-    for seed, values in zip(seeds, actual["noise"]):
+    for seed, values in zip(seeds, actual["noise"], strict=True):
         expected = torch.randn(256, generator=torch.Generator().manual_seed(seed)).numpy()
         np.testing.assert_allclose(values, expected, atol=2e-6, rtol=2e-6)
 

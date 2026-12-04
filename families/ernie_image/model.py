@@ -350,6 +350,7 @@ def validate_configs(text, dit, vae, scheduler):
             {
                 "_class_name": "AutoencoderKLFlux2",
                 "latent_channels": 4,
+                "out_channels": 3,
                 "sample_size": 64,
                 "patch_size": [2, 2],
                 "use_post_quant_conv": True,
