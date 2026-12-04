@@ -102,11 +102,15 @@ a small scene (one tile and three padding tiles), a tall scene (2x1) and a large
 square scene (2x2); one request is a two-turn conversation.
 
 - Teacher-forced near tie: the FP32 reference, forced through the native
-  tokens on its own generation path, must rank every native token within 0.25
-  logit of its top logit (`tests/thresholds/`). This is about twice the largest
-  departure of the released model run in BF16 by transformers from its own
-  FP32 argmax: 0.112 logit over 36 image/prompt pairs (12 repository test
-  images, 3 prompts, 824 generated tokens, 12 of them below the FP32 argmax).
+  tokens on its own generation path, must rank every native token within 0.1
+  logit of its top logit (`tests/thresholds/`). This is about twice the
+  largest gap measured on GB300 with TensorRT 11.4 over 42 requests (the six
+  E2E requests and 36 image/prompt pairs: 12 repository test images, 3
+  prompts): 0.048 logit, with 3 generated tokens below the FP32 argmax. That
+  worst gap stayed at 0.047 to 0.048 when the vision tower's residual stream
+  and projections were also run in FP32, so it comes from FP32 near ties that
+  BF16 matrix products can flip. The previous BF16 language-model head reached
+  0.170 and would fail this bound.
 - The native text must equal the reference processor's decoding of the native
   tokens, and each answer must contain the expected word (white, car, circle,
   blue, 4, outdoors).
