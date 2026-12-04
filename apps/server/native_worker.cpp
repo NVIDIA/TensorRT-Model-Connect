@@ -387,11 +387,15 @@ Json timed_transcription(Invoke&& invoke, Text&& extract_text) {
 }
 
 template <class Invoke>
-int run_transcription_protocol(Invoke&& invoke, std::istream& input, std::ostream& output) {
+int run_transcription_protocol(std::optional<std::int64_t> default_tokens, Invoke&& invoke,
+                               std::istream& input, std::ostream& output) {
+    Json ready{{"event", "ready"},
+               {"protocol_version", 1},
+               {"capabilities", Json::array({"audio_transcription"})}};
+    if (default_tokens && *default_tokens > 0)
+        ready["default_max_output_tokens"] = *default_tokens;
     return run_protocol(
-        {{"event", "ready"},
-         {"protocol_version", 1},
-         {"capabilities", Json::array({"audio_transcription"})}},
+        ready,
         {{"transcribe",
           [&](const Json& request) {
               cli::io::LoadedAudio audio;
@@ -831,6 +835,7 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
         if (!transcription)
             throw std::invalid_argument("bundle does not implement transcription");
         return run_transcription_protocol(
+            transcription->default_max_output_tokens(),
             [&](const cli::io::LoadedAudio& audio, const Json& request) {
                 const auto value = request.value("config", Json::object());
                 if (!value.is_object())
@@ -998,7 +1003,17 @@ int run_model_worker(const Model& model, std::istream& input, std::ostream& outp
     if (model.supports<SpeechTranscription>()) {
         const auto task = model.task<SpeechTranscription>();
         const auto fields = task.config_fields();
+        const auto default_tokens = [&]() -> std::optional<std::int64_t> {
+            for (const auto& name : {"max_output_tokens", "max_new_tokens"}) {
+                for (const auto& field : fields) {
+                    if (field.name == name && field.default_value && field.kind == ConfigKind::I64)
+                        return field.default_value->get<std::int64_t>();
+                }
+            }
+            return std::nullopt;
+        }();
         return run_transcription_protocol(
+            default_tokens,
             [&](const cli::io::LoadedAudio& audio, const Json& request) {
                 auto mapped = request;
                 auto supplied = mapped.find("config");
