@@ -435,7 +435,7 @@ def test_profiles_whose_only_native_reference_is_vllm_are_excluded():
 
     profiles = {profile.name: profile for profile in catalog(REPOSITORY)}
     assert "vLLM" in profiles["nemotron-omni-nvfp4-text-image"].excluded
-    assert "nemotron-omni-nvfp4-native" not in profiles  # the catalog does not mark it ready
+    assert profiles["nemotron-omni-nvfp4-native"].excluded is not None
 
 
 def test_every_task_entry_serves_a_catalog_task():
