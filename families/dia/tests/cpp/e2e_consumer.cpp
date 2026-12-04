@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(file);
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IAudioGeneration*>(model.get());
-        auto* family = dynamic_cast<trtmc::dia::Pipeline*>(model.get());
+        auto* family = dynamic_cast<trtmc::dia::CodeGenerator*>(model.get());
         if (!task || !family)
             throw std::runtime_error("dia missing audio-generation Task");
         auto results = nlohmann::json::array();
