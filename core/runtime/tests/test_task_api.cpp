@@ -50,7 +50,8 @@ static_assert(!std::is_same_v<trtmc::AudioGenerationConfig, trtmc::SpeechToSpeec
 
 namespace {
 
-class TextAndEmbedding final : public trtmc::ITextGeneration, public trtmc::ITextGenerationDefaults,
+class TextAndEmbedding final : public trtmc::ITextGeneration,
+                               public trtmc::ITextGenerationDefaults,
                                public trtmc::IEmbedding {
   public:
     const char* task() const noexcept override { return trtmc::ITextGeneration::kTask; }

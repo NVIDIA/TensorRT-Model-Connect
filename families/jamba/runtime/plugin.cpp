@@ -30,9 +30,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.bos_token_id = json.at("bos_token_id");
     config.eos_token_id = json.at("eos_token_id");
     for (const auto& state : json.at("states"))
-        config.states.push_back({state.at("input"), state.at("output"), state.at("shape").get<std::vector<std::int64_t>>()});
+        config.states.push_back({state.at("input"), state.at("output"),
+                                 state.at("shape").get<std::vector<std::int64_t>>()});
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
     return new jamba::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-        jamba::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+                               jamba::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
+                               config);
 }
