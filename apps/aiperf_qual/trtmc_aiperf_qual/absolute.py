@@ -243,7 +243,9 @@ def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_
     kept = []
     for sample in samples:
         request = dict(sample["request"])
-        budget = length - len(tokenizer(str(request.get("prompt", "")), add_special_tokens=True)["input_ids"]) - 8
+        budget = length - len(tokenizer(
+            str(request.get("prompt") or request.get("source_text") or ""),
+            add_special_tokens=True)["input_ids"]) - 8
         if budget < min_new:
             continue
         request["max_new_tokens"] = min(int(request.get("max_new_tokens", budget)), budget)
