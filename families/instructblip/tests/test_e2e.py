@@ -100,7 +100,8 @@ def _check_tokenizers(root, consumer, tmp_path):
 
     texts = ["What color is the large object?", "NASA'S isn't ordinary.",
              "Café cafe\u0301 中文かな 한국어", " A\tB\n\nC / 42! 😀", "<extra_id_0> answer", "K", "K", ""]
-    texts.extend(["\u08e2", "<extra_id_0>" * 4 + " answer"])
+    texts.extend(["\u08e2", "\u0378", "\ue000", "a\u200db", "a\U0002b825b",
+                  "<extra_id_0>" * 4 + " answer"])
     tokenizer, qformer = tokenizer_bytes(root)
     text_path, word_path, requests = (tmp_path / name for name in ("text-tokenizer.json", "qformer-tokenizer.json", "tokenizer-texts.json"))
     text_path.write_bytes(tokenizer)

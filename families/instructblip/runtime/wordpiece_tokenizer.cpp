@@ -88,12 +88,23 @@ inline bool in_ranges(char32_t cp, const UnicodeRange* ranges, size_t count) {
     return false;
 }
 
+// The checkpoint uses the fast Q-Former tokenizer. Its pinned Tokenizers
+// BertNormalizer uses the format and private-use ranges below. Newer ICU
+// assignments would remove characters the reference keeps, such as U+08E2.
+constexpr UnicodeRange kOtherControlRanges[] = {
+    {0x00AD, 0x00AD},   {0x0600, 0x0605},   {0x061C, 0x061C},   {0x06DD, 0x06DD},
+    {0x070F, 0x070F},   {0x180E, 0x180E},   {0x200B, 0x200F},   {0x202A, 0x202E},
+    {0x2060, 0x2064},   {0x2066, 0x206F},   {0xE000, 0xF8FF},   {0xFEFF, 0xFEFF},
+    {0xFFF9, 0xFFFB},   {0x110BD, 0x110BD}, {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A},
+    {0xE0001, 0xE0001}, {0xE0020, 0xE007F}, {0xF0000, 0xFFFFD}, {0x100000, 0x10FFFD},
+};
+
 inline bool is_control_char(char32_t cp) {
     if (cp == '\t' || cp == '\n' || cp == '\r')
         return false;
-    const auto category = u_charType(static_cast<UChar32>(cp));
-    return category == U_CONTROL_CHAR || category == U_FORMAT_CHAR ||
-           category == U_PRIVATE_USE_CHAR || category == U_SURROGATE || category == U_UNASSIGNED;
+    return (cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F) ||
+           in_ranges(cp, kOtherControlRanges,
+                     sizeof(kOtherControlRanges) / sizeof(kOtherControlRanges[0]));
 }
 
 constexpr UnicodeRange kWhitespaceRanges[] = {
@@ -164,7 +175,7 @@ inline bool is_punctuation(char32_t cp) {
 
 constexpr UnicodeRange kCjkRanges[] = {
     {0x4E00, 0x9FFF},   {0x3400, 0x4DBF},   {0x20000, 0x2A6DF}, {0x2A700, 0x2B73F},
-    {0x2B740, 0x2B81F}, {0x2B820, 0x2CEAF}, {0xF900, 0xFAFF},   {0x2F800, 0x2FA1F},
+    {0x2B740, 0x2B81F}, {0x2B920, 0x2CEAF}, {0xF900, 0xFAFF},   {0x2F800, 0x2FA1F},
 };
 
 inline bool is_cjk_char(char32_t cp) {
@@ -423,8 +434,8 @@ std::string bert_lowercase(const std::string& text) {
 }
 
 std::string bert_strip_accents(const std::string& text) {
-    // The upstream Python BERT tokenizer applies full Unicode NFD, including
-    // Hangul syllables, before discarding nonspacing marks.
+    // The checkpoint's BertNormalizer applies full Unicode NFD before
+    // discarding nonspacing marks.
     UErrorCode status = U_ZERO_ERROR;
     const auto* normalizer = icu::Normalizer2::getNFDInstance(status);
     icu::UnicodeString normalized;
@@ -448,22 +459,11 @@ std::string bert_normalize(const std::string& text, const BertNormalizerConfig& 
         result = bert_clean_text(result);
     if (cfg.handle_chinese_chars)
         result = bert_handle_chinese(result);
-    UErrorCode status = U_ZERO_ERROR;
-    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
-    icu::UnicodeString normalized;
-    if (!nfc || U_FAILURE(status))
-        throw std::runtime_error("instructblip could not initialize NFC normalization");
-    nfc->normalize(icu::UnicodeString::fromUTF8(result), normalized, status);
-    if (U_FAILURE(status))
-        throw std::runtime_error("instructblip could not normalize instruction text");
-    result.clear();
-    normalized.toUTF8String(result);
+    const bool strip_accents = cfg.strip_accents_set ? cfg.strip_accents_flag : cfg.lowercase;
+    if (strip_accents)
+        result = bert_strip_accents(result);
     if (cfg.lowercase)
         result = bert_lowercase(result);
-    // strip_accents: if explicitly set, use that; otherwise strip when lowercase is true
-    bool do_strip = cfg.strip_accents_set ? cfg.strip_accents_flag : cfg.lowercase;
-    if (do_strip)
-        result = bert_strip_accents(result);
     return result;
 }
 
