@@ -8,6 +8,7 @@
 #include "trtmc/task.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -31,7 +32,9 @@ struct LoadedAudio {
 AudioResult read_wav(const std::string& path);
 // Preserve AudioResult's interleaved channels in a float32 WAV file.
 void write_wav(const AudioResult& audio, const std::string& path);
-LoadedAudio read_wav_interleaved(const std::string& path);
+LoadedAudio
+read_wav_interleaved(const std::string& path,
+                     std::uint64_t max_riff_bytes = std::numeric_limits<std::uint64_t>::max());
 void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
                            std::int32_t channels, const std::string& path);
 

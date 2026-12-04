@@ -53,6 +53,8 @@ enum class CommandKind {
     kForecast,
     kControl,
     kGenerateWorld,
+    kEncodeAudio,
+    kDecodeAudio,
     kEncodeDocument,
 };
 

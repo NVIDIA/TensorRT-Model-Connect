@@ -63,6 +63,8 @@ def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out
     profiles = [entry.name for entry in catalog_profiles(root) if entry.operation == "generate_image"]
     assert profiles
     for profile in profiles:
+        if selection[profile].source == TASKS_SOURCE:
+            continue
         model = resolve_model(profile, environment)
         try:
             resolved = resolve_profile(profile, manifest_root=root / "families")

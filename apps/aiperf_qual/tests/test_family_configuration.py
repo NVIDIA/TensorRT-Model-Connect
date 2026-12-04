@@ -69,3 +69,52 @@ def test_mask_conversion_judges_every_pair_and_keeps_native_failures_as_errors()
     assert result["failures"][0]["sample_id"] == "second"
     missing = {"observations": {"greedy": {0: mask([0, 1, 1, 0])}}, "exit": {}}
     assert absolute.judge(item, problems, native, missing)["status"] == "error"
+
+
+def test_musicgen_clears_default_tts_supplementary_check():
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    for profile in ("musicgen-medium-fp32", "musicgen-medium-fp16"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["musicgen-prompt-parity"]
+        assert resolved["supplementary"] == []
+
+
+def test_precision_siblings_inherit_highest_precision_model_configs():
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    for profile in ("qwen2.5-omni-7b-text-fp32", "qwen2.5-omni-7b-text", "qwen2.5-omni-7b-text-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert resolved["reference"]["requirements"] == "families/qwen2_5_omni/requirements.txt"
+    for profile in ("gemma-3n-e4b-fp32", "gemma-3n-e4b-bf16", "gemma-3n-e4b-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert resolved["reference"]["requirements"] == "families/gemma3n/requirements.txt"
+    for profile in ("all-mpnet-base-v2-bf16", "all-mpnet-base-v2", "all-mpnet-base-v2-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["stsb", "scifact-retrieval"]
+    for profile in ("bge-small-en-v1.5-bf16", "bge-small-en-v1.5"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["stsb", "scifact-retrieval"]
+
+
+def test_newly_configured_family_environments_and_exclusions():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    t5gemma2 = models.resolve_model("t5gemma-2-1b-1b", env)
+    assert t5gemma2["reference"]["requirements"] == "families/t5gemma2/requirements.txt"
+    assert t5gemma2["candidate"]["max_sequence_length"] == 512
+
+    kimi = models.resolve_model("kimi-linear-48b-fp16", env)
+    assert kimi["reference"]["requirements"] == "families/kimi_linear/requirements.txt"
+    assert kimi["reference"]["trust_remote_code"] is True
+
+    assert models.resolve_model("qianfan-ocr-bf16", env)["reference"]["requirements"] == "families/qianfan_ocr/requirements.txt"
+    assert models.resolve_model("mellum2.1-12b-thinking", env)["reference"]["requirements"] == "families/mellum/requirements.txt"
+    assert models.resolve_model("llava-next-mistral-7b", env)["reference"]["options"]["processor_kwargs"] == {"use_fast": False}
+
+    excluded = {p.name: p.source for p in selection.catalog(REPOSITORY) if p.excluded}
+    for name in ("mpt-tiny-random-fp32", "minimax-m2.5-fp32", "nemotron-bolt-74b-prepared", "qwen38-flash-next-nvfp4"):
+        assert excluded[name] == selection.EXCLUSIONS_SOURCE

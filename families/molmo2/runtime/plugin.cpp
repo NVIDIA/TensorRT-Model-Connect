@@ -88,7 +88,18 @@ class Pipeline final : public ITextGeneration, public IVisionLanguageGeneration 
         embedding.shrink_to_fit();
         const auto tokenizer = section(context.reader, "tokenizer.json");
         tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false);
-        decoder_ = module(context, "engine.plan");
+        // Two-profile engines serve prompts with profile 0 and one-row decode
+        // steps with profile 1; older single-profile bundles use one context.
+        if (config.value("decoder_profiles", 1) == 2) {
+            const auto plan = section(context.reader, "engine.plan");
+            auto dual = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
+            if (!dual.prefill || !dual.prefill->ok() || !dual.decode || !dual.decode->ok())
+                throw std::runtime_error("Molmo2 failed to load the two-profile decoder");
+            decoder_ = std::move(dual.prefill);
+            decode_ = std::move(dual.decode);
+        } else {
+            decoder_ = module(context, "engine.plan");
+        }
         vision_ = module(context, "vision.plan");
         for (int i = 0; i < layers_; ++i)
             for (int which = 0; which < 2; ++which) {
@@ -169,6 +180,7 @@ class Pipeline final : public ITextGeneration, public IVisionLanguageGeneration 
     std::vector<float> step(const std::vector<std::int32_t>& ids,
                             const std::vector<float>& features, int past) {
         const int n = static_cast<int>(ids.size());
+        auto& decoder = n == 1 && decode_ ? *decode_ : *decoder_;
         std::vector<float> embeds(static_cast<std::size_t>(n) * hidden_);
         std::size_t feature = 0;
         for (int i = 0; i < n; ++i) {
@@ -192,29 +204,29 @@ class Pipeline final : public ITextGeneration, public IVisionLanguageGeneration 
         for (int layer = 0; layer < layers_; ++layer)
             for (int which = 0; which < 2; ++which) {
                 const auto name = (which == 0 ? "past_k_" : "past_v_") + std::to_string(layer);
-                decoder_->bind_external(name, caches_[2 * layer + which]->data(),
-                                        {past + 1, kv_dim_});
+                decoder.bind_external(name, caches_[2 * layer + which]->data(),
+                                      {past + 1, kv_dim_});
             }
         TensorMap inputs{
             {"embeddings", {embeds.data(), {n, hidden_}, DType::kFloat32}},
             {"positions", {positions.data(), {n}, DType::kInt32}},
             {"attention_mask", {mask.data(), {1, n, past + 1 + n}, DType::kFloat32}},
         };
-        decoder_->forward_async(inputs);
+        decoder.forward_async(inputs);
         for (int layer = 0; layer < layers_; ++layer)
             for (int which = 0; which < 2; ++which) {
                 const auto name = (which == 0 ? "new_k_" : "new_v_") + std::to_string(layer);
                 auto* destination = static_cast<char*>(caches_[2 * layer + which]->data()) +
                                     static_cast<std::size_t>(past + 1) * kv_dim_ * element_bytes_;
-                checked(cudaMemcpyAsync(destination, decoder_->device_ptr(name),
+                checked(cudaMemcpyAsync(destination, decoder.device_ptr(name),
                                         static_cast<std::size_t>(n) * kv_dim_ * element_bytes_,
-                                        cudaMemcpyDeviceToDevice, decoder_->stream()));
+                                        cudaMemcpyDeviceToDevice, decoder.stream()));
             }
         std::vector<float> logits(vocab_);
-        checked(cudaMemcpyAsync(logits.data(), decoder_->device_ptr("logits"),
+        checked(cudaMemcpyAsync(logits.data(), decoder.device_ptr("logits"),
                                 logits.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                decoder_->stream()));
-        checked(cudaStreamSynchronize(decoder_->stream()));
+                                decoder.stream()));
+        checked(cudaStreamSynchronize(decoder.stream()));
         if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("Molmo2 produced nonfinite logits");
         return logits;
@@ -223,6 +235,8 @@ class Pipeline final : public ITextGeneration, public IVisionLanguageGeneration 
                             const std::vector<float>& features, const TextGenerationConfig& cfg) {
         validate_length(ids.size(), cfg.max_new_tokens);
         decoder_->reset_execution_context();
+        if (decode_)
+            decode_->reset_execution_context();
         for (const auto& buffer : caches_)
             checked(cudaMemsetAsync(buffer->data(), 0, cache_capacity(), decoder_->stream()));
         auto started = std::chrono::steady_clock::now();
@@ -253,7 +267,7 @@ class Pipeline final : public ITextGeneration, public IVisionLanguageGeneration 
     DType cache_dtype_{DType::kFloat32};
     std::vector<float> embedding_;
     std::unique_ptr<ITokenizer> tokenizer_;
-    std::unique_ptr<ITrtModule> decoder_, vision_;
+    std::unique_ptr<ITrtModule> decoder_, decode_, vision_;
     std::vector<std::unique_ptr<DeviceBuffer>> caches_;
     std::mutex mutex_;
 };

@@ -66,6 +66,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/mm_grounding_dino/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
 - `families/molmo2/tests/data/test_img.jpeg`
+- `families/omdet_turbo/tests/data/test_img.jpeg`
 - `families/oneformer/tests/data/test_img.jpeg`
 - `families/paligemma/tests/data/test_img.jpeg`
 - `families/phi4_multimodal/tests/data/test_img.jpeg`
@@ -106,7 +107,9 @@ and saved losslessly as PNG (its pixels equal Pillow's decode of the
 
 Byte-identical copies of that PNG are stored at:
 
+- `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
+- `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
@@ -120,6 +123,10 @@ distributed under the same terms.
 The following images were created for TensorRT Model Connect testing and are
 distributed under the Apache License 2.0 with the rest of the project:
 
+- `families/beit/tests/data/invoice.png` — fictional invoice drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
@@ -133,6 +140,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/timm_regnet/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
@@ -140,6 +150,10 @@ distributed under the Apache License 2.0 with the rest of the project:
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
   preprocessing goldens
+- `families/qianfan_ocr/tests/data/invoice.png` — synthetic OCR text drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
   E2E case (its top-1 class has a clear margin; the shared vehicle photograph
@@ -147,6 +161,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/timm_inception_v4/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
   E2E case, chosen for its clear top-1 margin
+- `families/timm_inception_resnet/tests/data/orc_test_img.jpeg` — byte-identical copy of
+  `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
+  E2E case (the shared vehicle photograph is a near-tie for this model)
 - `families/trocr/tests/data/printed_total.png`, `printed_thanks.png`,
   `printed_receipt.png`, `printed_small.png`, `printed_tight.png` and
   `printed_tall.png` — printed text lines written by the checked-in

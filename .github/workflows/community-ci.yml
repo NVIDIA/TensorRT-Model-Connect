@@ -43,6 +43,7 @@ on:
         type: string
 
 permissions: {}
+cache-mode: none
 
 # Promote GPU policy through a reviewed commit; stable retains the current default.
 env:
@@ -589,11 +590,35 @@ jobs:
         id: impact
         run: python3 -m tools.community_ci impact --base "$CI_BASE_REF"
 
-  unit:
-    name: Community CPU / Unit / C++ and Python
+  unit-python:
+    name: Community CPU / Unit / Python
     needs: authorize
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact PR merge
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.authorize.outputs.merge_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.12"
+
+      - name: Run hardened source-only Python units
+        run: python3 -m tools.community_ci unit-python
+
+  unit-cpp:
+    name: Community CPU / Unit / C++
+    needs: authorize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    cache-mode: read
     env:
       CPP_BUILD_TIMEOUT: 60m
     permissions:
@@ -611,8 +636,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run hardened source-only units
-        run: python3 -m tools.community_ci unit
+      - name: Compute C++ ccache key
+        id: ccache-key
+        run: |
+          set -euo pipefail
+          toolchain_hash="$(sha256sum Dockerfile.community-cpu requirements/community-ci.txt | sha256sum | cut -c1-16)"
+          echo "toolchain_hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/trtmc-ccache"
+
+      - name: Restore read-only C++ ccache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/trtmc-ccache
+          key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ needs.authorize.outputs.base_sha }}
+          restore-keys: |
+            community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-
+
+      - name: Run hardened source-only C++ units
+        env:
+          TRTMC_CI_CCACHE_HOST: ${{ runner.temp }}/trtmc-ccache
+        run: python3 -m tools.community_ci unit-cpp
 
   # The AIPerf qualification application, in its own environment: its pinned AIPerf and its plugins.
   aiperf-qual:
@@ -658,7 +701,8 @@ jobs:
       - source-quality
       - docs
       - ownership-impact
-      - unit
+      - unit-python
+      - unit-cpp
       - aiperf-qual
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -669,7 +713,8 @@ jobs:
           SOURCE_QUALITY_RESULT: ${{ needs.source-quality.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
           OWNERSHIP_IMPACT_RESULT: ${{ needs.ownership-impact.result }}
-          UNIT_RESULT: ${{ needs.unit.result }}
+          UNIT_PYTHON_RESULT: ${{ needs.unit-python.result }}
+          UNIT_CPP_RESULT: ${{ needs.unit-cpp.result }}
           AIPERF_QUAL_RESULT: ${{ needs.aiperf-qual.result }}
         run: |
           set -euo pipefail
@@ -677,12 +722,14 @@ jobs:
             "Source quality: $SOURCE_QUALITY_RESULT" \
             "Docs: $DOCS_RESULT" \
             "Ownership and impact: $OWNERSHIP_IMPACT_RESULT" \
-            "Unit / C++ and Python: $UNIT_RESULT" \
+            "Unit / Python: $UNIT_PYTHON_RESULT" \
+            "Unit / C++: $UNIT_CPP_RESULT" \
             "AIPerf qualification: $AIPERF_QUAL_RESULT"
           test "$SOURCE_QUALITY_RESULT" = success
           test "$DOCS_RESULT" = success
           test "$OWNERSHIP_IMPACT_RESULT" = success
-          test "$UNIT_RESULT" = success
+          test "$UNIT_PYTHON_RESULT" = success
+          test "$UNIT_CPP_RESULT" = success
           test "$AIPERF_QUAL_RESULT" = success
 
   gpu-authorize:

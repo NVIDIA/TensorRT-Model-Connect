@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 
 const TASKS = {
+  audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
   document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
@@ -231,6 +232,11 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
+function taskCommands(taskName) {
+  const commands = TASKS[taskName][3];
+  return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
+}
+
 function readJson(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -309,7 +315,7 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].map((name) => TASKS[name][3]).filter(Boolean))].sort(),
+    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -343,7 +349,7 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: TASKS[taskName][3] ? [TASKS[taskName][3]] : [],
+      cliCommands: taskCommands(taskName),
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }

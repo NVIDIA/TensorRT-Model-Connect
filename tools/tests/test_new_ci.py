@@ -756,6 +756,8 @@ def test_pipeline_exposes_only_active_stages(tmp_path: Path) -> None:
         "lint",
         "source-quality",
         "premerge-unit",
+        "premerge-unit-python",
+        "premerge-unit-cpp",
         "package",
         "setup",
         "selective-e2e",
@@ -1145,9 +1147,13 @@ def test_gpu_free_unit_scope_keeps_family_python_in_physical_jobs(tmp_path: Path
     assert "families" not in python_command
 
     ctest_command = context.calls[5][0]
+    assert "--no-tests=error" in ctest_command
     assert ctest_command[-2:] == ["--label-exclude", "gpu"]
+    cmake_command = context.calls[3][0]
+    assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" not in cmake_command
+    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" not in cmake_command
 
-    source = inspect.getsource(UnitTestRunner.premerge)
+    source = inspect.getsource(UnitTestRunner)
     assert "TRTMC_PREMERGE_UNIT_SCOPE" not in source
     assert '"pytest"' in source
     assert '"not gpu and not trt"' in source
@@ -1155,6 +1161,27 @@ def test_gpu_free_unit_scope_keeps_family_python_in_physical_jobs(tmp_path: Path
     assert '"ctest"' in source
     assert '"--target"' not in source
     assert '"-R"' not in source
+    assert "CMAKE_CUDA_COMPILER_LAUNCHER" not in source
+
+    cpp_context = RecordingContext(
+        tmp_path,
+        {
+            "TRTMC_CORE_BUILD_DIR": str(tmp_path / "core-build-ccache"),
+            "CCACHE_DIR": "/work/ccache",
+        },
+    )
+    UnitTestRunner(cpp_context).cpp_units()
+    assert not any(cmd[:3] == ["python", "-m", "pytest"] for cmd, _ in cpp_context.calls)
+    cpp_cmake = cpp_context.calls[2][0]
+    assert "-DCMAKE_BUILD_TYPE=Release" in cpp_cmake
+    assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" in cpp_cmake
+    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" in cpp_cmake
+    assert cpp_context.calls[4][0][-3:] == ["--no-tests=error", "--label-exclude", "gpu"]
+
+    py_context = RecordingContext(tmp_path, {})
+    UnitTestRunner(py_context).python_units()
+    assert len(py_context.calls) == 3
+    assert py_context.calls[2][0][:3] == ["python", "-m", "pytest"]
 
     physical = inspect.getsource(E2ERunner._run)
     assert '"not gpu and not trt"' in physical
@@ -1292,6 +1319,55 @@ def test_toolchain_identity_reports_missing_files_as_ci_errors(tmp_path: Path) -
 def test_container_does_not_chmod_the_shared_workspace() -> None:
     source = Path(inspect.getsourcefile(CiContainer)).read_text()
     assert '"chmod"' not in source
+
+
+def test_hardened_container_mounts_ccache_read_only_by_default_and_validates_paths(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    runner_temp = tmp_path / "runner-temp"
+    scratch = runner_temp / "scratch"
+    ccache = runner_temp / "ccache"
+    for path in (workspace, scratch, ccache):
+        path.mkdir(parents=True)
+
+    base_env = {
+        "RUNNER_TEMP": str(runner_temp),
+        "TRTMC_CI_WORKSPACE": str(workspace),
+        "TRTMC_CI_IMAGE": "trtmc:test",
+        "TRTMC_CI_CONTAINER_NAME": "trtmc-test",
+        "TRTMC_CI_HARDENED": "true",
+        "TRTMC_CI_SCRATCH_HOST": str(scratch),
+        "TRTMC_CI_CCACHE_HOST": str(ccache),
+    }
+    options, mounts = CiContainer(base_env)._runtime_boundary()
+    assert f"{ccache}:/work/ccache:ro" in mounts
+    assert "CCACHE_DIR=/work/ccache" in options
+    assert "CCACHE_TEMPDIR=/work/tmp/ccache-tmp" in options
+    assert "CCACHE_CONFIGPATH=/etc/trtmc-ccache.conf" in options
+    assert "CCACHE_READONLY=1" in options
+    assert "CCACHE_NOSTATS=1" in options
+    assert "CCACHE_MAXSIZE=1.5G" not in options
+
+    rw_options, rw_mounts = CiContainer(
+        {**base_env, "TRTMC_CI_CCACHE_WRITABLE": "true"}
+    )._runtime_boundary()
+    assert f"{ccache}:/work/ccache:rw" in rw_mounts
+    assert "CCACHE_MAXSIZE=1.5G" in rw_options
+    assert "CCACHE_READONLY=1" not in rw_options
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(CiError, match="inside RUNNER_TEMP"):
+        CiContainer({**base_env, "TRTMC_CI_CCACHE_HOST": str(outside)})._runtime_boundary()
+
+    link = runner_temp / "ccache-link"
+    link.symlink_to(ccache)
+    with pytest.raises(CiError, match="must not be a symlink"):
+        CiContainer({**base_env, "TRTMC_CI_CCACHE_HOST": str(link)})._runtime_boundary()
+
+    with pytest.raises(CiError, match="separate from scratch"):
+        CiContainer({**base_env, "TRTMC_CI_CCACHE_HOST": str(scratch)})._runtime_boundary()
 
 
 def test_trusted_container_mounts_hugging_face_caches_read_only(tmp_path: Path) -> None:

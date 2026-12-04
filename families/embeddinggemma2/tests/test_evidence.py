@@ -70,12 +70,16 @@ def native_and_reference_fixture(request, monkeypatch):
     monkeypatch.setattr(module, "subprocess", SimpleNamespace(run=run))
 ''')
     result = pytester.runpytest_subprocess(str(target / "test_e2e.py"), "--e2e-model", "embeddinggemma2", "-q")
-    result.assert_outcomes(passed=6)
+    cases = sum(
+        len(json.loads(path.read_text(encoding="utf-8"))["testcases"])
+        for path in (source / "manifests").glob("*.json")
+    )
+    result.assert_outcomes(passed=cases)
     receipts = sorted((pytester.path / "captured/evidence/embeddinggemma2").glob("*/evidence.json"))
-    assert len(receipts) == 6
+    assert len(receipts) == cases
     for receipt in receipts:
         evidence = json.loads(receipt.read_text(encoding="utf-8"))
         assert evidence["status"] == "passed"
         assert evidence["native"]["interface"] == "text_to_embedding"
         assert evidence["reference"]["hf_revision"] == "914f7f89142e33e77833254d9c9b90c3cef7303b"
-        assert evidence["thresholds"]["cosine_similarity"] == 0.99
+        assert evidence["thresholds"]["cosine_similarity"] >= 0.99

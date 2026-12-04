@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/owlvit/reference/adapter.py  # no generic open-vocabulary detection adapter
+
+benchmarks:
+  # OWL-ViT's native runtime caps prompts at 64 phrases (families/owlvit/runtime/pipeline.cpp):
+  # send the first 64 COCO categories on both sides and sweep detections above 0.1.
+  coco_prompted:
+    request:
+      score_threshold: 0.1
+      prompt: >-
+        person. bicycle. car. motorcycle. airplane. bus. train. truck. boat. traffic light. fire hydrant.
+        stop sign. parking meter. bench. bird. cat. dog. horse. sheep. cow. elephant. bear. zebra. giraffe.
+        backpack. umbrella. handbag. tie. suitcase. frisbee. skis. snowboard. sports ball. kite. baseball
+        bat. baseball glove. skateboard. surfboard. tennis racket. bottle. wine glass. cup. fork. knife.
+        spoon. bowl. banana. apple. sandwich. orange. broccoli. carrot. hot dog. pizza. donut. cake. chair.
+        couch. potted plant. bed. dining table. toilet. tv. laptop.

@@ -48,3 +48,16 @@ a tanh GELU or a wrong layer-norm epsilon keep the greedy tokens on every image,
 so these gates catch what token equality cannot. An fp16 graph was measured
 and not shipped: it kept every token but moved the logits two to three times
 as far as the reference's own float16 run.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantized builds. TrOCR
+base is small (about 0.33B parameters: a ViT-base encoder over the 577 patch
+tokens of one 384 x 384 image, and a 12-layer, width 1024 decoder that runs
+one token per step at batch 1), so decode time goes to kernel launches and
+small GEMMs, not to weight reads. FP8 would run on top of a 16-bit graph, and
+the fp16 graph already fails this family's quality bar (see Validation); FP8
+adds more error than fp16. The closest measured precedent is BART: FP8 on its
+fp16 engine was 0.93x to 0.96x of fp16 end to end at the 256-token window,
+with a KL 370 times the fp16 KL on `bart-large-cnn`, and was not shipped (see
+`families/bart/README.md`). Not measured on GPU for this family.

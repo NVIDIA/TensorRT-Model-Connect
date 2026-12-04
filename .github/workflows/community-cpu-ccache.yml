@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Community CPU C++ ccache warmup
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile.community-cpu
+      - requirements/community-ci.txt
+      - .github/workflows/community-cpu-ccache.yml
+  workflow_dispatch: {}
+
+permissions: {}
+cache-mode: none
+
+concurrency:
+  group: community-cpu-ccache-main
+  cancel-in-progress: true
+
+jobs:
+  warmup:
+    name: Warm Community CPU C++ ccache
+    if: >-
+      github.repository == 'NVIDIA/TensorRT-Model-Connect' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    cache-mode: write
+    env:
+      CPP_BUILD_TIMEOUT: 60m
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.12"
+
+      - name: Compute C++ ccache key
+        id: ccache-key
+        run: |
+          set -euo pipefail
+          toolchain_hash="$(sha256sum Dockerfile.community-cpu requirements/community-ci.txt | sha256sum | cut -c1-16)"
+          echo "toolchain_hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/trtmc-ccache"
+
+      - name: Restore previous main C++ ccache
+        id: ccache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/trtmc-ccache
+          key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ github.sha }}
+          restore-keys: |
+            community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-
+
+      - name: Build and verify full C++ units to populate ccache
+        if: ${{ steps.ccache-restore.outputs.cache-hit != 'true' }}
+        env:
+          TRTMC_CI_CCACHE_HOST: ${{ runner.temp }}/trtmc-ccache
+          TRTMC_CI_CCACHE_WRITABLE: "true"
+        run: python3 -m tools.community_ci unit-cpp
+
+      - name: Save warmed main C++ ccache
+        if: ${{ success() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/trtmc-ccache
+          key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ github.sha }}
