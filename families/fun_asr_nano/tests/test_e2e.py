@@ -143,6 +143,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "fun_asr_nano_e2e", "fun_asr_nano_frontend"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_fun_asr_nano.so").is_file()
     audio, languages = fixtures()
@@ -177,7 +182,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         values.tofile(path)
         out = tmp_path / f"features-{i}.f32"
         subprocess.run(
-            [str(runtime / "fun_asr_nano_frontend"), str(frontend), str(path), str(out)],
+            [str(native_build / "fun_asr_nano_frontend"), str(frontend), str(path), str(out)],
             check=True,
             timeout=30,
         )
@@ -210,7 +215,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "fun_asr_nano_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "fun_asr_nano_e2e"), str(bundle), str(runtime), str(inputs)]
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -223,7 +228,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         f.writeframes(np.rint(audio[0] * 32768).astype("<i2").tobytes())
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "transcribe",
             str(bundle),
             "--runtime-root",
