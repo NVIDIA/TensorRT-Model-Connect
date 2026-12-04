@@ -14,10 +14,10 @@ class Graph:
 
     def weight(self, name):
         if name not in self.w:
-            raise ValueError(f"Emu3 checkpoint is missing {name}")
+            raise ValueError(f"Informer checkpoint is missing {name}")
         value = np.ascontiguousarray(self.w[name], dtype=np.float32)
         if not np.isfinite(value).all():
-            raise ValueError(f"Emu3 checkpoint contains nonfinite {name}")
+            raise ValueError(f"Informer checkpoint contains nonfinite {name}")
         self.storage.append(value)
         return value
 

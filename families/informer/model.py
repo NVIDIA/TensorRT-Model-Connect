@@ -31,7 +31,7 @@ def attention_samples(c):
 
     def sample(length):
         count = min(c["sampling_factor"] * length * math.ceil(math.log1p(length)), length)
-        return torch.randint(0, length, (count,), generator=generator).numpy().astype(np.int32)
+        return torch.randint(0, length, (count,), device=generator.device, generator=generator).numpy().astype(np.int32)
 
     length = c["context_length"]
     encoder = []
@@ -132,9 +132,10 @@ def preprocess(g, c):
         scale, g.constant([[1e-10]]), trt.ElementWiseOperation.MAX
     ).get_output(0)
     normalized = g.div(values, scale)
-    embedded = g.n.add_gather(
-        g.constant(g.weight("model.embedder.embedders.0.weight")), category, 0
-    ).get_output(0)
+    category_embedding = g.weight("model.embedder.embedders.0.weight")
+    if category_embedding.shape != (c["cardinality"][0], c["embedding_dimension"][0]):
+        raise ValueError("informer category embedding does not match the configured cardinality and width")
+    embedded = g.n.add_gather(g.constant(category_embedding), category, 0).get_output(0)
     logscale = g.unary(scale, trt.UnaryOperation.LOG)
     static = g.cat(
         [g.reshape(embedded, (1, c["embedding_dimension"][0])), g.constant([[0]]), logscale], 1
@@ -345,6 +346,7 @@ def build(request, writer):
         cardinality=[366],
         embedding_dimension=[2],
         scaling="mean",
+        default_scale=None,
         attention_type="prob",
         sampling_factor=2,
         distil=True,

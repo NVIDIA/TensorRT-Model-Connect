@@ -45,6 +45,12 @@ forecasts through the native Task and CLI; and verify repeated requests, missing
 observations, feature changes, invalid requests and recovery. The generic CLI
 contract also checks that feature matrices and static features arrive intact.
 
+For the E2E test, cache the pinned checkpoint or set
+`TRTMC_INFORMER_MODEL_DIR` to its local directory. Set `TRTMC_RUNTIME_ROOT`
+to the directory with the native libraries and CLI. Configure the build tree
+with `TRTMC_BUILD_TESTS=ON`. If separate from the runtime directory, set
+`TRTMC_NATIVE_BUILD_DIR` to that build tree.
+
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/informer/tests --e2e-model informer -q
