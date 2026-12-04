@@ -111,6 +111,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                                    "hf_revision": MANIFEST["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(root, images)
+    record_evidence("reference", expected)
     assert not np.array_equal(expected[0]["mask"], expected[1]["mask"])
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -130,13 +131,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         results = json.loads(completed.stdout.strip().splitlines()[-1])
     assert len(results) == len(expected)
+    observed = []
+    for index, reference in enumerate(expected):
+        observed.append({
+            name: np.fromfile(f"{output_prefix}{index}.{name}", dtype=dtype).reshape(reference[name].shape)
+            for name, dtype in (("pixels", np.float32), ("logits", np.float32), ("mask", np.int32))
+        })
+    record_evidence("native", observed)
     agreements = []
     with evidence_stage("compare"):
-        for index, (native, reference, image) in enumerate(zip(results, expected, images)):
+        for native, reference, image, outputs in zip(results, expected, images, observed, strict=True):
             assert native == {"height": image.height, "width": image.width}
-            pixels = np.fromfile(str(output_prefix) + f"{index}.pixels", dtype=np.float32).reshape(reference["pixels"].shape)
-            logits = np.fromfile(str(output_prefix) + f"{index}.logits", dtype=np.float32).reshape(reference["logits"].shape)
-            mask = np.fromfile(str(output_prefix) + f"{index}.mask", dtype=np.int32).reshape(reference["mask"].shape)
+            pixels, logits, mask = outputs["pixels"], outputs["logits"], outputs["mask"]
             np.testing.assert_allclose(pixels, reference["pixels"], atol=case["pixel_atol"], rtol=0)
             assert np.isfinite(logits).all()
             np.testing.assert_allclose(logits, reference["logits"], atol=case["logit_atol"], rtol=case["logit_rtol"])
