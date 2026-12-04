@@ -40,106 +40,41 @@ def _list_option(config, name: str) -> set[str]:
     }
 
 
-def _collected_e2e_entries(items) -> tuple[list[tuple[str, set[str]]], set[str]]:
-    """Collect (case_name, owner_tokens) and family directory names from pytest items only."""
-    entries: list[tuple[str, set[str]]] = []
-    family_dirs: set[str] = set()
-    for item in items:
-        if not (item.originalname.startswith("test_") and item.originalname.endswith("e2e")):
-            continue
-        if not hasattr(item, "callspec"):
-            continue
-        params = item.callspec.params
-        cname = params.get("case_name")
-        if not isinstance(cname, str):
-            continue
-        owners: set[str] = {cname}
-        parts = Path(str(item.path)).parts
-        if "families" in parts:
-            fidx = len(parts) - 1 - parts[::-1].index("families")
-            if fidx + 1 < len(parts):
-                fam = parts[fidx + 1]
-                owners.add(fam)
-                family_dirs.add(fam)
-        for key in ("case_name", "model", "family", "manifest", "name"):
-            val = params.get(key)
-            if isinstance(val, str):
-                owners.add(val)
-            elif isinstance(val, dict):
-                for subkey in ("name", "model", "family"):
-                    if isinstance(val.get(subkey), str):
-                        owners.add(val[subkey])
-        if cname in CASES:
-            manifest, _ = CASES[cname]
-            owners.update({FAMILY, manifest["name"]})
-        entries.append((cname, owners))
-    return entries, family_dirs
-
-
-def _check_selection(request, case_name: str) -> None:
-    config = request.config
-    families = _list_option(config, "--e2e-model")
+def pytest_generate_tests(metafunc) -> None:
+    """Parametrize only Qwen4-MoE cases matching both --e2e-model and --e2e-testcase."""
+    if "case_name" not in metafunc.fixturenames:
+        return
+    config = metafunc.config
+    models = _list_option(config, "--e2e-model")
     names_file = config.getoption("--e2e-models-file", default=None)
     if names_file:
-        families.update(
+        models.update(
             line.strip()
             for line in Path(names_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _list_option(config, "--e2e-testcase")
-    entries, collected_family_dirs = _collected_e2e_entries(request.session.items)
-
-    # Validate --e2e-testcase against all collected E2E items before any early skip so combined
-    # selectors like --e2e-model=other --e2e-testcase=not-a-case fail instead of skipping silently.
-    if cases:
-        all_cases = {cname for cname, _ in entries}
-        if cases - all_cases:
-            pytest.fail(f"Requested testcases were not collected: {sorted(cases - all_cases)}")
-
-    qwen4_tokens = {FAMILY, *MANIFESTS, *CASES}
-    eligible = (
-        set(CASES)
-        if not families or FAMILY in families
-        else {
+    enabled = bool(models or cases) or os.environ.get("TRTMC_E2E") == "1"
+    names = [
+        cname
+        for cname in sorted(CASES)
+        if (not models or models.intersection({FAMILY, CASES[cname][0]["name"], cname}))
+        and (not cases or cname in cases)
+    ]
+    metafunc.parametrize(
+        "case_name",
+        [
             cname
-            for cname, (m, _) in CASES.items()
-            if cname in families or m["name"] in families
-        }
-    )
-    if cases:
-        eligible &= cases
-
-    if not families and not cases:
-        if os.environ.get("TRTMC_E2E") != "1":
-            pytest.skip("Select a Qwen4-MoE E2E testcase explicitly or set TRTMC_E2E=1")
-        return
-
-    if eligible:
-        if case_name not in eligible:
-            pytest.skip("Another testcase was selected")
-        return
-
-    if families and cases:
-        qwen4_selected = bool(families.intersection(qwen4_tokens))
-        unresolved_model_tokens = families - qwen4_tokens - collected_family_dirs
-        other_matched = any(
-            other_case in cases
-            and (
-                bool(families & other_owners)
-                or (not qwen4_selected and bool(unresolved_model_tokens))
+            if enabled
+            else pytest.param(
+                cname,
+                marks=pytest.mark.skip(
+                    reason="Select a Qwen4-MoE E2E testcase explicitly or set TRTMC_E2E=1"
+                ),
             )
-            for other_case, other_owners in entries
-            if other_case not in CASES
-        )
-        if other_matched:
-            pytest.skip("Another model family's testcase matched both selectors")
-        pytest.fail("No collected E2E case matches both --e2e-model and --e2e-testcase selectors")
-
-    if families and not families.intersection(qwen4_tokens):
-        pytest.skip("Another model family was selected")
-    if cases:
-        pytest.skip("Another model family's testcase was selected")
-    pytest.fail("No Qwen4-MoE E2E testcase matched the requested selection")
+            for cname in names
+        ],
+    )
 
 
 def _checkpoint(manifest: dict) -> Path:
@@ -219,9 +154,7 @@ def _strip_eos(ids: list[int], eos_set: set[int]) -> list[int]:
 
 
 @covers_variant(precision="bf16")
-@pytest.mark.parametrize("case_name", sorted(CASES))
-def test_e2e(case_name: str, request, tmp_path: Path) -> None:
-    _check_selection(request, case_name)
+def test_e2e(case_name: str, tmp_path: Path) -> None:
     manifest, case = CASES[case_name]
     assert manifest["family"] == FAMILY
     assert manifest["tensor_parallel_size"] == 1

@@ -198,10 +198,8 @@ def test_pytorch_reference_cpu_forward(tmp_path):
 
 
 def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
-    """Verify _check_selection validates combined selectors via pytest item metadata only."""
-    from pathlib import Path
-
-    from families.qwen4_moe.tests.test_e2e import _check_selection
+    """Verify pytest_generate_tests filters Qwen4-MoE cases locally with zero cross-family access."""
+    from families.qwen4_moe.tests.test_e2e import pytest_generate_tests
 
     class _FakeConfig:
         def __init__(self, models=(), cases=()):
@@ -214,52 +212,46 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
         def getoption(self, name, default=None):
             return self._opts.get(name, default)
 
-    def _item(family_dir: str, case_name: str):
-        return SimpleNamespace(
-            originalname="test_e2e",
-            path=Path(f"/nonexistent/families/{family_dir}/tests/test_e2e.py"),
-            callspec=SimpleNamespace(params={"case_name": case_name}),
-        )
+    def _collect(models=(), cases=()):
+        recorded = []
 
-    items = [
-        _item("qwen4_moe", "qwen4-35b-a3b-bf16-image"),
-        _item("qwen3_5", "qwen35-4b"),
-        _item("qwen3_vl_moe", "qwen3-vl-moe-vehicle"),
+        class _FakeMetafunc:
+            fixturenames = ("case_name", "tmp_path")
+            config = _FakeConfig(models, cases)
+
+            @staticmethod
+            def parametrize(argnames, argvalues):
+                assert argnames == "case_name"
+                recorded.extend(argvalues)
+
+        pytest_generate_tests(_FakeMetafunc())
+        return recorded
+
+    # 1. Exact Qwen4 selections collect the runnable case (unmarked string).
+    assert _collect(models=["qwen4_moe"]) == ["qwen4-35b-a3b-bf16-image"]
+    assert _collect(models=["qwen4-35b-a3b-bf16"]) == ["qwen4-35b-a3b-bf16-image"]
+    assert _collect(cases=["qwen4-35b-a3b-bf16-image"]) == ["qwen4-35b-a3b-bf16-image"]
+    assert _collect(models=["qwen4_moe"], cases=["qwen4-35b-a3b-bf16-image"]) == [
+        "qwen4-35b-a3b-bf16-image"
     ]
 
-    def _req(models=(), cases=()):
-        return SimpleNamespace(config=_FakeConfig(models, cases), session=SimpleNamespace(items=items))
-
-    # 1. Exact Qwen4 selections run without skip or fail.
-    _check_selection(_req(models=["qwen4_moe"]), "qwen4-35b-a3b-bf16-image")
-    _check_selection(_req(models=["qwen4-35b-a3b-bf16"]), "qwen4-35b-a3b-bf16-image")
-    _check_selection(_req(cases=["qwen4-35b-a3b-bf16-image"]), "qwen4-35b-a3b-bf16-image")
-
-    # 2. Bogus testcase fails EVEN when --e2e-model selects another family (checked before early skip).
-    with pytest.raises(pytest.fail.Exception):
-        _check_selection(_req(models=["qwen3_5"], cases=["not-a-case"]), "qwen4-35b-a3b-bf16-image")
-
-    # 3. Mismatched combined --e2e-model and --e2e-testcase fail when no collected item matches both
-    #    (including when an unrelated/typo token is combined with qwen4_moe).
-    with pytest.raises(pytest.fail.Exception):
-        _check_selection(_req(models=["qwen4_moe"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image")
-    with pytest.raises(pytest.fail.Exception):
-        _check_selection(
-            _req(models=["qwen4_moe,typo"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image"
-        )
-    with pytest.raises(pytest.fail.Exception):
-        _check_selection(
-            _req(models=["qwen4-35b-a3b-bf16"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image"
-        )
-
-    # 4. Valid other-family selections (including combined and manifest selectors) skip cleanly
-    #    without touching any sibling-family files (paths are /nonexistent/...).
+    # 2. All non-matching / mismatched / other-family / typo combinations collect 0 Qwen4 tests,
+    #    so pytest fails (exit 5) when no family matches and runs sibling tests cleanly when they do.
     for models, cases in (
+        (["typo"], ["qwen35-4b"]),
+        (["qwen3_5"], ["not-a-case"]),
+        (["qwen4_moe"], ["qwen35-4b"]),
+        (["qwen4_moe,typo"], ["qwen35-4b"]),
+        (["qwen4-35b-a3b-bf16"], ["qwen35-4b"]),
+        (["qwen4_moe,qwen3-vl-30b-a3b-instruct"], ["qwen3-vl-moe-vehicle"]),
+        (["qwen3_vl_moe,qwen4_moe"], ["qwen3-vl-moe-vehicle"]),
         (["qwen3_vl_moe"], []),
         (["qwen3-vl-30b-a3b-instruct"], []),
-        (["qwen3_vl_moe,qwen4_moe"], ["qwen3-vl-moe-vehicle"]),
-        (["qwen3-vl-30b-a3b-instruct"], ["qwen3-vl-moe-vehicle"]),
         ([], ["qwen35-4b"]),
     ):
-        with pytest.raises(pytest.skip.Exception):
-            _check_selection(_req(models=models, cases=cases), "qwen4-35b-a3b-bf16-image")
+        assert _collect(models=models, cases=cases) == []
+
+    # 3. Default collection with no selector and TRTMC_E2E unset marks the case skipped.
+    default_items = _collect()
+    assert len(default_items) == 1
+    assert getattr(default_items[0], "values", None) == ("qwen4-35b-a3b-bf16-image",)
