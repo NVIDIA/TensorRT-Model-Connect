@@ -21,6 +21,6 @@ if(TRTMC_BUILD_TESTS)
   add_executable(ddpm_e2e ${PROJECT_SOURCE_DIR}/families/ddpm/tests/cpp/e2e_consumer.cpp)
   target_include_directories(ddpm_e2e PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(ddpm_e2e PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json)
+  target_link_libraries(ddpm_e2e PRIVATE trtmc_c trtmc_runtime trtmc_core nlohmann_json::nlohmann_json)
   set_target_properties(ddpm_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

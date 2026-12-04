@@ -20,7 +20,8 @@ def scheduler_alphas(config):
     if config.get("variance_type") != "fixed_large":
         raise NotImplementedError("ddpm currently requires variance_type=fixed_large")
     for field, expected in (("prediction_type", "epsilon"), ("timestep_spacing", "leading"),
-                            ("steps_offset", 0), ("thresholding", False), ("clip_sample_range", 1.0)):
+                            ("steps_offset", 0), ("thresholding", False), ("clip_sample_range", 1.0),
+                            ("rescale_betas_zero_snr", False)):
         if config.get(field, expected) != expected:
             raise NotImplementedError(f"ddpm does not support scheduler {field}")
     if not config.get("clip_sample", True):
@@ -41,6 +42,7 @@ def validate_config(config):
     for field, expected in (("in_channels", 3), ("out_channels", 3), ("act_fn", "silu"),
                             ("time_embedding_type", "positional"), ("center_input_sample", False),
                             ("mid_block_scale_factor", 1), ("resnet_time_scale_shift", "default"),
+                            ("mid_block_type", "UNetMidBlock2D"), ("add_attention", True),
                             ("class_embed_type", None), ("num_class_embeds", None),
                             ("attention_head_dim", None), ("downsample_padding", 0)):
         if config.get(field, expected) != expected:
@@ -51,6 +53,9 @@ def validate_config(config):
     groups = config["norm_num_groups"]
     if type(groups) is not int or groups <= 0 or any(type(n) is not int or n <= 0 or n % groups for n in levels):
         raise ValueError("ddpm channel widths must be positive multiples of norm_num_groups")
+    attention_groups = config.get("attn_norm_num_groups")
+    if attention_groups is not None and attention_groups != groups:
+        raise NotImplementedError("ddpm requires matching middle attention and residual group counts")
     if any(name not in {"DownBlock2D", "AttnDownBlock2D"} for name in config["down_block_types"]):
         raise NotImplementedError("ddpm unsupported down block")
     if any(name not in {"UpBlock2D", "AttnUpBlock2D"} for name in config["up_block_types"]):
@@ -160,6 +165,8 @@ class Graph:
         if self.c.get("flip_sin_to_cos", True):
             parts.reverse()
         table = np.concatenate(parts, axis=-1)
+        if channels % 2:
+            table = np.pad(table, ((0, 0), (0, 1)))
         time = self.n.add_gather(self.constant(table), timestep, 0).get_output(0)
         return self.linear(self.silu(self.linear(time, "time_embedding.linear_1")), "time_embedding.linear_2")
 

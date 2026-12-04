@@ -6,15 +6,23 @@
 #pragma once
 
 #include "families/ddpm/runtime/scheduler.h"
+#include "trtmc/internal/image.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 namespace trtmc::ddpm {
 
-class Pipeline final : public IImageGeneration {
+class Pipeline final : public IImageGeneration,
+                       public internal::IModel,
+                       public internal::ITextToImage {
   public:
     Pipeline(std::unique_ptr<ITrtModule> unet, std::int32_t size, std::vector<float> alphas);
-    ImageResult generate_image(const std::string& prompt, const ImageGenerationConfig& config) override;
+    ImageResult generate_image(const std::string& prompt,
+                               const ImageGenerationConfig& config) override;
+
+    std::vector<internal::TaskInstance> task_bindings() override;
+    ImageResult run(const internal::TextToImageRequest&, internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> unet_;

@@ -7,9 +7,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::ddpm {
+namespace {
+const internal::ConfigField generation_fields[] = {
+    {"num_steps", internal::ConfigKind::I64, std::nullopt, "Number of denoising steps"},
+    {"seed", internal::ConfigKind::I64, internal::ConfigValue{int64_t{0}}, "Random seed"},
+};
+} // namespace
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> unet, std::int32_t size, std::vector<float> alphas)
     : unet_(std::move(unet)), size_(size), scheduler_(std::move(alphas)) {
@@ -17,14 +24,38 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> unet, std::int32_t size, std::vec
         throw std::invalid_argument("ddpm requires a loaded UNet and positive image size");
 }
 
-ImageResult Pipeline::generate_image(const std::string& prompt, const ImageGenerationConfig& config) {
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextToImage>(*this, generation_fields)};
+}
+
+ImageResult Pipeline::run(const internal::TextToImageRequest& input, internal::ConfigView options) {
+    internal::validate_config(generation_fields, options);
+    const auto steps = internal::config_get<int64_t>(options, generation_fields, "num_steps")
+                           .value_or(scheduler_.training_steps());
+    const auto seed = internal::config_get<int64_t>(options, generation_fields, "seed").value();
+    if (steps <= 0 || steps > scheduler_.training_steps() || seed < 0 ||
+        seed > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("ddpm invalid denoising step count or seed");
+    const auto expected = 3U * static_cast<std::size_t>(size_) * size_;
+    if (!input.initial_latents.empty() && input.initial_latents.size() != expected)
+        throw std::invalid_argument("ddpm initial_latents must match the checkpoint resolution");
+    ImageGenerationConfig request;
+    request.num_steps = static_cast<std::int32_t>(steps);
+    request.seed = static_cast<std::int32_t>(seed);
+    if (!input.initial_latents.empty())
+        request.initial_latents.assign(input.initial_latents.begin(), input.initial_latents.end());
+    return generate_image(std::string(input.prompt), request);
+}
+
+ImageResult Pipeline::generate_image(const std::string& prompt,
+                                     const ImageGenerationConfig& config) {
     if (!prompt.empty() || !config.negative_prompt.empty() || config.guidance_scale > 1.0F)
         throw std::invalid_argument("ddpm is unconditional and does not accept prompt guidance");
     if (config.num_samples != 1 || (config.height != 0 && config.height != size_) ||
         (config.width != 0 && config.width != size_))
         throw std::invalid_argument("ddpm supports one image at the checkpoint resolution");
-    const auto schedule = scheduler_.timesteps(
-        config.num_steps == -1 ? scheduler_.training_steps() : config.num_steps);
+    const auto schedule = scheduler_.timesteps(config.num_steps == -1 ? scheduler_.training_steps()
+                                                                      : config.num_steps);
     const auto plane = static_cast<std::size_t>(size_) * size_;
     const auto count = 3 * plane;
     GaussianStream random(config.seed >= 0 ? static_cast<std::uint32_t>(config.seed) : 0U);
@@ -34,8 +65,8 @@ ImageResult Pipeline::generate_image(const std::string& prompt, const ImageGener
         for (auto& value : sample)
             value = random.next();
     }
-    if (sample.size() != count ||
-        !std::all_of(sample.begin(), sample.end(), [](float value) { return std::isfinite(value); }))
+    if (sample.size() != count || !std::all_of(sample.begin(), sample.end(),
+                                               [](float value) { return std::isfinite(value); }))
         throw std::invalid_argument("ddpm initial_latents must be finite CHW pixel-space noise");
     for (std::size_t index = 0; index < schedule.size(); ++index) {
         auto timestep = schedule[index];
