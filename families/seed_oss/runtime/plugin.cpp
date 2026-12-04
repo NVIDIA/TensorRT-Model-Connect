@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "greedy.h"
 #include "json.h"
 #include "kv_cache.h"
 #include "tokenizer.h"
@@ -12,7 +13,6 @@
 #include "trtmc/runtime/trt_backend.h"
 
 #include <algorithm>
-#include <cmath>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -130,9 +130,8 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
                 throw std::invalid_argument("Seed-OSS prefix exceeds the token budget");
             input.assign(tokens.begin(), tokens.end());
         }
-        if (input.empty() || std::any_of(input.begin(), input.end(), [&](Id id) {
-                return id < 0 || id >= tokenizer_->vocab_size();
-            }))
+        if (input.empty() || std::any_of(input.begin(), input.end(),
+                                         [&](Id id) { return id < 0 || id >= config_.vocab; }))
             throw std::invalid_argument("Seed-OSS requires a nonempty, in-range prefix");
 
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -165,11 +164,9 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
             found->second.dtype != DType::kFloat32)
             throw std::runtime_error("Invalid Seed-OSS logits row");
         const auto* data = static_cast<const float*>(found->second.data);
-        const auto* stop = data + tokenizer_->vocab_size();
-        if (std::any_of(data, stop, [](float x) { return !std::isfinite(x); }))
-            throw std::runtime_error("Non-finite Seed-OSS logits");
+        const Id token = greedy_token(data, config_.vocab);
         cache_->commit(count);
-        return static_cast<Id>(std::max_element(data, stop) - data);
+        return token;
     }
 
     RuntimeConfig config_;

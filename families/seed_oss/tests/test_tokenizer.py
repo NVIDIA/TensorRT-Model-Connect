@@ -50,7 +50,14 @@ class SeedOssTokenizerContractTest(unittest.TestCase):
     def test_accepts_the_byte_alphabet_and_pair_merges(self):
         _check_tokenizer_layout(_tokenizer())
 
-    def test_rejects_bad_merges_missing_bytes_and_skipped_ids(self):
+    def test_rejects_missing_byte_with_contiguous_ids(self):
+        candidate = _tokenizer()
+        vocab = candidate["model"]["vocab"]
+        vocab["unused"] = vocab.pop("x")
+        with self.assertRaisesRegex(ValueError, "cover all bytes"):
+            _check_tokenizer_layout(candidate)
+
+    def test_rejects_bad_merges_and_skipped_ids(self):
         valid = _tokenizer()
         for mutation in (
             lambda x: x.update(truncation={"max_length": 3}),
@@ -58,7 +65,6 @@ class SeedOssTokenizerContractTest(unittest.TestCase):
             lambda x: x["model"].update(merges=["a b"]),
             lambda x: x["model"].update(merges=[["b", "a"]]),
             lambda x: x["model"].update(merges=[["a", "b"], ["a", "b"]]),
-            lambda x: x["model"]["vocab"].pop("x"),
             lambda x: x["model"]["vocab"].update(x=0),
             lambda x: x["added_tokens"].append(
                 {

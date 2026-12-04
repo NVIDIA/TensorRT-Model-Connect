@@ -2,12 +2,14 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/seed_oss/runtime/greedy.h"
 #include "families/seed_oss/runtime/json.h"
 #include "families/seed_oss/runtime/tokenizer.h"
 
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <unicode/unistr.h>
@@ -78,6 +80,17 @@ void check_cpu_contract() {
         tokenizer.decode({97, 258, 259, 261}) != "abca" || tokenizer.decode({260}) != "é🙂" ||
         tokenizer.encode("e\xCC\x81", 4) != tokenizer.encode("\xC3\xA9", 4))
         throw std::runtime_error("Seed-OSS tokenizer disagrees with its BPE/NFC contract");
+    std::vector<float> logits(262, 0.0F);
+    logits[260] = 1.0F;
+    logits[261] = 2.0F;
+    if (trtmc::seed_oss::greedy_token(logits.data(), 262) != 261)
+        throw std::runtime_error("Seed-OSS excluded the top model ID without a tokenizer mapping");
+    logits[261] = std::numeric_limits<float>::quiet_NaN();
+    try {
+        static_cast<void>(trtmc::seed_oss::greedy_token(logits.data(), 262));
+        throw std::logic_error("Seed-OSS accepted a non-finite logit in an unmapped row");
+    } catch (const std::runtime_error&) {
+    }
     try {
         static_cast<void>(tokenizer.encode("abca<stop>", 2));
         throw std::runtime_error("Seed-OSS tokenizer exceeded the supplied budget");
