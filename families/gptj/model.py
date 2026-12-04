@@ -50,6 +50,8 @@ def rotary_tables(length, dim):
 def load_weights(root, config):
     import torch
 
+    if torch.__version__ < "2.10.0":
+        raise RuntimeError("gptj requires torch >= 2.10.0 before loading the PyTorch checkpoint")
     _, _, _, inner = geometry(config)
     path = root / "pytorch_model.bin"
     state = torch.load(path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path))
@@ -209,10 +211,15 @@ def build(request, writer):
     capacity = request.max_sequence_length or 256
     if capacity > config["n_positions"]:
         raise ValueError("gptj sequence capacity exceeds checkpoint positions")
+    for field in ("bos_token_id", "eos_token_id"):
+        token_id = config.get(field)
+        if type(token_id) is not int or not 0 <= token_id < config["vocab_size"]:
+            raise ValueError(f"gptj invalid {field}")
+    tokenizer = (root / "tokenizer.json").read_bytes()
     weights = load_weights(root, config)
     writer.set_header(family="gptj", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
-    writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["n_layer"], "kv_width": config["n_embd"], "max_sequence_length": capacity,
         "bos_token_id": config["bos_token_id"], "eos_token_id": config["eos_token_id"]})
