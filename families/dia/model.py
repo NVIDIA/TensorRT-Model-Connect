@@ -227,6 +227,9 @@ def build(request, writer):
         raise ValueError("dia unsupported multichannel geometry")
     if c["encoder_config"]["hidden_size"] != 1024 or c["decoder_config"]["hidden_size"] != 2048:
         raise ValueError("dia unsupported encoder or decoder width")
+    decoder = c["decoder_config"]
+    if tuple(decoder.get(f"{token}_token_id") for token in ("bos", "eos", "pad")) != (1026, 1024, 1025):
+        raise ValueError("dia requires the published audio BOS, EOS and PAD IDs")
     for name in ("encoder_config", "decoder_config"):
         if c[name]["hidden_act"] != "silu" or c[name]["rope_parameters"]["rope_type"] != "default":
             raise ValueError("dia unsupported activation or rotary topology")
