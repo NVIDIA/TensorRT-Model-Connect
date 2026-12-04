@@ -108,6 +108,31 @@ void test_object_detection_task() {
     }
 }
 
+void test_text_and_embedding() {
+    std::unique_ptr<trtmc::ITask> task = std::make_unique<TextAndEmbedding>();
+    if (std::string(task->task()) != trtmc::ITextGeneration::kTask)
+        throw std::runtime_error("text generation or embedding contract mismatch");
+
+    auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
+    auto* embedding = dynamic_cast<trtmc::IEmbedding*>(task.get());
+    if (text == nullptr || embedding == nullptr)
+        throw std::runtime_error("text generation or embedding contract mismatch");
+    LegacyText legacy;
+    auto& legacy_task = static_cast<trtmc::ITextGeneration&>(legacy);
+    if (legacy_task.generate("hello").token_ids != std::vector<std::int32_t>{128})
+        throw std::runtime_error("text generation or embedding contract mismatch");
+    const auto default_result = text->generate("hello");
+    if (default_result.text != "hello" || default_result.token_ids != std::vector<std::int32_t>{8})
+        throw std::runtime_error("text generation or embedding contract mismatch");
+    trtmc::TextGenerationConfig explicit_config;
+    explicit_config.max_new_tokens = 128;
+    const auto explicit_result = text->generate("hello", explicit_config);
+    if (explicit_result.token_ids != std::vector<std::int32_t>{128})
+        throw std::runtime_error("text generation or embedding contract mismatch");
+    if (embedding->embed("abc").data != std::vector<float>{3.0F})
+        throw std::runtime_error("text generation or embedding contract mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -127,28 +152,7 @@ int main() {
     test_robot_observation();
     test_object_detection_task();
 
-    std::unique_ptr<trtmc::ITask> task = std::make_unique<TextAndEmbedding>();
-    if (std::string(task->task()) != trtmc::ITextGeneration::kTask)
-        return 1;
-
-    auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
-    auto* embedding = dynamic_cast<trtmc::IEmbedding*>(task.get());
-    if (text == nullptr || embedding == nullptr)
-        return 1;
-    LegacyText legacy;
-    auto& legacy_task = static_cast<trtmc::ITextGeneration&>(legacy);
-    if (legacy_task.generate("hello").token_ids != std::vector<std::int32_t>{128})
-        return 1;
-    const auto default_result = text->generate("hello");
-    if (default_result.text != "hello" || default_result.token_ids != std::vector<std::int32_t>{8})
-        return 1;
-    trtmc::TextGenerationConfig explicit_config;
-    explicit_config.max_new_tokens = 128;
-    const auto explicit_result = text->generate("hello", explicit_config);
-    if (explicit_result.token_ids != std::vector<std::int32_t>{128})
-        return 1;
-    if (embedding->embed("abc").data != std::vector<float>{3.0F})
-        return 1;
+    test_text_and_embedding();
 
     std::cerr << "ALL PASSED\n";
     return 0;
