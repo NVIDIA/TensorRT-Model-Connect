@@ -1711,6 +1711,17 @@
         "EsmcForMaskedLM"
       ],
       "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+      "revision": "ce7f4df87d2e05262f5775f373dac4772f134041",
+      "revision_source": "resolved",
+      "metadata_file": "config.json",
+      "model_type": "minimax_m3_vl",
+      "architectures": [
+        "MiniMaxM3SparseForConditionalGeneration"
+      ],
+      "architecture_source": "config.architectures"
     }
   ]
 }
