@@ -79,7 +79,7 @@ Codes Pipeline::generate_codes_locked(const std::string& prompt,
     if (prompt.size() > kMaximumPromptBytes)
         throw std::invalid_argument("higgs_audio_v2 prompt exceeds 8 KiB");
     const auto plain = tokenizer_.encode(prompt);
-    if (plain.empty() ||
+    if (plain.empty() || Tokenizer::trim_utterance(prompt).empty() ||
         std::any_of(plain.begin(), plain.end(), [](auto id) { return id >= 128000; }))
         throw std::invalid_argument("higgs_audio_v2 requires plain UTF-8 speech text");
     auto ids = tokenizer_.encode_prompt(prompt);

@@ -65,8 +65,10 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
         merges_.emplace(pair_key(vocab_.at(a), vocab_.at(b)),
                         std::make_pair(rank++, vocab_.at(a + b)));
     }
-    const auto& pre = description.at("pre_tokenizer").at("pretokenizers");
-    if (pre.at(0).at("type") != "Split" || pre.at(0).at("behavior") != "Isolated" ||
+    const auto& sequence = description.at("pre_tokenizer");
+    const auto& pre = sequence.at("pretokenizers");
+    if (sequence.at("type") != "Sequence" || !pre.is_array() || pre.size() != 2 ||
+        pre.at(0).at("type") != "Split" || pre.at(0).at("behavior") != "Isolated" ||
         pre.at(0).at("invert").get<bool>() || pre.at(1).at("type") != "ByteLevel" ||
         pre.at(1).at("add_prefix_space").get<bool>() || pre.at(1).at("use_regex").get<bool>())
         throw std::invalid_argument("higgs_audio_v2 unsupported pre-tokenizer");
@@ -164,7 +166,7 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
     return result;
 }
 
-std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) const {
+std::string Tokenizer::trim_utterance(const std::string& prompt) {
     const auto text = icu::UnicodeString::fromUTF8(prompt);
     int32_t first = 0, last = text.length();
     auto whitespace = [](UChar32 cp) { return u_isUWhiteSpace(cp) || (cp >= 28 && cp <= 31); };
@@ -174,10 +176,14 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
         last = text.moveIndex32(last, -1);
     std::string trimmed;
     text.tempSubStringBetween(first, last).toUTF8String(trimmed);
+    return trimmed;
+}
+
+std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) const {
     return encode("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
                   "Generate audio following "
                   "instruction.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n" +
-                  trimmed +
+                  trim_utterance(prompt) +
                   "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n<|audio_out_bos|>");
 }
 

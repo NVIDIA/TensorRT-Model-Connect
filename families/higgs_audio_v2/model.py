@@ -213,8 +213,29 @@ def build(request, writer):
     )
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     tokenizer_json = tokenizer.backend_tokenizer.to_str()
-    if json.loads(tokenizer_json).get("normalizer") is not None:
-        raise ValueError("higgs_audio_v2 requires a tokenizer without a normalizer")
+    description = json.loads(tokenizer_json)
+    model = description["model"]
+    if (
+        description.get("normalizer") is not None
+        or model.get("type") != "BPE"
+        or model.get("unk_token") is not None
+        or model.get("byte_fallback") is not False
+        or model.get("ignore_merges") is not True
+    ):
+        raise ValueError("higgs_audio_v2 requires the published BPE options")
+    pre = description["pre_tokenizer"]
+    stages = pre["pretokenizers"]
+    if (
+        pre.get("type") != "Sequence"
+        or len(stages) != 2
+        or stages[0].get("type") != "Split"
+        or stages[0].get("behavior") != "Isolated"
+        or stages[0].get("invert") is not False
+        or stages[1].get("type") != "ByteLevel"
+        or stages[1].get("add_prefix_space") is not False
+        or stages[1].get("use_regex") is not False
+    ):
+        raise ValueError("higgs_audio_v2 requires an isolated split followed by ByteLevel")
     probe = tokenizer.apply_chat_template(
         [
             dict(role="system", content="Generate audio following instruction."),
