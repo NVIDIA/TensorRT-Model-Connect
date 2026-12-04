@@ -926,8 +926,12 @@ def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any
 
 def keeps_artifacts(model: Mapping[str, Any]) -> bool:
     """A benchmark reads the output files the servers write (their scratch is then kept)."""
-    return any(item.get("postprocess") or item.get("metric") in gold_metrics.ARTIFACT_METRICS
-               for item in model.get("absolute", []))
+    return any(
+        item.get("postprocess")
+        or item.get("metric") in gold_metrics.ARTIFACT_METRICS
+        or bool((item.get("gate") or {}).get("keep_artifacts"))
+        for item in model.get("absolute", [])
+    )
 
 
 def run_native(environment: Environment, model: Mapping[str, Any], python: str, plans: Mapping[str, Sequence],
