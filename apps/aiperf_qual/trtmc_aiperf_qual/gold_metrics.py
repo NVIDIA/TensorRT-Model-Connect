@@ -511,7 +511,9 @@ def _structure(side: Mapping[str, Any]) -> tuple[Any, Any, float]:
 
     if "structure_artifact" in side:
         coords = _mmcif_atoms(side["structure_artifact"])
-        confidence = json.loads(Path(side["metadata_artifact"]).read_text(encoding="utf-8"))
+        inline = side.get("confidence")
+        confidence = inline if isinstance(inline, Mapping) else json.loads(
+            Path(side["metadata_artifact"]).read_text(encoding="utf-8"))
     else:
         coords, confidence = side["coords"], side["confidence"]
     return (np.asarray(coords, dtype=np.float64).reshape(-1, 3), np.asarray(confidence["plddt"], dtype=np.float64),
