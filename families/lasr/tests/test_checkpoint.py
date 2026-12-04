@@ -65,10 +65,30 @@ def _make_tensors(cfg: cfg_mod.LasrConfig) -> dict[str, np.ndarray]:
     return tensors
 
 
-def test_valid_checkpoint_loads_fp32_and_bf16_and_rejects_counter(tmp_path: Path):
-    torch = pytest.importorskip("torch")
-    from safetensors.torch import save_file as save_torch
+def _write_bf16_safetensors(path: Path, arrays: dict[str, np.ndarray]) -> None:
+    """Write a valid BF16 safetensors file using ml_dtypes directly (no torch dependency)."""
+    import struct
 
+    import ml_dtypes
+
+    header: dict[str, dict] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, arr in arrays.items():
+        if arr.dtype == np.int64:
+            raw = np.ascontiguousarray(arr, dtype="<i8").tobytes()
+            dt = "I64"
+        else:
+            raw = np.ascontiguousarray(arr.astype(ml_dtypes.bfloat16)).tobytes()
+            dt = "BF16"
+        header[name] = {"dtype": dt, "shape": list(arr.shape), "data_offsets": [offset, offset + len(raw)]}
+        chunks.append(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks))
+
+
+def test_valid_checkpoint_loads_fp32_and_bf16_and_rejects_counter(tmp_path: Path):
     cfg = _tiny_cfg(tmp_path)
     save_file(_make_tensors(cfg), str(tmp_path / "model.safetensors"))
     with Checkpoint(tmp_path, cfg) as ckpt:
@@ -77,19 +97,13 @@ def test_valid_checkpoint_loads_fp32_and_bf16_and_rejects_counter(tmp_path: Path
         with pytest.raises(KeyError, match="never reads"):
             ckpt.tensor("encoder.layers.0.conv.norm.num_batches_tracked")
 
-    # BF16 safetensors read path must work across all supported safetensors versions (>=0.4).
+    # BF16 safetensors read path must work without torch and across safetensors>=0.4.
     bf16_dir = tmp_path / "bf16"
     bf16_dir.mkdir()
     bf16_cfg = _tiny_cfg(bf16_dir)
-    bf16_tensors = {}
-    for name, arr in _make_tensors(bf16_cfg).items():
-        if name.endswith("num_batches_tracked"):
-            bf16_tensors[name] = torch.tensor(0, dtype=torch.int64)
-        elif name == "ctc_head.bias":
-            bf16_tensors[name] = torch.full(arr.shape, 1.5, dtype=torch.bfloat16)
-        else:
-            bf16_tensors[name] = torch.zeros(arr.shape, dtype=torch.bfloat16)
-    save_torch(bf16_tensors, str(bf16_dir / "model.safetensors"))
+    bf16_arrays = _make_tensors(bf16_cfg)
+    bf16_arrays["ctc_head.bias"] = np.full((16,), 1.5, dtype=np.float32)
+    _write_bf16_safetensors(bf16_dir / "model.safetensors", bf16_arrays)
     with Checkpoint(bf16_dir, bf16_cfg) as ckpt:
         b = ckpt.tensor("ctc_head.bias")
         assert b.dtype == np.float32 and b.shape == (16,)

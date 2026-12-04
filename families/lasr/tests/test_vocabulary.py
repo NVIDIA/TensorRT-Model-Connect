@@ -273,19 +273,95 @@ def test_rejects_bad_version_decoder_and_conflicting_added_tokens(tmp_path: Path
     with pytest.raises(ValueError, match="must be a boolean"):
         read_vocabulary(d_legacy_bad_flag, vocab_size=9, blank_id=0)
 
-    # Custom *_token overridden by extra_special_tokens dict follows Transformers precedence.
-    d_custom_override = tmp_path / "custom_token_override"
-    d_custom_override.mkdir()
+    # Tagged AddedToken in tokenizer_config.json with non-boolean flag must be rejected.
+    d_tagged_bad_flag = tmp_path / "tagged_bad_flag"
+    d_tagged_bad_flag.mkdir()
     _write_unigram_tokenizer(
-        d_custom_override,
+        d_tagged_bad_flag,
+        tok_cfg={
+            "tokenizer_class": "LasrTokenizer",
+            "pad_token": {"__type": "AddedToken", "content": "<epsilon>", "lstrip": 123},
+        },
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        read_vocabulary(d_tagged_bad_flag, vocab_size=9, blank_id=0)
+
+    # Custom *_token (both string and tagged AddedToken) overridden by extra_special_tokens dict follows Transformers.
+    for tag, raw_custom in (
+        ("str", SPACE_MARK + "hello"),
+        ("tagged", {"__type": "AddedToken", "content": "s", "single_word": False, "lstrip": False,
+                    "rstrip": False, "normalized": False, "special": True}),
+    ):
+        d_custom_override = tmp_path / f"custom_token_override_{tag}"
+        d_custom_override.mkdir()
+        _write_unigram_tokenizer(
+            d_custom_override,
+            tok_cfg={
+                "tokenizer_class": "LasrTokenizer",
+                "pad_token": "<epsilon>",
+                "custom_token": raw_custom,
+                "extra_special_tokens": {"custom_token": "<epsilon>"},
+            },
+        )
+        assert len(read_vocabulary(d_custom_override, vocab_size=9, blank_id=0).entries) == 9
+
+    # Tagged custom_token must NOT erase explicit model_specific_special_tokens (two-stage merge precedence).
+    d_tagged_plus_explicit = tmp_path / "tagged_plus_explicit_specific"
+    d_tagged_plus_explicit.mkdir()
+    _write_unigram_tokenizer(
+        d_tagged_plus_explicit,
         tok_cfg={
             "tokenizer_class": "LasrTokenizer",
             "pad_token": "<epsilon>",
-            "custom_token": SPACE_MARK + "hello",
+            "custom_token": {"__type": "AddedToken", "content": "<epsilon>", "single_word": False,
+                             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            "model_specific_special_tokens": {"medical_token": "s"},
+        },
+    )
+    with pytest.raises(NotImplementedError, match="marks CTC tokens"):
+        read_vocabulary(d_tagged_plus_explicit, vocab_size=9, blank_id=0)
+
+    # Malformed shadowed tagged AddedToken must still be rejected even when overridden by extra_special_tokens.
+    d_malformed_shadowed = tmp_path / "malformed_shadowed_tagged"
+    d_malformed_shadowed.mkdir()
+    _write_unigram_tokenizer(
+        d_malformed_shadowed,
+        tok_cfg={
+            "tokenizer_class": "LasrTokenizer",
+            "pad_token": "<epsilon>",
+            "custom_token": {"__type": "AddedToken", "content": "s", "lstrip": 123},
             "extra_special_tokens": {"custom_token": "<epsilon>"},
         },
     )
-    assert len(read_vocabulary(d_custom_override, vocab_size=9, blank_id=0).entries) == 9
+    with pytest.raises(ValueError, match="must be a boolean"):
+        read_vocabulary(d_malformed_shadowed, vocab_size=9, blank_id=0)
+
+    # clean_up_tokenization_spaces=true must be rejected by read_vocabulary as well.
+    d_cleanup = tmp_path / "cleanup_true"
+    d_cleanup.mkdir()
+    _write_unigram_tokenizer(
+        d_cleanup,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "clean_up_tokenization_spaces": True},
+    )
+    with pytest.raises(NotImplementedError, match="clean_up_tokenization_spaces"):
+        read_vocabulary(d_cleanup, vocab_size=9, blank_id=0)
+
+    # Shadowed legacy additional_special_tokens=['s'] with explicit extra_special_tokens=[] and extra_ids=0 is ignored.
+    d_shadowed_legacy = tmp_path / "shadowed_legacy_additional"
+    d_shadowed_legacy.mkdir()
+    _write_unigram_tokenizer(
+        d_shadowed_legacy,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0, "extra_special_tokens": []},
+    )
+    (d_shadowed_legacy / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": ["s"]}), encoding="utf-8")
+    assert len(read_vocabulary(d_shadowed_legacy, vocab_size=9, blank_id=0).entries) == 9
+    try:
+        from transformers import LasrTokenizer
+
+        assert "s" not in LasrTokenizer.from_pretrained(str(d_shadowed_legacy)).all_special_tokens
+    except ImportError:
+        pass
 
     # Named special token overridden by extra_special_tokens dict replaces the old value.
     d_named_override = tmp_path / "named_token_override"

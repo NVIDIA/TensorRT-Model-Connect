@@ -8,10 +8,12 @@ Every tensor's name, dtype and shape is verified from file headers before any da
 
 from __future__ import annotations
 
+import json
+import struct
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
-import torch
 
 from .config import LasrConfig, read_json
 
@@ -24,7 +26,31 @@ _COUNTER = "num_batches_tracked"
 def _open(path: Path):
     from safetensors import safe_open
 
-    return safe_open(str(path), framework="pt", device="cpu")
+    return safe_open(str(path), framework="numpy")
+
+
+def _read_bf16_tensor(path: Path, name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
+    """Read one BF16 tensor directly via ml_dtypes without requiring torch or safetensors' numpy.bfloat16 lookup."""
+    with path.open("rb") as fh:
+        header_len_bytes = fh.read(8)
+        if len(header_len_bytes) != 8:
+            raise ValueError(f"lasr safetensors shard is truncated: {path}")
+        (header_len,) = struct.unpack("<Q", header_len_bytes)
+        header_bytes = fh.read(header_len)
+        if len(header_bytes) != header_len:
+            raise ValueError(f"lasr safetensors header is truncated: {path}")
+        header = json.loads(header_bytes.decode("utf-8"))
+        entry = header[name]
+        start, end = entry["data_offsets"]
+        expected_bytes = int(np.prod(expected_shape, dtype=np.int64)) * 2
+        if end - start != expected_bytes:
+            raise ValueError(
+                f"lasr BF16 tensor {name} byte size {end - start} does not match shape {expected_shape}")
+        fh.seek(8 + header_len + start)
+        raw = fh.read(expected_bytes)
+        if len(raw) != expected_bytes:
+            raise ValueError(f"lasr BF16 tensor {name} payload is truncated in {path}")
+    return np.frombuffer(raw, dtype=ml_dtypes.bfloat16).reshape(expected_shape).astype(np.float32)
 
 
 def inventory(cfg: LasrConfig) -> dict[str, tuple[int, ...]]:
@@ -156,11 +182,15 @@ class Checkpoint:
                 raise NotImplementedError(f"lasr tensor {name} has shape {stored}, not {shape}")
 
     def tensor(self, name: str) -> np.ndarray:
-        """Read one floating tensor as float32 (supporting F32/F16/BF16); reject non-finite values."""
+        """Read one floating tensor as float32 (supporting F32/F16/BF16 without torch); reject non-finite values."""
         if name.endswith(_COUNTER):
             raise KeyError(f"lasr never reads {name}")
-        raw = self._handle(name).get_tensor(name)
-        value = np.asarray(raw.to(dtype=torch.float32).numpy(), dtype=np.float32)
+        handle = self._handle(name)
+        dtype = str(handle.get_slice(name).get_dtype())
+        if dtype == "BF16":
+            value = _read_bf16_tensor(self._dir / self._map[name], name, self._expected[name])
+        else:
+            value = np.asarray(handle.get_tensor(name), dtype=np.float32)
         if not np.all(np.isfinite(value)):
             raise ValueError(f"lasr tensor {name} holds non-finite values")
         return value

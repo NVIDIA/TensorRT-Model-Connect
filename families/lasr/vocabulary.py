@@ -138,6 +138,9 @@ def _is_token(value) -> bool:
 
 def _content(value, where: str) -> str:
     if isinstance(value, dict) and value.get("__type") == "AddedToken":
+        for flag in ("single_word", "lstrip", "rstrip", "normalized", "special"):
+            if flag in value and not isinstance(value[flag], bool):
+                raise ValueError(f"lasr {where}.{flag} must be a boolean, not {value[flag]!r}")
         value = value.get("content")
     if not isinstance(value, str) or not value:
         raise ValueError(f"lasr {where} is not a valid token: {value!r}")
@@ -220,7 +223,9 @@ def _registered_special(config: dict, legacy: dict | None, ctc_tokens: set[str])
         for key in list(explicit):
             if key in _NAMED_SPECIAL:
                 kwargs[key] = explicit.pop(key)
+    explicit_extra_list = isinstance(kwargs.get("extra_special_tokens"), list)
     registered: set[str] = set()
+    automatic: dict[str, object] = {}
     legacy_additional_tokens: list[str] = []
     for key, value in kwargs.items():
         if key in _NAMED_SPECIAL and value is not None:
@@ -232,17 +237,21 @@ def _registered_special(config: dict, legacy: dict | None, ctc_tokens: set[str])
                 raise ValueError(f"lasr {key} must be a list or object, not {value!r}")
             items = value.values() if isinstance(value, dict) else value
             tokens = [_content(item, key) for item in items]
-            registered.update(tokens)
             if key == "additional_special_tokens" and isinstance(value, list):
                 legacy_additional_tokens.extend(tokens)
+                # Shadowed legacy additional_special_tokens is validated by LasrTokenizer's constructor
+                # but does not override an explicit extra_special_tokens list in Transformers 5.2.0.
+                if explicit_extra_list:
+                    continue
+            registered.update(tokens)
         elif key not in _NAMED_SPECIAL and key.endswith("_token") and _is_token(value):
-            registered.add(_content(value, key))
-    if explicit is not None:
-        for key, value in explicit.items():
-            if not _is_token(value):
-                raise ValueError(f"lasr model_specific_special_tokens.{key} must be a token, not {value!r}")
-            registered.add(_content(value, f"model_specific_special_tokens.{key}"))
-    explicit_extra_list = isinstance(kwargs.get("extra_special_tokens"), list)
+            _content(value, key)
+            automatic[key] = value
+    merged_specific = {**automatic, **(explicit or {})}
+    for key, value in merged_specific.items():
+        if not _is_token(value):
+            raise ValueError(f"lasr model_specific_special_tokens.{key} must be a token, not {value!r}")
+        registered.add(_content(value, f"model_specific_special_tokens.{key}"))
     declared_legacy_extra = [token for token in legacy_additional_tokens if "<extra_id_" in token]
     if raw_extra_ids > 0:
         if declared_legacy_extra:
@@ -291,6 +300,11 @@ def check_tokenizer_config(model_dir: Path, tokenizer: dict, by_id: dict[int, st
         # Transformers 5.2.0 only applies added_tokens.json when added_tokens_decoder is absent.
         _check_added_tokens_json(model_dir, by_id, vocab_size)
     legacy = read_json(legacy_path) if not has_modern_decoder and legacy_path.is_file() else None
+    cleanup = config.get("clean_up_tokenization_spaces", False)
+    if not isinstance(cleanup, bool):
+        raise ValueError(f"lasr tokenizer_config.json clean_up_tokenization_spaces must be a boolean, not {cleanup!r}")
+    if cleanup:
+        raise NotImplementedError("lasr does not support clean_up_tokenization_spaces=true")
     ctc_tokens = {by_id[i] for i in range(vocab_size) if i in by_id}
     registered = _registered_special(config, legacy, ctc_tokens)
     extra = (registered & ctc_tokens) - special
