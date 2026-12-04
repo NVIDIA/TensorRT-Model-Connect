@@ -181,6 +181,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "informer"
     requests = fixtures()
     record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
@@ -208,7 +213,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "informer_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "informer_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -221,7 +226,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         path = tmp_path / "request.json"
         path.write_text(json.dumps(requests[0]))
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "forecast-conditioned",
             str(bundle),
             "--runtime-root",
