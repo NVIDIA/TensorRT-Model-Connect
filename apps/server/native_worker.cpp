@@ -764,12 +764,7 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
             [&](const std::string& prompt, const std::string& path, const Json& request) {
                 const auto config = image_config(request);
                 const auto started = std::chrono::steady_clock::now();
-                trtmc::ImageResult result;
-                try {
-                    result = image->generate_image(prompt, config);
-                } catch (const std::invalid_argument& error) {
-                    throw ProtocolError(error.what());
-                }
+                const auto result = image->generate_image(prompt, config);
                 const auto wall_ms = std::chrono::duration<double, std::milli>(
                                          std::chrono::steady_clock::now() - started)
                                          .count();
