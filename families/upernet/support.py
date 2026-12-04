@@ -12,6 +12,9 @@ _describe = family_support(model_types=("upernet",), tasks=("segmentation",),
 
 
 def describe(metadata):
-    if metadata.config.get("backbone_config", {}).get("model_type") != "swin":
+    if metadata.model_type != "upernet":
+        return None
+    backbone = metadata.config.get("backbone_config")
+    if not isinstance(backbone, dict) or backbone.get("model_type") != "swin":
         return None
     return _describe(metadata)

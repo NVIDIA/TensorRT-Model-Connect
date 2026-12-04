@@ -108,7 +108,7 @@ def _window_attention(network, x, weights, prefix, heads, window, mask, dtype):
         (0, 2, 1, 3, 4), (1, height, width, channels))
 
 
-def _block(network, x, weights, prefix, heads, window, shift, dtype):
+def _block(network, x, weights, prefix, heads, window, shift, epsilon, dtype):
     shape = tuple(int(v) for v in x.shape)
     height, width = shape[1], shape[2]
     padded_h = int(math.ceil(height / window)) * window
@@ -117,7 +117,7 @@ def _block(network, x, weights, prefix, heads, window, shift, dtype):
     residual = x
     hidden = g.add_layer_norm(network, x, weights[f"{prefix}.layernorm_before.weight"],
                               weights[f"{prefix}.layernorm_before.bias"],
-                              _LAYER_NORM_EPS, dtype=dtype)
+                              epsilon, dtype=dtype)
     hidden = g.pad_hwc(network, hidden, padded_h, padded_w, dtype=dtype)
     mask = None
     if shift:
@@ -132,7 +132,7 @@ def _block(network, x, weights, prefix, heads, window, shift, dtype):
     residual = x
     hidden = g.add_layer_norm(network, x, weights[f"{prefix}.layernorm_after.weight"],
                               weights[f"{prefix}.layernorm_after.bias"],
-                              _LAYER_NORM_EPS, dtype=dtype)
+                              epsilon, dtype=dtype)
     hidden = g.add_gelu(network, g.add_linear(
         network, hidden, weights[f"{prefix}.intermediate.dense.weight"],
         weights[f"{prefix}.intermediate.dense.bias"], dtype=dtype))
@@ -168,7 +168,11 @@ def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float
     depths = cfg["depths"]
     heads = cfg["num_heads"]
     wanted = set(cfg["out_indices"])
+    epsilon = cfg.get("layer_norm_eps", _LAYER_NORM_EPS)
 
+    height, width = map(int, pixels.shape[2:])
+    if height % patch or width % patch:
+        raise ValueError("upernet requires image dimensions divisible by the Swin patch size")
     embedded = g.add_conv2d(
         network, pixels,
         weights[f"{prefix}.embeddings.patch_embeddings.projection.weight"],
@@ -189,7 +193,7 @@ def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float
             shift = window // 2 if block % 2 else 0
             x = _block(network, x, weights,
                        f"{prefix}.encoder.layers.{stage}.blocks.{block}",
-                       heads[stage], window, shift, dtype)
+                       heads[stage], window, shift, epsilon, dtype)
             if debug is not None and stage == 0:
                 debug[f"L0B{block}"] = x
         # out_indices is one-based: stage zero emits the stage1 feature map.

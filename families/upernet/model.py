@@ -17,8 +17,9 @@ from .swin import build_swin
 
 
 def validate_config(config):
-    backbone = config.get("backbone_config", {})
-    if config.get("model_type") != "upernet" or backbone.get("model_type") != "swin":
+    backbone = config.get("backbone_config")
+    if (config.get("model_type") != "upernet" or not isinstance(backbone, dict)
+            or backbone.get("model_type") != "swin"):
         raise ValueError("upernet requires a Swin backbone")
     if backbone.get("use_absolute_embeddings", False) or backbone.get("hidden_act") != "gelu":
         raise NotImplementedError("upernet requires relative-position Swin and exact GELU")
@@ -162,9 +163,12 @@ def build(request, writer):
         raise NotImplementedError("upernet does not support quantization")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
-    validate_config(config)
+    backbone = validate_config(config)
     processor = json.loads((root / "preprocessor_config.json").read_text())
     height, width = preprocessing(processor)
+    patch = backbone.get("patch_size")
+    if type(patch) is not int or patch <= 0 or height % patch or width % patch:
+        raise ValueError("upernet requires image dimensions divisible by the Swin patch size")
     if request.image_height not in (None, height) or request.image_width not in (None, width):
         raise NotImplementedError("upernet uses the checkpoint preprocessing dimensions")
     with safe_open(str(root / "model.safetensors"), framework="numpy") as source:

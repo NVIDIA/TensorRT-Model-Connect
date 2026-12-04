@@ -9,6 +9,7 @@
 #include "trtmc/task.h"
 
 #include <memory>
+#include <mutex>
 
 namespace trtmc::upernet {
 
@@ -23,6 +24,7 @@ class Pipeline final : public ISegmentation {
     SegmentResult segment(const float* pixels, std::int32_t height, std::int32_t width) override;
 
   private:
+    std::mutex segmentation_mutex_;
     std::unique_ptr<ITrtModule> module_;
     Config config_;
 };

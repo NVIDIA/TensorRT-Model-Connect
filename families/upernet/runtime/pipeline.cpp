@@ -19,6 +19,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> module, Config config)
 }
 
 SegmentResult Pipeline::segment(const float* pixels, std::int32_t height, std::int32_t width) {
+    const std::lock_guard<std::mutex> lock(segmentation_mutex_);
     if (!pixels || height <= 0 || width <= 0 || height > 8192 || width > 8192)
         throw std::invalid_argument("upernet requires a nonempty RGB image with dimensions at most 8192");
     const auto count = static_cast<std::size_t>(height) * width * 3;
