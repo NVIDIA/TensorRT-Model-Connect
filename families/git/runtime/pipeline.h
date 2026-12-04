@@ -26,7 +26,8 @@ struct Config {
 class Pipeline final : public IVisionLanguageGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> prefill,
-             std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
+             std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
+             Config config);
     TextResult generate(const std::string& prompt, const float* image_pixels,
                         std::int32_t image_height, std::int32_t image_width,
                         const TextGenerationConfig& config = {}) override;

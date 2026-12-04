@@ -111,9 +111,9 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h, std::int32_t input_w,
-                                 std::int32_t output_h, std::int32_t output_w,
-                                 GitResample resample) {
+std::vector<float> resize_horizontal_first(const float* source, std::int32_t input_h,
+                                           std::int32_t input_w, std::int32_t output_h,
+                                           std::int32_t output_w, GitResample resample) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
@@ -165,8 +165,8 @@ std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std:
             for (std::int32_t channel = 0; channel < 3; ++channel)
                 transposed[(static_cast<std::size_t>(x) * input_h + y) * 3U + channel] =
                     source[(static_cast<std::size_t>(y) * input_w + x) * 3U + channel];
-    const auto resized = resize_horizontal_first(transposed.data(), input_w, input_h,
-                                                  output_w, output_h, resample);
+    const auto resized =
+        resize_horizontal_first(transposed.data(), input_w, input_h, output_w, output_h, resample);
     std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
     for (std::int32_t y = 0; y < output_h; ++y)
         for (std::int32_t x = 0; x < output_w; ++x)
@@ -206,8 +206,8 @@ std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t 
     const auto resized_w = image_width <= image_height ? config.shortest_edge : scaled_longest;
     if (resized_h < config.input_image_h || resized_w < config.input_image_w)
         throw std::invalid_argument("git resized image cannot cover its center crop");
-    const auto resized = resize_pillow(image_pixels, image_height, image_width,
-                                       resized_h, resized_w, config.resample);
+    const auto resized = resize_pillow(image_pixels, image_height, image_width, resized_h,
+                                       resized_w, config.resample);
     const auto crop_y = (resized_h - config.input_image_h) / 2;
     const auto crop_x = (resized_w - config.input_image_w) / 2;
 
@@ -215,7 +215,8 @@ std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t 
     std::vector<float> pixel_values(3U * plane);
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source = static_cast<std::size_t>(((crop_y + y) * resized_w + crop_x + x) * 3);
+            const auto source =
+                static_cast<std::size_t>(((crop_y + y) * resized_w + crop_x + x) * 3);
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +

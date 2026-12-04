@@ -469,10 +469,9 @@ class WordPieceTokenizer final : public ITokenizer {
     static bool is_word_char(char32_t cp) {
         const auto type = u_charType(cp);
         return u_hasBinaryProperty(cp, UCHAR_ALPHABETIC) ||
-               u_hasBinaryProperty(cp, UCHAR_JOIN_CONTROL) ||
-               type == U_NON_SPACING_MARK || type == U_COMBINING_SPACING_MARK ||
-               type == U_ENCLOSING_MARK || type == U_DECIMAL_DIGIT_NUMBER ||
-               type == U_CONNECTOR_PUNCTUATION;
+               u_hasBinaryProperty(cp, UCHAR_JOIN_CONTROL) || type == U_NON_SPACING_MARK ||
+               type == U_COMBINING_SPACING_MARK || type == U_ENCLOSING_MARK ||
+               type == U_DECIMAL_DIGIT_NUMBER || type == U_CONNECTOR_PUNCTUATION;
     }
 
     static bool at_word_boundaries(const std::string& text, std::size_t start, std::size_t end) {
@@ -619,7 +618,8 @@ class WordPieceTokenizer final : public ITokenizer {
                 // BERT's raw special tokens must bypass lowercasing and punctuation splitting.
                 if (!tok.value("normalized", false)) {
                     if (tok.value("lstrip", false) || tok.value("rstrip", false))
-                        throw std::invalid_argument("git unsupported raw WordPiece whitespace stripping");
+                        throw std::invalid_argument(
+                            "git unsupported raw WordPiece whitespace stripping");
                     mRawSpecialTokens.emplace_back(id, tok.value("single_word", false));
                 }
             }
@@ -642,7 +642,8 @@ class WordPieceTokenizer final : public ITokenizer {
             throw std::invalid_argument("git invalid WordPiece framing token");
         const auto id = checked_token_id(entry[1]);
         if (id_for_token(entry[0].get_ref<const std::string&>()) != id)
-            throw std::invalid_argument("git WordPiece framing token does not match the vocabulary");
+            throw std::invalid_argument(
+                "git WordPiece framing token does not match the vocabulary");
         return id;
     }
 
