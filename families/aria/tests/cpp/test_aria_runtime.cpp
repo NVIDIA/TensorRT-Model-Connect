@@ -171,24 +171,28 @@ void test_tokenizer() {
     // Added tokens split before normalization; each non-added segment gets Prepended ▁.
     const auto ids = tok->encode("a<|img|>b");
     check(ids.size() == 3, "a<|img|>b produces 3 tokens");
-    check(ids[0] == tok->id_for_token("\xE2\x96\x81"
-                                      "a"),
-          "segment before added token prepends ▁");
-    check(ids[1] == tok->id_for_token("<|img|>"), "added token matched verbatim");
-    check(ids[2] == tok->id_for_token("\xE2\x96\x81"
-                                      "b"),
-          "segment after added token prepends ▁");
+    if (ids.size() == 3) {
+        check(ids[0] == tok->id_for_token("\xE2\x96\x81"
+                                          "a"),
+              "segment before added token prepends ▁");
+        check(ids[1] == tok->id_for_token("<|img|>"), "added token matched verbatim");
+        check(ids[2] == tok->id_for_token("\xE2\x96\x81"
+                                          "b"),
+              "segment after added token prepends ▁");
+    }
     check(tok->decode(ids, true) == "a b",
           "decode skips special <|img|> and strips 1 leading space");
 
     // Non-special added tokens (digits) split without merging into BPE.
     const auto dig_ids = tok->encode("hi 01");
     check(dig_ids.size() == 4, "hi 01 -> [▁hi, ▁, 0, 1]");
-    check(dig_ids[0] == tok->id_for_token("\xE2\x96\x81"
-                                          "hi"),
-          "BPE merge ▁+h+i");
-    check(dig_ids[2] == tok->id_for_token("0") && dig_ids[3] == tok->id_for_token("1"),
-          "non-special added digits preserved");
+    if (dig_ids.size() == 4) {
+        check(dig_ids[0] == tok->id_for_token("\xE2\x96\x81"
+                                              "hi"),
+              "BPE merge ▁+h+i");
+        check(dig_ids[2] == tok->id_for_token("0") && dig_ids[3] == tok->id_for_token("1"),
+              "non-special added digits preserved");
+    }
 
     // Byte fallback on unknown UTF-8 and malformed UTF-8 (whole-run ByteFallback semantics).
     const std::string bad_utf8("\xFF\xFE", 2);
@@ -261,19 +265,26 @@ void test_image_preprocess() {
     const auto out = preprocess_image(rgb.data(), 20, 40, cfg);
     check(out.resized_height == 28 && out.resized_width == 56, "landscape resize dimensions");
     check(out.pixel_values.size() == 3U * 56U * 56U, "pixel_values CHW size");
-    // Valid top-left pixel (255 -> 1.0), padded bottom-left pixel (0 -> -1.0).
-    check(std::abs(out.pixel_values[0] - 1.0F) < 1e-5F, "valid white pixel normalized to +1");
-    check(std::abs(out.pixel_values[28 * 56] - (-1.0F)) < 1e-5F, "padded pixel normalized to -1");
-    // Patch mask: rows 0..1 valid (0.0), rows 2..3 masked (-1e9).
-    for (int py = 0; py < 4; ++py) {
-        for (int px = 0; px < 4; ++px) {
-            const float m = out.patch_attention_mask[static_cast<std::size_t>(py * 4 + px)];
-            const bool expect_valid = (py < 2);
-            check(expect_valid ? (m == 0.0F) : (std::isinf(m) && m < 0.0F),
-                  "patch_attention_mask validity");
-            if (!expect_valid) {
-                check(out.position_ids[static_cast<std::size_t>(py * 4 + px)] == 0,
-                      "masked patch position_id is 0");
+    check(out.patch_attention_mask.size() == 16U, "patch_attention_mask size");
+    check(out.position_ids.size() == 16U, "position_ids size");
+    if (out.pixel_values.size() == 3U * 56U * 56U) {
+        // Valid top-left pixel (255 -> 1.0), padded bottom-left pixel (0 -> -1.0).
+        check(std::abs(out.pixel_values[0] - 1.0F) < 1e-5F, "valid white pixel normalized to +1");
+        check(std::abs(out.pixel_values[28 * 56] - (-1.0F)) < 1e-5F,
+              "padded pixel normalized to -1");
+    }
+    // Patch mask: rows 0..1 valid (0.0), rows 2..3 masked (-inf).
+    if (out.patch_attention_mask.size() == 16U && out.position_ids.size() == 16U) {
+        for (int py = 0; py < 4; ++py) {
+            for (int px = 0; px < 4; ++px) {
+                const float m = out.patch_attention_mask[static_cast<std::size_t>(py * 4 + px)];
+                const bool expect_valid = (py < 2);
+                check(expect_valid ? (m == 0.0F) : (std::isinf(m) && m < 0.0F),
+                      "patch_attention_mask validity");
+                if (!expect_valid) {
+                    check(out.position_ids[static_cast<std::size_t>(py * 4 + px)] == 0,
+                          "masked patch position_id is 0");
+                }
             }
         }
     }
@@ -351,7 +362,8 @@ void test_prompt_and_sampler() {
     RequestContext tight_ctx{tight_cfg, *tok, 100, static_cast<int32_t>(tok->vocab_size()),
                              tok->id_for_token("<|img|>")};
     trtmc::internal::ImageView null_img{nullptr, 0, 0, 0, 3, trtmc::internal::ImageFormat::UInt8};
-    std::vector<trtmc::internal::ImagesTextPart> too_many{img, null_img};
+    // Put null_img first so the capacity check must reject before any image preprocessing runs.
+    std::vector<trtmc::internal::ImagesTextPart> too_many{null_img, img};
     trtmc::internal::ImagesTextMessage too_many_msg{trtmc::internal::MessageRole::User,
                                                     {too_many.data(), too_many.size()}};
     trtmc::internal::ImagesTextToTextRequest too_many_req{{&too_many_msg, 1}, {}};
@@ -468,6 +480,25 @@ void test_prompt_and_sampler() {
             always_zero = false;
     }
     check(always_zero, "default top_k=1 and top_p=1.0 stays greedy argmax");
+
+    // Two samplers with the same explicit seed replay identical stochastic token sequences.
+    const SamplingConfig seeded_cfg{1.0, 1, 0.9, 12345};
+    Sampler seeded_a(seeded_cfg);
+    Sampler seeded_b(seeded_cfg);
+    const std::vector<float> four_equal{1.0F, 1.0F, 1.0F, 1.0F};
+    std::vector<int32_t> seq_a;
+    std::vector<int32_t> seq_b;
+    seq_a.reserve(32);
+    seq_b.reserve(32);
+    bool saw_variation = false;
+    for (int i = 0; i < 32; ++i) {
+        seq_a.push_back(seeded_a.sample(four_equal));
+        seq_b.push_back(seeded_b.sample(four_equal));
+        if (seq_a.back() != seq_a.front())
+            saw_variation = true;
+    }
+    check(seq_a == seq_b, "same explicit seed reproduces identical stochastic sequence");
+    check(saw_variation, "seeded nucleus sampling produces non-constant draws");
 }
 
 } // namespace
