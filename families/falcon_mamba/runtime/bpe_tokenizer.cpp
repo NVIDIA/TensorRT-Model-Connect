@@ -16,6 +16,8 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/locid.h>
+#include <unicode/regex.h>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unordered_map>
@@ -147,418 +149,61 @@ static const ByteEncoderTables& byte_tables() {
     return tables;
 }
 
-// ─── Hand-written BPE pre-tokenizer ───
-//
-// Supports two regex variants:
-//
-// GPT-2 (used by GPT-2, Falcon, OPT):
-//   'contractions| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-//
-// Qwen3 (used by Qwen3, LLaMA-3, Mistral, Phi):
-//   (?i:contractions)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|
-//   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-//
-// Key differences: Qwen3 allows any non-CR/LF/letter/digit as optional prefix before
-// letters, matches single digits, and has explicit newline handling.
+constexpr std::string_view kByteLevelPattern =
+    R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
+constexpr std::string_view kCheckpointPunctuation =
+    R"([\p{P}\u0021-\u002f\u003a-\u0040\u005b-\u0060\u007b-\u007e]+)";
+constexpr std::string_view kCheckpointNumbers = R"(\p{N}+)";
+constexpr std::string_view kCheckpointDigitGroup = "[0-9][0-9][0-9]";
 
-namespace pretok {
-
-enum class Variant { kMamba, kQwen3, kBloom, kDeepSeek, kClip };
-
-// ── Character classification ──
-
-inline bool is_letter(char32_t cp) {
-    return (U_GET_GC_MASK(static_cast<UChar32>(cp)) & U_GC_L_MASK) != 0;
+std::unique_ptr<icu::RegexPattern> compile_regex(std::string_view pattern) {
+    UErrorCode status = U_ZERO_ERROR;
+    std::unique_ptr<icu::RegexPattern> regex(
+        icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(pattern), 0, status));
+    if (!regex || U_FAILURE(status))
+        throw std::runtime_error("falcon_mamba could not compile the pre-tokenizer pattern");
+    return regex;
 }
 
-inline bool is_digit(char32_t cp) {
-    return (U_GET_GC_MASK(static_cast<UChar32>(cp)) & U_GC_N_MASK) != 0;
+std::vector<std::string> split_with_regex(const std::string& text, const icu::RegexPattern* regex) {
+    if (text.empty())
+        return {};
+    if (!regex)
+        return {text};
+    const auto input = icu::UnicodeString::fromUTF8(text);
+    UErrorCode status = U_ZERO_ERROR;
+    std::unique_ptr<icu::RegexMatcher> matcher(regex->matcher(input, status));
+    if (!matcher || U_FAILURE(status))
+        throw std::runtime_error("falcon_mamba could not initialize the pre-tokenizer matcher");
+    matcher->setTimeLimit(100, status);
+    std::vector<std::string> pieces;
+    auto append = [&](int32_t start, int32_t end) {
+        if (start < end)
+            input.tempSubStringBetween(start, end).toUTF8String(pieces.emplace_back());
+    };
+    int32_t end = 0;
+    while (matcher->find(status)) {
+        const auto start = matcher->start(status);
+        append(end, start);
+        end = matcher->end(status);
+        append(start, end);
+    }
+    if (U_FAILURE(status))
+        throw std::runtime_error("falcon_mamba pre-tokenizer regex matching failed");
+    append(end, input.length());
+    return pieces;
 }
 
-inline bool is_whitespace(char32_t cp) {
+bool is_whitespace(char32_t cp) {
     return u_isUWhiteSpace(static_cast<UChar32>(cp));
 }
 
-// BLOOM punctuation set: .,!?...
-constexpr char32_t kBloomPunct[] = {
-    '.',    ',', '!', '?',
-    0x2026, // ellipsis
-    0x3002, // ideographic full stop
-    0xFF0C, // fullwidth comma
-    0x3001, // ideographic comma
-    0x0964, // Devanagari danda
-    0x06D4, // Arabic full stop
-    0x060C, // Arabic comma
-};
-
-inline bool is_bloom_punct(char32_t cp) {
-    for (auto c : kBloomPunct) {
-        if (cp == c)
-            return true;
-    }
-    return false;
-}
-
-inline bool is_newline(char32_t cp) {
-    return cp == '\n' || cp == '\r';
-}
-
-// Is this char a valid optional prefix before a word?
-// GPT-2/BLOOM: only space (0x20)
-// Qwen3: any char except CR, LF, letter, digit
-// DeepSeek: any whitespace (\s?)
-inline bool is_prefix(char32_t cp, Variant v) {
-    if (v == Variant::kClip) {
-        return false;
-    }
-    if (v == Variant::kQwen3) {
-        return !is_newline(cp) && !is_letter(cp) && !is_digit(cp);
-    }
-    if (v == Variant::kDeepSeek) {
-        return is_whitespace(cp);
-    }
-    return cp == ' ';
-}
-
-// BLOOM word char: not whitespace and not BLOOM punctuation
-inline bool is_bloom_word_char(char32_t cp) {
-    // The serialized regex is `[^(\s|[.,!?…。，、।۔،])]`. Parentheses and
-    // the pipe are literal members of that negated character class.
-    return !is_whitespace(cp) && !is_bloom_punct(cp) && cp != '(' && cp != ')' && cp != '|';
-}
-
-// ── Scanning helpers (advance pointer past matching chars) ──
-
-inline void scan_letters(const char*& p, const char* end) {
-    while (p < end) {
-        const char* peek = p;
-        if (!is_letter(read_utf8(peek, end)))
-            break;
-        p = peek;
-    }
-}
-
-inline void scan_digits(const char*& p, const char* end, int max_group = 0) {
-    int count = 0;
-    while (p < end) {
-        if (max_group > 0 && count >= max_group)
-            break;
-        const char* peek = p;
-        if (!is_digit(read_utf8(peek, end)))
-            break;
-        p = peek;
-        ++count;
-    }
-}
-
-inline void scan_others(const char*& p, const char* end) {
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (is_whitespace(nc) || is_letter(nc) || is_digit(nc))
-            break;
-        p = peek;
-    }
-}
-
-inline void scan_newlines(const char*& p, const char* end) {
-    while (p < end) {
-        const char* peek = p;
-        if (!is_newline(read_utf8(peek, end)))
-            break;
-        p = peek;
-    }
-}
-
-inline void scan_all_whitespace(const char*& p, const char* end) {
-    while (p < end) {
-        const char* peek = p;
-        if (!is_whitespace(read_utf8(peek, end)))
-            break;
-        p = peek;
-    }
-}
-
-// Qwen3 regex branch: \s*[\r\n]+
-// Consume any leading whitespace up to the first newline, then consume the
-// contiguous newline run itself, but stop before whitespace that follows the
-// last newline.
-inline void scan_qwen3_newline_chunk(char32_t first_cp, const char*& p, const char* end) {
-    bool saw_newline = is_newline(first_cp);
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!saw_newline) {
-            if (is_newline(nc)) {
-                saw_newline = true;
-                p = peek;
-                continue;
-            }
-            if (is_whitespace(nc)) {
-                p = peek;
-                continue;
-            }
-            break;
-        }
-        if (!is_newline(nc))
-            break;
-        p = peek;
-    }
-}
-
-inline void scan_bloom_words(const char*& p, const char* end) {
-    while (p < end) {
-        const char* peek = p;
-        if (!is_bloom_word_char(read_utf8(peek, end)))
-            break;
-        p = peek;
-    }
-}
-
-// Emit whitespace run, leaving last ws char for next token's optional prefix
-inline void emit_whitespace_leave_last(const char*& p, const char* end, const char* start,
-                                       std::vector<std::string>& result) {
-    const char* last_ws_start = start;
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!is_whitespace(nc))
-            break;
-        last_ws_start = p;
-        p = peek;
-    }
-    if (p < end && last_ws_start > start) {
-        p = last_ws_start;
-    }
-    result.emplace_back(start, p);
-}
-
-// ── Contraction matching ──
-
-inline bool is_two_char_contraction(char c1, char c2) {
-    return (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l');
-}
-
-// Returns length of contraction suffix after apostrophe ('s 't 'm 'd 're 've 'll)
-inline int match_contraction_suffix(const char* p, const char* end) {
-    if (p >= end)
-        return 0;
-    char c = *p;
-    if (c == 's' || c == 't' || c == 'm' || c == 'd')
-        return 1;
-    if (end - p >= 2 && is_two_char_contraction(c, p[1]))
-        return 2;
-    return 0;
-}
-
-// ── GPT-2/Qwen3 pre-tokenize dispatch helpers ──
-
-// Handle apostrophe: either contraction or "other" chars run
-inline bool try_contraction(char32_t cp, const char*& p, const char* end, const char* start,
-                            std::vector<std::string>& result) {
-    if (cp != '\'')
-        return false;
-    int suffix = match_contraction_suffix(p, end);
-    if (suffix > 0) {
-        p += suffix;
-    } else {
-        scan_others(p, end);
-    }
-    result.emplace_back(start, p);
-    return true;
-}
-
-// Handle optional prefix + letter/digit/other run
-inline bool try_prefix_run(char32_t cp, const char*& p, const char* end, const char* start,
-                           Variant variant, std::vector<std::string>& result) {
-    if (!is_prefix(cp, variant) || p >= end)
-        return false;
-    const char* after_prefix = p;
-    char32_t next_cp = read_utf8(p, end);
-
-    if (is_letter(next_cp)) {
-        scan_letters(p, end);
-        result.emplace_back(start, p);
-        return true;
-    }
-    if (is_digit(next_cp)) {
-        // The regex prefix [^\r\n\p{L}\p{N}]? only applies before \p{L}+ (letters).
-        // Digits are matched by standalone \p{N} — no prefix. Back up so the
-        // digit is handled by try_simple_run instead.
-        if (variant == Variant::kQwen3) {
-            p = after_prefix;
-            return false;
-        }
-        scan_digits(p, end);
-        result.emplace_back(start, p);
-        return true;
-    }
-    if (!is_whitespace(next_cp)) {
-        scan_others(p, end);
-        if (variant == Variant::kQwen3)
-            scan_newlines(p, end);
-        result.emplace_back(start, p);
-        return true;
-    }
-    // Prefix followed by whitespace — back up, let whitespace handler deal with it
-    p = after_prefix;
-    return false;
-}
-
-// Check if a whitespace run contains any newline character
-inline bool has_newline_in_ws(char32_t first_cp, const char* p, const char* end) {
-    if (is_newline(first_cp))
-        return true;
-    const char* scan = p;
-    while (scan < end) {
-        const char* peek = scan;
-        char32_t nc = read_utf8(peek, end);
-        if (!is_whitespace(nc))
-            break;
-        if (is_newline(nc))
-            return true;
-        scan = peek;
-    }
-    return false;
-}
-
-// Handle whitespace (Qwen3 newline sequences + general whitespace)
-inline bool try_whitespace_run(char32_t cp, const char*& p, const char* end, const char* start,
-                               Variant variant, std::vector<std::string>& result) {
-    if (!is_whitespace(cp))
-        return false;
-
-    // kClip is selected only for CLIP's Removed + inverted Split contract,
-    // which retains regex matches and removes the gaps. Whitespace therefore
-    // never reaches ByteLevel.
-    if (variant == Variant::kClip) {
-        scan_all_whitespace(p, end);
-        return true;
-    }
-
-    // Qwen3: \s*[\r\n]+ — newline sequences take priority
-    if (variant == Variant::kQwen3 && has_newline_in_ws(cp, p, end)) {
-        scan_qwen3_newline_chunk(cp, p, end);
-        result.emplace_back(start, p);
-        return true;
-    }
-
-    // General whitespace: leave last ws char for next token's prefix
-    emit_whitespace_leave_last(p, end, start, result);
-    return true;
-}
-
-// Handle letter or digit run (no prefix)
-inline bool try_simple_run(char32_t cp, const char*& p, const char* end, const char* start,
-                           Variant variant, std::vector<std::string>& result, int digit_group = 0) {
-    if (is_letter(cp)) {
-        scan_letters(p, end);
-        result.emplace_back(start, p);
-        return true;
-    }
-    if (is_digit(cp)) {
-        if (variant == Variant::kQwen3) {
-            if (digit_group > 1)
-                scan_digits(p, end, digit_group - 1);
-        } else if (variant != Variant::kClip) {
-            scan_digits(p, end);
-        }
-        result.emplace_back(start, p);
-        return true;
-    }
-    return false;
-}
-
-// ── Main pre-tokenize functions ──
-
-std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
-                                      int digit_group = 0) {
-    std::vector<std::string> result;
-    if (text.empty())
-        return result;
-
-    const char* p = text.data();
-    const char* end = p + text.size();
-
-    while (p < end) {
-        const char* start = p;
-        char32_t cp = read_utf8(p, end);
-
-        if (try_contraction(cp, p, end, start, result))
-            continue;
-        if (try_prefix_run(cp, p, end, start, variant, result))
-            continue;
-        if (try_whitespace_run(cp, p, end, start, variant, result))
-            continue;
-        if (try_simple_run(cp, p, end, start, variant, result, digit_group))
-            continue;
-
-        // Other chars (punctuation/symbols)
-        scan_others(p, end);
-        if (variant == pretok::Variant::kQwen3) {
-            // Qwen3's ` ?[^\s\p{L}\p{N}]+[\r\n]*` keeps trailing newlines
-            // attached to punctuation/symbol runs even without an optional prefix.
-            scan_newlines(p, end);
-        }
-        result.emplace_back(start, p);
-    }
-
+std::string join_text(const std::vector<std::string>& pieces) {
+    std::string result;
+    for (const auto& piece : pieces)
+        result += piece;
     return result;
 }
-
-// Return the end of a BLOOM Split-regex match beginning at `start`.
-// The regex is " ?[^(\s|[.,!?...])]+": an optional ASCII space followed by
-// one or more non-whitespace, non-punctuation characters.
-const char* bloom_match_end(const char* start, const char* end) {
-    const char* p = start;
-    char32_t cp = read_utf8(p, end);
-    if (cp == ' ') {
-        if (p >= end)
-            return nullptr;
-        cp = read_utf8(p, end);
-        if (!is_bloom_word_char(cp))
-            return nullptr;
-    } else if (!is_bloom_word_char(cp)) {
-        return nullptr;
-    }
-    scan_bloom_words(p, end);
-    return p;
-}
-
-// BLOOM uses Split(..., behavior="Isolated", invert=false) followed by
-// ByteLevel(use_regex=false). Regex matches are isolated, while every
-// contiguous unmatched span remains a single pre-token. In particular,
-// punctuation and adjacent newlines must stay together so BPE can merge
-// strings such as ".\n\n".
-std::vector<std::string> bloom_pre_tokenize(const std::string& text) {
-    std::vector<std::string> result;
-    if (text.empty())
-        return result;
-
-    const char* p = text.data();
-    const char* end = p + text.size();
-
-    while (p < end) {
-        const char* start = p;
-        if (const char* match_end = bloom_match_end(start, end)) {
-            result.emplace_back(start, match_end);
-            p = match_end;
-            continue;
-        }
-
-        // Preserve one contiguous unmatched span until the next regex match.
-        read_utf8(p, end);
-        while (p < end && bloom_match_end(p, end) == nullptr)
-            read_utf8(p, end);
-        result.emplace_back(start, p);
-    }
-
-    return result;
-}
-
-} // namespace pretok
-
-// ─── BpeTokenizer implementation ───
 
 class BpeTokenizer final : public ITokenizer {
   public:
@@ -572,13 +217,12 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
-        const auto normalized = normalize_text(text);
         if (mIsSentencePiece) {
-            encode_sentencepiece(normalized, result);
+            encode_sentencepiece(text, result);
         } else if (mIsMetaspace) {
-            encode_metaspace(normalized, result);
+            encode_metaspace(text, result);
         } else {
-            encode_bytelevel(normalized, result);
+            encode_bytelevel(text, result);
         }
     }
 
@@ -589,11 +233,18 @@ class BpeTokenizer final : public ITokenizer {
                 result.push_back(bos_id);
         }
 
-        for (const auto& seg : split_added_tokens(text)) {
-            if (seg.added_id >= 0)
-                result.push_back(seg.added_id);
-            else
-                encode_segment(seg.text, result);
+        for (const auto& raw : split_added_tokens(text, mAddedTokenPatterns)) {
+            if (raw.added_id >= 0) {
+                result.push_back(raw.added_id);
+                continue;
+            }
+            for (const auto& segment :
+                 split_added_tokens(normalize_text(raw.text), mNormalizedAddedTokenPatterns)) {
+                if (segment.added_id >= 0)
+                    result.push_back(segment.added_id);
+                else
+                    encode_segment(segment.text, result);
+            }
         }
 
         if (mAddSpecialTokens) {
@@ -646,7 +297,7 @@ class BpeTokenizer final : public ITokenizer {
         while (cursor < end) {
             const char* char_start = cursor;
             const char32_t cp = read_utf8(cursor, end);
-            if (mNormalizeWhitespace && pretok::is_whitespace(cp)) {
+            if (mNormalizeWhitespace && is_whitespace(cp)) {
                 if (!previous_was_whitespace) {
                     normalized.push_back(' ');
                 }
@@ -656,6 +307,10 @@ class BpeTokenizer final : public ITokenizer {
             previous_was_whitespace = false;
             if (mNormalizeLowercase && cp >= 'A' && cp <= 'Z') {
                 normalized.push_back(static_cast<char>(cp - 'A' + 'a'));
+            } else if (mNormalizeLowercase && cp > 127) {
+                icu::UnicodeString(static_cast<UChar32>(cp))
+                    .toLower(icu::Locale::getRoot())
+                    .toUTF8String(normalized);
             } else {
                 normalized.append(char_start, cursor);
             }
@@ -674,6 +329,8 @@ class BpeTokenizer final : public ITokenizer {
         std::string content;
         int32_t id;
         bool single_word;
+        bool lstrip;
+        bool rstrip;
     };
 
     static bool word_character(char32_t cp) {
@@ -684,53 +341,76 @@ class BpeTokenizer final : public ITokenizer {
                u_hasBinaryProperty(character, UCHAR_JOIN_CONTROL);
     }
 
+    static size_t previous_character(const std::string& text, size_t pos) {
+        --pos;
+        while (pos != 0 && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80)
+            --pos;
+        return pos;
+    }
+
     static bool has_word_boundaries(const std::string& text, size_t start, size_t end) {
         if (start != 0) {
-            size_t previous = start - 1;
-            while (previous != 0 && (static_cast<unsigned char>(text[previous]) & 0xC0) == 0x80)
-                --previous;
+            auto previous = previous_character(text, start);
             if (word_character(utf8_to_char32(text, previous)))
                 return false;
         }
         return end == text.size() || !word_character(utf8_to_char32(text, end));
     }
 
-    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
-        int32_t best_id = -1;
-        size_t best_len = 0;
-        for (const auto& [content, id, single_word] : mAddedTokenPatterns) {
-            if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0 &&
-                (!single_word || has_word_boundaries(text, pos, pos + content.size()))) {
-                best_id = id;
-                best_len = content.size();
-            }
-        }
-        return {best_id, best_len};
+    static const AddedToken* longest_added_token(const std::string& text, size_t pos,
+                                                 const std::vector<AddedToken>& tokens) {
+        for (const auto& token : tokens)
+            if (text.compare(pos, token.content.size(), token.content) == 0)
+                return &token;
+        return nullptr;
     }
 
-    std::vector<Segment> split_added_tokens(const std::string& text) const {
-        std::vector<Segment> segments;
-        if (text.empty())
-            return segments;
-        if (mAddedTokenPatterns.empty()) {
-            segments.push_back({text, -1});
-            return segments;
+    static size_t strip_whitespace_left(const std::string& text, size_t pos, size_t limit) {
+        while (pos > limit) {
+            const auto previous = previous_character(text, pos);
+            auto offset = previous;
+            if (!is_whitespace(utf8_to_char32(text, offset)))
+                break;
+            pos = previous;
         }
-        size_t pos = 0;
+        return pos;
+    }
+
+    static size_t strip_whitespace_right(const std::string& text, size_t pos) {
         while (pos < text.size()) {
-            auto [best_id, best_len] = find_longest_added_token(text, pos);
-            if (best_id >= 0) {
-                segments.push_back({text.substr(pos, best_len), best_id});
-                pos += best_len;
-            } else {
-                if (segments.empty() || segments.back().added_id >= 0) {
-                    segments.push_back({"", -1});
-                }
-                segments.back().text.push_back(text[pos]);
-                ++pos;
-            }
+            auto next = pos;
+            if (!is_whitespace(utf8_to_char32(text, next)))
+                break;
+            pos = next;
         }
+        return pos;
+    }
+
+    static std::vector<Segment> split_added_tokens(const std::string& text,
+                                                   const std::vector<AddedToken>& tokens) {
+        std::vector<Segment> segments;
+        size_t pos = 0;
+        size_t ordinary = 0;
+        while (!tokens.empty() && pos < text.size()) {
+            const auto* token = longest_added_token(text, pos, tokens);
+            if (!token) {
+                ++pos;
+                continue;
+            }
+            const auto start = pos;
+            pos += token->content.size();
+            if (token->single_word && !has_word_boundaries(text, start, pos))
+                continue;
+            const auto first = token->lstrip ? strip_whitespace_left(text, start, ordinary) : start;
+            if (ordinary < first)
+                segments.push_back({text.substr(ordinary, first - ordinary), -1});
+            segments.push_back({{}, token->id});
+            if (token->rstrip)
+                pos = strip_whitespace_right(text, pos);
+            ordinary = pos;
+        }
+        if (ordinary < text.size())
+            segments.push_back({text.substr(ordinary), -1});
         return segments;
     }
 
@@ -825,29 +505,42 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
+    void encode_bpe_piece(std::vector<std::string> symbols, std::vector<int32_t>& result) const {
+        if (!symbols.empty() && !mEndOfWordSuffix.empty())
+            symbols.back() += mEndOfWordSuffix;
+        for (const auto& token : apply_merges(std::move(symbols))) {
+            const auto it = mTokenToId.find(token);
+            if (it != mTokenToId.end())
+                result.push_back(it->second);
+        }
+    }
+
+    void encode_checkpoint_numbers(const std::string& bytes, std::vector<int32_t>& result) const {
+        for (const auto& run : split_with_regex(bytes, mCheckpointNumberPattern.get())) {
+            for (const auto& piece : split_with_regex(run, mCheckpointDigitPattern.get())) {
+                std::vector<std::string> symbols;
+                const auto* cursor = piece.data();
+                const auto* end = cursor + piece.size();
+                while (cursor < end) {
+                    const auto* first = cursor;
+                    read_utf8(cursor, end);
+                    symbols.emplace_back(first, cursor);
+                }
+                encode_bpe_piece(std::move(symbols), result);
+            }
+        }
+    }
+
     void encode_bytelevel(std::string text, std::vector<int32_t>& result) const {
         if (mAddByteLevelPrefixSpace && !text.empty() && text.front() != ' ')
             text.insert(text.begin(), ' ');
-        std::vector<std::string> words;
-        if (!mUsePreTokenizer) {
-            words = fallback_pre_tokenize(text);
-        } else if (mPreTokenizerVariant == pretok::Variant::kBloom) {
-            words = pretok::bloom_pre_tokenize(text);
-        } else {
-            words = pretok::pre_tokenize(text, mPreTokenizerVariant, mPreTokenizerDigitGroup);
-        }
-
-        for (const auto& word : words) {
-            auto chars = byte_encode(word);
-            if (!chars.empty() && !mEndOfWordSuffix.empty()) {
-                chars.back() += mEndOfWordSuffix;
-            }
-            auto tokens = apply_merges(std::move(chars));
-            for (const auto& token : tokens) {
-                auto it = mTokenToId.find(token);
-                if (it != mTokenToId.end()) {
-                    result.push_back(it->second);
-                }
+        for (const auto& run : split_with_regex(text, mCheckpointPunctuationPattern.get())) {
+            for (const auto& piece : split_with_regex(run, mPreTokenizerPattern.get())) {
+                auto bytes = byte_encode(piece);
+                if (mCheckpointNumberPattern)
+                    encode_checkpoint_numbers(join_text(bytes), result);
+                else
+                    encode_bpe_piece(std::move(bytes), result);
             }
         }
     }
@@ -893,18 +586,58 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string replace_decoder_text(std::string text) const {
-        for (const auto& replacement : mSeqDecoderReplaces)
-            text = string_replace_all(text, replacement.pattern, replacement.content);
-        return text;
+    enum class DecoderOperation { kReplace, kByteFallback, kFuse, kStrip };
+
+    struct DecoderStep {
+        DecoderOperation operation;
+        std::string pattern;
+        std::string content;
+        size_t start{0};
+        size_t stop{0};
+    };
+
+    static std::string strip_piece(const std::string& piece, const DecoderStep& step) {
+        const auto width = step.content.size();
+        size_t first = 0;
+        size_t last = piece.size();
+        for (size_t i = 0; i < step.start && first + width <= last; ++i) {
+            if (piece.compare(first, width, step.content) != 0)
+                break;
+            first += width;
+        }
+        for (size_t i = 0; i < step.stop && first + width <= last; ++i) {
+            if (piece.compare(last - width, width, step.content) != 0)
+                break;
+            last -= width;
+        }
+        return piece.substr(first, last - first);
     }
 
     std::string decode_sequence(const std::vector<int32_t>& ids) const {
-        std::string text = mSeqDecoderByteFallback ? decode_fallback_runs(ids)
-                                                   : replace_decoder_text(join_vocab_tokens(ids));
-        if (mSeqDecoderStripLeft && !text.empty() && text.front() == ' ')
-            text.erase(0, 1);
-        return text;
+        std::vector<std::string> pieces;
+        for (const auto id : ids) {
+            if (id >= 0 && static_cast<size_t>(id) < mVocab.size() && !mSpecialIds.count(id))
+                pieces.push_back(mVocab[id]);
+        }
+        for (const auto& step : mSequenceDecoder) {
+            switch (step.operation) {
+            case DecoderOperation::kReplace:
+                for (auto& piece : pieces)
+                    piece = string_replace_all(piece, step.pattern, step.content);
+                break;
+            case DecoderOperation::kByteFallback:
+                pieces = decode_fallback_runs(pieces);
+                break;
+            case DecoderOperation::kFuse:
+                pieces = {join_text(pieces)};
+                break;
+            case DecoderOperation::kStrip:
+                for (auto& piece : pieces)
+                    piece = strip_piece(piece, step);
+                break;
+            }
+        }
+        return join_text(pieces);
     }
 
     static std::string string_replace_all(const std::string& input, const std::string& from,
@@ -944,33 +677,30 @@ class BpeTokenizer final : public ITokenizer {
         return high < 0 || low < 0 ? -1 : (high << 4) | low;
     }
 
-    static void append_fallback_run(std::string& result, std::string& bytes) {
+    static void append_fallback_run(std::vector<std::string>& pieces, std::string& bytes) {
         if (bytes.empty())
             return;
         std::string utf8;
         icu::UnicodeString::fromUTF8(bytes).toUTF8String(utf8);
         if (utf8 == bytes) {
-            result += bytes;
+            pieces.push_back(bytes);
         } else {
             for (size_t i = 0; i < bytes.size(); ++i)
-                result += "\xef\xbf\xbd";
+                pieces.emplace_back("\xef\xbf\xbd");
         }
         bytes.clear();
     }
 
-    std::string decode_fallback_runs(const std::vector<int32_t>& ids) const {
-        std::string result;
+    static std::vector<std::string> decode_fallback_runs(const std::vector<std::string>& tokens) {
+        std::vector<std::string> result;
         std::string bytes;
-        for (const auto id : ids) {
-            if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
-                continue;
-            const auto token = replace_decoder_text(mVocab[id]);
+        for (const auto& token : tokens) {
             const auto byte = try_parse_byte_token(token);
             if (byte >= 0) {
                 bytes.push_back(static_cast<char>(byte));
             } else {
                 append_fallback_run(result, bytes);
-                result += token;
+                result.push_back(token);
             }
         }
         append_fallback_run(result, bytes);
@@ -1011,16 +741,6 @@ class BpeTokenizer final : public ITokenizer {
                 bytes += byte_decode_piece(mVocab[id]);
         std::string result;
         icu::UnicodeString::fromUTF8(bytes).toUTF8String(result);
-        return result;
-    }
-
-    // Generic pre-tokenizer used when no GPT-2 pattern is declared.
-
-    static std::vector<std::string> fallback_pre_tokenize(const std::string& text) {
-        std::vector<std::string> result;
-        if (text.empty())
-            return result;
-        result.push_back(text);
         return result;
     }
 
@@ -1163,11 +883,17 @@ class BpeTokenizer final : public ITokenizer {
 
             if (tok.value("special", false))
                 mSpecialIds.insert(id);
-            mAddedTokenPatterns.push_back(
-                {std::move(content), id, tok.value("single_word", false)});
+            const auto normalized = tok.value("normalized", true);
+            auto& patterns = normalized ? mNormalizedAddedTokenPatterns : mAddedTokenPatterns;
+            if (normalized)
+                content = normalize_text(content);
+            patterns.push_back({std::move(content), id, tok.value("single_word", false),
+                                tok.value("lstrip", false), tok.value("rstrip", false)});
         }
-        std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.content.size() > b.content.size(); });
+        for (auto* patterns : {&mAddedTokenPatterns, &mNormalizedAddedTokenPatterns})
+            std::stable_sort(patterns->begin(), patterns->end(), [](const auto& a, const auto& b) {
+                return a.content.size() > b.content.size();
+            });
     }
 
     static bool is_bytelevel_step(const nlohmann::json& step, bool use_regex) {
@@ -1187,25 +913,29 @@ class BpeTokenizer final : public ITokenizer {
                steps[0].value("behavior", "") == "Contiguous" &&
                is_bytelevel_step(steps[1], true) && steps[2].value("type", "") == "Digits" &&
                !steps[2].value("individual_digits", true) &&
-               isolated_regex(steps[3]) == "[0-9][0-9][0-9]";
+               isolated_regex(steps[3]) == kCheckpointDigitGroup;
     }
 
     void configure_pretokenizer_sequence(const nlohmann::json& steps) {
-        if (is_checkpoint_sequence(steps))
+        if (is_checkpoint_sequence(steps)) {
+            mPreTokenizerPattern = compile_regex(kByteLevelPattern);
+            mCheckpointPunctuationPattern = compile_regex(kCheckpointPunctuation);
+            mCheckpointNumberPattern = compile_regex(kCheckpointNumbers);
+            mCheckpointDigitPattern = compile_regex(kCheckpointDigitGroup);
             return;
+        }
         if (steps.size() != 2 || !is_bytelevel_step(steps[1], false))
             throw std::runtime_error("falcon_mamba unsupported pre-tokenizer sequence");
         const auto pattern = isolated_regex(steps[0]);
-        constexpr std::string_view gpt2 =
-            R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
-        if (pattern == gpt2)
+        if (pattern == kByteLevelPattern) {
+            mPreTokenizerPattern = compile_regex(pattern);
             return;
+        }
         const std::string prefix = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N})";
         const std::string suffix = R"(| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
         if (pattern != prefix + suffix && pattern != prefix + "{1,3}" + suffix)
             throw std::runtime_error("falcon_mamba unsupported Split regex or options");
-        mPreTokenizerVariant = pretok::Variant::kQwen3;
-        mPreTokenizerDigitGroup = pattern == prefix + suffix ? 1 : 3;
+        mPreTokenizerPattern = compile_regex(pattern);
     }
 
     static bool is_space_split_pre_tokenizer(const nlohmann::json& pt, const std::string& pt_type) {
@@ -1217,11 +947,10 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void detect_pre_tokenizer(const nlohmann::json& j) {
-        mUsePreTokenizer = true;
-        mPreTokenizerVariant = pretok::Variant::kMamba;
-
-        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
+        if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null()) {
+            mPreTokenizerPattern = compile_regex(kByteLevelPattern);
             return;
+        }
         const auto* pre_tokenizer = &j["pre_tokenizer"];
         while (pre_tokenizer->value("type", "") == "Sequence") {
             const auto& steps = pre_tokenizer->at("pretokenizers");
@@ -1234,21 +963,14 @@ class BpeTokenizer final : public ITokenizer {
         mExplicitByteLevel = pt_type == "ByteLevel" || pt_type == "Sequence";
 
         if (pt_type == "ByteLevel") {
-            mUsePreTokenizer = pt.value("use_regex", true);
+            if (pt.value("use_regex", true))
+                mPreTokenizerPattern = compile_regex(kByteLevelPattern);
             mAddByteLevelPrefixSpace = pt.value("add_prefix_space", false);
-            mPreTokenizerVariant = pretok::Variant::kMamba;
         } else if (pt_type == "Sequence") {
             configure_pretokenizer_sequence(pt.at("pretokenizers"));
-        } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
-            // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
-            // pre-tokenizer with spaces already normalized to U+2581.
-            mUsePreTokenizer = false;
         } else if (pt_type == "Metaspace") {
             mIsMetaspace = true;
-            mUsePreTokenizer = false;
-        } else if (pt_type.empty()) {
-            mUsePreTokenizer = false;
-        } else {
+        } else if (!pt_type.empty() && !is_space_split_pre_tokenizer(pt, pt_type)) {
             throw std::runtime_error("Unsupported pre_tokenizer type: " + pt_type);
         }
     }
@@ -1279,32 +1001,38 @@ class BpeTokenizer final : public ITokenizer {
                            (mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways);
     }
 
-    void parse_seq_decoder_replace(const nlohmann::json& sub) {
-        SeqDecoderReplace rep;
-        if (sub.contains("pattern") && sub["pattern"].contains("String")) {
-            rep.pattern = sub["pattern"]["String"].get<std::string>();
-        }
-        rep.content = sub.value("content", "");
-        if (!rep.pattern.empty()) {
-            mSeqDecoderReplaces.push_back(std::move(rep));
-        }
-    }
-
-    void parse_sequence_decoder(const nlohmann::json& dec) {
-        if (!dec.contains("decoders"))
-            return;
-        for (auto& sub : dec["decoders"]) {
-            std::string sub_type = sub.value("type", "");
-            if (sub_type == "Replace") {
-                parse_seq_decoder_replace(sub);
-            } else if (sub_type == "ByteFallback") {
-                mSeqDecoderByteFallback = true;
-            } else if (sub_type == "Strip") {
-                if (sub.value("content", " ") == " " && sub.value("start", 0) > 0) {
-                    mSeqDecoderStripLeft = true;
-                }
+    void parse_sequence_decoder(const nlohmann::json& decoder) {
+        const auto& steps = decoder.at("decoders");
+        if (!steps.is_array())
+            throw std::runtime_error("falcon_mamba invalid Sequence decoder");
+        for (const auto& step : steps) {
+            const auto type = step.at("type").get<std::string>();
+            if (type == "Replace") {
+                auto pattern = step.at("pattern").at("String").get<std::string>();
+                if (pattern.empty())
+                    throw std::runtime_error(
+                        "falcon_mamba requires a nonempty decoder replacement pattern");
+                mSequenceDecoder.push_back({DecoderOperation::kReplace, std::move(pattern),
+                                            step.at("content").get<std::string>()});
+            } else if (type == "ByteFallback") {
+                mSequenceDecoder.push_back({DecoderOperation::kByteFallback, {}, {}});
+            } else if (type == "Fuse") {
+                mSequenceDecoder.push_back({DecoderOperation::kFuse, {}, {}});
+            } else if (type == "Strip") {
+                auto content = step.at("content").get<std::string>();
+                const auto& start = step.at("start");
+                const auto& stop = step.at("stop");
+                if (icu::UnicodeString::fromUTF8(content).countChar32() != 1 ||
+                    !start.is_number_unsigned() || !stop.is_number_unsigned())
+                    throw std::runtime_error("falcon_mamba invalid Strip decoder settings");
+                mSequenceDecoder.push_back({DecoderOperation::kStrip,
+                                            {},
+                                            std::move(content),
+                                            start.get<size_t>(),
+                                            stop.get<size_t>()});
+            } else {
+                throw std::runtime_error("falcon_mamba unsupported Sequence decoder step: " + type);
             }
-            // Fuse is implicit (tokens already joined)
         }
     }
 
@@ -1338,9 +1066,9 @@ class BpeTokenizer final : public ITokenizer {
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
         parse_merges(j);
+        detect_normalizer(j);
         parse_added_tokens(j);
         parse_post_processor(j);
-        detect_normalizer(j);
         detect_pre_tokenizer(j);
         detect_decoder(j);
     }
@@ -1504,9 +1232,9 @@ class BpeTokenizer final : public ITokenizer {
 
     std::unordered_set<int32_t> mSpecialIds;
     std::vector<AddedToken> mAddedTokenPatterns;
+    std::vector<AddedToken> mNormalizedAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
-    bool mUsePreTokenizer = true;
     bool mIsMetaspace = false; // Set by detect_pre_tokenizer.
     bool mIsSentencePiece = false;
     bool mSentencePiecePrependAlways =
@@ -1521,21 +1249,16 @@ class BpeTokenizer final : public ITokenizer {
     // Vectors to support multiple BOS/EOS tokens (e.g. GLM-4: [gMASK] + <sop>)
     std::vector<int32_t> mPostBosIds;
     std::vector<int32_t> mPostEosIds;
-    pretok::Variant mPreTokenizerVariant = pretok::Variant::kMamba;
-    int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
+    std::unique_ptr<icu::RegexPattern> mPreTokenizerPattern;
+    std::unique_ptr<icu::RegexPattern> mCheckpointPunctuationPattern;
+    std::unique_ptr<icu::RegexPattern> mCheckpointNumberPattern;
+    std::unique_ptr<icu::RegexPattern> mCheckpointDigitPattern;
 
     bool mExplicitByteLevel{false};
     bool mAddByteLevelPrefixSpace{false};
     DecoderType mDecoderType = DecoderType::kByteLevel;
 
-    // Sequence decoder config (parsed from tokenizer.json decoder field)
-    struct SeqDecoderReplace {
-        std::string pattern;
-        std::string content;
-    };
-    std::vector<SeqDecoderReplace> mSeqDecoderReplaces;
-    bool mSeqDecoderByteFallback = false;
-    bool mSeqDecoderStripLeft = false;
+    std::vector<DecoderStep> mSequenceDecoder;
 };
 
 } // namespace
