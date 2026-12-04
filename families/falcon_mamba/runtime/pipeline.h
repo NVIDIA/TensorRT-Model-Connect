@@ -26,7 +26,8 @@ struct Config {
 
 class Pipeline final : public ITextGeneration {
   public:
-    Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
+    Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
+             Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
     std::int32_t default_max_new_tokens() const override { return 16; }
 

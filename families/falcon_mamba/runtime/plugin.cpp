@@ -37,5 +37,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     auto engine = context.backend.create_module(plan.data(), plan.size(), {});
     const auto tokenizer = section("tokenizer.json");
     return new fm::Pipeline(std::move(engine),
-        fm::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+                            fm::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
+                            config);
 }

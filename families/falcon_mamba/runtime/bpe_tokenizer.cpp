@@ -15,11 +15,11 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unicode/unistr.h>
 
 namespace trtmc::falcon_mamba {
 namespace {
@@ -1141,9 +1141,10 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& tok : added) {
             std::string content = tok.at("content").get<std::string>();
             const auto& token_id = tok.at("id");
-            if (!token_id.is_number_integer() || token_id < 0 ||
-                token_id >= id_limit || content.empty())
-                throw std::runtime_error("Invalid tokenizer.json: invalid added token ID or content");
+            if (!token_id.is_number_integer() || token_id < 0 || token_id >= id_limit ||
+                content.empty())
+                throw std::runtime_error(
+                    "Invalid tokenizer.json: invalid added token ID or content");
             const auto id = token_id.get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
@@ -1574,4 +1575,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::falcon_mamba
