@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/anima/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,13 +33,13 @@ std::vector<float> output(const TensorMap& map, const std::string& name,
 }
 void utf8(const std::string& text) {
     if (text.size() > 16384)
-        throw std::invalid_argument("anima prompt exceeds its text profile");
+        throw internal::ConfigError("anima prompt exceeds its text profile");
     int32_t cursor = 0;
     while (cursor < static_cast<int32_t>(text.size())) {
         UChar32 cp;
         U8_NEXT(text.data(), cursor, static_cast<int32_t>(text.size()), cp);
         if (cp < 0)
-            throw std::invalid_argument("anima requires valid UTF-8 text");
+            throw internal::ConfigError("anima requires valid UTF-8 text");
     }
 }
 } // namespace
@@ -62,7 +63,7 @@ Pipeline::Tokens Pipeline::tokenize(const std::string& text) const {
     utf8(text);
     Tokens result{qwen_.encode(text), t5_.encode(text)};
     if (result.qwen.size() > 64 || result.t5.empty() || result.t5.size() > 64)
-        throw std::invalid_argument("anima prompt exceeds its 64-token profile");
+        throw internal::ConfigError("anima prompt exceeds its 64-token profile");
     return result;
 }
 std::vector<float> Pipeline::condition(const Tokens& tokens) {
@@ -90,13 +91,13 @@ ImageResult Pipeline::generate_image(const std::string& prompt,
         !std::isfinite(guidance) || guidance < 1 || guidance > 20 || config.cfg_scale != -1 ||
         config.sde_gamma != -1 || (config.height != 0 && config.height != 64) ||
         (config.width != 0 && config.width != 64))
-        throw std::invalid_argument(
+        throw internal::ConfigError(
             "anima supports one 64x64 image, 1-8 Euler steps and guidance in [1,20]");
     if (!config.initial_latents.empty() &&
         (config.initial_latents.size() != 1024 ||
          !std::all_of(config.initial_latents.begin(), config.initial_latents.end(),
                       [](float v) { return std::isfinite(v); })))
-        throw std::invalid_argument("anima requires 1024 finite initial latent values");
+        throw internal::ConfigError("anima requires 1024 finite initial latent values");
     const auto positive = tokenize(prompt), negative = tokenize(config.negative_prompt);
     auto latents = config.initial_latents;
     if (latents.empty()) {
