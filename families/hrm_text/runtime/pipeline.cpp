@@ -39,7 +39,6 @@ TextResult Pipeline::generate_with_default_limit(const std::string& prompt, Text
 
 TextResult Pipeline::generate_impl(const std::string& prompt, const TextGenerationConfig& request,
                                    bool use_default_limit) {
-    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() || request.source_language_token_id >= 0 ||
         request.forced_bos_token_id >= 0 || (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
@@ -62,6 +61,7 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const TextGenerati
         request.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("hrm_text invalid token ID");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
         std::vector<std::int32_t> ids(capacity, config_.pad_token_id);

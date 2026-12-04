@@ -7,14 +7,12 @@
 
 #include <algorithm>
 #include <cassert>
-#include <climits>
-#include <cstdio>
-#include <cstring>
-#include <list>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -213,7 +211,9 @@ inline bool is_digit(char32_t cp) {
 inline bool is_whitespace(char32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C // VT, FF
            || cp == 0xA0                   // non-breaking space
-           || cp == 0x2000 || cp == 0x200A // en space through hair space
+           || (cp >= 0x2000 && cp <= 0x200A) // en quad through hair space
+           || cp == 0x85 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029
+           || cp == 0x202F || cp == 0x205F
            || cp == 0x3000;                // ideographic space
 }
 
@@ -610,14 +610,7 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
-        const auto normalized = normalize_text(text);
-        if (mIsSentencePiece) {
-            encode_sentencepiece(normalized, result);
-        } else if (mIsMetaspace) {
-            encode_metaspace(normalized, result);
-        } else {
-            encode_bytelevel(normalized, result);
-        }
+        encode_bytelevel(normalize_text(text), result);
     }
 
     std::vector<int32_t> encode(const std::string& text) const override {
@@ -649,14 +642,6 @@ class BpeTokenizer final : public ITokenizer {
 
     std::string decode(const std::vector<int32_t>& ids) const override {
         std::string joined = join_vocab_tokens(ids);
-        switch (mDecoderType) {
-        case DecoderType::kByteLevel:
-            return byte_decode(joined);
-        case DecoderType::kMetaspace:
-            return decode_metaspace(joined);
-        case DecoderType::kSequence:
-            return decode_sequence(joined);
-        }
         return byte_decode(joined);
     }
 
@@ -675,7 +660,6 @@ class BpeTokenizer final : public ITokenizer {
   private:
     BpeTokenizer() = default;
 
-    enum class DecoderType { kByteLevel, kMetaspace, kSequence };
 
     std::string normalize_text(const std::string& source) const {
         std::string text = source;
@@ -692,7 +676,7 @@ class BpeTokenizer final : public ITokenizer {
             text.clear();
             output.toUTF8String(text);
         }
-        if (!mNormalizeLowercase && !mNormalizeWhitespace) {
+        if (!mNormalizeWhitespace) {
             return text;
         }
 
@@ -704,7 +688,7 @@ class BpeTokenizer final : public ITokenizer {
         while (cursor < end) {
             const char* char_start = cursor;
             const char32_t cp = read_utf8(cursor, end);
-            if (mNormalizeWhitespace && pretok::is_whitespace(cp)) {
+            if (pretok::is_whitespace(cp)) {
                 if (!previous_was_whitespace) {
                     normalized.push_back(' ');
                 }
@@ -712,11 +696,7 @@ class BpeTokenizer final : public ITokenizer {
                 continue;
             }
             previous_was_whitespace = false;
-            if (mNormalizeLowercase && cp >= 'A' && cp <= 'Z') {
-                normalized.push_back(static_cast<char>(cp - 'A' + 'a'));
-            } else {
-                normalized.append(char_start, cursor);
-            }
+            normalized.append(char_start, cursor);
         }
         return normalized;
     }
@@ -766,95 +746,6 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Encoding helpers ───
 
-    // Metaspace encode (DeepSeek style): raw UTF-8 char split, BPE merge.
-    // Spaces are dropped (not in vocab), Ġ (U+0120) used as separator.
-    void encode_metaspace(const std::string& text, std::vector<int32_t>& result) const {
-        std::vector<std::string> chars;
-        const char* cp = text.data();
-        const char* ce = cp + text.size();
-        while (cp < ce) {
-            const char* cs = cp;
-            read_utf8(cp, ce);
-            std::string ch(cs, cp);
-            if (mTokenToId.count(ch)) {
-                chars.push_back(std::move(ch));
-            }
-        }
-        auto tokens = apply_merges(std::move(chars));
-        for (const auto& token : tokens) {
-            auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end()) {
-                result.push_back(it->second);
-            }
-        }
-    }
-
-    // SentencePiece-style encode: replace spaces with ▁, split to chars, BPE merge.
-    // Used for Metaspace pre-tokenizer and Sequence decoder models (LLaMA, Mistral, Phi-3).
-    // Normalize text for SentencePiece: replace spaces with ▁, handle prepend
-    std::string normalize_sentencepiece(const std::string& text) const {
-        static const std::string sp = "\xe2\x96\x81"; // U+2581
-        std::string out;
-        if (mSentencePiecePrependAlways) {
-            out = sp;
-        }
-        for (char c : text) {
-            out += (c == ' ') ? sp : std::string(1, c);
-        }
-        // Metaspace prepend_scheme=first: prepend if not already starting with ▁
-        if (!mSentencePiecePrependAlways && mSentencePiecePrependIfMissing &&
-            (out.empty() || out.compare(0, sp.size(), sp) != 0)) {
-            out = sp + out;
-        }
-        return out;
-    }
-
-    void encode_sentencepiece(const std::string& text, std::vector<int32_t>& result) const {
-        std::string normalized = normalize_sentencepiece(text);
-
-        // Split into UTF-8 characters
-        std::vector<std::string> chars;
-        const char* cp = normalized.data();
-        const char* ce = cp + normalized.size();
-        while (cp < ce) {
-            const char* cs = cp;
-            read_utf8(cp, ce);
-            chars.emplace_back(cs, cp);
-        }
-
-        // byte_fallback: replace unknown chars with <0xXX>
-        if (mByteFallback) {
-            chars = apply_byte_fallback_encode(std::move(chars));
-        }
-
-        // BPE merge and lookup
-        auto tokens = apply_merges(std::move(chars));
-        for (const auto& token : tokens) {
-            auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end()) {
-                result.push_back(it->second);
-            }
-        }
-    }
-
-    // For byte_fallback: replace chars not in vocab with <0xXX> byte tokens
-    std::vector<std::string> apply_byte_fallback_encode(std::vector<std::string> chars) const {
-        std::vector<std::string> result;
-        for (auto& ch : chars) {
-            if (mTokenToId.count(ch)) {
-                result.push_back(std::move(ch));
-            } else {
-                // Split into individual bytes as <0xXX>
-                for (unsigned char byte : ch) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
-                    result.push_back(std::string(buf));
-                }
-            }
-        }
-        return result;
-    }
-
     void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
         std::vector<std::string> words;
         if (!mRegexSplits.empty()) {
@@ -894,111 +785,6 @@ class BpeTokenizer final : public ITokenizer {
             }
         }
         return joined;
-    }
-
-    std::string decode_metaspace(const std::string& joined) const {
-        std::string result;
-        const std::string g_char = utf32_to_utf8(0x0120);
-        const std::string spiece_char = "\xe2\x96\x81"; // U+2581
-        size_t pos = 0;
-        while (pos < joined.size()) {
-            if (pos + g_char.size() <= joined.size() &&
-                joined.compare(pos, g_char.size(), g_char) == 0) {
-                result.push_back(' ');
-                pos += g_char.size();
-            } else if (pos + spiece_char.size() <= joined.size() &&
-                       joined.compare(pos, spiece_char.size(), spiece_char) == 0) {
-                result.push_back(' ');
-                pos += spiece_char.size();
-            } else {
-                result.push_back(joined[pos]);
-                ++pos;
-            }
-        }
-        if (!result.empty() && result[0] == ' ') {
-            result.erase(0, 1);
-        }
-        return result;
-    }
-
-    // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
-
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
-        }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
-        if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
-            text.erase(0, 1);
-        }
-        return text;
-    }
-
-    static std::string string_replace_all(const std::string& input, const std::string& from,
-                                          const std::string& to) {
-        if (from.empty())
-            return input;
-        std::string result;
-        result.reserve(input.size());
-        size_t pos = 0;
-        while (pos < input.size()) {
-            if (pos + from.size() <= input.size() && input.compare(pos, from.size(), from) == 0) {
-                result += to;
-                pos += from.size();
-            } else {
-                result.push_back(input[pos]);
-                ++pos;
-            }
-        }
-        return result;
-    }
-
-    static int hex_char_value(char c) {
-        if (c >= '0' && c <= '9')
-            return c - '0';
-        if (c >= 'a' && c <= 'f')
-            return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F')
-            return c - 'A' + 10;
-        return -1;
-    }
-
-    // Try to parse <0xXX> at position pos. Returns parsed byte or -1.
-    static int try_parse_byte_token(const std::string& text, size_t pos) {
-        if (pos + 6 > text.size())
-            return -1;
-        if (text[pos] != '<' || text[pos + 1] != '0' || text[pos + 2] != 'x' ||
-            text[pos + 5] != '>')
-            return -1;
-        int h = hex_char_value(text[pos + 3]);
-        int l = hex_char_value(text[pos + 4]);
-        if (h < 0 || l < 0)
-            return -1;
-        return (h << 4) | l;
-    }
-
-    static std::string apply_byte_fallback(const std::string& text) {
-        std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            int byte_val = try_parse_byte_token(text, pos);
-            if (byte_val >= 0) {
-                result.push_back(static_cast<char>(byte_val));
-                pos += 6;
-            } else {
-                result.push_back(text[pos]);
-                ++pos;
-            }
-        }
-        return result;
     }
 
     // ─── Byte-level encoding ───
@@ -1046,56 +832,60 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── BPE merge algorithm ───
 
-    struct MergeCandidate {
-        int rank;
-        std::string first;
-        std::string second;
-    };
-
-    MergeCandidate find_best_merge(const std::vector<std::string>& tokens) const {
-        MergeCandidate best{INT_MAX, "", ""};
-        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-            auto it =
-                mMergeRank.find(std::make_pair(std::cref(tokens[i]), std::cref(tokens[i + 1])));
-            if (it != mMergeRank.end() && it->second < best.rank) {
-                best = {it->second, tokens[i], tokens[i + 1]};
-            }
-        }
-        return best;
-    }
-
-    static std::vector<std::string> merge_all_pairs(std::vector<std::string> tokens,
-                                                    const std::string& first,
-                                                    const std::string& second) {
-        std::string merged = first + second;
-        std::vector<std::string> result;
-        result.reserve(tokens.size());
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (i + 1 < tokens.size() && tokens[i] == first && tokens[i + 1] == second) {
-                result.push_back(merged);
-                ++i; // skip next
-            } else {
-                result.push_back(std::move(tokens[i]));
-            }
-        }
-        return result;
-    }
-
-    // Optimized: merge ALL occurrences of the best pair per pass.
     std::vector<std::string> apply_merges(std::vector<std::string> tokens) const {
         if (tokens.size() <= 1)
             return tokens;
 
-        while (true) {
-            auto best = find_best_merge(tokens);
-            if (best.rank == INT_MAX)
-                break;
-            tokens = merge_all_pairs(std::move(tokens), best.first, best.second);
-            if (tokens.size() <= 1)
-                break;
+        const std::size_t end = tokens.size();
+        struct Position {
+            std::size_t previous;
+            std::size_t next;
+            std::size_t version{0};
+            bool active{true};
+        };
+        std::vector<Position> positions;
+        positions.reserve(end);
+        for (std::size_t i = 0; i < end; ++i)
+            positions.push_back({i ? i - 1 : end, i + 1});
+
+        // Resolve equal ranks from left to right. Versions invalidate candidates
+        // whose neighboring tokens were merged after they entered the queue.
+        using Candidate = std::tuple<int, std::size_t, std::size_t, std::size_t, std::size_t>;
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> pending;
+        const auto enqueue = [&](std::size_t left) {
+            if (left == end || positions[left].next == end)
+                return;
+            const auto right = positions[left].next;
+            const auto rank = mMergeRank.find({tokens[left], tokens[right]});
+            if (rank != mMergeRank.end())
+                pending.emplace(rank->second, left, right, positions[left].version,
+                                positions[right].version);
+        };
+        for (std::size_t i = 0; i + 1 < end; ++i)
+            enqueue(i);
+        while (!pending.empty()) {
+            const auto [rank, left, right, left_version, right_version] = pending.top();
+            pending.pop();
+            auto& head = positions[left];
+            auto& tail = positions[right];
+            if (!head.active || !tail.active || head.next != right ||
+                head.version != left_version || tail.version != right_version)
+                continue;
+
+            tokens[left] += tokens[right];
+            ++head.version;
+            head.next = tail.next;
+            tail.active = false;
+            if (head.next != end)
+                positions[head.next].previous = left;
+            enqueue(head.previous);
+            enqueue(left);
         }
 
-        return tokens;
+        std::vector<std::string> result;
+        for (std::size_t i = 0; i != end; i = positions[i].next)
+            result.push_back(std::move(tokens[i]));
+        return result;
     }
 
     // ─── JSON parsing helpers ───
@@ -1336,65 +1126,10 @@ class BpeTokenizer final : public ITokenizer {
         return pieces;
     }
 
-    DecoderType classify_decoder_type(const nlohmann::json& j) const {
-        if (!j.contains("decoder") || j["decoder"].is_null()) {
-            return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
-        }
-        std::string dt = j["decoder"].value("type", "");
-        if (dt == "ByteLevel")
-            return DecoderType::kByteLevel;
-        if (dt == "Metaspace")
-            return DecoderType::kMetaspace;
-        if (dt == "Sequence")
-            return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
-    }
-
-    void detect_decoder(const nlohmann::json& j) {
-        mDecoderType = classify_decoder_type(j);
-        if (mDecoderType == DecoderType::kSequence) {
-            parse_sequence_decoder(j["decoder"]);
-        }
-        // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
-        // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
-        static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
-    }
-
-    void parse_seq_decoder_replace(const nlohmann::json& sub) {
-        SeqDecoderReplace rep;
-        if (sub.contains("pattern") && sub["pattern"].contains("String")) {
-            rep.pattern = sub["pattern"]["String"].get<std::string>();
-        }
-        rep.content = sub.value("content", "");
-        if (!rep.pattern.empty()) {
-            mSeqDecoderReplaces.push_back(std::move(rep));
-        }
-    }
-
-    void parse_sequence_decoder(const nlohmann::json& dec) {
-        if (!dec.contains("decoders"))
-            return;
-        for (auto& sub : dec["decoders"]) {
-            std::string sub_type = sub.value("type", "");
-            if (sub_type == "Replace") {
-                parse_seq_decoder_replace(sub);
-            } else if (sub_type == "ByteFallback") {
-                mSeqDecoderByteFallback = true;
-            } else if (sub_type == "Strip") {
-                if (sub.value("content", " ") == " " && sub.value("start", 0) > 0) {
-                    mSeqDecoderStripLeft = true;
-                }
-            }
-            // Fuse is implicit (tokens already joined)
-        }
-    }
-
-    static std::string optional_model_string(const nlohmann::json& model, const char* key) {
-        auto it = model.find(key);
-        if (it != model.end() && it->is_string())
-            return it->get<std::string>();
-        return {};
+    static void detect_decoder(const nlohmann::json& j) {
+        if (!j.contains("decoder") || j["decoder"].is_null() ||
+            j["decoder"].value("type", "") != "ByteLevel")
+            throw std::runtime_error("hrm_text requires a ByteLevel decoder");
     }
 
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
@@ -1413,8 +1148,11 @@ class BpeTokenizer final : public ITokenizer {
         if (!model.contains("merges") || !model["merges"].is_array())
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
-        mByteFallback = model.value("byte_fallback", false);
-        mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
+        if (model.value("byte_fallback", false))
+            throw std::runtime_error("hrm_text requires ByteLevel BPE without byte fallback");
+        if (const auto suffix = model.find("end_of_word_suffix");
+            suffix != model.end() && suffix->is_string())
+            mEndOfWordSuffix = suffix->get<std::string>();
         parse_vocab(j);
         parse_merges(j);
         parse_added_tokens(j);
@@ -1424,51 +1162,9 @@ class BpeTokenizer final : public ITokenizer {
         detect_decoder(j);
     }
 
-    // Detect normalizer: check for Prepend (always prepend ▁) vs none
-    static bool normalizer_sequence_prepends(const nlohmann::json& norm,
-                                             const std::string& norm_type) {
-        if (norm_type != "Sequence" || !norm.contains("normalizers"))
-            return false;
-        for (auto& sub : norm["normalizers"]) {
-            if (sub.value("type", "") == "Prepend")
-                return true;
-        }
-        return false;
-    }
-
-    static bool normalizer_replaces_space_with_sentence_piece(const nlohmann::json& norm,
-                                                              const std::string& norm_type) {
-        if (norm_type == "Sequence" && norm.contains("normalizers")) {
-            for (const auto& sub : norm["normalizers"]) {
-                if (normalizer_replaces_space_with_sentence_piece(sub, sub.value("type", ""))) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (norm_type != "Replace")
-            return false;
-        if (!norm.contains("pattern") || !norm["pattern"].contains("String"))
-            return false;
-        if (norm["pattern"]["String"].get<std::string>() != " ")
-            return false;
-        return norm.value("content", "") == "\xe2\x96\x81";
-    }
-
     void detect_normalizer(const nlohmann::json& j) {
-        if (!j.contains("normalizer") || j["normalizer"].is_null())
-            return;
-        auto& norm = j["normalizer"];
-        std::string norm_type = norm.value("type", "");
-        detect_text_normalizers(norm);
-        if (normalizer_sequence_prepends(norm, norm_type)) {
-            mSentencePiecePrependAlways = true;
-        } else if (normalizer_replaces_space_with_sentence_piece(norm, norm_type)) {
-            // Gemma replaces spaces with ▁ but does not prepend ▁ to the
-            // first token. Preserve the old prepend-if-missing behavior for
-            // Metaspace-style SentencePiece models.
-            mSentencePiecePrependIfMissing = false;
-        }
+        if (j.contains("normalizer") && !j["normalizer"].is_null())
+            detect_text_normalizers(j["normalizer"]);
     }
 
     void detect_text_normalizers(const nlohmann::json& normalizer) {
@@ -1481,10 +1177,6 @@ class BpeTokenizer final : public ITokenizer {
         }
         if (type == "NFC") {
             mNormalizeNFC = true;
-            return;
-        }
-        if (type == "Lowercase") {
-            mNormalizeLowercase = true;
             return;
         }
         if (type == "Replace" && normalizer.contains("pattern") &&
@@ -1593,14 +1285,7 @@ class BpeTokenizer final : public ITokenizer {
     std::vector<std::unique_ptr<icu::RegexPattern>> mRegexSplits;
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;
-    bool mIsMetaspace = false; // Set by detect_pre_tokenizer.
-    bool mIsSentencePiece = false;
-    bool mSentencePiecePrependAlways =
-        false; // true for Normalizer Prepend, false for Metaspace first
-    bool mSentencePiecePrependIfMissing = true;
-    bool mByteFallback = false;
     bool mNormalizeNFC = false;
-    bool mNormalizeLowercase = false;
     bool mNormalizeWhitespace = false;
     std::string mEndOfWordSuffix;
 
@@ -1611,16 +1296,7 @@ class BpeTokenizer final : public ITokenizer {
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kMamba;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
 
-    DecoderType mDecoderType = DecoderType::kByteLevel;
 
-    // Sequence decoder config (parsed from tokenizer.json decoder field)
-    struct SeqDecoderReplace {
-        std::string pattern;
-        std::string content;
-    };
-    std::vector<SeqDecoderReplace> mSeqDecoderReplaces;
-    bool mSeqDecoderByteFallback = false;
-    bool mSeqDecoderStripLeft = false;
 };
 
 } // namespace

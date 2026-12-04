@@ -21,7 +21,7 @@ struct Config {
     std::int32_t eos_token_id{11};
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationRequestDefaults {
   public:
     using ITextGeneration::generate;
     Pipeline(std::unique_ptr<ITrtModule> model, std::unique_ptr<ITokenizer> tokenizer, Config config);
