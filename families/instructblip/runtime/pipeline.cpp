@@ -7,6 +7,7 @@
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 
@@ -113,6 +114,9 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
         *trace = pixels;
     const auto size = config_.preprocessing.input_image_h;
     const std::lock_guard lock(generation_mutex_);
+    using Clock = std::chrono::steady_clock;
+    const auto prefill_started = Clock::now();
+    auto prefill_completed = prefill_started;
     decoder_->sync();
     encoder_->forward_async(
         {{"pixel_values", tensor(pixels.data(), {1, 3, size, size})},
@@ -167,6 +171,8 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
         token = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                           logits.begin());
         result.token_ids.push_back(token);
+        if (position == 0)
+            prefill_completed = Clock::now();
         if (token == eos || position + 1 == limit)
             break;
         for (const auto& [past, present] : caches)
@@ -174,6 +180,11 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
                 check_queued(
                     cudaMemcpyAsync(past, present, bytes, cudaMemcpyDeviceToDevice, stream));
     }
+    const auto decode_completed = Clock::now();
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    result.prefill_ms = Milliseconds(prefill_completed - prefill_started).count();
+    if (result.token_ids.size() > 1)
+        result.decode_ms = Milliseconds(decode_completed - prefill_completed).count();
     result.text = text_->decode(result.token_ids);
     return result;
 }

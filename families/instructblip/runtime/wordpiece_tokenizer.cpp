@@ -719,7 +719,7 @@ class WordPieceTokenizer final : public ITokenizer {
         mUnkToken = model.value("unk_token", "[UNK]");
         mContinuingPrefix = model.value("continuing_subword_prefix", "##");
         if (!j.contains("decoder") || j.at("decoder").value("type", "") != "WordPiece")
-            throw std::invalid_argument("git requires its WordPiece decoder");
+            throw std::invalid_argument("instructblip requires its WordPiece decoder");
         mContinuingPrefix = j.at("decoder").value("prefix", mContinuingPrefix);
         mDecoderCleanup = j.at("decoder").value("cleanup", true);
         mMaxCharsPerWord = model.value("max_input_chars_per_word", 100);

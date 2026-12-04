@@ -554,10 +554,11 @@ class UnigramTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             constexpr std::int64_t kMaximumVocabulary = 32128;
-            const auto serialized_id = tok.at("id").get<std::int64_t>();
-            if (serialized_id < 0 || serialized_id >= kMaximumVocabulary)
+            const auto& serialized_id = tok.at("id");
+            if (!serialized_id.is_number_integer() || serialized_id < 0 ||
+                serialized_id >= kMaximumVocabulary)
                 throw std::invalid_argument("instructblip added token exceeds the T5 vocabulary");
-            const auto tok_id = static_cast<std::int32_t>(serialized_id);
+            const auto tok_id = serialized_id.get<std::int32_t>();
             std::string content = tok.value("content", "");
             if (!content.empty()) {
                 if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {

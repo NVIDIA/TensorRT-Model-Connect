@@ -38,7 +38,6 @@ class Pipeline final : public IVisionLanguageGeneration,
     TextResult generate(const std::string& prompt, const float* image_pixels,
                         std::int32_t image_height, std::int32_t image_width,
                         const TextGenerationConfig& request) override;
-    using IVisionLanguageGeneration::generate;
     std::int32_t default_vision_max_new_tokens() const noexcept override;
     TextResult generate_with_pixels(const std::string&, const float*, std::int32_t, std::int32_t,
                                     const TextGenerationConfig&, std::vector<float>&) override;

@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
             std::vector<float> processed;
             const auto result = trace->generate_with_pixels(prompt, pixels.data(), height, width,
                                                             options, processed);
+            if (result.prefill_ms <= 0 || (result.token_ids.size() > 1 && result.decode_ms <= 0))
+                throw std::runtime_error("instructblip generation phase timings are missing");
             results.push_back({{"token_ids", result.token_ids},
                                {"text", result.text},
                                {"text_ids", text->encode(prompt)},
