@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/granite_speech_plus/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -49,11 +50,11 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> audio,std::unique_ptr<ITrtModule>
 }
 TextResult Pipeline::transcribe(const float* samples,std::int32_t count,const TranscriptionConfig& c) {
     if(!samples || count!=66560 || (c.input_sample_rate!=0 && c.input_sample_rate!=16000) || c.max_output_tokens<1 || c.max_output_tokens>128 || c.task!=TranscriptionTask::kTranscribe || c.beam_size!=1 || c.length_penalty!=1 || c.source_language!="en" || (c.target_language!="" && c.target_language!="en") || !c.punctuation || c.timestamps || c.max_input_duration_seconds!=0 || c.segment_duration_seconds!=0 || c.segment_min_duration_seconds!=0 || c.segment_overlap_seconds!=0 || c.lcs_merge)
-        throw std::invalid_argument("granite_speech_plus requires 66560 samples at 16 kHz and greedy English transcription up to 128 tokens");
+        throw internal::ConfigError("granite_speech_plus requires 66560 samples at 16 kHz and greedy English transcription up to 128 tokens");
     auto features=mel_features(samples,count,c_.mel);
     auto embeddings=output(audio_->forward({{"input_features",tensor(features.data(),{1,208,160})}}),"audio_features",{1,42,c_.hidden_size});
     auto sequence=c_.prompt_ids;
-    if(sequence.size()+static_cast<std::size_t>(c.max_output_tokens)>256)throw std::invalid_argument("granite_speech_plus request exceeds text capacity");
+    if(sequence.size()+static_cast<std::size_t>(c.max_output_tokens)>256)throw internal::ConfigError("granite_speech_plus request exceeds text capacity");
     std::vector<std::int32_t> ids(256),indices(256);int visual=0;
     for(std::size_t i=0;i<sequence.size();++i)if(sequence[i]==c_.audio_token_id)indices[i]=visual++;
     TextResult result;

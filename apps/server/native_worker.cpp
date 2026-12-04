@@ -844,13 +844,9 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
                 config.input_sample_rate = audio.sample_rate;
                 return timed_transcription(
                     [&] {
-                        try {
-                            return transcription->transcribe(
-                                audio.samples.data(), static_cast<std::int32_t>(audio.samples.size()),
-                                config);
-                        } catch (const std::invalid_argument& error) {
-                            throw ProtocolError(error.what());
-                        }
+                        return transcription->transcribe(
+                            audio.samples.data(), static_cast<std::int32_t>(audio.samples.size()),
+                            config);
                     },
                     [](const TextResult& result) { return result.text; });
             },
