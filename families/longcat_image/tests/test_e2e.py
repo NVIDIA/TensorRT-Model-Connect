@@ -37,11 +37,12 @@ def _require_selection(case_name, request):
     cases = _terms(request.config, "--e2e-testcase")
     if not models and not cases:
         pytest.skip("direct E2E requires an explicit selector")
-    family_selected = bool(models & ({FAMILY, MANIFEST["name"]} | CASES.keys()))
-    if models and not family_selected:
+    broad_selection = not models or bool(models & {FAMILY, MANIFEST["name"]})
+    model_cases = set(CASES) if broad_selection else models & CASES.keys()
+    if models and not model_cases:
         pytest.skip("not selected")
-    if cases and case_name not in cases:
-        if family_selected and not (cases & CASES.keys()):
+    if cases:
+        if models and not (cases & model_cases):
             pytest.fail(f"no LongCat testcase matches {sorted(cases)}")
         known = {
             item.callspec.params.get("case_name") for item in request.session.items
@@ -50,8 +51,9 @@ def _require_selection(case_name, request):
         }
         if missing := cases - known:
             pytest.fail(f"no collected E2E testcase matches {sorted(missing)}")
+    if cases and case_name not in cases:
         pytest.skip("not selected")
-    if models and FAMILY not in models and MANIFEST["name"] not in models and case_name not in models:
+    if case_name not in model_cases:
         pytest.skip("not selected")
 
 
@@ -116,17 +118,22 @@ def test_e2e(case_name, request, tmp_path):
     shutil.copyfile(model / case["image"], source)
     h, w = MANIFEST["image_height"], MANIFEST["image_width"]
     assert _pixels(source).shape == (h, w, 3)
-    record_evidence("inputs", {"image": source, "prompt": case["prompt"], "seed": case["seed"],
-                               "guidance_scale": case["guidance_scale"], "steps": case["num_inference_steps"]})
-
     bundle = tmp_path / MANIFEST["bundle"]
     build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
-                       precision=MANIFEST["precision"], image_height=h, image_width=w))
+                       precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                       image_height=h, image_width=w))
     generator = torch.Generator("cpu").manual_seed(case["seed"])
     # Identical packed replay values reach the TensorRT Task and Diffusers.
     noise = torch.randn((1, (h // 16) * (w // 16), 64), generator=generator, dtype=torch.bfloat16).float().numpy()
     replay = tmp_path / "initial-latents.f32"
     noise.astype("<f4").tofile(replay)
+    record_evidence("inputs", {
+        "image": source, "prompt": case["prompt"], "negative_prompt": "",
+        "initial_latents": replay, "initial_latents_shape": list(noise.shape),
+        "initial_latents_dtype": "little-endian float32",
+        "guidance_scale": case["guidance_scale"], "steps": case["num_inference_steps"],
+    })
+
     native = tmp_path / "native.png"
     command = [
         str(binary), "generate-image", str(bundle), "--runtime-root", str(runtime), "--image", str(source),
@@ -142,6 +149,9 @@ def test_e2e(case_name, request, tmp_path):
     no_edit_psnr = _psnr(_pixels(source), reference_rgb)
     path = TEST_ROOT / "thresholds" / f"{case_name}.json"
     thresholds = json.loads(path.read_text(encoding="utf-8"))["threshold_overrides"]
+    # One pinned cat-to-dog replay: native scored 28.38 dB against Diffusers.
+    # Returning the source scored 15.62 dB and had zero gain over itself.
+    calibration = "1 pinned replay; measured 28.38 dB native and 15.62 dB unchanged-input control"
     checks = [
         ("psnr_db", "Native vs Diffusers PSNR (dB)", native_psnr, thresholds["min_psnr_db"]),
         ("no_edit_margin_db", "PSNR gain over returning the unchanged input (dB)",
@@ -150,7 +160,7 @@ def test_e2e(case_name, request, tmp_path):
     record_evidence("native", {"image": native})
     record_evidence("reference", {"image": reference, "implementation": "Diffusers LongCatImageEditPipeline"})
     record_evidence("reference_comparison", {
-        "label": "Image edit from the same source and replay",
+        "label": "Image edit from the same source and replay", "calibration": calibration,
         "scope": "independent_reference", "enforced": True, "native": native, "reference": reference,
         "checks": [
             {"name": name, "label": label, "scope": "independent_reference",
@@ -159,4 +169,4 @@ def test_e2e(case_name, request, tmp_path):
         ],
     })
     for _, label, actual, threshold in checks:
-        assert actual >= threshold, f"{label}: {actual:.3f} < {threshold:.3f}"
+        assert actual >= threshold, f"{label}: {actual:.3f} < {threshold:.3f} ({calibration})"

@@ -32,8 +32,6 @@ constexpr std::array<ConfigField, 4> kFields{{
     {"seed", ConfigKind::I64, ConfigValue{std::int64_t{0}},
      "Host noise seed when initial latents are omitted"},
 }};
-constexpr float kVaeScale = 0.3611F;
-constexpr float kVaeShift = 0.1159F;
 
 using Shape = std::vector<std::int64_t>;
 
@@ -163,7 +161,7 @@ std::vector<float> Pipeline::decode(std::vector<float>& packed) {
     const int w = geometry_.width;
     auto latent = unpack_latents(packed, h / 8, w / 8);
     for (auto& x : latent)
-        x = round_bf16(round_bf16(x / kVaeScale) + kVaeShift);
+        x = decode_latent(x);
     const auto chw = run_engine(
         *decoder_, {{"latent", {latent.data(), {1, 16, h / 8, w / 8}, DType::kFloat32}}}, "image");
     std::vector<float> hwc(chw.size());
@@ -189,6 +187,12 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
         seed < 0 || seed > std::numeric_limits<std::uint32_t>::max())
         throw internal::ConfigError(
             "LongCat needs steps in [1, 1000], finite guidance in [0, 30], and a uint32 seed");
+
+    validate_instruction(request.prompt);
+    const auto negative_prompt =
+        *internal::config_get<std::string_view>(config, fields, "negative_prompt");
+    if (guidance > 1.0)
+        validate_instruction(negative_prompt);
 
     const auto count = static_cast<std::size_t>(geometry_.image_tokens()) * 64;
     std::vector<float> latent(count);
@@ -221,11 +225,7 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
                                 DType::kFloat32}}},
                              "vision_features");
     auto text = encode(request.prompt, vision);
-    auto negative =
-        guidance > 1.0
-            ? encode(*internal::config_get<std::string_view>(config, fields, "negative_prompt"),
-                     vision)
-            : std::vector<float>{};
+    auto negative = guidance > 1.0 ? encode(negative_prompt, vision) : std::vector<float>{};
 
     auto source = run_engine(
         *encoder_, {{"pixels", {image.vae_pixels.data(), {1, 3, h, w}, DType::kFloat32}}}, "mean");

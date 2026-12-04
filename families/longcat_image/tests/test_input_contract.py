@@ -96,3 +96,24 @@ def test_nested_duplicate_checkpoint_keys_are_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="Duplicate JSON field num_heads"):
         model._checked_json(tmp_path, "config.json", {"vision_config": {"num_heads": 16}})
+
+
+def test_mixed_selection_rejects_unknown_testcase():
+    case = next(iter(CASES))
+    options = {"--e2e-testcase": [f"{case},misspelled-case"]}
+    item = SimpleNamespace(name=f"test_e2e[{case}]", callspec=SimpleNamespace(params={"case_name": case}))
+    request = SimpleNamespace(config=SimpleNamespace(getoption=options.get), session=SimpleNamespace(items=[item]))
+    with pytest.raises(pytest.fail.Exception, match="misspelled-case"):
+        _require_selection(case, request)
+
+
+def test_case_model_and_testcase_must_overlap(monkeypatch):
+    from families.longcat_image.tests import test_e2e
+
+    monkeypatch.setattr(test_e2e, "CASES", {"case-a": {}, "case-b": {}})
+    options = {"--e2e-model": ["case-a"], "--e2e-testcase": ["case-b"]}
+    items = [SimpleNamespace(name=f"test_e2e[{case}]", callspec=SimpleNamespace(params={"case_name": case}))
+             for case in ("case-a", "case-b")]
+    request = SimpleNamespace(config=SimpleNamespace(getoption=options.get), session=SimpleNamespace(items=items))
+    with pytest.raises(pytest.fail.Exception, match="case-b"):
+        _require_selection("case-b", request)

@@ -189,7 +189,7 @@ class Graph:
         scaled = self.cast(q, trt.float32)
         scaled = self.cast(self.mul(scaled, self.scalar(scale, scaled)), q.dtype)
         layer = self.net.add_attention(scaled, k, v, trt.AttentionNormalizationOp.SOFTMAX, False)
-        layer.decomposable = False
+        layer.decomposable = True
         if mask is not None:
             layer.mask = self.cast(mask, q.dtype)
         return layer.get_output(0)

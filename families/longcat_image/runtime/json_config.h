@@ -15,6 +15,8 @@
 namespace trtmc::longcat_image {
 
 inline nlohmann::json parse_unique_json(std::string_view text) {
+    if (text.find('\0') != std::string_view::npos)
+        throw std::runtime_error("Raw NUL byte in bundle JSON");
     using Event = nlohmann::json::parse_event_t;
     std::vector<std::unordered_set<std::string>> keys;
     const auto check = [&keys](int, Event event, nlohmann::json& value) {

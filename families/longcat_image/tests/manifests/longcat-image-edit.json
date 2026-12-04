@@ -6,6 +6,7 @@
   "family": "longcat_image",
   "task": "images_text_to_image_edit",
   "precision": "bf16",
+  "tensor_parallel_size": 1,
   "image_height": 1024,
   "image_width": 1024,
   "testcases": [

@@ -151,40 +151,37 @@ inline std::vector<uint8_t> resample_rgb_axis(const std::vector<uint8_t>& src, i
     return out;
 }
 
-// Image.resize((width, height), Image.LANCZOS) on an RGB image: the
-// horizontal pass first, then the vertical pass.
+template <typename Plan>
+inline std::vector<uint8_t> resize_rgb(const std::vector<uint8_t>& src, int32_t height,
+                                       int32_t width, int32_t out_height, int32_t out_width,
+                                       Plan plan) {
+    if (height <= 0 || width <= 0 || out_height <= 0 || out_width <= 0 ||
+        src.size() != static_cast<std::size_t>(height) * width * 3U)
+        throw std::invalid_argument("RGB resize: invalid image geometry");
+    if (out_width != width) {
+        auto intermediate = resample_rgb_axis(src, height, width, plan(width, out_width), true);
+        if (out_height != height)
+            return resample_rgb_axis(intermediate, height, out_width, plan(height, out_height),
+                                     false);
+        return intermediate;
+    }
+    if (out_height != height)
+        return resample_rgb_axis(src, height, width, plan(height, out_height), false);
+    return src;
+}
+
+// Pillow Lanczos uses the horizontal pass before the vertical pass.
 inline std::vector<uint8_t> pillow_lanczos_resize_rgb(const std::vector<uint8_t>& src,
                                                       int32_t height, int32_t width,
                                                       int32_t out_height, int32_t out_width) {
-    if (height <= 0 || width <= 0 || out_height <= 0 || out_width <= 0 ||
-        src.size() != static_cast<std::size_t>(height) * width * 3U)
-        throw std::invalid_argument("pillow_lanczos_resize_rgb: invalid image geometry");
-    auto image = src;
-    if (out_width != width)
-        image =
-            resample_rgb_axis(image, height, width, pillow_lanczos_plan(width, out_width), true);
-    if (out_height != height)
-        image = resample_rgb_axis(image, height, out_width, pillow_lanczos_plan(height, out_height),
-                                  false);
-    return image;
+    return resize_rgb(src, height, width, out_height, out_width, pillow_lanczos_plan);
 }
 
-// F.interpolate(uint8 NCHW, mode="bicubic", align_corners=False,
-// antialias=True) on CPU: the width pass first, then the height pass.
+// Antialiased Torch bicubic uses the horizontal pass before the vertical pass.
 inline std::vector<uint8_t> torch_aa_bicubic_resize_rgb(const std::vector<uint8_t>& src,
                                                         int32_t height, int32_t width,
                                                         int32_t out_height, int32_t out_width) {
-    if (height <= 0 || width <= 0 || out_height <= 0 || out_width <= 0 ||
-        src.size() != static_cast<std::size_t>(height) * width * 3U)
-        throw std::invalid_argument("torch_aa_bicubic_resize_rgb: invalid image geometry");
-    auto image = src;
-    if (out_width != width)
-        image =
-            resample_rgb_axis(image, height, width, torch_aa_bicubic_plan(width, out_width), true);
-    if (out_height != height)
-        image = resample_rgb_axis(image, height, out_width,
-                                  torch_aa_bicubic_plan(height, out_height), false);
-    return image;
+    return resize_rgb(src, height, width, out_height, out_width, torch_aa_bicubic_plan);
 }
 
 } // namespace longcat_image

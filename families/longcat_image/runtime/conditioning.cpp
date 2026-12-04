@@ -150,6 +150,10 @@ PreparedImage prepare_image(const internal::ImageView& source, const Geometry& g
     return result;
 }
 
+void validate_instruction(std::string_view prompt) {
+    (void)glyphs(prompt);
+}
+
 std::vector<std::int32_t> instruction_ids(const ITokenizer& tokenizer, std::string_view prompt) {
     const auto spans = glyphs(prompt);
     std::vector<std::int32_t> ids;
@@ -163,20 +167,31 @@ std::vector<std::int32_t> instruction_ids(const ITokenizer& tokenizer, std::stri
             tokenizer.encode(std::string(prompt.substr(first, last - first)), remaining);
         ids.insert(ids.end(), chunk.begin(), chunk.end());
     };
-    auto contraction = [&spans](std::size_t index) {
-        return spans[index].cp == '\'' && index != 0 && index + 1 < spans.size() &&
-               ascii_letter(spans[index - 1].cp) && ascii_letter(spans[index + 1].cp);
-    };
+    std::vector<bool> contraction(spans.size(), false);
+    for (std::size_t i = 0; i < spans.size();) {
+        if (!ascii_letter(spans[i].cp)) {
+            ++i;
+            continue;
+        }
+        while (i < spans.size() && ascii_letter(spans[i].cp))
+            ++i;
+        if (i + 1 < spans.size() && spans[i].cp == '\'' && ascii_letter(spans[i + 1].cp)) {
+            contraction[i] = true;
+            i += 2;
+            while (i < spans.size() && ascii_letter(spans[i].cp))
+                ++i;
+        }
+    }
 
     std::size_t previous = 0;
     for (std::size_t i = 0; i < spans.size() && ids.size() < kInstructionLength; ++i) {
         const auto open = spans[i].cp;
         const auto close = closing_quote(open);
-        if (close == 0 || contraction(i))
+        if (close == 0 || contraction[i])
             continue;
         auto j = i + 1;
         for (; j < spans.size(); ++j)
-            if ((spans[j].cp == open || spans[j].cp == close) && !contraction(j))
+            if ((spans[j].cp == open || spans[j].cp == close) && !contraction[j])
                 break;
         if (j == spans.size() || spans[j].cp != close)
             continue;

@@ -4,6 +4,8 @@
  */
 
 #include "families/longcat_image/runtime/conditioning.h"
+#include "families/longcat_image/runtime/json_config.h"
+#include "families/longcat_image/runtime/resample.h"
 #include "families/longcat_image/runtime/sampling.h"
 
 #include <algorithm>
@@ -50,6 +52,11 @@ void test_instruction() {
     for (std::size_t i = 0; i < expected.size(); ++i)
         require(tokenizer.budgets[i] == kInstructionLength - i,
                 "subsequent spans must consume the remaining token budget");
+    const TokenizerProbe chained;
+    (void)instruction_ids(chained, "Write 'rock'n'roll'.");
+    const std::vector<std::string> pieces{"Write ", "'", "r", "o", "c",
+                                          "k",      "'", "n", "'", "roll'."};
+    require(chained.calls == pieces, "contraction shielding must consume non-overlapping words");
 }
 
 void test_indices() {
@@ -72,15 +79,60 @@ void test_padding_positions() {
     const auto length = static_cast<std::size_t>(format.length(geometry));
     for (std::size_t row = first_pad; row < first_pad + kInstructionLength; ++row) {
         require(inputs.mask[row * length + row] < 0, "padding keys must be masked");
+        require(inputs.mask[(length - 1) * length + row] < 0,
+                "suffix queries must exclude padding keys");
         for (std::size_t channel = 0; channel < 128; ++channel)
             require(inputs.sine[row * 128 + channel] == 0.0F &&
                         inputs.cosine[row * 128 + channel] == 1.0F,
                     "padding query rotary position must be zero");
     }
+    require(inputs.mask[(length - 1) * length + first_pad - 1] == 0.0F,
+            "suffix queries must retain neighboring valid keys");
     const auto suffix_pos = format.prefix.size() + geometry.vision_width / 28 + 1;
     require(std::abs(inputs.sine[(length - 1) * 128] - std::sin(static_cast<float>(suffix_pos))) <
                 1e-6F,
             "suffix positions must resume after real tokens");
+}
+
+void test_json_bytes() {
+    std::string malformed = "{}";
+    malformed.push_back('\0');
+    malformed += "invalid";
+    bool rejected = false;
+    try {
+        (void)parse_unique_json(malformed);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "raw NUL must not hide trailing JSON data");
+    require(parse_unique_json(R"({"data":"\u0000"})").at("data").get<std::string>() ==
+                std::string(1, '\0'),
+            "escaped NUL must remain valid JSON");
+}
+
+void test_resize_axes() {
+    const auto rgb = [](const std::vector<std::uint8_t>& gray) {
+        std::vector<std::uint8_t> image;
+        for (const auto pixel : gray)
+            image.insert(image.end(), 3, pixel);
+        return image;
+    };
+    const auto input = rgb({0, 64, 192, 255, 31, 211, 96, 144, 200, 20, 145, 60});
+    require(pillow_lanczos_resize_rgb(input, 3, 4, 3, 4) == input &&
+                torch_aa_bicubic_resize_rgb(input, 3, 4, 3, 4) == input,
+            "identity resizes must preserve the source");
+    // Reference uint8 pixels from Pillow Lanczos and Torch antialiased bicubic.
+    require(pillow_lanczos_resize_rgb(input, 3, 4, 3, 2) == rgb({39, 217, 116, 139, 118, 84}) &&
+                torch_aa_bicubic_resize_rgb(input, 3, 4, 3, 2) == rgb({43, 213, 117, 134, 116, 89}),
+            "horizontal resize must match the reference");
+    require(pillow_lanczos_resize_rgb(input, 3, 4, 2, 4) ==
+                    rgb({0, 129, 155, 223, 144, 97, 121, 81}) &&
+                torch_aa_bicubic_resize_rgb(input, 3, 4, 2, 4) ==
+                    rgb({4, 123, 156, 220, 142, 93, 124, 85}),
+            "vertical resize must match the reference");
+    require(pillow_lanczos_resize_rgb(input, 3, 4, 2, 2) == rgb({66, 194, 123, 97}) &&
+                torch_aa_bicubic_resize_rgb(input, 3, 4, 2, 2) == rgb({69, 187, 119, 102}),
+            "two-pass resize must match the reference");
 }
 
 void test_source_aspect() {
@@ -178,6 +230,19 @@ void test_native_tokenizer_fields() {
     }
 }
 
+void test_decoder_latent_bounds() {
+    require(decode_latent(0.0F) == round_bf16(kVaeShift), "decoder shift must be preserved");
+    for (const auto value : {2e38F, -2e38F}) {
+        bool rejected = false;
+        try {
+            (void)decode_latent(value);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "finite latents that overflow inverse scaling must be rejected");
+    }
+}
+
 void test_sampling() {
     const auto sigmas = schedule(3, 4096);
     require(sigmas.size() == 4 && sigmas.front() == 1.0F && sigmas.back() == 0.0F &&
@@ -202,8 +267,11 @@ void test_sampling() {
 
 int main() {
     test_instruction();
+    test_json_bytes();
+    test_resize_axes();
     test_indices();
     test_sampling();
+    test_decoder_latent_bounds();
     test_source_aspect();
     test_padding_positions();
     test_native_tokenizer_fields();

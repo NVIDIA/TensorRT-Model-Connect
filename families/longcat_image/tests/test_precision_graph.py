@@ -111,3 +111,53 @@ def test_qwen_text_rotary_rounds_reference_coefficients():
     assert context.execute_async_v3(stream.cuda_stream)
     stream.synchronize()
     assert output.flatten().tolist() == [0.0, 1.0]
+
+
+@pytest.mark.trt
+def test_denoiser_attention_allows_tensorrt_to_select_lowering():
+    import tensorrt as trt
+    import torch
+
+    from families.longcat_image.graph import Graph
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+
+    class AttentionTrace:
+        def __getattr__(self, name):
+            return getattr(network, name)
+
+        def add_attention(self, *args):
+            self.layer = network.add_attention(*args)
+            return self.layer
+
+    traced = AttentionTrace()
+    graph = Graph(traced, {})
+    # Default profile has 8,192 image tokens and 838 conditioning tokens.
+    shape = (1, 24, 9030, 128)
+    q, k, v = (graph.input(name, shape, trt.bfloat16) for name in ("q", "k", "v"))
+    graph.output(graph.attention(q, k, v), "result")
+    assert traced.layer.decomposable
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 * 2**30)
+    plan = builder.build_serialized_network(network, config)
+    assert plan is not None
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+
+    rng = torch.Generator(device="cuda").manual_seed(394)
+    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng) for _ in range(3))
+    result = torch.empty(shape, device="cuda", dtype=torch.float32)
+    for name, tensor in (("q", q), ("k", k), ("v", v), ("result", result)):
+        assert context.set_tensor_address(name, tensor.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+
+    query_rows = [0, shape[2] // 2, shape[2] - 1]
+    scaled = (q[:, :, query_rows].float() * (128 ** -0.5)).to(torch.bfloat16).float()
+    expected = (scaled @ k.float().transpose(-1, -2)).softmax(dim=-1) @ v.float()
+    assert torch.isfinite(result).all()
+    torch.testing.assert_close(result[:, :, query_rows], expected, atol=2e-3, rtol=1e-2)

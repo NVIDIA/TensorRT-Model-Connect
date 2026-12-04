@@ -26,6 +26,16 @@ float round_bf16(float value) {
     return value;
 }
 
+float decode_latent(float value) {
+    constexpr double limit = static_cast<double>(std::numeric_limits<float>::max()) * kVaeScale;
+    if (!std::isfinite(value) || std::abs(static_cast<double>(value)) > limit)
+        throw std::runtime_error("LongCat scaled decoder latent must be finite");
+    const float converted = round_bf16(round_bf16(value / kVaeScale) + kVaeShift);
+    if (!std::isfinite(converted))
+        throw std::runtime_error("LongCat scaled decoder latent must fit BF16");
+    return converted;
+}
+
 std::vector<float> schedule(int steps, int image_tokens) {
     if (steps < 1 || steps > 1000 || image_tokens < 4096 || image_tokens > 4224)
         throw std::invalid_argument("invalid LongCat scheduler inputs");
