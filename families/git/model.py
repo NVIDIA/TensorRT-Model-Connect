@@ -254,9 +254,9 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     patches = geometry(config)
-    capacity = request.max_sequence_length or 128
-    if not 1 <= capacity <= config["max_position_embeddings"]:
-        raise ValueError("git sequence capacity exceeds checkpoint text positions")
+    capacity = 128 if request.max_sequence_length is None else request.max_sequence_length
+    if not 2 <= capacity <= config["max_position_embeddings"]:
+        raise ValueError("git sequence capacity must allow a prefix and a continuation")
     processor = json.loads((root / "preprocessor_config.json").read_text())
     vision = config["vision_config"]
     if not all(processor.get(name, True) for name in ("do_resize", "do_center_crop", "do_normalize", "do_rescale")) or processor.get("resample") != 3:
