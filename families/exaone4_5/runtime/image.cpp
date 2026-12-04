@@ -191,7 +191,7 @@ Grid image_grid(const internal::ImageView& image, const ImageConfig& config) {
         const auto remainder = static_cast<int>(side) % factor;
         const bool round_up =
             2 * remainder > factor || (2 * remainder == factor && quotient % 2 != 0);
-        return std::max(1, quotient + round_up) * factor;
+        return (quotient + round_up) * factor;
     };
     int out_height = round_even(height), out_width = round_even(width);
     const auto pixels = static_cast<std::int64_t>(out_height) * out_width;

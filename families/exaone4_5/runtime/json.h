@@ -14,6 +14,8 @@ namespace trtmc::exaone4_5 {
 // Parses JSON and rejects an object that repeats a key, which nlohmann::json would resolve to
 // the last value without notice.
 inline nlohmann::json parse_json(std::string_view text, const char* what) {
+    if (text.find('\0') != std::string_view::npos)
+        throw std::invalid_argument(std::string("EXAONE 4.5 ") + what + " contains a raw NUL");
     std::vector<std::unordered_set<std::string>> keys;
     bool repeated = false;
     auto document =

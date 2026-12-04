@@ -16,6 +16,7 @@
 #include <unicode/normalizer2.h>
 #include <unicode/regex.h>
 #include <unicode/unistr.h>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -40,9 +41,16 @@ int32_t token_id(const nlohmann::json& value) {
 std::string pair_key(const std::string& a, const std::string& b) {
     return a + '\0' + b;
 }
-void check_budget(size_t tokens, size_t budget) {
-    if (tokens > budget)
+void append_token(std::vector<int32_t>& tokens, int32_t id, size_t budget) {
+    if (tokens.size() >= budget)
         throw std::invalid_argument("EXAONE 4.5 text needs more tokens than its budget");
+    tokens.push_back(id);
+}
+bool is_byte_level(const nlohmann::json& stage) {
+    return stage.is_object() && stage.value("type", "") == "ByteLevel" &&
+           stage.contains("trim_offsets") && stage["trim_offsets"].is_boolean() &&
+           stage.contains("add_prefix_space") && stage["add_prefix_space"].is_boolean() &&
+           (!stage.contains("use_regex") || stage["use_regex"].is_boolean());
 }
 // The serialized expressions target Oniguruma, whose Unicode \s is the White_Space property.
 // ICU's \s omits U+000B and U+0085, so spell the property out.
@@ -81,10 +89,12 @@ struct Tokenizer::Impl {
 
     explicit Impl(std::string_view serialized) {
         const auto j = parse_json(serialized, "tokenizer.json");
+        if (j.contains("version") && j.at("version") != "1.0")
+            throw std::invalid_argument("Unsupported EXAONE 4.5 tokenizer version");
         const auto& model = j.at("model");
         const auto& normalizer = j.at("normalizer");
         if (model.at("type") != "BPE" || model.value("byte_fallback", false) ||
-            !model.at("dropout").is_null() ||
+            !model.value("dropout", nlohmann::json()).is_null() ||
             !model.value("unk_token", nlohmann::json()).is_null() ||
             !model.value("continuing_subword_prefix", nlohmann::json()).is_null() ||
             !model.value("end_of_word_suffix", nlohmann::json()).is_null() ||
@@ -97,18 +107,17 @@ struct Tokenizer::Impl {
             return !j.contains(key) || j.at(key).is_null();
         };
         if (!absent("truncation") || !absent("padding") ||
-            !(absent("post_processor") ||
-              (j.at("post_processor").is_object() && j.at("post_processor").contains("type") &&
-               j.at("post_processor").at("type") == "ByteLevel")))
+            !(absent("post_processor") || is_byte_level(j.at("post_processor"))))
             throw std::invalid_argument("Unsupported EXAONE 4.5 tokenizer post-processing");
         const auto& pre = j.at("pre_tokenizer");
-        if (pre.at("type") != "Sequence" || pre.at("pretokenizers").size() < 2)
-            throw std::invalid_argument("Unsupported EXAONE 4.5 pre-tokenizer");
         const auto& parts = pre.at("pretokenizers");
+        if (pre.at("type") != "Sequence" || !parts.is_array() || parts.size() < 2)
+            throw std::invalid_argument("Unsupported EXAONE 4.5 pre-tokenizer");
         for (size_t i = 0; i + 1 < parts.size(); ++i) {
             const auto& part = parts[i];
             if (part.at("type") != "Split" || part.at("behavior") != "Isolated" ||
-                part.value("invert", false) || !part.at("pattern").contains("Regex"))
+                !part.contains("invert") || !part["invert"].is_boolean() ||
+                part["invert"].get<bool>() || !part.at("pattern").contains("Regex"))
                 throw std::invalid_argument("Unsupported EXAONE 4.5 split pre-tokenizer");
             UErrorCode status = U_ZERO_ERROR;
             const auto expression = onig_whitespace(part.at("pattern").at("Regex"));
@@ -118,24 +127,35 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument("Invalid EXAONE 4.5 tokenizer split expression");
         }
         const auto& last = parts.back();
-        if (last.at("type") != "ByteLevel" || last.value("add_prefix_space", false) ||
-            last.value("use_regex", true) || j.at("decoder").at("type") != "ByteLevel")
+        if (!is_byte_level(last) || last.value("add_prefix_space", false) ||
+            last.value("use_regex", true) || !is_byte_level(j.at("decoder")))
             throw std::invalid_argument("Unsupported EXAONE 4.5 byte-level stage");
-        for (const auto& [token, value] : model.at("vocab").items()) {
+        const auto& base_vocab = model.at("vocab");
+        if (!base_vocab.is_object())
+            throw std::invalid_argument("EXAONE 4.5 base vocabulary must be an object");
+        for (const auto& [token, value] : base_vocab.items()) {
             const auto id = token_id(value);
+            if (static_cast<size_t>(id) >= base_vocab.size())
+                throw std::invalid_argument("EXAONE 4.5 base vocabulary IDs must be contiguous");
             vocab.emplace(token, id);
             if (!inverse.emplace(id, token).second)
                 throw std::invalid_argument("Duplicate EXAONE 4.5 token id");
         }
+        const auto& merges = model.at("merges");
+        if (!merges.is_array())
+            throw std::invalid_argument("Malformed EXAONE 4.5 BPE merge list");
+        const bool string_merges = !merges.empty() && merges.front().is_string();
         int rank = 0;
-        for (const auto& merge : model.at("merges")) {
+        for (const auto& merge : merges) {
             std::string a, b;
-            if (merge.is_array() && merge.size() == 2 && merge[0].is_string() &&
+            if (!string_merges && merge.is_array() && merge.size() == 2 && merge[0].is_string() &&
                 merge[1].is_string()) {
                 a = merge[0].get<std::string>();
                 b = merge[1].get<std::string>();
-            } else if (merge.is_string()) {
+            } else if (string_merges && merge.is_string()) {
                 const auto text = merge.get<std::string>();
+                if (text.rfind("#version", 0) == 0)
+                    continue;
                 const auto space = text.find(' ');
                 if (space == std::string::npos || text.find(' ', space + 1) != std::string::npos)
                     throw std::invalid_argument("Malformed EXAONE 4.5 BPE merge");
@@ -145,17 +165,23 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument("Malformed EXAONE 4.5 BPE merge");
             if (!vocab.count(a) || !vocab.count(b) || !vocab.count(a + b))
                 throw std::invalid_argument("EXAONE 4.5 BPE merge outside the vocabulary");
-            ranks.emplace(pair_key(a, b), rank++);
+            ranks.insert_or_assign(pair_key(a, b), rank++);
         }
         ignore_merges = model.value("ignore_merges", false);
         // The reference numbers the added tokens outside the base vocabulary in order from the base
         // entry count; a base token registered again keeps its id and takes no number. A file that
         // says otherwise would decode differently, so its ids must be those.
         int64_t next = int64_t(vocab.size());
-        for (const auto& item : j.at("added_tokens")) {
-            // Matching flags must not be silently discarded.
-            if (item.value("single_word", false) || item.value("lstrip", false) ||
-                item.value("rstrip", false) || item.value("normalized", false))
+        const auto& added_tokens = j.at("added_tokens");
+        if (!added_tokens.is_array())
+            throw std::invalid_argument("EXAONE 4.5 added tokens must be an array");
+        for (const auto& item : added_tokens) {
+            for (const char* key : {"single_word", "lstrip", "rstrip", "normalized", "special"}) {
+                if (!item.contains(key) || !item[key].is_boolean())
+                    throw std::invalid_argument("Malformed EXAONE 4.5 added-token flags");
+            }
+            if (item["single_word"].get<bool>() || item["lstrip"].get<bool>() ||
+                item["rstrip"].get<bool>() || item["normalized"].get<bool>())
                 throw std::invalid_argument("Unsupported EXAONE 4.5 added-token matching flags");
             if (!item.at("content").is_string())
                 throw std::invalid_argument("Invalid EXAONE 4.5 added token");
@@ -182,7 +208,7 @@ struct Tokenizer::Impl {
             if (earlier == added.end())
                 added.emplace_back(text, id);
             inverse[id] = text;
-            if (item.value("special", false))
+            if (item["special"].get<bool>())
                 special_ids.insert(id);
         }
         int extra = 256;
@@ -201,27 +227,39 @@ struct Tokenizer::Impl {
     }
 
     size_t max_bytes(size_t budget) const {
-        return budget > std::numeric_limits<size_t>::max() / longest
-                   ? std::numeric_limits<size_t>::max()
-                   : budget * longest;
+        // Leave room for UTF-8 spellings that shrink under NFC. Actual token
+        // counts are checked independently while encoding.
+        constexpr size_t normalization_headroom = 8;
+        constexpr auto limit = std::numeric_limits<size_t>::max();
+        return budget > limit / longest / normalization_headroom
+                   ? limit
+                   : budget * longest * normalization_headroom;
     }
 
-    void piece(const std::string& bytes, std::vector<int32_t>& result) const {
-        std::vector<std::string> units;
-        std::string encoded;
-        for (unsigned char b : bytes) {
-            encoded += byte_encoder[b];
-            // Without an unknown token or byte fallback, the reference drops characters the
-            // vocabulary lacks (this vocabulary has no carriage return) before merging.
-            if (vocab.count(byte_encoder[b]))
-                units.push_back(byte_encoder[b]);
-        }
-        if (ignore_merges) {
+    void piece(const std::string& bytes, std::vector<int32_t>& result, size_t budget) const {
+        if (ignore_merges && bytes.size() <= longest) {
+            std::string encoded;
+            for (unsigned char byte : bytes)
+                encoded += byte_encoder[byte];
             const auto found = vocab.find(encoded);
             if (found != vocab.end()) {
-                result.push_back(found->second);
+                append_token(result, found->second, budget);
                 return;
             }
+        }
+
+        const auto remaining = budget - result.size();
+        constexpr auto limit = std::numeric_limits<size_t>::max();
+        const auto max_units = remaining > limit / longest ? limit : remaining * longest;
+        std::vector<std::string> units;
+        for (unsigned char byte : bytes) {
+            // The reference drops byte symbols that are absent from the vocabulary.
+            const auto& symbol = byte_encoder[byte];
+            if (!vocab.count(symbol))
+                continue;
+            if (units.size() == max_units)
+                throw std::invalid_argument("EXAONE 4.5 text piece exceeds its byte budget");
+            units.push_back(symbol);
         }
         // Merge the lowest-ranked adjacent pair, leftmost first, until none applies. Like the
         // reference, pairs wait in a priority queue of (rank, left position) over a linked list,
@@ -272,7 +310,7 @@ struct Tokenizer::Impl {
             if (found == vocab.end())
                 throw std::invalid_argument(
                     "EXAONE 4.5 merge produced a token outside the vocabulary");
-            result.push_back(found->second);
+            append_token(result, found->second, budget);
         }
     }
 
@@ -307,8 +345,6 @@ struct Tokenizer::Impl {
     void ordinary(std::string_view bytes, std::vector<int32_t>& result, size_t budget) const {
         if (bytes.empty())
             return;
-        if (bytes.size() > size_t(std::numeric_limits<int32_t>::max()))
-            throw std::invalid_argument("EXAONE 4.5 text is longer than an ICU string holds");
         UErrorCode status = U_ZERO_ERROR;
         const auto* nfc = icu::Normalizer2::getNFCInstance(status);
         if (U_FAILURE(status) || nfc == nullptr)
@@ -326,10 +362,8 @@ struct Tokenizer::Impl {
                 split(*pattern, text, next);
             pieces.swap(next);
         }
-        for (const auto& text : pieces) {
-            piece(utf8(text), result);
-            check_budget(result.size(), budget);
-        }
+        for (const auto& text : pieces)
+            piece(utf8(text), result, budget);
     }
 };
 
@@ -343,6 +377,16 @@ size_t Tokenizer::max_bytes(size_t budget) const {
 std::vector<int32_t> Tokenizer::encode(std::string_view text, size_t budget) const {
     if (text.size() > impl_->max_bytes(budget))
         throw std::invalid_argument("EXAONE 4.5 text needs more tokens than its budget");
+    if (text.size() > size_t(std::numeric_limits<int32_t>::max()))
+        throw std::invalid_argument("EXAONE 4.5 text is longer than an ICU string holds");
+    const auto size = static_cast<int32_t>(text.size());
+    const auto* bytes = reinterpret_cast<const uint8_t*>(text.data());
+    for (int32_t i = 0; i < size;) {
+        UChar32 character;
+        U8_NEXT(bytes, i, size, character);
+        if (character < 0)
+            throw std::invalid_argument("EXAONE 4.5 text contains invalid UTF-8");
+    }
     std::vector<int32_t> result;
     size_t offset = 0;
     // Search an absent or distant added token only once, not once per occurrence.
@@ -369,8 +413,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, size_t budget) con
             break;
         }
         impl_->ordinary(text.substr(offset, first - offset), result, budget);
-        result.push_back(id);
-        check_budget(result.size(), budget);
+        append_token(result, id, budget);
         offset = first + length;
     }
     return result;
