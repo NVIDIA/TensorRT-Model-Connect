@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/vjepa2/reference/adapter.py
+  requirements: families/vjepa2/tests/requirements.txt
+
+# Validate V-JEPA2 video token feature parity on 10 seeded COCO images repeated to 64x256x256 clips.
+absolute: [video_feature_parity]
+benchmarks:
+  video_feature_parity:
+    suite: video-feature-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+    letterbox: {image: [256, 256]}
+    suite_definition:
+      suite: vjepa2-coco-10
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 10}
+      fields: {image: image_path}
+      request: {num_frames: 64}
