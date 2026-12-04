@@ -86,7 +86,7 @@ def prompt(processor):
     )
 
 
-def check_inputs(processor, runtime, tmp_path, signals, case):
+def check_inputs(processor, native_build, tmp_path, signals, case):
     import torch
 
     mel = processor.audio_processor.mel_filters
@@ -105,7 +105,7 @@ def check_inputs(processor, runtime, tmp_path, signals, case):
         samples.tofile(source)
         subprocess.run(
             [
-                str(runtime / "granite_speech_plus_frontend"),
+                str(native_build / "granite_speech_plus_frontend"),
                 str(config),
                 str(source),
                 str(destination),
@@ -191,6 +191,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "granite_speech_plus_e2e", "granite_speech_plus_frontend"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert (
         resolve_family(load_model_metadata(root))[0] == "granite_speech_plus"
         and (runtime / "libtrtmc_model_granite_speech_plus.so").is_file()
@@ -200,7 +205,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     )
     signals = fixtures()
     assert all(s.shape == (case["num_samples"],) for s in signals)
-    check_inputs(processor, runtime, tmp_path, signals, case)
+    check_inputs(processor, native_build, tmp_path, signals, case)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -235,7 +240,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "granite_speech_plus_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "granite_speech_plus_e2e"), str(bundle), str(runtime), str(inputs)]
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -248,7 +253,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         f.writeframes(np.rint(signals[0] * 32768).astype("<i2").tobytes())
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "transcribe",
             str(bundle),
             "--runtime-root",
