@@ -31,7 +31,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> pose, std::unique_ptr<ITrtModule>
     if (!pose_ || !post_ || !pose_->ok() || !post_->ok())
         throw std::invalid_argument("sapiens2 requires pose and keypoint engines");
     for (int c = 0; c < 3; ++c)
-        if (!std::isfinite(mean_[c]) || !std::isfinite(std_[c]) || std_[c] <= 0)
+        if (!(mean_[c] >= 0 && mean_[c] <= 1 && std_[c] >= 1e-6F && std_[c] <= 1))
             throw std::invalid_argument("sapiens2 invalid normalization constants");
 }
 KeypointDetectionResult Pipeline::detect_keypoints(const KeypointDetectionRequest& request) {
@@ -51,8 +51,9 @@ KeypointDetectionResult Pipeline::detect_keypoints(const KeypointDetectionReques
             {0, 0, static_cast<float>(request.width), static_cast<float>(request.height)});
     for (const auto& r : regions)
         if (!std::all_of(r.begin(), r.end(), [](float x) { return std::isfinite(x); }) ||
-            r[0] < 0 || r[1] < 0 || r[2] <= 0 || r[3] <= 0 || r[0] + r[2] > request.width ||
-            r[1] + r[3] > request.height)
+            r[0] < 0 || r[1] < 0 || r[2] <= 0 || r[3] <= 0 ||
+            static_cast<double>(r[0]) + r[2] > request.width ||
+            static_cast<double>(r[1]) + r[3] > request.height)
             throw std::invalid_argument(
                 "sapiens2 regions must have positive dimensions and fit inside the source image");
     KeypointDetectionResult result;

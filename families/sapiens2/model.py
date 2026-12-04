@@ -340,16 +340,21 @@ def build(request, writer):
         c["image_size"] != [1024, 768]
         or c["patch_size"] != 16
         or not c["use_gated_mlp"]
+        or c["hidden_act"] != "silu"
         or not c["use_qk_norm"]
         or c["head_config"]["use_pixel_shuffle"]
+        or c["head_config"]["upsample_kernel_sizes"] != [4, 4]
+        or c["head_config"]["conv_kernel_sizes"] != [1, 1, 1]
     ):
         raise ValueError("sapiens2 unsupported patch, attention or head profile")
     weights = normalize_weights(load_file(str(root / "model.safetensors")))
-    head = [f"conv_layers.{i}.convolution" for i in range(3)] + ["predictor"]
-    for layer in head:
+    head = {f"upsample_layers.{i}.convolution": 4 for i in range(2)}
+    head.update({f"conv_layers.{i}.convolution": 1 for i in range(3)})
+    head["predictor"] = 1
+    for layer, kernel in head.items():
         weight = weights[f"decode_head.{layer}.weight"]
-        if weight.ndim != 4 or weight.shape[2:] != (1, 1):
-            raise ValueError(f"sapiens2 requires a 1x1 head kernel for {layer}")
+        if weight.ndim != 4 or weight.shape[2:] != (kernel, kernel):
+            raise ValueError(f"sapiens2 requires a {kernel}x{kernel} head kernel for {layer}")
     labels = weights["decode_head.predictor.weight"].shape[0]
     if labels != 308:
         raise ValueError("sapiens2 requires the 308-point pose head")
@@ -358,14 +363,16 @@ def build(request, writer):
         processor.get("size") != {"height": 1024, "width": 768}
         or not processor.get("do_normalize", True)
         or not processor.get("do_rescale", True)
+        or processor.get("rescale_factor", 1 / 255) != 1 / 255
     ):
         raise ValueError("sapiens2 requires the published crop normalization")
-    for field in ("image_mean", "image_std"):
+    for field, minimum in (("image_mean", 0), ("image_std", 1e-6)):
         values = processor.get(field)
-        if (not isinstance(values, list) or len(values) != 3
-                or any(type(v) not in (float, int) or not np.isfinite(v)
-                       or abs(v) > np.finfo(np.float32).max for v in values)
-                or (field == "image_std" and any(np.float32(v) <= 0 for v in values))):
+        if (
+            not isinstance(values, list)
+            or len(values) != 3
+            or any(type(v) not in (float, int) or not minimum <= v <= 1 for v in values)
+        ):
             raise ValueError(f"sapiens2 invalid crop normalization {field}")
     writer.set_header(family="sapiens2", task=request.task, backend=request.backend)
     writer.add_bytes("pose.plan", compile_engine(c, weights, request.verbose))
