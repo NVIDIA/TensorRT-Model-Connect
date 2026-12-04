@@ -162,17 +162,22 @@ def load_reference(root):
     expanded, used = {}, set()
     for names in aliases.values():
         sources = [name for name in names if name in weights]
-        assert sources, names
+        if not sources:
+            raise AssertionError(f"checkpoint has no tensor for {names}")
         value = weights[sources[0]]
         for source in sources:
-            assert torch.equal(value, weights[source]), sources
+            if not torch.equal(value, weights[source]):
+                raise AssertionError(f"checkpoint aliases differ for {sources}")
             used.add(source)
         for name in names:
-            assert expected[name].shape == value.shape and expected[name].dtype == value.dtype
+            if expected[name].shape != value.shape or expected[name].dtype != value.dtype:
+                raise AssertionError(f"shape or dtype mismatch for {name}")
             expanded[name] = value
     for name in expected.keys() - expanded.keys():
-        assert name in weights, name
-        assert expected[name].shape == weights[name].shape
+        if name not in weights:
+            raise AssertionError(f"checkpoint is missing {name}")
+        if expected[name].shape != weights[name].shape:
+            raise AssertionError(f"shape mismatch for {name}")
         expanded[name] = weights[name]
         used.add(name)
     assert used == weights.keys()
