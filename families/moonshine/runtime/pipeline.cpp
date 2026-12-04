@@ -67,7 +67,7 @@ TextResult Pipeline::run(const internal::SpeechTranscriptionRequest& input,
             "moonshine requires mono 16000 Hz English audio within the bundle capacity");
     const auto limit =
         internal::config_get<int64_t>(options, transcription_fields, "max_new_tokens")
-            .value_or(std::min(224, config_.max_sequence_length));
+            .value_or(default_max_output_tokens());
     if (limit <= 0 || limit > config_.max_sequence_length)
         throw std::invalid_argument("moonshine output limit exceeds the bundle decoder capacity");
     TranscriptionConfig request;
@@ -75,6 +75,10 @@ TextResult Pipeline::run(const internal::SpeechTranscriptionRequest& input,
     request.max_output_tokens = static_cast<std::int32_t>(limit);
     return transcribe(audio.samples.data(), static_cast<std::int32_t>(audio.samples.size()),
                       request);
+}
+
+std::int32_t Pipeline::default_max_output_tokens() const noexcept {
+    return std::min(TranscriptionConfig{}.max_output_tokens, config_.max_sequence_length);
 }
 
 TextResult Pipeline::transcribe(const float* samples, std::int32_t count,

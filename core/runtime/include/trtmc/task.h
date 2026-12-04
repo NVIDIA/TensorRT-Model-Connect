@@ -704,7 +704,15 @@ class ITranscription : public virtual ITask {
     static constexpr const char* kTask = "transcription";
     const char* task() const noexcept override { return kTask; }
     virtual TextResult transcribe(const float* audio_samples, std::int32_t num_samples,
-                                  const TranscriptionConfig& config = {}) = 0;
+                                  const TranscriptionConfig& config) = 0;
+    virtual std::int32_t default_max_output_tokens() const noexcept {
+        return TranscriptionConfig{}.max_output_tokens;
+    }
+    TextResult transcribe(const float* audio_samples, std::int32_t num_samples) {
+        TranscriptionConfig config;
+        config.max_output_tokens = default_max_output_tokens();
+        return transcribe(audio_samples, num_samples, config);
+    }
 };
 
 class IBatchTranscription : public virtual ITask {
