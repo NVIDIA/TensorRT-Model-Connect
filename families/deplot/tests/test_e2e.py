@@ -90,7 +90,7 @@ def _preprocessing(root, images, native_build, tmp_path, tolerance):
     from families.deplot.model import DEFAULT_PROMPT, FONT_REVISION, font_path, header_image
 
     assert FONT_REVISION == MANIFEST["font_revision"]
-    processor = AutoProcessor.from_pretrained(root, trust_remote_code=False)
+    processor = AutoProcessor.from_pretrained(root, trust_remote_code=False, use_fast=False)
     header = header_image()
     header_path = tmp_path / "header.rgb"
     header.tofile(header_path)
@@ -98,7 +98,7 @@ def _preprocessing(root, images, native_build, tmp_path, tolerance):
     for index, image in enumerate(images):
         path = tmp_path / f"image{index}.f32"
         (np.asarray(image).astype(np.float32) / 255).tofile(path)
-        expected = processor.image_processor(
+        expected = processor.image_processor.preprocess(
             images=image, header_text=DEFAULT_PROMPT, font_path=font_path(), return_tensors="pt"
         )
         prefix = tmp_path / f"preprocessing{index}"
