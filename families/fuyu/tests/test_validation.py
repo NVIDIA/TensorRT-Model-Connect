@@ -91,3 +91,17 @@ def test_tokenizer_limits_encoded_asset_size(tmp_path, monkeypatch):
         tokenizer_asset(path, config)
     monkeypatch.setattr(tokenizer_module, "MAX_ASSET_BYTES", len(encoded))
     assert tokenizer_asset(path, config)[0] == encoded
+
+
+def test_tokenizer_rejects_post_processor_that_repeats_prompt(tmp_path):
+    from tokenizers.processors import TemplateProcessing
+
+    path, config, _ = _tokenizer_fixture(tmp_path)
+    tokenizer = Tokenizer.from_file(str(path))
+    original = tokenizer.encode("▁", add_special_tokens=False).ids
+    assert original
+    tokenizer.post_processor = TemplateProcessing(single="$A $A", pair="$A $B")
+    assert tokenizer.encode("▁", add_special_tokens=False).ids == original * 2
+    tokenizer.save(str(path))
+    with pytest.raises(ValueError, match="post-processor"):
+        tokenizer_asset(path, config)

@@ -47,6 +47,16 @@ def tokenizer_asset(path, config):
         or raw.get("padding") is not None
     ):
         raise ValueError("Unsupported Fuyu tokenizer pipeline")
+    processor = raw.get("post_processor")
+    if processor is not None:
+        # FuyuProcessor encodes a single string without added special tokens.
+        # Its template may add special tokens, but must preserve the sequence.
+        if not isinstance(processor, dict) or processor.get("type") != "TemplateProcessing":
+            raise ValueError("Unsupported Fuyu tokenizer post-processor")
+        single = processor.get("single")
+        sequence = [item for item in single if "SpecialToken" not in item] if isinstance(single, list) else None
+        if sequence != [{"Sequence": {"id": "A", "type_id": 0}}]:
+            raise ValueError("Unsupported Fuyu tokenizer post-processor sequence")
     model = raw.get("model")
     if (
         not isinstance(model, dict)
