@@ -28,7 +28,8 @@ void check_cuda(cudaError_t status) {
 void* fp32_buffer(ITrtModule& module, const std::string& name,
                   const std::vector<std::int64_t>& shape) {
     auto* address = module.device_ptr(name);
-    if (!address || module.tensor_shape(name) != shape || module.tensor_dtype(name) != DType::kFloat32)
+    if (!address || module.tensor_shape(name) != shape ||
+        module.tensor_dtype(name) != DType::kFloat32)
         throw std::runtime_error("youtu invalid device tensor: " + name);
     return address;
 }
@@ -39,9 +40,10 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
                    Config config)
     : decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)), config_(config) {
     if (!decoder_ || !decoder_->ok() || !tokenizer_ || config_.vocab_size <= 0 ||
-        config_.num_layers <= 0 || config_.key_width <= 0 || config_.value_width <= 0 || config_.max_sequence_length <= 0 ||
-        config_.bos_token_id < 0 || config_.bos_token_id >= config_.vocab_size ||
-        config_.eos_token_id < 0 || config_.eos_token_id >= config_.vocab_size)
+        config_.num_layers <= 0 || config_.key_width <= 0 || config_.value_width <= 0 ||
+        config_.max_sequence_length <= 0 || config_.bos_token_id < 0 ||
+        config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 ||
+        config_.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("youtu invalid decoder or cache geometry");
 }
 
@@ -52,7 +54,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("youtu supports raw greedy generation");
-    const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
     constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
     if (prompt.size() > kMaximumPromptBytes)
         throw std::invalid_argument("youtu prompt exceeds 64 KiB");
@@ -62,7 +65,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     const auto capacity = config_.max_sequence_length;
     if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
         throw std::invalid_argument("youtu request exceeds the bundle cache capacity");
-    if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("youtu tokenizer emitted invalid token IDs");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
@@ -100,9 +104,11 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
                                    cudaMemcpyDeviceToHost, stream));
         for (const auto& cache : caches)
             if (cache.past != cache.present)
-                check_cuda(cudaMemcpyAsync(cache.past, cache.present, cache.bytes, cudaMemcpyDeviceToDevice, stream));
+                check_cuda(cudaMemcpyAsync(cache.past, cache.present, cache.bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
         check_cuda(cudaStreamSynchronize(stream));
-        if (!std::all_of(result.begin(), result.end(), [](float value) { return std::isfinite(value); }))
+        if (!std::all_of(result.begin(), result.end(),
+                         [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("youtu nonfinite engine logits");
         ++position;
         return result;
@@ -112,7 +118,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         logits = step(id);
     TextResult result;
     for (std::int32_t index = 0; index < limit; ++index) {
-        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                                    logits.begin());
         result.token_ids.push_back(next);
         if (next == eos)
             break;
