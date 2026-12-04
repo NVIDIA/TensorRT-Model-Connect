@@ -9,17 +9,20 @@
 
 #include <mutex>
 namespace trtmc::idefics2 {
-struct Config { int capacity{512}, latent_queries{64}, hidden_size{4096}, vocab_size{32003}; };
+struct Config {
+    int capacity{512}, latent_queries{64}, hidden_size{4096}, vocab_size{32003};
+};
 class Pipeline final : public IVisionLanguageGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
              Tokenizer tokenizer, Config config);
     TextResult generate(const std::string&, const float*, std::int32_t, std::int32_t,
                         const TextGenerationConfig& = {}) override;
+
   private:
     std::mutex generation_mutex_;
     std::unique_ptr<ITrtModule> vision_, text_;
     Tokenizer tokenizer_;
     Config config_;
 };
-}
+} // namespace trtmc::idefics2

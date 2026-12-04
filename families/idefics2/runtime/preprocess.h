@@ -4,4 +4,6 @@
  */
 #pragma once
 #include <vector>
-namespace trtmc::idefics2 { std::vector<float> preprocess(const float*, int, int); }
+namespace trtmc::idefics2 {
+std::vector<float> preprocess(const float*, int, int);
+}

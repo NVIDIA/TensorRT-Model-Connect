@@ -5,9 +5,9 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <sentencepiece_processor.h>
 #include <string>
 #include <vector>
-#include <sentencepiece_processor.h>
 
 namespace trtmc::idefics2 {
 class Tokenizer {
@@ -15,7 +15,8 @@ class Tokenizer {
     explicit Tokenizer(const std::string& model);
     std::vector<std::int32_t> encode_prompt(const std::string&) const;
     std::string decode(const std::vector<std::int32_t>&) const;
+
   private:
     std::unique_ptr<sentencepiece::SentencePieceProcessor> processor_;
 };
-}
+} // namespace trtmc::idefics2
