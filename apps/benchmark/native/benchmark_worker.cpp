@@ -1931,25 +1931,35 @@ Json run_encode_video(const trtmc::Model& model, const Json& request, const Timi
     std::optional<std::vector<Image>> cached;
     if (!timing.asset_loading_included)
         cached = load_frames();
-    return measure(
-        timing,
-        [&]() {
-            std::optional<std::vector<Image>> loaded;
-            if (!cached)
-                loaded = load_frames();
-            const auto& frames = cached ? *cached : *loaded;
-            trtmc::VideoInput video;
-            video.frames.reserve(frames.size());
-            for (const auto& frame : frames)
-                video.frames.push_back(sdk_image_view(frame));
-            return task.run({std::move(video)}, config);
-        },
-        [](const trtmc::VideoTokenFeaturesResult& result) {
-            const auto matrix = result.features();
-            return Json{{"encoded_videos", 1},
-                        {"values", json_values(matrix.values)},
-                        {"shape", {matrix.rows, matrix.columns}}};
-        });
+    auto invoke = [&]() {
+        std::optional<std::vector<Image>> loaded;
+        if (!cached)
+            loaded = load_frames();
+        const auto& frames = cached ? *cached : *loaded;
+        trtmc::VideoInput video;
+        video.frames.reserve(frames.size());
+        for (const auto& frame : frames)
+            video.frames.push_back(sdk_image_view(frame));
+        return task.run({std::move(video)}, config);
+    };
+    for (int i = 0; i < timing.warmup; ++i)
+        invoke();
+    std::optional<trtmc::VideoTokenFeaturesResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        auto result = invoke();
+        const auto wall_ms = elapsed_ms(started);
+        last.emplace(std::move(result));
+        observations.push_back({{"runtime_e2e_wall_ms", wall_ms}, {"encoded_videos", 1}});
+    }
+    const auto matrix = last->features();
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"encoded_videos", 1},
+              {"values", json_values(matrix.values)},
+              {"shape", {matrix.rows, matrix.columns}}}}};
 }
 
 Json run_video_relevance(const trtmc::Model& model, const Json& request, const Timing& timing,

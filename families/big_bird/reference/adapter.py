@@ -29,8 +29,8 @@ class Adapter:
                 input_ids=token_ids, attention_mask=attention_mask, token_type_ids=segment_ids
             ).prediction_logits[0, positions].float()
         )
-        return self.host.invocation({
+        arr_out = logits.cpu().numpy()
+        return self.host.invocation(self.host.deferred_values({
             "scored_sequences": 1,
-            "logits": logits.flatten().cpu().tolist(),
-            "logits_shape": list(logits.shape),
-        }, model_ms)
+            "logits_shape": list(arr_out.shape),
+        }, {"logits": arr_out}), model_ms)

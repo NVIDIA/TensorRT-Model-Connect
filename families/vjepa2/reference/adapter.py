@@ -38,8 +38,8 @@ class Adapter:
                  else value.to(self.spec.device) for key, value in inputs.items()}
         hidden, model_ms = self.host.timed(
             lambda: self.model(**batch, skip_predictor=True).last_hidden_state[0].float())
-        return self.host.invocation({
+        arr_out = hidden.cpu().numpy()
+        return self.host.invocation(self.host.deferred_values({
             "encoded_videos": 1,
-            "values": hidden.flatten().cpu().tolist(),
-            "shape": list(hidden.shape),
-        }, model_ms)
+            "shape": list(arr_out.shape),
+        }, {"values": arr_out}), model_ms)
