@@ -66,8 +66,7 @@ def _reference(model_dir, audio, limit):
     from transformers import AutoFeatureExtractor, AutoTokenizer, MoonshineForConditionalGeneration
     from families.moonshine.model import MAX_SAMPLES
 
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    from families.moonshine.tests.math_check import without_tf32
     processor = AutoFeatureExtractor.from_pretrained(model_dir, trust_remote_code=False)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     model = MoonshineForConditionalGeneration.from_pretrained(
@@ -77,7 +76,7 @@ def _reference(model_dir, audio, limit):
     for samples in audio:
         inputs = processor(samples, sampling_rate=16000, return_tensors="pt",
                            padding="max_length", max_length=MAX_SAMPLES).to("cuda")
-        with torch.inference_mode():
+        with torch.inference_mode(), without_tf32():
             output = model.generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=limit)
         ids = output[0, 1:].tolist()
         expected.append({"token_ids": ids, "text": tokenizer.decode(ids, skip_special_tokens=True,

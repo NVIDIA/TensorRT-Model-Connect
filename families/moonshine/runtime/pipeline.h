@@ -6,6 +6,8 @@
 #pragma once
 
 #include "families/moonshine/runtime/tokenizer.h"
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -23,12 +25,17 @@ struct Config {
     std::int32_t eos_token_id{2};
 };
 
-class Pipeline final : public ITranscription {
+class Pipeline final : public ITranscription,
+                       public internal::IModel,
+                       public internal::ISpeechTranscription {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
              std::unique_ptr<ITokenizer> tokenizer, Config config);
     TextResult transcribe(const float* audio_samples, std::int32_t num_samples,
                           const TranscriptionConfig& config = {}) override;
+
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::SpeechTranscriptionRequest&, internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> encoder_;

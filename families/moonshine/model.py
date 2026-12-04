@@ -37,8 +37,9 @@ def geometry(config):
         if config["hidden_size"] % heads or config.get(side + "_num_key_value_heads", heads) != heads:
             raise NotImplementedError("moonshine requires equal query and KV heads dividing the hidden width")
         dim = config["hidden_size"] // heads
-        if int(dim * config.get("partial_rotary_factor", 0.9)) % 2:
-            raise ValueError("moonshine rotary width must be even")
+        rotary = int(dim * config.get("partial_rotary_factor", 0.9))
+        if rotary <= 0 or rotary > dim or rotary % 2:
+            raise ValueError("moonshine requires a positive even rotary width within the attention head")
     if config.get("attention_bias", False) or config.get("rope_scaling") is not None:
         raise NotImplementedError("moonshine requires unbiased attention and unscaled rotary positions")
     if config.get("encoder_hidden_act", "gelu") != "gelu" or config.get("decoder_hidden_act", "silu") != "silu":

@@ -37,7 +37,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto encoder = section("encoder.plan");
     const auto decoder = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
-    return new moonshine::Pipeline(context.backend.create_module(encoder.data(), encoder.size(), {}),
+    return new moonshine::Pipeline(
+        context.backend.create_module(encoder.data(), encoder.size(), {}),
         context.backend.create_module(decoder.data(), decoder.size(), {}),
-        moonshine::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false), config);
+        moonshine::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false, config.vocab_size),
+        config);
 }

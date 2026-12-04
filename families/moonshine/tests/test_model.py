@@ -19,7 +19,9 @@ def test_frontend_valid_lengths_and_partial_rotary_geometry():
               "encoder_num_attention_heads": 8, "decoder_num_attention_heads": 8,
               "max_position_embeddings": 194}
     assert geometry(config) == 288
-    assert int(288 // 8 * 0.9) == 32
+    for factor in (0.75, 0.0, 2.0):
+        with pytest.raises(ValueError, match="rotary width"):
+            geometry({**config, "partial_rotary_factor": factor})
     with pytest.raises(NotImplementedError, match="equal query"):
         geometry({**config, "encoder_num_key_value_heads": 2})
 
