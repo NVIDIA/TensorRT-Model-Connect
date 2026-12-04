@@ -55,6 +55,7 @@ enum class CommandKind {
     kGenerateWorld,
     kEncodeAudio,
     kDecodeAudio,
+    kClassifyVideo,
 };
 
 struct Command {

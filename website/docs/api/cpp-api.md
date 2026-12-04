@@ -265,3 +265,13 @@ primitives live in `libtrtmc_core.so`. A family factory receives a
 The reader exposes immutable metadata and on-demand section reads only. The
 factory must copy the lightweight reader into its pipeline if it will read a
 section after the factory returns; it must never retain the context reference.
+
+### Video classification bundles
+
+The release-coupled `IVideoClassification` Task accepts an ordered
+`VideoClassificationRequest::frames` sequence of `VideoFrameView` objects.
+Frames carry interleaved RGB bytes or RGB floats in [0,1], explicit scalar
+counts, and source dimensions. The caller owns storage throughout `classify()`.
+The family validates supported clip geometry and returns `ClassificationResult`
+with class logits, a top-class index and its score. The CLI equivalent uses
+`classify-video` with repeated `--frame FILE` arguments in time order.

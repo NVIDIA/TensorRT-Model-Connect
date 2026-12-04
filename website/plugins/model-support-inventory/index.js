@@ -37,6 +37,7 @@ const TASKS = {
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
   transcription: ['Speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   transcription_streaming: ['Streaming speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
+  video_classification: ['Video classification', 'Computer Vision', 'video-classification', 'classify-video'],
   video_segmentation: ['Video segmentation', 'Computer Vision', 'image-segmentation', 'video-segment'],
   vision_language_generation: ['Vision-language generation', 'Multimodal', 'image-text-to-text', 'run'],
   world_model_generation: ['World-model generation', 'Computer Vision', 'image-to-video', 'generate-world'],

@@ -321,3 +321,14 @@ test('requires the complete family shape', () => {
   fs.rmSync(path.join(root, 'families', 'beta', 'runtime', 'CMakeLists.txt'));
   assert.throws(() => collectModelSupportInventory(root), /missing families\/beta\/runtime/);
 });
+
+
+test('maps ordered video classification to its implemented command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'video_classification';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['classify-video']);
+});

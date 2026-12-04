@@ -106,7 +106,7 @@ Common load options are:
 | Text or vision-language generation | `run` with `--prompt`, and optional `--image` |
 | Encoding and embedding | `encode --text TEXT`, `embed --text TEXT` |
 | Reranking | `rerank --query TEXT --document TEXT` |
-| Classification and features | `classify --image PATH`, `extract-features --image PATH` |
+| Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
 | Audio | `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
@@ -161,3 +161,7 @@ Unknown commands, unknown command-specific options, duplicate options, task
 interface mismatches, invalid values, and missing DSOs fail with a nonzero exit
 status. Run `trtmc help` for the compiled executable's concise synopsis and
 `python -m tensorrt_model_connect build --help` for the exact build parser.
+
+`classify-video BUNDLE --frame first.png --frame second.png` preserves argument
+order and returns `logits`, `top_class`, and `top_score` as JSON. Supply all
+frames required by the family; each family owns its frame count and preprocessing.
