@@ -29,7 +29,9 @@ int main(int argc, char** argv) {
         for (const auto& request : requests) {
             const auto text = request.get<std::string>();
             const auto result = task->encode(text);
-            results.push_back({{"data", result.data}, {"dim", result.dim}, {"source_ids", tokenizer->encode(text)}});
+            results.push_back({{"data", result.data},
+                               {"dim", result.dim},
+                               {"source_ids", tokenizer->encode(text)}});
         }
         bool rejected = false;
         try {

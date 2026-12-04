@@ -34,5 +34,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto plan = section("encoder.plan");
     const auto tokenizer = section("tokenizer.json");
     return new xlm::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-        xlm::CreateUnigramTokenizer(tokenizer.data(), tokenizer.size(), true), config);
+                             xlm::CreateUnigramTokenizer(tokenizer.data(), tokenizer.size(), true),
+                             config);
 }

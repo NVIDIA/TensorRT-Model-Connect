@@ -569,7 +569,8 @@ class UnigramTokenizer final : public ITokenizer {
                     if (sub.value("type", "") == "Metaspace") {
                         if (sub.value("prepend_scheme", "always") != "always" ||
                             !sub.value("add_prefix_space", true))
-                            throw std::runtime_error("xmod requires Metaspace to prepend on each word");
+                            throw std::runtime_error(
+                                "xmod requires Metaspace to prepend on each word");
                         mAddPrefixSpace = sub.value("add_prefix_space", true);
                         break;
                     }
@@ -592,8 +593,7 @@ class UnigramTokenizer final : public ITokenizer {
                 mIdToToken[tok_id] = content;
                 mTokenToId[content] = tok_id;
                 if (tok.value("single_word", false))
-                    throw std::runtime_error(
-                        "xmod does not support single-word added tokens");
+                    throw std::runtime_error("xmod does not support single-word added tokens");
                 const bool normalized = tok.value("normalized", true);
                 auto pattern =
                     normalized && mPrecompiled ? mPrecompiled->normalize(content) : content;
