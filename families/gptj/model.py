@@ -98,7 +98,7 @@ class Graph:
 
     def linear(self, x, name):
         x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+            self.constant(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -215,7 +215,21 @@ def build(request, writer):
         token_id = config.get(field)
         if type(token_id) is not int or not 0 <= token_id < config["vocab_size"]:
             raise ValueError(f"gptj invalid {field}")
+    from tokenizers import Tokenizer
+
     tokenizer = (root / "tokenizer.json").read_bytes()
+    description = json.loads(tokenizer)
+    model = description.get("model") or {}
+    decoder = description.get("decoder") or {}
+    if model.get("type") != "BPE" or decoder.get("type") != "ByteLevel":
+        raise ValueError("gptj requires a ByteLevel BPE tokenizer")
+    try:
+        loaded = Tokenizer.from_str(tokenizer.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("gptj invalid tokenizer.json") from exc
+    for field in ("bos_token_id", "eos_token_id"):
+        if loaded.id_to_token(config[field]) is None:
+            raise ValueError(f"gptj tokenizer is missing {field}")
     weights = load_weights(root, config)
     writer.set_header(family="gptj", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))

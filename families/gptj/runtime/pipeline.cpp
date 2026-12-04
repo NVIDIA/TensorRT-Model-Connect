@@ -52,6 +52,9 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("gptj supports raw greedy generation");
     const auto limit = request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
+    if (prompt.size() > kMaximumPromptBytes || limit >= config_.max_sequence_length)
+        throw std::invalid_argument("gptj request exceeds the prompt or generation capacity");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
