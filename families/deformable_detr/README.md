@@ -5,44 +5,42 @@ levels, 6 encoder and 6 decoder layers, d_model 256, 300 queries, 91 classes)
 for object detection as one TensorRT engine: batch 1, dynamic height and width
 up to the resize longest edge (optimization point 800 x 800), fp16 or fp32 (the
 manifest uses fp16 at 800 x 800). Multi-scale deformable attention is built from
-explicit matmul, softmax and GridSample layers. The family has no quantized
-build.
+explicit matmul, softmax and GridSample layers. `--quantization fp8` builds an
+FP8 engine (see below); the default stays unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the encoder and decoder linears was built and measured
-on TensorRT 11.4 (B200, B300) and 11.1 (B200). It is not shipped: latency stays
-at the fp16 level (1.01x at 800 x 800, 0.97x at 800 x 1067), the plan is 8% to 9%
-smaller and COCO AP drops by 0.2 point. All linears together take 1% to 3% of the
-engine time, so FP8 has no room to pay. This section records the recipe, the
-method and the numbers, so that the study does not have to be repeated. The FP8
-code was not merged; this family has no FP8 build.
+`--quantization fp8` (with the default fp16 precision) quantizes 72 of the 100
+encoder and decoder linears to FP8. The default build is unchanged
+(`--quantization none`). FP8 makes the bundle 9% smaller at the fp16 latency
+(1.01x at 800 x 800, 0.97x at 800 x 1067) and lowers COCO AP by 0.2 to 0.3 point. All
+linears together take 1% to 3% of the engine time, so FP8 has little room to
+pay; what it buys is size.
 
-### Summary and decision
+### Summary
 
-| Item | fp16 (manifest) | FP8, 72 linears (fp16 engine) | FP8 vs fp16 |
+Re-measured on the shipped code, batch 1, 800 x 800 (the build size):
+
+| Item | fp16 (default) | FP8 | FP8 vs fp16 |
 |---|---|---|---|
-| Latency 800 x 800, B200 / B300 (TensorRT 11.4) | 5.889 / 5.816 ms | 5.850 / 5.764 ms | 1.01x / 1.01x |
-| Latency 800 x 1067, B200 / B300 (TensorRT 11.4) | 14.747 / 14.487 ms | 15.230 / 14.861 ms | 0.97x / 0.97x |
-| Plan size, B200 / B300 | 83.0 / 84.9 MiB | 75.8 / 78.0 MiB | -9% / -8% |
-| COCO AP, B200 / B300 (PyTorch fp32 0.4653) | 0.4644 / 0.4641 | 0.4625 / 0.4619 | -0.2 point |
+| Latency, B200, TensorRT 11.4 / 11.1 | 5.813 / 5.821 ms | 5.766 / 5.761 ms | 1.01x / 1.01x |
+| Latency, B300, TensorRT 11.4 / 11.1 | 5.673 / 5.673 ms | 5.639 / 5.616 ms | 1.01x / 1.01x |
+| Bundle size, B200 / B300 | 83.1 / 84.9 MiB | 75.9 / 77.7 MiB | -9% / -8% |
+| COCO AP, 200 held-out images, native runtime at score 0.3 (PyTorch fp32 0.4543) | 0.4537 | 0.4514 | -0.3 point |
+| Precision / recall vs PyTorch, same images | 0.963 / 0.948 | 0.964 / 0.938 | -0.01 recall |
 | Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for Deformable DETR.
+Why there is no speedup:
 
-- Speed: the GEMMs of all 100 linears take 0.19 to 0.21 ms of a 7.4 to 16.2 ms
-  layer-profiled run. FP8 saves 0.04 to 0.11 ms of GEMM time, which is within
-  the run-to-run noise.
-- At 800 x 1067 FP8 is slower: the six largest fused kernels (the encoder
+- The GEMMs of all 100 linears take 0.19 to 0.21 ms of a 7.4 to 16.2 ms
+  layer-profiled run. FP8 saves 0.04 to 0.11 ms of GEMM time.
+- At 800 x 1067 FP8 is 3% slower: the six largest fused kernels (the encoder
   deformable-attention weighted sums) gain a multiply and cast, which is the
-  Quantize of the `output_proj` input, and each goes from 0.59 to 0.68 ms on B200
-  (+0.5 ms in all).
-- The time is in GridSample (2.1 ms at 800 x 800, 9.7 ms at 800 x 1067), the
-  fused normalization and elementwise kernels (4.3 to 5.5 ms) and the backbone
-  convolutions (0.8 ms). None of these is changed by FP8 linears.
-- The only gain is plan size (7 MiB less), which is not a reason to ship.
+  Quantize of the `output_proj` input (+0.5 ms in all).
+- The time is in GridSample, the fused normalization and elementwise kernels and
+  the backbone convolutions, none of which FP8 linears change.
 
-### Recipe that was measured
+### Recipe
 
 No FP8 or NVFP4 checkpoint of Deformable DETR exists on the Hub, and no official
 quantization config exists for it. The recipe follows the small-encoder and ViT
@@ -68,6 +66,11 @@ an FP8 constant and `Dequantize(fp16)`.
 | Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the Hugging Face PyTorch model, 256 COCO 2017 validation images (batch 1, native preprocessing, no padding) |
 | Outlier rule | an input scale above 20x the median of its kind stays fp16; measured: none triggered |
 | Dequantize type | fp16; no non-finite value with the recipe, fp32 Dequantize was not needed |
+| Scale key | model config plus weight sums, so other checkpoints raise instead of using wrong scales |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+To support another checkpoint, run
+`python -m families.deformable_detr.calibrate_fp8_scales` (see its help) and add the printed table to `fp8_activation_scales.json`.
 
 ### Method
 
@@ -86,11 +89,19 @@ an FP8 constant and `Dequantize(fp16)`.
   warm-up runs, one variant after the other in the same process. 800 x 800 is
   the build size; 800 x 1067 is the usual 4:3 COCO size on the same engine.
 - Kernel time: TensorRT layer profiler, ms per run (sum above the wall time).
-- Code: the FP8 build was written on top of `main` at `94fcf143`; the family's
-  graph code has not changed since. The B300 run (November 2026) used the same
-  code and harness as the B200 runs.
+- Code: the study tables below come from the FP8 build on top of `main` at
+  `94fcf143`. The summary table is re-measured on the shipped code: the public
+  build path, CUDA graph replay at 800 x 800, median of 9 interleaved rounds of
+  200 runs; quality from the native runtime on COCO validation images 300 to 499
+  (held out from the calibration images) against the Hugging Face fp32 model.
+- E2E: the `deformable-detr-r50-fp8` premerge case builds the FP8 bundle and
+  runs the native runtime against PyTorch. Each detection must match with box
+  IoU at least 0.95 and score error at most 0.07 (the fp16 case keeps 0.5 and
+  0.05). The calibrated build has IoU 0.992 and score error 0.024; builds with
+  the activation scales multiplied by 0.1 (no detection) or 0.3 (IoU 0.85) fail;
+  x3 scales pass.
 
-### Results
+### Study results
 
 Speed and size (x is fp16 time over FP8 time):
 
@@ -167,7 +178,7 @@ weight cannot help. The convolutions have no NVFP4 path in TensorRT.
 | FP8 convolutions (backbone, input projections, about 11% of the time at 800 x 800) | the family has no FP8 convolution path |
 | fp32 Dequantize for the decoder cross `sampling_offsets` + `attention_weights` pair | not measured |
 | Percentile or entropy calibration, batch above 1 (the family builds batch 1 only) | not measured |
-| Full 5000-image COCO validation, H100, GB300, native runtime with an FP8 bundle | not measured |
+| Full 5000-image COCO validation, H100, GB300 | not measured |
 
 ### When to revisit
 

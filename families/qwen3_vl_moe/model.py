@@ -17,6 +17,13 @@ from . import graph_ops, graph_blocks
 from .moe import add_moe
 
 _DEFAULT_FIXED_IMAGE_SIZE = 448
+# Prompt rows per prefill-engine call; longer prompts run as consecutive
+# chunks. Measured on B200 and B300 against 128 and 256 rows: 512-row chunks
+# with a 128-row optimization shape gave the shortest prefill for 300 to 1500
+# prompt rows.
+PREFILL_ROWS = 512
+_PREFILL_OPT_ROWS = 128
+EXPERT_STACKS = ("w_gate", "w_up", "w_down")
 _VISION_COMPONENT = 28
 _VISION_LAYER_OFFSET = 29
 
@@ -230,6 +237,8 @@ def _build_qwen3_vl_decoder(
     quant_ctx=None,
     verbose: bool = False,
     debug_layer_outputs: bool = False,
+    engine_role: str | None = None,
+    prefill_rows: int = PREFILL_ROWS,
 ) -> memoryview:
     """Build Qwen3-VL text decoder with DeepStack injection.
 
@@ -241,6 +250,13 @@ def _build_qwen3_vl_decoder(
     Extra engine inputs (when deepstack_num_levels > 0):
       - deepstack_embed_0..N: [Sq, hidden] per-level embeddings
       - deepstack_active: [Sq, 1] per-position selector
+
+    ``engine_role`` "decode" builds the one-row engine and "prefill" the
+    engine for chunks of up to ``prefill_rows`` rows. Both read the routed
+    expert stacks from the inputs ``expert_input_name(stem, layer)`` so one
+    device copy serves both engines; decode gathers each row's experts and
+    prefill runs every expert as batched GEMMs. "dual_profile" keeps the
+    experts as constants and gathers in both profiles of one engine.
     """
 
     if precision == "fp16":
@@ -289,7 +305,16 @@ def _build_qwen3_vl_decoder(
     if mrope_section is not None:
         graph_ops.mrope_frequency_axis_map(mrope_section, head_dim, interleaved=mrope_interleaved)
     attention_window = max_cache_length + 1
-    opt_prefill_length = min(32, max_cache_length)
+    decoder_engine_role = engine_role or str(config.raw.get("_decoder_engine_role", "dual_profile"))
+    if decoder_engine_role not in {"dual_profile", "prefill", "decode"}:
+        raise ValueError(f"invalid Qwen3-VL-MoE decoder engine role: {decoder_engine_role!r}")
+    expert_inputs = decoder_engine_role != "dual_profile"
+    max_prefill_length = min(
+        prefill_rows if decoder_engine_role == "prefill" else 64, max_cache_length
+    )
+    opt_prefill_length = min(
+        _PREFILL_OPT_ROWS if decoder_engine_role == "prefill" else 32, max_prefill_length
+    )
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -340,9 +365,20 @@ def _build_qwen3_vl_decoder(
         cache_k_inputs.append(ck)
         cache_v_inputs.append(cv)
 
-    def _add_profile(opt_sq: int, max_sq: int, *, fixed: bool = False) -> None:
+    expert_stacks: list[list[trt.ITensor] | None] = [None] * num_layers
+    if expert_inputs:
+        for i in range(num_layers):
+            expert_stacks[i] = [
+                network.add_input(
+                    expert_input_name(stem, i),
+                    work_trt_dtype,
+                    weights[f"layer.{i}.experts.{stem}"].shape,
+                )
+                for stem in EXPERT_STACKS
+            ]
+
+    def _add_profile(opt_sq: int, max_sq: int, *, min_sq: int = 1) -> None:
         profile = builder.create_optimization_profile()
-        min_sq = opt_sq if fixed else 1
         profile.set_shape("token_id", (min_sq,), (opt_sq,), (max_sq,))
         profile.set_shape("position_id", (min_sq,), (opt_sq,), (max_sq,))
         if mrope_position_ids is not None:
@@ -363,13 +399,15 @@ def _build_qwen3_vl_decoder(
             profile.set_shape("deepstack_active", (min_sq, 1), (opt_sq, 1), (max_sq, 1))
         trt_config.add_optimization_profile(profile)
 
-    decoder_engine_role = str(config.raw.get("_decoder_engine_role", "dual_profile"))
-    if decoder_engine_role in {"dual_profile", "prefill"}:
-        _add_profile(opt_prefill_length, min(64, max_cache_length))
+    if decoder_engine_role == "dual_profile":
+        _add_profile(opt_prefill_length, max_prefill_length)
+    if decoder_engine_role == "prefill":
+        # One-row chunks run on the decode engine: TensorRT 11.1 computes the
+        # batched expert GEMMs of a single row wrongly when the expert stacks
+        # are engine inputs.
+        _add_profile(opt_prefill_length, max_prefill_length, min_sq=min(2, max_prefill_length))
     if decoder_engine_role in {"dual_profile", "decode"}:
-        _add_profile(1, 1, fixed=True)
-    if decoder_engine_role not in {"dual_profile", "prefill", "decode"}:
-        raise ValueError(f"invalid Qwen3-VL-MoE decoder engine role: {decoder_engine_role!r}")
+        _add_profile(1, 1)
 
     fp32_attention_mask = attention_mask
     fp32_ds_embed_inputs = list(ds_embed_inputs)
@@ -553,6 +591,8 @@ def _build_qwen3_vl_decoder(
             prefix,
             top_k=config.raw["text_config"]["num_experts_per_tok"],
             dtype=layer_np_dtype,
+            batched=decoder_engine_role == "prefill",
+            experts=expert_stacks[layer_idx],
         )
 
         # Final residual
@@ -648,6 +688,20 @@ def _build_qwen3_vl_decoder(
         raise RuntimeError("TensorRT engine build failed")
 
     return memoryview(plan)
+
+
+def expert_input_name(stem: str, layer: int | str) -> str:
+    """Engine input carrying one layer's routed expert stack (``w_gate``, ``w_up`` or ``w_down``)."""
+    return f"experts_{stem.removeprefix('w_')}_{layer}"
+
+
+def _write_expert_sections(writer, weights, num_layers: int) -> None:
+    """One section per layer: the gate, up and down stacks, contiguous, in the engine input dtype."""
+    for i in range(num_layers):
+        with writer.open_section(f"experts_{i}.bin") as section:
+            for stem in EXPERT_STACKS:
+                stack = np.ascontiguousarray(weights[f"layer.{i}.experts.{stem}"])
+                section.write(memoryview(stack.view(np.uint8)))
 
 
 def _mark_debug_output(network, tensor, name):
@@ -948,19 +1002,23 @@ def build(request, writer):
     weights = load_weights(model_dir, config, precision)
     writer.set_header(family="qwen3_vl_moe", task=request.task, backend=request.backend)
     levels = len(config.raw["vision_config"]["deepstack_visual_indexes"])
-    # One serialized decoder is shared by prefill/decode contexts; expert
-    # weights need not be duplicated in the bundle or device memory.
-    writer.add_bytes(
-        "engine.plan",
-        _build_qwen3_vl_decoder(
-            config,
-            weights,
-            max_length,
-            deepstack_num_levels=levels,
-            precision=precision,
-            verbose=request.verbose,
-        ),
-    )
+    # The decode engine gathers each row's experts; the prefill engine runs
+    # every expert on a chunk of rows. Both bind the same device copy of the
+    # expert stacks, which the bundle stores once beside the two plans.
+    for name, role in (("engine.plan", "decode"), ("prefill.plan", "prefill")):
+        writer.add_bytes(
+            name,
+            _build_qwen3_vl_decoder(
+                config,
+                weights,
+                max_length,
+                deepstack_num_levels=levels,
+                precision=precision,
+                verbose=request.verbose,
+                engine_role=role,
+            ),
+        )
+    _write_expert_sections(writer, weights, config.num_hidden_layers)
     del weights
     vision_contract = _VisionContract()
     vision = vision_contract.build_vision_engine(
@@ -975,7 +1033,11 @@ def build(request, writer):
         "vocab_size": config.vocab_size,
         **_generation_token_contract(model_dir, config.vocab_size),
         **vl,
-        "prefill_max_length": min(64, max_length),
+        "prefill_max_length": min(PREFILL_ROWS, max_length),
+        "expert_weights": {
+            "section_pattern": "experts_{i}.bin",
+            "input_patterns": [expert_input_name(stem, "{i}") for stem in EXPERT_STACKS],
+        },
         "io_map": {
             "cache_k_pattern": "cache_k_{i}",
             "cache_v_pattern": "cache_v_{i}",

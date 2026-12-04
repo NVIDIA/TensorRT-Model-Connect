@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prompt -> family bundle -> public Task CLI -> official MusicGen waveform."""
+"""Prompt -> family bundle -> public Task CLI -> official MusicGen waveform.
+
+The FP32 case must reproduce the official FP32 greedy waveform. A 16-bit
+decoder changes some greedy tokens, after which the audio differs, so its case
+instead scores the bundle's own text and decoder engines under teacher forcing
+on the official greedy tokens (KL and top-1 of the guided scores) and checks
+that the native audio is finite, audible and prompt dependent.
+"""
 
 import json
 import os
@@ -18,11 +25,20 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 from families.musicgen.tests.inputs import checkpoint_dir
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/musicgen-medium-fp32.json").read_text())
-CASE = MANIFEST["testcases"][0]
-THRESHOLDS = json.loads((ROOT / "thresholds/musicgen-medium-fp32.json").read_text())[
-    "threshold_overrides"
-]
+
+
+def _case_index():
+    result = {}
+    for path in sorted((ROOT / "manifests").glob("*.json")):
+        manifest = json.loads(path.read_text())
+        thresholds = json.loads((ROOT / "thresholds" / path.name).read_text())
+        for case in manifest["testcases"]:
+            assert case["name"] not in result
+            result[case["name"]] = (manifest, case, thresholds["threshold_overrides"])
+    return result
+
+
+CASES = _case_index()
 
 
 def pytest_generate_tests(metafunc):
@@ -40,22 +56,129 @@ def pytest_generate_tests(metafunc):
     cases = {
         value.strip() for raw in config.getoption("--e2e-testcase") for value in raw.split(",")
     }
-    selected = (
-        bool(models or cases)
-        and (not models or models.intersection({"musicgen", MANIFEST["name"]}))
-        and (not cases or CASE["name"] in cases)
-    )
-    parameter = (
-        CASE["name"]
-        if selected
-        else pytest.param(
-            CASE["name"],
-            marks=pytest.mark.skip(
-                reason="MusicGen E2E requires an explicit family, model, or testcase selector"
-            ),
+    parameters = []
+    for name, (manifest, _, _) in CASES.items():
+        selected = (
+            bool(models or cases)
+            and (not models or models.intersection({"musicgen", manifest["name"], name}))
+            and (not cases or name in cases)
         )
-    )
-    metafunc.parametrize("case_name", [parameter])
+        parameters.append(
+            name
+            if selected
+            else pytest.param(
+                name,
+                marks=pytest.mark.skip(
+                    reason="MusicGen E2E requires an explicit family, model, or testcase selector"
+                ),
+            )
+        )
+    metafunc.parametrize("case_name", parameters)
+
+
+def read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+class Engine:
+    """One bundle engine run from Python with CUDA torch tensors (FP32 outputs)."""
+
+    def __init__(self, plan):
+        import tensorrt as trt
+
+        self.runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+        self.engine = self.runtime.deserialize_cuda_engine(plan)
+        assert self.engine is not None
+        self.context = self.engine.create_execution_context()
+
+    def __call__(self, **inputs):
+        import tensorrt as trt
+        import torch
+
+        outputs = {}
+        for index in range(self.engine.num_io_tensors):
+            name = self.engine.get_tensor_name(index)
+            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                assert self.engine.get_tensor_dtype(name) == trt.float32
+                shape = tuple(self.engine.get_tensor_shape(name))
+                tensor = outputs[name] = torch.empty(shape, dtype=torch.float32, device="cuda")
+            else:
+                tensor = inputs[name] = inputs[name].contiguous()
+            self.context.set_tensor_address(name, tensor.data_ptr())
+        stream = torch.cuda.current_stream()
+        assert self.context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        return outputs
+
+
+def sampled_codebooks(next_position, length):
+    """Codebooks the runtime samples at ``next_position`` under the BOS/EOS delay pattern."""
+    return [cb for cb in range(4) if not (next_position <= cb or next_position >= length - 3 + cb)]
+
+
+def teacher_forced_scores(bundle, reference, tokenizer, prompt, length, guidance):
+    """Guided scores of the official FP32 model and of the bundle on official greedy tokens."""
+    import torch
+    import torch.nn.functional as F
+
+    text, decoder = (Engine(read_section(bundle, name)) for name in ("text.plan", "decoder.plan"))
+    lowest = torch.finfo(torch.float32).min
+    tokens = tokenizer(prompt).input_ids
+    ids = torch.zeros((1, 64), dtype=torch.int32, device="cuda")
+    ids[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+    mask = torch.full((1, 1, 1, 64), lowest, device="cuda")
+    mask[..., : len(tokens)] = 0
+    hidden = text(input_ids=ids, attention_mask=mask)["encoder_hidden_states"]
+    encoder = torch.zeros((2, 64, hidden.shape[-1]), device="cuda")
+    encoder[0] = hidden[0]
+    encoder_mask = torch.full((2, 1, 1, 64), lowest, device="cuda")
+    encoder_mask[0] = mask[0]
+    with torch.inference_mode():
+        inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+        states = reference.text_encoder(**inputs).last_hidden_state
+        states = reference.enc_to_dec_proj(states) * inputs.attention_mask[..., None]
+        states = torch.cat([states, torch.zeros_like(states)])
+        attention = torch.cat([inputs.attention_mask, torch.zeros_like(inputs.attention_mask)])
+
+        def official(sequence):
+            logits = reference.decoder(
+                input_ids=sequence.reshape(8, -1),
+                encoder_hidden_states=states,
+                encoder_attention_mask=attention,
+            ).logits.reshape(2, 4, sequence.shape[-1], -1)
+            return logits[1] + guidance * (logits[0] - logits[1])
+
+        sequence = torch.full((2, 4, length), 2048, dtype=torch.long, device="cuda")
+        for position in range(length - 1):
+            best = official(sequence[:, :, : position + 1])[:, position].argmax(-1)
+            for cb in sampled_codebooks(position + 1, length):
+                sequence[:, cb, position + 1] = best[cb]
+        expected_all = official(sequence[:, :, : length - 1]).float()
+    audio_ids = sequence.int()
+    expected, actual = [], []
+    for position in range(length - 1):
+        logits = decoder(
+            audio_ids=audio_ids,
+            encoder_hidden_states=encoder,
+            encoder_mask=encoder_mask,
+            position=torch.tensor([position], dtype=torch.int32, device="cuda"),
+        )["logits"]
+        guided = logits[1] + guidance * (logits[0] - logits[1])
+        for cb in sampled_codebooks(position + 1, length):
+            expected.append(expected_all[cb, position])
+            actual.append(guided[cb])
+    expected, actual = torch.stack(expected), torch.stack(actual)
+    assert torch.isfinite(actual).all()
+    reference_log, engine_log = F.log_softmax(expected, -1), F.log_softmax(actual, -1)
+    kl = (reference_log.exp() * (reference_log - engine_log)).sum(-1)
+    agree = (expected.argmax(-1) == actual.argmax(-1)).float()
+    return kl.cpu().numpy(), agree.cpu().numpy()
 
 
 def read_float_wav(path):
@@ -76,34 +199,35 @@ def read_float_wav(path):
 
 
 def test_musicgen_e2e(case_name, tmp_path):
+    manifest, case, thresholds = CASES[case_name]
     import torch
     from transformers import AutoTokenizer, MusicgenForConditionalGeneration
     from transformers.utils.logging import disable_progress_bar
 
     disable_progress_bar()
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case": CASE, "prompts": CASE["prompts"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case, "prompts": case["prompts"]})
     record_evidence(
         "checkpoint",
-        {"requested_repo_id": MANIFEST["hf_id"], "requested_revision": MANIFEST["hf_revision"]},
+        {"requested_repo_id": manifest["hf_id"], "requested_revision": manifest["hf_revision"]},
     )
-    record_evidence("thresholds", THRESHOLDS)
+    record_evidence("thresholds", thresholds)
     with evidence_stage("checkpoint"):
-        model_dir = checkpoint_dir(MANIFEST["hf_id"], MANIFEST["hf_revision"])
+        model_dir = checkpoint_dir(manifest["hf_id"], manifest["hf_revision"])
     overridden = "TRTMC_MUSICGEN_MODEL_DIR" in os.environ
     record_evidence(
         "checkpoint",
         {
             "resolved_directory": str(model_dir.resolve()),
             "from_override": overridden,
-            "resolved_revision": None if overridden else MANIFEST["hf_revision"],
+            "resolved_revision": None if overridden else manifest["hf_revision"],
         },
     )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert torch.cuda.is_available()
     assert resolve_family(load_model_metadata(model_dir))[0] == "musicgen"
-    bundle = Path(os.environ.get("TRTMC_MUSICGEN_BUNDLE", str(tmp_path / MANIFEST["bundle"])))
+    bundle = Path(os.environ.get("TRTMC_MUSICGEN_BUNDLE", str(tmp_path / manifest["bundle"])))
     with evidence_stage("build"):
         if "TRTMC_MUSICGEN_BUNDLE" not in os.environ:
             build(
@@ -111,28 +235,22 @@ def test_musicgen_e2e(case_name, tmp_path):
                     model_dir=model_dir,
                     output_path=bundle,
                     family="musicgen",
-                    task=MANIFEST["task"],
-                    precision=MANIFEST["precision"],
-                    tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                    max_sequence_length=MANIFEST["max_sequence_length"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                    max_sequence_length=manifest["max_sequence_length"],
                 )
             )
         assert bundle.is_file()
-        record_evidence("manifest", MANIFEST)
-        record_evidence("thresholds", THRESHOLDS)
+        record_evidence("manifest", manifest)
+        record_evidence("thresholds", thresholds)
     record_evidence("bundle", {"path": str(bundle)})
     reference_records, native_records, views = [], [], []
     with evidence_stage("reference"):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-        with bundle.open("rb") as built:
-            assert built.read(8) == b"BUNDLE\x01\x00"
-            header_size = struct.unpack("<Q", built.read(8))[0]
-            header = json.loads(built.read(header_size))
-            section = header["sections"]["tokenizer.json"]
-            built.seek(16 + header_size + section["offset"])
-            backend = json.loads(built.read(section["length"]))
+        backend = json.loads(read_section(bundle, "tokenizer.json"))
         assert backend == json.loads(tokenizer.backend_tokenizer.to_str())
         reference = (
             MusicgenForConditionalGeneration.from_pretrained(
@@ -141,15 +259,36 @@ def test_musicgen_e2e(case_name, tmp_path):
             .to("cuda")
             .eval()
         )
+        if "teacher_forced_kl_mean_max" in thresholds:
+            kls, agreements = [], []
+            for prompt in case["prompts"]:
+                kl, agree = teacher_forced_scores(
+                    bundle,
+                    reference,
+                    tokenizer,
+                    prompt,
+                    manifest["max_sequence_length"],
+                    case["guidance_scale"],
+                )
+                kls.append(kl)
+                agreements.append(agree)
+            kl, agree = np.concatenate(kls), np.concatenate(agreements)
+            teacher_forced = {
+                "tokens": int(kl.size),
+                "kl_mean": float(kl.mean()),
+                "kl_p99": float(np.percentile(kl, 99)),
+                "top1": float(agree.mean()),
+            }
+            record_evidence("teacher_forced", teacher_forced)
         expected = []
-        for index, prompt in enumerate(CASE["prompts"]):
+        for index, prompt in enumerate(case["prompts"]):
             inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
             with torch.inference_mode():
                 audio = reference.generate(
                     **inputs,
-                    do_sample=CASE["do_sample"],
-                    guidance_scale=CASE["guidance_scale"],
-                    max_new_tokens=MANIFEST["max_sequence_length"] - 1,
+                    do_sample=case["do_sample"],
+                    guidance_scale=case["guidance_scale"],
+                    max_new_tokens=manifest["max_sequence_length"] - 1,
                 )
             target = audio[0, 0].float().cpu().numpy()
             expected.append(target)
@@ -194,7 +333,7 @@ def test_musicgen_e2e(case_name, tmp_path):
         torch.cuda.empty_cache()
     actual = []
     with evidence_stage("native"):
-        for index, prompt in enumerate(CASE["prompts"]):
+        for index, prompt in enumerate(case["prompts"]):
             output = tmp_path / f"native-{index}.wav"
             command = [
                 str(binary),
@@ -205,9 +344,9 @@ def test_musicgen_e2e(case_name, tmp_path):
                 "--prompt",
                 prompt,
                 "--set",
-                f"do_sample={str(CASE['do_sample']).lower()}",
+                f"do_sample={str(case['do_sample']).lower()}",
                 "--set",
-                f"guidance_scale={CASE['guidance_scale']}",
+                f"guidance_scale={case['guidance_scale']}",
                 "--output",
                 str(output),
             ]
@@ -247,9 +386,14 @@ def test_musicgen_e2e(case_name, tmp_path):
                 f"waveform_metrics_{index}",
                 {"rms": rms, "cosine": cosine, "relative_rmse": relative_rmse},
             )
-            assert rms >= THRESHOLDS["waveform_rms_min"]
-            assert cosine >= THRESHOLDS["waveform_cosine_min"]
-            assert relative_rmse <= THRESHOLDS["waveform_relative_rmse_max"]
+            assert float(np.sqrt(np.mean(observed**2))) >= thresholds["waveform_rms_min"]
+            assert rms >= thresholds["waveform_rms_min"]
+            if "waveform_cosine_min" in thresholds:
+                assert cosine >= thresholds["waveform_cosine_min"]
+                assert relative_rmse <= thresholds["waveform_relative_rmse_max"]
         difference = float(np.linalg.norm(actual[0] - actual[1]) / np.linalg.norm(actual[0]))
         record_evidence("prompt_relative_difference", difference)
-        assert difference >= THRESHOLDS["prompt_waveform_relative_difference_min"]
+        assert difference >= thresholds["prompt_waveform_relative_difference_min"]
+        if "teacher_forced_kl_mean_max" in thresholds:
+            assert teacher_forced["kl_mean"] <= thresholds["teacher_forced_kl_mean_max"]
+            assert teacher_forced["top1"] >= thresholds["teacher_forced_top1_min"]

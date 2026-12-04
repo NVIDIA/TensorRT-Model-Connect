@@ -207,10 +207,16 @@ def build_dual_profile_decoder_engine(
 
     builder_context = create_builder_context(
         verbose=verbose,
+        # Level 3 makes the FP16 decoder faster. Quantized decoders stay at level 1:
+        # the FP8 decode engine built at level 3 returns non-finite logits (TensorRT 11.4).
+        optimization_level=3 if quant_ctx is None else 1,
     )
     builder = builder_context.builder
     network = builder_context.network
     trt_config = builder_context.config
+    if quant_ctx is not None:
+        # Quantized builds set their own build options (plan details, kernel routes).
+        quant_ctx.configure(trt_config)
 
     if precision == "fp16":
         work_np_dtype, work_trt_dtype = np.float16, trt.float16

@@ -243,7 +243,9 @@ def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_
     kept = []
     for sample in samples:
         request = dict(sample["request"])
-        budget = length - len(tokenizer(str(request.get("prompt", "")), add_special_tokens=True)["input_ids"]) - 8
+        budget = length - len(tokenizer(
+            str(request.get("prompt") or request.get("source_text") or ""),
+            add_special_tokens=True)["input_ids"]) - 8
         if budget < min_new:
             continue
         request["max_new_tokens"] = min(int(request.get("max_new_tokens", budget)), budget)
@@ -924,8 +926,12 @@ def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any
 
 def keeps_artifacts(model: Mapping[str, Any]) -> bool:
     """A benchmark reads the output files the servers write (their scratch is then kept)."""
-    return any(item.get("postprocess") or item.get("metric") in gold_metrics.ARTIFACT_METRICS
-               for item in model.get("absolute", []))
+    return any(
+        item.get("postprocess")
+        or item.get("metric") in gold_metrics.ARTIFACT_METRICS
+        or bool((item.get("gate") or {}).get("keep_artifacts"))
+        for item in model.get("absolute", [])
+    )
 
 
 def run_native(environment: Environment, model: Mapping[str, Any], python: str, plans: Mapping[str, Sequence],

@@ -54,7 +54,7 @@ def dynamic_reference_points(network, shapes, dtype=np.float32):
 
 
 def build_encoder(network, hidden, position, weights, shapes, config,
-                  prefix="model.encoder", dtype=np.float32):
+                  prefix="model.encoder", dtype=np.float32, quant=None):
     """Run the six encoder layers over the flattened pyramid."""
     reference = dynamic_reference_points(network, shapes, dtype)
     for layer in range(config["encoder_layers"]):
@@ -64,6 +64,7 @@ def build_encoder(network, hidden, position, weights, shapes, config,
         attended = build_deformable_attention(
             network, hidden, posed, reference, weights, f"{base}.self_attn",
             shapes, config["encoder_attention_heads"], config["encoder_n_points"], dtype,
+            quant=quant,
         )
         hidden = g.add_sum(network, hidden, attended)
         hidden = g.add_layer_norm(
@@ -73,10 +74,12 @@ def build_encoder(network, hidden, position, weights, shapes, config,
         )
 
         inner = g.add_linear(network, hidden, weights[f"{base}.mlp.fc1.weight"],
-                             weights[f"{base}.mlp.fc1.bias"], dtype)
+                             weights[f"{base}.mlp.fc1.bias"], dtype,
+                             quant=quant, name=f"{base}.mlp.fc1")
         inner = g.add_relu(network, inner)
         inner = g.add_linear(network, inner, weights[f"{base}.mlp.fc2.weight"],
-                             weights[f"{base}.mlp.fc2.bias"], dtype)
+                             weights[f"{base}.mlp.fc2.bias"], dtype,
+                             quant=quant, name=f"{base}.mlp.fc2")
         hidden = g.add_sum(network, hidden, inner)
         hidden = g.add_layer_norm(
             network, hidden,

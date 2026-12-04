@@ -80,7 +80,7 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
         throw std::runtime_error("write_wav: failed to write " + path);
 }
 
-LoadedAudio read_wav_interleaved(const std::string& path) {
+LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("read_wav: cannot open " + path);
@@ -102,6 +102,8 @@ LoadedAudio read_wav_interleaved(const std::string& path) {
     const auto riff_end = static_cast<std::uint64_t>(riff_size) + 8;
     if (riff_size < 4 || riff_end > static_cast<std::uint64_t>(file_size))
         throw std::runtime_error("read_wav: truncated RIFF payload");
+    if (riff_end > max_riff_bytes)
+        throw std::invalid_argument("read_wav: RIFF payload exceeds the input size limit");
     char wave[4]{};
     read(wave, 4);
     if (std::string(wave, 4) != "WAVE")

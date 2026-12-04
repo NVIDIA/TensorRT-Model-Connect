@@ -3,25 +3,75 @@
 Text continuation with the Thinker of
 [Qwen/Qwen2.5-Omni-7B](https://huggingface.co/Qwen/Qwen2.5-Omni-7B): the
 28-layer text decoder only (no audio, image or video input, no Talker or
-speech output). `model.py` builds one FP32 TensorRT engine that takes one token
-per step and keeps a fixed KV cache of `max_sequence_length` rows (2 to 1024,
+speech output). `model.py` builds one TensorRT engine that takes one token per
+step and keeps a fixed KV cache of `max_sequence_length` rows (2 to 1024,
 default 128); the prompt is fed token by token through the same engine. The
 runtime (`runtime/plugin.cpp`) tokenizes with the checkpoint's byte-level BPE
-and decodes greedily. Only `precision=fp32`, batch 1 and one GPU are
-supported. The FP32 engine reproduces the Hugging Face FP32 greedy tokens
-exactly (`tests/test_e2e.py`).
+and decodes greedily. Batch 1 and one GPU are supported.
 
 ```bash
 PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
   Qwen/Qwen2.5-Omni-7B --revision ae9e1690543ffd5c0221dc27f79834d0294cba00 \
-  --task text_continuation --precision fp32 --max-sequence-length 128 \
+  --task text_continuation --max-sequence-length 128 \
   --output qwen2.5-omni-7b-text.bundle
 ```
 
+## Precision
+
+The default is `--precision fp16`: FP16 weights, GEMMs, residual stream and KV
+cache, with the RMSNorm statistics (the residual stream reaches about 1.1e4, so
+its square overflows FP16), the rotary embedding, the softmax and the logits in
+FP32. `--precision bf16` and `--precision fp32` (the old default, which
+reproduces the Hugging Face FP32 greedy tokens exactly) also build. The E2E
+manifests check the FP16 default (`qwen2.5-omni-7b-text`, the answer must start
+with 6 tokens of the Hugging Face FP32 answer and contain the expected word;
+measured: all 9 and 8 tokens equal) and FP32 (`qwen2.5-omni-7b-text-fp32`,
+exact tokens).
+
+Quality on the 5409 held-out tokens described below (`max_sequence_length`
+1024, ranges B200 to B300; KL(reference || engine) per token). The BF16
+checkpoint run in PyTorch BF16 is itself far from PyTorch FP32 on this model
+(top-1 0.859), so both references are shown; FP16 stays at FP32 quality, BF16
+does not:
+
+| Engine | KL vs PyTorch BF16 | Top-1 vs BF16 | KL vs PyTorch FP32 | KL p99 vs FP32 | Top-1 vs FP32 |
+| --- | --- | --- | --- | --- | --- |
+| FP32 | 0.2643 | 0.859 | 0.00000 | 0.0000 | 1.000 |
+| FP16 (default) | 0.2634 to 0.2639 | 0.860 | 0.00007 to 0.00045 | 0.0008 to 0.0056 | 0.992 to 0.996 |
+| BF16 | 0.2294 | 0.851 | 0.0696 | 1.30 | 0.915 |
+
+No logit was non-finite for FP16 or BF16 in these steps, in the 3 stress
+sequences and in the 4 greedy prompts described below, at
+`max_sequence_length` 1024 and 128. Speed with TensorRT 11.4, measured as
+below (one decode step with logits to the host; the request is the 16-token
+prompt and 64 new tokens):
+
+| `max_sequence_length` | Engine | Plan | Step B200 / B300 | Request B200 / B300 |
+| --- | --- | --- | --- | --- |
+| 1024 | FP32 | 29054 MiB | 7.817 / 7.611 ms | 617.8 / 601.5 ms |
+| 1024 | FP16 | 14529 to 14531 MiB | 4.416 / 3.777 ms (1.77x / 2.02x) | 349.1 / 298.6 ms |
+| 1024 | BF16 | 14529 MiB | 3.953 / 3.859 ms (1.98x / 1.97x) | 312.5 / 305.0 ms |
+| 128 | FP32 | 29053 MiB | 6.745 / 6.692 ms | 533.0 / 528.8 ms |
+| 128 | FP16 | 14529 MiB | 4.080 / 3.509 ms (1.65x / 1.91x) | 322.6 / 277.4 ms |
+| 128 | BF16 | 14528 MiB | 3.754 / 3.729 ms (1.80x / 1.79x) | 296.8 / 294.7 ms |
+
+TensorRT 11.1 builds the FP16 engine too (B300, `max_sequence_length` 1024:
+step 3.838 vs 7.589 ms for FP32, 1.98x; KL vs PyTorch FP32 0.00016; no
+non-finite logit). FP16 is the default as it keeps FP32 quality on both GPUs;
+BF16 is up to 1.12x faster than FP16 on B200 (cause not studied) and 1.02x to
+1.06x slower on B300.
+
 ## Quantization
 
-`--quantization fp8` builds the same engine with FP8 decoder projections; the
-default stays unquantized (FP32).
+`--quantization fp8` builds the FP32 engine with FP8 decoder projections and
+needs `--precision fp32`; the default stays unquantized (FP16). The FP8 numbers
+below compare against the FP32 engine. Against the FP16 default (same jobs as
+the table above) FP8 is 0.97x / 0.89x per step at `max_sequence_length` 1024
+and 1.12x / 0.98x at 128 (B200 / B300), with KL 0.0078 to 0.0079 vs PyTorch
+FP32 against 0.0004 or less for FP16. The same FP8 recipe on the FP16 build
+gives non-finite logits on every step (FP16 Dequantize output); on the BF16
+build it is finite and 1.39x / 1.28x faster than the FP16 default at 1024 but
+has KL 0.084 vs PyTorch FP32.
 
 ```bash
 PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \

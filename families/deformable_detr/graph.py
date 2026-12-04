@@ -148,16 +148,24 @@ def add_layer_norm(network, inp, gamma, beta, eps, dtype=np.float32):
         trt.ElementWiseOperation.SUM).get_output(0)
 
 
-def add_linear(network, inp, weight, bias=None, dtype=np.float32):
-    """y = x @ W^T + b, matching torch.nn.Linear's weight layout."""
-    weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
-    # TensorRT's matrix multiply will not broadcast across differing ranks, so
-    # the weight is reshaped to the input's rank with leading singleton axes.
+def add_linear(network, inp, weight, bias=None, dtype=np.float32, quant=None, name=None):
+    """y = x @ W^T + b, matching torch.nn.Linear's weight layout.
+
+    When ``quant`` holds an FP8 entry for ``name``, the matmul reads the FP8 weight through
+    Quantize/Dequantize instead of the ``weight`` array; the bias add stays in fp16.
+    """
     rank = len(inp.shape)
-    shape = (1,) * (rank - 2) + tuple(weight.shape)
-    constant = add_constant(network, shape, weight.reshape(shape), dtype=dtype)
-    out = network.add_matrix_multiply(
-        inp, trt.MatrixOperation.NONE, constant, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    if quant is not None and name is not None and quant.should_quantize(name):
+        out = quant.matmul(network, inp, name)
+    else:
+        weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
+        # TensorRT's matrix multiply will not broadcast across differing ranks, so
+        # the weight is reshaped to the input's rank with leading singleton axes.
+        shape = (1,) * (rank - 2) + tuple(weight.shape)
+        constant = add_constant(network, shape, weight.reshape(shape), dtype=dtype)
+        out = network.add_matrix_multiply(
+            inp, trt.MatrixOperation.NONE, constant,
+            trt.MatrixOperation.TRANSPOSE).get_output(0)
     if bias is None:
         return out
     bias_shape = (1,) * (rank - 1) + (-1,)

@@ -9,6 +9,8 @@ decoding: per cycle one draft call (`[seed, 7 noise tokens]`, mask
 `[0, 1, ..., 1]`) and one verify call (8 rows, mask 0). The committed output
 equals greedy autoregressive decoding of the base model. The manifest builds the
 model in bf16 with `max_sequence_length` 256. Batch size is 1.
+`--quantization fp8` builds the FP8 variant described below; the default stays
+unquantized.
 
 ## Engine profiles and CUDA graph
 
@@ -49,63 +51,22 @@ end-to-end gain is smaller than the per-call gain because the host side of a
 call (copy of the float32 logits and the argmax over 8 x 250624 values on the
 CPU, about 7 ms per 8-row call) is longer than the engine time.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the base projections was built and measured on
-TensorRT 11.4 (B200, B300) and 11.1 (B200), with the recipe of the merged
-k2_horizon FP8 build (#2021). It is not shipped: in the measured setup without
-a CUDA graph every FP8 layout is slower per call than bf16 (0.69x to 0.96x),
-FP8 lowers the draft acceptance, and end-to-end speculative decode is 0.84x to
-0.88x of bf16. This section records the recipe, the method and the numbers, so
-that the study does not have to be repeated. The FP8 code was not merged; this
-repository has no FP8 build for K2-Horizon-7B-Uno.
+`--quantization fp8` self-quantizes the base projections of the original bf16
+checkpoint at build time (the LoRA branch stays bf16). The default build stays
+bf16. With the native runtime, speculative decode is 1.06x (B200) and 1.04x
+(B300) of bf16 and the bundle is 35% smaller (17.45 to 11.39 GiB). The quality
+loss is borderline but measured: KL to Transformers bf16 3.5x that of the bf16
+engine, top-1 93.0% (bf16 engine 97.1%), the same ARC-Easy score, and FP8 output
+differs from bf16 output on most longer answers (section 3).
 
-### 1. Summary and decision
-
-TensorRT 11.4, `max_sequence_length` 1024, one 8-row call at cache position
-504, ms (ratio = bf16 time / FP8 time).
-
-| Item | bf16 | FP8 (recipe) | Change |
-|---|---|---|---|
-| 8-row call, CUDA graph, B200 / B300 | 5.32 to 5.69 / 4.96 to 5.00 | 5.38 to 5.91 / 5.52 to 5.58 | 0.96x to 0.99x / 0.89x |
-| 8-row call, no CUDA graph (enqueue + sync), B200 / B300 | 5.61 / 5.13 | 5.83 / 5.84 | 0.96x / 0.88x |
-| Tokens per forward (40 chats x 128 tokens), B200 / B300 | 1.552 / 1.552 | 1.438 / 1.488 | -7% / -4% |
-| Speculative decode, host loop, tokens/s, B200 / B300 | 250 / 280 | 220 / 236 | 0.88x / 0.84x |
-| KL vs Transformers bf16, mean / p99 (B200) | 0.0052 / 0.092 | 0.0180 / 0.159 | 3.5x |
-| Top-1 agreement (B200) | 97.4% | 92.9% | -4.5 points |
-| ARC-Easy, 300 questions (Transformers bf16 291) | 291 | 291 | same |
-| Prompts with NaN or Inf (200 prompts) | 0 | 0 | none |
-| Bundle size | 17.44 GiB | 11.38 GiB | -35% |
-
-Decision: do not ship FP8 for K2-Horizon-7B-Uno.
-
-- The bf16 LoRA branch (rank 128 on q, k, v, o, gate, up and down, plus the
-  scale, mask and add per projection) is about 20% of a call, and FP8 does not
-  touch it.
-- The FP8 gain needs TensorRT to run the LoRA branches on auxiliary streams.
-  On TensorRT 11.4 the builder does this only for some FP8 graphs; for the
-  recipe at 1024 and 4096 it logs `[MS] Multi stream is disabled because the
-  stream assignment failed`. Layouts that get auxiliary streams (FP8 in every
-  layer) are 1.09x to 1.35x faster in a CUDA graph but lose quality (KL 1.8x to
-  2.4x the recipe).
-- The native runtime does not use a CUDA graph. Without a graph the
-  multi-stream plans are much slower (0.68x to 0.78x), and the single-stream
-  FP8 plan is still slower than bf16 (kernels per call 830 to 1134, more
-  Quantize kernels).
-- FP8 lowers draft acceptance: tokens per forward 1.55 to 1.35 to 1.49 over
-  all FP8 layouts (4% to 13% fewer).
-- Only the 35% smaller bundle remains.
-
-### 2. Model and engine
-
-| Item | Value |
-|---|---|
-| Adapter | `IFM/K2-Horizon-7B-Uno` at `ec92bbd768f4a404319625204544782e3377bcd7` (manifest revision) |
-| Base | `IFM/K2-Horizon-7B` at `586b03f0fd1fbbf2f13eeafc33749e95ae34dd10` (manifest revision) |
-| Model config | hidden 4096, 36 layers, MLP 12288, vocabulary 250624 |
-| Adapter config | LoRA rank 128, scale 64, on q, k, v, o, gate, up, down |
-| Engine | one dynamic bf16 engine, 1 to 8 rows per call, per-row `lora_mask` |
-| `max_sequence_length` | 1024 for the main numbers (manifest: 256); also 256, 2048 and 4096 |
+Supported checkpoints: `IFM/K2-Horizon-7B-Uno` at
+`ec92bbd768f4a404319625204544782e3377bcd7` with the base `IFM/K2-Horizon-7B`
+at `586b03f0fd1fbbf2f13eeafc33749e95ae34dd10` (manifest revisions). Another
+checkpoint fails the FP8 build with a clear error until its scales are
+calibrated with `calibrate_fp8_scales.py`; an already quantized checkpoint and
+quantizations other than `fp8` are refused.
 
 Checkpoints on the Hub:
 
@@ -115,12 +76,10 @@ Checkpoints on the Hub:
 | `ProCreations/K2-Horizon-7B-Uno-NVFP4` (community) | ModelOpt NVFP4 W4A4 base (every Linear except `lm_head`) plus a bf16 adapter | no: not an official checkpoint, and every layer is NVFP4 |
 | `nvidia/*` | none for the base or for Uno | - |
 
-So the weights were self-quantized from the bf16 base.
+### 1. Recipe
 
-### 3. The recipe
-
-Same recipe as the merged k2_horizon FP8 build (#2021). Only the base matmul
-of each conditional projection is quantized; the LoRA branch stays bf16:
+Same recipe as the k2_horizon FP8 build (#2021). Only the base matmul of each
+conditional projection is quantized; the LoRA branch stays bf16:
 
 ```
 activation -> Quantize(FP8) -> Dequantize(bf16) -> MatMul <- Dequantize(bf16) <- FP8 weight constant
@@ -130,81 +89,77 @@ activation -> LoRA A (bf16) -> LoRA B (bf16) -> x scale x lora_mask -> add
 | Choice | Decision | Reason |
 |---|---|---|
 | Quantized projections | base q, k, v, o, gate, up, down of layers 2 to 35 (237 projections) | As k2_horizon. |
-| Kept bf16 | layers 0 and 1, `layer.35.w_down` (input amax 73x the median), LoRA A and B, embedding, norms, `lm_head` | As k2_horizon; outlier rule. |
+| Kept bf16 | layers 0 and 1, `layer.35.w_down` (input amax 73x the median), LoRA A and B, embedding, norms, `lm_head` | As k2_horizon; outlier rule (input scale above 20x the median of the same projection). |
 | Weight scale | per tensor, amax / 448, at build time | From the bf16 base. |
 | Activation scale | static, per tensor | ModelOpt `FP8_DEFAULT_CFG` on the base plus the conditional LoRA wrapper (LoRA quantizers off). 512 samples (Nemotron chat, code, math, STEM and cnn_dailymail), each fed as `ids + 7 noise rows` and `ids[:half] + 7 noise rows`, so both verify and draft rows are seen. |
-| Dequantize type | bf16 | No non-finite value in the scans (section 5). |
+| Dequantize type | bf16 | No non-finite value in the scans (section 3). |
 | Dual-GEMM fusion | off | As k2_horizon. |
+| Scale table key | model config plus a fingerprint of the base and adapter weights | A missing scale is a build error. |
 
 Draft rows (mask 1) have smaller input amax than verify rows: median ratio
 0.80 (MLP 0.43); 7 of 252 inputs are larger on draft rows, at most 2.55x
-(`w_o`). The resulting scales equal the k2_horizon scales within 0.5% to 2%.
-Re-running the calibration reproduces all 252 entries exactly.
+(`w_o`). Re-running the calibration reproduces all 252 entries exactly. The
+calibration samples are disjoint from the evaluation data below.
 
-### 4. How the results were measured
+### 2. Speed and size
 
-| Item | Value |
-|---|---|
-| GPUs | B200 and B300, one GPU per job; bf16 and FP8 of one GPU type in one job |
-| TensorRT | 11.4.0.106 (target); 11.1.0.106 on B200 |
-| Harness | Python, the engine of the bundle called directly (not the native runtime) |
-| Call speed | one 8-row (and 1-row) call at cache position 504, median time; replayed CUDA graph, and enqueue plus sync without a graph |
-| Speculative decode | 40 held-out chats x 128 new tokens, greedy, draft and verify as the native runtime; host loop without a CUDA graph, prefill included |
-| Reference | Transformers bf16 (`trust_remote_code`), base model; the committed output of speculative decode is base greedy output |
+Native runtime, TensorRT 11.4, `max_sequence_length` 256, 16 chat prompts x
+128 new tokens, greedy linear speculative decode, two interleaved bf16 / FP8
+runs of 2 rounds each per GPU; decode tokens/s of the best round, mean of the
+two runs.
 
-| Metric | Definition |
-|---|---|
-| Tokens per forward | committed tokens / engine calls in speculative decode |
-| KL, top-1 | wikitext-2, 5080 positions, KL(Transformers bf16, engine) per token; top-1 = engine argmax equals the Transformers argmax |
-| Perplexity | wikitext-2, 5120 tokens (Transformers bf16 28.29) |
-| ARC-Easy | 300 questions, correct answers |
-| Non-finite scan | 200 held-out prompts, prefill and speculative decode up to 64 tokens (about 15700 calls, draft and verify rows), NaN and Inf in logits and KV cache |
-| Manifest case | "Reply with the word OK.", 26 tokens, 18 forwards |
-
-### 5. Results
-
-#### Speed of one call
-
-TensorRT 11.4, `max_sequence_length` 1024, 8 rows, ms (ratio vs bf16).
-
-| Variant | B200 CUDA graph | B200 no graph | B300 CUDA graph | B300 no graph | Auxiliary streams |
-|---|---|---|---|---|---|
-| bf16 | 5.32 to 5.69 | 5.61 | 4.96 to 5.00 | 5.13 | 0 |
-| FP8 recipe (layers 0, 1 bf16) | 5.38 to 5.91 (0.96x to 0.99x) | 5.83 (0.96x) | 5.52 to 5.58 (0.89x) | 5.84 (0.88x) | 0 (stream assignment failed) |
-| FP8 every layer | 3.96 to 4.52 (1.26x to 1.35x) | 7.16 (0.78x) | 4.41 to 4.56 (1.09x to 1.13x) | 7.41 (0.69x) | 3 |
-| FP8, layers 0, 1 bf16 except `w_o` | 4.04 to 4.52 (1.25x to 1.32x) | 7.30 (0.77x) | 4.42 to 4.55 (1.10x to 1.12x) | 7.57 (0.68x) | 3 |
-| bf16 without the LoRA branch (control) | 4.61 (1.24x) | - | 4.07 (1.23x) | - | - |
-| FP8 recipe without the LoRA branch (control) | 3.64 (1.57x) | - | 3.27 (1.53x) | - | - |
-
-Other lengths, CUDA graph, 8 rows: the FP8 recipe is 1.26x (B200) and 1.10x
-(B300) at 256, and 0.97x and 0.90x at 4096. The `w_o` variant is 0.97x and
-0.90x at 4096 and 0.89x at 2048 (B300): it loses the auxiliary streams there
-too. TensorRT 11.1 (B200, 1024, CUDA graph): FP8 recipe 1.11x (8 rows) and
-1.16x (1 row).
-
-#### Speculative decode and quality
-
-B200, TensorRT 11.4, `max_sequence_length` 1024 unless noted.
-
-| Engine | Tokens per forward | Host-loop tokens/s | KL mean / p99 | Top-1 | Perplexity | ARC-Easy | Non-finite prompts |
+| GPU | bf16 tokens/s | FP8 tokens/s | Ratio | Base call (verify, prompt) | Draft call (LoRA, CUDA graph) | Forwards | Prompt time |
 |---|---|---|---|---|---|---|---|
-| Transformers bf16 | - | - | - | - | 28.29 | 291 | - |
-| bf16 | 1.552 | 250 to 258 (B300 280 to 281) | 0.0052 / 0.092 | 97.4% | 28.25 | 291 | 0 |
-| FP8 recipe | 1.438 (B300 1.488) | 220 (B300 236) | 0.0180 / 0.159 | 92.9% | 28.39 | 291 | 0 |
-| FP8 every layer | 1.384 | 175 (B300 174) | 0.0438 / 0.698 | 91.4% | 28.28 | 290 | not run |
-| FP8, layers 0, 1 bf16 except `w_o` | 1.399 | 186 (B300 179) | 0.0333 / 0.497 | 91.8% | 28.24 | 289 | 0 |
-| FP8 recipe, TensorRT 11.1 | 1.346 | 147 (bf16 217) | 0.0181 / 0.153 | 92.8% | 28.45 | 288 | 0 |
-| FP8 with the k2_horizon scales | 1.542 | 236 | 0.0185 | 93.3% | 28.54 | 289 | not run |
+| B200 | 151.2 | 160.5 | 1.06x | 4.62 -> 3.66 ms | 5.37 -> 4.75 ms | 2100 -> 2120 | 10.3 -> 8.7 ms |
+| B300 | 150.4 | 156.7 | 1.04x | 4.23 -> 3.55 ms | 5.69 -> 5.26 ms | 2100 -> 2120 | 9.5 -> 8.5 ms |
 
-End to end, speculative decode in the host loop is 0.88x (B200) and 0.84x
-(B300) of bf16 on TensorRT 11.4 (same job), and 0.68x on 11.1. The manifest
-case passes for the FP8 recipe on 11.4 and 11.1; it fails with the k2_horizon
-scales (the text departs at a near tie).
+Bundle: 17.45 GiB (bf16) to 11.39 GiB (FP8), -35%. The FP8 GEMMs shorten each
+call by 13% to 21%; the end-to-end gain is smaller because the host side of a
+call (logits copy and argmax over 8 x 250624 values) does not change and FP8
+lowers draft acceptance (1% more forwards here, 4% in the 40-chat set below).
 
-### 6. NVFP4 (measured, not shipped)
+### 3. Quality
+
+TensorRT 11.4, B300, `max_sequence_length` 1024, Python harness that calls the
+engine; reference Transformers bf16 (`trust_remote_code`).
+
+| Engine | KL mean / p99 | Top-1 | Perplexity (Transformers 28.28) | ARC-Easy (Transformers 291/300) | Tokens per forward | Non-finite prompts |
+|---|---|---|---|---|---|---|
+| bf16 | 0.0051 / 0.095 | 97.1% | 28.25 | 291 | 1.552 | 0 |
+| FP8 | 0.0179 / 0.160 | 93.0% | 28.39 | 291 (same choice 297/300) | 1.488 | 0 |
+
+KL and top-1: wikitext-2, 5080 positions, KL(Transformers bf16, engine) per
+token, top-1 = engine argmax equals the Transformers argmax. Tokens per forward:
+40 held-out chats x 128 tokens. Non-finite scan: 200 held-out prompts, prefill
+and speculative decode up to 64 tokens (about 15600 calls, draft and verify
+rows), NaN and Inf in logits and KV cache.
+
+The quality loss is borderline and was accepted: greedy speculative output of
+FP8 equals the bf16 engine on 6 of 32 native runs (16 prompts, 128 tokens) and
+on 1060 of 5120 tokens of the 40 chats; answers stay on topic (ARC-Easy and
+perplexity unchanged within 0.5%). TensorRT 11.1 (B200, study at `e49bff01`):
+FP8 builds, KL 0.0181, no NaN.
+
+Scale sensitivity (native runtime, 16 prompts, B200 and B300): all activation
+scales x0.1 or x0.3 change every answer (x0.1 gives repeated punctuation);
+x3 behaves like the calibrated scales (3 of 16 answers equal to bf16, manifest
+case unchanged), because e4m3 only loses resolution near zero.
+
+### 4. Premerge check
+
+The premerge case `k2-horizon-7b-uno-fp8-linear-psi-spec-l0` builds the FP8
+bundle and runs the native runtime on the manifest prompt with speculative
+decode. It must keep the first 8 reference tokens, end with the expected
+answer "OK" and commit 26 tokens in fewer forwards than tokens. Measured on
+B200 and B300: all 26 tokens equal the Transformers bf16 reference, 18
+forwards. Builds with all scales x0.1 or x0.3 fail it (0 equal prefix tokens;
+x0.3 answers "Okay, I know the user wants me to ..."); x3 passes.
+
+### 5. NVFP4 (measured, not shipped)
 
 NVFP4 for the MLP (gate, up, down of layers 2 to 35), FP8 elsewhere as in the
-recipe, dual-GEMM fusion on.
+recipe, dual-GEMM fusion on. Measured before the engine profiles and the CUDA
+graph (base `e49bff01`), with a Python host loop.
 
 | Item | bf16 | NVFP4 MLP | Change |
 |---|---|---|---|
@@ -218,17 +173,13 @@ recipe, dual-GEMM fusion on.
 
 Not shipped: the quality loss is large and speculative decode is slower.
 
-### 7. Found on the way (main, independent of FP8; not fixed here)
+### 6. Found on the way (main, independent of FP8; not fixed here)
 
-1. The Uno native runtime never enables CUDA graphs. A bf16 8-row call runs
-   about 830 kernels; the host loop spends about 6 ms per 8-row call against
-   5.3 to 5.7 ms in a graph.
-2. The LoRA branch is computed for every row of every call, also for prompt and
-   verify calls whose mask is all 0. It is 19% to 23% of a call: bf16 without
-   the branch is 1.21x to 1.24x faster. Skipping the branch when the mask is
-   all 0 (or a second engine profile without LoRA for prompt and verify) would
-   speed up bf16 decode more than FP8 does.
-   Addressed: see "Engine profiles and CUDA graph" (item 1 for draft calls).
+1. Addressed (see "Engine profiles and CUDA graph"): the native runtime did
+   not use CUDA graphs, and the LoRA branch ran for prompt and verify calls
+   whose mask is all 0 (19% to 23% of a call).
+2. The FP8 call gain mostly appears on base calls (verify and prompt, 1.19x to
+   1.26x); draft calls keep the bf16 LoRA branch (1.08x to 1.13x).
 3. TensorRT 11.4 stream assignment fails for some FP8 graphs of this family
    (`[MS] Multi stream is disabled because the stream assignment failed`).
    Without a CUDA graph the multi-stream plans are 1.3x to 1.5x slower than
@@ -237,29 +188,10 @@ Not shipped: the quality loss is large and speculative decode is slower.
    13 of 14 prompts only (bf16): 8-row and 1-row calls differ in the last bits,
    which changes the argmax at near ties.
 
-### 8. What was not tried
+### 7. When to revisit
 
-| Item | Why it might matter |
-|---|---|
-| FP8 or NVFP4 for the LoRA branch | The branch is about 20% of a call and stays bf16. |
-| The publisher block-scale FP8 checkpoint | The format does not build in this family. |
-| The native C++ runtime with an FP8 bundle | Not run; the Python harness called the engine. |
-| H100, TensorRT 11.1 on B300 | Not measured. |
-
-### 9. How to reproduce
-
-1. Calibrate per-tensor activation scales with ModelOpt `FP8_DEFAULT_CFG` on
-   the base plus the conditional LoRA wrapper, feeding each sample as verify
-   rows and as draft rows (section 3).
-2. Build the bf16 and FP8 bundles of the checkpoints above with the recipe of
-   section 3.
-3. Time one 8-row call with and without a CUDA graph, then run speculative
-   decode and the quality metrics of section 4 against Transformers bf16.
-
-### 10. When to revisit
-
-- The native runtime replays calls as CUDA graphs, and TensorRT assigns
-  auxiliary streams to the FP8 graph reliably.
-- The LoRA branch becomes cheaper (skipped for all-0 masks, or a separate
-  profile without LoRA), so the base GEMMs dominate a call.
-- A need for the 35% smaller bundle that outweighs the lower draft acceptance.
+- TensorRT assigns auxiliary streams to the FP8 graph reliably: FP8 layouts
+  with more FP8 layers were 1.09x to 1.35x faster per call in a CUDA graph.
+- Faster host-side logits handling, so the per-call FP8 gain reaches end to
+  end.
+- FP8 or NVFP4 for the LoRA branch (about 20% of a draft call, bf16 now).

@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -113,6 +114,8 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kSegmentPrompted,
           {"--image", "--prompt", "--point-x", "--point-y", "--foreground"}}},
         {"video-segment", {CommandKind::kVideoSegment, {"--frame", "--prompt"}}},
+        {"encode-audio", {CommandKind::kEncodeAudio, {"--input", "--output", "--num-codebooks"}}},
+        {"decode-audio", {CommandKind::kDecodeAudio, {"--input", "--output"}}},
         {"generate-audio",
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
@@ -372,6 +375,33 @@ io::LoadedImage read_image(const std::string& path) {
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
+}
+
+constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
+
+template <typename Writer>
+void write_codec_output(const std::string& path, const Writer& write) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    const auto message = "unable to write codec output: " + path;
+    if ((error && error != std::errc::no_such_file_or_directory) ||
+        (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)))
+        throw std::runtime_error(message);
+    std::string temporary = path + ".tmp.XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0)
+        throw std::runtime_error(message);
+    try {
+        if (close(fd) != 0)
+            throw std::runtime_error(message);
+        write(temporary);
+        std::filesystem::rename(temporary, path, error);
+        if (error)
+            throw std::runtime_error(message);
+    } catch (...) {
+        std::filesystem::remove(temporary, error);
+        throw;
+    }
 }
 
 AudioResult read_audio(const std::string& path) {
@@ -1181,6 +1211,79 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"frames", std::move(output_frames)}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kEncodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        const auto audio =
+            io::read_wav_interleaved(require_option(command, "--input"), kMaxCodecInputBytes);
+        const auto tokens = codec.encode({{audio.samples.data(), audio.samples.size()},
+                                          audio.sample_rate,
+                                          audio.channels,
+                                          int_option(command, "--num-codebooks", 0, 0)});
+        nlohmann::json encoded{{"codes", tokens.codes},
+                               {"codebooks", tokens.codebooks},
+                               {"frames", tokens.frames},
+                               {"audio_frames", tokens.audio_frames},
+                               {"sample_rate", tokens.sample_rate},
+                               {"channels", tokens.channels},
+                               {"codec_id", tokens.codec_id}};
+        const auto path = require_option(command, "--output");
+        write_codec_output(path, [&](const std::string& temporary) {
+            std::ofstream file(temporary);
+            file << encoded.dump() << '\n';
+            file.close();
+            if (!file)
+                throw std::runtime_error("unable to write codec output: " + path);
+        });
+        write_json(output,
+                   {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kDecodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxCodecInputBytes)
+            throw std::invalid_argument("codec token JSON must be nonempty and at most 8 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::runtime_error("unable to read codec input");
+        const auto json = nlohmann::json::parse(bytes);
+        auto integer = [](const nlohmann::json& value) -> std::int64_t {
+            if (!value.is_number_integer() ||
+                (value.is_number_unsigned() &&
+                 value.get<std::uint64_t>() >
+                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+                throw std::invalid_argument("codec metadata requires signed-range integers");
+            return value.get<std::int64_t>();
+        };
+        auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
+            const auto number = integer(value);
+            if (number < std::numeric_limits<std::int32_t>::min() ||
+                number > std::numeric_limits<std::int32_t>::max())
+                throw std::invalid_argument("codec integer exceeds int32 range");
+            return static_cast<std::int32_t>(number);
+        };
+        AudioCodecTokens tokens;
+        tokens.codebooks = integer32(json.at("codebooks"));
+        tokens.frames = integer(json.at("frames"));
+        tokens.audio_frames = integer(json.at("audio_frames"));
+        tokens.sample_rate = integer32(json.at("sample_rate"));
+        tokens.channels = integer32(json.at("channels"));
+        tokens.codec_id = json.at("codec_id").get<std::string>();
+        if (!json.at("codes").is_array())
+            throw std::invalid_argument("codec codes must be an integer array");
+        for (const auto& code : json.at("codes"))
+            tokens.codes.push_back(integer32(code));
+        const auto audio = codec.decode(tokens);
+        const auto path = require_option(command, "--output");
+        write_codec_output(path,
+                           [&](const std::string& temporary) { io::write_wav(audio, temporary); });
+        write_json(output, {{"output", path},
+                            {"sample_rate", audio.sample_rate},
+                            {"channels", audio.num_channels},
+                            {"num_samples", audio.num_samples}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kGenerateAudio: {
         AudioGenerationConfig config;
         config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
@@ -1653,49 +1756,54 @@ int dispatch(const Command& command, const Model& model, std::ostream& output) {
 }
 
 void print_usage(std::ostream& output) {
-    output
-        << "Usage:\n"
-           "  trtmc version\n"
-           "  trtmc inspect BUNDLE\n"
-           "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
-           "Execution commands:\n"
-           "  run, encode, embed, rerank, classify, classify-video, detect, layout, "
-           "extract-features,\n"
-           "  predict-structure, disparity, depth, geometry,\n"
-           "  segment,\n"
-           "  segment-prompted, video-segment, generate-audio, transcribe,\n"
-           "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
-           "  generate-image-batch, generate-video,\n"
-           "  solve, forecast, control, generate-world\n\n"
-           "Text diffusion replay options:\n"
-           "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
-           "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
-           "  --condition-mask-raw PATH] [--sampling-steps-raw PATH]\n"
-           "  [--sde-noise-raw PATH] [--num-steps N] [--guidance-scale S]\n"
-           "  [--cfg-scale S] [--sde-gamma S]\n\n"
-           "Text generation options:\n"
-           "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
-           "Offline transcription options:\n"
-           "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
-           "  [--max-input-seconds F] [--segment-length-seconds F]\n"
-           "  [--segment-min-seconds F] [--segment-overlap-seconds F]\n"
-           "  [--lcs-merge true|false]\n\n"
-           "Molecular structure input:\n"
-           "  predict-structure BUNDLE --input REQUEST [--input-encoding ENCODING]\n"
-           "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
-           "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
-           "Audio classification input:\n"
-           "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
-           "  classify BUNDLE --image FILE stays the image path.\n"
-           "  classify-video BUNDLE --frame FILE [--frame FILE ...] scores ordered RGB frames.\n\n"
-           "BYOK options:\n"
-           "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
-           "Runtime-sized KV cache:\n"
-           "  [--kv-cache-size BYTES|GB|GiB]\n\n"
-           "TensorRT-RTX runtime options:\n"
-           "  [--runtime-cache PATH] [--cuda-graphs]\n\n"
-           "Task SDK options: [--task TASK_ID] [--set NAME=VALUE]...\n"
-           "Without --runtime-root, plugins load from the installed runtime directory.\n";
+    output << "Usage:\n"
+              "  trtmc version\n"
+              "  trtmc inspect BUNDLE\n"
+              "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
+              "Execution commands:\n"
+              "  run, encode, embed, rerank, classify, detect, layout, extract-features,\n"
+              "  classify-video,\n"
+              "  predict-structure, disparity, depth, geometry,\n"
+              "  segment,\n"
+              "  segment-prompted, video-segment, generate-audio, transcribe,\n"
+              "  encode-audio, decode-audio,\n"
+              "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
+              "  generate-image-batch, generate-video,\n"
+              "  solve, forecast, control, generate-world\n\n"
+              "Text diffusion replay options:\n"
+              "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
+              "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
+              "  --condition-mask-raw PATH] [--sampling-steps-raw PATH]\n"
+              "  [--sde-noise-raw PATH] [--num-steps N] [--guidance-scale S]\n"
+              "  [--cfg-scale S] [--sde-gamma S]\n\n"
+              "Text generation options:\n"
+              "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
+              "Audio codec input and output:\n"
+              "  encode-audio --input WAV --output CODES.json [--num-codebooks N]\n"
+              "  decode-audio --input CODES.json --output WAV\n\n"
+              "Offline transcription options:\n"
+              "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
+              "  [--max-input-seconds F] [--segment-length-seconds F]\n"
+              "  [--segment-min-seconds F] [--segment-overlap-seconds F]\n"
+              "  [--lcs-merge true|false]\n\n"
+              "Molecular structure input:\n"
+              "  predict-structure BUNDLE --input REQUEST [--input-encoding ENCODING]\n"
+              "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
+              "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
+              "Audio classification input:\n"
+              "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
+              "  classify BUNDLE --image FILE stays the image path.\n\n"
+              "Video classification input:\n"
+              "  classify-video BUNDLE --frame FILE [--frame FILE ...]\n"
+              "  Scores ordered RGB frames.\n\n"
+              "BYOK options:\n"
+              "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
+              "Runtime-sized KV cache:\n"
+              "  [--kv-cache-size BYTES|GB|GiB]\n\n"
+              "TensorRT-RTX runtime options:\n"
+              "  [--runtime-cache PATH] [--cuda-graphs]\n\n"
+              "Task SDK options: [--task TASK_ID] [--set NAME=VALUE]...\n"
+              "Without --runtime-root, plugins load from the installed runtime directory.\n";
 }
 
 int run(int argc, char** argv, std::ostream& output, std::ostream& error) {

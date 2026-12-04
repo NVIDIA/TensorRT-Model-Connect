@@ -61,6 +61,22 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # embedding pairs dimensions (i, i + d/2) instead of (2i, 2i + 1), loops on the page and
 # falls 26-28 logits short. The single line does not expose that defect, so the page case
 # is a premerge case too.
+#
+# The FP8 bundle (``quantization: fp8``: bf16 graph with FP8 decoder projections) passes the same
+# gate. Measured worst deficit per input (B200 / B300, TensorRT 11.4, Transformers 5.17):
+#
+# ======================  ===========  =========================  =========================
+# input                   FP8          FP8, input scales x0.3     FP8, input scales x3
+#                                      (defective)                (over-scaled)
+# ======================  ===========  =========================  =========================
+# line                    0 / 0        0 / 0                      0 / 0
+# page                    0.41 / 0     0.41 / 0.27                0 / 0.41
+# page, Formula prompt    0.45 / 0.47  5.43 / 5.43                1.21 / 0.43
+# ======================  ===========  =========================  =========================
+#
+# Input scales x0.1 fail at the line (6.8). The x0.3 build gives the FP8 tokens on the line and
+# the page and fails only on the page with the Formula Recognition prompt, so that input is an
+# FP8 premerge case too.
 _BF16_LOGIT_TOLERANCE = 2.0
 
 
@@ -173,6 +189,7 @@ def _bundle(model_dir: Path, manifest: dict, directory: Path) -> Path:
             image_height=manifest.get("image_height"),
             image_width=manifest.get("image_width"),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         ))
     return bundle
 

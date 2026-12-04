@@ -1247,6 +1247,8 @@ int run_text_worker(const Model& model, std::istream& input, std::ostream& outpu
 int run_bundle_worker(const std::string& bundle, const LoadOptions& options, std::istream& input,
                       std::ostream& output) {
     const auto primary = Bundle::open(bundle).info().task;
+    if (primary == IAudioCodec::kTask)
+        throw std::invalid_argument("native worker does not serve audio codec bundles");
     VideoGeometry geometry;
     if (primary == IImageGeneration::kTask || primary == TextToVideo::kTask ||
         primary == InitialImageTextToVideo::kTask) {

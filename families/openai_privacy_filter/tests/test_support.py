@@ -28,7 +28,7 @@ def test_token_classifier_offers_head_scores():
     assert support is not None
     assert support.tasks == ("text_to_head_scores",)
     assert support.default_task == "text_to_head_scores"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_the_parent_and_sibling_architectures_are_not_claimed():
@@ -96,8 +96,8 @@ def _request(model_dir, **overrides):
     "overrides",
     (
         {"task": "text_to_token_features"},
-        {"precision": "fp16"},
-        {"precision": "bf16"},
+        {"precision": "fp8"},
+        {"precision": "int8"},
         {"backend": "edgellm"},
         {"quantization": "fp8"},
         {"fp32_layers": (1,)},

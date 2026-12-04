@@ -22,6 +22,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import check_not_quantized, configure_fp8_build, create_quant_context
 
 
 if TYPE_CHECKING:
@@ -179,11 +180,22 @@ def _weights(
     return result
 
 
+def _convolution(network, tensor, weights, name: str, dtype, *, quant=None, **options):
+    """One BN-folded convolution; an FP8 convolution when ``quant`` quantizes ``name``."""
+    if quant is not None and quant.should_quantize(name):
+        return quant.convolution(network, tensor, name, **options)
+    return graph.convolution(
+        network, tensor, weights[f"{name}.weight"], weights[f"{name}.bias"], dtype=dtype,
+        **options,
+    )
+
+
 def _build_engine(
     raw: dict[str, Any],
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -196,6 +208,16 @@ def _build_engine(
     weights = _weights(checkpoint, blocks, numpy_dtype)
     if weights["head.fc.weight"].shape[0] != config["num_classes"]:
         raise ValueError("RegNet classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        quant = create_quant_context(
+            config,
+            blocks,
+            checkpoint,
+            lambda name: _fold(checkpoint, name, np.float32),
+            quantization,
+            precision=precision,
+        )
 
     total_stride = 2
     for block in blocks:
@@ -222,6 +244,7 @@ def _build_engine(
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -248,12 +271,8 @@ def _build_engine(
         prefix = str(block["prefix"])
         stride = int(block["stride"])
         identity = hidden
-        tensor = graph.convolution(
-            network,
-            hidden,
-            weights[f"{prefix}.conv1.weight"],
-            weights[f"{prefix}.conv1.bias"],
-            dtype=numpy_dtype,
+        tensor = _convolution(
+            network, hidden, weights, f"{prefix}.conv1", numpy_dtype, quant=quant
         )
         tensor = graph.relu(network, tensor)
         # The 3x3 is grouped; the group count follows from its own weight shape.
@@ -280,21 +299,19 @@ def _build_engine(
                 weights[f"{prefix}.se.fc2.bias"],
                 dtype=numpy_dtype,
             )
-        tensor = graph.convolution(
-            network,
-            tensor,
-            weights[f"{prefix}.conv3.weight"],
-            weights[f"{prefix}.conv3.bias"],
-            dtype=numpy_dtype,
+        tensor = _convolution(
+            network, tensor, weights, f"{prefix}.conv3", numpy_dtype, quant=quant
         )
         if bool(block["has_downsample"]):
-            identity = graph.convolution(
+            # In an FP8 build this reads the same quantized block input as conv1.
+            identity = _convolution(
                 network,
                 identity,
-                weights[f"{prefix}.downsample.weight"],
-                weights[f"{prefix}.downsample.bias"],
+                weights,
+                f"{prefix}.downsample",
+                numpy_dtype,
+                quant=quant,
                 stride=stride,
-                dtype=numpy_dtype,
             )
         hidden = graph.relu(network, graph.add(network, tensor, identity))
 
@@ -348,8 +365,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_regnet does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_regnet supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_regnet does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_regnet supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_regnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -357,11 +377,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     # Class identity is checkpoint-owned; an absent vocabulary stays unknown.
     vocabulary_id = raw.get("vocabulary_id", "")
