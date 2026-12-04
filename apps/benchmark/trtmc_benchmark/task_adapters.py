@@ -95,6 +95,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "audio_text_to_text": ("generate", 1, 10),
     "video_text_to_text": ("generate", 1, 10),
     "document_layout": ("analyze_layout", 10, 100),
+    "document_encoding": ("encode_document_tokens", 10, 100),
     "audio_video_text_to_text": ("generate", 1, 10),
     "speech_session": ("speech_session", 1, 5),
     "audio_codec": ("codec_audio", 10, 100),
@@ -669,6 +670,20 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if codebooks is not _MISSING:
             req["num_codebooks"] = int(codebooks)
         return req
+    if task == "document_encoding":
+        token_ids = _explicit(case, "token_ids")
+        boxes = _explicit(case, "boxes")
+        if isinstance(token_ids, list) and token_ids and isinstance(boxes, list) and len(boxes) == len(token_ids):
+            req = {"token_ids": [int(v) for v in token_ids], "boxes": [list(b) for b in boxes]}
+            for key in ("attention_mask", "token_type_ids"):
+                val = _explicit(case, key)
+                if isinstance(val, list):
+                    req[key] = [int(v) for v in val]
+            return req
+        return {
+            "token_ids": [101, 7592, 102],
+            "boxes": [[0.0, 0.0, 0.0, 0.0], [0.1, 0.1, 0.3, 0.2], [0.0, 0.0, 0.0, 0.0]],
+        }
     if task == "video_classification":
         req = {}
         frames = _explicit(case, "frame_paths")

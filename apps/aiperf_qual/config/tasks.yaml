@@ -299,6 +299,8 @@ tasks:
   document_words_to_token_features:
     absolute: [document_feature_parity]
     performance: {output_grader: parity_vector}
+  document_encoding:
+    performance: {output_grader: parity_vector}
   embedding: &embed
     absolute: [sts, retrieval]
     performance: {output_grader: parity_vector}
