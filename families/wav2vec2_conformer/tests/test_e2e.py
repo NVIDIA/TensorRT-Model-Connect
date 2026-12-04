@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/conformer-rope-large.json").read_text()
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select Wav2Vec2 Conformer E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -88,7 +88,8 @@ def _reference(model_dir, audio, limit):
     return expected
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     from families.wav2vec2_conformer.tests.math_check import check_math
 
     assert case["reference_precision"] == "fp32"
@@ -96,7 +97,12 @@ def test_official_checkpoint_e2e(case, tmp_path):
     check_math()
     assert resolve_family(load_model_metadata(model_dir))[0] == "wav2vec2_conformer"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    consumer = runtime / "wav2vec2_conformer_e2e"
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "wav2vec2_conformer_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    consumer = native_build / "wav2vec2_conformer_e2e"
     assert consumer.is_file()
     audio = _audio()
     audio.append(audio[0])
