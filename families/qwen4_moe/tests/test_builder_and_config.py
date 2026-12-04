@@ -239,9 +239,14 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files():
     with pytest.raises(pytest.fail.Exception):
         _check_selection(_req(models=["qwen3_5"], cases=["not-a-case"]), "qwen4-35b-a3b-bf16-image")
 
-    # 3. Mismatched combined --e2e-model and --e2e-testcase fail when no collected item matches both.
+    # 3. Mismatched combined --e2e-model and --e2e-testcase fail when no collected item matches both
+    #    (including when an unrelated/typo token is combined with qwen4_moe).
     with pytest.raises(pytest.fail.Exception):
         _check_selection(_req(models=["qwen4_moe"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image")
+    with pytest.raises(pytest.fail.Exception):
+        _check_selection(
+            _req(models=["qwen4_moe,typo"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image"
+        )
     with pytest.raises(pytest.fail.Exception):
         _check_selection(
             _req(models=["qwen4-35b-a3b-bf16"], cases=["qwen35-4b"]), "qwen4-35b-a3b-bf16-image"

@@ -56,18 +56,19 @@ def _collected_e2e_entries(items) -> tuple[list[tuple[str, set[str]]], set[str]]
         owners: set[str] = {cname}
         parts = Path(str(item.path)).parts
         if "families" in parts:
-            fidx = parts.index("families")
+            fidx = len(parts) - 1 - parts[::-1].index("families")
             if fidx + 1 < len(parts):
                 fam = parts[fidx + 1]
                 owners.add(fam)
                 family_dirs.add(fam)
-        for val in params.values():
+        for key in ("case_name", "model", "family", "manifest", "name"):
+            val = params.get(key)
             if isinstance(val, str):
                 owners.add(val)
             elif isinstance(val, dict):
-                for key in ("name", "model", "family"):
-                    if isinstance(val.get(key), str):
-                        owners.add(val[key])
+                for subkey in ("name", "model", "family"):
+                    if isinstance(val.get(subkey), str):
+                        owners.add(val[subkey])
         if cname in CASES:
             manifest, _ = CASES[cname]
             owners.update({FAMILY, manifest["name"]})
@@ -119,10 +120,14 @@ def _check_selection(request, case_name: str) -> None:
         return
 
     if families and cases:
+        qwen4_selected = bool(families.intersection(qwen4_tokens))
         unresolved_model_tokens = families - qwen4_tokens - collected_family_dirs
         other_matched = any(
             other_case in cases
-            and (bool(families & other_owners) or bool(unresolved_model_tokens))
+            and (
+                bool(families & other_owners)
+                or (not qwen4_selected and bool(unresolved_model_tokens))
+            )
             for other_case, other_owners in entries
             if other_case not in CASES
         )
