@@ -107,13 +107,14 @@ def check_stages():
         for count in (19, 33, 47):
             ids = (torch.arange(count, device="cuda")[None] % 53) + 3
             ids[:, 2:10] = 61
+            ids[:, count - 2] = 61  # Same token ID outside the video prefix is ordinary text.
             embeds = m.model.language_model.embed_tokens(ids)
             embeds[:, 2:10] = features
             output = m.model.language_model(inputs_embeds=embeds, use_cache=False)
             expected = m.lm_head(output.last_hidden_state[:, -1:])
             padded = torch.zeros(1, 48, dtype=torch.int32)
             padded[:, :count] = ids.cpu().int()
-            indices = torch.zeros_like(padded)
+            indices = torch.full_like(padded, -1)
             indices[:, 2:10] = torch.arange(8, dtype=torch.int32)
             actual = run(
                 te,

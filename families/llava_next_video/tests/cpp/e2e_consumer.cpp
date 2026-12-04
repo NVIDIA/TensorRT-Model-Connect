@@ -17,6 +17,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: llava_next_video_e2e BUNDLE ROOT INPUTS");
         std::ifstream file(argv[3]);
         const auto requests = nlohmann::json::parse(file);
+        if (!requests.is_array() || requests.empty())
+            throw std::invalid_argument("expected a nonempty request fixture");
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IVideoLanguageGeneration*>(model.get());
         if (!task)
@@ -95,7 +97,7 @@ int main(int argc, char** argv) {
             bool rejected = false;
             try {
                 task->generate_video(prompt, {frames.data(), frames.size()}, config);
-            } catch (const std::exception&) {
+            } catch (const std::invalid_argument&) {
                 rejected = true;
             }
             if (!rejected)

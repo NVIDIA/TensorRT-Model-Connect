@@ -1211,13 +1211,17 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kDescribeVideo: {
-        if (command.frames.empty())
-            throw std::invalid_argument("describe-video requires ordered --frame inputs");
+        if (command.frames.size() != 2)
+            throw std::invalid_argument("describe-video requires two ordered --frame inputs");
         const auto prompt = require_option(command, "--prompt");
         std::vector<io::LoadedImage> images;
         images.reserve(command.frames.size());
-        for (const auto& path : command.frames)
-            images.push_back(read_image(path));
+        for (const auto& path : command.frames) {
+            auto image = read_image(path);
+            if (image.height != 336 || image.width != 336)
+                throw std::invalid_argument("describe-video requires 336x336 RGB frames");
+            images.push_back(std::move(image));
+        }
         std::vector<VideoFrameView> frames;
         frames.reserve(images.size());
         for (const auto& image : images)

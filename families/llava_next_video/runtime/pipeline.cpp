@@ -41,6 +41,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
 }
 TextResult Pipeline::generate_video(const std::string& prompt, Span<const VideoFrameView> frames,
                                     const TextGenerationConfig& request) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (request.max_new_tokens < 1 || request.max_new_tokens > 128 || request.temperature != 1 ||
         request.top_k != 1 || request.top_p != 1 || request.min_p != 0 ||
         request.repetition_penalty != 1 || !request.system_prompt.empty() ||
@@ -62,7 +63,7 @@ TextResult Pipeline::generate_video(const std::string& prompt, Span<const VideoF
     auto features =
         output(vision_->forward({{"pixel_values", tensor(pixels.data(), {2, 3, 336, 336})}}),
                "video_features", {2, 144, c_.hidden_size});
-    std::vector<std::int32_t> padded(512), indices(512);
+    std::vector<std::int32_t> padded(512), indices(512, c_.indexed_video_positions ? -1 : 0);
     int visual = 0;
     for (std::size_t i = 0; i < ids.size(); ++i)
         if (ids[i] == 32000)
