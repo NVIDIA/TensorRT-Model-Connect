@@ -377,30 +377,34 @@ class Pipeline final : public IModel,
         std::vector<std::uint8_t> types(prompt_ids.size(), 0);
         std::vector<Grid> img_grids, vid_grids;
         std::size_t grp_idx = 0;
-        for (std::size_t i = 0; i < prompt_ids.size();) {
-            const std::int32_t tok = prompt_ids[i];
-            if (tok != special_ids_.image_pad && tok != special_ids_.video_pad) {
-                ++i;
-                continue;
+        // Only treat image_pad/video_pad as visual placeholders when encoded media groups are
+        // present; text_continuation token-ID prefixes treat all vocabulary IDs as ordinary text.
+        if (!groups.empty()) {
+            for (std::size_t i = 0; i < prompt_ids.size();) {
+                const std::int32_t tok = prompt_ids[i];
+                if (tok != special_ids_.image_pad && tok != special_ids_.video_pad) {
+                    ++i;
+                    continue;
+                }
+                const bool is_vid = (tok == special_ids_.video_pad);
+                const std::size_t begin = i;
+                while (i < prompt_ids.size() && prompt_ids[i] == tok)
+                    ++i;
+                if (grp_idx >= groups.size() || begin == 0 ||
+                    prompt_ids[begin - 1] != special_ids_.vision_start || i == prompt_ids.size() ||
+                    prompt_ids[i] != special_ids_.vision_end)
+                    throw std::invalid_argument(
+                        "Qwen4-MoE visual placeholders disagree with encoded media groups");
+                const auto& v = groups[grp_idx++];
+                const std::int64_t expected_tokens = static_cast<std::int64_t>(v.height) * v.width;
+                if (v.video != is_vid || expected_tokens != static_cast<std::int64_t>(i - begin) ||
+                    v.features.size() != static_cast<std::size_t>(expected_tokens) *
+                                             static_cast<std::size_t>(hidden_size_))
+                    throw std::invalid_argument("Qwen4-MoE visual feature count mismatch");
+                std::fill(types.begin() + static_cast<std::ptrdiff_t>(begin),
+                          types.begin() + static_cast<std::ptrdiff_t>(i), is_vid ? 2 : 1);
+                (is_vid ? vid_grids : img_grids).push_back({1, v.height * merge, v.width * merge});
             }
-            const bool is_vid = (tok == special_ids_.video_pad);
-            const std::size_t begin = i;
-            while (i < prompt_ids.size() && prompt_ids[i] == tok)
-                ++i;
-            if (grp_idx >= groups.size() || begin == 0 ||
-                prompt_ids[begin - 1] != special_ids_.vision_start || i == prompt_ids.size() ||
-                prompt_ids[i] != special_ids_.vision_end)
-                throw std::invalid_argument(
-                    "Qwen4-MoE visual placeholders disagree with encoded media groups");
-            const auto& v = groups[grp_idx++];
-            const std::int64_t expected_tokens = static_cast<std::int64_t>(v.height) * v.width;
-            if (v.video != is_vid || expected_tokens != static_cast<std::int64_t>(i - begin) ||
-                v.features.size() != static_cast<std::size_t>(expected_tokens) *
-                                         static_cast<std::size_t>(hidden_size_))
-                throw std::invalid_argument("Qwen4-MoE visual feature count mismatch");
-            std::fill(types.begin() + static_cast<std::ptrdiff_t>(begin),
-                      types.begin() + static_cast<std::ptrdiff_t>(i), is_vid ? 2 : 1);
-            (is_vid ? vid_grids : img_grids).push_back({1, v.height * merge, v.width * merge});
         }
         if (grp_idx != groups.size())
             throw std::invalid_argument("Unconsumed Qwen4-MoE visual feature groups");

@@ -14,12 +14,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -396,6 +400,42 @@ void test_sampler() {
     expect_throw([] { Sampler(SamplingParams{1.0, 0, 0.0, 0}); }, "zero top_p rejected");
 }
 
+void test_scratch_parent_security() {
+    namespace fs = std::filesystem;
+    std::string dir_tmpl = (fs::temp_directory_path() / "qwen4-scratch-test-XXXXXX").string();
+    std::vector<char> dir_buf(dir_tmpl.begin(), dir_tmpl.end());
+    dir_buf.push_back('\0');
+    char* test_dir_c = ::mkdtemp(dir_buf.data());
+    check(test_dir_c != nullptr, "mkdtemp for scratch security test");
+    const fs::path test_dir(test_dir_c);
+    try {
+        check(::chmod(test_dir.c_str(), 0777) == 0, "chmod 0777");
+        expect_throw([&] { (void)open_safe_scratch_file(test_dir); },
+                     "non-sticky world-writable scratch parent rejected");
+
+        check(::chmod(test_dir.c_str(), 0775) == 0, "chmod 0775");
+        expect_throw([&] { (void)open_safe_scratch_file(test_dir); },
+                     "non-sticky group-writable scratch parent rejected");
+
+        check(::chmod(test_dir.c_str(), 01777) == 0, "chmod 1777 sticky");
+        const int sticky_fd = open_safe_scratch_file(test_dir);
+        check(sticky_fd >= 0, "sticky scratch parent accepted");
+        ::close(sticky_fd);
+
+        check(::chmod(test_dir.c_str(), 0700) == 0, "chmod 0700");
+        const int owner_fd = open_safe_scratch_file(test_dir);
+        check(owner_fd >= 0, "owner-only scratch parent accepted");
+        ::close(owner_fd);
+        check(fs::is_empty(test_dir), "anonymous/unlinked scratch file leaves no named entry");
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove_all(test_dir, ignored);
+        throw;
+    }
+    std::error_code ignored_rm;
+    fs::remove_all(test_dir, ignored_rm);
+}
+
 } // namespace
 
 int main() {
@@ -405,6 +445,7 @@ int main() {
         test_ngram_and_lexical_rows();
         test_positions_and_visual();
         test_sampler();
+        test_scratch_parent_security();
     } catch (const std::exception& err) {
         std::cerr << err.what() << '\n';
         return 1;

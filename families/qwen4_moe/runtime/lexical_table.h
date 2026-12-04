@@ -13,6 +13,10 @@
 
 namespace trtmc::qwen4_moe {
 
+// Validate that parent is safe against untrusted entry replacement (owned by euid or root, and
+// sticky if group/world-writable) and create an unlinked owner-only scratch file descriptor.
+int open_safe_scratch_file(const std::filesystem::path& parent);
+
 // Read requested BF16 rows from a contiguous binary table of [table_rows, head_dim] uint16 values.
 std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_t section_start,
                                               std::uint64_t section_bytes, std::size_t head_dim,
@@ -34,7 +38,6 @@ class LexicalTable {
   private:
     void cleanup() noexcept;
 
-    std::filesystem::path directory_;
     int fd_{-1};
     std::uint64_t bytes_{0};
     std::size_t head_dim_{0};

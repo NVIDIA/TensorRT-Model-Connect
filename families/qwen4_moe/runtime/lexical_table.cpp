@@ -75,7 +75,66 @@ void pread_exact(int fd, void* dst, std::size_t len, std::uint64_t offset) {
     }
 }
 
+void validate_parent_dir_fd(int dir_fd) {
+    struct stat st{};
+    if (::fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode))
+        throw std::runtime_error("Qwen4-MoE temporary parent is not an accessible directory");
+    const uid_t euid = ::geteuid();
+    if (st.st_uid != euid && st.st_uid != 0)
+        throw std::runtime_error(
+            "Qwen4-MoE temporary directory must be owned by current user or root");
+    const bool shared_write = (st.st_mode & (S_IWGRP | S_IWOTH)) != 0;
+    const bool sticky = (st.st_mode & S_ISVTX) != 0;
+    if (shared_write && !sticky)
+        throw std::runtime_error(
+            "Qwen4-MoE temporary directory is writable by other users without the sticky bit");
+}
+
 } // namespace
+
+int open_safe_scratch_file(const fs::path& parent) {
+    const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0)
+        throw std::runtime_error("Cannot open temporary directory for Qwen4-MoE lexical table");
+    try {
+        validate_parent_dir_fd(dir_fd);
+    } catch (...) {
+        ::close(dir_fd);
+        throw;
+    }
+
+    int fd = -1;
+#ifdef O_TMPFILE
+    // Preferred path: anonymous unlinked inode created atomically with 0600 permissions.
+    fd = ::openat(dir_fd, ".", O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd >= 0) {
+        ::close(dir_fd);
+        return fd;
+    }
+    const int err = errno;
+    if (err != EOPNOTSUPP && err != EINVAL && err != EISDIR && err != ENOENT) {
+        ::close(dir_fd);
+        throw std::runtime_error(
+            "Cannot create anonymous scratch file for Qwen4-MoE lexical table");
+    }
+#endif
+    ::close(dir_fd);
+
+    // Fallback when filesystem lacks O_TMPFILE: create 0600 file inside the validated sticky/owned
+    // parent via mkostemp and immediately unlink so no pathname remains.
+    std::string tmpl = (parent / "trtmc-qwen4-ngram-XXXXXX").string();
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    fd = ::mkostemp(tmpl_buf.data(), O_CLOEXEC);
+    if (fd < 0)
+        throw std::runtime_error("Cannot create temporary file for Qwen4-MoE lexical table");
+    ::unlink(tmpl_buf.data());
+    if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        ::close(fd);
+        throw std::runtime_error("Cannot restrict permissions on Qwen4-MoE lexical scratch file");
+    }
+    return fd;
+}
 
 std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_t section_start,
                                               std::uint64_t section_bytes, std::size_t head_dim,
@@ -128,7 +187,6 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
         throw std::runtime_error("Invalid Qwen4-MoE lexical table section length");
     bytes_ = section->length;
 
-    // Extract exclusively inside the system temporary directory (overrideable via TMPDIR).
     const fs::path parent = fs::temp_directory_path();
     std::error_code ec;
     const auto temp_space = fs::space(parent, ec);
@@ -137,28 +195,8 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
                                  "Qwen4-MoE lexical table");
     }
 
-    // Create scratch directory atomically with 0700 owner-only permissions via mkdtemp.
-    std::string tmpl = (parent / "trtmc-qwen4-ngram-XXXXXX").string();
-    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
-    tmpl_buf.push_back('\0');
-    char* created = ::mkdtemp(tmpl_buf.data());
-    if (created == nullptr)
-        throw std::runtime_error("Cannot create temporary directory for Qwen4-MoE lexical table");
-    directory_ = fs::path(created);
-
-    int dir_fd = -1;
+    fd_ = open_safe_scratch_file(parent);
     try {
-        dir_fd = ::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dir_fd < 0)
-            throw std::runtime_error("Cannot open temporary directory for Qwen4-MoE lexical table");
-
-        fd_ = ::openat(dir_fd, "rows.bin", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
-                       S_IRUSR | S_IWUSR);
-        ::close(dir_fd);
-        dir_fd = -1;
-        if (fd_ < 0)
-            throw std::runtime_error("Cannot create temporary file for Qwen4-MoE lexical table");
-
         FdOutBuf fd_buf(fd_);
         std::ostream out(&fd_buf);
         bundle.copy_section("ngram_bf16.bin", out);
@@ -167,8 +205,6 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
         if (!out || ::fstat(fd_, &st) != 0 || static_cast<std::uint64_t>(st.st_size) != bytes_)
             throw std::runtime_error("Incomplete Qwen4-MoE lexical table extraction");
     } catch (...) {
-        if (dir_fd >= 0)
-            ::close(dir_fd);
         cleanup();
         throw;
     }
@@ -183,9 +219,6 @@ void LexicalTable::cleanup() noexcept {
         ::close(fd_);
         fd_ = -1;
     }
-    std::error_code ignored;
-    if (!directory_.empty())
-        fs::remove_all(directory_, ignored);
 }
 
 std::vector<std::uint16_t> LexicalTable::rows(const std::vector<std::int64_t>& ids) {

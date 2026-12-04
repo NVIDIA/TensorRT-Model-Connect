@@ -53,7 +53,7 @@ def _run_trt_network(build_fn, feeds: dict[str, np.ndarray]):
         if mode == trt.TensorIOMode.INPUT:
             arr = feeds[name]
             if dtype == trt.bfloat16:
-                t = torch.from_numpy(np.ascontiguousarray(arr).view(np.uint16).copy()).view(torch.bfloat16).cuda()
+                t = torch.from_numpy(np.ascontiguousarray(arr).view(np.int16).copy()).view(torch.bfloat16).cuda()
             else:
                 t = torch.from_numpy(np.ascontiguousarray(arr).copy()).cuda()
             context.set_input_shape(name, tuple(arr.shape))
@@ -70,7 +70,7 @@ def _run_trt_network(build_fn, feeds: dict[str, np.ndarray]):
     for name in outputs:
         t = device_bufs[name].cpu()
         if t.dtype == torch.bfloat16:
-            result[name] = t.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+            result[name] = t.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
         else:
             result[name] = t.numpy()
     return result
@@ -149,12 +149,14 @@ def test_stable_softplus_large_positive_a():
         )
         return {"ple_sum": out, "gelu": gelu_out}
 
+    # Use h=-1, s=1/512, c=1 (and h=1, s=1/1024, c=-1): premature BF16 rounding of (h + s) rounds
+    # to -1 / +1 and then cancels to 0 after + c, whereas FP32 accumulation preserves 1/512 and 1/1024.
     prec = _run_trt_network(
         _build_fp32_sum,
         {
             "h": np.array([[-1.0, 1.0]], dtype=ml_dtypes.bfloat16),
-            "s": np.array([[1.0, -1.0]], dtype=ml_dtypes.bfloat16),
-            "c": np.array([[1.0 / 512.0, 1.0 / 1024.0]], dtype=ml_dtypes.bfloat16),
+            "s": np.array([[1.0 / 512.0, 1.0 / 1024.0]], dtype=ml_dtypes.bfloat16),
+            "c": np.array([[1.0, -1.0]], dtype=ml_dtypes.bfloat16),
             "x": np.array([[1.0 + 1.0 / 512.0, 1.0]], dtype=np.float32),
         },
     )
@@ -255,15 +257,31 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
 
     # Omitted max_new_tokens on a 128-capacity bundle must clamp default budget to remaining capacity.
     default_out = tmp_path / "default_out.json"
+    long_tok_prefix = text_ids * 17
+    remaining_cap = 128 - len(long_tok_prefix)
     req_path.write_text(
-        json.dumps({"mode": "text", "token_ids": text_ids * 17, "use_chat_template": False}),
+        json.dumps({"mode": "text", "token_ids": long_tok_prefix, "use_chat_template": False}),
         encoding="utf-8",
     )
     res_def = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(default_out)],
                              capture_output=True, text=True, env=env, check=False)
     assert res_def.returncode == 0, res_def.stderr
     def_ids = json.loads(default_out.read_text(encoding="utf-8"))["token_ids"]
-    assert 1 <= len(def_ids) <= 128 - len(text_ids) * 17
+    eos_set_tiny = {260, 262}
+    assert 1 <= len(def_ids) <= remaining_cap
+    assert all(tid not in eos_set_tiny for tid in def_ids[:-1])
+    assert len(def_ids) == remaining_cap or def_ids[-1] in eos_set_tiny
+
+    # Token-ID prefix containing media pad IDs (265/266) must be treated as ordinary text, not fail.
+    pad_tok_out = tmp_path / "pad_tok_out.json"
+    req_path.write_text(
+        json.dumps({"mode": "text", "token_ids": [259, 265, 266], "max_new_tokens": 2, "use_chat_template": False}),
+        encoding="utf-8",
+    )
+    res_pad = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(pad_tok_out)],
+                             capture_output=True, text=True, env=env, check=False)
+    assert res_pad.returncode == 0, res_pad.stderr
+    assert len(json.loads(pad_tok_out.read_text(encoding="utf-8"))["token_ids"]) >= 1
 
     # 2. Negative control: sampling error (top_p=0) rejected before running inference.
     bad_out = tmp_path / "bad_out.json"
