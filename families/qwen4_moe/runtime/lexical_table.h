@@ -15,7 +15,7 @@ namespace trtmc::qwen4_moe {
 
 // Validate that parent is safe against untrusted entry replacement (owned by euid or root, and
 // sticky if group/world-writable) and create an unlinked owner-only scratch file descriptor.
-int open_safe_scratch_file(const std::filesystem::path& parent);
+int open_safe_scratch_file(const std::filesystem::path& parent, bool allow_tmpfile = true);
 
 // Read requested BF16 rows from a contiguous binary table of [table_rows, head_dim] uint16 values.
 std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_t section_start,

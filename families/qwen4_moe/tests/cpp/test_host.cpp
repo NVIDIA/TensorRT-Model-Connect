@@ -423,10 +423,19 @@ void test_scratch_parent_security() {
         ::close(sticky_fd);
 
         check(::chmod(test_dir.c_str(), 0700) == 0, "chmod 0700");
-        const int owner_fd = open_safe_scratch_file(test_dir);
-        check(owner_fd >= 0, "owner-only scratch parent accepted");
-        ::close(owner_fd);
-        check(fs::is_empty(test_dir), "anonymous/unlinked scratch file leaves no named entry");
+        for (bool allow_tmpfile : {true, false}) {
+            const int sfd = open_safe_scratch_file(test_dir, allow_tmpfile);
+            check(sfd >= 0, "owner-only scratch parent accepted");
+            struct stat st{};
+            check(::fstat(sfd, &st) == 0 && (st.st_mode & 0777) == 0600, "scratch fd mode 0600");
+            const char msg[] = "ok";
+            check(::pwrite(sfd, msg, 2, 0) == 2, "scratch fd writable");
+            char buf[2] = {};
+            check(::pread(sfd, buf, 2, 0) == 2 && buf[0] == 'o' && buf[1] == 'k',
+                  "scratch fd readable");
+            ::close(sfd);
+            check(fs::is_empty(test_dir), "unlinked scratch file leaves no named entry");
+        }
     } catch (...) {
         std::error_code ignored;
         fs::remove_all(test_dir, ignored);

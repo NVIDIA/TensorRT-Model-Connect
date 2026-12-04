@@ -153,7 +153,8 @@ class Pipeline final : public IModel,
             if (!entry.is_number_unsigned() ||
                 entry.get<std::uint64_t>() >= static_cast<std::uint64_t>(vocab_size_))
                 throw std::invalid_argument("Invalid Qwen4-MoE eos_token_id");
-            eos_ids_.insert(static_cast<std::int32_t>(entry.get<std::uint64_t>()));
+            if (!eos_ids_.insert(static_cast<std::int32_t>(entry.get<std::uint64_t>())).second)
+                throw std::invalid_argument("Duplicate Qwen4-MoE eos_token_id");
         }
 
         const auto& sp = meta_.at("special_tokens");

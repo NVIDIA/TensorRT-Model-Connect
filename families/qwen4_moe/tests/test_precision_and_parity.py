@@ -272,16 +272,21 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     assert all(tid not in eos_set_tiny for tid in def_ids[:-1])
     assert len(def_ids) == remaining_cap or def_ids[-1] in eos_set_tiny
 
-    # Token-ID prefix containing media pad IDs (265/266) must be treated as ordinary text, not fail.
+    # Token-ID prefix containing media pad IDs (265/266) must be treated as ordinary text and match reference.
     pad_tok_out = tmp_path / "pad_tok_out.json"
+    pad_prefix = [259, 265, 266]
     req_path.write_text(
-        json.dumps({"mode": "text", "token_ids": [259, 265, 266], "max_new_tokens": 2, "use_chat_template": False}),
+        json.dumps({"mode": "text", "token_ids": pad_prefix, "max_new_tokens": 2, "use_chat_template": False}),
         encoding="utf-8",
     )
     res_pad = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(pad_tok_out)],
                              capture_output=True, text=True, env=env, check=False)
     assert res_pad.returncode == 0, res_pad.stderr
-    assert len(json.loads(pad_tok_out.read_text(encoding="utf-8"))["token_ids"]) >= 1
+    with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu") as ref:
+        ref_pad_ids = ref.greedy_generate(
+            pad_prefix, [(0, 0, 0), (1, 1, 1), (2, 2, 2)], 3, max_new_tokens=2, sample_vocab_size=tok.get_vocab_size()
+        )
+    assert json.loads(pad_tok_out.read_text(encoding="utf-8"))["token_ids"] == ref_pad_ids
 
     # 2. Negative control: sampling error (top_p=0) rejected before running inference.
     bad_out = tmp_path / "bad_out.json"
