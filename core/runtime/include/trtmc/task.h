@@ -797,6 +797,8 @@ class IAudioFeatureExtractor : public virtual ITask {
   public:
     static constexpr const char* kTask = "audio_features";
     const char* task() const noexcept override { return kTask; }
+    // Zero leaves input admission to the extractor.
+    virtual std::size_t max_input_samples() const noexcept { return 0; }
     virtual AudioFeatureResult extract(const AudioFeatureRequest& request) = 0;
 };
 

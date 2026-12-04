@@ -978,12 +978,18 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kExtractAudioFeatures: {
-        const auto audio = io::read_wav_interleaved(require_option(command, "--input"));
-        const auto result = require_interface<IAudioFeatureExtractor>(task).extract(
+        auto& extractor = require_interface<IAudioFeatureExtractor>(task);
+        const auto audio = io::read_wav_interleaved(require_option(command, "--input"),
+                                                    std::numeric_limits<std::uint64_t>::max(),
+                                                    extractor.max_input_samples());
+        const auto result = extractor.extract(
             {{audio.samples.data(), audio.samples.size()}, audio.sample_rate, audio.channels});
         require_finite(result.features, "audio features");
-        write_json(output, {{"features", result.features}, {"frames", result.frames}, {"dim", result.dim},
-                            {"sample_rate", result.sample_rate}, {"hop_length", result.hop_length}});
+        write_json(output, {{"features", result.features},
+                            {"frames", result.frames},
+                            {"dim", result.dim},
+                            {"sample_rate", result.sample_rate},
+                            {"hop_length", result.hop_length}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDetect: {
@@ -1827,7 +1833,8 @@ void print_usage(std::ostream& output) {
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
-              "  extract-audio-features BUNDLE --input WAV returns frame features and their sample stride.\n"
+              "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
+              "stride.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"
