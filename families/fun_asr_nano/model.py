@@ -61,14 +61,14 @@ class Graph:
             self.output(x, name)
         return x
 
-    def linear(self, x, name):
+    def linear(self, x, name, *, require_bias=False):
         w = self.weight(name + ".weight")
         rank = len(x.shape)
         rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
         ).get_output(0)
-        if name + ".bias" in self.w:
+        if require_bias or name + ".bias" in self.w:
             y = self.add(
                 y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
             )
@@ -113,21 +113,21 @@ class Graph:
         merge.reshape_dims = (1, q.shape[2], q.shape[1] * dim)
         return merge.get_output(0)
 
-    def sanm(self, x, c, p, mask, valid, use_fsmn):
+    def sanm(self, x, c, p, mask, valid, use_fsmn, *, add_norm=False):
         heads = c["num_attention_heads"]
         hidden = c["hidden_size"]
         dim = hidden // heads
         y = self.norm(x, p + ".input_layernorm", c["layer_norm_eps"])
-        values = self.linear(y, p + ".self_attn.v_proj")
+        values = self.linear(y, p + ".self_attn.v_proj", require_bias=True)
         q, k, v = [
             self.reshape(value, (1, self.frames, heads, dim), (0, 2, 1, 3))
             for value in (
-                self.linear(y, p + ".self_attn.q_proj"),
-                self.linear(y, p + ".self_attn.k_proj"),
+                self.linear(y, p + ".self_attn.q_proj", require_bias=True),
+                self.linear(y, p + ".self_attn.k_proj", require_bias=True),
                 values,
             )
         ]
-        y = self.linear(self.attention(q, k, v, mask, dim), p + ".self_attn.o_proj")
+        y = self.linear(self.attention(q, k, v, mask, dim), p + ".self_attn.o_proj", require_bias=True)
         if use_fsmn:
             source = self.mul(values, self.reshape(valid, (1, self.frames, 1)))
             source = self.reshape(source, (1, self.frames, hidden, 1), (0, 2, 1, 3))
@@ -146,10 +146,10 @@ class Graph:
         residual = y
         y = self.norm(y, p + ".post_attention_layernorm", c["layer_norm_eps"])
         y = self.n.add_activation(
-            self.linear(y, p + ".mlp.fc1"), trt.ActivationType.RELU
+            self.linear(y, p + ".mlp.fc1", require_bias=True), trt.ActivationType.RELU
         ).get_output(0)
-        y = self.add(residual, self.linear(y, p + ".mlp.fc2"))
-        if p + ".final_layernorm.weight" in self.w:
+        y = self.add(residual, self.linear(y, p + ".mlp.fc2", require_bias=True))
+        if add_norm:
             y = self.norm(y, p + ".final_layernorm", c["layer_norm_eps"])
         return y
 
@@ -171,9 +171,12 @@ class Graph:
             self.add(self.mul(x, c["hidden_size"] ** 0.5), self.constant(position)),
             "audio_positions",
         )
-        for i in range(c["num_hidden_layers"]):
+        layer_count = c["num_hidden_layers"]
+        norm_layers = (layer_count - c["num_timestamp_prediction_layers"] - 1, layer_count - 1)
+        for i in range(layer_count):
             x = self.emit(
-                self.sanm(x, c, f"model.audio_tower.layers.{i}", mask, valid, True), f"encoder_{i}"
+                self.sanm(x, c, f"model.audio_tower.layers.{i}", mask, valid, True, add_norm=i in norm_layers),
+                f"encoder_{i}",
             )
         a = self.c["adaptor_config"]
         p = "model.multi_modal_projector"
@@ -358,7 +361,8 @@ def build(request, writer):
         a["fsmn_kernel_size"],
         d["hidden_size"],
         t["hidden_size"],
-    ) != (512, 70, 80, 7, 11, 1024, 1024):
+        t["vocab_size"],
+    ) != (512, 70, 80, 7, 11, 1024, 1024, 151936):
         raise ValueError("fun_asr_nano unsupported encoder or adaptor geometry")
     if (
         a["hidden_act"] != "relu"
