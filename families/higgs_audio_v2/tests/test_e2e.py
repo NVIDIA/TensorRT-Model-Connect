@@ -58,7 +58,7 @@ def conversation(prompt):
     ]
 
 
-def check_inputs(root, runtime, tmp_path):
+def check_inputs(root, native_build, tmp_path):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
@@ -82,7 +82,7 @@ def check_inputs(root, runtime, tmp_path):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(dict(prompts=prompts, decode=ids), ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "higgs_audio_v2_tokenizer"), str(model), str(inputs)],
+        [str(native_build / "higgs_audio_v2_tokenizer"), str(model), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -207,8 +207,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     ]
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    helper_build = ["cmake", "--build", str(native_build), "--target", "higgs_audio_v2_e2e", "higgs_audio_v2_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "higgs_audio_v2"
-    check_inputs(root, runtime, tmp_path)
+    check_inputs(root, native_build, tmp_path)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -244,7 +249,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     )
     with evidence_stage("native"):
         command = [
-            str(runtime / "higgs_audio_v2_e2e"),
+            str(native_build / "higgs_audio_v2_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -268,7 +273,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     destination = tmp_path / "cli.wav"
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
             "generate-audio",
             str(bundle),
             "--runtime-root",
