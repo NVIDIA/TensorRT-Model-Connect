@@ -1033,14 +1033,16 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             std::ifstream file(command.options.at("--regions"), std::ios::binary | std::ios::ate);
             const auto size = file.tellg();
             if (!file || size < 0 || size > 16 * 1024)
-                throw std::invalid_argument("keypoint regions JSON must be readable and at most 16 KiB");
+                throw std::invalid_argument(
+                    "keypoint regions JSON must be readable and at most 16 KiB");
             std::string contents(static_cast<std::size_t>(size), '\0');
             file.seekg(0);
             if (!file.read(contents.data(), size))
                 throw std::invalid_argument("cannot read keypoint regions JSON");
             const auto regions = nlohmann::json::parse(contents);
             if (!regions.is_array() || regions.size() > 16)
-                throw std::invalid_argument("keypoint regions must be an array of up to sixteen regions");
+                throw std::invalid_argument(
+                    "keypoint regions must be an array of up to sixteen regions");
             for (const auto& region : regions) {
                 if (!region.is_array() || region.size() != 4 ||
                     !std::all_of(region.begin(), region.end(),
@@ -2002,7 +2004,8 @@ void print_usage(std::ostream& output) {
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
               "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
               "stride.\n"
-              "  detect-keypoints BUNDLE --image FILE [--regions JSON] returns source-image points and scores.\n"
+              "  detect-keypoints BUNDLE --image FILE [--regions JSON] returns source-image points "
+              "and scores.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"
