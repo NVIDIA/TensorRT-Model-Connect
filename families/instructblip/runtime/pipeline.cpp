@@ -67,7 +67,9 @@ TextResult Pipeline::generate_with_pixels(const std::string& prompt, const float
 TextResult Pipeline::generate_impl(const std::string& prompt, const float* image_pixels,
                                    std::int32_t height, std::int32_t width,
                                    const TextGenerationConfig& request, std::vector<float>* trace) {
-    const std::lock_guard<std::mutex> lock(generation_mutex_);
+    constexpr std::size_t kMaximumPromptBytes = 16384;
+    if (prompt.size() > kMaximumPromptBytes)
+        throw internal::ConfigError("instructblip prompt exceeds the tokenizer byte budget");
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
@@ -101,13 +103,15 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
     if (trace)
         *trace = pixels;
     const auto size = config_.preprocessing.input_image_h;
+    const std::lock_guard lock(generation_mutex_);
+    decoder_->sync();
     encoder_->forward_async({
         {"pixel_values", tensor(pixels.data(), {1, 3, size, size})},
         {"qformer_ids", tensor(instruction.data(), {config_.qformer_capacity}, DType::kInt32)},
         {"qformer_mask", tensor(qformer_mask.data(), {config_.qformer_capacity})},
         {"text_ids", tensor(question.data(), {text_capacity}, DType::kInt32)},
         {"source_mask", tensor(source_mask.data(), {config_.source_capacity})}});
-    check_cuda(cudaStreamSynchronize(encoder_->stream()));
+    encoder_->sync();
     const std::vector<std::int64_t> cross_shape{config_.source_capacity, config_.kv_width};
     const std::vector<std::int64_t> cache_shape{config_.decoder_capacity, config_.kv_width};
     const auto bytes = static_cast<std::size_t>(config_.decoder_capacity) * config_.kv_width * sizeof(float);
@@ -122,12 +126,19 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
             decoder_->bind_external(cross, address);
             auto* past = fp32_buffer(*decoder_, "past_" + name, cache_shape);
             auto* present = fp32_buffer(*decoder_, "present_" + name, cache_shape);
-            check_cuda(cudaMemsetAsync(past, 0, bytes, stream));
             caches.emplace_back(past, present);
         }
     }
     const auto* logits_device = fp32_buffer(*decoder_, "logits", {1, config_.vocab_size});
     std::vector<float> logits(config_.vocab_size);
+    const auto check_queued = [&](cudaError_t status) {
+        if (status != cudaSuccess) {
+            decoder_->sync();
+            check_cuda(status);
+        }
+    };
+    for (const auto& cache : caches)
+        check_queued(cudaMemsetAsync(cache.first, 0, bytes, stream));
     TextResult result;
     std::int32_t token = config_.decoder_start_token_id;
     for (std::int32_t position = 0; position < limit; ++position) {
@@ -135,9 +146,10 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
             {"input_ids", tensor(&token, {1}, DType::kInt32)},
             {"position", tensor(&position, {1}, DType::kInt32)},
             {"source_mask", tensor(source_mask.data(), {config_.source_capacity})}});
-        check_cuda(cudaMemcpyAsync(logits.data(), logits_device, logits.size() * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream));
-        check_cuda(cudaStreamSynchronize(stream));
+        const auto copy = cudaMemcpyAsync(logits.data(), logits_device, logits.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream);
+        decoder_->sync();
+        check_cuda(copy);
         if (!std::all_of(logits.begin(), logits.end(), [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("instructblip nonfinite decoder logits");
         token = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -146,7 +158,7 @@ TextResult Pipeline::generate_impl(const std::string& prompt, const float* image
             break;
         for (const auto& [past, present] : caches)
             if (past != present)
-                check_cuda(cudaMemcpyAsync(past, present, bytes, cudaMemcpyDeviceToDevice, stream));
+                check_queued(cudaMemcpyAsync(past, present, bytes, cudaMemcpyDeviceToDevice, stream));
     }
     result.text = text_->decode(result.token_ids);
     return result;
