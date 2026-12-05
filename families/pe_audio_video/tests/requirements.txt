@@ -1,0 +1,7 @@
+transformers==5.19.0
+timm==1.0.31
+torch>=2.12
+torchvision>=0.27
+Pillow>=13
+soundfile>=0.13
+pytest>=8
