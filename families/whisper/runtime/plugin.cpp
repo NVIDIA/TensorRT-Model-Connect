@@ -36,6 +36,10 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto tp_size = config.at("tensor_parallel_size").get<std::int32_t>();
     if (tp_size <= 0)
         throw std::runtime_error("Whisper tensor_parallel_size must be positive");
+    const auto mel_n_fft = config.at("mel_n_fft").get<std::int32_t>();
+    auto mel = load_mel_filterbank(context.reader, mel_n_fft);
+    if (mel.data.empty())
+        throw std::runtime_error("Whisper bundle has an invalid mel_filterbank section");
     const auto group = whisper::initialize_tensor_parallel_group(tp_size);
     const std::string decoder_section =
         tp_size == 1 ? "engine.plan" : "engine.rank" + std::to_string(group.rank) + ".plan";
@@ -78,17 +82,14 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         decoder.module->stream(), decoder.module->tensor_dtype("cache_k_0"));
     if (!state->ok())
         throw std::runtime_error("Whisper failed to create its KV cache");
-    auto mel = load_mel_filterbank(context.reader);
-    if (mel.data.empty())
-        throw std::runtime_error("Whisper bundle has an invalid mel_filterbank section");
     auto tokenizer = create_tokenizer_from_bundle(context.reader);
     if (!tokenizer)
         throw std::runtime_error("Whisper bundle does not contain its required tokenizer");
 
     return new WhisperPipeline(
         std::move(encoder.module), std::move(decoder.module), std::move(state), std::move(model),
-        hidden_size, config.at("decoder_layers").get<std::int32_t>(), std::move(mel),
-        config.at("mel_n_fft").get<std::int32_t>(), config.at("mel_hop_length").get<std::int32_t>(),
+        hidden_size, config.at("decoder_layers").get<std::int32_t>(), std::move(mel), mel_n_fft,
+        config.at("mel_hop_length").get<std::int32_t>(),
         config.at("mel_chunk_length").get<std::int32_t>(),
         config.at("mel_sampling_rate").get<std::int32_t>(),
         config.at("mel_win_length").get<std::int32_t>(), config.at("mel_preemph").get<float>(),
