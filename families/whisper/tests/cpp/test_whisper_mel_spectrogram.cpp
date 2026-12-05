@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -147,9 +148,22 @@ void test_nonfinite_power_with_zero_filters(int mels) {
     }
 }
 
+void test_filterbank_fft_geometry_mismatch_rejected() {
+    std::vector<float> filters(200 * 80, 0.0F);
+    bool rejected = false;
+    try {
+        (void)trtmc::whisper::extract_mel_spectrogram(nullptr, 0, filters.data(), 200, 80, 400, 160,
+                                                      30, 16000);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "filterbank rows that do not match n_fft are rejected");
+}
+
 } // namespace
 
 int main() {
+    test_filterbank_fft_geometry_mismatch_rejected();
     for (const int mels : {80, 128}) {
         test_center_padding(mels);
         test_discarded_frame_does_not_set_log_floor(mels);

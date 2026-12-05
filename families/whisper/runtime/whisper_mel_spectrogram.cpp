@@ -10,6 +10,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -278,11 +279,16 @@ std::vector<float> rfft_power(const std::vector<float>& input) {
 
 } // namespace detail
 
+void validate_mel_filterbank_geometry(int32_t n_freq_bins, int32_t n_fft) {
+    if (n_fft <= 0 || n_freq_bins != n_fft / 2 + 1)
+        throw std::invalid_argument("Whisper mel filterbank frequency bins do not match n_fft");
+}
+
 MelResult extract_mel_spectrogram(const float* samples, int32_t n_samples, const float* mel_filters,
                                   int32_t n_freq_bins, int32_t n_mel_bins, int32_t n_fft,
                                   int32_t hop_length, int32_t chunk_length_s, int32_t sample_rate) {
-    const int32_t expected_freq_bins = n_fft / 2 + 1;
-    const int32_t freq_bins = n_freq_bins == expected_freq_bins ? n_freq_bins : expected_freq_bins;
+    validate_mel_filterbank_geometry(n_freq_bins, n_fft);
+    const int32_t freq_bins = n_freq_bins;
     const int32_t chunk_samples = chunk_length_s * sample_rate;
     const int32_t valid_audio = std::min(std::max(n_samples, 0), chunk_samples);
     const int32_t pad_size = n_fft / 2;

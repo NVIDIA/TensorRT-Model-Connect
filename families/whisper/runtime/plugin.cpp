@@ -78,7 +78,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         decoder.module->stream(), decoder.module->tensor_dtype("cache_k_0"));
     if (!state->ok())
         throw std::runtime_error("Whisper failed to create its KV cache");
-    auto mel = load_mel_filterbank(context.reader);
+    const auto mel_n_fft = config.at("mel_n_fft").get<std::int32_t>();
+    auto mel = load_mel_filterbank(context.reader, mel_n_fft);
     if (mel.data.empty())
         throw std::runtime_error("Whisper bundle has an invalid mel_filterbank section");
     auto tokenizer = create_tokenizer_from_bundle(context.reader);
@@ -87,8 +88,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
 
     return new WhisperPipeline(
         std::move(encoder.module), std::move(decoder.module), std::move(state), std::move(model),
-        hidden_size, config.at("decoder_layers").get<std::int32_t>(), std::move(mel),
-        config.at("mel_n_fft").get<std::int32_t>(), config.at("mel_hop_length").get<std::int32_t>(),
+        hidden_size, config.at("decoder_layers").get<std::int32_t>(), std::move(mel), mel_n_fft,
+        config.at("mel_hop_length").get<std::int32_t>(),
         config.at("mel_chunk_length").get<std::int32_t>(),
         config.at("mel_sampling_rate").get<std::int32_t>(),
         config.at("mel_win_length").get<std::int32_t>(), config.at("mel_preemph").get<float>(),
