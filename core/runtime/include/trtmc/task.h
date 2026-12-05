@@ -168,6 +168,21 @@ struct DocumentEncodingResult {
     std::int32_t dim{0};
 };
 
+struct AudioFeatureRequest {
+    // Interleaved PCM, counted in scalar samples. The caller retains storage.
+    Span<const float> samples;
+    std::int32_t sample_rate{0};
+    std::int32_t channels{1};
+};
+
+struct AudioFeatureResult {
+    std::vector<float> features; // frame-major, frames x dim
+    std::int64_t frames{0};
+    std::int32_t dim{0};
+    std::int32_t sample_rate{0};
+    std::int32_t hop_length{0}; // distance between feature frames in PCM samples
+};
+
 struct SegmentResult {
     std::vector<std::int32_t> mask;
     std::int32_t height{0};
@@ -776,6 +791,15 @@ class IDocumentEncoding : public virtual ITask {
     static constexpr const char* kTask = "document_encoding";
     const char* task() const noexcept override { return kTask; }
     virtual DocumentEncodingResult encode(const DocumentEncodingRequest& request) = 0;
+};
+
+class IAudioFeatureExtractor : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_features";
+    const char* task() const noexcept override { return kTask; }
+    // Zero leaves input admission to the extractor.
+    virtual std::size_t max_input_samples() const noexcept { return 0; }
+    virtual AudioFeatureResult extract(const AudioFeatureRequest& request) = 0;
 };
 
 class IReranking : public virtual ITask {

@@ -25,6 +25,7 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
         IWorldModelGeneration::kTask,
         IAudioGeneration::kTask,
         IAudioCodec::kTask,
+        IAudioFeatureExtractor::kTask,
         ITranscription::kTask,
         IBatchTranscription::kTask,
         IStreamingTranscription::kTask,

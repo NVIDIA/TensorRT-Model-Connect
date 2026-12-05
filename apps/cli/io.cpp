@@ -102,7 +102,8 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
         throw std::runtime_error("write_wav: failed to write output stream");
 }
 
-LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes) {
+LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes,
+                                 std::size_t max_samples) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("read_wav: cannot open " + path);
@@ -157,6 +158,8 @@ LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff
             if (size > 16)
                 input.seekg(size - 16, std::ios::cur);
         } else if (std::string(id, 4) == "data") {
+            if (max_samples && (static_cast<std::size_t>(size) + 3U) / 4U > max_samples)
+                throw std::invalid_argument("read_wav: input exceeds the task sample limit");
             data.resize(static_cast<std::size_t>(size));
             read(data.data(), size);
         } else {
@@ -176,6 +179,8 @@ LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff
     const std::size_t bytes_per_sample = bits_per_sample / 8;
     if (bytes_per_sample == 0 || data.size() % (bytes_per_sample * num_channels) != 0)
         throw std::runtime_error("read_wav: incomplete sample frame");
+    if (max_samples && data.size() / bytes_per_sample > max_samples)
+        throw std::invalid_argument("read_wav: input exceeds the task sample limit");
     if (audio_format == 3 && bits_per_sample == 32) {
         result.samples.resize(data.size() / sizeof(float));
         if (!data.empty())
