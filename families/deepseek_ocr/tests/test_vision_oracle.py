@@ -38,7 +38,7 @@ def _bundle(path, sections: dict[str, bytes]) -> None:
         {
             "format": 1,
             "family": "deepseek_ocr",
-            "task": "vision_language_generation",
+            "task": "images_text_to_text",
             "backend": "trt",
             "sections": table,
         },

@@ -2145,8 +2145,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "vision_language_generation":
-        raise ValueError("deepseek_ocr supports only task=vision_language_generation")
+    if request.task != "images_text_to_text":
+        raise ValueError("deepseek_ocr supports only task=images_text_to_text")
     if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
             f"DeepSeek-OCR does not support quantization={request.quantization!r}; "
