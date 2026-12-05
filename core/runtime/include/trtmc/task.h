@@ -582,13 +582,31 @@ class ISpeechToolSession {
                                       const std::string& output) = 0;
 };
 
+// Optional model-specific budget for the default-limit C++ helper.
+class ITextGenerationDefaults {
+  public:
+    virtual ~ITextGenerationDefaults() = default;
+    virtual std::int32_t default_max_new_tokens() const = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
     const char* task() const noexcept override { return kTask; }
     virtual std::int32_t default_max_new_tokens() const = 0;
+    TextResult generate_with_default_limit(const std::string& prompt) {
+        TextGenerationConfig config;
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            config.max_new_tokens = defaults->default_max_new_tokens();
+        return generate(prompt, config);
+    }
     virtual TextResult generate(const std::string& prompt,
-                                const TextGenerationConfig& config = {}) = 0;
+                                const TextGenerationConfig& config = omitted_config()) = 0;
+
+  protected:
+    // The shared object supplies a single value for an omitted config. Its
+    // contents retain the legacy defaults for Tasks without an override.
+    static const TextGenerationConfig& omitted_config() noexcept;
 };
 
 struct StructuredDecisionRequest {
