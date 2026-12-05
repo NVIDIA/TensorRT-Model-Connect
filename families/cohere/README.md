@@ -49,9 +49,13 @@ The Task supports greedy decoding and top-k, top-p and min-p sampling.
 
 The pinned E2E cases compare greedy token IDs and decoded text with the FP16
 Transformers model on identical inputs. Run them with the Cohere runtime plugin
-built and the pinned checkpoint in the local Hugging Face cache:
+built and the pinned checkpoint in the local Hugging Face cache.
+`TRTMC_BINARY` names the `trtmc` executable, and `TRTMC_RUNTIME_ROOT` contains
+`libtrtmc_backend_trt.so` and `libtrtmc_model_cohere.so`:
 
 ```bash
+export TRTMC_BINARY="$PWD/build/trtmc"
+export TRTMC_RUNTIME_ROOT="$PWD/build"
 pytest families/cohere/tests/test_e2e.py --e2e-model cohere
 ```
 

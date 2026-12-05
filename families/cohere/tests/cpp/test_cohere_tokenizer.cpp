@@ -68,10 +68,12 @@ json example() {
 }
 
 template <typename Action>
-void rejects(Action action) {
+void rejects(Action action, const std::string& reason = "") {
     try {
         action();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument& error) {
+        check(std::string(error.what()).find(reason) != std::string::npos,
+              "an invalid tokenizer input failed for another reason");
         return;
     }
     throw std::runtime_error("expected an invalid tokenizer input to fail");
@@ -95,7 +97,9 @@ void contracts() {
     auto missing_byte = fixture;
     missing_byte["model"]["vocab"].erase("b");
     missing_byte["model"]["vocab"]["aaaa"] = 98;
-    rejects([&] { Tokenizer invalid(missing_byte.dump()); });
+    // Keep the IDs contiguous so the missing byte symbol is the only defect.
+    missing_byte["added_tokens"][0]["id"] = 257;
+    rejects([&] { Tokenizer invalid(missing_byte.dump()); }, "lacks a byte-level symbol");
     fixture["model"]["merges"][0] = json::array({"a", "b"});
     rejects([&] { Tokenizer invalid(fixture.dump()); });
 }

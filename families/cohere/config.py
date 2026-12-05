@@ -75,7 +75,8 @@ def load_config(model_dir: Path) -> CohereConfig:
             raise ValueError(f"Cohere does not support {field}")
     # Transformers 5 serializes the default rotary settings as rope_parameters.
     rope = raw.get("rope_parameters")
-    theta = raw.get("rope_theta", 10000.0)
+    # Transformers falls back to CohereConfig.default_theta.
+    theta = raw.get("rope_theta", 500000.0)
     if rope is not None:
         if (
             not isinstance(rope, dict)
