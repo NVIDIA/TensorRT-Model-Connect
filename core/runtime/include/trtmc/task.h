@@ -258,6 +258,33 @@ struct ClassificationResult {
     float top_score{0.0F};
 };
 
+struct KeypointDetectionRequest {
+    // Interleaved RGB floats in [0,1], retained by the caller during detection.
+    Span<const float> pixels;
+    std::int32_t height{0};
+    std::int32_t width{0};
+    // Optional regions as [left, top, width, height] in source-image pixels.
+    std::vector<std::array<float, 4>> regions;
+};
+
+struct Keypoint2D {
+    float x{0};
+    float y{0};
+    float score{0};
+    std::int32_t label{0};
+};
+
+struct KeypointInstance {
+    std::vector<Keypoint2D> keypoints;
+    std::array<float, 4> box{}; // [left, top, right, bottom] in source pixels
+};
+
+struct KeypointDetectionResult {
+    std::vector<KeypointInstance> instances;
+    std::int32_t height{0};
+    std::int32_t width{0};
+};
+
 struct DetectionBox {
     // Corner form in input-image pixels, not the letterboxed network input: a
     // family undoes its own padding and scaling before returning.
@@ -851,6 +878,13 @@ class IVideoClassification : public virtual ITask {
     static constexpr const char* kTask = "video_classification";
     const char* task() const noexcept override { return kTask; }
     virtual ClassificationResult classify(const VideoClassificationRequest& request) = 0;
+};
+
+class IKeypointDetection : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "keypoint_detection";
+    const char* task() const noexcept override { return kTask; }
+    virtual KeypointDetectionResult detect_keypoints(const KeypointDetectionRequest& request) = 0;
 };
 
 class IObjectDetection : public virtual ITask {
