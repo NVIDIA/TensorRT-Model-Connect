@@ -96,6 +96,14 @@ def test_reads_geometry_and_transformers_defaults(tmp_path):
     np.testing.assert_allclose(sin[1], np.sin(angle), rtol=1e-6)
 
 
+def test_rope_theta_defaults_to_the_transformers_value(tmp_path):
+    from transformers import CohereConfig
+
+    write_config(tmp_path, rope_theta=...)
+    reference = CohereConfig.from_dict(json.loads((tmp_path / "config.json").read_text()))
+    assert load_config(tmp_path).rope_theta == reference.rope_parameters["rope_theta"] == 500000.0
+
+
 def tiny_tensors():
     weights = {
         "model.embed_tokens.weight": np.ones((300, 16), dtype=np.float16),
