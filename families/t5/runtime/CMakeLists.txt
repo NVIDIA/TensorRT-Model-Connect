@@ -37,6 +37,64 @@ install(TARGETS trtmc_model_t5
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_t5_unigram_scores
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_scores.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_unigram_scores PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_unigram_scores PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_unigram_scores PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_unigram_scores COMMAND test_t5_unigram_scores)
+
+  add_executable(test_t5_unigram_pretokenizer
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_pretokenizer.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_unigram_pretokenizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_unigram_pretokenizer PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_unigram_pretokenizer PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_unigram_pretokenizer COMMAND test_t5_unigram_pretokenizer)
+
+  add_executable(test_t5_unigram_unknown
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_unknown.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_unigram_unknown PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_unigram_unknown PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_unigram_unknown PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_unigram_unknown COMMAND test_t5_unigram_unknown)
+
+  add_executable(test_t5_precompiled_normalizer
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_precompiled_normalizer.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_precompiled_normalizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_precompiled_normalizer PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_precompiled_normalizer PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_precompiled_normalizer COMMAND test_t5_precompiled_normalizer
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/data/precompiled-unigram.json
+  )
+
+  add_executable(test_t5_added_tokens
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_added_tokens.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_added_tokens PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_added_tokens PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_added_tokens PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_added_tokens COMMAND test_t5_added_tokens
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/data/precompiled-unigram.json
+  )
+
+  add_executable(test_t5_unigram_decode
+    ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_unigram_decode.cpp
+    unigram_tokenizer.cpp
+  )
+  target_include_directories(test_t5_unigram_decode PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_t5_unigram_decode PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_options(test_t5_unigram_decode PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME t5_unigram_decode COMMAND test_t5_unigram_decode)
+
   add_executable(test_t5_runtime_config
     ${PROJECT_SOURCE_DIR}/families/t5/tests/cpp/test_t5_runtime_config.cpp
   )
