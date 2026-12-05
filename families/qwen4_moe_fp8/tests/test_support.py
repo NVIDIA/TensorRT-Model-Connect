@@ -7,7 +7,7 @@ import pytest
 
 from families.qwen4_moe_fp8.config import DecoderConfig
 from families.qwen4_moe_fp8.support import describe
-from tensorrt_model_connect.model_support import ModelMetadata
+from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 
 @pytest.fixture
@@ -92,6 +92,12 @@ def test_checkpoint_identity_and_quantization_scope(raw_config):
     wrong_architecture = deepcopy(raw_config)
     wrong_architecture["architectures"] = ["Qwen4ExpForConditionalGeneration"]
     assert describe(ModelMetadata(wrong_architecture, {})) is None
+
+
+def test_default_discovery_selects_fp8_checkpoint(raw_config):
+    family, support = resolve_family(ModelMetadata(raw_config, {}))
+    assert family == "qwen4_moe_fp8"
+    assert support.variants[0].quantization == "fp8"
 
 
 @pytest.mark.parametrize(
