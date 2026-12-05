@@ -9,8 +9,9 @@
 #include "families/cosmos3/runtime/runtime_config.h"
 #include "families/cosmos3/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/video.h"
 #include "trtmc/runtime/trt_backend.h"
-#include "trtmc/task.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +22,7 @@
 
 namespace trtmc::cosmos3 {
 
-class Cosmos3Pipeline final : public IImageGeneration {
+class Cosmos3Pipeline final : public internal::IModel, public internal::ITextToVideo {
   public:
     Cosmos3Pipeline(BundleReader reader, IBackend& backend, std::unique_ptr<ITokenizer> tokenizer,
                     RuntimeConfig runtime, void* distributed_communicator = nullptr,
@@ -29,8 +30,10 @@ class Cosmos3Pipeline final : public IImageGeneration {
                     int32_t distributed_world_size = 1);
     ~Cosmos3Pipeline() override;
 
-    ImageResult generate_image(const std::string& prompt,
-                               const ImageGenerationConfig& config = {}) override;
+    const char* task() const noexcept override { return internal::ITextToVideo::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    internal::VideoResult run(const internal::TextToVideoRequest& request,
+                              internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule>
@@ -53,6 +56,7 @@ class Cosmos3Pipeline final : public IImageGeneration {
     std::shared_ptr<void> distributed_owner_;
     std::unique_ptr<ITokenizer> tokenizer_;
     RuntimeConfig runtime_;
+    std::vector<internal::ConfigField> fields_;
     int32_t distributed_rank_{0};
     int32_t distributed_world_size_{1};
     cudaStream_t stream_{nullptr};

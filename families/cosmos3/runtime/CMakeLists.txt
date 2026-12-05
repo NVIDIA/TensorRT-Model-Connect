@@ -47,7 +47,7 @@ install(TARGETS trtmc_model_cosmos3
 )
 
 if(TRTMC_BUILD_TESTS)
-  foreach(test_name IN ITEMS conditioning runtime_config vae_cache)
+  foreach(test_name IN ITEMS conditioning runtime_config vae_cache task_contract)
     add_executable(test_cosmos3_${test_name}
       ${PROJECT_SOURCE_DIR}/families/cosmos3/tests/cpp/test_cosmos3_${test_name}.cpp
     )
@@ -62,4 +62,20 @@ if(TRTMC_BUILD_TESTS)
     target_compile_options(test_cosmos3_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME cosmos3_${test_name} COMMAND test_cosmos3_${test_name})
   endforeach()
+
+  foreach(_language IN ITEMS c cpp)
+    add_executable(test_cosmos3_sdk_${_language}
+      ${PROJECT_SOURCE_DIR}/families/cosmos3/tests/sdk_consumer.${_language}
+    )
+    target_link_libraries(test_cosmos3_sdk_${_language} PRIVATE trtmc_c)
+    target_compile_options(test_cosmos3_sdk_${_language} PRIVATE
+      -Wall -Wextra -Wpedantic -Werror
+    )
+    set_target_properties(test_cosmos3_sdk_${_language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+  endforeach()
+  add_dependencies(test_cosmos3_task_contract
+    test_cosmos3_sdk_c test_cosmos3_sdk_cpp
+  )
 endif()

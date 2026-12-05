@@ -22,7 +22,7 @@ from tensorrt_model_connect import BuildRequest, build
 
 
 FAMILY = "cosmos3"
-TASK = "image_generation"
+TASK = "text_to_video"
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -166,7 +166,7 @@ def _native(
     output = tmp_path / "native-frames"
     command = [
         str(binary),
-        "generate-video",
+        "text-to-video",
         str(bundle),
         "--runtime-root",
         str(runtime_root),
@@ -264,6 +264,35 @@ def _assert_video(output: Path, thresholds: dict) -> None:
     assert standard_deviation >= float(thresholds["min_pixel_std"])
 
 
+def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict, thresholds: dict) -> None:
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = ":".join(
+        value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
+    )
+    outputs = []
+    for language in ("c", "cpp"):
+        consumer = native_build / f"test_cosmos3_sdk_{language}"
+        assert consumer.is_file(), f"build the family-owned SDK consumer: {consumer.name}"
+        completed = subprocess.run(
+            [str(consumer), str(bundle), str(runtime_root), str(case["test_prompt"])],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 7200)),
+        )
+        payloads = [line for line in completed.stdout.splitlines() if line.startswith("{")]
+        assert len(payloads) == 1
+        actual = json.loads(payloads[0])
+        assert actual["task"] == "text_to_video"
+        assert actual["frame_count"] == int(thresholds["exact_num_frames"])
+        assert actual["height"] == int(thresholds["exact_video_height"])
+        assert actual["width"] == int(thresholds["exact_video_width"])
+        outputs.append(actual)
+    assert outputs[0] == outputs[1]
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
@@ -278,5 +307,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         output = _native(binary, runtime_root, bundle, manifest, case, tmp_path)
     record_native_preview(output)
     record_evidence("native", {"original_location": f"Original frames: {output}"})
+    thresholds = record_evidence("thresholds", _thresholds(case_name))
     with evidence_stage("compare"):
-        _assert_video(output, record_evidence("thresholds", _thresholds(case_name)))
+        _assert_video(output, thresholds)
+    if int(manifest["context_parallel_size"]) == 1:
+        with evidence_stage("sdk"):
+            _assert_sdk_consumers(runtime_root, bundle, case, thresholds)
