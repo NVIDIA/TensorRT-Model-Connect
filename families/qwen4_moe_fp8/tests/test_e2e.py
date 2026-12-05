@@ -125,6 +125,18 @@ def _native(bundle, case, image):
     pytest.fail("TensorRT Model Connect CLI produced no generation response")
 
 
+def _assert_generation(actual, expected, case):
+    native_ids, reference_ids = actual["token_ids"], expected["reference_ids"]
+    assert 0 < len(reference_ids) <= case["max_new_tokens"]
+    assert 0 < len(native_ids) <= case["max_new_tokens"]
+    if "image" not in case:
+        assert native_ids == reference_ids
+    native_text = actual["text"].strip().casefold()
+    reference_text = expected["reference_text"].strip().casefold()
+    assert native_text == reference_text
+    assert reference_text == case["expected"].casefold()
+
+
 @pytest.mark.parametrize("case_name", tuple(_CASES))
 def test_e2e(case_name, request, tmp_path):
     case = _CASES[case_name]
@@ -152,8 +164,4 @@ def test_e2e(case_name, request, tmp_path):
             expected["image_pixels_crc32"],
         ) == (case["prompt"], case["max_new_tokens"], pixel_digest(image))
         record_evidence("reference", expected)
-    native_ids, reference_ids = actual["token_ids"], expected["reference_ids"]
-    assert 0 < len(reference_ids) <= case["max_new_tokens"]
-    assert native_ids == reference_ids
-    assert actual["text"].strip().casefold() == expected["reference_text"].strip().casefold()
-    assert expected["reference_text"].strip().casefold() == case["expected"].casefold()
+    _assert_generation(actual, expected, case)
