@@ -177,3 +177,10 @@ frames required by the family; each family owns its frame count and preprocessin
 `attention_mask` and `token_type_ids` integer arrays. The family owns token
 vocabulary, length and mask validation. The output contains token-major
 `token_features`, `pooled_features`, `tokens`, and feature width `dim`.
+
+### Multi-vector retrieval
+
+`trtmc retrieve-embeddings BUNDLE --query TEXT` embeds a retrieval query.
+Use `--image FILE` instead to embed a document image. Supply exactly one input.
+The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
+each row represents one vector. Input limits and formatting belong to the family.

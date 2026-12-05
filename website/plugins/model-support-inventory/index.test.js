@@ -342,3 +342,14 @@ test('maps document encoding to its structured-input CLI', () => {
   const [profile] = collectModelSupportInventory(root).modelProfiles;
   assert.deepEqual(profile.cliCommands, ['encode-document']);
 });
+
+
+test('maps multi-vector retrieval to its query and image command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'multi_vector_retrieval';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['retrieve-embeddings']);
+});
