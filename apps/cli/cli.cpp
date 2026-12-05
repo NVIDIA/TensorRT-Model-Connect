@@ -1388,8 +1388,11 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
-        const TranscriptionConfig config = transcription_config(command, audio.sample_rate);
-        const auto result = require_interface<ITranscription>(task).transcribe(
+        auto& transcription = require_interface<ITranscription>(task);
+        TranscriptionConfig config = transcription_config(command, audio.sample_rate);
+        if (!has_option(command, "--max-output-tokens"))
+            config.max_output_tokens = transcription.default_max_output_tokens();
+        const auto result = transcription.transcribe(
             audio.samples.data(), checked_count(audio.samples.size(), "audio"), config);
         write_json(output, text_json(result));
         return EXIT_SUCCESS;
