@@ -39,7 +39,7 @@ class MiniCPM5MoeISampler {
     /// vocab_size: number of logit values.
     /// params: sampling parameters for this step.
     virtual MiniCPM5MoeSampleResult sample(const float* logits, int32_t vocab_size,
-                                       const MiniCPM5MoeSamplingParams& params) = 0;
+                                           const MiniCPM5MoeSamplingParams& params) = 0;
     /// Reset sampler state (e.g., RNG state between sequences).
     virtual void reset() {}
 };
@@ -49,9 +49,10 @@ class MiniCPM5MoeISampler {
 struct TextGenerationConfig; // defined in trtmc/task.h
 
 MiniCPM5MoeSamplingParams minicpm5_moe_sampling_params_from_config(const TextGenerationConfig& cfg,
-                                                           int32_t default_eos = -1);
+                                                                   int32_t default_eos = -1);
 
 /// Create the exact host sampler selected by the request.
-std::unique_ptr<MiniCPM5MoeISampler> create_minicpm5_moe_sampler(const MiniCPM5MoeSamplingParams& params);
+std::unique_ptr<MiniCPM5MoeISampler>
+create_minicpm5_moe_sampler(const MiniCPM5MoeSamplingParams& params);
 
 } // namespace trtmc

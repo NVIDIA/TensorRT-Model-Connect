@@ -40,7 +40,7 @@ class MiniCPM5MoeKvCache : public MiniCPM5MoeInferenceState {
     // cache_dtype controls the element type for K/V cache buffers (default FP32).
     // names provides explicit tensor names for engine I/O binding.
     MiniCPM5MoeKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim, cudaStream_t stream,
-                   DType cache_dtype = DType::kFloat32, MiniCPM5MoeKvCacheNames names = {});
+                       DType cache_dtype = DType::kFloat32, MiniCPM5MoeKvCacheNames names = {});
 
     // --- MiniCPM5MoeInferenceState overrides ---
     void reset() override;

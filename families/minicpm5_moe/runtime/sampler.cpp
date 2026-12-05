@@ -24,7 +24,7 @@ namespace trtmc {
 
 // Host argmax uses the first maximum, matching deterministic greedy decoding.
 static MiniCPM5MoeSampleResult argmax_over_logits(const float* logits, int32_t vocab_size,
-                                              int32_t eos_token_id) {
+                                                  int32_t eos_token_id) {
     MiniCPM5MoeSampleResult result;
     const float* best = logits;
     for (int32_t i = 1; i < vocab_size; ++i) {
@@ -169,7 +169,7 @@ static FilteredDistribution build_filtered_distribution(const float* logits, int
 class GreedySampler final : public MiniCPM5MoeISampler {
   public:
     MiniCPM5MoeSampleResult sample(const float* logits, int32_t vocab_size,
-                               const MiniCPM5MoeSamplingParams& params) override {
+                                   const MiniCPM5MoeSamplingParams& params) override {
         if (vocab_size <= 0 || logits == nullptr) {
             MiniCPM5MoeSampleResult result;
             result.token_id = 0;
@@ -193,7 +193,7 @@ class TopKSampler final : public MiniCPM5MoeISampler {
           initial_seed_(initial_seed == 0 ? 1 : initial_seed) {}
 
     MiniCPM5MoeSampleResult sample(const float* logits, int32_t vocab_size,
-                               const MiniCPM5MoeSamplingParams& params) override {
+                                   const MiniCPM5MoeSamplingParams& params) override {
         MiniCPM5MoeSampleResult result;
 
         if (vocab_size <= 0 || logits == nullptr) {
@@ -241,7 +241,7 @@ class TopKSampler final : public MiniCPM5MoeISampler {
 // ─────────────────────────────────────────────────────────────
 
 MiniCPM5MoeSamplingParams minicpm5_moe_sampling_params_from_config(const TextGenerationConfig& cfg,
-                                                           int32_t default_eos) {
+                                                                   int32_t default_eos) {
     MiniCPM5MoeSamplingParams p;
     p.temperature = cfg.temperature;
     p.top_k = cfg.top_k;
@@ -252,7 +252,8 @@ MiniCPM5MoeSamplingParams minicpm5_moe_sampling_params_from_config(const TextGen
     return p;
 }
 
-std::unique_ptr<MiniCPM5MoeISampler> create_minicpm5_moe_sampler(const MiniCPM5MoeSamplingParams& params) {
+std::unique_ptr<MiniCPM5MoeISampler>
+create_minicpm5_moe_sampler(const MiniCPM5MoeSamplingParams& params) {
     // Greedy when sampling is fully disabled and no explicit random seed is set.
     const float top_p = sanitized_top_p(params.top_p);
     const float min_p = sanitized_min_p(params.min_p);

@@ -89,8 +89,8 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     std::string effective = prompt;
     bool templated = false;
     if (cfg.use_chat_template && !config.chat_template_format.empty()) {
-        effective =
-            minicpm5_moe_apply_chat_template(config.chat_template_format, prompt, cfg.enable_thinking);
+        effective = minicpm5_moe_apply_chat_template(config.chat_template_format, prompt,
+                                                     cfg.enable_thinking);
         templated = true;
     }
     auto ids = tokenizer.encode(effective);
@@ -102,7 +102,7 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
 }
 
 TextResult MiniCPM5MoeTextGenerationPipeline::generate(const std::string& prompt,
-                                                   const TextGenerationConfig& cfg) {
+                                                       const TextGenerationConfig& cfg) {
 
     auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
@@ -126,7 +126,7 @@ TextResult MiniCPM5MoeTextGenerationPipeline::generate(const std::string& prompt
 
 MiniCPM5MoeTextGenerationPipeline::GenerationResult
 MiniCPM5MoeTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_ids,
-                                            const TextGenerationConfig& cfg) {
+                                                const TextGenerationConfig& cfg) {
     int32_t max_new = cfg.max_new_tokens; // honour exact value (0 = no generation)
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
     auto sp = minicpm5_moe_sampling_params_from_config(cfg, eos);
@@ -141,12 +141,14 @@ void require_prefill_kv_pointers(ITrtModule& prefill, const MiniCPM5MoeTextGenCo
     pv.resize(static_cast<std::size_t>(cfg.num_layers));
     for (int32_t layer = 0; layer < cfg.num_layers; ++layer) {
         const auto index = static_cast<std::size_t>(layer);
-        pk[index] = prefill.device_ptr(minicpm5_moe_expand_layer_name(cfg.present_k_pattern, layer));
-        pv[index] = prefill.device_ptr(minicpm5_moe_expand_layer_name(cfg.present_v_pattern, layer));
+        pk[index] =
+            prefill.device_ptr(minicpm5_moe_expand_layer_name(cfg.present_k_pattern, layer));
+        pv[index] =
+            prefill.device_ptr(minicpm5_moe_expand_layer_name(cfg.present_v_pattern, layer));
         if (pk[index] == nullptr || pv[index] == nullptr) {
-            throw std::runtime_error(
-                "MiniCPM5MoeTextGenerationPipeline: prefill module is missing K/V output for layer " +
-                std::to_string(layer));
+            throw std::runtime_error("MiniCPM5MoeTextGenerationPipeline: prefill module is missing "
+                                     "K/V output for layer " +
+                                     std::to_string(layer));
         }
     }
 }
@@ -159,10 +161,12 @@ void require_batched_prefill_contract(ITrtModule& prefill, const MiniCPM5MoeText
         throw std::runtime_error(
             "MiniCPM5MoeTextGenerationPipeline: prefill requires a non-empty prompt");
     if (cfg.prefill_max_length <= 0 || cfg.num_layers <= 0 || cfg.vocab_size <= 0)
-        throw std::runtime_error("MiniCPM5MoeTextGenerationPipeline: invalid prefill configuration");
+        throw std::runtime_error(
+            "MiniCPM5MoeTextGenerationPipeline: invalid prefill configuration");
     auto* kv = dynamic_cast<MiniCPM5MoeKvCache*>(state);
     if (kv == nullptr)
-        throw std::runtime_error("MiniCPM5MoeTextGenerationPipeline: prefill requires MiniCPM5MoeKvCache");
+        throw std::runtime_error(
+            "MiniCPM5MoeTextGenerationPipeline: prefill requires MiniCPM5MoeKvCache");
     if (sq > kv->max_length())
         throw std::runtime_error("MiniCPM5MoeTextGenerationPipeline: prompt exceeds the KV cache");
 }
@@ -170,7 +174,7 @@ void require_batched_prefill_contract(ITrtModule& prefill, const MiniCPM5MoeText
 } // namespace
 
 void MiniCPM5MoeTextGenerationPipeline::run_prefill_batched(const std::vector<int32_t>& input_ids,
-                                                        std::vector<float>& logits) {
+                                                            std::vector<float>& logits) {
     const auto total = static_cast<int32_t>(input_ids.size());
     require_batched_prefill_contract(*prefill_, config_, total, state_.get());
     auto* kv = static_cast<MiniCPM5MoeKvCache*>(state_.get());
@@ -238,7 +242,7 @@ void MiniCPM5MoeTextGenerationPipeline::prime_decoder_after_batched_prefill(
 }
 
 void MiniCPM5MoeTextGenerationPipeline::run_prefill(const std::vector<int32_t>& input_ids,
-                                                std::vector<float>& logits) {
+                                                    std::vector<float>& logits) {
     if (prefill_) {
         run_prefill_batched(input_ids, logits);
         prime_decoder_after_batched_prefill(input_ids);
@@ -268,17 +272,19 @@ void MiniCPM5MoeTextGenerationPipeline::reset_generation_context() {
     last_setup_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-MiniCPM5MoeTextGenerationPipeline::TimedGenResult MiniCPM5MoeTextGenerationPipeline::generate_from_ids(
-    const std::vector<int32_t>& input_ids, int32_t max_new_tokens,
-    const MiniCPM5MoeSamplingParams& params, const TextGenerationConfig& cfg) {
+MiniCPM5MoeTextGenerationPipeline::TimedGenResult
+MiniCPM5MoeTextGenerationPipeline::generate_from_ids(const std::vector<int32_t>& input_ids,
+                                                     int32_t max_new_tokens,
+                                                     const MiniCPM5MoeSamplingParams& params,
+                                                     const TextGenerationConfig& cfg) {
     using Clock = std::chrono::steady_clock;
     if (max_new_tokens == 0 || input_ids.empty())
         return TimedGenResult{input_ids, 0.0, 0.0};
 
     const std::string mode = resolve_generation_mode(cfg);
     if (mode != "ar")
-        throw std::runtime_error("MiniCPM5MoeTextGenerationPipeline: unsupported generation mode '" +
-                                 mode + "'");
+        throw std::runtime_error(
+            "MiniCPM5MoeTextGenerationPipeline: unsupported generation mode '" + mode + "'");
     auto active_sampler = create_minicpm5_moe_sampler(params);
     active_sampler->reset();
 
@@ -301,10 +307,10 @@ MiniCPM5MoeTextGenerationPipeline::TimedGenResult MiniCPM5MoeTextGenerationPipel
 }
 
 bool MiniCPM5MoeTextGenerationPipeline::should_stop_on_answer(const std::vector<int32_t>& output,
-                                                          int32_t prompt_token_count,
-                                                          const TextGenerationConfig& cfg,
-                                                          int32_t steps, int32_t stop_interval,
-                                                          bool is_eos) const {
+                                                              int32_t prompt_token_count,
+                                                              const TextGenerationConfig& cfg,
+                                                              int32_t steps, int32_t stop_interval,
+                                                              bool is_eos) const {
     if (!cfg.stop_on_boxed_answer || !tokenizer_)
         return false;
     if ((steps % stop_interval) != 0 && !is_eos)
@@ -315,9 +321,9 @@ bool MiniCPM5MoeTextGenerationPipeline::should_stop_on_answer(const std::vector<
 }
 
 int32_t MiniCPM5MoeTextGenerationPipeline::run_decode_loop(
-    MiniCPM5MoeISampler* sampler, const MiniCPM5MoeSamplingParams& params, std::vector<int32_t>& output,
-    std::vector<float>& logits, int32_t max_new_tokens, const TextGenerationConfig& cfg,
-    int32_t prompt_token_count) {
+    MiniCPM5MoeISampler* sampler, const MiniCPM5MoeSamplingParams& params,
+    std::vector<int32_t>& output, std::vector<float>& logits, int32_t max_new_tokens,
+    const TextGenerationConfig& cfg, int32_t prompt_token_count) {
     const int32_t vocab_size = static_cast<int32_t>(logits.size());
     const int32_t stop_interval = std::max(cfg.stop_check_interval, 1);
     int32_t steps = 0;
@@ -375,7 +381,7 @@ void MiniCPM5MoeTextGenerationPipeline::run_step(int32_t token_id, std::vector<f
 
 MiniCPM5MoeTextGenerationPipeline::LogitsTrace
 MiniCPM5MoeTextGenerationPipeline::trace_logits(const std::string& prompt,
-                                            const TextGenerationConfig& cfg) {
+                                                const TextGenerationConfig& cfg) {
     const auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
     if (input_ids.empty())
         throw std::invalid_argument("MiniCPM5 MoE logits trace requires a non-empty prompt");

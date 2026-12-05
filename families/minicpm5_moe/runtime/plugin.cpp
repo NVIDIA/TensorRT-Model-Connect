@@ -47,7 +47,8 @@ T require_value(const nlohmann::json& json, const char* name) {
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
-        throw std::runtime_error(std::string("minicpm5_moe runtime.json has invalid '") + name + "'");
+        throw std::runtime_error(std::string("minicpm5_moe runtime.json has invalid '") + name +
+                                 "'");
     }
 }
 
@@ -102,7 +103,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     }
     if (config.decoder_engine_layout != "single" && config.decoder_engine_layout != "split" &&
         config.decoder_engine_layout != "dual_profile") {
-        throw std::runtime_error("minicpm5_moe runtime.json contains invalid decoder_engine_layout");
+        throw std::runtime_error(
+            "minicpm5_moe runtime.json contains invalid decoder_engine_layout");
     }
     if (config.decoder_engine_layout != "dual_profile" && config.tensor_parallel_size != 1)
         throw std::runtime_error(
@@ -149,7 +151,8 @@ std::string chat_template(const BundleReader& bundle) {
     if (!config.contains("chat_template") || config.at("chat_template").is_null())
         return {};
     if (!config.at("chat_template").is_string())
-        throw std::runtime_error("minicpm5_moe tokenizer_config.json chat_template must be a string");
+        throw std::runtime_error(
+            "minicpm5_moe tokenizer_config.json chat_template must be a string");
     return config.at("chat_template").get<std::string>();
 }
 
@@ -164,15 +167,18 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     DecoderModules modules;
     modules.distributed_owner = group.owner;
     if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "minicpm5_moe decoder");
+        modules.decode =
+            load_engine(context.backend, require_section(context.reader, "engine.plan"),
+                        "minicpm5_moe decoder");
         return modules;
     }
     if (config.decoder_engine_layout == "split") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "minicpm5_moe decoder");
-        modules.prefill = load_engine(
-            context.backend, require_section(context.reader, "prefill.plan"), "minicpm5_moe prefill");
+        modules.decode =
+            load_engine(context.backend, require_section(context.reader, "engine.plan"),
+                        "minicpm5_moe decoder");
+        modules.prefill =
+            load_engine(context.backend, require_section(context.reader, "prefill.plan"),
+                        "minicpm5_moe prefill");
         return modules;
     }
 
@@ -220,8 +226,8 @@ ITask* create(const FamilyContext& context) {
                  : config.num_key_value_heads;
     const std::int32_t kv_dim = local_kv_heads * config.head_dim;
     auto state = std::make_unique<MiniCPM5MoeKvCache>(config.num_layers, config.max_cache_length,
-                                                  kv_dim, stream, cache_dtype(config.precision),
-                                                  make_kv_names(config.num_layers));
+                                                      kv_dim, stream, cache_dtype(config.precision),
+                                                      make_kv_names(config.num_layers));
     if (!state->ok())
         throw std::runtime_error("minicpm5_moe failed to create KV cache");
 

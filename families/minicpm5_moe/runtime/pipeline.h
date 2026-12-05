@@ -43,11 +43,11 @@ struct MiniCPM5MoeTextGenConfig {
 class MiniCPM5MoeTextGenerationPipeline final : public ITextGeneration {
   public:
     MiniCPM5MoeTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
-                                  std::unique_ptr<MiniCPM5MoeInferenceState> state,
-                                  MiniCPM5MoeTextGenConfig config,
-                                  std::shared_ptr<ITokenizer> tokenizer,
-                                  std::unique_ptr<ITrtModule> prefill,
-                                  std::shared_ptr<void> distributed_owner = nullptr);
+                                      std::unique_ptr<MiniCPM5MoeInferenceState> state,
+                                      MiniCPM5MoeTextGenConfig config,
+                                      std::shared_ptr<ITokenizer> tokenizer,
+                                      std::unique_ptr<ITrtModule> prefill,
+                                      std::shared_ptr<void> distributed_owner = nullptr);
 
     // Public API: takes raw text, returns typed result.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;

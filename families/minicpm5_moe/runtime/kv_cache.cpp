@@ -16,7 +16,8 @@
 namespace trtmc {
 
 MiniCPM5MoeKvCache::MiniCPM5MoeKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
-                               cudaStream_t stream, DType cache_dtype, MiniCPM5MoeKvCacheNames names)
+                                       cudaStream_t stream, DType cache_dtype,
+                                       MiniCPM5MoeKvCacheNames names)
     : num_layers_(num_layers), max_length_(max_length), kv_dim_(kv_dim), stream_(stream),
       cache_dtype_(cache_dtype), cache_element_size_(dtype_size(cache_dtype)),
       names_(std::move(names)) {
@@ -191,11 +192,13 @@ void MiniCPM5MoeKvCache::bind_cache_inputs(ITrtModule& module) {
 }
 
 void MiniCPM5MoeKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
-                                      const std::vector<const void*>& prefill_v, int32_t seq_len) {
+                                          const std::vector<const void*>& prefill_v,
+                                          int32_t seq_len) {
     if (seq_len <= 0)
         return;
     if (seq_len > max_length_)
-        throw std::runtime_error("MiniCPM5MoeKvCache::write_prefill_kv: seq_len exceeds max_length");
+        throw std::runtime_error(
+            "MiniCPM5MoeKvCache::write_prefill_kv: seq_len exceeds max_length");
     if (static_cast<int32_t>(prefill_k.size()) != num_layers_ ||
         static_cast<int32_t>(prefill_v.size()) != num_layers_) {
         throw std::runtime_error(
@@ -214,11 +217,13 @@ void MiniCPM5MoeKvCache::write_prefill_kv(const std::vector<const void*>& prefil
 }
 
 void MiniCPM5MoeKvCache::append_prefill_kv(const std::vector<const void*>& prefill_k,
-                                       const std::vector<const void*>& prefill_v, int32_t seq_len) {
+                                           const std::vector<const void*>& prefill_v,
+                                           int32_t seq_len) {
     if (seq_len <= 0)
         return;
     if (position_ + seq_len > max_length_)
-        throw std::runtime_error("MiniCPM5MoeKvCache::append_prefill_kv: append exceeds max_length");
+        throw std::runtime_error(
+            "MiniCPM5MoeKvCache::append_prefill_kv: append exceeds max_length");
     if (static_cast<int32_t>(prefill_k.size()) != num_layers_ ||
         static_cast<int32_t>(prefill_v.size()) != num_layers_) {
         throw std::runtime_error(
