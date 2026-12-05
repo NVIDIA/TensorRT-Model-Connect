@@ -37,6 +37,7 @@ module.exports = {
         'getting-started/environment-and-repro',
         'getting-started/installation',
         'getting-started/source-build',
+        'getting-started/existing-tensorrt',
         'getting-started/quick-start',
         'getting-started/troubleshooting',
       ],

@@ -2,7 +2,9 @@
 title: Quick Start
 ---
 
-Install the wheel produced by the release or local package stage:
+For an older or platform-provided SDK, start with [Build with an installed
+TensorRT SDK](existing-tensorrt.md). For a release or locally packaged wheel,
+install it in the matching environment.
 
 ```bash
 python -m pip install /path/to/tensorrt_model_connect-0.1.0-*.whl
