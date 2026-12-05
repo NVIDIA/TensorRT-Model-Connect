@@ -582,6 +582,14 @@ class ISpeechToolSession {
                                       const std::string& output) = 0;
 };
 
+// Optional for families whose default generation budget depends on the prompt.
+class ITextGenerationRequestDefaults {
+  public:
+    virtual ~ITextGenerationRequestDefaults() = default;
+    virtual TextResult generate_with_default_limit(const std::string& prompt,
+                                                   TextGenerationConfig config) = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
@@ -589,6 +597,12 @@ class ITextGeneration : public virtual ITask {
     virtual std::int32_t default_max_new_tokens() const = 0;
     virtual TextResult generate(const std::string& prompt,
                                 const TextGenerationConfig& config = {}) = 0;
+    TextResult generate_with_default_limit(const std::string& prompt,
+                                           TextGenerationConfig config = {}) {
+        if (auto* defaults = dynamic_cast<ITextGenerationRequestDefaults*>(this))
+            return defaults->generate_with_default_limit(prompt, std::move(config));
+        return generate(prompt, config);
+    }
 };
 
 struct StructuredDecisionRequest {
