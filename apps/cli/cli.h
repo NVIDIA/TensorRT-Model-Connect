@@ -51,6 +51,7 @@ enum class CommandKind {
     kGenerateVideo,
     kSolve,
     kForecast,
+    kForecastConditioned,
     kControl,
     kGenerateWorld,
     kEncodeAudio,

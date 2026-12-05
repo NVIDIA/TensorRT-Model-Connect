@@ -284,3 +284,14 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+
+### Forecasting with time and static features
+
+`IConditionalTimeSeriesForecast::forecast(const ConditionalForecastRequest&)`
+returns a `ForecastResult`. Its request borrows past values, an optional observed
+mask, past and future `ForecastFeatureMatrix` values, static int32 category IDs
+and static float features. Each feature matrix contains a row-major float span
+and explicit row and column counts. An empty observed mask means every past
+value is observed. The family validates feature meanings, shapes and category
+ranges. Borrowed spans remain valid until the synchronous call returns.

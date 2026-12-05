@@ -922,6 +922,31 @@ struct ForecastResult {
     std::vector<std::int64_t> shape;
 };
 
+// Borrowed row-major time features, with one row per past or future time step.
+struct ForecastFeatureMatrix {
+    Span<const float> values;
+    std::int32_t rows{0};
+    std::int32_t columns{0};
+};
+
+struct ConditionalForecastRequest {
+    Span<const float> past_values;
+    // Empty means every supplied past value is observed.
+    Span<const float> observed_mask;
+    ForecastFeatureMatrix past_time_features;
+    ForecastFeatureMatrix future_time_features;
+    Span<const std::int32_t> static_categorical_features;
+    Span<const float> static_real_features;
+};
+
+class IConditionalTimeSeriesForecast : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "conditional_time_series_forecast";
+
+    const char* task() const noexcept override { return kTask; }
+    virtual ForecastResult forecast(const ConditionalForecastRequest& request) = 0;
+};
+
 class ITimeSeriesForecast : public virtual ITask {
   public:
     static constexpr const char* kTask = "time_series_forecast";
