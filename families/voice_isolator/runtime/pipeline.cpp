@@ -1,0 +1,59 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "families/voice_isolator/runtime/pipeline.h"
+
+#include "families/voice_isolator/runtime/dsp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace trtmc::voice_isolator {
+Pipeline::Pipeline(std::unique_ptr<ITrtModule> module) : module_(std::move(module)) {
+    if (!module_ || !module_->ok() || module_->input_info().size() != 1 ||
+        module_->output_info().size() != 1 || !module_->has_input("spectrum") ||
+        !module_->has_output("raw") || module_->tensor_dtype("spectrum") != DType::kFloat32 ||
+        module_->tensor_dtype("raw") != DType::kFloat32 ||
+        module_->tensor_shape("spectrum") != std::vector<std::int64_t>{1, 1025, 801, 2} ||
+        module_->tensor_shape("raw") != std::vector<std::int64_t>{1, 1025, 801, 4})
+        throw std::invalid_argument("voice_isolator invalid offline engine geometry or dtype");
+}
+
+AudioResult Pipeline::speak(const float* audio, std::int32_t samples,
+                            const SpeechToSpeechConfig& config, std::int32_t sample_rate) {
+    if (!audio || samples != 384000 || (sample_rate != 0 && sample_rate != 48000) ||
+        config.max_new_tokens != 128 || config.seed != -1 || config.tail_frames != 0)
+        throw std::invalid_argument("voice_isolator requires exactly 384000 mono samples at 48000 "
+                                    "Hz and default generation options");
+    if (!std::all_of(audio, audio + samples,
+                     [](float x) { return std::isfinite(x) && std::abs(x) <= 1.0F; }))
+        throw std::invalid_argument("voice_isolator requires finite normalized PCM in [-1,1]");
+    const std::lock_guard lock(mutex_);
+    auto spectrum = stft(audio, samples, 2048, 480);
+    Tensor input;
+    input.data = spectrum.data();
+    input.shape = {1, 1025, 801, 2};
+    input.dtype = DType::kFloat32;
+    const auto outputs = module_->forward({{"spectrum", input}});
+    const auto found = outputs.find("raw");
+    if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
+        found->second.shape != std::vector<std::int64_t>{1, 1025, 801, 4})
+        throw std::runtime_error("voice_isolator invalid engine output");
+    const auto* values = static_cast<const float*>(found->second.data);
+    const std::size_t count = 1025U * 801U * 4U;
+    if (!std::all_of(values, values + count, [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("voice_isolator nonfinite decoder output");
+    const std::vector<float> raw(values, values + count);
+    AudioResult result;
+    result.samples = render(audio, samples, spectrum, raw, 2048, 480);
+    if (!std::all_of(result.samples.begin(), result.samples.end(),
+                     [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("voice_isolator nonfinite PCM output");
+    result.num_samples = samples;
+    result.sample_rate = 48000;
+    result.num_channels = 1;
+    return result;
+}
+} // namespace trtmc::voice_isolator
