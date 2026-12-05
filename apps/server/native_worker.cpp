@@ -773,7 +773,8 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
         if (!vision)
             throw std::invalid_argument("bundle does not implement vision-language generation");
         const auto* text = dynamic_cast<ITextGeneration*>(&task);
-        const auto defaults = text ? text->default_max_new_tokens() : 128;
+        const auto defaults = vision->default_vision_max_new_tokens(
+            text ? text->default_max_new_tokens() : TextGenerationConfig{}.max_new_tokens);
         return run_vision_protocol(
             defaults,
             [&](const std::string& prompt, const cli::io::LoadedImage& image, const Json& request) {
