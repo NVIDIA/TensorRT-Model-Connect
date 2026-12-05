@@ -461,7 +461,8 @@ Json run_transcribe(trtmc::ITask& task, const Json& request, const Timing& timin
     if (!streaming) {
         auto& interface = require_interface<trtmc::ITranscription>(task, "ITranscription");
         trtmc::TranscriptionConfig config;
-        config.max_output_tokens = optional_value<std::int32_t>(request, "max_new_tokens", 224);
+        config.max_output_tokens = optional_value<std::int32_t>(
+            request, "max_new_tokens", interface.default_max_output_tokens());
         config.source_language = optional_value<std::string>(request, "language", "en");
         return measure(
             timing,
