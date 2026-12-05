@@ -284,3 +284,11 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+### Video-language generation Task
+
+`IVideoLanguageGeneration::generate_video(prompt, frames, config)` takes an
+ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
+`TextResult`. Each frame carries RGB byte or float storage, an element count,
+height, width, and format. Frame limits, preprocessing, prompting, and model
+execution belong to the family.

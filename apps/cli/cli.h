@@ -40,6 +40,7 @@ enum class CommandKind {
     kSegment,
     kSegmentPrompted,
     kVideoSegment,
+    kDescribeVideo,
     kGenerateAudio,
     kTranscribe,
     kTranscribeBatch,
