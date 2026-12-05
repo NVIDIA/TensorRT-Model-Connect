@@ -1,0 +1,22 @@
+{
+  "name": "medasr",
+  "hf_id": "google/medasr",
+  "hf_revision": "ae1e4845b4b07479735d93e1e591e566435b7104",
+  "bundle": "medasr.bundle",
+  "family": "lasr",
+  "task": "speech_transcription",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "medasr-fp32-medical",
+      "premerge": true,
+      "checkpoint_audio": "test_audio.wav"
+    },
+    {
+      "name": "medasr-fp32-librispeech",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav"
+    }
+  ]
+}
