@@ -2,6 +2,12 @@
   "schema_version": 1,
   "waives": [
     {
+      "family": "kimi_linear",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3077",
+      "reason": "kimi-linear-48b-fp16 intermittently splits at the final greedy token (a vs two) on GB300 (observed on e331320f8).",
+      "testcase": "kimi-linear-48b-fp16"
+    },
+    {
       "family": "stable_video_diffusion",
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2735",
       "reason": "svd-xt-fp16 still exceeds the 4.0 dB mean PSNR shortfall bound vs official FP16 on GB300 (observed 4.85 dB on a6d1f0dc4 after #2757).",
