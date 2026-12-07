@@ -51,15 +51,18 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
 
 std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<std::int32_t> result;
+    UErrorCode compile_status = U_ZERO_ERROR;
+    std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(
+        icu::UnicodeString::fromUTF8(
+            R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)"),
+        0, compile_status));
+    if (U_FAILURE(compile_status) || !pattern)
+        throw std::runtime_error("ernie_image tokenizer regex failed");
     auto ordinary = [&](const std::string& chunk) {
+        if (chunk.empty())
+            return;
         UErrorCode status = U_ZERO_ERROR;
         const auto input = icu::UnicodeString::fromUTF8(chunk);
-        std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(
-            icu::UnicodeString::fromUTF8(
-                R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)"),
-            0, status));
-        if (U_FAILURE(status) || !pattern)
-            throw std::runtime_error("ernie_image tokenizer regex failed");
         std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(input, status));
         if (U_FAILURE(status))
             throw std::runtime_error("ernie_image tokenizer regex failed");

@@ -56,7 +56,9 @@ def check_nonzero_sampling(root, runtime, native_build, tmp_path, pixel_atol, pi
         text=True,
         timeout=180,
     )
-    for actual, reference in zip(json.loads(result.stdout.strip().splitlines()[-1]), expected):
+    for actual, reference in zip(
+        json.loads(result.stdout.strip().splitlines()[-1]), expected, strict=True
+    ):
         actual = np.asarray(actual, np.float32).reshape(64, 64, 3)
         print("nonzero sampling pixel error", float(np.max(np.abs(actual - reference))), flush=True)
         np.testing.assert_allclose(actual, reference, atol=pixel_atol, rtol=pixel_rtol)
