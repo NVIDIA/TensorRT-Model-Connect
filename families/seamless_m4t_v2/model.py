@@ -103,10 +103,6 @@ def build(request, writer):
         raise NotImplementedError(
             f"SeamlessM4T v2 builds fp16 (default) or fp32 text translation, not {precision}"
         )
-    if request.quantization in QUANTIZATIONS and precision != "fp32":
-        raise NotImplementedError(
-            "SeamlessM4T v2 FP8 builds on the fp32 text translation: pass --precision fp32"
-        )
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1

@@ -73,14 +73,14 @@ number of kernels, not by the rows.
 
 ## Quantization
 
-`--quantization fp8` builds the FP32 engines with FP8 projections; it needs
-`--precision fp32` (an FP8 request with `fp16` is refused). The default stays
-unquantized.
+`--quantization fp8` builds the FP16 engines (the default precision) with
+FP8 projections; with `--precision fp32` it builds them inside the FP32
+engines instead (slower, see below). The default stays unquantized.
 
 ```bash
 PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
   facebook/seamless-m4t-v2-large --revision 5f8cc790b19fc3f67a61c105133b20b34e3dcb76 \
-  --task text_translation --precision fp32 --quantization fp8 \
+  --task text_translation --quantization fp8 \
   --max-sequence-length 128 --output seamless-m4t-v2-large-text-fp8.bundle
 ```
 
@@ -92,9 +92,9 @@ matmul projections, static per-tensor scales, max calibration):
 
 | Part | Precision |
 | --- | --- |
-| Encoder self-attention q, k, v, out and ffn fc1, fc2 (24 layers); decoder self-attention q, k, v, out, cross-attention q, k, v, out and ffn fc1, fc2 (24 layers): 384 projections | FP8 W8A8: weight scale `amax / 448`, static input scale, FP32 Dequantize |
+| Encoder self-attention q, k, v, out and ffn fc1, fc2 (24 layers); decoder self-attention q, k, v, out, cross-attention q, k, v, out and ffn fc1, fc2 (24 layers): 384 projections | FP8 W8A8: weight scale `amax / 448`, static input scale, Dequantize to the build precision (FP16 by default) |
 | q, k and v of one self-attention; k and v of one cross-attention | One shared weight scale (the largest amax of the group), as they read one input |
-| Token embedding, sinusoidal positions, head, layer norms, attention core | FP32 as in the unquantized build |
+| Token embedding, sinusoidal positions, head, layer norms, attention core | Build precision as in the unquantized build (FP16, norm statistics FP32) |
 
 The input scales (`fp8_activation_scales.json`) are `amax / 448` from ModelOpt
 `FP8_DEFAULT_CFG` on the FP32 model in PyTorch, over 512 WMT16 validation
@@ -105,8 +105,11 @@ scale is 6.1 times the median of its kind; the limit is 20 times). An entry is
 keyed by the model config and also stores the first 8 values of the final
 decoder norm weight, so another checkpoint of the same config is refused, as
 are a checkpoint that is already quantized and any format but `fp8`. The
-attention is explicit (FP32 scores), so the attention output projections are
-quantized as well.
+attention is explicit (scores in the build precision), so the attention
+output projections are quantized as well. In the FP16 build the FP8 GEMMs
+write FP16; the largest projection output of the FP32 model on the held-out
+and stress inputs is about 6500, far below the FP16 limit, and no layer needs
+FP32.
 
 Measured with TensorRT 11.4, batch 1, the engines driven like the runtime
 (source encoded once, decoder inputs copied in and logits copied to the host
@@ -118,13 +121,16 @@ French) with 64 decoder steps; the real translation stops after 16:
 | --- | --- | --- | --- | --- |
 | FP32 | 6233 MiB | 6.55 GB | 482.6 / 462.3 ms | 124.7 / 119.5 ms |
 | FP16 (default) | 3121 / 3621 MiB | 3.29 / 3.81 GB | 93.2 / 87.5 ms | 24.0 / 22.5 ms |
-| FP8 (on FP32) | 3074 MiB | 3.24 GB | 132.5 / 125.5 ms (0.70x / 0.70x of FP16) | 34.0 / 32.2 ms |
+| FP8 (`--quantization fp8`) | 2073 / 2574 MiB | 2.19 / 2.71 GB | 89.2 / 84.3 ms (1.04x / 1.04x of FP16) | 23.0 / 21.7 ms (1.05x / 1.04x) |
+| FP8 with `--precision fp32` | 3074 MiB | 3.24 GB | 132.5 / 125.5 ms (0.70x / 0.70x of FP16) | 34.0 / 32.2 ms |
 
-FP8 is 3.6x faster than FP32 but 1.42x / 1.43x slower than the FP16 default,
-because its GEMMs write FP32 and the rest of the network (attention, norms,
-head) stays FP32. One decoder step takes 1.93 / 1.82 ms in FP8, the encoder
-1.09 / 1.05 ms. TensorRT 11.1 builds the FP8 engines too (B300: request 129.9
-ms; KL 0.0035 and no non-finite value on the set below).
+FP8 saves a third of the FP16 plans and is 4% faster per request: one decoder
+step takes 1.26 / 1.19 ms (FP16 1.33 / 1.24 ms), the encoder 0.82 / 0.77 ms
+(FP16 0.90 / 0.84 ms). The gain is small because the step is bound by the
+kernel count and the FP16 head, not by the projection GEMMs. FP8 inside the
+FP32 network is slower than FP16, because its GEMMs write FP32 and the rest of
+that network stays FP32. TensorRT 11.1 (B300): FP8 request 83.8 vs 87.1 ms
+for FP16 (1.04x), KL 0.0036 and no non-finite value on the set below.
 
 Quality on 224 held-out WMT14 and WMT16 test sentences (16 per direction, 14
 directions: cs, de, fi, fr, ro, ru, tr to and from English), none used for
@@ -139,9 +145,13 @@ values:
 | PyTorch FP32 | 0 | 0 | 1.000 | 100% | 32.83 | 58.28 |
 | PyTorch BF16 | 0.00013 | 0.0008 | 0.998 | 92.4% | 32.56 | 58.11 |
 | FP32 engine | 0.00000 | 0.00000 | 1.000 | 100% | 32.83 | 58.28 |
-| FP8 engine | 0.0036 | 0.025 | 0.989 | 73.2% | 32.83 | 58.45 |
+| FP8 engine (default FP8, on FP16), B200 / B300 | 0.0036 | 0.026 | 0.989 | 74.6% / 74.1% | 32.13 / 32.19 | 57.95 / 58.02 |
+| FP8 engine with `--precision fp32` | 0.0036 | 0.025 | 0.989 | 73.2% | 32.83 | 58.45 |
 
-The translation quality against the WMT references does not change. No logit
+Both FP8 builds have the same KL, top-1 and agreement with the PyTorch FP32
+translations (BLEU against those translations 93.2 and 93.1); against the WMT
+references FP8 on FP16 is 0.6 to 0.7 BLEU lower and FP8 on FP32 is equal, so
+the two differ in which near ties flip, not in the size of the error. No logit
 or encoder output was non-finite in the 6302 teacher-forced steps, in the 224
 greedy translations, or in 9 stress requests decoded for the full 126 steps
 (random token ids, one repeated token and 125 tokens of repeated text, each to
@@ -151,17 +161,20 @@ inputs equal the FP32 ones.
 
 Also measured, not used: a weight scale per q, k and v projection (KL 0.0036,
 same speed; the shared scale is kept, since per-projection q, k and v scales
-gave a wrong engine in the qwen2_5_omni family), and FP16 instead of FP32 Dequantize (same KL, 1.13x to
-1.15x slower per request).
+gave a wrong engine in the qwen2_5_omni family); in the FP32 network an FP16
+instead of FP32 Dequantize (same KL, 1.13x to 1.15x slower per request); in
+the FP16 network an FP32 Dequantize (KL 0.0034, BLEU 32.32 to 32.36, but
+0.78x / 0.81x of the FP16 request on B200 / B300).
 
-NVFP4 was measured and is not shipped: it is not faster than FP8 and loses 4.5
-to 7.8 times the FP8 KL (the limit is about 2 times). In this FP32 network
+NVFP4 was measured in the FP32 network, before the FP16 default, and is not
+shipped: it is not faster than FP8 and loses 4.5 to 7.8 times the FP8 KL (the
+limit is about 2 times). In the FP32 network
 TensorRT 11.4 finds no kernel for the NVFP4 dynamic quantize of an FP32
 activation (`Could not find any implementation`), so the NVFP4 projections
 cast their input to FP16 first. NVFP4 uses `add_dynamic_quantize`, per-16
 E4M3 block scales, `weight_scale_2 = amax / (6 * 448)` and the FP8 input scale
 over 6; the projections not listed as NVFP4 stay FP8. Request ratios are
-against the FP8 build of the same job:
+against FP8 on FP32 in the same job:
 
 | NVFP4 layout | Plans | Request vs FP8, B200 / B300 | KL vs FP32 | KL / FP8 KL | Top-1 | BLEU |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -172,7 +185,13 @@ against the FP8 build of the same job:
 | fc1 only | 2906 MiB | 1.01x / 0.96x | 0.0174 | 4.9x | 0.970 | 32.43 |
 
 `tests/test_quantization.py` covers the FP8 recipe, the scale file, the shared
-weight scales, the rejected requests and tiny FP32 / FP16 / FP8 engines; the
-`seamless-m4t-v2-large-text-fp8` manifest runs the FP8 bundle through the
-native runtime (the first 6 tokens equal to PyTorch FP32, the end-of-sequence
-token reached and the expected word present).
+weight scales, the rejected requests, tiny FP32 and FP16 engines, and tiny FP8
+engines on both. The `seamless-m4t-v2-large-text-fp8` manifest runs the FP8
+bundle (FP16 build) through the native runtime: the first 6 tokens equal to
+PyTorch FP32, the end-of-sequence token reached and the expected word present.
+The tokens alone do not catch activation scales that are too small (x0.3 still
+gives the exact translations), so the test also runs the bundle's encoder and
+decoder plans teacher-forced on the reference translation and requires a mean
+KL(PyTorch FP32 || bundle) of at most 0.05 per input (measured 0.002 to 0.003;
+scales x0.3 give 1.0 to 1.1, x0.1 give 2.4 to 4.1). Scales that are too large
+(x3, x10) only lose FP8 resolution near zero and pass (KL at most 0.0052).
