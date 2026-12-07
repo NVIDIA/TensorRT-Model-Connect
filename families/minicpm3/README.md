@@ -16,7 +16,9 @@ trtmc run minicpm3-4b.bundle --prompt "The capital of France is" --max-new-token
 The checkpoint's Python reference uses Transformers 4.41.2. Prepare the
 isolated reference with the repository pipeline setup step and
 `MODEL=minicpm3` before selecting the family E2E test. Cache the pinned Hub
-snapshot first. The isolated reference stages its allowlisted files with
-size bounds before parsing metadata or loading code. The test compares any
-`TRTMC_MINICPM3_MODEL_DIR` override against the pinned snapshot byte for byte.
+snapshot first. The E2E test trusts the contents of that local Hub cache.
+The isolated reference stages allowlisted files with size bounds before
+parsing metadata or loading code. It compares any `TRTMC_MINICPM3_MODEL_DIR`
+override against the cached snapshot byte for byte. The cache contents
+must come from the pinned Hub revision for the parity result to apply.
 Both the reference and native builder use the private staged copy.

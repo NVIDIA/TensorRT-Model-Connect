@@ -135,12 +135,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    checkpoint = {"model_dir": str(model_dir), "source": "local_override",
-                  "reference_hf_revision": MANIFEST["hf_revision"]}
-    if not os.environ.get("TRTMC_MINICPM3_MODEL_DIR"):
-        checkpoint.update(
-            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
-        )
+    checkpoint = {
+        "model_dir": str(model_dir),
+        "source": "local_override" if os.environ.get("TRTMC_MINICPM3_MODEL_DIR") else "hub_snapshot",
+        "hf_id": MANIFEST["hf_id"],
+        "requested_hf_revision": MANIFEST["hf_revision"],
+        "cached_snapshot_revision": snapshot.name,
+        "snapshot_content_trust": "local_hub_cache",
+    }
     record_evidence("checkpoint", checkpoint)
     reference_work = tmp_path / "reference"
     with evidence_stage("reference"):

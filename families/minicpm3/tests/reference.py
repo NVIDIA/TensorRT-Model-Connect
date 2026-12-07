@@ -32,7 +32,7 @@ def _open_checkpoint_file(path: Path, size: int):
 
 
 def stage_reference_checkpoint(snapshot: Path, model_dir: Path, destination: Path) -> Path:
-    """Stage pinned Hub bytes and require any override to contain the same files."""
+    """Stage from the trusted local Hub cache and compare any override byte for byte."""
     destination.mkdir(mode=0o700)
     compare_override = snapshot != model_dir
     for name, size in _REFERENCE_FILES.items():
