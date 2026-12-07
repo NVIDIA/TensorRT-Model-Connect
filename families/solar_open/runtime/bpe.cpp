@@ -28,8 +28,8 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("solar_open unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
-        if (id < 0 || id >= 196608)
-            throw std::invalid_argument("solar_open added token outside vocabulary");
+        if (content.empty() || id < 0 || id >= 196608)
+            throw std::invalid_argument("solar_open invalid added token content or ID");
         added_[content] = id;
     }
     for (const auto& [piece, id] : vocab_)

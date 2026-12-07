@@ -116,17 +116,17 @@ def check_math():
     runtime = trt.Runtime(logger)
     engines = {}
     for mode in ("embedding", "decoder", "head"):
-        plan = compile_engine(weights, c, mode, capacity=24, debug=mode == "decoder")
+        plan = compile_engine(weights, c, mode, capacity=72, debug=mode == "decoder")
         engine = runtime.deserialize_cuda_engine(plan)
         assert engine
         engines[mode] = (engine, engine.create_execution_context())
         del plan
-    plan = compile_engine(weights, c, "decoder", capacity=24)
+    plan = compile_engine(weights, c, "decoder", capacity=72)
     engine = runtime.deserialize_cuda_engine(plan)
     assert engine
     engines["production"] = (engine, engine.create_execution_context())
     del plan
-    for length in (1, 17, 8, 1):
+    for length in (1, 17, 72, 8, 1):
         ids = torch.arange(length, dtype=torch.int32).reshape(1, -1) + 3
         positions = torch.arange(length, dtype=torch.int32).reshape(1, -1)
         mask = torch.full(

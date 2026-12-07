@@ -99,19 +99,28 @@ def moe(g, x, p, c, debug=False):
         g.output(indices, "expert_ids")
         g.output(weights, "expert_weights")
 
-    def projection(value, name):
-        stack = np.stack(
-            [
-                g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
-                for i in range(experts)
-            ]
-        )
-        weight = g.n.add_gather(g.constant(stack), indices, 0).get_output(0)
-        return g.matmul(value, weight, transpose=True)
+    def expert_weights(name):
+        return g.constant(np.stack([
+            g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
+            for i in range(experts)
+        ]))
 
+    gate_weights = expert_weights("gate_proj")
+    up_weights = expert_weights("up_proj")
+    down_weights = expert_weights("down_proj")
     features = g.reshape(flat, (-1, 1, 1, hidden))
-    gate, up = projection(features, "gate_proj"), projection(features, "up_proj")
-    value = projection(g.mul(g.silu(gate), up), "down_proj")
+    projections = []
+    # Gather one expert slot per token. At 72 tokens the combined gather for
+    # all eight slots exceeds TensorRT's per-tensor element limit.
+    for slot in range(topk):
+        selected = g.take(indices, [slot], 1)
+        gate = g.n.add_gather(gate_weights, selected, 0).get_output(0)
+        up = g.n.add_gather(up_weights, selected, 0).get_output(0)
+        down = g.n.add_gather(down_weights, selected, 0).get_output(0)
+        activated = g.mul(g.silu(g.matmul(features, gate, transpose=True)),
+                          g.matmul(features, up, transpose=True))
+        projections.append(g.matmul(activated, down, transpose=True))
+    value = projections[0] if len(projections) == 1 else g.cat(projections, 1)
     # The selected original grouped backend multiplies and reduces in FP32.
     value = g.mul(g.cast(value, trt.float32), g.reshape(weights, (-1, topk, 1, 1)))
     out = g.n.add_reduce(value, trt.ReduceOperation.SUM, 2, False).get_output(0)

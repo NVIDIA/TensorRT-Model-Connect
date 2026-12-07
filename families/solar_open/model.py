@@ -133,8 +133,34 @@ def build(request, writer):
         raise ValueError("solar_open requires one expert group and bias-free attention")
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
     description = json.loads(tokenizer.backend_tokenizer.to_str())
-    if description["model"]["type"] != "BPE" or description["normalizer"] is not None:
+    model = description["model"]
+    if (
+        model["type"] != "BPE"
+        or description["normalizer"] is not None
+        or model["unk_token"] is not None
+        or model["byte_fallback"]
+        or model.get("ignore_merges", False)
+    ):
         raise ValueError("solar_open requires its published unnormalized byte BPE")
+    stages = description["pre_tokenizer"]["pretokenizers"]
+    if (
+        len(stages) != 2
+        or stages[0]["type"] != "Split"
+        or stages[0]["behavior"] != "Isolated"
+        or stages[0]["invert"]
+        or not stages[0]["pattern"].get("Regex")
+        or stages[1]["type"] != "ByteLevel"
+        or stages[1]["add_prefix_space"]
+        or stages[1]["use_regex"]
+    ):
+        raise ValueError("solar_open unsupported pre-tokenizer")
+    for token in description["added_tokens"]:
+        if (
+            not token["content"]
+            or not 0 <= token["id"] < c["vocab_size"]
+            or any(token[key] for key in ("single_word", "normalized", "lstrip", "rstrip"))
+        ):
+            raise ValueError("solar_open unsupported added token")
     if tokenizer.eos_token_id != 2 or tokenizer.bos_token_id != 1:
         raise ValueError("solar_open invalid special tokens")
     writer.set_header(family="solar_open", task=request.task, backend=request.backend)
