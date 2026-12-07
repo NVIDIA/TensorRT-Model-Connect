@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect.build import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 
 MANIFEST = json.loads(
@@ -82,17 +82,17 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def _checkpoint() -> Path:
+def _checkpoint() -> tuple[Path, dict[str, str]]:
     from huggingface_hub import snapshot_download
 
     explicit = os.environ.get("TRTMC_JOYIMAGE_MODEL_DIR")
     if explicit:
-        return _required_path(explicit, "TRTMC_JOYIMAGE_MODEL_DIR")
+        return _required_path(explicit, "TRTMC_JOYIMAGE_MODEL_DIR"), {"source": "local_override"}
     return Path(
         snapshot_download(
             repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
-    )
+    ), {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
 
 
 def _check_tokenizer(model_dir: Path) -> None:
@@ -102,12 +102,11 @@ def _check_tokenizer(model_dir: Path) -> None:
 
     build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     probe = build_dir / "test_joyimage_tokenizer_probe"
-    if not probe.is_file():
-        subprocess.run(
-            ["cmake", "--build", str(build_dir), "--target", probe.name],
-            check=True,
-            timeout=600,
-        )
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--target", probe.name],
+        check=True,
+        timeout=600,
+    )
     config = json.loads((model_dir / "text_encoder" / "config.json").read_text())
     vocab = config["text_config"]["vocab_size"]
     image_tokens = (MANIFEST["image_height"] // 32) * (MANIFEST["image_width"] // 32)
@@ -294,6 +293,21 @@ def _compare(native, reference, source, size):
                 "passed": margin >= limit,
             }
         )
+    green = original[..., 1] - np.maximum(original[..., 0], original[..., 2]) > 0.15
+    assert np.any(green), "source must contain a green ball"
+    error = np.max(np.abs(actual[green] - expected[green]), axis=-1)
+    changed = float(np.mean(error > 0.08))
+    checks.append(
+        {
+            "name": "green_ball_changed_fraction",
+            "label": "Green-ball pixels diverging from the reference",
+            "scope": "independent_reference",
+            "actual": changed,
+            "operator": "<=",
+            "expected": 0.01,
+            "passed": changed <= 0.01,
+        }
+    )
     record_evidence(
         "reference_comparison",
         {
@@ -305,21 +319,20 @@ def _compare(native, reference, source, size):
             "checks": checks,
         },
     )
-    assert all(item["passed"] for item in checks), f"PSNR={psnr:.3f} dB, SSIM={ssim:.5f}"
+    failures = [item["name"] for item in checks if not item["passed"]]
+    assert not failures, f"{failures}. PSNR={psnr:.3f} dB, SSIM={ssim:.5f}"
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     case = CASES[case_name]
-    model_dir = _checkpoint()
+    model_dir, checkpoint = _checkpoint()
     size = (MANIFEST["image_height"], MANIFEST["image_width"])
     source = tmp_path / "source.png"
     _source_image(source, size)
     record_evidence("inputs", {"image": source, **case})
-    record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
-    )
+    record_evidence("checkpoint", checkpoint)
     with evidence_stage("tokenizer"):
         _check_tokenizer(model_dir)
     bundle = tmp_path / MANIFEST["bundle"]
@@ -374,6 +387,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert result.returncode == 0, result.stderr[-5000:]
         assert native.is_file()
     record_evidence("native", {"image": native})
+    mark_loaded()
     with evidence_stage("reference"):
         _reference(model_dir, source, reference, case, noise)
     record_evidence("reference", {"image": reference})

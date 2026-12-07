@@ -50,9 +50,48 @@ def test_checkpoint_json_rejects_duplicate_keys(tmp_path):
     "override", [{"dropout": 0.1}, {"merges": ["a b"]}, {"byte_fallback": True}]
 )
 def test_builder_rejects_tokenizer_options_native_cannot_execute(override):
-    model = {"type": "BPE", "merges": [["a", "b"]]} | override
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    vocab = {symbol: i for i, symbol in enumerate(ByteLevel.alphabet())}
+    model = {"type": "BPE", "merges": [["a", "b"]], "vocab": vocab} | override
     with pytest.raises(ValueError, match="JoyImage"):
         _validate_tokenizer_model(model, [])
+
+
+def test_builder_rejects_bpe_without_full_byte_alphabet():
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    vocab = {symbol: i for i, symbol in enumerate(ByteLevel.alphabet()[:-1])}
+    with pytest.raises(ValueError, match="ByteLevel base symbol"):
+        _validate_tokenizer_model({"type": "BPE", "merges": [], "vocab": vocab}, [])
+
+
+def test_local_checkpoint_override_reports_no_verified_revision(monkeypatch, tmp_path):
+    from families.joyimage.tests.test_e2e import _checkpoint
+
+    monkeypatch.setenv("TRTMC_JOYIMAGE_MODEL_DIR", str(tmp_path))
+    assert _checkpoint() == (tmp_path, {"source": "local_override"})
+
+
+def test_image_comparison_rejects_damage_inside_green_ball(tmp_path):
+    from PIL import Image
+
+    from families.joyimage.tests.test_e2e import _compare, _source_image
+
+    size = (1024, 1024)
+    source = tmp_path / "source.png"
+    reference = tmp_path / "reference.png"
+    native = tmp_path / "native.png"
+    _source_image(source, size)
+    with Image.open(source) as image:
+        expected = np.array(image.convert("RGB"))
+    expected[:, :512] = expected[:, :512, ::-1]
+    Image.fromarray(expected).save(reference)
+    _compare(reference, reference, source, size)
+    expected[480:544, 680:744] = 0
+    Image.fromarray(expected).save(native)
+    with pytest.raises(AssertionError, match="green_ball_changed_fraction"):
+        _compare(native, reference, source, size)
 
 
 @pytest.mark.parametrize("shift", [1e-24, 1e20])

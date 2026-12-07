@@ -28,5 +28,9 @@ The family runs on one TensorRT device. It loads one stage at a time during
 each request. The Plus transformer and video are outside this checkpoint scope.
 
 For the exact-revision comparison, stage the checkpoint from
-`tests/manifests/joyai-image-edit.json` in the Hugging Face cache and run
+`tests/manifests/joyai-image-edit.json` in the Hugging Face cache. Set
+`TRTMC_BINARY` to the native `trtmc` executable, `TRTMC_RUNTIME_ROOT` to the
+directory containing the runtime libraries, and `TRTMC_NATIVE_BUILD_DIR` to
+the configured CMake build with tests enabled. The E2E builds the
+`test_joyimage_tokenizer_probe` target before comparing token IDs. Run
 `pytest families/joyimage/tests/test_e2e.py --e2e-testcase joyai-image-edit-recolor`.

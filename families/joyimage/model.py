@@ -122,6 +122,8 @@ def _scheduler(root: Path) -> tuple[int, float]:
 
 
 def _validate_tokenizer_model(model: dict, added: list) -> None:
+    from tokenizers.pre_tokenizers import ByteLevel
+
     if (
         model.get("type") != "BPE"
         or model.get("dropout") is not None
@@ -137,6 +139,9 @@ def _validate_tokenizer_model(model: dict, added: list) -> None:
         )
     ):
         raise ValueError("unsupported JoyImage tokenizer model options")
+    vocab = model.get("vocab")
+    if not isinstance(vocab, dict) or set(ByteLevel.alphabet()).difference(vocab):
+        raise ValueError("JoyImage BPE vocabulary must contain every ByteLevel base symbol")
     merges = model["merges"]
     if not isinstance(merges, list) or any(
         not isinstance(rule, list) or len(rule) != 2 or any(type(part) is not str for part in rule)
