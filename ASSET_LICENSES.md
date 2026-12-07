@@ -6,6 +6,13 @@ source, configuration, benchmark metadata, and generated golden data are
 distributed under the project license unless stated otherwise. Third-party or
 externally sourced assets not listed here require separate review.
 
+## MiniMax-H3 sampler coefficients
+
+The C++ Turbo sampler uses a 64-segment sine approximation coefficient table
+from SFU-Sim, revision `42926e7c95e210e21b2a5a624368d60b24cbabfa`.
+The table is copyright 2026 SFU-Sim contributors and distributed under the MIT
+License. The H3 wheel and native SDK install the family notice. [Upstream source](https://github.com/hzX40000000/SFU-Sim/tree/42926e7c95e210e21b2a5a624368d60b24cbabfa) · [Family notice](families/minimax_h3/NOTICE)
+
 ## BEVFusion reference and checkpoint
 
 The BEVFusion family targets MIT-Han-Lab's
