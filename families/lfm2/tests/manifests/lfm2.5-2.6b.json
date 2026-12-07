@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "lfm2.5-2.6b-greedy",
+      "premerge": true,
       "reference_precision": "bf16",
       "prompt": "The capital of France is",
       "max_new_tokens": 8,
@@ -18,6 +19,7 @@
     },
     {
       "name": "lfm2.5-2.6b-chat",
+      "premerge": true,
       "reference_precision": "bf16",
       "prompt": "What is the capital of France? Answer in one word.",
       "max_new_tokens": 16,
