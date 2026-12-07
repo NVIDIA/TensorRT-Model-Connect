@@ -89,11 +89,13 @@ def rms_norm(net, x, weight, epsilon):
     return mul(net, normalized, constant(net, weight, shape=(1, weight.size)))
 
 
-def swiglu(net, x, gate_weight, up_weight, down_weight):
-    gate = project(net, x, gate_weight, output=trt.float32)
-    up = project(net, x, up_weight, output=trt.float32)
+def swiglu(net, x, gate_weight, up_weight, down_weight, *, projector=None):
+    """SwiGLU MLP; ``projector(net, x, weight, output)`` replaces ``project`` when given."""
+    projector = projector or (lambda net, x, weight, output: project(net, x, weight, output=output))
+    gate = projector(net, x, gate_weight, trt.float32)
+    up = projector(net, x, up_weight, trt.float32)
     silu = mul(net, gate, activate(net, gate, trt.ActivationType.SIGMOID))
-    return project(net, mul(net, silu, up), down_weight)
+    return projector(net, mul(net, silu, up), down_weight, trt.float16)
 
 
 def layer_norm(net, x, gamma, beta, epsilon):
