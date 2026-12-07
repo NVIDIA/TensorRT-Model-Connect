@@ -113,6 +113,7 @@ Byte-identical copies of that PNG are stored at:
 - `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
+- `families/shieldgemma2/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
 
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
