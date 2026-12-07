@@ -33,7 +33,7 @@ The build accepts only `precision=fp16`.
 
 ## Runtime contract
 
-One engine holds a 64-token chunked-prefill profile and a single-token decode
+One engine holds a 256-token chunked-prefill profile and a single-token decode
 profile that share weights and a fixed-capacity KV cache on one GPU, with one
 sequence per request. `max_sequence_length` sets the cache capacity for the
 prompt plus the generated tokens. It defaults to the checkpoint's
