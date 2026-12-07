@@ -28,7 +28,12 @@ PromptedSegmentationResult Pipeline::segment_prompted_text(const float* image,in
     const auto pyramid=vision_->forward({{"pixel_values",tensor(pixels.data(),{1,3,1008,1008})}});
     std::map<std::string,std::vector<float>> storage;TensorMap inputs;const int sizes[]={288,144,72};
     for(int level=0;level<3;++level)for(const auto* kind:{"hidden","position"}){const auto name="sam3_fpn_"+std::string(kind)+"_"+std::to_string(level);auto& values=storage[name];values=output(pyramid,name,{1,256,sizes[level],sizes[level]});inputs[name]=tensor(values.data(),{1,256,sizes[level],sizes[level]});}
-    std::int32_t geometry=0;inputs["sam3_text_features"]=tensor(features.data(),{1,32,256});inputs["sam3_text_attention_mask"]=tensor(mask.data(),{1,32},DType::kInt32);inputs["sam3_geometry_prompt_mask"]=tensor(&geometry,{1,1},DType::kInt32);
+    inputs["sam3_text_features"] = tensor(features.data(), {1, 32, 256});
+    inputs["sam3_text_attention_mask"] = tensor(mask.data(), {1, 32}, DType::kInt32);
+    // Earlier builds included a masked geometry token in the core plan.
+    std::int32_t geometry = 0;
+    if (core_->has_input("sam3_geometry_prompt_mask"))
+        inputs["sam3_geometry_prompt_mask"] = tensor(&geometry, {1, 1}, DType::kInt32);
     const auto raw=core_->forward(inputs);const auto logits=output(raw,"pred_logits",{1,200});const auto boxes=output(raw,"pred_boxes",{1,200,4});const auto masks=output(raw,"pred_masks",{1,200,288,288});const auto presence=output(raw,"presence_logits",{1,1});
     PromptedSegmentationResult result;result.height=height;result.width=width;const float present=sigmoid(presence[0]);
     for(int query=0;query<200;++query){const float score=sigmoid(logits[query])*present;if(score<=.3F)continue;

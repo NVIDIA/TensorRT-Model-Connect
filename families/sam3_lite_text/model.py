@@ -47,7 +47,7 @@ def build(request, writer):
         or c["detr_decoder_config"]["num_queries"] != 200
     ):
         raise ValueError("sam3_lite_text unsupported text or image profile")
-    for part in ["detr_encoder_config", "detr_decoder_config", "geometry_encoder_config"]:
+    for part in ["detr_encoder_config", "detr_decoder_config"]:
         if c[part]["hidden_act"] != "relu":
             raise ValueError("sam3_lite_text requires the published decoder activations")
     ip = json.loads((root / "processor_config.json").read_text())["image_processor"]

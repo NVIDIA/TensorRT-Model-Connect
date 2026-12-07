@@ -163,7 +163,6 @@ def check_stages(tmp_path):
             source.update(
                 sam3_text_features=values["sam3_text_features"],
                 sam3_text_attention_mask=mask.int(),
-                sam3_geometry_prompt_mask=torch.zeros(1, 1, dtype=torch.int32),
             )
             actual = run(ce, source)
             for name in ["pred_logits", "pred_boxes", "pred_masks", "presence_logits"]:

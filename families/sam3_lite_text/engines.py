@@ -36,14 +36,12 @@ def compile_core(root, c, verbose=False, text_length=32):
     v = c["vision_config"]
     encoder = c["detr_encoder_config"]
     decoder = c["detr_decoder_config"]
-    geometry = c["geometry_encoder_config"]
     mask = c["mask_decoder_config"]
     weights = _load_sam3_core_weights(
         str(root),
         dict(
             detr_decoder_layers=decoder["num_layers"],
             detr_encoder_layers=encoder["num_layers"],
-            geometry_encoder_layers=geometry["num_layers"],
         ),
     )
     return build_sam3_core_engine(
@@ -59,13 +57,9 @@ def compile_core(root, c, verbose=False, text_length=32):
         detr_decoder_layers=decoder["num_layers"],
         detr_decoder_heads=decoder["num_attention_heads"],
         detr_decoder_intermediate_size=decoder["intermediate_size"],
-        geometry_encoder_layers=geometry["num_layers"],
-        geometry_encoder_heads=geometry["num_attention_heads"],
-        geometry_encoder_intermediate_size=geometry["intermediate_size"],
         mask_num_heads=mask["num_attention_heads"],
         mask_num_upsampling_stages=mask["num_upsampling_stages"],
         encoder_hidden_act=encoder["hidden_act"],
         decoder_hidden_act=decoder["hidden_act"],
-        geometry_encoder_hidden_act=geometry["hidden_act"],
         verbose=verbose,
     )

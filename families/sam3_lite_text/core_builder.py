@@ -357,96 +357,6 @@ def _weighted_text_pool(
     return network.add_elementwise(total, count, trt.ElementWiseOperation.DIV).get_output(0)
 
 
-def _empty_geometry_prompt(
-    network,
-    vision_features,
-    vision_position,
-    weights: WeightDict,
-    *,
-    hidden_size: int,
-    vision_seq_len: int,
-    num_layers: int,
-    num_heads: int,
-    intermediate_size: int,
-    hidden_act: str,
-    dtype=np.float32,
-):
-    """Encode Meta SAM3's always-present empty-geometry CLS prompt."""
-    geometry = _const(
-        network, (1, hidden_size), weights["geometry_encoder.cls_embed.weight"], dtype=dtype
-    )
-    geometry = _linear(
-        network, geometry, weights, "geometry_encoder.final_proj", hidden_size, hidden_size
-    )
-    geometry = _layer_norm(
-        network,
-        geometry,
-        weights,
-        "geometry_encoder.prompt_layer_norm",
-        hidden_size,
-    )
-    vision_with_position = network.add_elementwise(
-        vision_features, vision_position, _trt().ElementWiseOperation.SUM
-    ).get_output(0)
-    for layer_idx in range(num_layers):
-        prefix = f"geometry_encoder.layers.{layer_idx}"
-        residual = geometry
-        normed = _layer_norm(
-            network, geometry, weights, f"{prefix}.layer_norm1", hidden_size
-        )
-        attended = _attention(
-            network,
-            normed,
-            normed,
-            normed,
-            weights,
-            f"{prefix}.self_attn",
-            hidden_size=hidden_size,
-            num_heads=num_heads,
-            q_seq=1,
-            kv_seq=1,
-        )
-        geometry = network.add_elementwise(
-            residual, attended, _trt().ElementWiseOperation.SUM
-        ).get_output(0)
-        residual = geometry
-        normed = _layer_norm(
-            network, geometry, weights, f"{prefix}.layer_norm2", hidden_size
-        )
-        attended = _attention(
-            network,
-            normed,
-            vision_with_position,
-            vision_features,
-            weights,
-            f"{prefix}.cross_attn",
-            hidden_size=hidden_size,
-            num_heads=num_heads,
-            q_seq=1,
-            kv_seq=vision_seq_len,
-        )
-        geometry = network.add_elementwise(
-            residual, attended, _trt().ElementWiseOperation.SUM
-        ).get_output(0)
-        residual = geometry
-        normed = _layer_norm(
-            network, geometry, weights, f"{prefix}.layer_norm3", hidden_size
-        )
-        mlp = _sam3_mlp(
-            network, normed, weights, f"{prefix}.mlp", hidden_size, intermediate_size, hidden_act
-        )
-        geometry = network.add_elementwise(
-            residual, mlp, _trt().ElementWiseOperation.SUM
-        ).get_output(0)
-    return _layer_norm(
-        network,
-        geometry,
-        weights,
-        "geometry_encoder.output_layer_norm",
-        hidden_size,
-    )
-
-
 def build_sam3_core_engine(
     weights: WeightDict,
     *,
@@ -461,14 +371,10 @@ def build_sam3_core_engine(
     detr_decoder_layers: int,
     detr_decoder_heads: int,
     detr_decoder_intermediate_size: int,
-    geometry_encoder_layers: int,
-    geometry_encoder_heads: int,
-    geometry_encoder_intermediate_size: int,
     mask_num_heads: int,
     mask_num_upsampling_stages: int,
     encoder_hidden_act: str = "relu",
     decoder_hidden_act: str = "relu",
-    geometry_encoder_hidden_act: str = "relu",
     verbose: bool = False,
 ) -> bytes:
     """Build the SAM3 text-prompt core engine with TensorRT APIs."""
@@ -490,7 +396,6 @@ def build_sam3_core_engine(
         "sam3_text_features", trt.float32, (1, text_seq_len, hidden_size)
     )
     text_mask_in = network.add_input("sam3_text_attention_mask", trt.int32, (1, text_seq_len))
-    geometry_attention_mask = network.add_input("sam3_geometry_prompt_mask", trt.int32, (1, 1))
     fpn_hidden = []
     fpn_position = []
     for level, (height, width) in enumerate(fpn_shapes):
@@ -509,29 +414,7 @@ def build_sam3_core_engine(
     seq_len = enc_h * enc_w
     vision_features = _flatten_nchw(network, fpn_hidden[2], hidden_size, enc_h, enc_w)
     vision_pos = _flatten_nchw(network, fpn_position[2], hidden_size, enc_h, enc_w)
-    geometry_features = _empty_geometry_prompt(
-        network,
-        vision_features,
-        vision_pos,
-        weights,
-        hidden_size=hidden_size,
-        vision_seq_len=seq_len,
-        num_layers=geometry_encoder_layers,
-        num_heads=geometry_encoder_heads,
-        intermediate_size=geometry_encoder_intermediate_size,
-        hidden_act=geometry_encoder_hidden_act,
-        dtype=work_np_dtype,
-    )
-    prompt_concat = network.add_concatenation([text_features, geometry_features])
-    prompt_concat.axis = 0
-    text_features = prompt_concat.get_output(0)
-    prompt_seq_len = text_seq_len + 1
-    prompt_mask_concat = network.add_concatenation([text_mask_in, geometry_attention_mask])
-    prompt_mask_concat.axis = 1
-    prompt_attention_mask = prompt_mask_concat.get_output(0)
-    text_mask = _text_padding_mask(
-        network, prompt_attention_mask, prompt_seq_len, dtype=work_np_dtype
-    )
+    text_mask = _text_padding_mask(network, text_mask_in, text_seq_len)
     encoder_hidden = vision_features
     for layer_idx in range(detr_encoder_layers):
         prefix = f"detr_encoder.layers.{layer_idx}"
@@ -571,7 +454,7 @@ def build_sam3_core_engine(
             hidden_size=hidden_size,
             num_heads=detr_encoder_heads,
             q_seq=seq_len,
-            kv_seq=prompt_seq_len,
+            kv_seq=text_seq_len,
             mask=text_mask,
         )
         encoder_hidden = network.add_elementwise(
@@ -668,7 +551,7 @@ def build_sam3_core_engine(
             hidden_size=hidden_size,
             num_heads=detr_decoder_heads,
             q_seq=num_queries + 1,
-            kv_seq=prompt_seq_len,
+            kv_seq=text_seq_len,
             mask=text_mask,
         )
         decoder_hidden = network.add_elementwise(
@@ -814,8 +697,8 @@ def build_sam3_core_engine(
     pooled_text = _weighted_text_pool(
         network,
         text_features,
-        prompt_attention_mask,
-        text_seq_len=prompt_seq_len,
+        text_mask_in,
+        text_seq_len=text_seq_len,
         hidden_size=hidden_size,
         dtype=work_np_dtype,
     )
@@ -860,7 +743,7 @@ def build_sam3_core_engine(
         hidden_size=hidden_size,
         num_heads=mask_num_heads,
         q_seq=seq_len,
-        kv_seq=prompt_seq_len,
+        kv_seq=text_seq_len,
         mask=text_mask,
     )
     encoder_for_masks = network.add_elementwise(

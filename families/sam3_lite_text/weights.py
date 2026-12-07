@@ -109,18 +109,6 @@ def _load_sam3_core_weights(model_dir: str, cfg: dict) -> WeightDict:
         for layer_idx in range(1, num_layers + 1):
             load_linear(f"{dst}.layer{layer_idx}", f"{suffix}.layer{layer_idx}")
 
-    weights["geometry_encoder.cls_embed.weight"] = load("geometry_encoder.cls_embed.weight")
-    load_linear("geometry_encoder.final_proj", "geometry_encoder.final_proj")
-    load_norm("geometry_encoder.prompt_layer_norm", "geometry_encoder.prompt_layer_norm")
-    for layer_idx in range(cfg["geometry_encoder_layers"]):
-        src = f"geometry_encoder.layers.{layer_idx}"
-        dst = f"geometry_encoder.layers.{layer_idx}"
-        for norm in ("layer_norm1", "layer_norm2", "layer_norm3"):
-            load_norm(f"{dst}.{norm}", f"{src}.{norm}")
-        load_attention(f"{dst}.self_attn", f"{src}.self_attn")
-        load_attention(f"{dst}.cross_attn", f"{src}.cross_attn")
-        load_sam3_mlp(f"{dst}.mlp", f"{src}.mlp")
-    load_norm("geometry_encoder.output_layer_norm", "geometry_encoder.output_layer_norm")
     for layer_idx in range(cfg["detr_encoder_layers"]):
         src = f"detr_encoder.layers.{layer_idx}"
         dst = f"detr_encoder.layers.{layer_idx}"

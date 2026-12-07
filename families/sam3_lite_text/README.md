@@ -37,7 +37,7 @@ TRTMC_NATIVE_BUILD_DIR="$PWD/build" TRTMC_RUNTIME_ROOT="$PWD/build" \
   python3 -m pytest families/sam3_lite_text/tests --e2e-model sam3_lite_text -q
 ```
 
-Tests compare the native tokenizer, every checkpoint tensor, FP32 image/text/core
+Tests compare the native tokenizer, FP32 image/text/core
 boundaries on a small model, checkpoint instance scores, boxes and mask IoU,
 repeated requests, invalid requests, recovery and CLI output. They make no dataset
 segmentation accuracy or performance claim. The car image is a family-local copy
