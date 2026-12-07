@@ -92,7 +92,6 @@ def test_supports_interleaving_and_deepstack(config):
         ("vision_config", "temporal_patch_size", 9, "temporal_patch_size"),
         ("vision_config", "spatial_merge_size", 9, "spatial_merge_size"),
         ("vision_config", "num_position_embeddings", 513**2, "num_position_embeddings"),
-        ("text_config", "hidden_size", 8193, "hidden_size"),
         ("text_config", "sliding_window", 524289, "sliding_window"),
     ],
 )
@@ -106,6 +105,14 @@ def test_rejects_rope_in_full_attention(config):
     rope = config["text_config"]["rope_parameters"]
     rope["full_attention"] = copy.deepcopy(rope["sliding_attention"])
     with pytest.raises(ValueError, match="full_attention"):
+        parse_config(config)
+
+
+def test_rejects_consistent_text_width_above_the_runtime_limit(config):
+    # 513 heads × 16 features = 8208, and three K/V heads divide 513.
+    config["text_config"].update(hidden_size=8208, num_attention_heads=513, num_key_value_heads=3)
+    config["vision_config"]["out_hidden_size"] = 8208
+    with pytest.raises(ValueError, match=r"hidden_size must be an integer in \[1, 8192\]"):
         parse_config(config)
 
 
