@@ -339,7 +339,7 @@ class _Writer:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("precision", "fp16", "fp32 only"),
+        ("precision", "bf16", "fp16 or fp32"),
         ("backend", "trt_rtx", "backend=trt"),
         ("max_batch_size", 2, "max_batch_size"),
         ("tensor_parallel_size", 2, "tensor parallelism"),

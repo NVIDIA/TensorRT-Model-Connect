@@ -9,10 +9,10 @@ embedding space; relevance is the checkpoint's per-pair sigmoid,
 `sigmoid(exp(logit_scale) * cos(image, text) + logit_bias)`, returned as a
 probability.
 
-Scope: float32 (the checkpoint's own precision), one image or one text per request,
-TP1 / CP1, the TensorRT backend. Reduced precision, quantization, batching,
-`Siglip2ForImageClassification` and other image processors are refused at build
-time. The fixed-resolution SigLIP 2 checkpoints publish `model_type: siglip` and the
+Scope: fp16 engines by default (`--precision fp32` builds the checkpoint's own
+precision), one image or one text per request, TP1 / CP1, the TensorRT backend.
+Batching, `Siglip2ForImageClassification` and other image processors are refused at
+build time; `--quantization fp8` is described below. The fixed-resolution SigLIP 2 checkpoints publish `model_type: siglip` and the
 `SiglipModel` graph; they belong to the `siglip` family, not to this one. Only the
 checkpoint above is qualified: other `siglip2` checkpoints resolve to this family and
 build by the same rules, but have not been validated.
@@ -151,3 +151,21 @@ result forms a pair that ranks before it), also with identical ids.
 redistributed by this family. The NaFlex preprocessing adapts code from transformers
 (Apache-2.0), Pillow (MIT-CMU) and PyTorch (BSD-3-Clause); `NOTICE` gives the sources
 and their license texts.
+
+## Precision
+
+Both engines build in fp16 by default; `--precision fp32` builds the previous fp32
+engines (TF32 off). In fp16 the layer norms take their statistics in fp32 and the
+embeddings leave the engines in fp32. Batch 1, TensorRT 11.4, both engines together
+(256-patch budget, 64-token window):
+
+| GPU | fp32 ms | fp16 ms | fp16 vs fp32 | bundle MiB fp32 / fp16 |
+|---|---|---|---|---|
+| B200 | 3.344 | 0.746 | 4.5x | 1466.6 / 751.9 |
+| B300 | 3.204 | 0.686 | 4.7x | 1466.7 / 751.9 |
+
+ImageNet zero-shot (1000 held-out validation images, one per class, prompt
+`This is a photo of <class>.`, PyTorch fp32 and the engines given the same patches):
+top-1 68.7% to 68.8% for fp16 against 68.6% for PyTorch fp32, the same class for 99.6%
+to 99.8% of the images, embedding cosine 0.99995 on average (lowest 0.9994); no non-finite output on
+noise, black and white images and long or empty prompts.
