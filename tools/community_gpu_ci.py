@@ -187,8 +187,6 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if not (snapshot / "config.json").is_file():
-            raise CiError(f"staged checkpoint has no config.json: {repo_id}@{resolved}")
         print(f"Staged checkpoint {repo_id}@{resolved}")
 
 

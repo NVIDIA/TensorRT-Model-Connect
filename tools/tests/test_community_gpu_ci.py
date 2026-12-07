@@ -196,15 +196,14 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
-def test_checkpoint_staging_verifies_the_resolved_revision(
+def test_checkpoint_staging_verifies_the_resolved_revision_without_config_json(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A moving or incomplete checkpoint cannot enter offline E2E execution."""
+    """Immutable model repositories need not provide a Transformers config file."""
     revision = "a" * 40
     snapshot = tmp_path / revision
     snapshot.mkdir()
-    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
     calls: list[tuple[str, str | None, Path]] = []
 
     class FakeApi:
@@ -237,6 +236,17 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+
+
+def test_voice_isolator_offline_manifest_selects_its_pinned_checkpoint():
+    repository = Path(__file__).resolve().parents[2]
+
+    plan = community_gpu_ci.family_plan(repository, "voice_isolator")
+
+    assert plan.testcases == ("voice-isolator-v1-offline-fp32",)
+    assert plan.checkpoints == (
+        ("inworld/voice-isolator", "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970"),
+    )
 
 
 @pytest.mark.parametrize("executor", [None, "python", "native"])
