@@ -40,7 +40,7 @@ def pytest_generate_tests(metafunc):
     }
     owns_model_selection = bool({FAMILY, CASE} & model_selectors)
     family_only = all(
-        Path(argument.split("::", 1)[0]).resolve().is_relative_to(ROOT.resolve())
+        Path(argument.split("::", 1)[0]).resolve().is_relative_to(ROOT.parent.resolve())
         for argument in metafunc.config.args
     )
     if case_selectors and CASE not in case_selectors and (
@@ -165,7 +165,13 @@ def test_checkpoint_e2e(case_name, tmp_path):
 
     swapped_mse = float(np.mean(np.square(native[..., ::-1].astype(np.float64) - reference)))
     swapped_psnr = 99.0 if swapped_mse == 0.0 else 10.0 * math.log10(255.0**2 / swapped_mse)
-    record_evidence("negative_control", {"name": "RGB channel swap", "psnr_db": swapped_psnr})
+    record_evidence("negative_control", {
+        "name": "RGB channel swap",
+        "rgb_samples": native.size,
+        "healthy_psnr_db": psnr,
+        "psnr_db": swapped_psnr,
+        "min_psnr_db": minimum,
+    })
     assert swapped_psnr < minimum, "RGB channel swap must fail the reference criterion"
 
     for language in ("c", "cpp"):

@@ -125,3 +125,12 @@ def test_tokenizer_preflight_checks_runtime_ids():
     tokenizer["model"]["merges"] = ["a b", ["ab", "c"]]
     with pytest.raises(ValueError, match="mixed"):
         validate_tokenizer(json.dumps(tokenizer).encode(), 264)
+
+    tokenizer["model"]["merges"] = []
+    tokenizer["pre_tokenizer"]["split"] = 0
+    with pytest.raises(ValueError, match="layout"):
+        validate_tokenizer(json.dumps(tokenizer).encode(), 264)
+    tokenizer["pre_tokenizer"]["split"] = False
+    duplicate = json.dumps(tokenizer).replace('"split": false', '"split": true, "split": false')
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_tokenizer(duplicate.encode(), 264)

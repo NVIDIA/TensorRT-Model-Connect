@@ -57,7 +57,18 @@ std::int32_t checked_id(const nlohmann::json& value, std::int32_t rows) {
 
 Tokenizer::Tokenizer(std::string_view json, std::int32_t embedding_rows) {
     using Json = nlohmann::json;
-    const auto document = Json::parse(json);
+    std::vector<std::set<std::string>> object_keys;
+    const auto reject_duplicate_keys = [&](int, Json::parse_event_t event, Json& value) {
+        if (event == Json::parse_event_t::object_start)
+            object_keys.emplace_back();
+        else if (event == Json::parse_event_t::object_end)
+            object_keys.pop_back();
+        else if (event == Json::parse_event_t::key &&
+                 !object_keys.back().insert(value.get<std::string>()).second)
+            throw std::invalid_argument("duplicate AuraFlow tokenizer object key");
+        return true;
+    };
+    const auto document = Json::parse(json, reject_duplicate_keys);
     const Json metaspace = {{"type", "Metaspace"},
                             {"replacement", kMarker},
                             {"prepend_scheme", "first"},

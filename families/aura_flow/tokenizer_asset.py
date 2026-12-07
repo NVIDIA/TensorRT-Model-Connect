@@ -6,8 +6,21 @@
 import json
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate AuraFlow tokenizer key {key!r}")
+        result[key] = value
+    return result
+
+
+def _same_json(actual, expected) -> bool:
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def validate_tokenizer(payload: bytes, rows: int) -> None:
-    document = json.loads(payload.decode("utf-8-sig"))
+    document = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_object)
     # Reject JSON values the native UTF-8 parser cannot read, including unpaired
     # Unicode surrogates and the Python decoder's non-standard float constants.
     json.dumps(document, allow_nan=False, ensure_ascii=False).encode("utf-8")
@@ -15,15 +28,15 @@ def validate_tokenizer(payload: bytes, rows: int) -> None:
     post = document["post_processor"]
     if (
         document["normalizer"] is not None
-        or document["pre_tokenizer"] != {
+        or not _same_json(document["pre_tokenizer"], {
             "type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": False,
-        }
+        })
         or post["type"] != "TemplateProcessing"
-        or post["single"] != [
+        or not _same_json(post["single"], [
             {"Sequence": {"id": "A", "type_id": 0}},
             {"SpecialToken": {"id": "</s>", "type_id": 0}},
-        ]
-        or post["special_tokens"]["</s>"]["ids"] != [2]
+        ])
+        or not _same_json(post["special_tokens"]["</s>"]["ids"], [2])
         or model["type"] != "BPE"
         or model["byte_fallback"] is not True
         or any(model[key] is not None for key in ("dropout", "continuing_subword_prefix", "end_of_word_suffix"))
