@@ -269,11 +269,13 @@ def _box_iou(left: list[float], right: list[float]) -> float:
 def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None) -> None:
     """Match native detections to the reference.
 
-    The default score bound is 0.05. A case may set its own `max_score_error`
-    when a detection sits on a low, sensitive score and the fp16 engine moves it
-    further than that across TensorRT releases.
+    The default bounds (box IoU 0.5, score error 0.05) are the fp16 contract. A
+    case may set its own (`min_box_iou`, `max_score_error`): the FP8 case does,
+    so that under-scaled FP8 activation scales, which move boxes and scores,
+    fail while the calibrated FP8 build passes.
     """
     case = case or {}
+    min_iou = float(case.get("min_box_iou", 0.5))
     max_score_error = float(case.get("max_score_error", 0.05))
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
@@ -320,7 +322,7 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
         assert best_match is not None, (
             f"native detection {detection['label']} has no reference match"
         )
-        assert best_iou >= 0.5, (
+        assert best_iou >= min_iou, (
             f"native box={detection['box']} does not overlap "
             f"reference box={reference[best_match]['box']}"
         )
