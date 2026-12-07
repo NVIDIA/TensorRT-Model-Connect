@@ -144,6 +144,21 @@ def build(request, writer):
         if (directory / "special_tokens_map.json").is_file()
         else {}
     )
+    for key in (
+        "additional_special_tokens",
+        "extra_special_tokens",
+        "model_specific_special_tokens",
+        "added_tokens_decoder",
+    ):
+        if tokenizer.get(key) or special_map.get(key):
+            raise ValueError(f"ALIGN WordPiece does not support {key}")
+    if (directory / "added_tokens.json").is_file() and _json(directory, "added_tokens.json"):
+        raise ValueError("ALIGN WordPiece does not support tokens from added_tokens.json")
+    if (directory / "tokenizer.json").is_file() and _json(directory, "tokenizer.json").get(
+        "added_tokens"
+    ):
+        raise ValueError("ALIGN WordPiece does not support added tokens from tokenizer.json")
+
     for key, token in _SPECIAL_TOKENS.items():
         if tokenizer.get(key, token) != token or special_map.get(key, token) != token:
             raise ValueError(f"ALIGN WordPiece requires {key}={token}")

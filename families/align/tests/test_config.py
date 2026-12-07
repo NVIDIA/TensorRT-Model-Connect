@@ -192,3 +192,45 @@ def test_build_identifies_low_precision_checkpoint_tensor(build_with_tokenizer):
 def test_validate_config_reports_missing_topology_fields():
     with pytest.raises(ValueError, match="vision_config"):
         model._validate_config({"model_type": "align"})
+
+
+@pytest.mark.parametrize(
+    "key", ["additional_special_tokens", "extra_special_tokens", "added_tokens_decoder"]
+)
+@pytest.mark.parametrize("from_map", [False, True])
+def test_build_rejects_added_token_declarations(build_with_tokenizer, key, from_map):
+    build, tokens = build_with_tokenizer
+    additional = {"23": {"content": "[unused0]", "special": True}}
+    declaration = {key: additional if key == "added_tokens_decoder" else ["[unused0]"]}
+    with pytest.raises(ValueError, match=key):
+        build(
+            {} if from_map else declaration,
+            "\n".join(tokens).encode(),
+            special_tokens=declaration if from_map else None,
+        )
+
+
+def test_build_rejects_legacy_added_token_file(build_with_tokenizer, tmp_path):
+    build, tokens = build_with_tokenizer
+    (tmp_path / "added_tokens.json").write_text('{"[unused0]": 23}', encoding="utf-8")
+    with pytest.raises(ValueError, match="added_tokens.json"):
+        build({}, "\n".join(tokens).encode())
+
+
+def test_build_rejects_added_tokens_in_tokenizer_json(build_with_tokenizer, tmp_path):
+    build, tokens = build_with_tokenizer
+    (tmp_path / "tokenizer.json").write_text(
+        '{"added_tokens":[{"content":"[unused0]","id":23,"special":true}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="tokenizer.json"):
+        build({}, "\n".join(tokens).encode())
+
+
+def test_build_rejects_model_specific_special_tokens(build_with_tokenizer):
+    build, tokens = build_with_tokenizer
+    with pytest.raises(ValueError, match="model_specific_special_tokens"):
+        build(
+            {"model_specific_special_tokens": {"image_token": "[unused0]"}},
+            "\n".join(tokens).encode(),
+        )
