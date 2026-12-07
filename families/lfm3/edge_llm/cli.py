@@ -7,16 +7,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from tensorrt_model_connect.build import BuildRequest, build as publish_bundle
+from typing import ClassVar
+
+from tensorrt_model_connect.build import build as publish_bundle
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family, resolve_model
 
 
 @dataclass(frozen=True)
-class LFM3BuildRequest(BuildRequest):
-    """Keep the optional builder interpreter on the family request."""
+class LFM3BuildRequest:
+    """Family-owned native and Edge build inputs."""
 
-    edge_builder_python: Path | None = None
-    edge_build_flow: str = "checkpoint-direct"
+    model_dir: Path
+    output_path: Path
+    task: str
+    backend: str
+    precision: str
+    max_sequence_length: int | None
+    quantization: str | None
+    verbose: bool
+    tensor_parallel_size: int
+    edge_builder_python: Path | None
+    edge_build_flow: str
+
+    family: ClassVar[str] = "lfm3"
+    mtp_seq_len: ClassVar[None] = None
+    dynamic_kv_cache: ClassVar[bool] = False
+    image_height: ClassVar[None] = None
+    image_width: ClassVar[None] = None
+    video_num_frames: ClassVar[None] = None
+    graph_transform: ClassVar[None] = None
+    max_batch_size: ClassVar[int] = 1
+    context_parallel_size: ClassVar[int] = 1
+    fp32_layers: ClassVar[tuple[int, ...]] = ()
 
 
 def build(
@@ -43,7 +65,6 @@ def build(
         LFM3BuildRequest(
             model_dir=model_dir,
             output_path=output,
-            family="lfm3",
             task=task,
             backend=backend,
             precision=precision,

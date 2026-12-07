@@ -61,6 +61,14 @@ trtmc inspect lfm3.bundle
 trtmc run lfm3.bundle --prompt "The capital of France is" --max-new-tokens 16
 ```
 
+Without `--edge-builder-python`, the family probes the interpreter running
+`trtmc`. The released Edge builder requires Transformers 5.17.0; the LFM3
+family's HF reference requirements pin 5.23.0. Keep the reference environment
+separate. If `trtmc` uses the family requirements or Model Connect's base
+Transformers pin, pass the absolute path to the matching Edge builder Python.
+Neither the reference pin nor the quality oracle should be changed to enable
+offload.
+
 The default Edge build uses the checkpoint directly. To export ONNX first,
 add `--edge-build-flow onnx`, use an interpreter with the release’s ONNX extras,
 and install the SDK with its ONNX tools. To select a weightless plan, pass

@@ -21,7 +21,7 @@ from .config import DenseLfm3Config, validate_dense_lfm3_config
 from .quantization import Lfm3QuantContext, calibrate_lfm3_fp8, configure_fp8_build
 
 if TYPE_CHECKING:
-    from tensorrt_model_connect.build import BuildRequest
+    from .edge_llm.cli import LFM3BuildRequest
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
@@ -884,7 +884,7 @@ def _positive_int(value: object, name: str) -> int:
     return value
 
 
-def build(request: "BuildRequest", writer: "BundleWriter") -> None:
+def build(request: "LFM3BuildRequest", writer: "BundleWriter") -> None:
     """Build one dense LFM3 bundle without shared model orchestration."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("lfm3 does not support dynamic_kv_cache")
