@@ -17,8 +17,9 @@ from pathlib import Path
 import tensorrt as trt
 
 from . import config as config_module
+from . import quantization
 from .audio import build_audio_network
-from .checkpoint import Checkpoint
+from .checkpoint import Checkpoint, tensor_names
 from .decoder import build_decoder_network
 from .graph import Graph
 from .prompt import INSTRUCTION, prompt_ids, vocabulary
@@ -57,10 +58,13 @@ def _build_audio(ckpt: Checkpoint, cfg, work, limits: dict, verbose: bool):
     return _serialize(builder, network, config, "audio")
 
 
-def _build_decoder(ckpt: Checkpoint, cfg, work, capacity: int, opt_prompt: int, verbose: bool):
+def _build_decoder(ckpt: Checkpoint, cfg, work, capacity: int, opt_prompt: int, verbose: bool,
+                   quantize: str | None = None):
     builder, network, config = _builder(verbose)
     graph = Graph(network, work)
-    build_decoder_network(graph, ckpt, cfg, capacity)
+    quant = quantization.build_quant_context(cfg.text, ckpt, quantize) if quantize else None
+    quantization.configure_build(config, quant)
+    build_decoder_network(graph, ckpt, cfg, capacity, quant)
     text = cfg.text
     opt_prompt = min(opt_prompt, capacity - 1)
     # Profile 0 prefills the whole prompt with an empty cache; profile 1 decodes one token.
@@ -94,8 +98,6 @@ def build(request, writer) -> None:
         raise NotImplementedError("granite_speech does not support video_num_frames")
     if request.image_height is not None or request.image_width is not None:
         raise NotImplementedError("granite_speech takes audio, not an image size")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("granite_speech does not support quantization")
     if request.fp32_layers:
         raise NotImplementedError("granite_speech does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -103,9 +105,17 @@ def build(request, writer) -> None:
     precision = str(request.precision).lower()
     if precision not in _PRECISIONS:
         raise NotImplementedError(f"granite_speech builds {' or '.join(_PRECISIONS)}, not {precision}")
+    quantize = None if request.quantization in {None, "none"} else str(request.quantization).lower()
+    if quantize is not None and quantize not in quantization.FORMATS:
+        raise NotImplementedError(f"granite_speech quantization is none or {' or '.join(quantization.FORMATS)}, "
+                                  f"not {request.quantization}")
+    if quantize is not None and precision != "bf16":
+        raise NotImplementedError(f"granite_speech {quantize} quantization needs precision bf16, not {precision}")
 
     model_dir = Path(request.model_dir)
     cfg = config_module.resolve(model_dir)
+    if quantize is not None:
+        quantization.reject_quantized_checkpoint(model_dir, tensor_names(model_dir))
     capacity = int(request.max_sequence_length or cfg.text.max_position_embeddings)
     if capacity > cfg.text.max_position_embeddings:
         raise ValueError(f"granite_speech max_sequence_length {capacity} exceeds the checkpoint's "
@@ -127,7 +137,7 @@ def build(request, writer) -> None:
         if verbose:
             print(f"[granite_speech] building the {precision} decoder engine", file=sys.stderr)
         opt_prompt = len(prefix) + len(suffix) + cfg.audio_tokens(limits["opt_samples"])
-        plan = _build_decoder(ckpt, cfg, work, capacity, opt_prompt, verbose)
+        plan = _build_decoder(ckpt, cfg, work, capacity, opt_prompt, verbose, quantize)
         with writer.open_section("decoder.plan") as section:
             section.write(memoryview(plan))
         del plan

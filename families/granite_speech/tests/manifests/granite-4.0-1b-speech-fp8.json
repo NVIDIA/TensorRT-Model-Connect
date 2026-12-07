@@ -1,0 +1,26 @@
+{
+  "name": "granite-4.0-1b-speech-fp8",
+  "hf_id": "ibm-granite/granite-4.0-1b-speech",
+  "hf_revision": "bd87ab862416353633ea431fe49b1614003623c5",
+  "bundle": "granite-4.0-1b-speech-fp8.bundle",
+  "family": "granite_speech",
+  "task": "speech_transcription",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "granite-4.0-1b-speech-fp8",
+      "premerge": true,
+      "checkpoint_audio": "multilingual_sample.wav",
+      "max_new_tokens": 200
+    },
+    {
+      "name": "granite-4.0-1b-speech-fp8-twice",
+      "premerge": true,
+      "checkpoint_audio": "multilingual_sample.wav",
+      "repeat": 2,
+      "max_new_tokens": 400
+    }
+  ]
+}

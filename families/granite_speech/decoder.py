@@ -24,6 +24,7 @@ from .checkpoint import Checkpoint
 from .config import GraniteSpeechConfig, Text
 from .constants import rope_tables
 from .graph import Graph
+from .quantization import checkpoint_name, projection_name
 
 
 def _rotate(g: Graph, x: trt.ITensor, cos: trt.ITensor, sin: trt.ITensor, heads: int, dim: int) -> trt.ITensor:
@@ -37,14 +38,23 @@ def _rotate(g: Graph, x: trt.ITensor, cos: trt.ITensor, sin: trt.ITensor, heads:
     return g.add(g.mul(x, cos), g.mul(rotated, sin))
 
 
-def _attention(g: Graph, ckpt: Checkpoint, text: Text, normed: trt.ITensor, base: str, cos, sin,
+def _project(g: Graph, ckpt: Checkpoint, quant, tensor: trt.ITensor, layer: int, projection: str) -> trt.ITensor:
+    """One bias-free projection of decoder layer ``layer``: quantized when ``quant`` holds it, else BF16."""
+    if quant is not None:
+        out = quant.matmul(g.network, tensor, projection_name(layer, projection))
+        if out is not None:
+            return out
+    return g.linear(tensor, ckpt.tensor(checkpoint_name(layer, projection)))
+
+
+def _attention(g: Graph, ckpt: Checkpoint, quant, text: Text, normed: trt.ITensor, layer: int, cos, sin,
                past_key, past_value, mask: trt.ITensor, new: trt.ITensor,
                total: trt.ITensor) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     heads, kv_heads, dim = text.num_heads, text.num_kv_heads, text.head_dim
     group = heads // kv_heads
-    q = g.reshape(g.linear(normed, ckpt.tensor(base + "q_proj.weight")), (-1, heads, dim))
-    k = g.reshape(g.linear(normed, ckpt.tensor(base + "k_proj.weight")), (-1, kv_heads, dim))
-    v = g.linear(normed, ckpt.tensor(base + "v_proj.weight"))  # [S, kv_width]
+    q = g.reshape(_project(g, ckpt, quant, normed, layer, "self_attn.q_proj"), (-1, heads, dim))
+    k = g.reshape(_project(g, ckpt, quant, normed, layer, "self_attn.k_proj"), (-1, kv_heads, dim))
+    v = _project(g, ckpt, quant, normed, layer, "self_attn.v_proj")  # [S, kv_width]
     q = _rotate(g, q, cos, sin, heads, dim)
     k = g.reshape(_rotate(g, k, cos, sin, kv_heads, dim), (-1, text.kv_width))
     keys = g.transpose(g.reshape(g.concat([past_key, k], 0), (-1, kv_heads, dim)), (1, 0, 2))
@@ -59,7 +69,7 @@ def _attention(g: Graph, ckpt: Checkpoint, text: Text, normed: trt.ITensor, base
     probs = g.reshape_to(probs, g.concat([g.i64([kv_heads]), g.mul(new, g.i64([group])), total], 0))
     attended = g.matmul(probs, values)  # [kv, group*S, dim]
     rows = g.reshape(g.transpose(g.reshape(attended, (heads, -1, dim)), (1, 0, 2)), (-1, heads * dim))
-    out = g.linear(rows, ckpt.tensor(base + "o_proj.weight"))
+    out = _project(g, ckpt, quant, rows, layer, "self_attn.o_proj")
     return out, k, v
 
 
@@ -73,7 +83,8 @@ def _causal_mask(g: Graph, new: trt.ITensor, past: trt.ITensor, total: trt.ITens
     return g.reshape_to(g.masked_scores(visible), g.concat([g.i64([1, 1]), new, total], 0))
 
 
-def build_decoder_network(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeechConfig, capacity: int) -> None:
+def build_decoder_network(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeechConfig, capacity: int, quant=None) -> None:
+    """The decoder network; ``quant`` (a ``quantization.QuantContext``) routes its projections, ``None`` keeps BF16."""
     text = cfg.text
     hidden = text.hidden_size
     net = g.network
@@ -104,7 +115,7 @@ def build_decoder_network(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeechConfig, 
     for index in range(text.num_layers):
         base = f"language_model.model.layers.{index}."
         normed = g.rms_norm(x, ckpt.tensor(base + "input_layernorm.weight"), text.rms_norm_eps)
-        out, key, value = _attention(g, ckpt, text, normed, base + "self_attn.", cos, sin,
+        out, key, value = _attention(g, ckpt, quant, text, normed, index, cos, sin,
                                      pasts[index][0], pasts[index][1], mask, new, total)
         key.name = f"present_key_{index}"
         value.name = f"present_value_{index}"
@@ -112,9 +123,9 @@ def build_decoder_network(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeechConfig, 
         net.mark_output(value)
         x = g.add(x, g.scale(out, text.residual_multiplier))
         normed = g.rms_norm(x, ckpt.tensor(base + "post_attention_layernorm.weight"), text.rms_norm_eps)
-        gate = g.silu(g.linear(normed, ckpt.tensor(base + "mlp.gate_proj.weight")))
-        up = g.linear(normed, ckpt.tensor(base + "mlp.up_proj.weight"))
-        mlp = g.linear(g.mul(gate, up), ckpt.tensor(base + "mlp.down_proj.weight"))
+        gate = g.silu(_project(g, ckpt, quant, normed, index, "mlp.gate_proj"))
+        up = _project(g, ckpt, quant, normed, index, "mlp.up_proj")
+        mlp = _project(g, ckpt, quant, g.mul(gate, up), index, "mlp.down_proj")
         x = g.add(x, g.scale(mlp, text.residual_multiplier))
 
     last = g.slice(x, g.concat([g.sub(new, g.i64([1])), g.i64([0])], 0), (1, hidden))
