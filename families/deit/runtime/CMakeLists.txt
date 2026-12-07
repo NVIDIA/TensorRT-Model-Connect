@@ -56,4 +56,24 @@ if(TRTMC_BUILD_TESTS)
     NAME deit_image_preprocess
     COMMAND test_deit_image_preprocess
   )
+  # Count libc rounding calls in a separate source-level test. The linker
+  # cannot wrap calls already bound inside the family shared library.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+      AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-Wl,--wrap=lroundf" TRTMC_DEIT_CAN_WRAP_LROUNDF)
+    if(TRTMC_DEIT_CAN_WRAP_LROUNDF)
+      add_executable(test_deit_resize_work
+        image_preprocess.cpp
+        ${PROJECT_SOURCE_DIR}/families/deit/tests/cpp/test_resize_work.cpp
+      )
+      target_include_directories(test_deit_resize_work PRIVATE ${PROJECT_SOURCE_DIR})
+      target_compile_options(test_deit_resize_work PRIVATE
+        -Wall -Wextra -Wpedantic -fno-builtin-lroundf
+      )
+      target_link_options(test_deit_resize_work PRIVATE "-Wl,--wrap=lroundf")
+      target_link_libraries(test_deit_resize_work PRIVATE m)
+      add_test(NAME deit_resize_work COMMAND test_deit_resize_work)
+    endif()
+  endif()
 endif()

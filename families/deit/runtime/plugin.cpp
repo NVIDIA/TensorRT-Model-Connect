@@ -7,7 +7,9 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -59,19 +61,41 @@ nlohmann::json read_runtime_json(const std::vector<char>& data) {
     return Json::parse(data.begin(), data.end(), unique_keys);
 }
 
+std::array<float, 3> read_rgb_stats(const nlohmann::json& json, const char* key) {
+    const auto& values = json.at(key);
+    std::array<float, 3> stats{};
+    if (!values.is_array() || values.size() != stats.size())
+        throw std::runtime_error(std::string("deit runtime.json requires three values for ") + key);
+    for (std::size_t i = 0; i < stats.size(); ++i) {
+        if (!values[i].is_number())
+            throw std::runtime_error(std::string("deit runtime.json requires numeric ") + key);
+        const auto value = values[i].get<double>();
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+            throw std::runtime_error(std::string("deit runtime.json has out-of-range ") + key);
+        stats[i] = static_cast<float>(value);
+    }
+    return stats;
+}
+
 DeitRuntimeConfig parse_config(const std::vector<char>& data) {
     const auto json = read_runtime_json(data);
     DeitRuntimeConfig config;
     config.preprocess.image_size = positive_size(json, "image_size");
     config.preprocess.resize_size = positive_size(json, "resize_size");
-    config.preprocess.image_mean = json.at("image_mean").get<std::array<float, 3>>();
-    config.preprocess.image_std = json.at("image_std").get<std::array<float, 3>>();
+    config.preprocess.image_mean = read_rgb_stats(json, "image_mean");
+    config.preprocess.image_std = read_rgb_stats(json, "image_std");
     config.labels = json.at("labels").get<std::vector<std::string>>();
     config.vocabulary_id = json.at("vocabulary_id").get<std::string>();
     validate_deit_preprocess_config(config.preprocess);
     if (config.labels.empty() ||
         config.labels.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::runtime_error("deit runtime.json has invalid class labels");
+    }
+    if (config.vocabulary_id.empty() &&
+        std::any_of(config.labels.begin(), config.labels.end(),
+                    [](const std::string& label) { return label.empty(); })) {
+        throw std::runtime_error(
+            "deit runtime.json requires names for classes without a vocabulary");
     }
     config.num_classes = static_cast<std::int32_t>(config.labels.size());
     return config;

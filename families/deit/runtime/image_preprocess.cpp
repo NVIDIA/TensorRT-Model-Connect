@@ -88,14 +88,47 @@ std::uint8_t to_byte(float value) {
     return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
 }
 
-void accumulate_horizontal_row(const float* source, const std::vector<Span>& horizontal,
-                               std::int32_t vertical_coefficient, std::vector<std::uint8_t>& row,
-                               std::vector<std::int64_t>& sums) {
-    std::transform(source, source + row.size(), row.begin(), to_byte);
+void resize_horizontal_row(const float* source, const std::vector<Span>& horizontal,
+                           std::vector<std::uint8_t>& input_row,
+                           std::vector<std::uint8_t>& resized_row) {
+    std::transform(source, source + input_row.size(), input_row.begin(), to_byte);
     for (std::size_t x = 0; x < horizontal.size(); ++x) {
         for (std::size_t channel = 0; channel < kChannels; ++channel) {
-            const auto byte = convolve_rgb_channel(row.data() + channel, horizontal[x]);
-            sums[x * kChannels + channel] += static_cast<std::int64_t>(byte) * vertical_coefficient;
+            resized_row[x * kChannels + channel] =
+                convolve_rgb_channel(input_row.data() + channel, horizontal[x]);
+        }
+    }
+}
+
+std::size_t span_end(const Span& span) {
+    return span.first + span.coefficients.size();
+}
+
+void accumulate_vertical(const float* source, std::size_t row_values,
+                         const std::vector<Span>& horizontal, const std::vector<Span>& vertical,
+                         std::vector<std::int64_t>& sums) {
+    std::vector<std::uint8_t> input_row(row_values);
+    std::vector<std::uint8_t> resized_row(horizontal.size() * kChannels);
+    std::size_t first = 0;
+    std::size_t end = 0;
+
+    // Filter spans have monotone starts and ends. Sweep the participating source
+    // rows once and reuse each quantized horizontal result across active spans.
+    for (auto y = vertical.front().first; y < span_end(vertical.back()); ++y) {
+        while (first < end && span_end(vertical[first]) <= y)
+            ++first;
+        while (end < vertical.size() && vertical[end].first <= y)
+            ++end;
+        if (first == end)
+            continue;
+
+        resize_horizontal_row(source + y * row_values, horizontal, input_row, resized_row);
+        for (auto output_y = first; output_y < end; ++output_y) {
+            const auto& span = vertical[output_y];
+            const auto coefficient = span.coefficients[y - span.first];
+            auto* output = sums.data() + output_y * resized_row.size();
+            for (std::size_t i = 0; i < resized_row.size(); ++i)
+                output[i] += static_cast<std::int64_t>(resized_row[i]) * coefficient;
         }
     }
 }
@@ -140,20 +173,13 @@ std::vector<float> preprocess_deit_image(const float* image_pixels, std::int32_t
     const auto size = vertical.size();
     const auto plane = size * size;
     std::vector<float> output(kChannels * plane);
-    std::vector<std::uint8_t> row(row_values);
-    std::vector<std::int64_t> sums(size * kChannels);
-    // Keep one source row and one destination row of intermediate values.
-    // Quantize each horizontal result to eight bits before weighting it vertically.
+    // The accumulator size follows the model crop, independent of source height.
+    std::vector<std::int64_t> sums(kChannels * plane, kCoefficientScale / 2);
+    accumulate_vertical(image_pixels, row_values, horizontal, vertical, sums);
     for (std::size_t y = 0; y < size; ++y) {
-        std::fill(sums.begin(), sums.end(), kCoefficientScale / 2);
-        const auto& span = vertical[y];
-        for (std::size_t index = 0; index < span.coefficients.size(); ++index) {
-            const auto* source = image_pixels + (span.first + index) * row_values;
-            accumulate_horizontal_row(source, horizontal, span.coefficients[index], row, sums);
-        }
         for (std::size_t x = 0; x < size; ++x) {
             for (std::size_t channel = 0; channel < kChannels; ++channel) {
-                const auto byte = rounded_byte(sums[x * kChannels + channel]);
+                const auto byte = rounded_byte(sums[(y * size + x) * kChannels + channel]);
                 const auto pixel = static_cast<float>(static_cast<double>(byte) * kByteToUnit);
                 output[channel * plane + y * size + x] =
                     (pixel - config.image_mean[channel]) / config.image_std[channel];
