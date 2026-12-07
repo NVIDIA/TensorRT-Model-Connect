@@ -42,19 +42,23 @@ def multiply(network, left, right) -> trt.ITensor:
     return _elementwise(network, left, right, trt.ElementWiseOperation.PROD)
 
 
-def linear(network, rows, weight, bias) -> trt.ITensor:
+def linear(network, rows, weight, bias, *, matmul=None) -> trt.ITensor:
     """``rows @ weight.T + bias`` for rows ``[tokens, in]`` and a torch.nn.Linear weight ``[out, in]``.
 
-    The weight and bias take the type of ``rows``.
+    The weight and bias take the type of ``rows``. ``matmul`` (``(network, rows) -> product``) replaces the matrix
+    product, which is how an FP8 projection takes its place.
     """
 
     dtype = _np_dtype(rows)
-    product = network.add_matrix_multiply(
-        rows,
-        trt.MatrixOperation.NONE,
-        constant(network, weight, dtype),
-        trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
+    if matmul is not None:
+        product = matmul(network, rows)
+    else:
+        product = network.add_matrix_multiply(
+            rows,
+            trt.MatrixOperation.NONE,
+            constant(network, weight, dtype),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
     return add(network, product, constant(network, np.asarray(bias).reshape(1, -1), dtype))
 
 

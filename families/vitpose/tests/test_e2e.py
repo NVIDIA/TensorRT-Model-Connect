@@ -549,6 +549,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
         )
