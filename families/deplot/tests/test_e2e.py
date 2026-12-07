@@ -48,14 +48,18 @@ def pytest_generate_tests(metafunc):
 def _checkpoint():
     path = os.environ.get("TRTMC_DEPLOT_MODEL_DIR")
     if path:
-        return Path(path)
+        root = Path(path)
+        return root, {"model_dir": str(root), "source": "local_override"}
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    repo_id, revision = MANIFEST["hf_id"], MANIFEST["hf_revision"]
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
+    return root, {
+        "model_dir": str(root),
+        "source": "hub_snapshot",
+        "hf_id": repo_id,
+        "hf_revision": revision,
+    }
 
 
 def _charts(case):
@@ -204,7 +208,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     assert case["reference_precision"] == "fp32"
     check_graph()
-    root = _checkpoint()
+    root, checkpoint_evidence = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
@@ -216,14 +220,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert consumer.is_file() and (native_build / "deplot_preprocess").is_file()
     images = _charts(case)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence(
-        "checkpoint",
-        {
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-            "model_dir": str(root),
-        },
-    )
+    record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("preprocessing"):
         processor, inputs, requests = _preprocessing(
             root, images, native_build, tmp_path, case["patch_atol"]
