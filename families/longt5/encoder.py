@@ -108,9 +108,12 @@ class EncoderAttention:
         return g.sum(hidden, g.linear(shuffle.get_output(0), f"{name}.o"))
 
 
-def build_encoder(config, weights, slots, verbose, precision="fp32"):
+def build_encoder(config, weights, slots, verbose, precision="fp32", fp8_scales=None):
     _logger, builder, network, options = network_builder(verbose)
-    g = Graph(network, weights, config.epsilon, precision)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, weights, config.epsilon, precision, fp8_scales)
     token_ids = network.add_input("input_ids", trt.int32, (slots,))
     source_length = network.add_input("source_length", trt.int32, (1,))
     full_blocks = network.add_input("full_blocks", trt.int32, (1,))
