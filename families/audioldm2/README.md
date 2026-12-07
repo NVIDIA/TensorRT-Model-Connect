@@ -20,7 +20,19 @@ python -m tensorrt_model_connect build CHECKPOINT -o audioldm2.bundle \
 trtmc generate-audio-diffusion audioldm2.bundle --prompt 'A dog is barking.' \
   --num-steps 2 --guidance-scale 3.5 --duration-seconds 2.56 \
   --seed 437 --output audio.wav
-pytest families/audioldm2/tests --e2e-model audioldm2
+```
+
+For local E2E validation, install the family dependencies, stage the pinned
+checkpoint in the Hub cache, and build the native CLI and consumers.
+
+```sh
+python -m pip install -r families/audioldm2/requirements.txt
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON -DTRTMC_BUILD_FAMILIES=audioldm2
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_audioldm2 \
+  audioldm2_e2e audioldm2_tokenizer
+TRTMC_RUNTIME_ROOT="$PWD/build" TRTMC_NATIVE_BUILD_DIR="$PWD/build" \
+  TRTMC_BINARY="$PWD/build/trtmc" PYTHONPATH=core/builder:apps/benchmark:. \
+  python -m pytest families/audioldm2/tests --e2e-model audioldm2 -q
 ```
 
 A nonnegative seed reproduces native Gaussian latent generation. Seed minus one
