@@ -5,7 +5,9 @@
 #include "families/glm4v/runtime/pipeline.h"
 #include "families/glm4v/runtime/preprocess.h"
 #include "families/glm4v/runtime/positions.h"
+#include "trtmc/internal/config.h"
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <stdexcept>
 namespace trtmc::glm4v {
@@ -42,11 +44,11 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         request.guidance_scale != -1 || request.cfg_scale != -1 || request.num_steps != -1 || request.sde_gamma != -1 ||
         !request.initial_latents.empty() || !request.condition_latents.empty() || !request.condition_mask.empty() ||
         !request.sampling_steps.empty() || !request.sde_noises.empty())
-        throw std::invalid_argument("glm4v supports raw image-conditioned greedy generation");
+        throw internal::ConfigError("glm4v supports raw image-conditioned greedy generation");
     auto ids = tokenizer_.encode_prompt(prompt, request.use_chat_template, request.system_prompt);
     if (request.max_new_tokens <= 0 || request.max_new_tokens > config_.capacity ||
         ids.size() + static_cast<std::size_t>(request.max_new_tokens) > static_cast<std::size_t>(config_.capacity))
-        throw std::invalid_argument("glm4v prompt and generation exceed the bundle sequence capacity");
+        throw internal::ConfigError("glm4v prompt and generation exceed the bundle sequence capacity");
     auto prepared = preprocess(pixels, height, width);
     auto images = output(vision_->forward({{"pixel_values", tensor(prepared.data(), {256, 1176})}}),
         "image_features", {1, config_.latent_queries, config_.hidden_size});
@@ -56,12 +58,14 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         std::copy(ids.begin(), ids.end(), input.begin());
         auto positions = image_positions(ids, config_.capacity);
         std::int32_t last = static_cast<std::int32_t>(ids.size()) - 1;
-        const auto logits = output(text_->forward({
+        auto logits = output(text_->forward({
             {"input_ids", tensor(input.data(), {1, config_.capacity}, DType::kInt32)},
             {"image_indices", tensor(positions.image_indices.data(), {1, config_.capacity}, DType::kInt32)},
             {"position_ids", tensor(positions.coordinates.data(), {3, config_.capacity}, DType::kInt32)},
             {"image_features", tensor(images.data(), {1, config_.latent_queries, config_.hidden_size})},
             {"last_index", tensor(&last, {1}, DType::kInt32)}}), "logits", {1, 1, config_.vocab_size});
+        // The generated sequence must retain exactly one image block.
+        logits[151343] = -std::numeric_limits<float>::infinity();
         const auto id = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         result.token_ids.push_back(id);
         const bool eos = request.eos_token_id >= 0 ? id == request.eos_token_id :

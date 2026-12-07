@@ -21,6 +21,9 @@ int main(int argc, char** argv) {
             result["raw_positions"].push_back(trtmc::glm4v::image_positions(raw, 256).coordinates);
             result["chat_positions"].push_back(trtmc::glm4v::image_positions(chat, 256).coordinates);
         }
+        result["raw_ids"] = nlohmann::json::array();
+        for (const auto& prompt : requests.value("raw_prompts", nlohmann::json::array()))
+            result["raw_ids"].push_back(tokenizer.encode(prompt));
         for (const auto& ids : requests.at("decode")) result["decoded"].push_back(tokenizer.decode(ids.get<std::vector<std::int32_t>>()));
         std::cout << result.dump() << '\n'; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

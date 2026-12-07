@@ -76,7 +76,7 @@ def fixtures():
     return [image, checker, image.copy(), image.copy()]
 
 
-def check_inputs(root, runtime, tmp_path, processor, images):
+def check_inputs(root, native_build, tmp_path, processor, images):
     from PIL import Image
     from types import SimpleNamespace
     from transformers import Glm4vConfig
@@ -106,15 +106,19 @@ def check_inputs(root, runtime, tmp_path, processor, images):
     inputs = tmp_path / "tokenizer-inputs.json"
     tokenizer_file = tmp_path / "effective-tokenizer.json"
     tokenizer_file.write_text(json.dumps(runtime_tokenizer(root)))
-    inputs.write_text(json.dumps({"prompts": prompts, "decode": decode_ids}, ensure_ascii=False))
+    long_prompt = "a" * 100_000
+    inputs.write_text(json.dumps(
+        {"prompts": prompts, "decode": decode_ids, "raw_prompts": [long_prompt]}, ensure_ascii=False
+    ))
     result = subprocess.run(
-        [str(runtime / "glm4v_tokenizer"), str(tokenizer_file), str(inputs)],
+        [str(native_build / "glm4v_tokenizer"), str(tokenizer_file), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     )
     actual = json.loads(result.stdout)
+    assert actual["raw_ids"] == [processor.tokenizer.encode(long_prompt, add_special_tokens=False)]
     for i, prompt in enumerate(prompts):
         for chat in (False, True):
             text = "<|begin_of_image|><|image|><|end_of_image|>" + prompt
@@ -150,7 +154,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
             [
-                str(runtime / "glm4v_preprocess"),
+                str(native_build / "glm4v_preprocess"),
                 str(source),
                 *map(str, image.shape[:2]),
                 str(destination),
@@ -213,7 +217,8 @@ def reference(root, images, case, processor, tmp_path):
                 pixels=inputs.pixel_values.cpu().numpy(),
             )
             output = model.generate(
-                **inputs, max_new_tokens=case["max_new_tokens"], do_sample=False, use_cache=False
+                **inputs, max_new_tokens=case["max_new_tokens"], do_sample=False, use_cache=False,
+                suppress_tokens=[151343],
             )
             ids = output[0, inputs.input_ids.shape[1] :].tolist()
             expected.append(
@@ -240,7 +245,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert (runtime / "libtrtmc_model_glm4v.so").is_file()
     processor = processor_for(root)
     images = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, images)
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "glm4v_preprocess", "glm4v_tokenizer", "glm4v_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -299,7 +312,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "glm4v_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "glm4v_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -308,7 +321,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "run",
             str(bundle),
             "--runtime-root",

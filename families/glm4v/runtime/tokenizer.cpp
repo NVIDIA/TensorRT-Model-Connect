@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/glm4v/runtime/tokenizer.h"
-#include <limits>
+#include "trtmc/internal/config.h"
+#include <functional>
+#include <queue>
+#include <tuple>
 #include <stdexcept>
 #include <unicode/utf8.h>
 
@@ -69,21 +72,51 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
             for (unsigned char byte : raw) encoded += symbols_[byte];
             const auto complete = vocab_.find(encoded);
             if (complete != vocab_.end()) { result.push_back(complete->second); continue; }
-            std::vector<std::int32_t> ids;
-            for (unsigned char byte : raw) ids.push_back(bytes_[byte]);
-            for (;;) {
-                int best = std::numeric_limits<int>::max();
-                std::size_t position = ids.size(); std::int32_t replacement = 0;
-                for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
-                    const auto found = merges_.find(pair_key(ids[i], ids[i + 1]));
-                    if (found != merges_.end() && found->second.first < best) {
-                        best = found->second.first; position = i; replacement = found->second.second;
-                    }
-                }
-                if (position == ids.size()) break;
-                ids[position] = replacement; ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(position + 1));
+            struct Symbol {
+                std::int32_t id;
+                std::size_t previous;
+                std::size_t next;
+                bool active = true;
+            };
+            const auto end = raw.size();
+            std::vector<Symbol> symbols;
+            symbols.reserve(end);
+            for (std::size_t i = 0; i < end; ++i)
+                symbols.push_back({bytes_[static_cast<unsigned char>(raw[i])],
+                                   i == 0 ? end : i - 1, i + 1});
+
+            // Rank and original left position preserve the tokenizer's merge order.
+            using Candidate = std::tuple<int, std::size_t, std::size_t, std::int32_t,
+                                         std::int32_t, std::int32_t>;
+            std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> pending;
+            const auto add_pair = [&](std::size_t left) {
+                if (left == end || symbols[left].next == end)
+                    return;
+                const auto right = symbols[left].next;
+                const auto first = symbols[left].id;
+                const auto second = symbols[right].id;
+                if (const auto merge = merges_.find(pair_key(first, second)); merge != merges_.end())
+                    pending.emplace(merge->second.first, left, right, first, second, merge->second.second);
+            };
+            for (std::size_t i = 0; i < end; ++i)
+                add_pair(i);
+            while (!pending.empty()) {
+                const auto [rank, left, right, first, second, replacement] = pending.top();
+                pending.pop();
+                auto& a = symbols[left];
+                auto& b = symbols[right];
+                if (!a.active || !b.active || a.next != right || a.id != first || b.id != second)
+                    continue;
+                a.id = replacement;
+                a.next = b.next;
+                b.active = false;
+                if (a.next != end)
+                    symbols[a.next].previous = left;
+                add_pair(a.previous);
+                add_pair(left);
             }
-            result.insert(result.end(), ids.begin(), ids.end());
+            for (std::size_t i = 0; i < end; i = symbols[i].next)
+                result.push_back(symbols[i].id);
         }
         if (U_FAILURE(status)) throw std::runtime_error("glm4v tokenizer matching failed");
     };
@@ -106,8 +139,8 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
 
 std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt, bool chat, const std::string& system) const {
     if (prompt.find("<|image|>") != std::string::npos || prompt.find("<|video|>") != std::string::npos)
-        throw std::invalid_argument("glm4v inserts its one-image prefix automatically");
-    if (!chat && !system.empty()) throw std::invalid_argument("glm4v system prompt requires chat templating");
+        throw internal::ConfigError("glm4v inserts its one-image prefix automatically");
+    if (!chat && !system.empty()) throw internal::ConfigError("glm4v system prompt requires chat templating");
     std::string prepared;
     if (chat) {
         prepared = "[gMASK]<sop>";
