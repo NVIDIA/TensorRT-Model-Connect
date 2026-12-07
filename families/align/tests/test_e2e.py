@@ -45,13 +45,37 @@ def pytest_generate_tests(metafunc):
         if item.strip()
     }
     name = CASE["name"]
-    if (models and not models.intersection({FAMILY, MANIFEST["name"], name})) or (
-        names and name not in names
-    ):
-        metafunc.parametrize("case_name", [])
+    if models and not models.intersection({FAMILY, MANIFEST["name"], name}):
+        metafunc.parametrize(
+            "case_name",
+            [pytest.param(name, marks=pytest.mark.skip(reason="other family selected"))],
+        )
         return
+    if models and names and name not in names:
+        raise pytest.UsageError("ALIGN was selected but no requested testcase belongs to it")
     mark = () if models or names else pytest.mark.skip(reason="requires an explicit E2E selector")
     metafunc.parametrize("case_name", [pytest.param(name, marks=mark, id=name)])
+
+
+def _check_testcase_selection(request, case_name):
+    requested = {
+        item.strip()
+        for group in request.config.getoption("--e2e-testcase") or []
+        for item in group.split(",")
+        if item.strip()
+    }
+    if not requested:
+        return
+    collected = {
+        item.callspec.params.get("case_name")
+        for item in request.session.items
+        if hasattr(item, "callspec") and item.name.startswith("test_")
+    }
+    missing = requested - collected
+    if missing:
+        pytest.fail(f"Unknown E2E testcases: {', '.join(sorted(missing))}")
+    if case_name not in requested:
+        pytest.skip("other family selected")
 
 
 def _required_path(value: str | None, label: str) -> Path:
@@ -166,9 +190,10 @@ def _reference(model_dir, image_path, queries):
 @pytest.mark.e2e
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
-def test_official_checkpoint_e2e(case_name, tmp_path):
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
     import numpy as np
 
+    _check_testcase_selection(request, case_name)
     assert case_name == CASE["name"]
     model_dir = _model_dir(MANIFEST)
     binary, runtime_root = _runtime()

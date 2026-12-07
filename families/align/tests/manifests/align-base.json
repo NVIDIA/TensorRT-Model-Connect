@@ -11,7 +11,7 @@
     {
       "name": "align-base",
       "premerge": true,
-      "test_image": "data/test_img.jpeg",
+      "test_image": "data/test_img.png",
       "query": "a photo of a car",
       "negative_query": "a photo of a cat"
     }

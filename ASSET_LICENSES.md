@@ -43,7 +43,6 @@ The following paths contain byte-identical copies of an original photograph
 provided by the project maintainer who took the photograph and authorized its
 inclusion and redistribution in this repository under the Apache License 2.0:
 
-- `families/align/tests/data/test_img.jpeg`
 - `families/blip2/tests/data/test_img.jpeg`
 - `families/clipseg/tests/data/test_img.jpeg`
 - `families/chinese_clip/tests/data/test_img.jpeg`
@@ -110,6 +109,7 @@ and saved losslessly as PNG (its pixels equal Pillow's decode of the
 
 Byte-identical copies of that PNG are stored at:
 
+- `families/align/tests/data/test_img.png`
 - `families/aria/tests/data/test_img.png`
 - `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`

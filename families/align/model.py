@@ -56,6 +56,7 @@ def _validate_config(config):
         or vision["pooling_type"] != "mean"
         or vision["hidden_act"] != "swish"
         or blocks(vision)[-1].outputs != projection
+        or text["vocab_size"] != 30522
         or text["hidden_act"] != "gelu"
         or text["position_embedding_type"] != "absolute"
         or text["max_position_embeddings"] < _TEXT_LENGTH

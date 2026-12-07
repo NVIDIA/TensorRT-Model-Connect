@@ -37,6 +37,13 @@ std::unique_ptr<ITrtModule> engine(const FamilyContext& context, const char* nam
     return module;
 }
 
+void require_tensor(const ITrtModule& module, const char* name, DType dtype,
+                    const std::vector<std::int64_t>& shape, bool input) {
+    const bool present = input ? module.has_input(name) : module.has_output(name);
+    if (!present || module.tensor_dtype(name) != dtype || module.tensor_shape(name) != shape)
+        throw std::runtime_error(std::string("Invalid ALIGN engine tensor ") + name);
+}
+
 std::span<const float> features(const TensorMap& outputs) {
     const auto found = outputs.find("features");
     if (found == outputs.end())
@@ -125,5 +132,14 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     WordPiece tokenizer({vocab.data(), vocab.size()});
     auto vision = engine(context, "vision.plan");
     auto text = engine(context, "text.plan");
+    if (tokenizer.size() != 30522 || vision->input_info().size() != 1 ||
+        text->input_info().size() != 2)
+        throw std::invalid_argument("Unexpected ALIGN vocabulary or engine inputs");
+    require_tensor(*vision, "pixel_values", trtmc::DType::kFloat32, {1, 3, kImageSize, kImageSize},
+                   true);
+    require_tensor(*text, "input_ids", trtmc::DType::kInt32, {kTextLength}, true);
+    require_tensor(*text, "attention_bias", trtmc::DType::kFloat32, {1, 1, kTextLength}, true);
+    require_tensor(*vision, "features", trtmc::DType::kFloat32, {1, kProjection}, false);
+    require_tensor(*text, "features", trtmc::DType::kFloat32, {1, kProjection}, false);
     return new Pipeline(std::move(vision), std::move(text), std::move(tokenizer), temperature);
 }

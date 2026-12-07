@@ -28,6 +28,7 @@ class WordPiece {
   public:
     explicit WordPiece(std::string_view vocabulary);
     TextInputs encode(std::string_view text) const;
+    std::size_t size() const noexcept { return vocab_.size(); }
 
   private:
     std::unordered_map<std::string, std::int32_t> vocab_;

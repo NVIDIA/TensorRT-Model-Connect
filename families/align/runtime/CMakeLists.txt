@@ -4,6 +4,7 @@
 find_package(ICU REQUIRED COMPONENTS uc)
 
 add_library(trtmc_model_align SHARED preprocess.cpp plugin.cpp)
+target_compile_features(trtmc_model_align PRIVATE cxx_std_20)
 target_include_directories(trtmc_model_align PRIVATE
   ${PROJECT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/core/runtime/include
@@ -25,6 +26,7 @@ install(TARGETS trtmc_model_align LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_align_preprocess ../tests/cpp/test_preprocess.cpp preprocess.cpp)
+  target_compile_features(test_align_preprocess PRIVATE cxx_std_20)
   target_include_directories(test_align_preprocess PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(test_align_preprocess PRIVATE ICU::uc)
   target_compile_options(test_align_preprocess PRIVATE -Wall -Wextra -Wpedantic)
