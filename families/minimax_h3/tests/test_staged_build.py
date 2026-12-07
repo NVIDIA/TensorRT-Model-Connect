@@ -423,6 +423,22 @@ def test_standard_turbo_plan_reuse_requires_matching_cuda_target(tmp_path, monke
     run("fresh.bundle")
     state = json.loads((options["plans_dir"] / "build_state.json").read_text())
     assert state["gpu_target"] == {"gpu": "Test GPU", "sm": 103, "multiprocessors": 160}
+    _, sections = _read_bundle(tmp_path / "fresh.bundle")
+    config = json.loads(sections["runtime.json"])
+    expected_sections = [f"denoiser_tail_{i}_plan" for i in range(7)]
+    expected_ranges = [[start, start + 7] for start in range(1, 50, 7)]
+    for metadata in (state["turbo"], config):
+        assert metadata["denoiser_tail_layout"] == "seven_by_seven_v1"
+        assert metadata["denoiser_tail_layer_ranges"] == expected_ranges
+        assert metadata["denoiser_tail_sections"] == expected_sections
+    assert [
+        name
+        for name in config["bundle_loading"]["lazy_sections"]
+        if name.startswith("denoiser_tail")
+    ] == expected_sections
+    assert set(name for name in sections if name.startswith("denoiser_tail")) == set(
+        expected_sections
+    )
     monkeypatch.setattr(
         staged_build, "_run_component", lambda *_a, **_kw: pytest.fail("unexpected rebuild")
     )

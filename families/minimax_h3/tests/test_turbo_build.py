@@ -87,9 +87,11 @@ def test_runtime_metadata_never_enables_turbo_cache_or_unauthenticated_ref_workf
         "conditioning",
         "public_workflows",
         "text_encoder_sections",
-        "denoiser_tail_sections",
     ):
         assert standard_turbo[field] == turbo[field]
+    assert turbo["denoiser_tail_layer_ranges"] == [[1, 26], [26, 50]]
+    assert turbo["denoiser_tail_sections"] == ["denoiser_tail_plan", "denoiser_tail_1_plan"]
+    assert "denoiser_tail_layout" not in turbo and "denoiser_tail_layout" not in original
     assert "sampler" not in original
     assert original["scheduler_grid_points"] == 50
     assert original["transformer_forwards"] == 49
@@ -104,3 +106,76 @@ def test_runtime_metadata_never_enables_turbo_cache_or_unauthenticated_ref_workf
     assert turbo["num_frames_max"] == 362
     assert turbo["audio_latent_frames_max"] == 603
     assert turbo["text_rows_max"] == original["text_rows_max"] == 2641
+
+
+@pytest.mark.parametrize(
+    "backend,component,start,end",
+    [
+        *(("trt", f"denoiser_tail_{i}", 1 + 7 * i, 8 + 7 * i) for i in range(7)),
+        ("trt_rtx", "denoiser_tail", 1, 26),
+        ("trt_rtx", "denoiser_tail_1", 26, 50),
+    ],
+)
+def test_tail_child_builds_only_its_declared_blocks(
+    tmp_path, monkeypatch, backend, component, start, end
+):
+    from families.minimax_h3 import rtx_dit_builder, turbo_checkpoint
+
+    output = tmp_path / "tail.plan"
+    monkeypatch.setattr(staged_build.trt_compat, "configure_backend", lambda **_kwargs: None)
+
+    def load(base, lora, keys, *, workflow):
+        assert (base, lora) == (tmp_path / "base", tmp_path / "lora")
+        assert workflow == "t2va"
+        expected = rtx_dit_builder.tail_checkpoint_keys(
+            staged_build._selected_profile(True, backend), block_start=start, block_end=end
+        )
+        assert keys == expected
+        return {}
+
+    def build(_weights, profile, *, block_start, block_end, workspace_bytes, weight_streaming, **_):
+        assert (block_start, block_end) == (start, end)
+        assert workspace_bytes is None and weight_streaming == (backend == "trt_rtx")
+        assert profile.online_attention == (backend == "trt")
+        output.write_bytes(b"plan")
+        return {"bytes": 4}
+
+    monkeypatch.setattr(turbo_checkpoint, "load_selected_turbo_transformer_weights", load)
+    monkeypatch.setattr(rtx_dit_builder, "build_dit_tail_engine", build)
+    assert (
+        staged_build._main(
+            [
+                "--child",
+                "--backend",
+                backend,
+                "--component",
+                component,
+                "--model-dir",
+                str(tmp_path),
+                "--output",
+                str(output),
+                "--turbo-transformer",
+                str(tmp_path / "base"),
+                "--turbo-lora",
+                str(tmp_path / "lora"),
+            ]
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "backend,component", [("trt", "denoiser_tail"), ("trt_rtx", "denoiser_tail_0")]
+)
+def test_tail_child_rejects_other_backend_layout(tmp_path, monkeypatch, backend, component):
+    monkeypatch.setattr(staged_build.trt_compat, "configure_backend", lambda **_kwargs: None)
+    with pytest.raises(ValueError, match="Invalid MiniMax-H3 denoiser tail"):
+        staged_build._build_component(
+            component,
+            tmp_path,
+            tmp_path / "unused.plan",
+            backend=backend,
+            verbose=False,
+            turbo_transformer_path=tmp_path / "base",
+            turbo_lora_path=tmp_path / "lora",
+        )

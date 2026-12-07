@@ -96,20 +96,12 @@ _TURBO_ADALN_COMPONENTS = (
     _DENSE_FBC_COMPONENTS[0],
     ("adaln_precompute_1", "adaln_precompute_1.plan", "adaln_precompute_1_plan"),
 )
-_TURBO_TAIL_COMPONENTS = (
-    _DENSE_FBC_COMPONENTS[2],
-    ("denoiser_tail_1", "denoiser_tail_1.plan", "denoiser_tail_1_plan"),
-)
-_TURBO_COMPONENTS = (
-    *_TURBO_TEXT_COMPONENTS,
-    _COMPONENTS[1],
-    *_TURBO_ADALN_COMPONENTS,
-    _DENSE_FBC_COMPONENTS[1],
-    *_TURBO_TAIL_COMPONENTS,
-    _DENSE_FBC_COMPONENTS[3],
-    _COMPONENTS[-3],
-    *_COMPONENTS[-2:],
-)
+# Standard TRT's online-attention graph needs a shorter tail per serialized engine.
+_TRT_TURBO_TAIL_RANGES = {
+    f"denoiser_tail_{index}": (start, start + 7) for index, start in enumerate(range(1, 50, 7))
+}
+_RTX_TURBO_TAIL_RANGES = {"denoiser_tail": (1, 26), "denoiser_tail_1": (26, 50)}
+_TAIL_NAMES = _RTX_TURBO_TAIL_RANGES.keys() | _TRT_TURBO_TAIL_RANGES.keys()
 _TURBO_REF_ADALN_COMPONENTS = (
     _REF2VA_COMPONENTS[1],
     (
@@ -129,6 +121,43 @@ _TURBO_REF_COMPONENTS = (
     *_TURBO_REF_ADALN_COMPONENTS,
     *_REF2VA_COMPONENTS[2:],
 )
+
+
+_DEFAULT_WORKSPACE_COMPONENTS = {
+    name
+    for name, _filename, _section in (
+        *_DENSE_FBC_COMPONENTS,
+        *_REF2VA_FBC_COMPONENTS[:3],
+        *_TURBO_ADALN_COMPONENTS,
+        *_TURBO_REF_ADALN_COMPONENTS,
+        *_TURBO_REF_TAIL_COMPONENTS,
+    )
+} | _TAIL_NAMES
+
+
+def _turbo_tail_ranges(backend: str) -> dict[str, tuple[int, int]]:
+    return _TRT_TURBO_TAIL_RANGES if backend == "trt" else _RTX_TURBO_TAIL_RANGES
+
+
+def _turbo_components(backend: str) -> tuple[tuple[str, str, str], ...]:
+    return (
+        *_TURBO_TEXT_COMPONENTS,
+        _COMPONENTS[1],
+        *_TURBO_ADALN_COMPONENTS,
+        _DENSE_FBC_COMPONENTS[1],
+        *((name, f"{name}.plan", f"{name}_plan") for name in _turbo_tail_ranges(backend)),
+        _DENSE_FBC_COMPONENTS[3],
+        *_COMPONENTS[-3:],
+    )
+
+
+def _turbo_tail_metadata(backend: str) -> dict[str, object]:
+    ranges = _turbo_tail_ranges(backend)
+    return {
+        "denoiser_tail_sections": [f"{name}_plan" for name in ranges],
+        "denoiser_tail_layer_ranges": [list(bounds) for bounds in ranges.values()],
+        **({"denoiser_tail_layout": "seven_by_seven_v1"} if backend == "trt" else {}),
+    }
 
 
 def _profile():
@@ -167,21 +196,11 @@ def _component_workspace_bytes(component: str, *, ref2va: bool) -> int:
 def _workspace_limits(
     components: Sequence[tuple[str, str, str]], *, ref2va: bool
 ) -> dict[str, int | str]:
-    default_max = {
-        name
-        for name, _filename, _section in (
-            *_DENSE_FBC_COMPONENTS,
-            *_REF2VA_FBC_COMPONENTS[:3],
-            *_TURBO_ADALN_COMPONENTS,
-            *_TURBO_TAIL_COMPONENTS,
-            *_TURBO_REF_ADALN_COMPONENTS,
-            *_TURBO_REF_TAIL_COMPONENTS,
-        )
-    }
     return {
         filename: (
             TRT_DEFAULT_WORKSPACE_POLICY
-            if component == _SUPER_RESOLUTION_COMPONENT[0] or component in default_max
+            if component == _SUPER_RESOLUTION_COMPONENT[0]
+            or component in _DEFAULT_WORKSPACE_COMPONENTS
             else _component_workspace_bytes(component, ref2va=ref2va)
         )
         for component, filename, _section in components
@@ -609,8 +628,7 @@ def _runtime_config(
             denoiser_tail_output="hidden",
             text_encoder_sections=[item[2] for item in _TURBO_TEXT_COMPONENTS],
             adaln_precompute_sections=[item[2] for item in _TURBO_ADALN_COMPONENTS],
-            denoiser_tail_sections=[item[2] for item in _TURBO_TAIL_COMPONENTS],
-            denoiser_tail_layer_ranges=[[1, 26], [26, 50]],
+            **_turbo_tail_metadata(backend),
             turbo_lora=turbo_identity,
             turbo_text_encoder=turbo_text_identity,
             public_workflows=[
@@ -791,7 +809,7 @@ def build_staged_bundle(
         components = (*components, _SUPER_RESOLUTION_COMPONENT)
     if turbo:
         components = (
-            *_TURBO_COMPONENTS,
+            *_turbo_components(backend),
             *(_TURBO_REF_COMPONENTS if turbo_ref_identity is not None else ()),
         )
 
@@ -884,6 +902,8 @@ def build_staged_bundle(
                 for path in (turbo_transformer, turbo_lora, turbo_text_encoder)
             },
         }
+        if backend == "trt":
+            state["turbo"].update(_turbo_tail_metadata(backend))
         if turbo_ref_identity is not None:
             state["turbo"]["reference"] = {
                 **turbo_ref_identity,
@@ -1029,10 +1049,13 @@ def _build_component(
         )
     ):
         raise ValueError("MiniMax-H3 Turbo cannot mix checkpoint variants")
+    tail_ranges = _turbo_tail_ranges(backend) if turbo else {}
+    allowed_tails = tail_ranges if turbo else {"denoiser_tail"}
+    if component in _TAIL_NAMES and component not in allowed_tails:
+        raise ValueError(f"Invalid MiniMax-H3 denoiser tail for this build: {component}")
     if not turbo and component in {
         *(item[0] for item in _TURBO_TEXT_COMPONENTS[1:]),
         "adaln_precompute_1",
-        "denoiser_tail_1",
         *(item[0] for item in _TURBO_REF_ADALN_COMPONENTS[1:]),
         *(item[0] for item in _TURBO_REF_TAIL_COMPONENTS[1:]),
     }:
@@ -1135,23 +1158,12 @@ def _build_component(
 
     profile = _selected_profile(turbo, backend)
 
-    dense_default_workspace_components = {
-        component_name
-        for component_name, _filename, _section in (
-            *_DENSE_FBC_COMPONENTS,
-            *_REF2VA_FBC_COMPONENTS[:3],
-            *_TURBO_ADALN_COMPONENTS,
-            *_TURBO_TAIL_COMPONENTS,
-            *_TURBO_REF_ADALN_COMPONENTS,
-            *_TURBO_REF_TAIL_COMPONENTS,
-        )
-    }
     common = {
         "verbose": verbose,
         "consume_weights": True,
         "workspace_bytes": (
             None
-            if profile.first_block_cache and component in dense_default_workspace_components
+            if profile.first_block_cache and component in _DEFAULT_WORKSPACE_COMPONENTS
             else _component_workspace_bytes(component, ref2va=has_ref)
         ),
         "weight_streaming": backend == "trt_rtx",
@@ -1209,12 +1221,7 @@ def _build_component(
             }
         weights = transformer_weights(checkpoint_keys(profile, **partition))
         result = build_adaln_precompute_engine(weights, profile, **partition, **common)
-    elif component in {
-        "denoiser_head",
-        "denoiser_tail",
-        "denoiser_tail_1",
-        "denoiser_finish",
-    }:
+    elif component in {"denoiser_head", "denoiser_finish", *_TAIL_NAMES}:
         from .rtx_dit_builder import (
             build_dit_finish_engine,
             build_dit_head_engine,
@@ -1226,15 +1233,13 @@ def _build_component(
 
         builders = {
             "denoiser_head": (build_dit_head_engine, head_checkpoint_keys),
-            "denoiser_tail": (build_dit_tail_engine, tail_checkpoint_keys),
-            "denoiser_tail_1": (build_dit_tail_engine, tail_checkpoint_keys),
             "denoiser_finish": (build_dit_finish_engine, finish_checkpoint_keys),
         }
-        builder, key_fn = builders[component]
+        builder, key_fn = builders.get(component, (build_dit_tail_engine, tail_checkpoint_keys))
         partition = {}
-        if turbo and component in {item[0] for item in _TURBO_TAIL_COMPONENTS}:
-            first = component == "denoiser_tail"
-            partition = {"block_start": 1 if first else 26, "block_end": 26 if first else 50}
+        if component in tail_ranges:
+            start, end = tail_ranges[component]
+            partition = {"block_start": start, "block_end": end}
         keys = key_fn() if component == "denoiser_finish" else key_fn(profile, **partition)
         weights = transformer_weights(keys)
         result = builder(weights, profile, **partition, **common)
@@ -1398,7 +1403,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 item[0]
                 for item in (
                     *_COMPONENTS,
-                    *_TURBO_COMPONENTS,
+                    *_turbo_components("trt"),
+                    *_turbo_components("trt_rtx"),
                     *_TURBO_REF_COMPONENTS,
                     *_REF2VA_COMPONENTS,
                     *_REF2VA_FBC_COMPONENTS,

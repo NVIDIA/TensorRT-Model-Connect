@@ -22,7 +22,9 @@ def test_ref_text_segments_share_full_sequence_workspace(component, filename, _s
         == staged_build.RTX_STAGED_WORKSPACE_BYTES
     )
     assert (
-        staged_build._workspace_limits(staged_build._TURBO_COMPONENTS, ref2va=True)[filename]
+        staged_build._workspace_limits(staged_build._turbo_components("trt_rtx"), ref2va=True)[
+            filename
+        ]
         == 96 << 30
     )
 
