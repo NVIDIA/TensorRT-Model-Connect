@@ -23,3 +23,18 @@ def test_checkpoint_identity(model_type, architecture, supported):
     if result is not None:
         assert result.tasks == ("text_prediction_positions_to_token_scores",)
         assert result.default_task == result.tasks[0]
+        assert result.default_precision == "fp16"
+        assert {variant.precision for variant in result.variants} == {"fp16", "fp32"}
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_build_refuses_other_precisions(precision):
+    from types import SimpleNamespace
+
+    from families.big_bird.model import build
+
+    request = SimpleNamespace(
+        task="text_prediction_positions_to_token_scores", backend="trt", precision=precision
+    )
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        build(request, None)
