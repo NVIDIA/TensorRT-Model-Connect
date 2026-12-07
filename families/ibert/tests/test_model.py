@@ -473,6 +473,21 @@ def test_e2e_selector_handles_other_family_params_and_deselection() -> None:
     with pytest.raises(pytest.fail.Exception, match="not-an-e2e-case"):
         test_e2e._validate_selection("ibert-roberta-base-single-mask", req_bad)
 
+    # Placeholder item with case_name=None (ID "None") must not satisfy `--e2e-testcase None`.
+    placeholder = SimpleNamespace(
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="None", params={"case_name": None}),
+    )
+    session_none = SimpleNamespace(items=[placeholder])
+    ibert_conftest.pytest_collection_modifyitems(session_none, [placeholder])
+    opts_none = {"--e2e-testcase": ["None"], "--e2e-model": [], "--e2e-models-file": None}
+    req_none = SimpleNamespace(
+        config=SimpleNamespace(getoption=lambda key: opts_none[key]),
+        session=session_none,
+    )
+    with pytest.raises(pytest.fail.Exception, match="None"):
+        test_e2e._validate_selection(None, req_none)
+
 
 def test_gpt2_byte_symbols_complete() -> None:
     symbols = gpt2_byte_symbols()
