@@ -18,6 +18,7 @@ import tensorrt as trt
 
 from .checkpoint import Checkpoint, engine_array
 from .config import CONV_KERNEL, Qwen2AudioConfig
+from .quantization import STEMS
 
 _TRT_DTYPES = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 _FP16_CLAMP = float(np.finfo(np.float16).max) - 1000.0
@@ -176,11 +177,13 @@ class _Graph:
         probabilities = self.cast(softmax.get_output(0), self.dtype)
         return self.value_product(probabilities, v)
 
-    def mlp_down(self, gate, up, weight, residual):
+    def mlp_down(self, gate, up, weight, residual, *, project=None):
+        """``residual + down(silu(gate) * up)``; ``project(x)`` replaces ``linear(x, weight)``."""
         gate = self.cast(gate, trt.float32)
         up = self.cast(up, trt.float32)
         silu = self.mul(gate, self.activation(gate, trt.ActivationType.SIGMOID))
-        down = self.linear(self.mul(silu, up), weight)
+        product = self.mul(silu, up)
+        down = self.linear(product, weight) if project is None else project(product)
         return self.cast(self.add(self.cast(residual, trt.float32), down), self.dtype)
 
     def logits(self, value, weight):
@@ -303,11 +306,19 @@ def rotary_tables(capacity: int, head_dim: int, theta: float) -> tuple[np.ndarra
 
 class _DecoderGraph(_Graph):
     def __init__(self, network, precision, config: Qwen2AudioConfig, weights: Checkpoint,
-                 capacity: int):
+                 capacity: int, quant=None):
         super().__init__(network, precision)
         self.config = config
         self.weights_source = weights
         self.capacity = capacity
+        self.quant = quant
+
+    def projection(self, x, index: int, stem: str, weight: np.ndarray, bias=None) -> trt.ITensor:
+        """``linear(x, weight, bias)``, or an FP8 GEMM when the quantization lists the projection."""
+        name = f"layer.{index}.{STEMS[stem]}"
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.linear(self, x, weight, bias, name)
+        return self.linear(x, weight, bias)
 
     def rotary(self, x, cos, sin, heads: int) -> trt.ITensor:
         """HF Llama rotary embedding (rotate_half) in float32, returned in the engine dtype."""
@@ -344,12 +355,15 @@ class _DecoderGraph(_Graph):
 
         normed = self.rms_norm(x, source.vector(f"{prefix}.input_layernorm.weight", hidden),
                                text.rms_norm_eps)
-        q = self.linear(normed, source.linear(f"{prefix}.self_attn.q_proj", heads * d, hidden),
-                        source.vector(f"{prefix}.self_attn.q_proj.bias", heads * d))
-        k = self.linear(normed, source.linear(f"{prefix}.self_attn.k_proj", kv_heads * d, hidden),
-                        source.vector(f"{prefix}.self_attn.k_proj.bias", kv_heads * d))
-        v = self.linear(normed, source.linear(f"{prefix}.self_attn.v_proj", kv_heads * d, hidden),
-                        source.vector(f"{prefix}.self_attn.v_proj.bias", kv_heads * d))
+        q = self.projection(normed, index, "self_attn.q_proj",
+                            source.linear(f"{prefix}.self_attn.q_proj", heads * d, hidden),
+                            source.vector(f"{prefix}.self_attn.q_proj.bias", heads * d))
+        k = self.projection(normed, index, "self_attn.k_proj",
+                            source.linear(f"{prefix}.self_attn.k_proj", kv_heads * d, hidden),
+                            source.vector(f"{prefix}.self_attn.k_proj.bias", kv_heads * d))
+        v = self.projection(normed, index, "self_attn.v_proj",
+                            source.linear(f"{prefix}.self_attn.v_proj", kv_heads * d, hidden),
+                            source.vector(f"{prefix}.self_attn.v_proj.bias", kv_heads * d))
         q = self.rotary(q, cos, sin, heads)
         k = self.rotary(k, cos, sin, kv_heads)
 
@@ -379,16 +393,19 @@ class _DecoderGraph(_Graph):
         context = self.value_product(probabilities, caches[1])
         context = self.shuffle(context, (kv_heads, groups, -1, d), second=(2, 0, 1, 3))
         context = self.shuffle(context, (-1, heads * d))
-        attended = self.linear(context, source.linear(f"{prefix}.self_attn.o_proj", hidden,
-                                                      heads * d))
+        attended = self.projection(context, index, "self_attn.o_proj",
+                                   source.linear(f"{prefix}.self_attn.o_proj", hidden, heads * d))
         x = self.add(x, attended)
 
         normed = self.rms_norm(x, source.vector(f"{prefix}.post_attention_layernorm.weight", hidden),
                                text.rms_norm_eps)
         inner = text.intermediate_size
-        gate = self.linear(normed, source.linear(f"{prefix}.mlp.gate_proj", inner, hidden))
-        up = self.linear(normed, source.linear(f"{prefix}.mlp.up_proj", inner, hidden))
-        return self.mlp_down(gate, up, source.linear(f"{prefix}.mlp.down_proj", hidden, inner), x)
+        gate = self.projection(normed, index, "mlp.gate_proj",
+                               source.linear(f"{prefix}.mlp.gate_proj", inner, hidden))
+        up = self.projection(normed, index, "mlp.up_proj", source.linear(f"{prefix}.mlp.up_proj", inner, hidden))
+        down = source.linear(f"{prefix}.mlp.down_proj", hidden, inner)
+        return self.mlp_down(gate, up, down, x,
+                             project=lambda product: self.projection(product, index, "mlp.down_proj", down))
 
 
     def populate(self) -> None:
@@ -449,12 +466,17 @@ def build_encoder(config: Qwen2AudioConfig, weights: Checkpoint, precision: str,
 
 
 def build_decoder(config: Qwen2AudioConfig, weights: Checkpoint, precision: str, capacity: int,
-                  prefill_rows: int, *, verbose: bool = False) -> bytes:
-    """Decoder with a multi-row prefill profile (0) and a one-row decode profile (1)."""
+                  prefill_rows: int, *, verbose: bool = False, quant=None) -> bytes:
+    """Decoder with a multi-row prefill profile (0) and a one-row decode profile (1).
+
+    ``quant`` (a ``quantization.QuantContext``) makes the listed projections FP8.
+    """
     builder, network = _builder(verbose)
-    graph = _DecoderGraph(network, precision, config, weights, capacity)
+    graph = _DecoderGraph(network, precision, config, weights, capacity, quant)
     graph.populate()
     settings = _settings(builder)
+    if quant is not None:
+        quant.configure(settings)
     hidden = config.text.hidden_size
     for low, opt, high in ((1, prefill_rows, prefill_rows), (1, 1, 1)):
         profile = builder.create_optimization_profile()
