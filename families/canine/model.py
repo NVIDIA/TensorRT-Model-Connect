@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the CANINE-C character encoder as a strongly typed FP32 network."""
+"""Build the CANINE-C character encoder as a strongly typed fp16 or fp32 network."""
 
 from __future__ import annotations
 
@@ -74,13 +74,19 @@ def _read_config(model_dir: Path) -> None:
         raise ValueError("CANINE-C requires encoder-only attention")
 
 
+# Graph precision -> NumPy type of the stored floating-point constants.
+_WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
+
+
 class _Graph:
-    def __init__(self, trt, network, weights):
+    def __init__(self, trt, network, weights, precision="fp32"):
         self.trt = trt
         self.network = network
         self.weights = weights
         self.ew = trt.ElementWiseOperation
         self.mm = trt.MatrixOperation
+        self.dtype = _WORK_TYPES[precision]
+        self.keep = []
 
     def read(self, key, shape):
         tensor = self.weights.get_slice(key)
@@ -93,7 +99,15 @@ class _Graph:
 
     def constant(self, data):
         data = np.ascontiguousarray(data)
+        if data.dtype == np.float32:
+            data = data.astype(self.dtype)
+        self.keep.append(data)
         return self.network.add_constant(data.shape, data).get_output(0)
+
+    def cast(self, tensor, dtype):
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
 
     def elementwise(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -145,6 +159,8 @@ class _Graph:
             _WIDTH, width, 1, kernel
         )
         bias = self.read(key + ".bias", (_WIDTH,))
+        weight, bias = (np.ascontiguousarray(value, dtype=self.dtype) for value in (weight, bias))
+        self.keep += [weight, bias]
         layer = self.network.add_convolution_nd(nchw, _WIDTH, (1, kernel), weight, bias)
         layer.stride_nd = (1, stride)
         layer.pre_padding = (0, padding[0])
@@ -168,7 +184,7 @@ class _Graph:
         scores = self.network.add_matrix_multiply(query, self.mm.NONE, keys, self.mm.TRANSPOSE)
         logits = scores.get_output(0)
         if keep is not None:
-            floor = self.constant(np.full((1, 1, 1), np.finfo(np.float32).min, dtype=np.float32))
+            floor = self.constant(np.full((1, 1, 1), np.finfo(self.dtype).min, dtype=self.dtype))
             logits = self.network.add_select(keep, logits, floor).get_output(0)
         softmax = self.network.add_softmax(logits)
         softmax.axes = 1 << 2
@@ -256,7 +272,7 @@ def _encoder(g, ids, mask, repeats, max_length):
     return tokens, pooled
 
 
-def _build_engine(weights, max_length, verbose):
+def _build_engine(weights, max_length, verbose, precision="fp32"):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -272,7 +288,9 @@ def _build_engine(weights, max_length, verbose):
         inputs.append(network.add_input(name, trt.int32, (-1,)))
         profile.set_shape(name, (_RATE,), (min(_WINDOW, max_length),), (max_length,))
     config.add_optimization_profile(profile)
-    outputs = _encoder(_Graph(trt, network, weights), *inputs, max_length)
+    graph = _Graph(trt, network, weights, precision)
+    # The fp16 graph returns float32 features, so the runtime contract is unchanged.
+    outputs = [graph.cast(output, trt.float32) for output in _encoder(graph, *inputs, max_length)]
     for output, name, shape in zip(
         outputs, ("last_hidden_state", "pooler_output"), ((-1, _WIDTH), (1, _WIDTH)), strict=True
     ):
@@ -291,8 +309,8 @@ def build(request, writer):
     """Build one CANINE-C feature bundle."""
     if request.family != "canine" or request.task not in TASKS:
         raise ValueError("CANINE requires one of its two feature tasks")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("CANINE-C requires the trt backend and FP32 precision")
+    if request.backend != "trt" or request.precision not in _WORK_TYPES:
+        raise ValueError("CANINE-C requires the trt backend and fp16 or fp32 precision")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("CANINE-C does not support quantization or per-layer precision")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
@@ -326,6 +344,6 @@ def build(request, writer):
     model_dir = Path(request.model_dir)
     _read_config(model_dir)
     with safe_open(model_dir / "model.safetensors", framework="np") as weights:
-        plan = _build_engine(weights, max_length, request.verbose)
+        plan = _build_engine(weights, max_length, request.verbose, request.precision)
     writer.set_header(family="canine", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

@@ -10,7 +10,8 @@ def test_support_accepts_only_the_base_architecture():
     assert base is not None
     assert base.default_task == "text_to_token_features"
     assert base.tasks == ("text_to_token_features", "text_to_pooled_features")
-    assert base.default_precision == "fp32"
+    assert base.default_precision == "fp16"
+    assert {variant.precision for variant in base.variants} == {"fp16", "fp32"}
     assert (
         describe(
             ModelMetadata(
