@@ -105,3 +105,28 @@ def test_state_decay_handles_zero_steps_and_large_log_rates():
     expected = np.exp(-np.logaddexp(0, dt.astype(np.float64)) * np.exp(a_log.astype(np.float64)))
     assert np.isfinite(actual).all()
     np.testing.assert_allclose(actual, expected, atol=1e-8, rtol=1e-5)
+
+
+@pytest.mark.parametrize("fp32_input", [False, True])
+def test_rms_norm_rounds_before_the_bf16_affine(fp32_input):
+    import tensorrt as trt
+
+    from families.granitemoehybrid.checkpoint import BF16
+
+    x = np.array([[1, 2]], dtype=np.float32)
+    gamma = np.array([1, 1.015625], dtype=BF16)
+
+    def define(graph, tensor):
+        if fp32_input:
+            return graph.rms_norm(
+                graph.cast(tensor, trt.float32), gamma, 1e-5, 1, output_dtype=trt.bfloat16
+            )
+        return graph.rms_norm(tensor, gamma, 1e-5, 1)
+
+    actual = _run(x, "bf16", define)
+    normalized = x / np.sqrt(np.mean(x * x, axis=1, keepdims=True) + 1e-5)
+    rounded = normalized.astype(BF16).astype(np.float32)
+    expected = (rounded * gamma.astype(np.float32)).astype(BF16).astype(np.float32)
+    late = (normalized * gamma.astype(np.float32)).astype(BF16).astype(np.float32)
+    assert late[0, 1] != expected[0, 1]
+    np.testing.assert_array_equal(actual, expected)

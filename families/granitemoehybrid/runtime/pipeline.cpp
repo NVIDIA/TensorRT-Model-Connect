@@ -25,9 +25,10 @@ using internal::ConfigKind;
 
 constexpr std::int32_t kDefaultMaxNewTokens = 128;
 
-std::int32_t requested_new_tokens(const TextGenerationConfig& cfg) {
-    return cfg.max_new_tokens > 0 ? cfg.max_new_tokens : kDefaultMaxNewTokens;
-}
+struct GenerationConfig {
+    std::int32_t max_new_tokens;
+    SamplingParams sampling;
+};
 
 // The prompt and the requested new tokens must fit the KV cache.
 void require_fits(std::size_t prompt_tokens, std::int32_t max_new, std::int32_t capacity) {
@@ -46,7 +47,7 @@ const ConfigField kTextFields[] = {
     {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed"},
 };
 
-TextGenerationConfig text_config(internal::ConfigView supplied) {
+GenerationConfig text_config(internal::ConfigView supplied) {
     internal::validate_config(kTextFields, supplied);
     const auto integer = [&](std::string_view name) {
         const auto value = *internal::config_get<std::int64_t>(supplied, kTextFields, name);
@@ -55,20 +56,20 @@ TextGenerationConfig text_config(internal::ConfigView supplied) {
             throw internal::ConfigError("Granite 4.0 Hybrid config integer is out of range");
         return static_cast<std::int32_t>(value);
     };
-    const auto number = [&](std::string_view name) {
+    const auto number = [&](std::string_view name, double maximum) {
         const auto value = *internal::config_get<double>(supplied, kTextFields, name);
-        if (!std::isfinite(value) || value < 0 || value > std::numeric_limits<float>::max())
+        if (!std::isfinite(value) || value < 0 || value > maximum)
             throw internal::ConfigError("Granite 4.0 Hybrid sampling value is out of range");
-        return static_cast<float>(value);
+        return value;
     };
-    TextGenerationConfig cfg;
+    GenerationConfig cfg{};
     cfg.max_new_tokens = integer("max_new_tokens");
-    cfg.top_k = integer("top_k");
-    cfg.seed = integer("seed");
-    cfg.temperature = number("temperature");
-    cfg.top_p = number("top_p");
-    cfg.min_p = number("min_p");
-    if (cfg.max_new_tokens <= 0 || cfg.top_k < 0 || cfg.top_p > 1 || cfg.min_p > 1)
+    cfg.sampling.top_k = integer("top_k");
+    cfg.sampling.seed = integer("seed");
+    cfg.sampling.temperature = number("temperature", std::numeric_limits<double>::max());
+    cfg.sampling.top_p = static_cast<float>(number("top_p", 1.0));
+    cfg.sampling.min_p = static_cast<float>(number("min_p", 1.0));
+    if (cfg.max_new_tokens <= 0)
         throw internal::ConfigError("Granite 4.0 Hybrid generation config is out of range");
     return cfg;
 }
@@ -217,7 +218,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         input = tokenizer_->encode(*text, config_.capacity - cfg.max_new_tokens);
     } else {
         const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
-        require_fits(ids.size(), requested_new_tokens(cfg), config_.capacity);
+        require_fits(ids.size(), cfg.max_new_tokens, config_.capacity);
         input.assign(ids.begin(), ids.end());
     }
     if (input.empty())
@@ -226,12 +227,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
                     [&](auto id) { return id < 0 || id >= config_.vocab; }))
         throw std::invalid_argument("Granite 4.0 Hybrid input token is outside the vocabulary");
 
-    SamplingParams params;
-    params.temperature = cfg.temperature;
-    params.top_k = cfg.top_k;
-    params.top_p = cfg.top_p;
-    params.min_p = cfg.min_p;
-    params.seed = cfg.seed;
+    auto params = cfg.sampling;
     params.eos_token_ids = config_.stop_ids;
     auto sampler = create_sampler(params);
     reset();

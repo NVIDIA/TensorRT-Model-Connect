@@ -15,7 +15,7 @@
 namespace trtmc::granitemoehybrid {
 
 struct SamplingParams {
-    float temperature{1.0F};
+    double temperature{1.0};
     std::int32_t top_k{1}; // 1 = greedy unless top_p is active; <= 0 = no top-k limit
     float top_p{1.0F};     // 1.0 = disabled
     float min_p{0.0F};     // 0.0 = disabled

@@ -145,6 +145,45 @@ def _tokenizer_probe(build_dir):
     return path
 
 
+@cache
+def _sdk_consumers(build_dir):
+    names = [f"test_{_FAMILY}_sdk_{language}" for language in ("c", "cpp")]
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--parallel", "4", "--target", *names],
+        check=True,
+        timeout=120,
+    )
+    return [build_dir / name for name in names]
+
+
+def _check_sdk(
+    build_dir, runtime_root, bundle, prompt, prompt_ids, reference_text, reference_ids, tmp_path
+):
+    from array import array
+
+    assert array("i").itemsize == 4
+    prefix_file = tmp_path / "prefix.ids"
+    reference_file = tmp_path / "reference.ids"
+    prefix_file.write_bytes(array("i", prompt_ids).tobytes())
+    reference_file.write_bytes(array("i", reference_ids).tobytes())
+    for binary in _sdk_consumers(build_dir):
+        result = subprocess.run(
+            [
+                str(binary),
+                str(bundle),
+                str(runtime_root),
+                prompt,
+                str(prefix_file),
+                reference_text,
+                str(reference_file),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, f"{binary.name}: {result.stderr}"
+
+
 def _native_prompt_ids(model_dir, prompt, tmp_path):
     from tokenizers import Tokenizer
 
@@ -256,6 +295,16 @@ def test_e2e(case_name, request, _bundles, tmp_path):
 
     assert native_prompt_ids == prompt_ids
     assert len(prompt_ids) >= 2
+    _check_sdk(
+        Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]),
+        runtime_root,
+        bundle,
+        prompt,
+        prompt_ids,
+        reference_text,
+        reference_ids,
+        tmp_path,
+    )
     assert len(native_ids) >= 2, "the case must exercise decoding beyond prefill"
     assert native_ids == reference_ids
     assert native_text == reference_text

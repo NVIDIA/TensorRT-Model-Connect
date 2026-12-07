@@ -13,8 +13,6 @@ namespace trtmc::granitemoehybrid {
 
 namespace {
 
-constexpr float kEpsilon = 1e-6F;
-
 float clamp_unit(float value, float fallback) {
     return std::isfinite(value) ? std::min(std::max(value, 0.0F), 1.0F) : fallback;
 }
@@ -51,11 +49,11 @@ class RandomSampler final : public Sampler {
 
     SampleResult sample(const float* logits, std::int32_t vocab_size,
                         const SamplingParams& params) override {
-        const float temperature =
-            std::isfinite(params.temperature) ? std::max(params.temperature, 0.0F) : 1.0F;
+        const double temperature =
+            std::isfinite(params.temperature) ? std::max(params.temperature, 0.0) : 1.0;
         const float top_p = clamp_unit(params.top_p, 1.0F);
         const float min_p = clamp_unit(params.min_p, 0.0F);
-        if (temperature < kEpsilon || top_p <= 0.0F)
+        if (temperature == 0.0 || top_p <= 0.0F)
             return argmax(logits, vocab_size, params);
 
         const bool full_vocab = top_p_enabled(top_p) && params.top_k <= 1;

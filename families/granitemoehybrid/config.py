@@ -92,6 +92,15 @@ def parse_config(values: dict) -> HybridConfig:
     if values.get("position_embedding_type") not in (None, "nope"):
         raise ValueError("Granite 4.0 Hybrid requires attention without positional embeddings")
 
+    time_step_limit = values.get("time_step_limit", [0.0, float("inf")])
+    if (
+        not isinstance(time_step_limit, list)
+        or len(time_step_limit) != 2
+        or any(type(bound) not in (int, float) for bound in time_step_limit)
+        or time_step_limit != [0.0, float("inf")]
+    ):
+        raise ValueError("Granite 4.0 Hybrid requires an unbounded time_step_limit")
+
     # Dimensions default to GraniteMoeHybridConfig in Transformers 5.2.0.
     dimensions = {}
     for key, default, minimum, limit in (

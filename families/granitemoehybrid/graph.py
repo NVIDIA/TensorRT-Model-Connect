@@ -74,7 +74,15 @@ class _Graph:
             weight = self.cast(weight, trt.float32)
         return self.net.add_matrix_multiply(x, _NONE, weight, operation).get_output(0)
 
-    def rms_norm(self, x: trt.ITensor, gamma: np.ndarray, eps: float, axis: int) -> trt.ITensor:
+    def rms_norm(
+        self,
+        x: trt.ITensor,
+        gamma: np.ndarray,
+        eps: float,
+        axis: int,
+        *,
+        output_dtype: trt.DataType | None = None,
+    ) -> trt.ITensor:
         """``gamma * (x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
         rank = len(x.shape)
         xf = self.cast(x, trt.float32)
@@ -95,8 +103,9 @@ class _Graph:
         normalized = self.ew(scaled, denom, _EW.DIV)
         shape = [1] * rank
         shape[axis] = gamma.shape[0]
-        affine = self.cast(self.const(gamma, tuple(shape)), trt.float32)
-        return self.cast(self.ew(normalized, affine, _EW.PROD), x.dtype)
+        dtype = x.dtype if output_dtype is None else output_dtype
+        affine = self.cast(self.const(gamma, tuple(shape)), dtype)
+        return self.ew(self.cast(normalized, dtype), affine, _EW.PROD)
 
     def silu(self, x: trt.ITensor) -> trt.ITensor:
         sigmoid = self.net.add_activation(x, trt.ActivationType.SIGMOID).get_output(0)
@@ -230,8 +239,8 @@ def _mamba(g: _Graph, cfg: HybridConfig, x, weights, layer: int):
     skip = g.cast(g.const(weights["D"], (h, 1, 1)), trt.float32)
     y = g.reshape(g.ew(y, g.ew(skip, value, _EW.PROD), _EW.SUM), (1, inner))
     gated = g.ew(y, g.silu(g.cast(gate, trt.float32)), _EW.PROD)
-    normalized = g.rms_norm(gated, weights["norm.weight"], cfg.rms_norm_eps, 1)
-    return g.linear(g.cast(normalized, g.work), weights["out_proj.weight"])
+    normalized = g.rms_norm(gated, weights["norm.weight"], cfg.rms_norm_eps, 1, output_dtype=g.work)
+    return g.linear(normalized, weights["out_proj.weight"])
 
 
 def _shared_mlp(g: _Graph, normed, in_weight, out_weight, width: int):

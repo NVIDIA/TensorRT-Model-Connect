@@ -115,3 +115,15 @@ def test_omitted_layer_types_resolve_to_unsupported_mamba_only_default():
     del config["layer_types"]
     with pytest.raises(ValueError, match="attention and Mamba"):
         parse_config(config)
+
+
+@pytest.mark.parametrize("limit", [[0.001, 0.1], [0, 0.1], None, [False, float("inf")]])
+def test_unsupported_time_step_limits_are_rejected(limit):
+    with pytest.raises(ValueError, match="time_step_limit"):
+        parse_config(checkpoint_config() | {"time_step_limit": limit})
+
+
+def test_explicit_unbounded_time_step_limit_matches_the_default():
+    assert parse_config(checkpoint_config() | {"time_step_limit": [0, float("inf")]}) == (
+        parse_config(checkpoint_config())
+    )

@@ -10,10 +10,11 @@
 int main() {
     namespace hybrid = trtmc::granitemoehybrid;
     hybrid::SamplingParams params;
-    params.temperature = std::numeric_limits<float>::max();
+    constexpr float largest = std::numeric_limits<float>::max();
+    params.temperature = largest;
     params.top_k = 0;
     params.seed = 7;
-    const float logits[]{-params.temperature, params.temperature};
+    const float logits[]{-largest, largest};
     auto sampler = hybrid::create_sampler(params);
     int low = 0;
     for (int i = 0; i < 400; ++i)
@@ -21,4 +22,15 @@ int main() {
     if (low < 25 || low > 75)
         throw std::runtime_error(
             "sampling must preserve probability after a large logit subtraction");
+
+    const float tied[]{0, 0};
+    for (const double temperature : {5e-7, 1e-200}) {
+        params.temperature = temperature;
+        auto tied_sampler = hybrid::create_sampler(params);
+        int second = 0;
+        for (int i = 0; i < 128; ++i)
+            second += tied_sampler->sample(tied, 2, params).token_id == 1;
+        if (second < 35 || second > 93)
+            throw std::runtime_error("positive temperatures must sample tied logits");
+    }
 }

@@ -28,3 +28,15 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_granitemoehybrid_sampler PRIVATE ${PROJECT_SOURCE_DIR})
   add_test(NAME test_granitemoehybrid_sampler COMMAND test_granitemoehybrid_sampler)
 endif()
+
+if(TRTMC_BUILD_TESTS)
+  foreach(_language IN ITEMS c cpp)
+    add_executable(test_granitemoehybrid_sdk_${_language}
+      ${PROJECT_SOURCE_DIR}/families/granitemoehybrid/tests/sdk_consumer.${_language})
+    target_link_libraries(test_granitemoehybrid_sdk_${_language} PRIVATE trtmc_c)
+    target_compile_options(test_granitemoehybrid_sdk_${_language} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    set_target_properties(test_granitemoehybrid_sdk_${_language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endforeach()
+  add_dependencies(test_granitemoehybrid_sampler test_granitemoehybrid_sdk_c test_granitemoehybrid_sdk_cpp)
+endif()
