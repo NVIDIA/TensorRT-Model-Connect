@@ -54,8 +54,9 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
         throw std::invalid_argument("youtu supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto limit = request.max_new_tokens;
+    if (limit <= 0)
+        throw std::invalid_argument("youtu max_new_tokens must be positive");
     constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
     if (prompt.size() > kMaximumPromptBytes)
         throw std::invalid_argument("youtu prompt exceeds 64 KiB");

@@ -47,8 +47,7 @@ def _checkpoint():
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-                                  local_files_only=True))
+    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"]))
 
 
 def _reference(model_dir, prompts, max_new_tokens):

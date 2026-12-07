@@ -41,16 +41,18 @@ int main(int argc, char** argv) {
                                {"source_ids", tokenizer->encode(prompt)}});
         }
         // An invalid request must leave this same loaded Task usable.
-        trtmc::TextGenerationConfig overflow;
-        overflow.max_new_tokens = 1000000;
-        bool rejected = false;
-        try {
-            task->generate("overflow", overflow);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
+        for (const auto limit : {0, -1, 1000000}) {
+            trtmc::TextGenerationConfig invalid;
+            invalid.max_new_tokens = limit;
+            bool rejected = false;
+            try {
+                task->generate("invalid token budget", invalid);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected)
+                throw std::runtime_error("Youtu accepted an invalid token budget");
         }
-        if (!rejected)
-            throw std::runtime_error("Youtu accepted cache overflow");
         const auto& first = requests.at(0);
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");
