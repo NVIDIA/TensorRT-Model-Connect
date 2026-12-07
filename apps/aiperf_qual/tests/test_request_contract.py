@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from trtmc_aiperf_qual.config import Environment
 from trtmc_aiperf_qual.models import catalog_profiles, resolve_model
@@ -47,37 +48,51 @@ def test_a_control_the_configuration_sets_to_null_is_one_the_model_does_not_take
                        "width": 1024}
 
 
-def test_image_edit_task_sdk_profile_uses_image_edit_defaults(monkeypatch):
+def _image_edit_entry(name, manifest_path):
+    return SimpleNamespace(
+        name=name,
+        operation="generate_image",
+        model=SimpleNamespace(
+            manifest_path=manifest_path,
+            family="qualification-fixture",
+            task="images_text_to_image_edit",
+            hf_id="example/checkpoint",
+            hf_revision=None,
+            precision="fp32",
+            bundle_name=f"{name}.bundle",
+            build_settings={},
+        ),
+    )
+
+
+def test_image_edit_task_sdk_profile_uses_image_edit_defaults(tmp_path, monkeypatch):
     from trtmc_aiperf_qual import models
     from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
 
-    root = Path(__file__).resolve().parents[3]
-    environment = Environment({"repo": str(root), "bundle_root": "/tmp/bundles"})
-    model = resolve_model("marigold-iid-appearance-v1-1", environment)
+    manifest = tmp_path / "profile.json"
+    manifest.write_text("{}", encoding="utf-8")
+    entry = _image_edit_entry("marigold-iid-appearance-v1-1", manifest)
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
+    monkeypatch.setattr(models, "checkpoint_bytes", lambda *_: None)
+    environment = Environment({"repo": str(tmp_path), "bundle_root": str(tmp_path)})
+    model = resolve_model(entry.name, environment)
     assert model["operation"] == "generate_image"
     assert model["reference"]["precision"] == "bf16"
 
-    entry = next(entry for entry in catalog_profiles(root) if entry.name == model["catalog_profile"])
-    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
-    profile, = catalog(root)
+    profile, = catalog(tmp_path)
     assert profile.source == EXCLUSIONS_SOURCE
     assert "intrinsic-map" in profile.excluded
 
 
-def test_super_resolution_profiles_are_excluded_from_instruction_edit_qualification(monkeypatch):
+def test_super_resolution_profiles_are_excluded_from_instruction_edit_qualification(tmp_path, monkeypatch):
     from trtmc_aiperf_qual import models
     from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
 
-    root = Path(__file__).resolve().parents[3]
-    names = {
-        "swin2sr-classical-sr-x2-64-rectangle", "swin2sr-classical-sr-x2-64-square",
-    }
-    entries = [entry for entry in catalog_profiles(root) if entry.name in names]
-    assert {entry.name for entry in entries} == names
-    monkeypatch.setattr(models, "catalog_profiles", lambda _: entries)
-    for profile in catalog(root):
-        assert profile.source == EXCLUSIONS_SOURCE
-        assert "empty prompt" in profile.excluded
+    entry = _image_edit_entry("swin2sr-classical-sr-x2-64-qualification-fixture", tmp_path / "profile.json")
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
+    profile, = catalog(tmp_path)
+    assert profile.source == EXCLUSIONS_SOURCE
+    assert "empty prompt" in profile.excluded
 
 
 def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out():
