@@ -260,7 +260,7 @@ def load(model_dir: Path) -> EomtConfig:
     rope_theta = None
     if dinov3:
         intermediate_size = _positive_int(
-            config.get("intermediate_size", 4 * hidden_size), "intermediate_size"
+            config.get("intermediate_size", 4096), "intermediate_size"
         )
         for name, expected in (
             ("query_bias", True),

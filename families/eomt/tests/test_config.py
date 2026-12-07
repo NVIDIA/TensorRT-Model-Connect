@@ -99,6 +99,13 @@ def test_dinov3_config_uses_the_checkpoint_mlp_width_and_rope(tmp_path: Path) ->
     assert config.rope_theta == 100.0
 
 
+def test_dinov3_missing_mlp_width_matches_transformers_default(tmp_path: Path) -> None:
+    values = _dinov3_config()
+    del values["intermediate_size"]
+    config = eomt_config.load(_write_dir(tmp_path, values, _base_processor()))
+    assert config.mlp_hidden_size == 4096
+
+
 def test_dinov3_uses_native_projection_keys_without_key_bias(tmp_path: Path) -> None:
     config = eomt_config.load(_write_dir(tmp_path, _dinov3_config(), _base_processor()))
     tensors = eomt_weights.expected_tensors(config)
@@ -110,21 +117,34 @@ def test_dinov3_uses_native_projection_keys_without_key_bias(tmp_path: Path) -> 
     assert tensors["layers.0.mlp.down_proj.weight"] == ((64, 96), "F32")
 
 
-def test_dinov3_rope_uses_patch_centers_and_excludes_prefix(tmp_path: Path) -> None:
+@pytest.mark.parametrize("image_size", [32, 40])
+def test_dinov3_rope_uses_patch_centers_and_excludes_prefix(
+    tmp_path: Path, image_size: int
+) -> None:
     from families.eomt.rope import rotary_tables
 
-    config = eomt_config.load(_write_dir(tmp_path, _dinov3_config(), _base_processor()))
+    values = {**_dinov3_config(), "image_size": image_size}
+    processor = {
+        **_base_processor(),
+        "size": {"shortest_edge": image_size, "longest_edge": image_size},
+    }
+    config = eomt_config.load(_write_dir(tmp_path, values, processor))
     prefix = config.num_prefix_tokens + config.num_queries
     cos, sin = rotary_tables(config, prefix)
     assert cos.dtype == sin.dtype == np.float32
-    assert cos.shape == sin.shape == (1, 1, prefix + 16, 16)
+    assert cos.shape == sin.shape == (1, 1, prefix + config.num_patches, 16)
     np.testing.assert_array_equal(cos[0, 0, :prefix], 1.0)
     np.testing.assert_array_equal(sin[0, 0, :prefix], 0.0)
-    # Patch (row=0, col=2) on a 4x4 grid is centered at (-0.75, 0.25).
-    angles = 2 * np.pi * np.array([[-0.75], [0.25]]) * 100.0 ** (-np.arange(4) / 4)
-    expected = np.tile(angles.ravel(), 2)
-    np.testing.assert_allclose(cos[0, 0, prefix + 2], np.cos(expected), atol=3e-7)
-    np.testing.assert_allclose(sin[0, 0, prefix + 2], np.sin(expected), atol=3e-7)
+    last = config.grid_size - 1
+    inverse_frequency = np.array([1.0, 0.316227766, 0.1, 0.031622777], dtype=np.float32)
+    for row, col in ((0, 2), (last, last)):
+        center = (np.array([row, col], dtype=np.float32) + 0.5) / config.grid_size
+        scaled_center = np.float32(2 * np.pi) * (2 * center - 1)
+        angles = np.outer(scaled_center, inverse_frequency).reshape(-1)
+        expected = np.tile(angles, 2)
+        token = prefix + row * config.grid_size + col
+        np.testing.assert_allclose(cos[0, 0, token], np.cos(expected), atol=3e-7, rtol=0)
+        np.testing.assert_allclose(sin[0, 0, token], np.sin(expected), atol=3e-7, rtol=0)
 
 
 @pytest.mark.parametrize(

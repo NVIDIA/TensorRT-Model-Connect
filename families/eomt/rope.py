@@ -13,7 +13,8 @@ def rotary_tables(config: EomtConfig, prefix_tokens: int) -> tuple[np.ndarray, n
     if config.rope_theta is None:
         raise ValueError("rotary tables require an EoMT-DINOv3 configuration")
     head_dim = config.hidden_size // config.num_attention_heads
-    axis = 2 * (np.arange(config.grid_size, dtype=np.float32) + 0.5) / config.grid_size - 1
+    centers_01 = (np.arange(config.grid_size, dtype=np.float32) + 0.5) / config.grid_size
+    axis = 2 * centers_01 - 1
     centers = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1).reshape(-1, 2)
     exponent = np.arange(head_dim // 4, dtype=np.float32) * (4 / head_dim)
     inv_freq = 1 / np.power(np.float32(config.rope_theta), exponent)
