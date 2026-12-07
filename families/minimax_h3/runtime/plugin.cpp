@@ -336,6 +336,7 @@ MiniMaxH3DenoiserConfig load_denoiser_config(const nlohmann::json& config) {
     MiniMaxH3DenoiserConfig result;
     result.sampler = parse_minimax_h3_sampler(config.value("sampler", std::string("distilled")));
     result.first_block_cache = config.value("first_block_cache", true);
+    result.turbo_noise_math = minimax_h3::parse_turbo_noise_math(config);
     if (config.contains("denoiser_residual_layout")) {
         if (config.at("denoiser_residual_layout") != "fp32_v1" ||
             config.value("engine_backend", std::string{}) != "trt" ||

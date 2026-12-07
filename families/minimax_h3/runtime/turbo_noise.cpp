@@ -5,12 +5,15 @@
 
 #include "families/minimax_h3/runtime/turbo_noise.h"
 
+#include "families/minimax_h3/runtime/turbo_noise_coefficients.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <cuda_runtime_api.h>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 
@@ -55,7 +58,42 @@ float round_bfloat16(float value) {
     return value;
 }
 
-std::array<float, kLanes> normal4(const Words& words) {
+float truncate_positive_fp32(double value) {
+    const float nearest = static_cast<float>(value);
+    return nearest > value ? std::nextafter(nearest, 0.0F) : nearest;
+}
+
+// Keep columns of the 15-bit square with partial-product weight >= 2^14.
+// Xie and Su, SFU-Sim, section III-B. https://arxiv.org/abs/2611.13879
+std::uint32_t square_phase(std::uint32_t value) {
+    std::uint32_t square = 0;
+    for (unsigned bit = 0; bit < 15; ++bit) {
+        if ((value & (1U << bit)) != 0)
+            square += (value << bit) & ~0x3fffU;
+    }
+    return square >> 15;
+}
+
+float sine_phase(std::uint32_t phase) {
+    constexpr std::uint32_t quadrant_mask = (1U << 23) - 1;
+    const std::uint32_t quadrant = (phase >> 23) & 3U;
+    const std::uint32_t offset = phase & quadrant_mask;
+    const std::uint32_t folded = (quadrant & 1U) ? quadrant_mask - offset : offset;
+    const auto& segment = kTurboSineSegments[folded >> 17];
+    const std::int64_t local = folded & 0x1ffffU;
+    const std::int64_t squared = square_phase(static_cast<std::uint32_t>(local) >> 2);
+    const auto fixed = segment.constant + segment.linear * local + segment.quadratic * squared;
+    const float magnitude = truncate_positive_fp32(static_cast<double>(fixed) * 0x1p-37);
+    return (quadrant & 2U) ? -magnitude : magnitude;
+}
+
+std::array<float, 2> cuda_sincos(float angle) {
+    const float turns = truncate_positive_fp32(static_cast<double>(angle) * 0x1.45f306p-3);
+    const auto phase = static_cast<std::uint32_t>(turns * 0x1p25F);
+    return {sine_phase(phase), sine_phase(phase + (1U << 23))};
+}
+
+std::array<float, kLanes> normal4(const Words& words, TurboNoiseMath math) {
     // Same midpoint-uniform Box-Muller transform and sine/cosine lane order as
     // NVIDIA's published curand_normal.h, independently expressed on the host.
     // https://docs.nvidia.com/cuda/curand/curand/curand__normal_8h_source.html
@@ -67,9 +105,12 @@ std::array<float, kLanes> normal4(const Words& words) {
             std::fma(static_cast<float>(words[pair]), uniform_scale, uniform_scale * 0.5F);
         const float angle =
             std::fma(static_cast<float>(words[pair + 1]), angle_scale, angle_scale * 0.5F);
+        const bool cuda_math = math == TurboNoiseMath::kCuda;
         const float radius = std::sqrt(-2.0F * std::log(uniform));
-        values[pair] = round_bfloat16(std::sin(angle) * radius);
-        values[pair + 1] = round_bfloat16(std::cos(angle) * radius);
+        const auto phase =
+            cuda_math ? cuda_sincos(angle) : std::array<float, 2>{std::sin(angle), std::cos(angle)};
+        values[pair] = round_bfloat16(phase[0] * radius);
+        values[pair + 1] = round_bfloat16(phase[1] * radius);
     }
     return values;
 }
@@ -82,7 +123,19 @@ void check_cuda(cudaError_t status, const char* operation) {
 
 } // namespace
 
-std::vector<float> make_minimax_h3_turbo_noise(std::size_t count, std::uint64_t seed) {
+TurboNoiseMath parse_turbo_noise_math(const nlohmann::json& config) {
+    const auto marker = config.find("turbo_noise");
+    if (marker == config.end())
+        return TurboNoiseMath::kHost;
+    if (*marker != "philox_cuda_bf16_v1" ||
+        config.value("engine_backend", std::string{}) != "trt" ||
+        config.value("sampler", std::string{}) != "turbo_euler")
+        throw std::invalid_argument("Unsupported MiniMax-H3 Turbo noise contract");
+    return TurboNoiseMath::kCuda;
+}
+
+std::vector<float> make_minimax_h3_turbo_noise(std::size_t count, std::uint64_t seed,
+                                               TurboNoiseMath math) {
     if (count == 0)
         return {};
     // Torch's 32-bit TensorIterator path is the one reproduced below. Its large
@@ -109,7 +162,7 @@ std::vector<float> make_minimax_h3_turbo_noise(std::size_t count, std::uint64_t 
     for (std::size_t start = 0, block = 0; start < count; start += group_stride, ++block) {
         const std::size_t active_threads = std::min(threads, count - start);
         for (std::size_t thread = 0; thread < active_threads; ++thread) {
-            const auto values = normal4(philox(seed, thread, block));
+            const auto values = normal4(philox(seed, thread, block), math);
             for (std::size_t lane = 0; lane < kLanes; ++lane) {
                 const std::size_t index = start + thread + lane * threads;
                 if (index < count)
@@ -118,6 +171,10 @@ std::vector<float> make_minimax_h3_turbo_noise(std::size_t count, std::uint64_t 
         }
     }
     return output;
+}
+
+std::vector<float> make_minimax_h3_turbo_noise(std::size_t count, std::uint64_t seed) {
+    return make_minimax_h3_turbo_noise(count, seed, TurboNoiseMath::kHost);
 }
 
 } // namespace trtmc::minimax_h3

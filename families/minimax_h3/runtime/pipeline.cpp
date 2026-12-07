@@ -2594,7 +2594,8 @@ VideoResult MiniMaxH3Pipeline::generate_ref2va_request_impl(const VideoGeneratio
 
     auto target_video_latent =
         turbo ? minimax_h3::make_minimax_h3_turbo_noise(video_latent_count(geometry),
-                                                        static_cast<uint64_t>(seed))
+                                                        static_cast<uint64_t>(seed),
+                                                        denoiser_config_.turbo_noise_math)
               : minimax_h3::torch_cuda_normal(video_latent_count(geometry),
                                               static_cast<uint64_t>(seed), generator_offset);
     if (!turbo)
@@ -2606,7 +2607,8 @@ VideoResult MiniMaxH3Pipeline::generate_ref2va_request_impl(const VideoGeneratio
     auto target_audio_rows =
         turbo ? pack_minimax_h3_turbo_audio_noise(
                     minimax_h3::make_minimax_h3_turbo_noise(audio_latent_count(geometry),
-                                                            static_cast<uint64_t>(seed) + 1U),
+                                                            static_cast<uint64_t>(seed) + 1U,
+                                                            denoiser_config_.turbo_noise_math),
                     geometry.audio_latent_frames)
               : minimax_h3::torch_cuda_normal(audio_latent_count(geometry),
                                               static_cast<uint64_t>(seed), generator_offset);
@@ -2941,7 +2943,8 @@ VideoResult MiniMaxH3Pipeline::generate_video_request_impl(const VideoGeneration
         const std::size_t current_video_latent_count = video_latent_count(geometry);
         auto video_tensor =
             turbo ? minimax_h3::make_minimax_h3_turbo_noise(current_video_latent_count,
-                                                            static_cast<uint64_t>(seed))
+                                                            static_cast<uint64_t>(seed),
+                                                            denoiser_config_.turbo_noise_math)
                   : minimax_h3::torch_cuda_normal(current_video_latent_count,
                                                   static_cast<uint64_t>(seed), generator_offset);
         generator_offset +=
@@ -2949,7 +2952,8 @@ VideoResult MiniMaxH3Pipeline::generate_video_request_impl(const VideoGeneration
         auto audio_rows =
             turbo ? pack_minimax_h3_turbo_audio_noise(
                         minimax_h3::make_minimax_h3_turbo_noise(audio_latent_count(geometry),
-                                                                static_cast<uint64_t>(seed) + 1U),
+                                                                static_cast<uint64_t>(seed) + 1U,
+                                                                denoiser_config_.turbo_noise_math),
                         geometry.audio_latent_frames)
                   : minimax_h3::torch_cuda_normal(audio_latent_count(geometry),
                                                   static_cast<uint64_t>(seed), generator_offset);

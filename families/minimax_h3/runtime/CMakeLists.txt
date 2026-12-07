@@ -30,8 +30,8 @@ target_include_directories(trtmc_model_minimax_h3 SYSTEM PRIVATE
 )
 target_link_libraries(trtmc_model_minimax_h3 PRIVATE
   trtmc_core
-  nlohmann_json::nlohmann_json
   ${TRTMC_CUDART_LIBRARY}
+  PUBLIC nlohmann_json::nlohmann_json
 )
 target_compile_options(trtmc_model_minimax_h3 PRIVATE
   "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>"

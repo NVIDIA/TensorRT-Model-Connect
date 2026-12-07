@@ -68,6 +68,15 @@ MiniMaxH3ModuleLoader make_loader(IBackend& backend, PlanMap plans) {
     };
 }
 
+void validate_fixed_profile(const nlohmann::json& config) {
+    if (config.contains("turbo_noise") ||
+        config.at("context_parallel_size").get<std::int32_t>() != 1 ||
+        config.at("padded_sequence_length").get<std::int32_t>() != 38247 ||
+        config.at("vae_tile_batch").get<std::int32_t>() != 28) {
+        throw std::runtime_error("MiniMax-H3 runtime.json declares an unsupported profile");
+    }
+}
+
 } // namespace
 } // namespace trtmc::minimax_h3_fixed
 
@@ -78,11 +87,7 @@ ITask* create(const FamilyContext& context) {
         throw std::invalid_argument("minimax_h3 does not support --kv-cache-size");
     const auto& runtime = require_section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(runtime.begin(), runtime.end());
-    if (config.at("context_parallel_size").get<std::int32_t>() != 1 ||
-        config.at("padded_sequence_length").get<std::int32_t>() != 38247 ||
-        config.at("vae_tile_batch").get<std::int32_t>() != 28) {
-        throw std::runtime_error("MiniMax-H3 runtime.json declares an unsupported profile");
-    }
+    validate_fixed_profile(config);
     const bool cache = config.at("first_block_cache").get<bool>();
     const auto mode = config.at("denoiser_cache_mode").get<std::string>();
     if ((cache && mode != "first_block") || (!cache && mode != "monolithic"))

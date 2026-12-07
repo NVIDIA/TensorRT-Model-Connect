@@ -8,6 +8,7 @@
 #include "families/minimax_h3/runtime/public_profile.h"
 #include "families/minimax_h3/runtime/super_resolution_runtime.h"
 #include "families/minimax_h3/runtime/tokenizer.h"
+#include "families/minimax_h3/runtime/turbo_noise.h"
 #include "trtmc/runtime/trt_backend.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
@@ -105,6 +106,7 @@ struct MiniMaxH3DenoiserConfig {
     std::vector<std::string> denoiser_tail_sections{"denoiser_tail_plan"};
     // Bundles without denoiser_residual_layout use the original BF16 split plan ABI.
     bool fp32_residual{false};
+    minimax_h3::TurboNoiseMath turbo_noise_math{minimax_h3::TurboNoiseMath::kHost};
 };
 
 void validate_minimax_h3_sampler_config(const MiniMaxH3DenoiserConfig& config);
