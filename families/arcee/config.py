@@ -56,11 +56,15 @@ def unique_object(items: list[tuple[str, object]]) -> dict:
     return result
 
 
-def read_json(path: Path) -> dict:
-    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+def parse_json(payload: str | bytes, name: str) -> dict:
+    value = json.loads(payload, object_pairs_hook=unique_object)
     if not isinstance(value, dict):
-        raise ValueError(f"{path.name} must contain an object")
+        raise ValueError(f"{name} must contain an object")
     return value
+
+
+def read_json(path: Path) -> dict:
+    return parse_json(path.read_bytes(), path.name)
 
 
 def _integer(value: object, label: str, lo: int, hi: int) -> int:
@@ -157,7 +161,14 @@ def _read_rope(raw: dict, positional: int) -> tuple[Yarn | None, float]:
         2,
         positional,
     )
-    factor = _float(values.get("factor", positional / original), "factor", 1.0, 256.0)
+    if "factor" not in values:
+        raise ValueError("Arcee YaRN requires the factor field")
+    factor = _float(
+        positional / original if values["factor"] is None else values["factor"],
+        "factor",
+        1.0,
+        256.0,
+    )
     fast = _float(values.get("beta_fast", 32.0), "beta_fast", 1.0, 256.0)
     slow = _float(values.get("beta_slow", 1.0), "beta_slow", 1.0, fast)
     return Yarn(factor, original, fast, slow), theta

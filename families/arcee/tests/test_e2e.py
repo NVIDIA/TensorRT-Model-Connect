@@ -41,20 +41,42 @@ def _require_selected(case_name, request):
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Arcee E2E has no explicit selection")
-    if model_filters and not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name}:
+    if not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name} and model_filters:
+        collected = set()
+        for item in request.session.items:
+            if not (getattr(item, "originalname", "") or "").endswith("e2e"):
+                continue
+            collected.add(item.path.parent.parent.name)
+            collected.update(
+                value
+                for value in getattr(getattr(item, "callspec", None), "params", {}).values()
+                if isinstance(value, str)
+            )
+        if not model_filters & collected:
+            pytest.fail(f"Requested model does not match any collected E2E case: {model_filters}")
         pytest.skip(f"{case_name} was not selected")
     if testcase_filters and case_name not in testcase_filters:
-        collected = {
+        collected_cases = {
             str(params["case_name"])
             for item in request.session.items
             if (getattr(item, "originalname", "") or "").endswith("e2e")
             and "case_name" in (params := getattr(getattr(item, "callspec", None), "params", {}))
         }
-        if model_filters or not testcase_filters & collected:
+        if model_filters or not testcase_filters & collected_cases:
             pytest.fail(
                 f"Requested testcase does not match any selected E2E case: {testcase_filters}"
             )
         pytest.skip(f"{case_name} was not selected")
+
+
+def _checkpoint_directory():
+    from huggingface_hub import try_to_load_from_cache
+
+    cached = try_to_load_from_cache(
+        MANIFEST["hf_id"], "config.json", revision=MANIFEST["hf_revision"]
+    )
+    assert isinstance(cached, str), f"Missing pinned local checkpoint {MANIFEST['hf_id']}"
+    return Path(cached).parent
 
 
 def _native_dir():
@@ -103,7 +125,6 @@ def test_e2e(case_name, request, tmp_path):
     case = CASE
 
     import torch
-    from huggingface_hub import snapshot_download
 
     from tensorrt_model_connect import BuildRequest, build
 
@@ -115,11 +136,7 @@ def test_e2e(case_name, request, tmp_path):
     consumer = build_dir / "test_arcee_sdk_cpp"
     assert consumer.is_file(), f"Build the test_arcee_sdk_cpp CMake target: {consumer}"
     with evidence_stage("checkpoint"):
-        directory = Path(
-            snapshot_download(
-                repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-            )
-        )
+        directory = _checkpoint_directory()
     record_evidence("checkpoint", {"id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]})
     prompt_path = ROOT / "data" / case["input_fixture"]
     prompt = json.loads(prompt_path.read_text(encoding="utf-8"))["prompt"]

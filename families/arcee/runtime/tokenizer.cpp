@@ -25,6 +25,12 @@ namespace {
 using Id = std::int32_t;
 using Json = nlohmann::json;
 
+constexpr auto kSourceSplit =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+// Spell the whitespace property explicitly in the ICU dialect.
+constexpr auto kIcuSplit =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\p{White_Space}\p{L}\p{N}]+[\r\n]*|\p{White_Space}*[\r\n]+|\p{White_Space}+(?![^\p{White_Space}])|\p{White_Space}+)";
+
 std::string utf8(const icu::UnicodeString& text) {
     std::string bytes;
     text.toUTF8String(bytes);
@@ -75,6 +81,7 @@ struct Tokenizer::State {
 
     State(std::string_view serialized, Id limit) : inverse(static_cast<std::size_t>(limit)) {
         const auto tokenizer = parse_no_duplicates(serialized);
+        require_field(tokenizer, "version", "1.0");
         require_field(tokenizer, "truncation", nullptr);
         require_field(tokenizer, "padding", nullptr);
         const auto& model = tokenizer.at("model");
@@ -100,9 +107,9 @@ struct Tokenizer::State {
         require_field(tokenizer.at("decoder"), "type", "ByteLevel");
 
         UErrorCode status = U_ZERO_ERROR;
-        const auto& expression = parts[0].at("pattern").at("Regex").get_ref<const std::string&>();
+        require_field(parts[0].at("pattern"), "Regex", kSourceSplit);
         pattern.reset(
-            icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(expression), 0, status));
+            icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(kIcuSplit), 0, status));
         if (U_FAILURE(status) || !pattern)
             throw std::invalid_argument("Arcee split regex is invalid");
 

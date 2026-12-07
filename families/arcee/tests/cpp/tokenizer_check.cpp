@@ -36,6 +36,7 @@ void check_cpu_contract() {
     vocab["bca"] = 258;
     vocab["abca"] = 259;
     Json source = {
+        {"version", "1.0"},
         {"normalizer", nullptr},
         {"padding", nullptr},
         {"truncation", nullptr},
@@ -46,7 +47,9 @@ void check_cpu_contract() {
                {{"type", "Split"},
                 {"behavior", "Isolated"},
                 {"invert", false},
-                {"pattern", {{"Regex", "[a-z]+"}}}},
+                {"pattern",
+                 {{"Regex",
+                   R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"}}}},
                {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
            })}}},
         {"post_processor",
@@ -87,6 +90,13 @@ void check_cpu_contract() {
     mixed["id"] = 261;
     mixed["special"] = false;
     source["added_tokens"].push_back(mixed);
+    auto incompatible = source;
+    incompatible["version"] = "2.0";
+    try {
+        const trtmc::arcee::Tokenizer wrong_version(incompatible.dump(), 262);
+        throw std::logic_error("Arcee accepted an unsupported tokenizer version");
+    } catch (const std::invalid_argument&) {
+    }
     const trtmc::arcee::Tokenizer tokenizer(source.dump(), 262);
     if (tokenizer.vocab_size() != 262 || tokenizer.bos_id() != 260 ||
         tokenizer.encode("abca<stop>", 3) != std::vector<std::int32_t>{260, 259, 260} ||

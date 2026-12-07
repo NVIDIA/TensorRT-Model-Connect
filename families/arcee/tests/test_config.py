@@ -75,3 +75,11 @@ class TestArceeConfig(unittest.TestCase):
         self.assertEqual(config.head_dim, 128)
         self.assertEqual(config.kv_heads, 20)
         self.assertIsNone(config.rope)
+
+    def test_yarn_requires_factor_but_accepts_explicit_context_ratio(self):
+        raw = raw_config()
+        raw["rope_scaling"]["factor"] = None
+        self.assertEqual(read_config(raw, 512).rope.factor, 16)
+        del raw["rope_scaling"]["factor"]
+        with self.assertRaisesRegex(ValueError, "factor"):
+            read_config(raw, 512)

@@ -5,11 +5,16 @@
 
 from pathlib import Path
 
-from .config import PREFILL_CHUNK, read_config, read_json, tensor_shapes
+from .config import PREFILL_CHUNK, Config, parse_json, read_config, read_json, tensor_shapes
 from .weights import load_weights
 
 
+_SPLIT_PATTERN = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+
 def _check_tokenizer_layout(tokenizer: dict, bos: int) -> None:
+    if tokenizer.get("version") != "1.0":
+        raise ValueError("Arcee requires tokenizer serialization version 1.0")
     postprocessor = tokenizer["post_processor"]
     byte_offsets, template = postprocessor["processors"]
     bos_record, sequence = template["single"]
@@ -50,7 +55,7 @@ def _check_tokenizer_layout(tokenizer: dict, bos: int) -> None:
         or split["type"] != "Split"
         or split["behavior"] != "Isolated"
         or split["invert"] is not False
-        or not isinstance(split["pattern"]["Regex"], str)
+        or split["pattern"]["Regex"] != _SPLIT_PATTERN
         or bytelevel["type"] != "ByteLevel"
         or bytelevel["add_prefix_space"] is not False
         or bytelevel["use_regex"] is not False
@@ -109,6 +114,17 @@ def _check_tokenizer_layout(tokenizer: dict, bos: int) -> None:
         added_words.add(word)
 
 
+def _validate_generation_config(generation: dict, config: Config) -> None:
+    metadata = {"_from_model_config": bool, "transformers_version": str, "use_cache": bool}
+    token_ids = {"bos_token_id": config.bos, "eos_token_id": config.eos}
+    for field, value in generation.items():
+        if field in token_ids and type(value) is int and value == token_ids[field]:
+            continue
+        if field in metadata and type(value) is metadata[field]:
+            continue
+        raise ValueError(f"Arcee does not support generation_config.json field or value: {field}")
+
+
 def build(request, writer) -> None:
     if request.task != "text_continuation" or request.backend != "trt":
         raise ValueError("Arcee requires the TensorRT backend and text_continuation task")
@@ -138,18 +154,14 @@ def build(request, writer) -> None:
 
     directory = Path(request.model_dir)
     config = read_config(read_json(directory / "config.json"), request.max_sequence_length)
-    _check_tokenizer_layout(read_json(directory / "tokenizer.json"), config.bos)
-    tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+    tokenizer_data = (directory / "tokenizer.json").read_bytes()
+    _check_tokenizer_layout(parse_json(tokenizer_data, "tokenizer.json"), config.bos)
+    tokenizer = Tokenizer.from_str(tokenizer_data.decode("utf-8"))
     if tokenizer.get_vocab_size() != config.vocab:
         raise ValueError("Arcee tokenizer vocabulary must cover every embedding row")
     generation_file = directory / "generation_config.json"
     if generation_file.exists():
-        generation = read_json(generation_file)
-        for field, token_id in (("bos_token_id", config.bos), ("eos_token_id", config.eos)):
-            if field in generation and (
-                type(generation[field]) is not int or generation[field] != token_id
-            ):
-                raise ValueError(f"Arcee generation config disagrees on {field}")
+        _validate_generation_config(read_json(generation_file), config)
     if tokenizer.id_to_token(config.eos) is None:
         raise ValueError("Arcee EOS is missing in the tokenizer vocabulary")
 
@@ -172,4 +184,4 @@ def build(request, writer) -> None:
             "eos": config.eos,
         },
     )
-    writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer_data)
