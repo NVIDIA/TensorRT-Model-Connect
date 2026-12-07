@@ -46,6 +46,7 @@ def _engine(weights, config, tower, verbose):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
+    options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     g = graph.Graph(network, weights)

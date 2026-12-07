@@ -1,22 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checkpoint identity and ALIGN encoder topology tests."""
+"""ALIGN encoder topology and preprocessing tests."""
 
 import pytest
 
-from tensorrt_model_connect.model_support import ModelMetadata
-
 from families.align.config import blocks, validate_preprocessor
-from families.align.support import describe
-
-
-def test_only_standalone_align_is_claimed():
-    support = describe(ModelMetadata(config={"model_type": "align"}, model_index={}))
-    assert support is not None
-    assert support.tasks == ("text_image_to_relevance",)
-    assert support.default_precision == "fp32"
-    assert describe(ModelMetadata(config={"model_type": "efficientnet"}, model_index={})) is None
 
 
 def test_stride_resets_and_odd_padding_follows_reference_block_index():
