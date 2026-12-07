@@ -106,6 +106,11 @@ Transformers 5.17.0), select a separate builder interpreter as above.
 A bundle containing `edge_llm.json` uses Edge; the native graph instead
 contains `engine.plan`. Treat a warned native retry as native, not as Edge.
 
+Edge uses the checkpoint’s EOS tokens; it cannot replace them with a per-request
+`TextGenerationConfig::eos_token_id`. If the application needs a custom EOS ID,
+pass `--native-only` to `trtmc lfm2 build` instead of the Edge builder options.
+This builds the native TensorRT graph even when a matching Edge SDK is installed.
+
 The optional `--edge-build-flow onnx` requires the release's ONNX exporter
 and SDK tools. On Linux x86_64 / A30, checkpoint-direct and native matched
 the independent BF16 reference IDs for raw and provider chat at batch 1.

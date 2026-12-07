@@ -105,6 +105,16 @@
           "help": "Unquantized execution or a native calibrated FP8 or INT4 AWQ profile"
         },
         {
+          "name": "native_only",
+          "flags": [
+            "--native-only"
+          ],
+          "type": "bool",
+          "action": "store_true",
+          "default": false,
+          "help": "Build the native TensorRT graph without probing the optional Edge SDK"
+        },
+        {
           "name": "edge_builder_python",
           "flags": [
             "--edge-builder-python"

@@ -28,6 +28,7 @@ class LFM2BuildRequest:
     tensor_parallel_size: int
     edge_builder_python: Path | None
     edge_build_flow: str
+    native_only: bool = False
 
     family: ClassVar[str] = "lfm2"
     mtp_seq_len: ClassVar[None] = None
@@ -55,10 +56,13 @@ def build(
     tensor_parallel_size: int = 1,
     edge_builder_python: Path | None = None,
     edge_build_flow: str = "checkpoint-direct",
+    native_only: bool = False,
 ) -> int:
     """Resolve the checkpoint normally and pass the interpreter only to this owner."""
     if max_sequence_length is not None and max_sequence_length < 1:
         raise ValueError("max_sequence_length must be positive")
+    if native_only and (edge_builder_python is not None or edge_build_flow != "checkpoint-direct"):
+        raise ValueError("--native-only cannot be combined with Edge builder options")
     model_dir = resolve_model(model, revision)
     resolve_family(load_model_metadata(model_dir), "lfm2")
     publish_bundle(
@@ -74,6 +78,7 @@ def build(
             tensor_parallel_size=tensor_parallel_size,
             edge_builder_python=edge_builder_python,
             edge_build_flow=edge_build_flow,
+            native_only=native_only,
         )
     )
     return 0
