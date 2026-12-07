@@ -9,8 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import pytest
-
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
@@ -20,6 +18,8 @@ MANIFEST = json.loads((ROOT / "manifests/minicpm3-4b.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
+    import pytest
+
     if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
