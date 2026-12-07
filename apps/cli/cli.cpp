@@ -1040,9 +1040,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             if (!file.read(contents.data(), size))
                 throw std::invalid_argument("cannot read keypoint regions JSON");
             const auto regions = nlohmann::json::parse(contents);
-            if (!regions.is_array() || regions.size() > 16)
-                throw std::invalid_argument(
-                    "keypoint regions must be an array of up to sixteen regions");
+            if (!regions.is_array())
+                throw std::invalid_argument("keypoint regions must be an array");
             for (const auto& region : regions) {
                 if (!region.is_array() || region.size() != 4 ||
                     !std::all_of(region.begin(), region.end(),

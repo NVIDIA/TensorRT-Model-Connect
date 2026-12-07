@@ -60,9 +60,11 @@ def fixtures():
     large = np.array(
         source.resize((source.width * 4, source.height * 4), Image.Resampling.BILINEAR), copy=True
     )
+    # Supply half-step values on the processor's 0–255 scale.
+    fractional = np.minimum(image.astype(np.float32) + 0.5, 255)
     return [
         (image, []),
-        (image, [[196, 65, 187, 250]]),
+        (fractional, [[196, 65, 187, 250]]),
         (mirror, [[180, 25, 220, 300], [90, 20, 380, 310]]),
         (large, [[784, 260, 748, 1000]]),
         (image, []),
