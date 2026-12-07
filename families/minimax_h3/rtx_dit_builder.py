@@ -293,6 +293,19 @@ def _attention_block(
             head_dim=profile.head_dim,
             rotary_dim=rotary_dim,
         )
+    if profile.online_attention:
+        from .turbo_attention import online_attention
+
+        attended = online_attention(
+            network,
+            op.cast(network, q, v.dtype),
+            op.cast(network, k, v.dtype),
+            v,
+            heads=profile.num_heads,
+            head_dim=profile.head_dim,
+            name=f"{prefix}.attn.native_attention",
+        )
+    elif cos is not None:
         attended = op.native_attention(
             network,
             op.cast(network, q, v.dtype) if profile.fp32_residual else q,
@@ -755,6 +768,7 @@ def build_dit_head_engine(
     op.validate_native_network(
         network,
         expected_attentions=profile.num_refiner_layers + 1,
+        online_attention=profile.online_attention,
         label="DiT FirstBlockCache head",
     )
     print(
@@ -845,6 +859,7 @@ def build_dit_tail_engine(
     op.validate_native_network(
         network,
         expected_attentions=len(blocks),
+        online_attention=profile.online_attention,
         label="DiT FirstBlockCache tail",
     )
     print(

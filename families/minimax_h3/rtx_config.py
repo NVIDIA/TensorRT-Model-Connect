@@ -137,6 +137,7 @@ class MiniMaxH3Config:
     first_block_cache: bool = True
     turbo: bool = False
     fp32_residual: bool = False
+    online_attention: bool = False
 
     @property
     def sequence_length(self) -> int:

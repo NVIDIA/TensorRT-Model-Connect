@@ -138,7 +138,12 @@ def _profile():
 def _selected_profile(turbo: bool, backend: str = "trt_rtx"):
     # Split graph ABI is retained even when Turbo executes every tail.
     return (
-        replace(TURBO_124_TO_362F, first_block_cache=True, fp32_residual=backend == "trt")
+        replace(
+            TURBO_124_TO_362F,
+            first_block_cache=True,
+            fp32_residual=backend == "trt",
+            online_attention=backend == "trt",
+        )
         if turbo
         else _profile()
     )

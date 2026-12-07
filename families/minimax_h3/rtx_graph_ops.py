@@ -92,13 +92,15 @@ def validate_native_network(
     *,
     expected_attentions: int,
     label: str,
+    online_attention: bool = False,
 ) -> dict[str, int]:
     """Fail closed on any layer outside the selected native H3 contract."""
 
     counts = Counter(network.get_layer(index).type for index in range(network.num_layers))
+    fused = 0 if online_attention else expected_attentions
     expected = {
-        trt.LayerType.ATTENTION_INPUT: expected_attentions,
-        trt.LayerType.ATTENTION_OUTPUT: expected_attentions,
+        trt.LayerType.ATTENTION_INPUT: fused,
+        trt.LayerType.ATTENTION_OUTPUT: fused,
     }
     forbidden = (
         trt.LayerType.PLUGIN,
@@ -110,6 +112,14 @@ def validate_native_network(
         str(kind): counts[kind] for kind, wanted in expected.items() if counts[kind] != wanted
     }
     violations.update({str(kind): counts[kind] for kind in forbidden if counts[kind]})
+    if online_attention:
+        streams = sum(
+            network.get_layer(i).type == trt.LayerType.TRIP_LIMIT
+            and network.get_layer(i).name.endswith(".online_softmax")
+            for i in range(network.num_layers)
+        )
+        if streams != expected_attentions:
+            violations["online_attention"] = streams
     if violations:
         raise RuntimeError(f"MiniMax-H3 {label} native layer contract failed: {violations}")
     return {

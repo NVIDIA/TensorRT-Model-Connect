@@ -386,3 +386,60 @@ def test_native_network_contract_counts_iattention_and_fails_closed() -> None:
     }
     with pytest.raises(RuntimeError, match="native layer contract failed"):
         op.validate_native_network(network, expected_attentions=2, label="test network")
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_turbo_online_attention_masks_partial_tiles_and_preserves_bf16() -> None:
+    import torch
+
+    from families.minimax_h3 import rtx_graph_ops
+    from families.minimax_h3.turbo_attention import online_attention
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    net = builder.create_network()
+    profile = builder.create_optimization_profile()
+    heads, dim = 2, 16
+    inputs = [net.add_input(name, trt.bfloat16, (-1, heads * dim)) for name in ("q", "k", "v")]
+    for t in inputs:
+        t.set_dimension_name(0, "tokens")
+        profile.set_shape(t.name, (1, heads * dim), (64, heads * dim), (129, heads * dim))
+    result = online_attention(net, *inputs, heads=heads, head_dim=dim, name="test.attn")
+    result.name = "output"
+    net.mark_output(result)
+    rtx_graph_ops.validate_native_network(
+        net, expected_attentions=1, online_attention=True, label="test"
+    )
+    with pytest.raises(RuntimeError):
+        rtx_graph_ops.validate_native_network(
+            net, expected_attentions=2, online_attention=True, label="test"
+        )
+    config = builder.create_builder_config()
+    config.add_optimization_profile(profile)
+    try:
+        plan = builder.build_serialized_network(net, config)
+    finally:
+        rtx_graph_ops.release_weight_buffers(net)
+    assert plan
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for length in (1, 63, 64, 65, 129):
+            # Uniform scores and one nonzero value give an exact denominator that
+            # changes if the first partial block is dropped or padding is counted.
+            shape = (length, heads * dim)
+            q = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+            k = torch.zeros_like(q)
+            v = torch.zeros_like(q)
+            v[-1] = 1
+            output = torch.empty_like(q)
+            for name, tensor in zip(("q", "k", "v"), (q, k, v), strict=True):
+                assert context.set_input_shape(name, shape)
+                assert context.set_tensor_address(name, tensor.data_ptr())
+            assert context.set_tensor_address("output", output.data_ptr())
+            assert context.execute_async_v3(stream.cuda_stream)
+            stream.synchronize()
+            assert torch.equal(output, torch.full_like(output, 1.0 / length))
