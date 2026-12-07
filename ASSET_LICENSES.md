@@ -261,8 +261,8 @@ fixture and is distributed under the Apache License 2.0:
 
 ## Nemotron VoiceChat report audio
 
-`families/nemotron_voicechat/tests/assets/sample_general_input.flac` is a
-lossless FLAC conversion of the public
+`families/nemotron_voicechat/tests/assets/sample_general_input.flac` and
+`families/moonshine/tests/data/speech.flac` are lossless FLAC conversions of the public
 [`sample_general.wav`](https://github.com/NVIDIA%2DNeMo/Speech/blob/097dfe9e2f55baf653b83035868bdc89849f1b47/examples/speechlm2/sample_audio/sample_general.wav)
 fixture at Speech revision `097dfe9e2f55baf653b83035868bdc89849f1b47`,
 distributed under the Apache License 2.0.
