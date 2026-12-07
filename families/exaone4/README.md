@@ -27,7 +27,7 @@ changing precision or model math. Native builds require Zstandard development
 headers and its shared library, in addition to ICU.
 
 Install `requirements.txt` and `tests/requirements.txt`, build
-`trtmc_model_exaone4`, `exaone4_e2e`, `exaone4_tokenizer`, and
+`trtmc`, `trtmc_model_exaone4`, `exaone4_e2e`, `exaone4_tokenizer`, and
 `exaone4_plan_storage`, and set
 `TRTMC_RUNTIME_ROOT` to the native build directory. Set
 `TRTMC_EXAONE4_MODEL_DIR` to the pinned local checkpoint.

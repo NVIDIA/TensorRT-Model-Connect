@@ -21,7 +21,9 @@
 #include <vector>
 #include <unicode/regex.h>
 #include <unicode/normalizer2.h>
+#include <unicode/uchar.h>
 #include <unicode/unistr.h>
+#include <unicode/utf8.h>
 
 namespace trtmc::exaone4 {
 namespace {
@@ -728,12 +730,44 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
+    struct AddedToken {
+        std::string content;
+        int32_t id;
+        bool single_word;
+    };
+
+    static bool is_word_character(UChar32 cp) {
+        const auto category = u_charType(cp);
+        return u_hasBinaryProperty(cp, UCHAR_ALPHABETIC) || u_isdigit(cp) ||
+            category == U_NON_SPACING_MARK || category == U_COMBINING_SPACING_MARK ||
+            category == U_ENCLOSING_MARK || category == U_CONNECTOR_PUNCTUATION ||
+            cp == 0x200C || cp == 0x200D;
+    }
+
+    static bool touches_word(const std::string& text, size_t start, size_t end) {
+        if (start > 0) {
+            UChar32 previous;
+            auto offset = static_cast<int32_t>(std::min(start, size_t{4}));
+            const auto* prefix = text.data() + start - offset;
+            U8_PREV(prefix, 0, offset, previous);
+            if (is_word_character(previous))
+                return true;
+        }
+        if (end < text.size()) {
+            UChar32 next;
+            U8_NEXT(text.data(), end, text.size(), next);
+            return is_word_character(next);
+        }
+        return false;
+    }
+
     std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
         int32_t best_id = -1;
         size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
+        for (const auto& [content, id, single_word] : mAddedTokenPatterns) {
             if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
+                text.compare(pos, content.size(), content) == 0 &&
+                (!single_word || !touches_word(text, pos, pos + content.size()))) {
                 best_id = id;
                 best_len = content.size();
             }
@@ -1029,7 +1063,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string text_utf8;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(text_utf8);
+        return text_utf8;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1173,11 +1209,12 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            if (!content.empty())
+                mAddedTokenPatterns.push_back({content, id, tok.value("single_word", false)});
         }
         // Sort by length descending for longest-match-first
         std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+                  [](const auto& a, const auto& b) { return a.content.size() > b.content.size(); });
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1562,7 +1599,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::vector<AddedToken> mAddedTokenPatterns;
 
     std::vector<std::unique_ptr<icu::RegexPattern>> mRegexSplits;
     bool mAddSpecialTokens = false;

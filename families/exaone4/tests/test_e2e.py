@@ -107,6 +107,7 @@ def _reference(model_dir, prompts, max_new_tokens):
 
 def _check_native_tokenizer(model_dir, runtime, tmp_path):
     from transformers import AutoTokenizer
+    from tokenizers import AddedToken, Tokenizer
     from families.exaone4.model import tokenizer_bytes
 
     texts = [
@@ -126,6 +127,21 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 
+    reference = Tokenizer.from_file(str(encoded))
+    assert reference.add_tokens([AddedToken("scatword", single_word=True)]) == 1
+    lead = reference.token_to_id("Ã")
+    tail = reference.token_to_id("©")
+    assert lead is not None and tail is not None
+    boundary_cases = ["scatword", "xscatword", "scatwordé", "（scatword）"]
+    byte_cases = [[lead], [lead, tail]]
+    reference.save(str(encoded))
+    path.write_text(json.dumps([*boundary_cases, *byte_cases], ensure_ascii=False))
+    output = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
+    assert json.loads(output.stdout) == [
+        *(reference.encode(text).ids for text in boundary_cases),
+        *(reference.decode(ids) for ids in byte_cases),
+    ]
+
 
 def test_official_checkpoint_e2e(case, tmp_path):
     assert case["reference_precision"] == "fp32"
@@ -135,6 +151,14 @@ def test_official_checkpoint_e2e(case, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "exaone4"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime)))
+    command = [
+        "cmake", "--build", str(native_build), "--target",
+        "exaone4_plan_storage", "exaone4_tokenizer", "exaone4_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
     import zstandard
 
     # Python and native storage implementations must preserve arbitrary binary plan bytes.
@@ -144,27 +168,25 @@ def test_official_checkpoint_e2e(case, tmp_path):
     raw_path.write_bytes(raw)
     encoded_path.write_bytes(zstandard.ZstdCompressor(write_checksum=True).compress(raw))
     subprocess.run(
-        [str(runtime / "exaone4_plan_storage"), str(encoded_path), str(raw_path)],
+        [str(native_build / "exaone4_plan_storage"), str(encoded_path), str(raw_path)],
         check=True,
         capture_output=True,
         timeout=60,
     )
-    _check_native_tokenizer(model_dir, runtime, tmp_path)
-    binary = Path(os.environ["TRTMC_BINARY"])
+    _check_native_tokenizer(model_dir, native_build, tmp_path)
+    binary = Path(os.environ.get("TRTMC_BINARY", str(native_build / "trtmc")))
     assert (runtime / "libtrtmc_model_exaone4.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "exaone4_e2e"
+    consumer = native_build / "exaone4_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence(
-        "checkpoint",
-        {
-            "model_dir": str(model_dir),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-        },
-    )
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    if not os.environ.get("TRTMC_EXAONE4_MODEL_DIR"):
+        checkpoint.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
+    record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], (

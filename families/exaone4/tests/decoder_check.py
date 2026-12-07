@@ -30,6 +30,8 @@ def _check_cached_decoder():
         num_key_value_heads=2,
         head_dim=8,
         vocab_size=83,
+        bos_token_id=1,
+        eos_token_id=2,
         max_position_embeddings=32,
         sliding_window=3,
         layer_types=["sliding_attention"] * 3

@@ -20,7 +20,13 @@ int main(int argc, char** argv) {
         std::ifstream texts(argv[2]);
         const auto requests = nlohmann::json::parse(texts);
         nlohmann::json output = nlohmann::json::array();
-        for (const auto& text : requests) output.push_back(tokenizer->encode(text.get<std::string>()));
+        for (const auto& request : requests) {
+            if (request.is_string()) {
+                output.push_back(tokenizer->encode(request.get<std::string>()));
+            } else {
+                output.push_back(tokenizer->decode(request.get<std::vector<int32_t>>()));
+            }
+        }
         std::cout << output.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
