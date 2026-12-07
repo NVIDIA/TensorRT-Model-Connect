@@ -117,10 +117,15 @@ matched.
 
 Precisions:
 
-- **fp32** is the default and the pre-merge case. Its gate is
+- **fp16** is the default (both manifests' cases are pre-merge). Its gate is
+  `_FP16_LOGIT_TOLERANCE`, with the caveat above. On 500 held-out UniRef50
+  sequences (window 256, 15% `<mask>`, 13,583 masked residues; B300, TensorRT
+  11.4) the 300M fp16 engine has masked-residue accuracy 34.82% and perplexity
+  8.000, the same as the float32 Transformers model, KL 4e-5. A 256-token
+  window takes 1.28 ms instead of 6.80 ms in fp32 on B300 (B200: 1.48 ms
+  instead of 7.05 ms) and the plan is 639 MiB instead of 1,272 MiB.
+- **fp32** is built with `--precision fp32` and pre-merge as well. Its gate is
   `_LOGIT_TOLERANCE` in `tests/test_e2e.py`.
-- **fp16** is built and measured, with the separate tolerance and the caveat
-  above.
 - **bf16** is not built. The checkpoints were trained in bf16, but this family
   builds the two precisions above only.
 - **fp8** is not implemented. There is no `quantization.py` and the builder

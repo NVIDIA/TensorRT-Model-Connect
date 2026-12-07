@@ -33,6 +33,7 @@ enum class CommandKind {
     kDetect,
     kLayout,
     kExtractFeatures,
+    kExtractAudioFeatures,
     kPredictStructure,
     kDisparity,
     kDepth,
@@ -57,6 +58,7 @@ enum class CommandKind {
     kDecodeAudio,
     kClassifyVideo,
     kEncodeDocument,
+    kRetrieveEmbeddings,
 };
 
 struct Command {

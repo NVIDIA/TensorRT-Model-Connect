@@ -1,0 +1,23 @@
+{
+  "name": "longcat-image-edit",
+  "hf_id": "meituan-longcat/LongCat-Image-Edit",
+  "hf_revision": "7b54ef423aa7854be7861600024be5c56ab7875a",
+  "bundle": "longcat-image-edit.bundle",
+  "family": "longcat_image",
+  "task": "images_text_to_image_edit",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "image_height": 1024,
+  "image_width": 1024,
+  "testcases": [
+    {
+      "name": "longcat-image-edit-cat-to-dog",
+      "premerge": true,
+      "image": "assets/test.png",
+      "prompt": "Turn the cat into a dog.",
+      "num_inference_steps": 50,
+      "guidance_scale": 4.5,
+      "seed": 43
+    }
+  ]
+}

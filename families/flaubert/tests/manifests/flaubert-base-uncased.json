@@ -1,0 +1,23 @@
+{
+  "name": "flaubert-base-uncased",
+  "hf_id": "flaubert/flaubert_base_uncased",
+  "hf_revision": "5b5cf0a16b62b6bc97d41646aafea90664a2ed48",
+  "bundle": "flaubert-base-uncased.bundle",
+  "family": "flaubert",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "flaubert-base-uncased-single-mask",
+      "premerge": true,
+      "prompt": "Je voudrais un verre d’<special1>, s’il vous plaît."
+    },
+    {
+      "name": "flaubert-base-uncased-two-masks",
+      "premerge": true,
+      "prompt": "L’été, Alice boit de l’<special1> et mange des <special1>."
+    }
+  ]
+}

@@ -234,6 +234,37 @@ def _asset(raw: str) -> Path:
     return path
 
 
+# fp32 parity: every feature within 5e-3 of the float32 reference. A case can widen the
+# feature tolerance (``max_feature_error``) and add a floor on the cosine of the whole
+# feature tensor and of its worst row (``min_feature_cosine``, ``min_row_cosine``); fp16
+# and FP8 builds do, with the measurements next to their manifests' values below.
+_FP32_FEATURE_ERROR = 5e-3
+
+
+def _tolerances(case: dict) -> tuple[float, float | None, float | None]:
+    return (
+        float(case.get("max_feature_error", _FP32_FEATURE_ERROR)),
+        case.get("min_feature_cosine"),
+        case.get("min_row_cosine"),
+    )
+
+
+def _cosines(native, expected) -> tuple[float, float]:
+    """Cosine of the whole feature tensor and the smallest cosine of one token row."""
+    import numpy as np
+
+    rows_native = native.reshape(-1, native.shape[-1]).astype(np.float64)
+    rows_expected = expected.reshape(-1, expected.shape[-1]).astype(np.float64)
+    whole = float(
+        np.dot(rows_native.ravel(), rows_expected.ravel())
+        / (np.linalg.norm(rows_native) * np.linalg.norm(rows_expected))
+    )
+    per_row = np.sum(rows_native * rows_expected, axis=1) / (
+        np.linalg.norm(rows_native, axis=1) * np.linalg.norm(rows_expected, axis=1)
+    )
+    return whole, float(per_row.min())
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
@@ -277,7 +308,16 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
     processor = AutoImageProcessor.from_pretrained(directory, use_fast=False)
     model = Dinov2WithRegistersModel.from_pretrained(directory, dtype=torch.float32).eval()
-    record_evidence("thresholds", {"feature_atol": 5e-3, "feature_rtol": 0})
+    atol, min_cosine, min_row_cosine = _tolerances(case)
+    record_evidence(
+        "thresholds",
+        {
+            "feature_atol": atol,
+            "feature_rtol": 0,
+            "min_feature_cosine": min_cosine,
+            "min_row_cosine": min_row_cosine,
+        },
+    )
     for sample, image in enumerate(
         (
             Image.open(_asset(case["test_image"])).convert("RGB"),
@@ -325,24 +365,39 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 "pooler_output": reference.pooler_output[0].numpy(),
             },
         )
+        cosine, row_cosine = _cosines(native, expected)
         record_evidence(
-            "metrics", {"sample": sample, "max_abs_error": float(np.max(np.abs(native - expected)))}
+            "metrics",
+            {
+                "sample": sample,
+                "max_abs_error": float(np.max(np.abs(native - expected))),
+                "feature_cosine": cosine,
+                "min_row_cosine": row_cosine,
+            },
         )
         with evidence_stage("comparison"):
             assert np.isfinite(native).all()
         with evidence_stage("comparison"):
-            np.testing.assert_allclose(native, expected, atol=5e-3, rtol=0)
+            np.testing.assert_allclose(native, expected, atol=atol, rtol=0)
+        if min_cosine is not None:
+            with evidence_stage("comparison"):
+                assert cosine >= min_cosine, f"feature cosine {cosine:.6f} < {min_cosine}"
+        if min_row_cosine is not None:
+            with evidence_stage("comparison"):
+                assert row_cosine >= min_row_cosine, (
+                    f"smallest token-row cosine {row_cosine:.6f} < {min_row_cosine}"
+                )
         pooled = np.asarray(payload["pooler_output"], dtype=np.float32)
         with evidence_stage("comparison"):
             np.testing.assert_array_equal(pooled, native[0, 0])
         with evidence_stage("comparison"):
             np.testing.assert_allclose(
-                pooled, reference.pooler_output[0].numpy(), atol=5e-3, rtol=0
+                pooled, reference.pooler_output[0].numpy(), atol=atol, rtol=0
             )
-        mismatch = int(np.count_nonzero(~np.isclose(native, expected, atol=5e-3, rtol=0)))
+        mismatch = int(np.count_nonzero(~np.isclose(native, expected, atol=atol, rtol=0)))
         pooled_mismatch = int(
             np.count_nonzero(
-                ~np.isclose(pooled, reference.pooler_output[0].numpy(), atol=5e-3, rtol=0)
+                ~np.isclose(pooled, reference.pooler_output[0].numpy(), atol=atol, rtol=0)
             )
         )
         _record_comparison(
@@ -393,4 +448,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             x0, y0, x1, y1 = token["source_normalized_box"]
             with evidence_stage("comparison"):
                 assert 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1
-        print(f"{FAMILY} maxabs={np.max(np.abs(native - expected)):.6g}, shape={shape}")
+        print(
+            f"{FAMILY} maxabs={np.max(np.abs(native - expected)):.6g}, cosine={cosine:.8f}, "
+            f"min row cosine={row_cosine:.8f}, shape={shape}"
+        )

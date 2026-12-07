@@ -227,7 +227,7 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     if (request.contains("token_ids"))
         throw std::invalid_argument("token_ids requires a semantic TextSource Task");
     const std::string prompt = request.at("prompt").get<std::string>();
-    const auto config = text_config(request);
+    auto config = text_config(request);
     if (!request.contains("image_path")) {
         auto& interface = require_interface<trtmc::ITextGeneration>(task, "ITextGeneration");
         return measure(
@@ -242,6 +242,8 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     }
     auto& interface =
         require_interface<trtmc::IVisionLanguageGeneration>(task, "IVisionLanguageGeneration");
+    if (!request.contains("max_new_tokens"))
+        config.max_new_tokens = interface.default_vision_max_new_tokens(config.max_new_tokens);
     const std::string path = request.at("image_path").get<std::string>();
     std::optional<Image> cached;
     if (!timing.asset_loading_included)
@@ -461,7 +463,8 @@ Json run_transcribe(trtmc::ITask& task, const Json& request, const Timing& timin
     if (!streaming) {
         auto& interface = require_interface<trtmc::ITranscription>(task, "ITranscription");
         trtmc::TranscriptionConfig config;
-        config.max_output_tokens = optional_value<std::int32_t>(request, "max_new_tokens", 224);
+        config.max_output_tokens = optional_value<std::int32_t>(
+            request, "max_new_tokens", interface.default_max_output_tokens());
         config.source_language = optional_value<std::string>(request, "language", "en");
         return measure(
             timing,
@@ -5537,6 +5540,7 @@ struct Session {
     std::string selected;
     std::string runtime_root;
     double load_ms{0};
+    bool generate_with_optional_image{false};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
 };
@@ -5582,14 +5586,16 @@ Session open_session(const Json& request) {
         const auto& model = session.model.emplace(trtmc::Model::load(bundle, options));
         session.load_ms = elapsed_ms(load_started);
         if (!explicit_task) {
-            // Preserve the established implicit choices once, before dispatch.
-            // Explicit selectors never enter this default-selection branch.
+            // Serve requests may differ from the startup payload in whether they carry an image.
+            // Keep the default for one-shot reports and select from the live request in dispatch.
+            session.generate_with_optional_image = operation == "generate" &&
+                                                   primary == trtmc::ImagesTextToText::kTask &&
+                                                   model.supports<trtmc::TextContinuation>();
             if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
                 model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
-            else if (operation == "generate" && primary == trtmc::ImagesTextToText::kTask &&
-                     !operation_request.contains("image_path") &&
-                     model.supports<trtmc::TextContinuation>())
+            else if (session.generate_with_optional_image &&
+                     !operation_request.contains("image_path"))
                 selected = trtmc::TextContinuation::kTask;
             // These existing operations already selected a single typed contract
             // independently of the bundle primary; retain that behavior.
@@ -5669,9 +5675,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
     Json measured;
     if (session.model) {
         const trtmc::Model& model = *session.model;
-        if (operation == "generate")
-            measured = run_generate(model, operation_request, timing, selected);
-        else if (operation == "translate")
+        if (operation == "generate") {
+            const auto generation_task =
+                session.generate_with_optional_image
+                    ? (operation_request.contains("image_path") ? trtmc::ImagesTextToText::kTask
+                                                                : trtmc::TextContinuation::kTask)
+                    : std::string_view(selected);
+            measured = run_generate(model, operation_request, timing, std::string(generation_task));
+        } else if (operation == "translate")
             measured = run_translate(model, operation_request, timing, selected);
         else if (operation == "geometry")
             measured = run_geometry(model, operation_request, timing, selected);

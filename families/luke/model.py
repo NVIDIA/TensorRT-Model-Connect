@@ -10,6 +10,9 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def build(request, writer):
     if request.task != "text_entity_pair_to_relation_scores" or request.backend != "trt":
@@ -17,7 +20,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("luke does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in _WORK_TYPES
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -29,7 +32,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("LUKE supports one fp32 text and ordered entity pair")
+        raise NotImplementedError("LUKE supports one fp16 or fp32 text and ordered entity pair")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     if (
@@ -55,6 +58,7 @@ def build(request, writer):
         directory / "pytorch_model.bin", map_location="cpu", weights_only=True, mmap=True
     )
     weights = {name: tensor.float().numpy() for name, tensor in state.items()}
+    work_np, work = _WORK_TYPES[request.precision]
     # This Task uses role-specific masked entities, never arbitrary named IDs.
     weights["luke.entity_embeddings.entity_embeddings.weight"] = weights[
         "luke.entity_embeddings.entity_embeddings.weight"
@@ -69,7 +73,7 @@ def build(request, writer):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
 
-    def const(value, dtype=np.float32):
+    def const(value, dtype=work_np):
         value = np.ascontiguousarray(value, dtype=dtype)
         return net.add_constant(value.shape, value).get_output(0)
 
@@ -87,7 +91,7 @@ def build(request, writer):
         return net.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights.get(name + ".bias"))
+        return g.add_linear(net, x, weights[name + ".weight"], weights.get(name + ".bias"), work_np)
 
     def norm(x, name):
         return g.add_layer_norm(
@@ -131,7 +135,7 @@ def build(request, writer):
     mask = net.add_elementwise(
         entity_positions, const(np.full((1, 1), -1), np.int32), trt.ElementWiseOperation.GREATER
     ).get_output(0)
-    mask = net.add_cast(mask, trt.float32).get_output(0)
+    mask = net.add_cast(mask, work).get_output(0)
     positional = gather(prefix + ".position_embeddings", clipped)
     positional = mul(positional, shuf(mask, (2, mention, 1)))
     summed = net.add_reduce(positional, trt.ReduceOperation.SUM, 2, False).get_output(0)
@@ -198,6 +202,8 @@ def build(request, writer):
             add(hidden, linear(inner, prefix + ".output.dense")), prefix + ".output.LayerNorm"
         )
     logits = linear(shuf(split(hidden, length, 2), (1, 2 * width)), "classifier")
+    if logits.dtype != trt.float32:
+        logits = net.add_cast(logits, trt.float32).get_output(0)
     logits.name = "relation_logits"
     net.mark_output(logits)
     plan = builder.build_serialized_network(net, options)

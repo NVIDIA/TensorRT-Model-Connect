@@ -128,6 +128,13 @@ class ModelRegistry:
             value = 128
         return min(value, hard_cap)
 
+    def transcription_token_default(self, model: str) -> int | None:
+        metadata = self._metadata.get(model)
+        if metadata is None:
+            raise ModelNotFoundError(f"model {model!r} is not registered")
+        value = metadata.get("default_max_output_tokens")
+        return value if type(value) is int and value > 0 else None
+
     def supports_streaming(self, model: str) -> bool:
         metadata = self._metadata.get(model)
         if metadata is None:

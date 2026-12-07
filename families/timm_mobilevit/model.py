@@ -34,6 +34,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import calibrate_timm_mobilevit, configure_fp8_build
 
 
 if TYPE_CHECKING:
@@ -289,7 +290,9 @@ def _inverted_residual(network, tensor, weights, prefix: str, dtype: np.dtype, *
     return out
 
 
-def _mobilevit_block(network, tensor, weights, block: dict[str, object], dtype: np.dtype):
+def _mobilevit_block(
+    network, tensor, weights, block: dict[str, object], dtype: np.dtype, quant_ctx=None
+):
     """Local convolution, global attention over patch positions, then fusion."""
     prefix = str(block["prefix"])
     shortcut = tensor
@@ -320,7 +323,7 @@ def _mobilevit_block(network, tensor, weights, block: dict[str, object], dtype: 
 
     for layer in range(int(block["depth"])):
         tokens = _transformer_layer(
-            network, tokens, weights, f"{prefix}.transformer.{layer}", dtype
+            network, tokens, weights, f"{prefix}.transformer.{layer}", dtype, quant_ctx
         )
     tokens = graph.layer_norm(
         network,
@@ -350,7 +353,22 @@ def _mobilevit_block(network, tensor, weights, block: dict[str, object], dtype: 
     )
 
 
-def _transformer_layer(network, tokens, weights, prefix: str, dtype: np.dtype):
+def _linear(network, tensor, weights, prefix, name, dtype, quant_ctx):
+    """A Linear layer, as an FP8 GEMM when the module has a calibrated scale."""
+    if quant_ctx is None or not quant_ctx.should_quantize(f"{prefix}.{name}"):
+        return graph.matmul_constant(
+            network,
+            tensor,
+            weights[f"{prefix}.{name}.weight"],
+            weights[f"{prefix}.{name}.bias"],
+            dtype=dtype,
+        )
+    module = f"{prefix}.{name}"
+    product = quant_ctx.matmul(network, quant_ctx.quantize_input(network, tensor, module), module)
+    return graph.add_bias(network, product, weights[f"{module}.bias"], dtype=dtype)
+
+
+def _transformer_layer(network, tokens, weights, prefix: str, dtype: np.dtype, quant_ctx=None):
     """One pre-norm attention and feed-forward pair."""
     sequences, count, width = (int(value) for value in tokens.shape)
     if width % _ATTENTION_HEADS:
@@ -366,14 +384,30 @@ def _transformer_layer(network, tokens, weights, prefix: str, dtype: np.dtype):
         dtype=dtype,
     )
 
-    def project(name: str):
-        projected = graph.matmul_constant(
-            network,
-            normed,
-            weights[f"{prefix}.{name}.weight"],
-            weights[f"{prefix}.{name}.bias"],
-            dtype=dtype,
-        )
+    qkv = f"{prefix}.attn.qkv"
+    # q, k and v read the same input: one Quantize/Dequantize, three FP8 weights.
+    normed_q = (
+        quant_ctx.quantize_input(network, normed, qkv)
+        if quant_ctx is not None and quant_ctx.should_quantize(qkv)
+        else None
+    )
+
+    def project(name: str, part: int):
+        if normed_q is not None:
+            projected = graph.add_bias(
+                network,
+                quant_ctx.matmul(network, normed_q, qkv, part),
+                weights[f"{prefix}.{name}.bias"],
+                dtype=dtype,
+            )
+        else:
+            projected = graph.matmul_constant(
+                network,
+                normed,
+                weights[f"{prefix}.{name}.weight"],
+                weights[f"{prefix}.{name}.bias"],
+                dtype=dtype,
+            )
         return graph.permute(
             network,
             projected,
@@ -383,16 +417,10 @@ def _transformer_layer(network, tokens, weights, prefix: str, dtype: np.dtype):
         )
 
     context = graph.attention(
-        network, project("query"), project("key"), project("value"), None, dtype=dtype
+        network, project("query", 0), project("key", 1), project("value", 2), None, dtype=dtype
     )
     context = graph.permute(network, context, None, (0, 2, 1, 3), (sequences, count, width))
-    context = graph.matmul_constant(
-        network,
-        context,
-        weights[f"{prefix}.attn.proj.weight"],
-        weights[f"{prefix}.attn.proj.bias"],
-        dtype=dtype,
-    )
+    context = _linear(network, context, weights, prefix, "attn.proj", dtype, quant_ctx)
     tokens = graph.add(network, tokens, context)
 
     normed = graph.layer_norm(
@@ -403,21 +431,10 @@ def _transformer_layer(network, tokens, weights, prefix: str, dtype: np.dtype):
         epsilon=_LAYER_NORM_EPSILON,
         dtype=dtype,
     )
-    hidden = graph.matmul_constant(
-        network,
-        normed,
-        weights[f"{prefix}.mlp.fc1.weight"],
-        weights[f"{prefix}.mlp.fc1.bias"],
-        dtype=dtype,
+    hidden = graph.silu(
+        network, _linear(network, normed, weights, prefix, "mlp.fc1", dtype, quant_ctx)
     )
-    hidden = graph.silu(network, hidden)
-    hidden = graph.matmul_constant(
-        network,
-        hidden,
-        weights[f"{prefix}.mlp.fc2.weight"],
-        weights[f"{prefix}.mlp.fc2.bias"],
-        dtype=dtype,
-    )
+    hidden = _linear(network, hidden, weights, prefix, "mlp.fc2", dtype, quant_ctx)
     return graph.add(network, tokens, hidden)
 
 
@@ -436,6 +453,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -450,6 +468,11 @@ def _build_engine(
         raise ValueError("MobileViT classifier dimensions do not match config.json")
 
     # The stem halves once, then every stage after the first halves again.
+    quant_ctx = None
+    if quantization == "fp8":
+        quant_ctx = calibrate_timm_mobilevit(
+            config, blocks, checkpoint, quantization, precision=precision
+        )
     stages = sorted({int(block["stage"]) for block in blocks})
     total_stride = 2 * (2 ** (len(stages) - 1))
     height, width = config["image_height"], config["image_width"]
@@ -474,6 +497,7 @@ def _build_engine(
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     _configure_precision(builder_config, precision)
+    configure_fp8_build(builder_config, quant_ctx)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -508,7 +532,7 @@ def _build_engine(
                 network, hidden, weights, prefix, numpy_dtype, stride=stride
             )
         else:
-            hidden = _mobilevit_block(network, hidden, weights, block, numpy_dtype)
+            hidden = _mobilevit_block(network, hidden, weights, block, numpy_dtype, quant_ctx)
 
     hidden = graph.silu(network, _convolution(network, hidden, weights, "final_conv", numpy_dtype))
     hidden = graph.global_average_pool(
@@ -548,8 +572,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_mobilevit does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_mobilevit supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_mobilevit does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"timm_mobilevit supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_mobilevit does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -559,7 +585,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
     plan, runtime = _build_engine(
-        raw, Checkpoint.open(model_dir), str(request.precision).lower(), bool(request.verbose)
+        raw,
+        Checkpoint.open(model_dir),
+        str(request.precision).lower(),
+        bool(request.verbose),
+        "fp8" if request.quantization == "fp8" else None,
     )
     # Only publish checkpoint-supplied identity; absent metadata means
     # model-local class ordinals, not an inferred cross-model vocabulary.

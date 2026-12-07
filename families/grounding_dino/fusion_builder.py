@@ -76,7 +76,7 @@ def _unheads(network, x, length, heads, head_dim):
 
 
 def build_fusion(network, vision, text, weights, prefix, heads, dtype=np.float32,
-                 vision_mask=None, text_mask=None):
+                 vision_mask=None, text_mask=None, quant=None):
     """One bidirectional vision/text fusion block.
 
     ``vision_mask`` and ``text_mask`` are additive terms already shaped to
@@ -99,7 +99,8 @@ def build_fusion(network, vision, text, weights, prefix, heads, dtype=np.float32
 
     def project(source, name, length):
         out = g.add_linear(network, source, weights[f"{prefix}.attn.{name}.weight"],
-                           weights[f"{prefix}.attn.{name}.bias"], dtype=dtype)
+                           weights[f"{prefix}.attn.{name}.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.attn.{name}")
         return _heads(network, out, length, heads, head_dim)
 
     vision_query = project(normed_vision, "vision_proj", vision_len)
@@ -136,10 +137,12 @@ def build_fusion(network, vision, text, weights, prefix, heads, dtype=np.float32
 
     vision_delta = g.add_linear(
         network, vision_delta, weights[f"{prefix}.attn.out_vision_proj.weight"],
-        weights[f"{prefix}.attn.out_vision_proj.bias"], dtype=dtype)
+        weights[f"{prefix}.attn.out_vision_proj.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.attn.out_vision_proj")
     text_delta = g.add_linear(
         network, text_delta, weights[f"{prefix}.attn.out_text_proj.weight"],
-        weights[f"{prefix}.attn.out_text_proj.bias"], dtype=dtype)
+        weights[f"{prefix}.attn.out_text_proj.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.attn.out_text_proj")
 
     def gate(normed, delta, name, width_out):
         param = np.asarray(weights[f"{prefix}.{name}"], dtype=dtype).reshape(1, 1, width_out)
@@ -154,7 +157,7 @@ def build_fusion(network, vision, text, weights, prefix, heads, dtype=np.float32
 
 
 def build_text_enhancer(network, text, weights, prefix, heads, dtype=np.float32,
-                        mask=None, position=None):
+                        mask=None, position=None, quant=None):
     """Post-norm self-attention over the text tokens."""
     length = int(text.shape[1])
     width = int(text.shape[2])
@@ -167,7 +170,8 @@ def build_text_enhancer(network, text, weights, prefix, heads, dtype=np.float32,
 
     def project(source, name):
         out = g.add_linear(network, source, weights[f"{prefix}.self_attn.{name}.weight"],
-                           weights[f"{prefix}.self_attn.{name}.bias"], dtype=dtype)
+                           weights[f"{prefix}.self_attn.{name}.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.self_attn.{name}")
         return _heads(network, out, length, heads, head_dim)
 
     # q and k are posed; v is not.
@@ -189,7 +193,8 @@ def build_text_enhancer(network, text, weights, prefix, heads, dtype=np.float32,
     attended = g.add_linear(
         network, _unheads(network, context, length, heads, head_dim),
         weights[f"{prefix}.self_attn.out_proj.weight"],
-        weights[f"{prefix}.self_attn.out_proj.bias"], dtype=dtype)
+        weights[f"{prefix}.self_attn.out_proj.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.self_attn.out_proj")
 
     hidden = g.add_layer_norm(
         network, g.add_sum(network, text, attended),
@@ -198,9 +203,11 @@ def build_text_enhancer(network, text, weights, prefix, heads, dtype=np.float32,
 
     inner = g.add_relu(network, g.add_linear(
         network, hidden, weights[f"{prefix}.fc1.weight"],
-        weights[f"{prefix}.fc1.bias"], dtype=dtype))
+        weights[f"{prefix}.fc1.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.fc1"))
     inner = g.add_linear(network, inner, weights[f"{prefix}.fc2.weight"],
-                         weights[f"{prefix}.fc2.bias"], dtype=dtype)
+                         weights[f"{prefix}.fc2.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.fc2")
     return g.add_layer_norm(
         network, g.add_sum(network, hidden, inner),
         weights[f"{prefix}.layer_norm_after.weight"],

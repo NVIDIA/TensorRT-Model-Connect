@@ -284,3 +284,20 @@ IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
 and explicit token and feature dimensions. The family owns vocabulary,
 geometry and supported-length validation. Keep a loaded Task alive while using
 it, as with the other `load_task()` interfaces.
+
+### Audio feature bundles
+
+The release-coupled `IAudioFeatureExtractor` Task accepts `AudioFeatureRequest`
+with an interleaved PCM span, sample rate and channel count. The caller retains
+sample storage throughout `extract()`. `AudioFeatureResult` returns frame-major
+features with frame count, feature width, sample rate and frame stride in PCM
+samples. The family owns supported formats, preprocessing and frame semantics.
+
+### Multi-vector retrieval Task
+
+`IMultiVectorRetrieval::embed_query(query)` and
+`embed_document(rgb_pixels, height, width)` return `MultiVectorEmbeddingResult`.
+The image span contains interleaved RGB floats in [0,1]. The result contains
+`num_vectors` rows of `dim` floats in row-major `data`. This preserves token-level
+representations for late-interaction retrieval. Family code owns input formatting,
+normalization, limits, and model execution.

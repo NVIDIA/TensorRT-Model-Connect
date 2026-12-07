@@ -1,0 +1,21 @@
+{
+  "name": "granite-4.0-h-350m-fp32",
+  "hf_id": "ibm-granite/granite-4.0-h-350m",
+  "hf_revision": "3b17b717b8f2f5d305b0a92c1491e239aeda19c8",
+  "family": "granitemoehybrid",
+  "task": "text_continuation",
+  "reference_precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "bundle": "granite-4.0-h-350m-fp32.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "granite-4.0-h-350m-fp32-arithmetic",
+      "premerge": true,
+      "prompt_file": "arithmetic.json",
+      "max_new_tokens": 2,
+      "answer_pattern": "(?:four|4)"
+    }
+  ]
+}

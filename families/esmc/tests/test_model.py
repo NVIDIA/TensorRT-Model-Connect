@@ -7,7 +7,7 @@ Four subjects: ``config.resolve``, which has to refuse the ESMC variants that
 load every tensor and still run, the geometry and weight coverage that
 ``build`` checks before it touches TensorRT, ``graph.rotary_tables``, where a
 wrong answer is an array of the right shape full of the wrong numbers, and the
-precision policy (fp32 by default, fp16 accepted, everything else refused).
+precision policy (fp16 by default, fp32 accepted, everything else refused).
 """
 
 from __future__ import annotations
@@ -292,12 +292,12 @@ def test_fp8_is_refused(tmp_path: Path) -> None:
         model_module.build(_request(tmp_path, quantization="fp8"), object())
 
 
-def test_the_default_precision_is_fp32() -> None:
+def test_the_default_precision_is_fp16() -> None:
     from families.esmc.support import describe
     from tensorrt_model_connect.model_support import ModelMetadata
 
     support = describe(ModelMetadata(config={"model_type": "esmc"}, model_index={}))
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_a_sequence_length_is_required(tmp_path: Path) -> None:

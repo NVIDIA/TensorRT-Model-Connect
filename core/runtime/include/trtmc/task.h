@@ -168,6 +168,21 @@ struct DocumentEncodingResult {
     std::int32_t dim{0};
 };
 
+struct AudioFeatureRequest {
+    // Interleaved PCM, counted in scalar samples. The caller retains storage.
+    Span<const float> samples;
+    std::int32_t sample_rate{0};
+    std::int32_t channels{1};
+};
+
+struct AudioFeatureResult {
+    std::vector<float> features; // frame-major, frames x dim
+    std::int64_t frames{0};
+    std::int32_t dim{0};
+    std::int32_t sample_rate{0};
+    std::int32_t hop_length{0}; // distance between feature frames in PCM samples
+};
+
 struct SegmentResult {
     std::vector<std::int32_t> mask;
     std::int32_t height{0};
@@ -582,13 +597,37 @@ class ISpeechToolSession {
                                       const std::string& output) = 0;
 };
 
+// Optional model-specific budget for the omitted-config C++ call.
+class ITextGenerationDefaults {
+  public:
+    virtual ~ITextGenerationDefaults() = default;
+    virtual std::int32_t default_max_new_tokens() const = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
     const char* task() const noexcept override { return kTask; }
     virtual std::int32_t default_max_new_tokens() const = 0;
-    virtual TextResult generate(const std::string& prompt,
-                                const TextGenerationConfig& config = {}) = 0;
+    std::int32_t default_request_max_new_tokens() const {
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            return defaults->default_max_new_tokens();
+        return TextGenerationConfig{}.max_new_tokens;
+    }
+    TextResult generate_with_default_limit(const std::string& prompt) {
+        TextGenerationConfig config;
+        const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this);
+        config.max_new_tokens =
+            defaults ? defaults->default_max_new_tokens() : default_max_new_tokens();
+        return generate(prompt, config);
+    }
+    TextResult generate(const std::string& prompt) {
+        TextGenerationConfig config;
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            config.max_new_tokens = defaults->default_max_new_tokens();
+        return generate(prompt, config);
+    }
+    virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
 };
 
 struct StructuredDecisionRequest {
@@ -620,13 +659,40 @@ class IStructuredDecision : public virtual ITask {
     virtual StructuredDecisionResult decide(const StructuredDecisionRequest& request) = 0;
 };
 
+// Models can supply a vision default without extending the Task's virtual interface.
+class IVisionLanguageGenerationDefaults {
+  public:
+    virtual ~IVisionLanguageGenerationDefaults() = default;
+    virtual std::int32_t default_vision_max_new_tokens() const noexcept = 0;
+};
+
+// Optional fixed RGB input geometry for legacy vision-language Tasks.
+class IVisionLanguageInputShape {
+  public:
+    virtual ~IVisionLanguageInputShape() = default;
+    // Returns height and width, with zero for an unconstrained dimension.
+    virtual std::pair<std::int32_t, std::int32_t> vision_input_shape() const noexcept = 0;
+};
+
 class IVisionLanguageGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "vision_language_generation";
     const char* task() const noexcept override { return kTask; }
     virtual TextResult generate(const std::string& prompt, const float* image_pixels,
                                 std::int32_t image_height, std::int32_t image_width,
-                                const TextGenerationConfig& config = {}) = 0;
+                                const TextGenerationConfig& config) = 0;
+    std::int32_t default_vision_max_new_tokens(
+        std::int32_t fallback = TextGenerationConfig{}.max_new_tokens) const noexcept {
+        if (const auto* defaults = dynamic_cast<const IVisionLanguageGenerationDefaults*>(this))
+            return defaults->default_vision_max_new_tokens();
+        return fallback;
+    }
+    TextResult generate(const std::string& prompt, const float* image_pixels,
+                        std::int32_t image_height, std::int32_t image_width) {
+        TextGenerationConfig config;
+        config.max_new_tokens = default_vision_max_new_tokens();
+        return generate(prompt, image_pixels, image_height, image_width, config);
+    }
 };
 
 class IImageGeneration : public virtual ITask {
@@ -699,12 +765,29 @@ class IMultichannelStreamingAudioGeneration {
                                                   std::int32_t chunk_frames) = 0;
 };
 
+// Optional request defaults supplied by models with a profile-specific limit.
+class ITranscriptionDefaults {
+  public:
+    virtual ~ITranscriptionDefaults() = default;
+    virtual std::int32_t default_max_output_tokens() const noexcept = 0;
+};
+
 class ITranscription : public virtual ITask {
   public:
     static constexpr const char* kTask = "transcription";
     const char* task() const noexcept override { return kTask; }
     virtual TextResult transcribe(const float* audio_samples, std::int32_t num_samples,
-                                  const TranscriptionConfig& config = {}) = 0;
+                                  const TranscriptionConfig& config) = 0;
+    std::int32_t default_max_output_tokens() const noexcept {
+        if (const auto* defaults = dynamic_cast<const ITranscriptionDefaults*>(this))
+            return defaults->default_max_output_tokens();
+        return TranscriptionConfig{}.max_output_tokens;
+    }
+    TextResult transcribe(const float* audio_samples, std::int32_t num_samples) {
+        TranscriptionConfig config;
+        config.max_output_tokens = default_max_output_tokens();
+        return transcribe(audio_samples, num_samples, config);
+    }
 };
 
 class IBatchTranscription : public virtual ITask {
@@ -757,6 +840,25 @@ class ISpeechToolSessionProvider : public virtual ITask {
                                const SpeechToolSessionConfig& tool_config) = 0;
 };
 
+struct MultiVectorEmbeddingResult {
+    std::vector<float> data;
+    std::int32_t num_vectors{0};
+    std::int32_t dim{0};
+};
+
+class IMultiVectorRetrieval : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "multi_vector_retrieval";
+    const char* task() const noexcept override { return kTask; }
+    virtual MultiVectorEmbeddingResult embed_query(const std::string& query) = 0;
+    // Returns the required (height, width), or zeroes when the shape is flexible.
+    virtual std::pair<std::int32_t, std::int32_t> document_image_shape() const noexcept {
+        return {};
+    }
+    virtual MultiVectorEmbeddingResult embed_document(Span<const float> rgb_pixels,
+                                                      std::int32_t height, std::int32_t width) = 0;
+};
+
 class IEmbedding : public virtual ITask {
   public:
     static constexpr const char* kTask = "embedding";
@@ -776,6 +878,15 @@ class IDocumentEncoding : public virtual ITask {
     static constexpr const char* kTask = "document_encoding";
     const char* task() const noexcept override { return kTask; }
     virtual DocumentEncodingResult encode(const DocumentEncodingRequest& request) = 0;
+};
+
+class IAudioFeatureExtractor : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_features";
+    const char* task() const noexcept override { return kTask; }
+    // Zero leaves input admission to the extractor.
+    virtual std::size_t max_input_samples() const noexcept { return 0; }
+    virtual AudioFeatureResult extract(const AudioFeatureRequest& request) = 0;
 };
 
 class IReranking : public virtual ITask {
