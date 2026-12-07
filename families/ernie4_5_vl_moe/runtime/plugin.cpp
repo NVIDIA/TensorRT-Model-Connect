@@ -369,9 +369,10 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
     std::vector<int32_t> decode(Prompt& prompt, int64_t count) {
         std::vector<int32_t> ids;
         for (int64_t i = 0; i < count; ++i) {
-            if (!std::ranges::all_of(logits_, [](float value) { return std::isfinite(value); }))
+            if (!std::all_of(logits_.begin(), logits_.end(),
+                             [](float value) { return std::isfinite(value); }))
                 throw std::runtime_error("ERNIE VL decoder produced non-finite logits");
-            const auto selected = std::ranges::max_element(logits_);
+            const auto selected = std::max_element(logits_.begin(), logits_.end());
             const auto token = static_cast<int32_t>(selected - logits_.begin());
             ids.push_back(token);
             if (token == 2 || i + 1 == count)

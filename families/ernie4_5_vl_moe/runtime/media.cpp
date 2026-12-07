@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -125,7 +124,9 @@ Pixels read_rgb(const internal::ImageView& image) {
 }
 
 uint16_t to_bf16(float value) {
-    const auto bits = std::bit_cast<uint32_t>(value);
+    static_assert(sizeof(float) == sizeof(uint32_t));
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
     return static_cast<uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
 }
 

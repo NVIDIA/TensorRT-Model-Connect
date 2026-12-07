@@ -6,7 +6,6 @@
 
 #include <array>
 #include <cstdint>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,7 +17,7 @@ class Tokenizer {
   public:
     explicit Tokenizer(std::string_view json);
     std::vector<int32_t> encode(std::string_view text) const;
-    std::string decode(std::span<const int32_t> tokens) const;
+    std::string decode(const std::vector<int32_t>& tokens) const;
 
   private:
     enum class Kind : int {

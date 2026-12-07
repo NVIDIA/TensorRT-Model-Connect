@@ -54,7 +54,7 @@ std::string valid_utf8(std::string_view bytes) {
 
 int32_t parse_byte(std::string_view piece) {
     constexpr std::string_view hex = "0123456789ABCDEF";
-    if (piece.size() != 6 || !piece.starts_with("<0x") || piece.back() != '>')
+    if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece.back() != '>')
         throw std::invalid_argument("Invalid ERNIE VL byte token");
     const auto high = hex.find(piece[3]);
     const auto low = hex.find(piece[4]);
@@ -103,10 +103,10 @@ Tokenizer::Tokenizer(std::string_view json) {
             throw std::invalid_argument("Invalid ERNIE VL added-token ID");
         insert(id.get<int32_t>(), entry.key(), 0, Kind::Added);
     }
-    if (std::ranges::find(byte_ids_, -1) != byte_ids_.end())
+    if (std::find(byte_ids_.begin(), byte_ids_.end(), -1) != byte_ids_.end())
         throw std::invalid_argument("Incomplete ERNIE VL byte fallback");
     for (auto& bucket : specials_)
-        std::ranges::sort(bucket, [&](int32_t a, int32_t b) {
+        std::sort(bucket.begin(), bucket.end(), [&](int32_t a, int32_t b) {
             return pieces_[a].bytes.size() > pieces_[b].bytes.size();
         });
 }
@@ -136,7 +136,8 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
         const auto remaining = std::string_view(valid).substr(offset);
         int32_t special = -1;
         for (const auto id : specials_[static_cast<uint8_t>(remaining.front())]) {
-            if (remaining.starts_with(pieces_[id].bytes)) {
+            const auto& special_bytes = pieces_[id].bytes;
+            if (remaining.substr(0, special_bytes.size()) == special_bytes) {
                 special = id;
                 break;
             }
@@ -211,7 +212,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
     return result;
 }
 
-std::string Tokenizer::decode(std::span<const int32_t> tokens) const {
+std::string Tokenizer::decode(const std::vector<int32_t>& tokens) const {
     std::string result;
     for (const auto id : tokens) {
         if (id < 0 || static_cast<std::size_t>(id) >= pieces_.size())
