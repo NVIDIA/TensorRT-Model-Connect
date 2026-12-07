@@ -78,6 +78,34 @@ and reject 16; the four mistakes they pass (rescale 1/256,
 weight-standardization epsilon, tanh GELU, LayerNorm epsilon) err less than
 fp16 rounding does, and the fp32 case, which runs in premerge, rejects them.
 
+## FP8 quantization study (not shipped)
+
+FP8 self-quantization of the ViT encoder was built and measured against the fp16
+default, but is not shipped: every recipe changes the depth maps 5x to 12x more
+than fp16 does. Recipe: per-tensor FP8 weights (amax / 448) and static activation
+scales from ModelOpt `FP8_DEFAULT_CFG` (max) on 200 ImageNet validation images,
+fp16 Dequantize, on the fp16 graph; BiT, neck and head not quantized. Quality on
+150 held-out ImageNet images against the float32 model (384x384 maps, B300,
+TensorRT 11.4); speed is the engine call at batch 1 against the fp16 engine:
+
+| Projections in FP8 | Count | AbsRel | delta1 | Speed B300 | Plan |
+|---|---|---|---|---|---|
+| none (fp16 default) | 0 | 0.43 % | 99.91 % | 1.00x | 239 MiB |
+| all (q, k, v, o, fc1, fc2) | 72 | 5.36 % | 95.94 % | 1.06x (B200 1.02x) | 159 MiB |
+| MLP (fc1, fc2) | 24 | 4.37 % | 97.43 % | 1.06x | 185 MiB |
+| attention (q, k, v, o) | 48 | 3.55 % | 97.70 % | 1.01x | 213 MiB |
+| q, k, v | 36 | 2.32 % | 98.78 % | 0.99x | 219 MiB |
+| fc1 | 12 | 3.17 % | 98.46 % | 1.05x | 212 MiB |
+| all but fc2 | 60 | 4.63 % | 97.02 % | 1.05x | 185 MiB |
+| layers 2 to 9 only | 48 | 4.66 % | 96.82 % | - | - |
+
+Larger activation scales (x2, x3, x5 the calibrated ones) give 5.1 % to 5.8 %
+AbsRel, so the loss is not clipping of rare large activations but the 8-bit
+resolution of the ViT activations, which the dense depth head turns into
+visible depth changes (delta1 below 99 % for every useful subset). On the E2E
+photograph the full recipe has a mean error of 9.3e-3 of the largest depth
+against 4.5e-4 for fp16. No build gave a non-finite value.
+
 ## Not supported
 
 - DPT checkpoints other than DPT-Hybrid: the ViT-only `dpt-large`, and BEiT,
