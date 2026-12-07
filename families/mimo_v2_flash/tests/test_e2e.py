@@ -42,22 +42,30 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_MIMO_V2_FLASH_MODEL_DIR"):
-        return Path(path)
+        return Path(path), {"source": "local_override", "requested_revision": MANIFEST["hf_revision"],
+                            "artifact_revision": None}
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    snapshot = Path(snapshot_download(
+        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+    ))
+    return snapshot, {"source": "hub_snapshot", "hf_revision": snapshot.name}
 
 
-def check_tokenizer(root, native_build, tmp_path):
+def check_tokenizer(root, native_build, tmp_path, thinking_limit_prompt):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         root, trust_remote_code=MANIFEST["trust_remote_code"], local_files_only=True
     )
+    limit_messages = [{"role": "user", "content": thinking_limit_prompt}]
+    lengths = []
+    for thinking in (True, False):
+        rendered = tokenizer.apply_chat_template(
+            limit_messages, tokenize=False, add_generation_prompt=True, enable_thinking=thinking
+        )
+        lengths.append(len(tokenizer.encode(rendered)))
+    assert lengths[0] == 64 and lengths[1] > 64
     texts = [
         "Hello",
         "",
@@ -195,7 +203,8 @@ def check_small_math():
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "bf16"
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root, identity = checkpoint()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "mimo_v2_flash"
     assert (runtime / "libtrtmc_model_mimo_v2_flash.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -206,11 +215,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("reference_math"):
         check_small_math()
     with evidence_stage("tokenizer"):
-        check_tokenizer(root, native_build, tmp_path)
+        check_tokenizer(root, native_build, tmp_path, case["prompts"][case["thinking_limit_prompt_index"]])
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
+        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], **identity),
     )
     with evidence_stage("reference"):
         expected = reference(root, case)
@@ -236,6 +245,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             use_chat_template=case["use_chat_template"][i],
             system_prompt=case["system_prompts"][i],
             enable_thinking=case["enable_thinking"][i],
+            reject_without_thinking=i == case["thinking_limit_prompt_index"],
             expected_token_ids=expected[i]["token_ids"],
             expected_text=expected[i]["text"],
         )

@@ -19,15 +19,18 @@
         "Hello",
         "Hi.",
         "中文",
+        "apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple",
         "Hello"
       ],
       "use_chat_template": [
         false,
         true,
         false,
+        true,
         false
       ],
       "system_prompts": [
+        "",
         "",
         "",
         "",
@@ -37,14 +40,17 @@
         1,
         2,
         1,
+        1,
         1
       ],
       "enable_thinking": [
         true,
         false,
         true,
+        true,
         true
-      ]
+      ],
+      "thinking_limit_prompt_index": 3
     }
   ]
 }

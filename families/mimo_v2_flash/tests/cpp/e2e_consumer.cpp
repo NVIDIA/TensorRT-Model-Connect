@@ -37,6 +37,18 @@ int main(int argc, char** argv) {
                                          std::to_string(results.size()) + ": " +
                                          nlohmann::json(result.token_ids).dump());
             results.push_back({{"token_ids", result.token_ids}, {"text", result.text}});
+            if (request.value("reject_without_thinking", false)) {
+                c.enable_thinking = false;
+                bool rejected = false;
+                try {
+                    task->generate(request.at("prompt"), c);
+                } catch (const std::invalid_argument&) {
+                    rejected = true;
+                }
+                if (!rejected)
+                    throw std::runtime_error(
+                        "mimo_v2_flash thinking switch did not change prompt capacity");
+            }
         }
         int invalid = 0;
         for (int variant = 0; variant < 14; ++variant) {

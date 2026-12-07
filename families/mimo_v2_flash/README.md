@@ -49,6 +49,13 @@ and the vocabulary head. The pinned checkpoint test compares exact generated
 IDs and decoded text through the public build, native Task and CLI, and checks
 invalid requests followed by recovery.
 
+Before running E2E, cache the manifest-pinned Hub snapshot or set
+`TRTMC_MIMO_V2_FLASH_MODEL_DIR` to a prepared local checkpoint. The test
+runs offline. Use the [model validation guide](../../website/docs/extend/model-validation.md)
+to prepare the CLI, runtime and native build. Keep the contents of an opened
+bundle immutable for the task lifetime. To publish an update, atomically
+replace the path and load the new bundle in a new task.
+
 ```bash
 pytest families/mimo_v2_flash/tests --e2e-model mimo-v2-flash
 ```

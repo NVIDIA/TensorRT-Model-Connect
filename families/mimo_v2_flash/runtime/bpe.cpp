@@ -29,6 +29,8 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("mimo_v2_flash unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
+        if (content.empty())
+            throw std::invalid_argument("mimo_v2_flash added token content must not be empty");
         if (id < 0 || id >= 152576)
             throw std::invalid_argument("mimo_v2_flash added token outside vocabulary");
         added_[content] = id;
