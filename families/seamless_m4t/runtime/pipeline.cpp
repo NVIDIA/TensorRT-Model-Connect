@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/seamless_m4t/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -40,21 +41,21 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder,std::unique_ptr<ITrtModul
 }
 TextResult Pipeline::generate(const std::string& prompt,const TextGenerationConfig& request) {
     if (request.top_k!=1 || request.top_p!=1 || request.min_p!=0 || request.temperature!=1 ||
-        request.repetition_penalty!=1 || !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
+        request.repetition_penalty!=1 || request.use_chat_template || !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         (request.text_generation_mode!="auto" && request.text_generation_mode!="raw") ||
         (request.eos_token_id!=-1 && request.eos_token_id!=3) || request.block_length!=0 ||
         request.confidence_threshold!=-1 || request.stop_on_boxed_answer || request.guidance_scale!=-1 ||
         request.cfg_scale!=-1 || request.num_steps!=-1 || request.sde_gamma!=-1 ||
         !request.initial_latents.empty() || !request.condition_latents.empty() || !request.condition_mask.empty() ||
         !request.sampling_steps.empty() || !request.sde_noises.empty())
-        throw std::invalid_argument("seamless_m4t supports greedy text translation");
+        throw internal::ConfigError("seamless_m4t supports greedy text translation");
     const auto source=request.source_language_token_id==-1 ? 256047 : request.source_language_token_id;
     const auto target=request.forced_bos_token_id==-1 ? 256057 : request.forced_bos_token_id;
     if (!language(config_.source_ids,source) || !language(config_.target_ids,target))
-        throw std::invalid_argument("seamless_m4t unsupported source or target language ID");
+        throw internal::ConfigError("seamless_m4t unsupported source or target language ID");
     auto source_ids=tokenizer_.encode_prompt(prompt,source);
     if (prompt.empty() || source_ids.size()>256 || request.max_new_tokens<1 || request.max_new_tokens>128)
-        throw std::invalid_argument("seamless_m4t requires nonempty source text up to 256 tokens and 1 to 128 new tokens");
+        throw internal::ConfigError("seamless_m4t requires nonempty source text up to 256 tokens and 1 to 128 new tokens");
     std::vector<float> mask(256,-1e30F);std::fill(mask.begin(),mask.begin()+source_ids.size(),0.F);
     source_ids.resize(256,0);auto source_positions=positions(source_ids);
     auto memory=output(encoder_->forward({{"input_ids",tensor(source_ids.data(),{1,256},DType::kInt32)},

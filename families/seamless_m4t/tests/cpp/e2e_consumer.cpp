@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "trtmc/runtime/family_loader.h"
+#include "trtmc/internal/config.h"
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -20,7 +21,7 @@ int main(int argc,char** argv) {
             const auto result=task->generate(request.at("prompt"),config);
             results.push_back({{"text",result.text},{"token_ids",result.token_ids}});
         }
-        for (int mode=0;mode<11;++mode) {
+        for (int mode=0;mode<12;++mode) {
             auto prompt=requests[0].at("prompt").get<std::string>();trtmc::TextGenerationConfig config;config.max_new_tokens=16;
             if (mode==0) prompt="";
             if (mode==1) prompt=std::string(10000,'?');
@@ -33,10 +34,13 @@ int main(int argc,char** argv) {
             if (mode==8) config.text_generation_mode="chat";
             if (mode==9) config.eos_token_id=2;
             if (mode==10) config.system_prompt="unsupported";
-            bool rejected=false;try {task->generate(prompt,config);} catch (const std::exception&) {rejected=true;}
+            if (mode==11) config.use_chat_template=true;
+            bool rejected=false;try {task->generate(prompt,config);} catch (const trtmc::internal::ConfigError&) {rejected=true;}
             if (!rejected) throw std::runtime_error("seamless_m4t accepted an unsupported request");
         }
         trtmc::TextGenerationConfig config;config.max_new_tokens=requests[0].at("max_new_tokens");
+        config.source_language_token_id = requests[0].at("source_language_token_id");
+        config.forced_bos_token_id = requests[0].at("target_language_token_id");
         const auto recovered=task->generate(requests[0].at("prompt"),config);
         if (recovered.text!=results[0].at("text") || recovered.token_ids!=results[0].at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("seamless_m4t state leaked after rejected requests");

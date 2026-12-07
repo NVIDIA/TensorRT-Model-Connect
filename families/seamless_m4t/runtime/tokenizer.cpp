@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/seamless_m4t/runtime/tokenizer.h"
+#include "trtmc/internal/config.h"
 #include <stdexcept>
 #include <unicode/normalizer2.h>
 #include <unicode/regex.h>
@@ -28,7 +29,7 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
     int32_t byte=0;
     while (byte<static_cast<int32_t>(text.size())) {
         UChar32 cp;U8_NEXT(text.data(),byte,static_cast<int32_t>(text.size()),cp);
-        if (cp<0) throw std::invalid_argument("seamless_m4t requires valid UTF-8 text");
+        if (cp<0) throw internal::ConfigError("seamless_m4t requires valid UTF-8 text");
     }
     std::vector<std::int32_t> result;bool initial=true;
     auto ordinary=[&](const std::string& raw) {

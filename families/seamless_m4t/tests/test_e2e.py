@@ -51,7 +51,7 @@ def checkpoint():
     )
 
 
-def check_inputs(root, runtime, tmp_path):
+def check_inputs(root, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.seamless_m4t.model import tokenizer_model
 
@@ -92,7 +92,7 @@ def check_inputs(root, runtime, tmp_path):
         )
     )
     result = subprocess.run(
-        [str(runtime / "seamless_m4t_tokenizer"), str(model), str(description), str(inputs)],
+        [str(native_build / "seamless_m4t_tokenizer"), str(model), str(description), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -171,12 +171,22 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "seamless_m4t"
-    check_inputs(root, runtime, tmp_path)
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "seamless_m4t_tokenizer", "seamless_m4t_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    check_inputs(root, native_build, tmp_path)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
-    record_evidence(
-        "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
-    )
+    checkpoint_evidence = {"model_dir": str(root), "source": "local_override"}
+    if not os.environ.get("TRTMC_SEAMLESS_M4T_MODEL_DIR"):
+        checkpoint_evidence.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
+    record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
         expected = reference(root, case)
     assert expected[0] == expected[-1] and expected[0] != expected[1]
@@ -212,7 +222,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests, ensure_ascii=False))
     with evidence_stage("native"):
-        command = [str(runtime / "seamless_m4t_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "seamless_m4t_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -220,7 +230,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         for i in (0, 2):
             command = [
-                str(runtime / "trtmc"),
+                os.environ["TRTMC_BINARY"],
                 "run",
                 str(bundle),
                 "--runtime-root",
