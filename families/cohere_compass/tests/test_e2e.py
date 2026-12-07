@@ -75,10 +75,10 @@ def _check_testcase_selection(request, case_name):
     if not requested:
         return
     collected = {
-        params.get("case_name")
+        callspec.id
         for item in request.session.items
         if (getattr(item, "originalname", "") or "").endswith("e2e")
-        and (params := getattr(getattr(item, "callspec", None), "params", {}))
+        and (callspec := getattr(item, "callspec", None)) is not None
     }
     if missing := requested - collected:
         pytest.fail(f"Unknown E2E cases: {sorted(missing)}")
@@ -165,7 +165,7 @@ def test_testcase_only_selection_rejects_unknown_cases(monkeypatch):
     request.session.items.append(
         SimpleNamespace(
             originalname="test_other_family_e2e",
-            callspec=SimpleNamespace(params={"case_name": name}),
+            callspec=SimpleNamespace(id=name),
         )
     )
     with pytest.raises(pytest.skip.Exception, match="another family"):
