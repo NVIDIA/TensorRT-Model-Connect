@@ -52,3 +52,23 @@ def test_cuda_fp32_reference_disables_tf32_and_restores_settings(fail):
     finally:
         torch.set_float32_matmul_precision(old_matmul)
         torch.backends.cudnn.allow_tf32 = old_cudnn
+
+
+@pytest.mark.parametrize(
+    "paths", [[], ["frame"] * 7, "12345678", None, ["frame"] * 7 + [None], [""] * 8]
+)
+def test_invalid_frame_paths_are_request_errors_before_image_loading(paths):
+    class RequestError(Exception):
+        pass
+
+    def unexpected_load(path):
+        pytest.fail("frame validation must finish before loading images")
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.host = SimpleNamespace(
+        Error=RequestError,
+        required=lambda request, key: request[key],
+        load_image=unexpected_load,
+    )
+    with pytest.raises(RequestError, match="eight frame paths"):
+        adapter.invoke({"frame_paths": paths}, None)

@@ -4,6 +4,7 @@
 """Transformers reference for the ordered-frame video classification Task."""
 
 from contextlib import contextmanager, nullcontext
+from os import fspath
 
 
 @contextmanager
@@ -39,9 +40,16 @@ class Adapter:
         import torch
 
         paths = self.host.required(request, "frame_paths")
-        if len(paths) != 8:
-            raise ValueError("timesformer requires eight frame paths")
-        frames = [self.host.load_image(str(path)).convert("RGB") for path in paths]
+        error_message = "timesformer requires eight frame paths as nonempty text paths"
+        if not isinstance(paths, (list, tuple)) or len(paths) != 8:
+            raise self.host.Error(error_message)
+        try:
+            paths = [fspath(path) for path in paths]
+        except TypeError as error:
+            raise self.host.Error(error_message) from error
+        if any(not isinstance(path, str) or not path for path in paths):
+            raise self.host.Error(error_message)
+        frames = [self.host.load_image(path).convert("RGB") for path in paths]
         pixels = self.processor(frames, return_tensors="pt").pixel_values.to(
             self.spec.device, self.spec.dtype
         )
