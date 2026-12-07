@@ -267,6 +267,8 @@ class BpeTokenizer final : public ITokenizer {
         switch (mDecoderType) {
         case DecoderType::kPlain:
             return join_vocab_tokens(ids, " ");
+        case DecoderType::kFuse:
+            return join_vocab_tokens(ids);
         case DecoderType::kByteLevel:
             return decode_bytelevel(ids);
         case DecoderType::kMetaspace:
@@ -292,7 +294,7 @@ class BpeTokenizer final : public ITokenizer {
   private:
     BpeTokenizer() = default;
 
-    enum class DecoderType { kPlain, kByteLevel, kMetaspace, kSequence };
+    enum class DecoderType { kPlain, kFuse, kByteLevel, kMetaspace, kSequence };
     enum class NormalizerOperation { kLowercase, kReplace, kReplaceWhitespace, kPrepend };
 
     struct NormalizerStep {
@@ -563,6 +565,8 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto id : ids) {
             if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
                 continue;
+            // Tokenizers removes every marker in the first retained token for both first and
+            // always.
             result += string_replace_all(mVocab[id], mDecoderMetaspaceReplacement,
                                          first && mDecoderMetaspacePrepend ? "" : " ");
             first = false;
@@ -934,12 +938,12 @@ class BpeTokenizer final : public ITokenizer {
         return replacement;
     }
 
-    static bool metaspace_prepends(const nlohmann::json& stage) {
+    static bool metaspace_prepends(const nlohmann::json& stage, bool supports_first) {
         const bool add_prefix = stage.value("add_prefix_space", true);
         const auto scheme = stage.value("prepend_scheme", add_prefix ? "always" : "never");
         if (scheme == "never")
             return false;
-        if (scheme == "always" && add_prefix)
+        if (add_prefix && (scheme == "always" || (supports_first && scheme == "first")))
             return true;
         throw std::runtime_error("falcon_mamba unsupported Metaspace prepend scheme: " + scheme);
     }
@@ -967,7 +971,7 @@ class BpeTokenizer final : public ITokenizer {
         } else if (pt_type == "Metaspace") {
             mIsMetaspace = true;
             mMetaspaceReplacement = metaspace_replacement(pt);
-            mMetaspacePrepend = metaspace_prepends(pt);
+            mMetaspacePrepend = metaspace_prepends(pt, /*supports_first=*/false);
             mMetaspaceSplit = pt.value("split", true);
         } else if (pt_type == "Split" && pt.at("pattern").value("String", "") == " " &&
                    pt.value("behavior", "") == "Removed" && !pt.value("invert", false)) {
@@ -990,7 +994,9 @@ class BpeTokenizer final : public ITokenizer {
         } else if (type == "Metaspace") {
             mDecoderType = DecoderType::kMetaspace;
             mDecoderMetaspaceReplacement = metaspace_replacement(decoder);
-            mDecoderMetaspacePrepend = metaspace_prepends(decoder);
+            mDecoderMetaspacePrepend = metaspace_prepends(decoder, /*supports_first=*/true);
+        } else if (type == "Fuse") {
+            mDecoderType = DecoderType::kFuse;
         } else if (type == "Sequence") {
             mDecoderType = DecoderType::kSequence;
             parse_sequence_decoder(decoder);
