@@ -3,7 +3,7 @@
 """Raw dense attention, grouped routing, experts and logits at varying prefix lengths."""
 
 
-def check_math():
+def check_math(root=None):
     import torch
     import tensorrt as trt
     from families.llada2_moe.tests.reference import upstream
@@ -13,7 +13,7 @@ def check_math():
     torch.manual_seed(387)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    source = upstream()
+    source = upstream(root)
     c = source.LLaDA2MoeConfig(
         vocab_size=97,
         hidden_size=32,
