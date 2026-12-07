@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Transformers reference for the ordered-frame video classification Task."""
+
+from contextlib import contextmanager, nullcontext
+
+
+@contextmanager
+def fp32_cuda():
+    import torch
+
+    matmul_precision = torch.get_float32_matmul_precision()
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
+        yield
+    finally:
+        torch.set_float32_matmul_precision(matmul_precision)
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
+
+
+class Adapter:
+    def __init__(self, spec, host):
+        from transformers import TimesformerForVideoClassification, VideoMAEImageProcessor
+
+        self.spec = spec
+        self.host = host
+        self.processor = VideoMAEImageProcessor.from_pretrained(
+            spec.model, **spec.pretrained_kwargs()
+        )
+        model = TimesformerForVideoClassification.from_pretrained(
+            spec.model, **{**spec.model_kwargs(), "use_safetensors": False}
+        )
+        self.model = host.maybe_compile(model.to(spec.device, spec.dtype).eval(), spec)
+
+    def invoke(self, request, artifact_base):
+        import torch
+
+        paths = self.host.required(request, "frame_paths")
+        if len(paths) != 8:
+            raise ValueError("timesformer requires eight frame paths")
+        frames = [self.host.load_image(str(path)).convert("RGB") for path in paths]
+        pixels = self.processor(frames, return_tensors="pt").pixel_values.to(
+            self.spec.device, self.spec.dtype
+        )
+        precision = (
+            fp32_cuda()
+            if self.spec.dtype == torch.float32 and torch.device(self.spec.device).type == "cuda"
+            else nullcontext()
+        )
+        with precision, torch.inference_mode():
+            logits, elapsed = self.host.timed(lambda: self.model(pixels).logits[0].float())
+        index = int(logits.argmax())
+        values = {
+            "classified_videos": 1,
+            "top_class": index,
+            "top_score": float(logits.softmax(-1)[index]),
+        }
+        return self.host.invocation(
+            self.host.deferred_values(values, {"logits": logits.cpu().numpy()}), elapsed
+        )
