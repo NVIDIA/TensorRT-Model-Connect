@@ -63,7 +63,7 @@ Tokenizer::Tokenizer(const std::string& normalizer, const std::string& encoder,
 }
 
 void Tokenizer::pieces(const std::string& text, std::vector<std::int32_t>& output) const {
-    std::string metaspace = strip_right(text);
+    std::string metaspace = text;
     if (metaspace.empty()) return;
     replace(metaspace, " ", "▁");
     if (metaspace.rfind("▁", 0) != 0) metaspace.insert(0, "▁");

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -199,35 +200,50 @@ def reference(root, images, case, processor):
     return results
 
 
+def _run_reference(model_dir, native_build, work, case_name):
+    from tools.ci.environment import prepared_python
+
+    repository = Path(__file__).resolve().parents[3]
+    python = prepared_python(repository, "kosmos2", dict(os.environ))
+    work.mkdir()
+    environment = os.environ.copy()
+    environment.pop("PYTHONHOME", None)
+    environment["PYTHONPATH"] = os.pathsep.join(
+        str(path) for path in (repository / "core/builder", repository)
+    )
+    command = [str(python), "-m", "families.kosmos2.tests.test_e2e",
+               str(model_dir), str(native_build), str(work), case_name]
+    record_evidence("commands", {"argv": command})
+    subprocess.run(command, check=True, env=environment, cwd=repository, timeout=1800)
+    record_evidence("reference_environment", json.loads((work / "environment.json").read_text()))
+    return json.loads((work / "reference.json").read_text())
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
-    from transformers import CLIPImageProcessor, Kosmos2Processor, XLMRobertaTokenizerFast
-    from families.kosmos2.tests.math_check import check_stages
-
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    check_stages(tmp_path)
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "kosmos2"
     assert (runtime / "libtrtmc_model_kosmos2.so").is_file()
-    processor = Kosmos2Processor(
-        image_processor=CLIPImageProcessor.from_pretrained(root),
-        tokenizer=XLMRobertaTokenizerFast.from_pretrained(root),
-    )
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "kosmos2_tokenizer", "kosmos2_preprocess", "kosmos2_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     images = fixtures()
-    check_tokenizer(root, runtime, tmp_path, processor)
-    check_preprocessing(images, runtime, tmp_path, processor)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence(
-        "checkpoint",
-        {
-            "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-        },
-    )
+    checkpoint_evidence = {"model_dir": str(root), "source": "local_override"}
+    if not os.environ.get("TRTMC_KOSMOS2_MODEL_DIR"):
+        checkpoint_evidence.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
+    record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
-        expected = reference(root, images, case, processor)
+        expected = _run_reference(root, native_build, tmp_path / "reference", case_name)
     assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
     record_evidence("reference", expected)
     bundle = tmp_path / MANIFEST["bundle"]
@@ -261,7 +277,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "kosmos2_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "kosmos2_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -270,7 +286,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "run",
             str(bundle),
             "--runtime-root",
@@ -287,3 +303,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert cli["text"] == expected[0]["text"] and cli["token_ids"] == expected[0]["token_ids"]
         record_evidence("commands", {"argv": command})
     record_evidence("native", actual)
+
+
+
+if __name__ == "__main__":
+    import transformers
+
+    model_dir, native_build, work = map(Path, sys.argv[1:4])
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[4])
+    from transformers import CLIPImageProcessor, Kosmos2Processor, XLMRobertaTokenizerFast
+    from families.kosmos2.tests.math_check import check_stages
+
+    assert transformers.__version__ == "5.3.0"
+    check_stages(work)
+    processor = Kosmos2Processor(
+        image_processor=CLIPImageProcessor.from_pretrained(model_dir),
+        tokenizer=XLMRobertaTokenizerFast.from_pretrained(model_dir),
+    )
+    images = fixtures()
+    check_tokenizer(model_dir, native_build, work, processor)
+    check_preprocessing(images, native_build, work, processor)
+    expected = reference(model_dir, images, case, processor)
+    (work / "reference.json").write_text(json.dumps(expected))
+    (work / "environment.json").write_text(
+        json.dumps({"python": sys.executable, "transformers": transformers.__version__})
+    )

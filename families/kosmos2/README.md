@@ -39,6 +39,14 @@ fixture is a family-owned copy of the repository's existing detector fixture.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m tools.model_ci validate
-PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON -DTRTMC_BUILD_FAMILIES=kosmos2
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_kosmos2 \
+  kosmos2_e2e kosmos2_tokenizer kosmos2_preprocess
+TRTMC_RUNTIME_ROOT="$PWD/build" TRTMC_NATIVE_BUILD_DIR="$PWD/build" \
+  TRTMC_BINARY="$PWD/build/trtmc" PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/kosmos2/tests --e2e-model kosmos2 -q
 ```
+
+Stage the pinned snapshot in the local Hub cache and prepare the isolated
+Transformers reference through the repository pipeline setup with
+`MODEL=kosmos2` before running the E2E command.

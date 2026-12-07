@@ -4,6 +4,7 @@
  */
 #include "families/kosmos2/runtime/pipeline.h"
 #include "families/kosmos2/runtime/preprocess.h"
+#include "trtmc/internal/config.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -41,11 +42,11 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         request.guidance_scale != -1 || request.cfg_scale != -1 || request.num_steps != -1 || request.sde_gamma != -1 ||
         !request.initial_latents.empty() || !request.condition_latents.empty() || !request.condition_mask.empty() ||
         !request.sampling_steps.empty() || !request.sde_noises.empty())
-        throw std::invalid_argument("kosmos2 supports raw image-conditioned greedy generation");
+        throw internal::ConfigError("kosmos2 supports raw image-conditioned greedy generation");
     auto ids = tokenizer_.encode_prompt(prompt);
     if (request.max_new_tokens <= 0 || request.max_new_tokens > config_.capacity ||
         ids.size() + static_cast<std::size_t>(request.max_new_tokens) > static_cast<std::size_t>(config_.capacity))
-        throw std::invalid_argument("kosmos2 prompt and generation exceed the bundle sequence capacity");
+        throw internal::ConfigError("kosmos2 prompt and generation exceed the bundle sequence capacity");
     auto prepared = preprocess(pixels, height, width);
     auto images = output(vision_->forward({{"pixel_values", tensor(prepared.data(), {1, 3, 224, 224})}}),
         "image_embeds", {1, config_.latent_queries, config_.hidden_size});
