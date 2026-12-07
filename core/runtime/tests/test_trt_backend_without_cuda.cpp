@@ -14,8 +14,13 @@
 
 int main() {
     // Hide every device before anything initializes CUDA in this process.
-    if (setenv("CUDA_VISIBLE_DEVICES", "", 1) != 0) {
-        std::perror("setenv");
+#if defined(_WIN32)
+    const auto hide_status = _putenv_s("CUDA_VISIBLE_DEVICES", "-1");
+#else
+    const auto hide_status = setenv("CUDA_VISIBLE_DEVICES", "", 1);
+#endif
+    if (hide_status != 0) {
+        std::perror("hide CUDA devices");
         return 2;
     }
     trtmc::IBackend* backend = trtmc_create_backend();

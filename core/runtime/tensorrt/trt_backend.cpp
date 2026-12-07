@@ -13,7 +13,9 @@
 #include "trt_module_impl.h"
 
 #include <NvInfer.h>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -30,6 +32,23 @@ void keep_backend_resources(ITrtModule& module,
         module.keep_alive(stream_owner);
     if (distributed_owner)
         module.keep_alive(distributed_owner);
+}
+
+std::vector<char> read_plan_section(const char* path, std::uint64_t offset, std::uint64_t size) {
+    if (path == nullptr || !*path || size == 0 ||
+        size > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+        size > std::numeric_limits<size_t>::max())
+        throw std::invalid_argument("[trtmc] Invalid TRT plan section");
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff end = file.tellg();
+    if (end < 0 || offset > static_cast<std::uint64_t>(end) ||
+        size > static_cast<std::uint64_t>(end) - offset)
+        throw std::invalid_argument("[trtmc] TRT plan section is outside its file");
+    std::vector<char> plan(static_cast<size_t>(size));
+    file.seekg(static_cast<std::streamoff>(offset));
+    if (!file.read(plan.data(), static_cast<std::streamsize>(size)))
+        throw std::runtime_error("[trtmc] Failed to read the complete TRT plan section");
+    return plan;
 }
 
 } // namespace
@@ -53,6 +72,20 @@ class TrtBackend final : public IBackend {
         if (external_bindings.empty())
             throw std::invalid_argument("[trtmc] External I/O prebindings must not be empty");
         return create_module_impl(plan_data, plan_size, options, external_bindings);
+    }
+
+    std::unique_ptr<ITrtModule> create_module_from_file(
+        const char* path, std::uint64_t offset, std::uint64_t size,
+        const ModuleCreateOptions& options, const std::vector<ModuleExternalBinding>& bindings,
+        std::int64_t weight_budget, bool retain_engine, bool serial_execution_context) override {
+        if (retain_engine || weight_budget != -1)
+            throw std::invalid_argument("[trtmc] Standard TRT file plans do not support engine "
+                                        "retention or a weight streaming budget");
+        validate_serial_execution_context(options, serial_execution_context);
+        auto plan = read_plan_section(path, offset, size);
+        auto arena =
+            serial_execution_context ? activation_arenas_.for_stream(options.stream) : nullptr;
+        return create_module_impl(plan.data(), plan.size(), options, bindings, std::move(arena));
     }
 
     BackendDualProfileModules
@@ -109,44 +142,43 @@ class TrtBackend final : public IBackend {
 
     std::unique_ptr<ITrtModule>
     create_module_impl(const void* plan_data, size_t plan_size, const ModuleCreateOptions& options,
-                       const std::vector<ModuleExternalBinding>& external_bindings) {
-        auto* engine = deserialize(plan_data, plan_size);
+                       const std::vector<ModuleExternalBinding>& external_bindings,
+                       std::shared_ptr<ITrtActivationArena> activation_arena = {}) {
+        auto engine = std::shared_ptr<nvinfer1::ICudaEngine>(deserialize(plan_data, plan_size));
         if (!engine)
             throw std::runtime_error("[trtmc] Failed to deserialize engine (TRT)");
-
-        auto* ctx = engine->createExecutionContext();
-        if (!ctx) {
-            delete engine;
-            throw std::runtime_error("[trtmc] Failed to create TRT execution context");
-        }
 
         cudaStream_t stream = options.stream;
         std::shared_ptr<void> stream_owner;
         if (!stream) {
             auto owned = std::make_shared<CudaStream>();
-            if (!owned->ok()) {
-                delete ctx;
-                delete engine;
+            if (!owned->ok())
                 throw std::runtime_error("[trtmc] Failed to create CUDA stream");
-            }
             stream = owned->get();
             stream_owner = owned;
         }
 
+        const auto strategy = activation_arena
+                                  ? nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED
+                                  : nvinfer1::ExecutionContextAllocationStrategy::kSTATIC;
+        auto ctx =
+            std::unique_ptr<nvinfer1::IExecutionContext>(engine->createExecutionContext(strategy));
+        if (!ctx)
+            throw std::runtime_error("[trtmc] Failed to create TRT execution context");
+        const auto activation_bytes =
+            activation_arena ? engine->getDeviceMemorySizeForProfileV2(options.optimization_profile)
+                             : 0;
         auto module = std::make_unique<TrtModuleImpl>(
-            engine, ctx, stream, 0, options.distributed_communicator, external_bindings);
-        if (!module->ok()) {
-            delete engine;
+            engine.get(), ctx.get(), stream, options.optimization_profile,
+            options.distributed_communicator, external_bindings, false, activation_arena,
+            activation_bytes);
+        (void)ctx.release();
+        if (!module->ok())
             throw std::runtime_error("[trtmc] TrtModuleImpl creation failed");
-        }
-
-        keep_backend_resources(*module,
-                               std::shared_ptr<nvinfer1::ICudaEngine>(
-                                   engine, [](nvinfer1::ICudaEngine* p) { delete p; }),
-                               stream_owner, options.distributed_owner);
-
+        keep_backend_resources(*module, engine, stream_owner, options.distributed_owner);
         return module;
     }
+    TrtActivationArenas activation_arenas_{"trt"};
     TrtUniquePtr<nvinfer1::IRuntime> runtime_;
 };
 
