@@ -1,0 +1,25 @@
+{
+  "name": "glm-image",
+  "hf_id": "zai-org/GLM-Image",
+  "hf_revision": "2c433cc0cbc293bde2ac8ca9624f279b5d23fcf4",
+  "bundle": "glm-image.bundle",
+  "family": "glm_image",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "image_height": 1024,
+  "image_width": 1024,
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "glm-image-1024",
+      "premerge": true,
+      "prompt": "A wooden sign reading 'HELLO' standing in a sunlit green meadow, photorealistic",
+      "num_inference_steps": 30,
+      "cfg_scale": 1.5,
+      "seed": 42,
+      "ar_do_sample": false,
+      "reference_precision": "bf16"
+    }
+  ]
+}
