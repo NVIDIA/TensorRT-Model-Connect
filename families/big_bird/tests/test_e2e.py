@@ -16,13 +16,23 @@ from tools.e2e_evidence import record_evidence
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests" / "bigbird-roberta-base.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
-_FAMILY = MANIFEST["family"]
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
+# Case name -> (manifest, case).
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
+_FAMILY = "big_bird"
 _VOCABULARY = 50358
 # On two FP32 builds (TensorRT 11.4, B300, 21- and 875-token requests), the healthy
 # max error was 2.67e-5. Removing the sparse global-block multiplicity produced
-# 1.645 max error on the same sparse rows and bundle.
+# 1.645 max error on the same sparse rows and bundle. A case may set its own bound.
 _LOGIT_ATOL = 0.005
 
 
@@ -53,12 +63,12 @@ def pytest_generate_tests(metafunc):
              for name in CASES],
         )
         return
-    group = {_FAMILY, MANIFEST["name"]}
     names = [
-        name for name in CASES
-        if (not models or models.intersection(group | {name})) and (not cases or name in cases)
+        name for name, (manifest, _) in CASES.items()
+        if (not models or models.intersection({_FAMILY, manifest["name"], name}))
+        and (not cases or name in cases)
     ]
-    if models.intersection(group | CASES.keys()) and not names:
+    if models.intersection({_FAMILY, *MANIFESTS, *CASES}) and not names:
         raise pytest.UsageError("No BigBird case matches both E2E selectors")
     if not names and not models:
         # The session hook below distinguishes unknown case names from cases
@@ -80,31 +90,39 @@ def _skip_other_family(request):
     pytest.skip("Selected E2E cases belong to another family")
 
 
-def load_checkpoint():
+def load_checkpoint(manifest):
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True,
     ))
 
 
 @pytest.fixture(scope="module")
-def bundle_path(tmp_path_factory):
-    output = tmp_path_factory.mktemp("big_bird") / MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=load_checkpoint(),
-        output_path=output,
-        family=_FAMILY,
-        task=MANIFEST["task"],
-        precision=MANIFEST["precision"],
-        max_sequence_length=MANIFEST["max_sequence_length"],
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-    ))
-    return output
+def bundles(tmp_path_factory):
+    """One bundle per manifest, built on first use."""
+    built = {}
+
+    def bundle_path(manifest):
+        if manifest["name"] not in built:
+            output = tmp_path_factory.mktemp(manifest["name"]) / manifest["bundle"]
+            build(BuildRequest(
+                model_dir=load_checkpoint(manifest),
+                output_path=output,
+                family=_FAMILY,
+                task=manifest["task"],
+                precision=manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+            ))
+            built[manifest["name"]] = output
+        return built[manifest["name"]]
+
+    return bundle_path
 
 
 def _case_input(case_name, tokenizer):
-    case = CASES[case_name]
+    _, case = CASES[case_name]
     question = case["prompt"]
     context = "I made soup for dinner."
     repeats = case.get("context_repeats", 0)
@@ -210,7 +228,8 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
         _skip_other_family(request)
     from transformers import AutoTokenizer
 
-    model_dir = load_checkpoint()
+    manifest, case = CASES[case_name]
+    model_dir = load_checkpoint(manifest)
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     payload = _case_input(case_name, tokenizer)
     payload_path = tmp_path / "request.json"
@@ -219,14 +238,19 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
         "inputs", {"prompt": _prompt_preview(payload["prompt"]), "request": payload_path}
     )
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint",
+        {
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
     )
 
     output_path = tmp_path / "native_logits.bin"
-    bundle = request.getfixturevalue("bundle_path")
+    bundle = request.getfixturevalue("bundles")(manifest)
     metadata = _native(bundle, payload_path, output_path)
     positions = payload["prediction_positions"]
-    assert metadata["vocabulary_id"] == MANIFEST["hf_id"]
+    assert metadata["vocabulary_id"] == manifest["hf_id"]
     assert metadata["positions"] == [[i, payload["token_ids"][i]] for i in positions]
     shape = (len(positions), _VOCABULARY)
     assert (metadata["rows"], metadata["columns"]) == shape
@@ -244,8 +268,9 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
     )
     worst = float(np.max(np.abs(native - reference)))
     disagreements = int(np.count_nonzero(native.argmax(1) != reference.argmax(1)))
+    atol = case.get("logit_atol", _LOGIT_ATOL)
     checks = [
-        ("logits", "Maximum absolute logit difference", worst, "<=", _LOGIT_ATOL),
+        ("logits", "Maximum absolute logit difference", worst, "<=", atol),
         ("argmax", "Prediction positions with a different top token", disagreements, "==", 0),
     ]
     record_evidence(
@@ -266,4 +291,5 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
             ],
         },
     )
-    assert worst <= _LOGIT_ATOL and disagreements == 0
+    print(f"BigBird {case_name}: max_abs={worst:.6g} (bound {atol}), top-token changes={disagreements}")
+    assert worst <= atol and disagreements == 0

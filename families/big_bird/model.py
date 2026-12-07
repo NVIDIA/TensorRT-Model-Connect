@@ -35,17 +35,28 @@ def validate_tied_decoder(state):
             raise ValueError(f"BigBird decoder tensor {tied_name} must match {name}")
 
 
+# Graph precision -> NumPy type of the stored constants.
+_WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
+
+
 class Graph:
-    def __init__(self, trt, network, state):
+    def __init__(self, trt, network, state, precision="fp32"):
         self.trt = trt
         self.net = network
         self.state = state
         self.constants = []
+        self.dtype = _WORK_TYPES[precision]
+        self.work = trt.float16 if precision == "fp16" else trt.float32
 
     def constant(self, value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
+        value = np.ascontiguousarray(value, dtype=self.dtype)
         self.constants.append(value)
         return self.net.add_constant(value.shape, value).get_output(0)
+
+    def cast(self, tensor, dtype):
+        if tensor.dtype == dtype:
+            return tensor
+        return self.net.add_cast(tensor, dtype).get_output(0)
 
     def weight(self, name, shape):
         import torch
@@ -127,7 +138,7 @@ class Graph:
             )
             for projection in ("query", "key", "value")
         )
-        # Keep the products, softmax and reductions in FP32 throughout.
+        # The products, softmax and reductions run in the graph precision.
         q = self.product(q, self.constant([[[1 / math.sqrt(head_width)]]]))
         scores = self.sum(self.matmul(q, k, transpose_right=True), bias)
         softmax = self.net.add_softmax(scores)
@@ -149,7 +160,7 @@ class Graph:
         )
 
 
-def build_engine(state, config, limit, verbose):
+def build_engine(state, config, limit, verbose, precision="fp32"):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -173,7 +184,9 @@ def build_engine(state, config, limit, verbose):
     segment_ids = network.add_input("segment_ids", trt.int32, (-1,))
     positions = network.add_input("prediction_positions", trt.int32, (-1,))
     attention = network.add_input("attention_bias", trt.float32, (1, -1, -1))
-    graph = Graph(trt, network, state)
+    graph = Graph(trt, network, state, precision)
+    # The bias holds only 0, log(4) and -inf, which fp16 keeps; the logits stay float32.
+    attention = graph.cast(attention, graph.work)
     width = config["hidden_size"]
     vocab = config["vocab_size"]
     word_name = "bert.embeddings.word_embeddings.weight"
@@ -198,6 +211,7 @@ def build_engine(state, config, limit, verbose):
     hidden = graph.norm(hidden, prefix + ".transform.LayerNorm", config["layer_norm_eps"])
     bias = graph.reshape(graph.weight(prefix + ".bias", (vocab,)), (1, vocab))
     logits = graph.sum(graph.matmul(hidden, words, transpose_right=True), bias)
+    logits = graph.cast(logits, trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, settings)
@@ -210,8 +224,10 @@ def build(request, writer):
     """Build the family bundle from the checkpoint selected by the public builder."""
     import torch
 
-    if request.task != _TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("BigBird requires the prediction positions Task, TensorRT, and FP32")
+    if request.task != _TASK or request.backend != "trt":
+        raise ValueError("BigBird requires the prediction positions Task and TensorRT")
+    if request.precision not in _WORK_TYPES:
+        raise ValueError(f"BigBird builds fp16 or fp32, got {request.precision!r}")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
             or request.context_parallel_size != 1):
         raise ValueError("BigBird supports one input on one GPU")
@@ -233,5 +249,6 @@ def build(request, writer):
         raise ValueError("BigBird expects a PyTorch state dictionary")
     validate_tied_decoder(state)
     writer.set_header(family="big_bird", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", bytes(build_engine(state, config, limit, request.verbose)))
+    plan = build_engine(state, config, limit, request.verbose, request.precision)
+    writer.add_bytes("model.plan", bytes(plan))
     writer.add_bytes("runtime.json", json.dumps({"max_sequence_length": limit}).encode("utf-8"))
