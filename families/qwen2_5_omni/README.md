@@ -167,20 +167,30 @@ scale times 0.1 or 0.3 the case fails (KL 5.65 to 5.72 and 1.79 to 1.80; at
 passes (KL 0.0032: a larger scale only loses resolution near zero). The FP32
 engine answers equal the FP32 ones (`qwen2.5-omni-7b-text-fp8-fp32`).
 
-NVFP4 was measured on the FP32 engine and is not shipped: it needs a KL of at most about twice
-that of FP8, and the best layout is 4.7 times (against FP32; 5 times the
-FP8 loss against BF16). It is only 1.01x to 1.06x faster than FP8 per step (1.07x to 1.10x at
-`max_sequence_length` 128 on B200),
-since the FP32 head (2.2 GB) and the FP32 attention stay. NVFP4 uses
-`add_dynamic_quantize`, per-16 E4M3 block scales, `weight_scale_2 = amax / (6 * 448)`
-and the FP8 input scale over 6 (`max_sequence_length` 1024, ranges B200 to B300):
+NVFP4 is not shipped. It needs a KL of at most about twice that of FP8 and at
+least 0.8x the FP8 speed on B200 and B300; on the FP16 engine the best layout
+has 5.0 times the FP8 KL. NVFP4 uses `add_dynamic_quantize`, per-16
+E4M3 block scales, `weight_scale_2 = amax / (6 * 448)` (one amax for q, k and
+v) and the FP8 input scale over 6; the other projections use the FP8 recipe
+above. As for FP8, the NVFP4 Dequantize layers output FP32 and the output is
+cast to FP16; every NVFP4 GEMM is a block-scaled E2M1 kernel with FP32
+accumulation. FP16 engine, TensorRT 11.4, `max_sequence_length` 1024, ranges
+B200 to B300 (KL against PyTorch FP32; FP8 has 0.0078 to 0.0079):
 
-| NVFP4 layout | Plan | Step vs FP8, B200 / B300 | KL vs FP32 | Top-1 vs FP32 | KL vs BF16 |
-| --- | --- | --- | --- | --- | --- |
-| All seven projections NVFP4 | 7888 MiB | 1.06x / 1.01x | 0.0753 | 0.862 to 0.864 | 0.313 to 0.314 |
-| Gate, up, down NVFP4; q, k, v, o FP8 | 8235 MiB | 1.04x / 1.03x | 0.0587 to 0.0591 | 0.878 | 0.304 to 0.306 |
-| As the second, layers 0, 1, 26, 27 MLP in FP8 | 8547 MiB | 1.01x / 1.02x | 0.041 to 0.045 | 0.900 to 0.901 | 0.284 to 0.290 |
-| Gate, up NVFP4; the rest as in FP8 | 8999 MiB | 1.05x / 1.03x | 0.0368 to 0.0375 | 0.902 to 0.907 | 0.287 to 0.289 |
+| NVFP4 layout | Plan | Step vs FP8, B200 / B300 | KL vs FP32 | KL vs FP8 | Top-1 vs FP32 | KL vs BF16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| All seven projections NVFP4 | 5681 to 5684 MiB | 0.91x / 0.90x | 0.0749 | 9.5x | 0.867 to 0.869 | 0.313 to 0.314 |
+| Gate, up, down NVFP4; q, k, v, o FP8 | 6026 to 6028 MiB | 0.95x / 0.92x | 0.0572 to 0.0575 | 7.3x | 0.881 to 0.883 | 0.305 to 0.306 |
+| As the second, layers 0, 1, 26, 27 MLP in FP8 | 6338 to 6341 MiB | 0.95x / 0.93x | 0.0426 to 0.0430 | 5.4x | 0.900 | 0.286 to 0.290 |
+| Gate, up NVFP4; the rest as in FP8 | 6791 MiB | 1.08x / 1.10x | 0.0390 | 5.0x | 0.903 | 0.289 |
+
+At `max_sequence_length` 128 the step is 0.91x to 1.11x that of FP8 (gate and
+up only: 1.11x / 1.10x). With FP16 NVFP4 Dequantize outputs (FP32 accumulation,
+FP16 output) the step is 1.00x to 1.06x that of FP8 with the same KL. TensorRT
+11.1 (B300) gives the same picture: KL 0.0376 to 0.0733, 0.95x to 1.07x the
+FP8 step. No NVFP4 logit was non-finite in the checks described above. On the
+FP32 engine NVFP4 was 1.01x to 1.10x faster than FP8 with the same KL ratio
+(4.7 times at best).
 
 `tests/test_quantization.py` covers the FP8 recipe, the scale file, the shared
 q/k/v weight scale, the FP32 Dequantize of an FP8 projection, the rejected
