@@ -20,8 +20,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("LongT5 requires conditional_text_generation and the trt backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("longt5 does not support dynamic_kv_cache")
-    if request.precision != "fp32":
-        raise ValueError("LongT5 supports FP32 only")
+    if request.precision not in ("fp32", "bf16"):
+        # fp16 is refused: the encoder's feed-forward activations overflow it.
+        raise ValueError("LongT5 supports bf16 and fp32")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -45,8 +46,12 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     weights = load_weights(request.model_dir, cfg)
     writer.set_header(family="longt5", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_encoder(cfg, weights, slots, request.verbose))
-    writer.add_bytes("engine.plan", build_decoder(cfg, weights, slots, target, request.verbose))
+    precision = request.precision
+    writer.add_bytes("encoder.plan", build_encoder(cfg, weights, slots, request.verbose, precision))
+    writer.add_bytes(
+        "engine.plan",
+        build_decoder(cfg, weights, slots, target, request.verbose, precision),
+    )
     writer.add_json(
         "runtime.json",
         {

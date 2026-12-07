@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 LongT5 graph operations."""
+"""Strongly typed LongT5 graph operations (float32 or bf16 work tensors)."""
 
 import numpy as np
 import tensorrt as trt
@@ -12,20 +12,44 @@ MM = trt.MatrixOperation
 UNARY = trt.UnaryOperation
 
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+WORK_TYPES = {
+    "fp32": (np.float32, trt.float32),
+    "bf16": (None, trt.bfloat16),
+}
+
+
 class Graph:
-    def __init__(self, network, weights, epsilon):
+    """Graph helpers. Floating-point constants default to the work type of ``precision``;
+    the RMS-norm statistics and the engine inputs and outputs stay float32."""
+
+    def __init__(self, network, weights, epsilon, precision="fp32"):
         self.network = network
         self.weights = weights
         self.constants = []
-        self.epsilon = self.scalar(epsilon)
+        self.dtype, self.work = WORK_TYPES[precision]
+        if self.dtype is None:
+            import ml_dtypes
 
-    def constant(self, values, dtype=np.float32):
-        values = np.ascontiguousarray(values, dtype=dtype)
+            self.dtype = ml_dtypes.bfloat16
+        self.epsilon = self.scalar(epsilon, dtype=np.float32)
+
+    def constant(self, values, dtype=None):
+        values = np.ascontiguousarray(values, dtype=self.dtype if dtype is None else dtype)
         self.constants.append(values)
+        if values.dtype == self.dtype and self.work == trt.bfloat16:
+            weights = trt.Weights(trt.bfloat16, values.ctypes.data, values.size)
+            return self.network.add_constant(values.shape, weights).get_output(0)
         return self.network.add_constant(values.shape, values).get_output(0)
 
-    def scalar(self, value, rank=2, dtype=np.float32):
+    def scalar(self, value, rank=2, dtype=None):
+        dtype = self.dtype if dtype is None else dtype
         return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
+
+    def cast(self, value, dtype):
+        if value.dtype == dtype:
+            return value
+        return self.network.add_cast(value, dtype).get_output(0)
 
     def reshape(self, value, shape, permutation=None):
         layer = self.network.add_shuffle(value)
@@ -68,11 +92,13 @@ class Graph:
         self.network.mark_output(value)
 
     def rms_norm(self, value, prefix):
+        # Statistics in float32, as in the reference's float32 variance.
+        value = self.cast(value, trt.float32)
         square = self.product(value, value)
         mean = self.network.add_reduce(square, trt.ReduceOperation.AVG, 1 << 1, True)
         stabilized = self.sum(mean.get_output(0), self.epsilon)
         root = self.network.add_unary(stabilized, UNARY.SQRT).get_output(0)
-        unit = self.binary(value, root, EW.DIV)
+        unit = self.cast(self.binary(value, root, EW.DIV), self.work)
         weight = self.constant(self.weights[f"{prefix}.weight"][None, :])
         return self.product(unit, weight)
 
