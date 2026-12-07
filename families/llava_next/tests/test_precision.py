@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The strongly typed graphs retain range through their FP32 operations."""
+"""The strongly typed graphs keep FP32 range where FP16 overflows.
+
+RMS normalization, attention scores and the logits run in FP32; the projections
+are FP16 GEMMs (FP32 accumulation), like the Hugging Face FP16 model, and the
+SwiGLU gate product is formed in FP32.
+"""
 
 import numpy as np
 import pytest
@@ -22,10 +27,8 @@ def test_fp32_arithmetic_avoids_half_overflow():
     half = np.array([[1 / 1024]], dtype=np.float16)
     tensors = {
         "rms": g.rms_norm(net, source, one.reshape(2), 1e-5),
-        "swiglu": g.swiglu(net, source, one, one, half),
-        "logit": g.project(
-            net, source, np.array([[256, 256]], dtype=np.float16), output=trt.float32
-        ),
+        "swiglu": g.swiglu(net, source, one / 8, one / 8, half),
+        "logit": g.project_fp32(net, source, np.array([[256, 256]], dtype=np.float16)),
     }
     q = g.reshape(net, source, (1, 1, 2))
     keys = g.constant(net, [[[512, 512], [512, 511]]], np.float16)
@@ -56,8 +59,9 @@ def test_fp32_arithmetic_avoids_half_overflow():
     assert torch.isinf(src.sum().square())
     assert torch.isinf((src * 256).sum())
     torch.testing.assert_close(results["rms"], torch.ones_like(results["rms"]), rtol=0, atol=0)
+    # gate = up = 2 * 512 / 8 = 128, silu(128) * 128 = 16384, down: 16384 / 1024.
     torch.testing.assert_close(
-        results["swiglu"], torch.full_like(results["swiglu"], 1024), rtol=0, atol=0
+        results["swiglu"], torch.full_like(results["swiglu"], 16), rtol=0, atol=0
     )
     torch.testing.assert_close(
         results["logit"], torch.full_like(results["logit"], 262144), rtol=0, atol=0
