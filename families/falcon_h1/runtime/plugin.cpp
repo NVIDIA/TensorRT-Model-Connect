@@ -28,7 +28,10 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.vocab_size = json.at("vocab_size");
     config.max_sequence_length = json.at("max_sequence_length");
     config.bos_token_id = json.at("bos_token_id");
-    config.eos_token_id = json.at("eos_token_id");
+    if (json.contains("eos_token_ids"))
+        config.eos_token_ids = json.at("eos_token_ids").get<std::vector<std::int32_t>>();
+    else
+        config.eos_token_ids = {json.at("eos_token_id").get<std::int32_t>()};
     for (const auto& state : json.at("states"))
         config.states.push_back({state.at("input"), state.at("output"), state.at("shape").get<std::vector<std::int64_t>>()});
     const auto plan = section("decoder.plan");

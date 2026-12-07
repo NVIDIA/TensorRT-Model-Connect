@@ -621,9 +621,6 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> result;
-        if (text.empty())
-            return result;
-
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
                 result.push_back(bos_id);
@@ -1013,7 +1010,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.

@@ -299,6 +299,15 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
+    generation_path = root / "generation_config.json"
+    generation = json.loads(generation_path.read_text()) if generation_path.is_file() else {}
+    eos_ids = generation.get("eos_token_id")
+    if eos_ids is None:
+        eos_ids = config["eos_token_id"]
+    if isinstance(eos_ids, int):
+        eos_ids = [eos_ids]
+    if not eos_ids or any(type(id_) is not int or not 0 <= id_ < config["vocab_size"] for id_ in eos_ids):
+        raise ValueError("falcon_h1 invalid checkpoint EOS IDs")
     capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("falcon_h1 sequence capacity exceeds checkpoint positions")
@@ -308,4 +317,4 @@ def build(request, writer):
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "max_sequence_length": capacity, "bos_token_id": config["bos_token_id"], "eos_token_id": config["eos_token_id"],
-        "states": state_specs(config, capacity)})
+        "eos_token_ids": eos_ids, "states": state_specs(config, capacity)})

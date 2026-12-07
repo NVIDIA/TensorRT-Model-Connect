@@ -21,11 +21,11 @@ struct Config {
     std::int32_t vocab_size{0};
     std::int32_t max_sequence_length{0};
     std::int32_t bos_token_id{1};
-    std::int32_t eos_token_id{2};
+    std::vector<std::int32_t> eos_token_ids;
     std::vector<StateSpec> states;
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;

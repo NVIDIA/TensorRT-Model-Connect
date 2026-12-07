@@ -50,7 +50,9 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
     : decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)), config_(std::move(config)) {
     if (!decoder_ || !decoder_->ok() || !tokenizer_ || config_.vocab_size <= 0 ||
         config_.max_sequence_length <= 0 || config_.states.empty() || config_.bos_token_id < 0 ||
-        config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 || config_.eos_token_id >= config_.vocab_size)
+        config_.bos_token_id >= config_.vocab_size || config_.eos_token_ids.empty() ||
+        std::any_of(config_.eos_token_ids.begin(), config_.eos_token_ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("falcon_h1 invalid decoder or state configuration");
     std::set<std::string> names;
     for (const auto& state : config_.states) {
@@ -74,8 +76,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         throw std::invalid_argument("falcon_h1 request exceeds the bundle sequence capacity");
     if (std::any_of(ids.begin(), ids.end(), [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("falcon_h1 tokenizer emitted invalid IDs");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
-    if (eos >= config_.vocab_size) throw std::invalid_argument("falcon_h1 invalid EOS override");
+    if (request.eos_token_id >= config_.vocab_size)
+        throw std::invalid_argument("falcon_h1 invalid EOS override");
     std::vector<std::vector<float>> states;
     for (const auto& spec : config_.states) states.emplace_back(elements(spec.shape), 0.0F);
     std::int32_t position = 0;
@@ -96,7 +98,10 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     for (std::int32_t i = 0; i < limit; ++i) {
         const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         result.token_ids.push_back(next);
-        if (next == eos) break;
+        if (request.eos_token_id >= 0 ? next == request.eos_token_id :
+            std::find(config_.eos_token_ids.begin(), config_.eos_token_ids.end(), next) !=
+                config_.eos_token_ids.end())
+            break;
         if (i + 1 < limit) logits = step(next);
     }
     result.text = tokenizer_->decode(result.token_ids);
