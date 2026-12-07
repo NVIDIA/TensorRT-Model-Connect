@@ -11,7 +11,6 @@ import sys
 
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/minicpm3-4b.json").read_text())
@@ -92,6 +91,7 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
 
 def _run_reference(model_dir, native_build, work, case_name):
     from tools.ci.environment import prepared_python
+    from tools.e2e_evidence import record_evidence
 
     repository = Path(__file__).resolve().parents[3]
     python = prepared_python(repository, "minicpm3", dict(os.environ))
@@ -110,6 +110,8 @@ def _run_reference(model_dir, native_build, work, case_name):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     model_dir = _checkpoint()
