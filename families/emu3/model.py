@@ -188,8 +188,10 @@ def build(request, writer):
         raise ValueError("emu3 unsupported chat template")
     vocab = c["vocabulary_map"]
     code_to_token = [vocab[f"<|visual token {i:06d}|>"] for i in range(v["codebook_size"])]
-    if len(set(code_to_token)) != v["codebook_size"]:
-        raise ValueError("emu3 ambiguous image vocabulary")
+    if code_to_token != list(range(151854, 151854 + v["codebook_size"])):
+        raise ValueError("emu3 unsupported visual token mapping")
+    if vocab["<|extra_200|>"] != 151846:
+        raise ValueError("emu3 unsupported image end-of-line token")
     weights = load_weights(root)
     writer.set_header(family="emu3", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):

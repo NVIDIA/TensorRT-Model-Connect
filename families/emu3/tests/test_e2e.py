@@ -74,7 +74,7 @@ def formatted_prompt(processor, prompt):
     )
 
 
-def check_inputs(root, runtime, tmp_path, processor, images):
+def check_inputs(root, native_build, tmp_path, processor, images):
     from PIL import Image
 
     prompts = [
@@ -97,7 +97,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps({"prompts": prompts, "decode": ids}, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "emu3_tokenizer"), str(model), str(inputs)],
+        [str(native_build / "emu3_tokenizer"), str(model), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -118,7 +118,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
             [
-                str(runtime / "emu3_preprocess"),
+                str(native_build / "emu3_preprocess"),
                 str(source),
                 str(destination),
             ],
@@ -207,9 +207,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "emu3"
     assert (runtime / "libtrtmc_model_emu3.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "emu3_tokenizer", "emu3_preprocess", "emu3_vq", "emu3_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     processor = Emu3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     images = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, images)
+    check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -256,13 +261,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "emu3_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "emu3_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1800)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
     assert actual == expected
     with evidence_stage("vq_codes"):
-        command = [str(runtime / "emu3_vq"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "emu3_vq"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual_codes = json.loads(result.stdout.strip().splitlines()[-1])
         assert actual_codes == expected_codes
@@ -271,7 +276,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "run",
             str(bundle),
             "--runtime-root",
