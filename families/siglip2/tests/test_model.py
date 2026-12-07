@@ -345,7 +345,7 @@ class _Writer:
         ("tensor_parallel_size", 2, "tensor parallelism"),
         ("context_parallel_size", 2, "context parallelism"),
         ("video_num_frames", 4, "video_num_frames"),
-        ("quantization", "fp8", "quantization"),
+        ("quantization", "nvfp4", "fp8 or none"),
         ("fp32_layers", (1,), "mixed-precision"),
         ("dynamic_kv_cache", True, "dynamic_kv_cache"),
         ("mtp_seq_len", 2, "MTP"),

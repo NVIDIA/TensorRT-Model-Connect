@@ -60,12 +60,18 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     return out
 
 
-def add_linear(network, inp, weight, bias=None, dtype=np.float32):
-    """y = x @ W^T + b for rows ``[seq, in]``, matching torch.nn.Linear's layout."""
-    weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
-    constant = add_constant(network, tuple(weight.shape), weight, dtype=dtype)
-    out = network.add_matrix_multiply(inp, trt.MatrixOperation.NONE, constant,
-                                      trt.MatrixOperation.TRANSPOSE).get_output(0)
+def add_linear(network, inp, weight, bias=None, dtype=np.float32, matmul=None):
+    """y = x @ W^T + b for rows ``[seq, in]``, matching torch.nn.Linear's layout.
+
+    ``matmul`` replaces the product ``x @ W^T`` (the FP8 Q/DQ path); the bias is added here.
+    """
+    if matmul is not None:
+        out = matmul(network, inp)
+    else:
+        weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
+        constant = add_constant(network, tuple(weight.shape), weight, dtype=dtype)
+        out = network.add_matrix_multiply(inp, trt.MatrixOperation.NONE, constant,
+                                          trt.MatrixOperation.TRANSPOSE).get_output(0)
     if bias is None:
         return out
     bias = np.asarray(bias, dtype=dtype).reshape(1, -1)
