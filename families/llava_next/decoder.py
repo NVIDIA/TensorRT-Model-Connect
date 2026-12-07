@@ -113,11 +113,8 @@ def build_decoder(checkpoint, cfg, length, verbose):
         checkpoint.tensor("language_model.model.norm.weight", (width,)),
         cfg.rms_eps,
     )
-    logits = g.project(
-        net,
-        last,
-        checkpoint.tensor("language_model.lm_head.weight", (cfg.vocab, width)),
-        output=trt.float32,
+    logits = g.project_fp32(
+        net, last, checkpoint.tensor("language_model.lm_head.weight", (cfg.vocab, width))
     )
     logits.name = "logits"
     net.mark_output(logits)

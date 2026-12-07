@@ -64,10 +64,18 @@ def matmul(net, x, y, *, transpose=False):
 
 
 def project(net, x, weight, bias=None, *, output=trt.float16):
-    value = matmul(net, x, constant(net, weight), transpose=True)
+    """``x @ weight.T`` as an FP16 GEMM (FP32 accumulation); the bias is added in FP32."""
+    value = net.add_matrix_multiply(
+        f16(net, x), trt.MatrixOperation.NONE, constant(net, weight), trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
     if bias is not None:
-        value = add(net, value, f32(net, constant(net, bias, shape=(1, bias.size))))
+        value = add(net, f32(net, value), f32(net, constant(net, bias, shape=(1, bias.size))))
     return cast(net, value, output)
+
+
+def project_fp32(net, x, weight):
+    """``x @ weight.T`` with FP32 operands and result, for logits beyond the FP16 range."""
+    return matmul(net, x, constant(net, weight), transpose=True)
 
 
 def rms_norm(net, x, weight, epsilon):
