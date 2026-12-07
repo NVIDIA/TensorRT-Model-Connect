@@ -1,0 +1,23 @@
+{
+  "name": "got-ocr-2.0-hf-fp32",
+  "hf_id": "stepfun-ai/GOT-OCR-2.0-hf",
+  "hf_revision": "d3017ef2c2c1395888c8d635c5e0508bcb0ac78d",
+  "bundle": "got-ocr-2.0-hf-fp32.bundle",
+  "family": "got_ocr2",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "got-ocr-2.0-hf-fp32-invoice",
+      "premerge": true,
+      "prompt": "",
+      "test_image": "data/invoice.png",
+      "max_new_tokens": 96,
+      "reference_transcript": "IN VOICE 1042 TOTAL DUE 42.00",
+      "reference_precision": "fp32",
+      "reference_transformers_version": "5.2.0"
+    }
+  ]
+}
