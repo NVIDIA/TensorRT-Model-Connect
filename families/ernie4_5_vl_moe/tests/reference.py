@@ -12,6 +12,12 @@ def reference_config(checkpoint):
     # The published layout predates the Transformers class. The class's model
     # type selects the upstream weight conversions for this layout.
     del raw["model_type"]
+    text_experts, vision_experts = raw["moe_num_experts"]
+    if text_experts != vision_experts:
+        raise ValueError(
+            "The Transformers oracle requires equal numbers of text and vision experts"
+        )
+    raw["moe_num_experts"] = text_experts
     return Ernie4_5_VL_MoeConfig.from_dict(raw)
 
 

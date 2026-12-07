@@ -101,4 +101,5 @@ def test_reference_selects_upstream_weight_converters(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(checkpoint()))
     config = reference_config(tmp_path)
     assert config.model_type == "ernie4_5_vl_moe"
+    assert config.text_config.moe_num_experts == 64
     assert config.text_config.moe_intermediate_size == [1536, 512]
