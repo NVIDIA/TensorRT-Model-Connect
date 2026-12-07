@@ -39,6 +39,26 @@ float32 parameters, the 17 COCO body keypoints), and serves them through the `im
   `post_process_pose_estimation` does in float32 and float64. A singular Hessian, where the reference raises, keeps
   the integer peak.
 
+## Quantization
+
+`--quantization fp8` quantizes the original checkpoint at build time; FP8 weights are never stored. The query, key,
+value, attention output, `mlp.fc1` and `mlp.fc2` projections of the 12 layers get per-tensor FP8 weights (amax / 448,
+floor 2^-24) and static activation scales from `fp8_activation_scales.json`, calibrated with ModelOpt
+`FP8_DEFAULT_CFG` (max) on 256 person crops of COCO train2017 (`calibrate_fp8_scales.py`). The patch convolution,
+the position table, the norms, the attention products and the head are not quantized. FP8 builds on the fp16 graph
+(fp16 Dequantize) and on the fp32 graph.
+
+| Build (TensorRT 11.4, batch 1) | B200 | B300 | Plan | COCO val2017 AP / AP50 |
+|---|---|---|---|---|
+| float32 PyTorch reference | - | - | - | 76.77 / 93.63 |
+| fp16 (default) | 0.537 ms | 0.552 ms | 168 MiB | 76.76 / 93.63 |
+| fp16 + FP8 | 0.530 ms (1.01x) | 0.504 ms (1.10x) | 88 MiB | 76.52 / 93.60 |
+
+AP is measured with ground-truth person boxes on the first 500 val2017 images with labelled persons (1,360
+persons), disjoint from the calibration crops. The median keypoint moves by 1.6 px against the float32 model; a few
+low-confidence keypoints jump to another local maximum (fp16 shows the same on fewer keypoints). No build gives a
+non-finite heatmap on the held-out crops or on flat, large, negative and noise inputs.
+
 ## Validation
 
 - `tests/test_image_ops.py` (CPU): the native crop against the reference processor on ten image and box shapes
