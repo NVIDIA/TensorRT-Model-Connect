@@ -8,3 +8,4 @@ def test_lfm2_moe_checkpoint_has_one_owner():
     assert family == "lfm2_moe"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
+    assert support.default_precision == "bf16"
