@@ -64,6 +64,11 @@ def check_stages(tmp_path):
         torch.nn.init.xavier_uniform_(model.model.enc_output[0].weight)
         torch.nn.init.xavier_uniform_(model.model.enc_score_head.weight)
         model.model.enc_score_head.bias.zero_()
+        for index, head in enumerate(model.bbox_embed):
+            output = head.layers[-1]
+            torch.nn.init.normal_(output.weight, std=0.05)
+            bias = torch.linspace(-0.8, 0.8, config.max_num_bins + 1, device=output.bias.device)
+            output.bias.view(4, -1).copy_(bias.expand(4, -1) * (index + 1))
     image = torch.rand(1, 3, 64, 96, device="cuda")
     weights = {
         name: value.detach().cpu().numpy().copy() for name, value in model.state_dict().items()
@@ -99,6 +104,10 @@ def check_stages(tmp_path):
     references.update({f"backbone_{i}": value[0] for i, value in enumerate(backbone)})
     references.update({f"encoder_{i}": value for i, value in enumerate(encoded)})
     assert len(decoder_boxes) == config.decoder_layers
+    assert all(
+        not torch.allclose(previous, current, atol=5e-4, rtol=5e-4)
+        for previous, current in zip(decoder_boxes, decoder_boxes[1:])
+    ), "decoder box stages must differ at the comparison tolerance"
     references.update({f"decoder_boxes_{i}": value for i, value in enumerate(decoder_boxes)})
     references.update(
         {

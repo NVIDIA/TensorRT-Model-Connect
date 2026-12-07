@@ -150,6 +150,33 @@ def compare_detections(actual, expected, case):
     assert not unused
 
 
+def _match_queries(boxes, logits, reference_boxes, reference_logits, case):
+    from scipy.optimize import linear_sum_assignment
+
+    assert boxes.shape == reference_boxes.shape
+    assert logits.shape == reference_logits.shape
+    assert boxes.shape[:2] == logits.shape[:2]
+    matches = []
+    for actual_box, actual_logit, expected_box, expected_logit in zip(
+        boxes, logits, reference_boxes, reference_logits, strict=True
+    ):
+        # Build admissible edges under the original box and logit tolerances.
+        admissible = np.isclose(
+            actual_box[:, None, :], expected_box[None, :, :],
+            atol=case["boxes_atol"], rtol=case["boxes_rtol"],
+        ).all(axis=-1)
+        rows, columns = np.nonzero(admissible)
+        admissible[rows, columns] = np.isclose(
+            actual_logit[rows], expected_logit[columns],
+            atol=case["logits_atol"], rtol=case["logits_rtol"],
+        ).all(axis=-1)
+        rows, columns = linear_sum_assignment(~admissible)
+        assert np.all(admissible[rows, columns]), "no one-to-one detection match within tolerance"
+        assert np.unique(columns).size == expected_box.shape[0]
+        matches.append(columns)
+    return np.stack(matches)
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     from transformers import RTDetrImageProcessor
@@ -204,16 +231,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         plan = bundle_plan(bundle)
         for item in expected:
             actual = execute(plan, {"pixel_values": item["pixels"]})
-            # Close encoder proposal scores can permute decoder queries. Align
-            # the detections by box geometry and require a one-to-one match.
+            # Close encoder proposal scores can permute decoder queries.
             boxes = actual["pred_boxes"].numpy()
+            logits = actual["logits"].numpy()
             reference_boxes = item["pred_boxes"]
-            distances = np.abs(boxes[:, :, None, :] - reference_boxes[:, None, :, :]).sum(axis=-1)
-            matches = distances.argmin(axis=-1)
-            assert all(np.unique(indices).size == reference_boxes.shape[1] for indices in matches)
+            matches = _match_queries(boxes, logits, reference_boxes, item["logits"], case)
             batch = np.arange(boxes.shape[0])[:, None]
             np.testing.assert_allclose(
-                actual["logits"].numpy(),
+                logits,
                 item["logits"][batch, matches],
                 atol=case["logits_atol"],
                 rtol=case["logits_rtol"],
