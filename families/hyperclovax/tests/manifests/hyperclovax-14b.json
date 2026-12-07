@@ -14,7 +14,7 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 8,
-      "prompts": ["The capital of France is", "2 더하기 3은", "Café and café refer to"]
+      "prompts": ["The capital of France is", "2 더하기 3은", "Café and café refer to", ""]
     }
   ]
 }

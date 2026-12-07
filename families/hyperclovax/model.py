@@ -243,7 +243,7 @@ def build(request, writer):
     special = {item["content"]: item["id"] for item in tokenizer.get("added_tokens", ()) if item.get("special")}
     generation = json.loads((root / "generation_config.json").read_text())
     stop_ids = [config["eos_token_id"]]
-    for marker in generation.get("stop_strings", ()):
+    for marker in (generation.get("stop_strings") or ()):
         if marker not in special:
             raise NotImplementedError("hyperclovax requires single reserved-token stop markers")
         stop_ids.append(special[marker])

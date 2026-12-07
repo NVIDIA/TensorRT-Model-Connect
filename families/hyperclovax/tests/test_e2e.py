@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/hyperclovax-14b.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select HyperCLOVAX E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -88,7 +88,7 @@ def _reference(model_dir, prompts, max_new_tokens):
     return results
 
 
-def _check_native_tokenizer(model_dir, runtime, tmp_path):
+def _check_native_tokenizer(model_dir, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.hyperclovax.model import tokenizer_bytes
 
@@ -100,28 +100,38 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     path.write_text(json.dumps(texts, ensure_ascii=False))
     encoded = tmp_path / "initialized-tokenizer.json"
     encoded.write_bytes(tokenizer_bytes(model_dir))
-    command = [str(runtime / "hyperclovax_tokenizer"), str(encoded), str(path)]
+    command = [str(native_build / "hyperclovax_tokenizer"), str(encoded), str(path)]
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     from families.hyperclovax.tests.decoder_check import check_cached_decoder
     check_cached_decoder()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "hyperclovax"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    _check_native_tokenizer(model_dir, runtime, tmp_path)
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "hyperclovax_tokenizer", "hyperclovax_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    _check_native_tokenizer(model_dir, native_build, tmp_path)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_hyperclovax.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "hyperclovax_e2e"
+    consumer = native_build / "hyperclovax_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    if not os.environ.get("TRTMC_HYPERCLOVAX_MODEL_DIR"):
+        checkpoint.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
+    record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
@@ -143,8 +153,8 @@ def test_official_checkpoint_e2e(case, tmp_path):
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
         for native, reference in zip(actual, expected):
-            assert reference["token_ids"] and reference["text"].strip()
-            assert native == reference
+            assert reference["token_ids"]
+            assert native == {"text": reference["text"], "token_ids": reference["token_ids"]}
         assert actual[0] == actual[-1]
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),

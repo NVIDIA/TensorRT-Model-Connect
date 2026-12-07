@@ -23,28 +23,30 @@ int main(int argc, char** argv) {
         if (!task || std::string(task->task()) != "text_generation")
             throw std::runtime_error("HyperCLOVAX must expose the abstract text generation Task");
         const trtmc::BundleReader bundle(argv[1]);
-        const auto data = bundle.read_section("tokenizer.json");
-        auto tokenizer = trtmc::hyperclovax::CreateBpeTokenizer(data.data(), data.size(), true);
+        const auto runtime_data = bundle.read_section("runtime.json");
+        const auto runtime = nlohmann::json::parse(runtime_data.begin(), runtime_data.end());
+        const auto capacity = runtime.at("max_sequence_length").get<std::int32_t>();
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             trtmc::TextGenerationConfig config;
             config.max_new_tokens = request.at("max_new_tokens");
             const auto prompt = request.at("prompt").get<std::string>();
             const auto result = task->generate(prompt, config);
-            results.push_back({{"token_ids", result.token_ids}, {"text", result.text},
-                               {"source_ids", tokenizer->encode(prompt)}});
+            results.push_back({{"token_ids", result.token_ids}, {"text", result.text}});
         }
         // An invalid request must leave this same loaded Task usable.
-        trtmc::TextGenerationConfig overflow;
-        overflow.max_new_tokens = 1000000;
-        bool rejected = false;
-        try {
-            task->generate("overflow", overflow);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
+        for (const auto limit : {capacity, 1000000}) {
+            trtmc::TextGenerationConfig overflow;
+            overflow.max_new_tokens = limit;
+            bool rejected = false;
+            try {
+                task->generate("overflow", overflow);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            if (!rejected)
+                throw std::runtime_error("HyperCLOVAX accepted cache overflow");
         }
-        if (!rejected)
-            throw std::runtime_error("HyperCLOVAX accepted cache overflow");
         const auto& first = requests.at(0);
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = first.at("max_new_tokens");

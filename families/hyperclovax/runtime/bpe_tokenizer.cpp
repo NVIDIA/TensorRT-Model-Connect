@@ -1029,7 +1029,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1331,10 +1333,8 @@ class BpeTokenizer final : public ITokenizer {
         if (mDecoderType == DecoderType::kSequence) {
             parse_sequence_decoder(j["decoder"]);
         }
-        // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
-        // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
-        static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        // The validated pre-tokenizer uses ByteLevel even when an added token is ▁.
+        mIsSentencePiece = false;
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
