@@ -8,5 +8,5 @@ describe = family_support(
     model_types=("seamless_m4t_v2",),
     tasks=("text_translation",),
     default_task="text_translation",
-    default_precision="fp32",
+    default_precision="fp16",
 )
