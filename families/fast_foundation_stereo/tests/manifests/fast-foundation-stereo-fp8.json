@@ -1,0 +1,21 @@
+{
+  "name": "fast-foundation-stereo-fp8",
+  "hf_id": "nvidia/c-fast-foundationstereo",
+  "hf_revision": "9b446878c81ddb27593036767b29b2859d46103e",
+  "bundle": "fast-foundation-stereo-fp8.bundle",
+  "family": "fast_foundation_stereo",
+  "task": "stereo_disparity",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "fast-foundation-stereo-fp8",
+      "premerge": true,
+      "inputs": {
+        "left_image": "data/office_left.png",
+        "right_image": "data/office_right.png"
+      }
+    }
+  ],
+  "tensor_parallel_size": 1
+}
