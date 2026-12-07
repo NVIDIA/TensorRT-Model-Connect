@@ -7,6 +7,7 @@
   "task": "images_text_to_text",
   "precision": "bf16",
   "max_sequence_length": 2048,
+  "reference_environment": "isolated",
   "tensor_parallel_size": 1,
   "trust_remote_code": false,
   "testcases": [

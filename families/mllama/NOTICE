@@ -1,7 +1,8 @@
 The Mllama graphs and runtime re-implement the computation of the Hugging Face
-Transformers 5.2.0 reference, which this family's tests run as their oracle:
-models/mllama/modeling_mllama.py, processing_mllama.py and
-image_processing_mllama.py, and modeling_rope_utils.py (llama3 RoPE scaling):
+Transformers reference: models/mllama/modeling_mllama.py, processing_mllama.py
+and image_processing_mllama.py, and modeling_rope_utils.py (llama3 RoPE
+scaling), in releases 4.54.1 (the E2E oracle) and 5.2.0 (unit tests):
+https://github.com/huggingface/transformers/tree/v4.54.1/src/transformers
 https://github.com/huggingface/transformers/tree/v5.2.0/src/transformers
 No source is copied. Those files carry these headers:
 
