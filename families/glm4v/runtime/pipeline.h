@@ -10,12 +10,13 @@ namespace trtmc::glm4v {
 struct Config {
     int capacity{256}, latent_queries{64}, hidden_size{4096}, vocab_size{151552};
 };
-class Pipeline final : public IVisionLanguageGeneration {
+class Pipeline final : public IVisionLanguageGeneration, public IVisionLanguageInputShape {
   public:
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
              Tokenizer tokenizer, Config config);
     TextResult generate(const std::string&, const float*, std::int32_t, std::int32_t,
                         const TextGenerationConfig& = {}) override;
+    std::pair<std::int32_t, std::int32_t> vision_input_shape() const noexcept override;
 
   private:
     std::unique_ptr<ITrtModule> vision_, text_;

@@ -42,6 +42,10 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
         config_.latent_queries != 64 || config_.hidden_size <= 0 || config_.vocab_size != 151552)
         throw std::invalid_argument("glm4v invalid engine or multimodal geometry");
 }
+std::pair<std::int32_t, std::int32_t> Pipeline::vision_input_shape() const noexcept {
+    return {224, 224};
+}
+
 TextResult Pipeline::generate(const std::string& prompt, const float* pixels, int height, int width,
                               const TextGenerationConfig& request) {
     if (request.top_k != 1 || request.top_p != 1 || request.min_p != 0 ||
@@ -65,7 +69,8 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
             static_cast<std::size_t>(config_.capacity))
         throw internal::ConfigError(
             "glm4v prompt and generation exceed the bundle sequence capacity");
-    if (!pixels || height != 224 || width != 224)
+    const auto [required_height, required_width] = vision_input_shape();
+    if (!pixels || height != required_height || width != required_width)
         throw internal::ConfigError("glm4v requires a 224x224 RGB image");
     auto prepared = preprocess(pixels, height, width);
     auto images = output(vision_->forward({{"pixel_values", tensor(prepared.data(), {256, 1176})}}),

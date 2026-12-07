@@ -666,6 +666,14 @@ class IVisionLanguageGenerationDefaults {
     virtual std::int32_t default_vision_max_new_tokens() const noexcept = 0;
 };
 
+// Optional fixed RGB input geometry for legacy vision-language Tasks.
+class IVisionLanguageInputShape {
+  public:
+    virtual ~IVisionLanguageInputShape() = default;
+    // Returns height and width, with zero for an unconstrained dimension.
+    virtual std::pair<std::int32_t, std::int32_t> vision_input_shape() const noexcept = 0;
+};
+
 class IVisionLanguageGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "vision_language_generation";
