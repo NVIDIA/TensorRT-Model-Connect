@@ -8,6 +8,12 @@ non-Turbo workflows are unchanged.
 The adapter is `larryvrh/MiniMax-H3-Turbo-Lora` v4 step 600. It uses eight
 denoiser evaluations and separate video and audio schedules.
 
+On standard TensorRT, `build-trt --turbo` builds the text-refiner and denoiser
+attention from TensorRT matrix multiplies, reductions and loops. They visit
+64-key tiles in reverse order, accumulate in FP32 and round the value weights
+to BF16. The ModelConnect C++ sampler generates the seeded video and audio noise.
+These bundles run with the ModelConnect H3 library and standard TensorRT/CUDA.
+
 ## Build
 
 For the standard TensorRT BF16 T2VA/FL2VA build, use the original H3
