@@ -5,6 +5,24 @@ text tower, vision transformer, WordPiece tokenizer, and Pillow-compatible
 bicubic image preprocessing. The pinned checkpoint's processor resizes directly
 to its configured square dimensions without a center crop.
 
+## Precision
+
+Both engines build in fp16 by default; `--precision fp32` builds the previous
+fp32 engines (TF32 off). In fp16 the layer norms take their statistics in fp32,
+the padding mask uses a finite penalty and the embeddings leave the engines in
+fp32. Batch 1, TensorRT 11.4, both engines together:
+
+| GPU | fp32 ms | fp16 ms | fp16 vs fp32 | bundle MiB fp32 / fp16 |
+|---|---|---|---|---|
+| B200 | 3.236 | 0.698 | 4.6x | 718.8 / 361.7 |
+| B300 | 3.113 | 0.701 | 4.4x | 718.8 / 363.0 |
+
+ImageNet zero-shot (1000 held-out validation images, one per class, Chinese
+class names from the CLIP_benchmark project, prompt `{}的照片。`): top-1 44.5%
+for PyTorch fp32, the fp32 engine and the fp16 engine; the fp16 engine picks
+the PyTorch class on 99.7% to 99.8% of the images; no non-finite output on
+noise, black and white images and on 64-token prompts.
+
 Native preprocessing uses address-sized buffer offsets and clamps resampling
 support before converting coordinates to integer indices. Callers must provide
 the full source image storage described by the SDK request.
