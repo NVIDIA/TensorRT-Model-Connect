@@ -230,6 +230,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         .eval()
         .to("cuda")
     )
+    # A reduced-precision case states its own bounds in the manifest; the defaults are the
+    # fp32 bounds.
+    atol = float(case.get("embedding_atol", 1e-4))
+    cosine_floor = float(case.get("cosine_floor", 0.99999))
     vectors = []
     for text in case["inputs"]:
         inputs = tokenizer(text, return_tensors="pt").to("cuda")
@@ -242,14 +246,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert payload["embedding_space"] == ""
         actual = np.asarray(payload["values"], dtype=np.float32)
         assert actual.shape == expected.shape == (512,) and np.isfinite(actual).all()
-        np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
-        assert abs(np.linalg.norm(actual) - 1) < 1e-5
         cosine = float(
             np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected))
         )
-        assert cosine >= 0.99999
-        vectors.append(actual)
         print(
             f"CLAP text={text!r}, cosine={cosine:.8f}, max_abs={np.max(np.abs(actual - expected)):.7g}"
         )
+        np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)
+        assert abs(np.linalg.norm(actual) - 1) < 1e-5
+        assert cosine >= cosine_floor, f"cosine {cosine} below {cosine_floor} for {text!r}"
+        vectors.append(actual)
     assert float(np.dot(vectors[0], vectors[1])) < 0.99
