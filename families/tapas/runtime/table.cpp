@@ -5,6 +5,10 @@
 
 #include "families/tapas/runtime/table.h"
 
+#include "families/tapas/runtime/strict_json.h"
+#include "families/tapas/runtime/unicode_alnum.h"
+#include "families/tapas/runtime/utf8.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -12,7 +16,6 @@
 #include <optional>
 #include <regex>
 #include <stdexcept>
-#include <unordered_set>
 
 namespace trtmc::tapas {
 namespace {
@@ -23,19 +26,13 @@ constexpr std::size_t kMaxTableBytes = 256 * 1024;
 void read_table(std::string_view context, Limits limits, Features& features) {
     if (context.size() > kMaxTableBytes)
         throw std::invalid_argument("TAPAS table JSON exceeds the input byte limit");
-    // The only allowed tree is object -> rows array -> row array -> string.
-    std::unordered_set<std::string> keys;
-    const auto shallow = [&keys](int depth, nlohmann::json::parse_event_t event,
-                                 nlohmann::json& value) {
-        if (depth > 4)
-            throw std::invalid_argument("TAPAS table JSON is nested too deeply");
-        if (event == nlohmann::json::parse_event_t::key && depth == 1 &&
-            !keys.insert(value.get<std::string>()).second)
-            throw std::invalid_argument("TAPAS table JSON contains a duplicate key");
-        return true;
-    };
     using Json = nlohmann::json;
-    const auto table = Json::parse(context.begin(), context.end(), shallow, false);
+    Json table;
+    try {
+        table = parse_json(context);
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(error.what());
+    }
     if (!table.is_object() || table.size() != 2 || !table.contains("columns") ||
         !table.contains("rows"))
         throw std::invalid_argument("TAPAS context must be a JSON object with columns and rows");
@@ -98,29 +95,44 @@ std::optional<double> parse_number(std::string value) {
     return number;
 }
 
+bool unicode_space(char32_t codepoint) {
+    return (codepoint >= 9 && codepoint <= 13) || (codepoint >= 0x1C && codepoint <= 0x20) ||
+           codepoint == 0x85 || codepoint == 0xA0 || codepoint == 0x1680 ||
+           (codepoint >= 0x2000 && codepoint <= 0x200A) || codepoint == 0x2028 ||
+           codepoint == 0x2029 || codepoint == 0x202F || codepoint == 0x205F || codepoint == 0x3000;
+}
+
 std::vector<double> numbers(const std::string& text) {
     static const std::regex pattern(
-        R"((?:^|[^[:alnum:]_])([+-]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]*)?|\.[0-9]+))(?:st|nd|rd|th)?)");
-    static const std::regex word_pattern("[a-z]+");
+        R"((?:(?:^|[[:space:]])([+-]))?([0-9]+(?:,[0-9]{3})*(?:\.[0-9]*)?|\.[0-9]+))");
     constexpr std::array<std::string_view, 13> cardinals{"zero", "one",    "two",   "three", "four",
                                                          "five", "six",    "seven", "eight", "nine",
                                                          "ten",  "eleven", "twelve"};
     constexpr std::array<std::string_view, 13> ordinals{
         "",        "first",  "second", "third", "fourth",   "fifth",  "sixth",
         "seventh", "eighth", "ninth",  "tenth", "eleventh", "twelfth"};
-    const auto normalized = lower_ascii(text);
+    auto normalized = lower_ascii(text);
+    for (std::size_t pos = 0; pos < normalized.size();) {
+        const auto start = pos;
+        if (unicode_space(utf8_to_char32(normalized, pos)))
+            normalized.replace(start, pos - start, pos - start, ' ');
+    }
     std::vector<std::pair<std::size_t, double>> annotations;
     for (std::sregex_iterator it(normalized.begin(), normalized.end(), pattern), last; it != last;
          ++it)
-        if (const auto number = parse_number((*it)[1].str()))
-            annotations.emplace_back(static_cast<std::size_t>(it->position(1)), *number);
-    for (std::sregex_iterator it(normalized.begin(), normalized.end(), word_pattern), last;
-         it != last; ++it) {
-        const auto token = it->str();
+        if (const auto number = parse_number((*it)[1].str() + (*it)[2].str()))
+            annotations.emplace_back(static_cast<std::size_t>(it->position(2)), *number);
+    for (std::size_t pos = 0; pos < normalized.size();) {
+        const auto begin = pos;
+        if (!is_alphanumeric(utf8_to_char32(normalized, pos)))
+            continue;
+        auto end = pos;
+        while (pos < normalized.size() && is_alphanumeric(utf8_to_char32(normalized, pos)))
+            end = pos;
+        const auto token = std::string_view(normalized).substr(begin, end - begin);
         for (std::size_t i = 0; i < cardinals.size(); ++i)
             if (token == cardinals[i] || token == ordinals[i])
-                annotations.emplace_back(static_cast<std::size_t>(it->position()),
-                                         static_cast<double>(i));
+                annotations.emplace_back(begin, static_cast<double>(i));
     }
     std::stable_sort(annotations.begin(), annotations.end(),
                      [](const auto& a, const auto& b) { return a.first < b.first; });

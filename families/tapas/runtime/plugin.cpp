@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/tapas/runtime/strict_json.h"
 #include "families/tapas/runtime/table.h"
 #include "families/tapas/runtime/tokenizer.h"
 #include "trtmc/internal/model.h"
@@ -41,7 +42,7 @@ std::int64_t extent(const nlohmann::json& config, const char* name, std::uint64_
 
 Limits read_limits(const BundleReader& bundle) {
     const auto bytes = require_section(bundle, "runtime.json");
-    const auto config = nlohmann::json::parse(bytes.begin(), bytes.end());
+    const auto config = parse_json({bytes.data(), bytes.size()});
     return {extent(config, "sequence_length", 4, 1024), extent(config, "num_rows", 2, 64),
             extent(config, "num_columns", 2, 32), extent(config, "vocab_size", 1, 30522)};
 }

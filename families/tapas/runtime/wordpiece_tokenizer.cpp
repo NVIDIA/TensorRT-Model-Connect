@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/tapas/runtime/strict_json.h"
 #include "families/tapas/runtime/tokenizer.h"
+#include "families/tapas/runtime/utf8.h"
 
 #include <algorithm>
 #include <array>
@@ -18,28 +20,6 @@ namespace trtmc::tapas {
 namespace {
 
 // ─── UTF-8 helpers ───
-
-char32_t utf8_to_char32(const std::string& text, std::size_t& pos) {
-    const auto lead = static_cast<unsigned char>(text[pos++]);
-    if (lead < 0x80)
-        return lead;
-    const auto invalid = [] { throw std::invalid_argument("TAPAS WordPiece input must be UTF-8"); };
-    const auto width = lead < 0xE0 ? 2U : (lead < 0xF0 ? 3U : 4U);
-    if (lead < 0xC2 || lead > 0xF4 || text.size() - pos < width - 1)
-        invalid();
-    char32_t codepoint = lead & (0x7F >> width);
-    for (unsigned index = 1; index < width; ++index) {
-        const auto continuation = static_cast<unsigned char>(text[pos++]);
-        if ((continuation & 0xC0) != 0x80)
-            invalid();
-        codepoint = (codepoint << 6) | (continuation & 0x3F);
-    }
-    constexpr std::array<char32_t, 5> min{{0, 0, 0x80, 0x800, 0x10000}};
-    if (codepoint < min[width] || codepoint > 0x10FFFF ||
-        (codepoint >= 0xD800 && codepoint <= 0xDFFF))
-        invalid();
-    return codepoint;
-}
 
 inline std::string char32_to_utf8(char32_t cp) {
     std::string r;
@@ -85,7 +65,7 @@ class UnicodeData {
     explicit UnicodeData(std::string_view source) {
         if (source.size() > 2 * 1024 * 1024)
             throw std::runtime_error("TAPAS Unicode data exceeds its size bound");
-        const auto data = nlohmann::json::parse(source);
+        const auto data = parse_json(source);
         const auto& ranges = data.at("ranges");
         const auto& mappings = data.at("mappings");
         if (!ranges.is_array() || !mappings.is_array() || ranges.size() > 10000 ||
@@ -166,14 +146,15 @@ class WordPieceTokenizer final : public ITokenizer {
         : unicode_(unicode_data) {
         if (source.size() > 2 * 1024 * 1024)
             throw std::runtime_error("TAPAS tokenizer JSON exceeds its size bound");
-        const auto json = nlohmann::json::parse(source);
+        const auto json = parse_json(source);
         const auto& model = json.at("model");
         const auto& norm = json.at("normalizer");
         if (model.at("type") != "WordPiece" || model.at("unk_token") != "[UNK]" ||
             model.at("continuing_subword_prefix") != "##" ||
-            model.at("max_input_chars_per_word") != 100 || norm.at("type") != "BertNormalizer" ||
-            norm.at("clean_text") != true || norm.at("handle_chinese_chars") != true ||
-            norm.at("lowercase") != true || !norm.at("strip_accents").is_null() ||
+            unsigned_field(model.at("max_input_chars_per_word"), 100) != 100 ||
+            norm.at("type") != "BertNormalizer" || norm.at("clean_text") != true ||
+            norm.at("handle_chinese_chars") != true || norm.at("lowercase") != true ||
+            !norm.at("strip_accents").is_null() ||
             json.at("pre_tokenizer").at("type") != "BertPreTokenizer" ||
             !json.at("post_processor").is_null())
             throw std::runtime_error("Unsupported TAPAS tokenizer configuration");
