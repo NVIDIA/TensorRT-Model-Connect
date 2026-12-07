@@ -282,7 +282,7 @@ ITask* create(const BundleReader& bundle) {
 #ifdef TRTMC_HUNYUAN_EDGE_012
     // External 0.12 SDK packages attest the release, not a Git checkout.
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
     const bool compatible = revision == kRevision;
 #endif
