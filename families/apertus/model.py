@@ -20,6 +20,24 @@ if TYPE_CHECKING:
 FAMILY = "apertus"
 TASK = "text_continuation"
 PRECISIONS = ("bf16", "fp32")
+# This family reads BuildRequest.max_prefill_tokens as its prefill chunk.
+ACCEPTS_MAX_PREFILL_TOKENS = True
+
+
+def prefill_chunk_tokens(requested: int | None, max_cache_length: int) -> int:
+    """Return the prompt tokens per prefill launch for one build.
+
+    ``None`` keeps the family default, clamped to the KV-cache capacity. An explicit
+    value must fit the cache; a longer prompt still runs as several chunks.
+    """
+    if requested is None:
+        return min(PREFILL_CHUNK_TOKENS, max_cache_length)
+    if not 1 <= requested <= max_cache_length:
+        raise ValueError(
+            f"{FAMILY} max_prefill_tokens must be in [1, {max_cache_length}] "
+            "(the KV-cache capacity, max_sequence_length)"
+        )
+    return requested
 
 
 def _special_ids(item: dict, special_tokens: dict) -> list[int]:
@@ -66,7 +84,11 @@ def tokenizer_contract(tokenizer: dict) -> dict:
 
 
 def _runtime_config(
-    config: ApertusConfig, precision: str, max_cache_length: int, tokenizer: dict
+    config: ApertusConfig,
+    precision: str,
+    max_cache_length: int,
+    prefill_chunk: int,
+    tokenizer: dict,
 ) -> dict:
     contract = tokenizer_contract(tokenizer)
     # The runtime plugin rejects token IDs outside the vocabulary when it loads the bundle
@@ -85,7 +107,7 @@ def _runtime_config(
         "num_key_value_heads": config.num_key_value_heads,
         "head_dim": config.head_dim,
         "max_cache_length": max_cache_length,
-        "prefill_chunk_tokens": min(PREFILL_CHUNK_TOKENS, max_cache_length),
+        "prefill_chunk_tokens": prefill_chunk,
         "precision": precision,
         "eos_token_ids": list(config.eos_token_ids),
         **contract,
@@ -132,8 +154,11 @@ def build(request, writer: "BundleWriter") -> None:
         raise ValueError(
             f"{FAMILY} max_sequence_length must be in [1, {config.max_position_embeddings}]"
         )
+    prefill_chunk = prefill_chunk_tokens(request.max_prefill_tokens, max_cache_length)
     tokenizer_bytes = (model_dir / "tokenizer.json").read_bytes()
-    runtime = _runtime_config(config, precision, max_cache_length, json.loads(tokenizer_bytes))
+    runtime = _runtime_config(
+        config, precision, max_cache_length, prefill_chunk, json.loads(tokenizer_bytes)
+    )
     weights = load_weights(model_dir, config, precision, quantized=quantization is not None)
     quant = None if quantization is None else build_quant_context(config, weights, quantization)
     plan = build_engine(
@@ -141,6 +166,7 @@ def build(request, writer: "BundleWriter") -> None:
         weights,
         precision=precision,
         max_cache_length=max_cache_length,
+        prefill_chunk_tokens=prefill_chunk,
         verbose=bool(request.verbose),
         quant=quant,
     )

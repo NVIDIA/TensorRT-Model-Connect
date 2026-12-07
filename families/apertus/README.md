@@ -4,6 +4,14 @@
 `text_continuation` task: one engine with a prefill profile (up to 64 tokens per launch) and a
 one-token decode profile over a fixed-capacity KV cache, built in `bf16` (default) or `fp32`.
 
+## Prefill chunk
+
+The runtime prefills a prompt in chunks of `prefill_chunk_tokens` (recorded in `runtime.json`);
+the prefill profile's maximum and tuning optimum are both this chunk. The default is 64 tokens,
+kept from the original build; it has not been tuned by measurement. `--max-prefill-tokens N`
+builds a different chunk, from 1 up to the KV-cache capacity (`--max-sequence-length`). It does
+not limit the prompt length: a longer prompt runs as several chunks.
+
 ## Quantization
 
 `--precision bf16 --quantization fp8` builds an FP8 (W8A8) engine from the original BF16

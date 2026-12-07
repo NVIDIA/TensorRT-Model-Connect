@@ -245,7 +245,7 @@ def _gpu_weights(config):
     )
 
 
-def _tiny_plan(monkeypatch, fmt):
+def _tiny_plan(monkeypatch, fmt, prefill_chunk_tokens=64):
     import tensorrt as trt
 
     from families.apertus.graph import build_engine
@@ -258,7 +258,13 @@ def _tiny_plan(monkeypatch, fmt):
         monkeypatch.setattr(Q, "load_activation_scales", lambda c: table)
         quant = Q.build_quant_context(config, weights, fmt)
     plan = build_engine(
-        config, weights, precision="bf16", max_cache_length=64, verbose=False, quant=quant
+        config,
+        weights,
+        precision="bf16",
+        max_cache_length=64,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        verbose=False,
+        quant=quant,
     )
     engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
     names = sorted(engine.get_tensor_name(i) for i in range(engine.num_io_tensors))
@@ -266,6 +272,27 @@ def _tiny_plan(monkeypatch, fmt):
         trt.LayerInformationFormat.JSON
     )
     return plan, names, layers.lower()
+
+
+def test_tiny_engine_prefill_profile_uses_the_requested_chunk(monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("building an engine needs a GPU")
+    import tensorrt as trt
+
+    plan, _, _ = _tiny_plan(monkeypatch, None, prefill_chunk_tokens=16)
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    for name in ("token_id", "position_id"):
+        assert [tuple(shape) for shape in engine.get_tensor_profile_shape(name, 0)] == [
+            (1,),
+            (16,),
+            (16,),
+        ]
+        assert [tuple(shape) for shape in engine.get_tensor_profile_shape(name, 1)] == [
+            (1,),
+            (1,),
+            (1,),
+        ]
 
 
 def test_tiny_fp8_engine_keeps_the_tensor_contract(monkeypatch):

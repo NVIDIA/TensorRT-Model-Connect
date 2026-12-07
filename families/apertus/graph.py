@@ -4,7 +4,7 @@
 """TensorRT decoder graph of ``ApertusForCausalLM`` with a fixed-capacity native KV cache.
 
 One engine carries two optimization profiles over the same weights: profile 0
-prefills up to ``PREFILL_CHUNK_TOKENS`` tokens per launch, profile 1 decodes one
+prefills up to ``prefill_chunk_tokens`` tokens per launch, profile 1 decodes one
 token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
 
   inputs   token_id, position_id         int32 [Sq]
@@ -35,6 +35,8 @@ from .quantization import QuantContext, configure_build, projection_name
 from .rope import rope_tables
 from .weights import ApertusWeights, LayerWeights
 
+# Default prompt tokens per prefill launch; ``--max-prefill-tokens`` overrides it. The
+# prefill profile's maximum and tuning optimum are both this chunk.
 PREFILL_CHUNK_TOKENS = 64
 # Tactic-selection point for the active key rows; any count up to the capacity is valid.
 ACTIVE_KEY_ROWS_OPTIMUM = 256
@@ -355,13 +357,17 @@ def build_engine(
     *,
     precision: str,
     max_cache_length: int,
+    prefill_chunk_tokens: int,
     verbose: bool,
     quant: QuantContext | None = None,
 ) -> bytes:
     """Serialize the dual-profile prefill / decode engine.
 
+    ``prefill_chunk_tokens`` is the prefill profile's maximum and optimum.
     ``quant`` (bf16 only) builds the projections it holds as FP8 matmuls.
     """
+    if not 1 <= prefill_chunk_tokens <= max_cache_length:
+        raise ValueError("Apertus prefill_chunk_tokens must be in [1, max_cache_length]")
     if precision not in ("bf16", "fp32"):
         raise ValueError("Apertus engines are built in bf16 or fp32")
     if not 1 <= max_cache_length <= config.max_position_embeddings:
@@ -393,7 +399,7 @@ def build_engine(
         )
         for index in range(config.num_hidden_layers)
     ]
-    chunk = min(PREFILL_CHUNK_TOKENS, max_cache_length)
+    chunk = prefill_chunk_tokens
     for minimum, optimum, maximum in ((1, chunk, chunk), (1, 1, 1)):
         profile = builder.create_optimization_profile()
         for name in ("token_id", "position_id"):
