@@ -1,0 +1,3 @@
+{
+  "prompt": "<seed:bos><|start_header_id|>system<|end_header_id|>\n\nYou are Hermes, created by Nous Research.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nWhat is the capital city of France? Answer in a complete sentence.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+}
