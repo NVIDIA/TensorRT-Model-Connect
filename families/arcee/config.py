@@ -134,11 +134,11 @@ def read_config(raw: dict, requested_capacity: int | None) -> Config:
 
 
 def _read_rope(raw: dict, positional: int) -> tuple[Yarn | None, float]:
-    if "rope_scaling" in raw and "rope_parameters" in raw:
+    if raw.get("rope_scaling") is not None and raw.get("rope_parameters") is not None:
         raise ValueError("Arcee cannot use both rope_scaling and rope_parameters")
     theta = raw.get("rope_theta", 10000.0)
-    field = "rope_parameters" if "rope_parameters" in raw else "rope_scaling"
-    if field not in raw:
+    field = "rope_parameters" if raw.get("rope_parameters") is not None else "rope_scaling"
+    if raw.get(field) is None:
         return None, _float(theta, "rope_theta", 1.01, 2.0**32)
     values = raw[field]
     if not isinstance(values, dict):

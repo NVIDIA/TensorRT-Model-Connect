@@ -35,6 +35,9 @@ void check_cpu_contract() {
     vocab["bc"] = 257;
     vocab["bca"] = 258;
     vocab["abca"] = 259;
+    vocab["34"] = 260;
+    vocab["234"] = 261;
+    vocab["123"] = 262;
     Json source = {
         {"version", "1.0"},
         {"normalizer", nullptr},
@@ -62,7 +65,7 @@ void check_cpu_contract() {
                    {"single", Json::array({{{"SpecialToken", {{"id", "<stop>"}, {"type_id", 0}}}},
                                            {{"Sequence", {{"id", "A"}, {"type_id", 0}}}}})},
                    {"special_tokens",
-                    {{"<stop>", {{"id", "<stop>"}, {"ids", {260}}, {"tokens", {"<stop>"}}}}}}},
+                    {{"<stop>", {{"id", "<stop>"}, {"ids", {263}}, {"tokens", {"<stop>"}}}}}}},
               })},
          }},
         {"decoder", {{"type", "ByteLevel"}}},
@@ -77,7 +80,7 @@ void check_cpu_contract() {
           {"ignore_merges", true},
           {"vocab", vocab},
           {"merges", Json::array({{"bc", "a"}, {"b", "c"}, {"a", "b"}})}}},
-        {"added_tokens", Json::array({{{"id", 260},
+        {"added_tokens", Json::array({{{"id", 263},
                                        {"content", "<stop>"},
                                        {"special", true},
                                        {"single_word", false},
@@ -87,23 +90,28 @@ void check_cpu_contract() {
     };
     auto mixed = source["added_tokens"][0];
     mixed["content"] = "é🙂";
-    mixed["id"] = 261;
+    mixed["id"] = 264;
     mixed["special"] = false;
     source["added_tokens"].push_back(mixed);
     auto incompatible = source;
     incompatible["version"] = "2.0";
     try {
-        const trtmc::arcee::Tokenizer wrong_version(incompatible.dump(), 262);
+        const trtmc::arcee::Tokenizer wrong_version(incompatible.dump(), 265);
         throw std::logic_error("Arcee accepted an unsupported tokenizer version");
     } catch (const std::invalid_argument&) {
     }
-    const trtmc::arcee::Tokenizer tokenizer(source.dump(), 262);
-    if (tokenizer.vocab_size() != 262 || tokenizer.bos_id() != 260 ||
-        tokenizer.encode("abca<stop>", 3) != std::vector<std::int32_t>{260, 259, 260} ||
-        tokenizer.decode({260, 259}) != "abca" || tokenizer.decode({261}) != "é🙂" ||
+    const trtmc::arcee::Tokenizer tokenizer(source.dump(), 265);
+    if (tokenizer.vocab_size() != 265 || tokenizer.bos_id() != 263 ||
+        tokenizer.encode("abca<stop>", 3) != std::vector<std::int32_t>{263, 259, 263} ||
+        tokenizer.decode({263, 259}) != "abca" || tokenizer.decode({264}) != "é🙂" ||
         tokenizer.encode("e\xCC\x81", 4) == tokenizer.encode("\xC3\xA9", 4) ||
-        tokenizer.encode("", 1) != std::vector<std::int32_t>{260})
+        tokenizer.encode("", 1) != std::vector<std::int32_t>{263})
         throw std::runtime_error("Arcee tokenizer disagrees with its BOS/ByteLevel contract");
+    // Unicode 16 numbers and Unicode 17 additions take different split branches.
+    if (tokenizer.encode("1234", 8) != std::vector<std::int32_t>{263, 262, 52} ||
+        tokenizer.encode("1\U00010D40234", 12).back() != 260 ||
+        tokenizer.encode("1\U00011DE0234", 12).back() != 261)
+        throw std::runtime_error("Arcee tokenizer used host Unicode categories");
     try {
         static_cast<void>(tokenizer.encode("\xFF", 4));
         throw std::logic_error("Arcee accepted invalid UTF-8");

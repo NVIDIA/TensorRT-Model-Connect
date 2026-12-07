@@ -83,3 +83,15 @@ class TestArceeConfig(unittest.TestCase):
         del raw["rope_scaling"]["factor"]
         with self.assertRaisesRegex(ValueError, "factor"):
             read_config(raw, 512)
+
+    def test_null_rotary_aliases_match_omission(self):
+        raw = raw_config()
+        raw["rope_scaling"] = None
+        self.assertIsNone(read_config(raw, 512).rope)
+        raw["rope_parameters"] = None
+        self.assertIsNone(read_config(raw, 512).rope)
+        raw["rope_scaling"] = raw_config()["rope_scaling"]
+        self.assertEqual(read_config(raw, 512).rope.factor, 20.0)
+        raw["rope_parameters"] = []
+        with self.assertRaises(ValueError):
+            read_config(raw, 512)

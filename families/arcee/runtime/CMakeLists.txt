@@ -12,6 +12,8 @@ target_compile_options(trtmc_model_arcee PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(trtmc_model_arcee PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_arcee LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES ../NOTICE ../UNICODE_LICENSE.txt
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/arcee)
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_arcee_tokenizer_check ../tests/cpp/tokenizer_check.cpp tokenizer.cpp)

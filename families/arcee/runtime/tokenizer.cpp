@@ -5,6 +5,7 @@
 #include "tokenizer.h"
 
 #include "json.h"
+#include "unicode_categories.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unicode/regex.h>
+#include <unicode/uniset.h>
 #include <unicode/unistr.h>
 #include <unicode/utf8.h>
 #include <unordered_map>
@@ -27,14 +29,29 @@ using Json = nlohmann::json;
 
 constexpr auto kSourceSplit =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-// Spell the whitespace property explicitly in the ICU dialect.
-constexpr auto kIcuSplit =
-    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\p{White_Space}\p{L}\p{N}]+[\r\n]*|\p{White_Space}*[\r\n]+|\p{White_Space}+(?![^\p{White_Space}])|\p{White_Space}+)";
-
 std::string utf8(const icu::UnicodeString& text) {
     std::string bytes;
     text.toUTF8String(bytes);
     return bytes;
+}
+
+template <std::size_t N>
+std::string category_pattern(const std::array<unicode::CodePointRange, N>& ranges) {
+    icu::UnicodeSet category;
+    for (const auto& range : ranges)
+        category.add(static_cast<UChar32>(range.first), static_cast<UChar32>(range.last));
+    icu::UnicodeString pattern;
+    category.toPattern(pattern, true);
+    return utf8(pattern);
+}
+
+std::string split_pattern() {
+    const auto letters = category_pattern(unicode::kLetterRanges);
+    const auto numbers = category_pattern(unicode::kNumberRanges);
+    // The reference uses Unicode 16 categories and an explicit whitespace property.
+    return R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n)" + letters + numbers + "]?" + letters + "+|" +
+           numbers + R"({1,3}| ?[^\p{White_Space})" + letters + numbers +
+           R"(]+[\r\n]*|\p{White_Space}*[\r\n]+|\p{White_Space}+(?![^\p{White_Space}])|\p{White_Space}+)";
 }
 
 std::uint64_t pair_key(Id first, Id second) {
@@ -109,7 +126,7 @@ struct Tokenizer::State {
         UErrorCode status = U_ZERO_ERROR;
         require_field(parts[0].at("pattern"), "Regex", kSourceSplit);
         pattern.reset(
-            icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(kIcuSplit), 0, status));
+            icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(split_pattern()), 0, status));
         if (U_FAILURE(status) || !pattern)
             throw std::invalid_argument("Arcee split regex is invalid");
 

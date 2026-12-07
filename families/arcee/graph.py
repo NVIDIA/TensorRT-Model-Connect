@@ -89,7 +89,12 @@ class _Network:
         positive = self.network.add_activation(
             self.cast(tensor, trt.float32), trt.ActivationType.RELU
         ).get_output(0)
-        return self.mul(positive, positive)
+        # Round at the activation boundary before accumulating the down projection.
+        return self.cast(self.mul(positive, positive), self.dtype)
+
+    def logits(self, tensor, weight):
+        # Match the checkpoint's BF16 logits before widening for the host sampler.
+        return self.cast(self.linear(tensor, weight), trt.float32)
 
 
 def _rows_to_heads(net: _Network, tensor: trt.ITensor, heads: int, head_dim: int) -> trt.ITensor:
@@ -333,7 +338,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     hidden = net.rms_norm(
         _last_row(net, hidden, cfg.width), weights["model.norm.weight"], cfg.epsilon
     )
-    logits = net.linear(hidden, weights["lm_head.weight"], output_dtype=trt.float32)
+    logits = net.logits(hidden, weights["lm_head.weight"])
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, settings)

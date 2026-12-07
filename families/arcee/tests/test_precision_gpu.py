@@ -59,8 +59,13 @@ def test_rms_squared_relu_and_projection_precision():
 
     outputs = (
         ("norm", net.cast(net.rms_norm(x, bf16_bits([1.0, 1.0]), 1e-6), trt.float32), (1, 2)),
-        ("product", net.square_relu(up), (1, 3)),
-        ("logits", net.linear(dot, bf16_bits([[1.0, 0.5, 1.0]]), output_dtype=trt.float32), (2, 1)),
+        ("product", net.cast(net.square_relu(up), trt.float32), (1, 3)),
+        (
+            "accumulated",
+            net.linear(dot, bf16_bits([[1.0, 0.5, 1.0]]), output_dtype=trt.float32),
+            (2, 1),
+        ),
+        ("logits", net.logits(dot, bf16_bits([[1.0, 0.5, 1.0]])), (2, 1)),
     )
     tensors = _execute(
         trt,
@@ -78,9 +83,8 @@ def test_rms_squared_relu_and_projection_precision():
     assert not torch.equal(unstable, expected_norm)
     torch.testing.assert_close(tensors["norm"], expected_norm, atol=0, rtol=0)
 
-    expected_product = up_gpu.float().relu().square()
-    rounded_product = up_gpu.relu().square().float()
-    assert rounded_product[0, 0] != expected_product[0, 0]
+    expected_product = up_gpu.relu().square().float()
+    assert up_gpu.float().relu().square()[0, 0] != expected_product[0, 0]
     assert not torch.isfinite(up_gpu.half().relu().square()[0, 2])
     torch.testing.assert_close(tensors["product"], expected_product, atol=0, rtol=0)
 
@@ -89,7 +93,10 @@ def test_rms_squared_relu_and_projection_precision():
     assert rounded.item() == 0.0
     expected_logits = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
     assert expected_logits[1].to(torch.bfloat16).float().item() != 256.5
-    torch.testing.assert_close(tensors["logits"], expected_logits, atol=0, rtol=0)
+    torch.testing.assert_close(tensors["accumulated"], expected_logits, atol=0, rtol=0)
+    torch.testing.assert_close(
+        tensors["logits"], expected_logits.to(torch.bfloat16).float(), atol=0, rtol=0
+    )
 
 
 @pytest.mark.gpu
