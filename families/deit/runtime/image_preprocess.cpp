@@ -70,38 +70,34 @@ std::vector<Span> crop_plan(std::int32_t input_size, const DeitPreprocessConfig&
     return plan;
 }
 
-std::uint8_t convolve(const std::uint8_t* row, std::size_t stride, const Span& span) {
-    std::int64_t sum = kCoefficientScale / 2;
-    for (std::size_t index = 0; index < span.coefficients.size(); ++index) {
-        sum += static_cast<std::int64_t>(row[(span.first + index) * stride]) *
-               span.coefficients[index];
-    }
+std::uint8_t rounded_byte(std::int64_t sum) {
     return static_cast<std::uint8_t>(
         std::clamp(sum / kCoefficientScale, std::int64_t{0}, std::int64_t{255}));
 }
 
+std::uint8_t convolve_rgb_channel(const std::uint8_t* row, const Span& span) {
+    std::int64_t sum = kCoefficientScale / 2;
+    for (std::size_t index = 0; index < span.coefficients.size(); ++index) {
+        sum += static_cast<std::int64_t>(row[(span.first + index) * kChannels]) *
+               span.coefficients[index];
+    }
+    return rounded_byte(sum);
+}
+
 std::uint8_t to_byte(float value) {
-    if (!std::isfinite(value))
-        throw std::invalid_argument("deit input pixels must be finite");
     return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
 }
 
-std::vector<std::uint8_t> horizontal_crop(const float* pixels, std::size_t height,
-                                          std::size_t width, const std::vector<Span>& plan) {
-    const auto cropped = plan.size();
-    std::vector<std::uint8_t> output(height * cropped * kChannels);
-    std::vector<std::uint8_t> row(width * kChannels);
-    for (std::size_t y = 0; y < height; ++y) {
-        const float* source = pixels + y * row.size();
-        std::transform(source, source + row.size(), row.begin(), to_byte);
-        for (std::size_t x = 0; x < cropped; ++x) {
-            for (std::size_t channel = 0; channel < kChannels; ++channel) {
-                output[(y * cropped + x) * kChannels + channel] =
-                    convolve(row.data() + channel, kChannels, plan[x]);
-            }
+void accumulate_horizontal_row(const float* source, const std::vector<Span>& horizontal,
+                               std::int32_t vertical_coefficient, std::vector<std::uint8_t>& row,
+                               std::vector<std::int64_t>& sums) {
+    std::transform(source, source + row.size(), row.begin(), to_byte);
+    for (std::size_t x = 0; x < horizontal.size(); ++x) {
+        for (std::size_t channel = 0; channel < kChannels; ++channel) {
+            const auto byte = convolve_rgb_channel(row.data() + channel, horizontal[x]);
+            sums[x * kChannels + channel] += static_cast<std::int64_t>(byte) * vertical_coefficient;
         }
     }
-    return output;
 }
 
 } // namespace
@@ -128,18 +124,36 @@ std::vector<float> preprocess_deit_image(const float* image_pixels, std::int32_t
         throw std::invalid_argument("deit source image must be non-empty");
     validate_deit_preprocess_config(config);
 
-    const auto horizontal =
-        horizontal_crop(image_pixels, static_cast<std::size_t>(image_height),
-                        static_cast<std::size_t>(image_width), crop_plan(image_width, config));
+    const auto row_values = static_cast<std::size_t>(image_width) * kChannels;
+    const auto height = static_cast<std::size_t>(image_height);
+    if (height > std::numeric_limits<std::size_t>::max() / sizeof(float) / row_values)
+        throw std::invalid_argument("deit source image is too large");
+    const auto pixel_count = height * row_values;
+    // Reject nonfinite pixels even outside the retained filter spans.
+    if (!std::all_of(image_pixels, image_pixels + pixel_count,
+                     [](float pixel) { return std::isfinite(pixel); })) {
+        throw std::invalid_argument("deit input pixels must be finite");
+    }
+
+    const auto horizontal = crop_plan(image_width, config);
     const auto vertical = crop_plan(image_height, config);
     const auto size = vertical.size();
     const auto plane = size * size;
     std::vector<float> output(kChannels * plane);
+    std::vector<std::uint8_t> row(row_values);
+    std::vector<std::int64_t> sums(size * kChannels);
+    // Keep one source row and one destination row of intermediate values.
+    // Quantize each horizontal result to eight bits before weighting it vertically.
     for (std::size_t y = 0; y < size; ++y) {
+        std::fill(sums.begin(), sums.end(), kCoefficientScale / 2);
+        const auto& span = vertical[y];
+        for (std::size_t index = 0; index < span.coefficients.size(); ++index) {
+            const auto* source = image_pixels + (span.first + index) * row_values;
+            accumulate_horizontal_row(source, horizontal, span.coefficients[index], row, sums);
+        }
         for (std::size_t x = 0; x < size; ++x) {
             for (std::size_t channel = 0; channel < kChannels; ++channel) {
-                const auto byte = convolve(horizontal.data() + x * kChannels + channel,
-                                           size * kChannels, vertical[y]);
+                const auto byte = rounded_byte(sums[x * kChannels + channel]);
                 const auto pixel = static_cast<float>(static_cast<double>(byte) * kByteToUnit);
                 output[channel * plane + y * size + x] =
                     (pixel - config.image_mean[channel]) / config.image_std[channel];

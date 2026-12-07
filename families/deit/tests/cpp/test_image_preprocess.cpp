@@ -5,13 +5,38 @@
 
 #include "families/deit/runtime/image_preprocess.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
+
+namespace {
+std::size_t allocation_limit = std::numeric_limits<std::size_t>::max();
+}
+
+// Keep calls at the replacement allocation boundary to avoid GCC's false
+// mismatched-allocation warning after inlining the malloc/free implementation.
+[[gnu::noinline]] void* operator new(std::size_t bytes) {
+    if (bytes <= allocation_limit) {
+        if (auto* pointer = std::malloc(std::max(bytes, std::size_t{1})))
+            return pointer;
+    }
+    throw std::bad_alloc();
+}
+
+[[gnu::noinline]] void operator delete(void* pointer) noexcept {
+    std::free(pointer);
+}
+
+[[gnu::noinline]] void operator delete(void* pointer, std::size_t) noexcept {
+    ::operator delete(pointer);
+}
 
 namespace {
 
@@ -41,9 +66,13 @@ void check(std::int32_t width, std::int32_t height, const std::array<std::uint8_
 }
 
 void rejects_nonfinite_pixels() {
-    const std::array<float, 3> pixel{0.0F, std::numeric_limits<float>::quiet_NaN(), 1.0F};
+    // The first source row is outside the retained crop's vertical support.
+    std::vector<float> pixels(30 * 3, 0.0F);
+    pixels[1] = std::numeric_limits<float>::quiet_NaN();
+    auto config = kConfig;
+    config.resize_size = 12;
     try {
-        trtmc::preprocess_deit_image(pixel.data(), 1, 1, kConfig);
+        trtmc::preprocess_deit_image(pixels.data(), 30, 1, config);
     } catch (const std::invalid_argument&) {
         return;
     }
@@ -62,6 +91,31 @@ void rejects_normalization_overflow() {
     throw std::runtime_error("DeiT accepted a normalization that overflows float32");
 }
 
+void resizes_tall_rgb_under_a_single_allocation_limit() {
+    constexpr std::int32_t height = 4096;
+    auto config = kConfig;
+    config.image_size = 128;
+    config.resize_size = 146;
+    const std::vector<float> source(height * 3, 0.5F);
+
+    // A complete horizontal intermediate needs height * 128 * 3 bytes.
+    allocation_limit = 512 * 1024;
+    const auto output = trtmc::preprocess_deit_image(source.data(), height, 1, config);
+    allocation_limit = std::numeric_limits<std::size_t>::max();
+
+    const std::size_t plane = static_cast<std::size_t>(config.image_size) * config.image_size;
+    if (output.size() != 3 * plane)
+        throw std::runtime_error("DeiT tall resize returned the wrong shape");
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        const auto expected =
+            (128.0F / 255.0F - config.image_mean[channel]) / config.image_std[channel];
+        for (std::size_t pixel = 0; pixel < plane; ++pixel) {
+            if (!(std::abs(output[channel * plane + pixel] - expected) <= 1e-6F))
+                throw std::runtime_error("DeiT tall resize changed a constant image");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -74,4 +128,5 @@ int main() {
                   180, 114, 122, 186, 125, 185, 73,  139, 164, 96, 160, 129, 99});
     rejects_nonfinite_pixels();
     rejects_normalization_overflow();
+    resizes_tall_rgb_under_a_single_allocation_limit();
 }
