@@ -43,14 +43,18 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_SAM3_LITE_TEXT_MODEL_DIR"):
-        return Path(path)
+        root = Path(path)
+        return root, {"model_dir": str(root), "source": "local_override"}
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    repo_id, revision = MANIFEST["hf_id"], MANIFEST["hf_revision"]
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
+    return root, {
+        "model_dir": str(root),
+        "source": "hub_snapshot",
+        "hf_id": repo_id,
+        "hf_revision": revision,
+    }
 
 
 def fixtures():
@@ -68,7 +72,7 @@ def fixtures():
     return [image, image.copy(), checker, image.copy()]
 
 
-def check_inputs(root, runtime, tmp_path, processor):
+def check_inputs(root, native_build, tmp_path, processor):
     prompts = [
         "car",
         "sky",
@@ -82,7 +86,7 @@ def check_inputs(root, runtime, tmp_path, processor):
     inputs = tmp_path / "tokenizer-inputs.json"
     inputs.write_text(json.dumps(prompts))
     p = subprocess.run(
-        [str(runtime / "sam3_lite_text_tokenizer"), str(root / "tokenizer.json"), str(inputs)],
+        [str(native_build / "sam3_lite_text_tokenizer"), str(root / "tokenizer.json"), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -151,11 +155,13 @@ def reference(root, processor, images, case, tmp_path):
                 target_sizes=[(1008, 1008)],
             )[0]
             masks = result["masks"].cpu().numpy().astype(np.bool_)
+            if masks.shape[0] == 0:
+                masks = masks.reshape(0, 1008, 1008)
             path = tmp_path / f"reference-masks-{i}.npy"
             np.save(path, masks)
             results.append(
                 dict(
-                    mask_file=str(path),
+                    mask_file=path,
                     iou_scores=result["scores"].cpu().tolist(),
                     boxes=result["boxes"].cpu().numpy().reshape(-1).tolist(),
                     num_masks=masks.shape[0],
@@ -210,22 +216,29 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
+    root, checkpoint_evidence = checkpoint()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    cli = Path(os.environ["TRTMC_BINARY"])
+    assert cli.is_file()
+    assert (runtime / "libtrtmc_model_sam3_lite_text.so").is_file()
+    assert resolve_family(load_model_metadata(root))[0] == "sam3_lite_text"
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "sam3_lite_text_e2e", "sam3_lite_text_tokenizer",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     small = tmp_path / "small"
     small.mkdir()
-    check_stages(small)
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    assert (
-        resolve_family(load_model_metadata(root))[0] == "sam3_lite_text"
-        and (runtime / "libtrtmc_model_sam3_lite_text.so").is_file()
-    )
+    with evidence_stage("reference_math"):
+        check_stages(small)
     processor = Sam3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
-    check_inputs(root, runtime, tmp_path, processor)
+    check_inputs(root, native_build, tmp_path, processor)
     images = fixtures()
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
-    record_evidence(
-        "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
-    )
+    record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
         expected = reference(root, processor, images, case, tmp_path)
     assert (
@@ -261,7 +274,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     mask_dir.mkdir()
     with evidence_stage("native"):
         command = [
-            str(runtime / "sam3_lite_text_e2e"),
+            str(native_build / "sam3_lite_text_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -270,6 +283,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
+    record_evidence("native", [{**item, "mask_file": Path(item["mask_file"])} for item in actual])
     assert len(actual) == len(expected)
     for a, b in zip(actual, expected):
         compare(a, b, case)
@@ -285,7 +299,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(image)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            str(cli),
             "segment-prompted",
             str(bundle),
             "--runtime-root",
@@ -298,4 +312,3 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         compare(json.loads(p.stdout.strip().splitlines()[-1]), expected[0], case, cli=True)
         record_evidence("commands", dict(argv=command))
-    record_evidence("native", actual)

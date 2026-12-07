@@ -19,7 +19,22 @@ are outside this first profile.
 
 ```sh
 trtmc segment-prompted model.bundle --image square-1008.png --prompt car
-PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/sam3_lite_text/tests --e2e-model sam3_lite_text -q
+```
+
+From the repository root, use a TensorRT and CUDA development environment.
+Install the builder and reference dependencies, stage the pinned checkpoint,
+and build the runtime and test consumers.
+
+```sh
+python3 -m pip install -r families/sam3_lite_text/requirements.txt \
+  -r families/sam3_lite_text/tests/requirements.txt
+hf download vil-uob/sam3-litetext-s0 --revision b09766e54f5d2eba021119ec7feff13e74c0f8fc
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON -DTRTMC_BUILD_FAMILIES=sam3_lite_text
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_sam3_lite_text \
+  sam3_lite_text_e2e sam3_lite_text_tokenizer
+TRTMC_NATIVE_BUILD_DIR="$PWD/build" TRTMC_RUNTIME_ROOT="$PWD/build" \
+  TRTMC_BINARY="$PWD/build/trtmc" PYTHONPATH=core/builder:apps/benchmark:. \
+  python3 -m pytest families/sam3_lite_text/tests --e2e-model sam3_lite_text -q
 ```
 
 Tests compare the native tokenizer, every checkpoint tensor, FP32 image/text/core

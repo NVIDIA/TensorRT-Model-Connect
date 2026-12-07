@@ -27,7 +27,6 @@ def compile_vision(root, c, verbose=False):
             "rope_theta"
         ],
         eps=b["layer_norm_eps"],
-        precision="fp32",
         hidden_act=b["hidden_act"],
         verbose=verbose,
     )
@@ -65,11 +64,8 @@ def compile_core(root, c, verbose=False, text_length=32):
         geometry_encoder_intermediate_size=geometry["intermediate_size"],
         mask_num_heads=mask["num_attention_heads"],
         mask_num_upsampling_stages=mask["num_upsampling_stages"],
-        layer_norm_eps=encoder["layer_norm_eps"],
-        precision="fp32",
         encoder_hidden_act=encoder["hidden_act"],
         decoder_hidden_act=decoder["hidden_act"],
         geometry_encoder_hidden_act=geometry["hidden_act"],
-        geometry_encoder_layer_norm_eps=geometry["layer_norm_eps"],
         verbose=verbose,
     )

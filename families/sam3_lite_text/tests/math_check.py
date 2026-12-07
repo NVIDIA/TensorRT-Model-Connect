@@ -4,6 +4,8 @@
 
 
 def check_stages(tmp_path):
+    from dataclasses import replace
+
     import torch
     import tensorrt as trt
     from transformers import Sam3LiteTextConfig, Sam3LiteTextModel
@@ -94,11 +96,16 @@ def check_stages(tmp_path):
     def run(pair, source):
         e, ctx = pair
         v = {k: t.cuda().contiguous() for k, t in source.items()}
+        for k, t in v.items():
+            if -1 in e.get_tensor_shape(k):
+                assert ctx.set_input_shape(k, tuple(t.shape)), k
         out = {}
         for i in range(e.num_io_tensors):
             name = e.get_tensor_name(i)
             if e.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
-                out[name] = torch.empty(tuple(e.get_tensor_shape(name)), device="cuda")
+                shape = tuple(ctx.get_tensor_shape(name))
+                assert all(dim >= 0 for dim in shape), (name, shape)
+                out[name] = torch.empty(shape, device="cuda")
         v.update(out)
         for k, t in v.items():
             assert ctx.set_tensor_address(k, t.data_ptr())
@@ -134,7 +141,7 @@ def check_stages(tmp_path):
                 vision.fpn_position_encoding[i],
                 f"fpn-position-{i}",
             )
-        for count in (3, 7):
+        for count, feature_scale in ((3, 1.0), (7, 1.0), (7, 0.01)):
             ids = torch.arange(8, device="cuda")[None] + 3
             mask = torch.zeros_like(ids)
             mask[:, :count] = 1
@@ -144,8 +151,15 @@ def check_stages(tmp_path):
                 compare(values[f"text_layer_{i}"], captured[f"text_layer_{i}"], f"text-{i}-{count}")
             compare(values["text_hidden"], text.last_hidden_state, f"text-hidden-{count}")
             compare(values["sam3_text_features"], text.pooler_output, f"text-features-{count}")
-            expected = m(pixel_values=pixels, input_ids=ids, attention_mask=mask)
-            source = {k: v for k, v in observed.items()}
+            # Low-variance core inputs make the norm epsilon observable.
+            core_vision = replace(
+                vision, fpn_hidden_states=tuple(v * feature_scale for v in vision.fpn_hidden_states)
+            )
+            expected = m(vision_embeds=core_vision, input_ids=ids, attention_mask=mask)
+            source = {
+                k: v * feature_scale if k.startswith("sam3_fpn_hidden_") else v
+                for k, v in observed.items()
+            }
             source.update(
                 sam3_text_features=values["sam3_text_features"],
                 sam3_text_attention_mask=mask.int(),
@@ -153,4 +167,4 @@ def check_stages(tmp_path):
             )
             actual = run(ce, source)
             for name in ["pred_logits", "pred_boxes", "pred_masks", "presence_logits"]:
-                compare(actual[name], getattr(expected, name), f"{name}-{count}")
+                compare(actual[name], getattr(expected, name), f"{name}-{count}-{feature_scale}")
