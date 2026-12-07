@@ -102,6 +102,7 @@ def _main() -> int:
     source = Path(args.transformers_src).resolve()
     # Only this child imports the pinned transformers; the parent keeps the installed one.
     sys.path.insert(0, str(source))
+    import numpy as np
     import torch
     import transformers
 
@@ -145,10 +146,23 @@ def _main() -> int:
         raise RuntimeError(
             f"end of text {eos} is not the generation config's {model.generation_config.eos_token_id}"
         )
-    with torch.inference_mode():
-        output = model.generate(
-            **inputs, do_sample=False, output_logits=True, return_dict_in_generate=True
-        )
+    # The decoder input rows of the prompt (speech rows included), for the quantized-decoder check.
+    prompt_rows = []
+
+    def record(module, args, kwargs):
+        if not prompt_rows:
+            prompt_rows.append(kwargs["inputs_embeds"][0].float().cpu())
+
+    hook = model.language_model.register_forward_pre_hook(record, with_kwargs=True)
+    try:
+        with torch.inference_mode():
+            output = model.generate(
+                **inputs, do_sample=False, output_logits=True, return_dict_in_generate=True
+            )
+    finally:
+        hook.remove()
+    rows_file = Path(args.output).with_suffix(".rows.npy")
+    np.save(rows_file, prompt_rows[0].numpy())
     prompt = inputs["input_ids"][0].tolist()
     generated = output.sequences[0, len(prompt) :].tolist()
     # The best logits of every step, so the test can tell a near-tie from a real difference.
@@ -167,6 +181,7 @@ def _main() -> int:
         "eos_id": eos,
         "text": processor.tokenizer.decode(generated, skip_special_tokens=True),
         "speech_samples": int(inputs["padding_mask"].sum()),
+        "prompt_rows_file": str(rows_file),
         "versions": {
             "torch": torch.__version__,
             "transformers": transformers.__version__,
