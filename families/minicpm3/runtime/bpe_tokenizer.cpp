@@ -626,7 +626,8 @@ class BpeTokenizer final : public ITokenizer {
 
         if (text.empty()) {
             if (mAddSpecialTokens)
-                for (const auto id : mPostEosIds) result.push_back(id);
+                for (const auto id : mPostEosIds)
+                    result.push_back(id);
             return result;
         }
         auto segments = split_added_tokens(text);
@@ -925,9 +926,8 @@ class BpeTokenizer final : public ITokenizer {
             auto token = mVocab[id];
             for (const auto& rep : mSeqDecoderReplaces)
                 token = string_replace_all(token, rep.pattern, rep.content);
-            const int byte = mSeqDecoderByteFallback && token.size() == 6
-                                 ? try_parse_byte_token(token, 0)
-                                 : -1;
+            const int byte =
+                mSeqDecoderByteFallback && token.size() == 6 ? try_parse_byte_token(token, 0) : -1;
             if (byte >= 0) {
                 bytes.push_back(static_cast<char>(byte));
             } else {
@@ -1577,4 +1577,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::minicpm3

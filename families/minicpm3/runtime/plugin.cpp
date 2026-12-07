@@ -34,6 +34,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.eos_token_ids = json.at("eos_token_ids").get<std::vector<std::int32_t>>();
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
-    return new minicpm3::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+    return new minicpm3::Pipeline(
+        context.backend.create_module(plan.data(), plan.size(), {}),
         minicpm3::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }

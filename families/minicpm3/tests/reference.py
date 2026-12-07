@@ -3,12 +3,13 @@
 
 """Load the checkpoint's revision-pinned published Python reference."""
 
-import hashlib
 from pathlib import Path
 import shutil
 
+from tensorrt_model_connect.provenance import verify_checkpoint_file
+
 # Contents of openbmb/MiniCPM3-4B at d6b14ddaefdb11c624dd75c3c779549bc90b08cb.
-_REFERENCE_SHA256 = {
+_REFERENCE_FILE_DIGESTS = {
     "added_tokens.json": "4760fcbf90bc193f33827ffe02f2e7ba1af1ec43644cc02ac22fdd611f6cca15",
     "config.json": "cf1d08cb7c1815c676e685bd6ce94eb8b85a57d53871e6e159ee8c650717d98a",
     "configuration_minicpm.py": "60c9d2cba0d4aebcd64e573cb072e80caf6b067f9bdfcb06079990c0d61a3bba",
@@ -25,13 +26,10 @@ _REFERENCE_SHA256 = {
 def stage_reference_checkpoint(model_dir: Path, destination: Path) -> Path:
     """Create a private copy containing only the verified reference inputs."""
     destination.mkdir(mode=0o700)
-    for name, expected in _REFERENCE_SHA256.items():
+    for name, expected in _REFERENCE_FILE_DIGESTS.items():
         target = destination / name
         shutil.copyfile(model_dir / name, target)
-        with target.open("rb") as staged:
-            actual = hashlib.file_digest(staged, "sha256").hexdigest()
-        if actual != expected:
-            raise ValueError(f"MiniCPM3 reference checkpoint digest mismatch for {name}")
+        verify_checkpoint_file(target, expected)
     return destination
 
 
