@@ -1,0 +1,13 @@
+Salesforce CTRL and the Transformers CTRL reference
+
+The family implements the Salesforce CTRL architecture and the tokenizer
+semantics documented by Hugging Face Transformers.
+
+Checkpoint: https://huggingface.co/Salesforce/ctrl
+Salesforce CTRL: https://github.com/salesforce/ctrl
+Copyright (c) 2019, Salesforce.com, Inc.
+Licensed under the BSD 3-Clause License.
+
+Reference implementation: https://github.com/huggingface/transformers/tree/v5.2.0/src/transformers/models/ctrl
+Copyright 2019 Salesforce and The HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0.
