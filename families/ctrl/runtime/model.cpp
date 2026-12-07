@@ -68,7 +68,8 @@ void CtrlModel::step(ITrtModule& module, const std::int32_t* tokens, std::int32_
     const auto found = outputs.find("logits");
     const auto vocab = static_cast<std::size_t>(config_.vocab_size);
     if (found == outputs.end() || found->second.dtype != DType::kFloat32 ||
-        found->second.numel() != vocab) {
+        found->second.data == nullptr || found->second.shape.size() != 2 ||
+        found->second.shape[0] != 1 || found->second.shape[1] != config_.vocab_size) {
         throw std::runtime_error("CTRL engine did not return one FP32 logits row");
     }
     logits.resize(vocab);
@@ -85,6 +86,9 @@ TextResult CtrlModel::run(const internal::TextContinuationRequest& request,
     std::unique_lock<std::mutex> lock(generation_, std::try_to_lock);
     if (!lock.owns_lock())
         throw std::invalid_argument("CTRL model already has an active generation");
+    // Both profiles share a stream. Either backend can detect a synchronization failure.
+    if (!prefill_->ok() || !decode_->ok())
+        throw std::runtime_error("CTRL shared execution is unusable; recreate the model");
     const auto setup_start = Clock::now();
     const auto input =
         prompt_ids(request.prefix, static_cast<std::size_t>(capacity - max_new_tokens + 1));

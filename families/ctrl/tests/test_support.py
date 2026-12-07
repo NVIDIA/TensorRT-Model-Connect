@@ -26,3 +26,23 @@ def test_other_ctrl_heads_are_not_claimed():
             model_index={},
         )
         assert describe(metadata) is None
+
+
+def test_causal_head_name_does_not_claim_incompatible_model_types():
+    for config in (
+        {"model_type": "gpt2", "architectures": ["CTRLLMHeadModel"]},
+        {"architectures": ["CTRLLMHeadModel"]},
+        {"model_type": "CTRL", "architectures": ["CTRLLMHeadModel"]},
+        {"model_type": "ctrl", "architectures": "CTRLLMHeadModel"},
+        {"model_type": "ctrl", "architectures": ["CTRLLMHeadModel", None]},
+    ):
+        metadata = ModelMetadata(config=config, model_index={})
+        assert describe(metadata) is None, config
+
+
+def test_causal_head_with_ctrl_model_type_is_supported():
+    metadata = ModelMetadata(
+        config={"model_type": "ctrl", "architectures": ["CTRLLMHeadModel"]},
+        model_index={},
+    )
+    assert describe(metadata) is not None

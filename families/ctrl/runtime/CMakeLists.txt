@@ -39,6 +39,15 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME test_ctrl_text_runtime COMMAND test_ctrl_text_runtime)
   set_tests_properties(test_ctrl_text_runtime PROPERTIES LABELS "cpu")
 
+  add_executable(test_ctrl_execution ${PROJECT_SOURCE_DIR}/families/ctrl/tests/cpp/test_ctrl_execution.cpp)
+  target_include_directories(test_ctrl_execution PRIVATE ${PROJECT_SOURCE_DIR})
+  target_include_directories(test_ctrl_execution SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_ctrl_execution PRIVATE trtmc_model_ctrl trtmc_core)
+  target_compile_options(test_ctrl_execution PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_ctrl_execution PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME test_ctrl_execution COMMAND test_ctrl_execution)
+  set_tests_properties(test_ctrl_execution PROPERTIES LABELS "gpu")
+
   # Direct public C and C++ SDK callers, run by the family E2E.
   foreach(_language IN ITEMS c cpp)
     add_executable(test_ctrl_sdk_${_language}

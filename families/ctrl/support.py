@@ -17,6 +17,8 @@ _describe = family_support(
 def describe(metadata: ModelMetadata):
     # The released causal checkpoint predates the architectures field. When a
     # checkpoint names a head explicitly, it must match this Task.
-    if "architectures" in metadata.config and metadata.architectures != ("CTRLLMHeadModel",):
+    if metadata.model_type != "ctrl" or metadata.config.get(
+        "architectures", ["CTRLLMHeadModel"]
+    ) != ["CTRLLMHeadModel"]:
         return None
     return _describe(metadata)

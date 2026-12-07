@@ -187,7 +187,7 @@ def _sdk(build_dir: Path, runtime_root: Path, bundle: Path, mode: str, source: s
         assert completed.returncode == 0, completed.stderr[-4000:]
         output = json.loads(completed.stdout)
         record_evidence(f"sdk_{language}_{mode}", output)
-        outputs.append(output)
+        outputs.append((f"{language}_{mode}", output))
     return outputs
 
 
@@ -233,7 +233,7 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
 
     if case["input"] == "text":
         native_inputs = ["--prompt", prompt]
-        record_evidence("inputs", {"prompt": prompt, "source_file": prompt_file, **controls})
+        display_prompt, source_file = prompt, prompt_file
     else:
         count = manifest["max_sequence_length"] - case["max_new_tokens"] + 1
         assert len(prompt_ids) >= count
@@ -241,24 +241,29 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
         token_json = tmp_path / "prompt-token-ids.json"
         token_json.write_text(json.dumps(prompt_ids), encoding="utf-8")
         native_inputs = ["--token-ids", token_json.read_text(encoding="utf-8")]
-        record_evidence(
-            "inputs",
-            {
-                "prompt": tokenizer.decode(prompt_ids),
-                "prompt_token_ids": prompt_ids,
-                "source_file": token_json,
-                **controls,
-            },
-        )
+        display_prompt, source_file = tokenizer.decode(prompt_ids), token_json
+
+    token_file = tmp_path / "prefix.i32"
+    token_file.write_bytes(struct.pack(f"<{len(prompt_ids)}i", *prompt_ids))
+    record_evidence(
+        "inputs",
+        {
+            "prompt": display_prompt,
+            "prompt_token_ids": prompt_ids,
+            "source_file": source_file,
+            "sdk_token_file": token_file,
+            **controls,
+        },
+    )
 
     with evidence_stage("build"):
         bundle = _bundle(_bundles, manifest, model_dir)
     with evidence_stage("native"):
         native = _run_native(binary, runtime_root, bundle, native_inputs, controls)
         record_evidence("native", native)
-        token_file = tmp_path / "prefix.i32"
-        token_file.write_bytes(struct.pack(f"<{len(prompt_ids)}i", *prompt_ids))
         outputs = _sdk(build_dir, runtime_root, bundle, "tokens", str(token_file), controls)
+        if case["input"] == "text":
+            outputs += _sdk(build_dir, runtime_root, bundle, "text", prompt, controls)
 
     with evidence_stage("reference"):
         if model_dir not in _reference_models:
@@ -287,6 +292,18 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
     reference_file.write_text(
         json.dumps({"token_ids": reference_ids, "text": reference_text}), encoding="utf-8"
     )
+    checks = [
+        ("token_ids", "Greedy token IDs match Transformers", native_ids == reference_ids),
+        ("decoded_text", "Decoded text matches Transformers", native_text == reference_text),
+    ]
+    checks.extend(
+        (
+            f"sdk_{name}",
+            f"{name} SDK token IDs and text match Transformers",
+            out["token_ids"] == reference_ids and out["text"] == reference_text,
+        )
+        for name, out in outputs
+    )
     record_evidence(
         "reference_comparison",
         {
@@ -305,18 +322,7 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
                     "expected": 1,
                     "passed": passed,
                 }
-                for name, label, passed in (
-                    (
-                        "token_ids",
-                        "Greedy token IDs match Transformers",
-                        native_ids == reference_ids,
-                    ),
-                    (
-                        "decoded_text",
-                        "Decoded text matches Transformers",
-                        native_text == reference_text,
-                    ),
-                )
+                for name, label, passed in checks
             ],
         },
     )
@@ -324,4 +330,7 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
         assert len(native_ids) == case["max_new_tokens"]
         assert native_ids == reference_ids
         assert native_text == reference_text
-        assert all(out["token_ids"] == native_ids and out["text"] == native_text for out in outputs)
+        assert all(
+            out["token_ids"] == reference_ids and out["text"] == reference_text
+            for _, out in outputs
+        )
