@@ -34,12 +34,11 @@ sizes, partial RoPE with separate full/sliding frequencies, sliding-layer sinks,
 value scaling, the first dense MLP and the remaining routed expert layers.
 The profile remains inside the checkpoint's 128-token sliding window.
 
-FP8 constants stay compact in each plan. Their original small scale tables and a
-validated unit dequantization scale are separate bundle sections and execution
-inputs, preventing constant folding from expanding all parameters into FP32 in
-the plan. The graph applies each activation and weight block scale after its
-128-feature dot product, then accumulates blocks in order. Dequantization, expert
-selection, activation quantization and matrix multiplication are TensorRT graph operations.
+FP8 constants stay compact in each plan. A build-time unit scale dequantizes
+groups of four 128-feature blocks before expert selection. The original scale
+tables are separate bundle sections and execution inputs. The graph applies
+each activation and weight block scale after its dot product, then accumulates
+the blocks in order. TensorRT performs these operations in the decoder graph.
 The fixed builder workspace limit is 4 GiB. Building and executing the full model
 require substantial host memory, GPU memory and local storage; plan loading for
 each generated token also reads the full parameter set.
