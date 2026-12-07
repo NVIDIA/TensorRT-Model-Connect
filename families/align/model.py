@@ -112,9 +112,16 @@ def build(request, writer):
     ):
         raise ValueError("Unsupported ALIGN WordPiece settings")
 
-    vocab = (directory / "vocab.txt").read_bytes()
-    entries = vocab.decode("utf-8").splitlines()
-    if len(entries) != config["text_config"]["vocab_size"] or len(set(entries)) != len(entries):
+    for setting in ("padding_side", "truncation_side"):
+        if tokenizer.get(setting, "right") != "right":
+            raise ValueError(f"ALIGN requires right {setting}")
+
+    entries = (directory / "vocab.txt").read_text(encoding="utf-8").removesuffix("\n").split("\n")
+    if (
+        len(entries) != config["text_config"]["vocab_size"]
+        or len(set(entries)) != len(entries)
+        or "" in entries
+    ):
         raise ValueError("ALIGN vocabulary does not match the text encoder")
 
     archive = torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True)
@@ -127,7 +134,7 @@ def build(request, writer):
     writer.set_header(family="align", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", _engine(weights, config, "vision", request.verbose))
     writer.add_bytes("text.plan", _engine(weights, config, "text", request.verbose))
-    writer.add_bytes("vocab.txt", vocab)
+    writer.add_bytes("vocab.txt", ("\n".join(entries) + "\n").encode("utf-8"))
     writer.add_json(
         "runtime.json", {"projection_dim": config["projection_dim"], "temperature": temperature}
     )
