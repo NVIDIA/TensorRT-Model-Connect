@@ -277,6 +277,17 @@ void masks_and_geometry(const trtmc::Model& model, const trtmc::ImageInput& imag
           "semantic class IDs, vocabulary and ignore/background labels are explicit");
     check(s.score_count == 12 && s.score_kind == TRTMC_SCORE_LOGIT && s.class_scores[0] == -2,
           "class logits are not silently normalized");
+    const std::int32_t labels[]{0, 5, 5, 0, 5, 0};
+    auto exemplar = model.task<trtmc::ImageMaskExemplarToSemanticSegmentation>();
+    auto transferred = exemplar.run({image, image, {{labels}, 2, 3}});
+    check(transferred.view().height == 2 && transferred.view().width == 3 &&
+              transferred.view().labels[0] == 5,
+          "semantic exemplar task receives the aligned label map");
+    rejects([&] { (void)exemplar.run({image, image, {{labels}, 3, 2}}); }, TRTMC_INVALID_ARGUMENT,
+            "transposed semantic exemplar mask is rejected");
+    const std::int32_t negative[]{0, -1, 5, 0, 5, 0};
+    rejects([&] { (void)exemplar.run({image, image, {{negative}, 2, 3}}); }, TRTMC_INVALID_ARGUMENT,
+            "negative exemplar label IDs are rejected");
     const trtmc::PointPrompt points[] = {{{1.5F, 0.5F}, false}, {{2.5F, 1.5F}, true}};
     auto p = model.task<trtmc::ImagePointsToMasks>().run({image, {points}});
     const auto pv = p.view();
@@ -537,8 +548,9 @@ int main(int argc, char** argv) {
             },
             TRTMC_INTERNAL_ERROR,
             "nonempty point masks cannot omit their required learned quality");
-        check(model.tasks().size() == 14 && model.supports<trtmc::ImagesToKeypointMatches>(),
-              "all fourteen perception contracts are explicitly advertised by fixture");
+        check(model.tasks().size() == 15 && model.supports<trtmc::ImagesToKeypointMatches>() &&
+                  model.supports<trtmc::ImageMaskExemplarToSemanticSegmentation>(),
+              "all fifteen perception contracts are explicitly advertised by fixture");
         masks_and_geometry(model, image);
         required_mask_outputs(root, options, image);
         pose(model);

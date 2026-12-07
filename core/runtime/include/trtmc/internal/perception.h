@@ -66,6 +66,11 @@ class IImageTrimapToAlpha {
 struct ImageToSemanticSegmentationRequest {
     ImageView image;
 };
+struct ImageMaskExemplarToSemanticSegmentationRequest {
+    ImageView image, exemplar_image;
+    // Row-major nonnegative IDs aligned to exemplar_image; zero is background.
+    Span<const std::int32_t> exemplar_labels;
+};
 struct ImagePointsToMasksRequest {
     ImageView image;
     Span<const PointPrompt> points;
@@ -270,6 +275,9 @@ struct ObjectPoseResult {
         virtual ~I##Name() = default;                                                              \
         virtual Result run(const Name##Request&, ConfigView) = 0;                                  \
     };
+TRTMC_PERCEPTION_INTERFACE(ImageMaskExemplarToSemanticSegmentation,
+                           "image_mask_exemplar_to_semantic_segmentation",
+                           SemanticSegmentationResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToSemanticSegmentation, "image_to_semantic_segmentation",
                            SemanticSegmentationResult)
 TRTMC_PERCEPTION_INTERFACE(ImagePointsToMasks, "image_points_to_masks", MasksResult)
