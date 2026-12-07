@@ -72,3 +72,27 @@ def test_invalid_frame_paths_are_request_errors_before_image_loading(paths):
     )
     with pytest.raises(RequestError, match="eight frame paths"):
         adapter.invoke({"frame_paths": paths}, None)
+
+
+@pytest.mark.parametrize("stage,error_type", [("load", OSError), ("convert", ValueError)])
+def test_frame_decode_failures_are_request_errors(stage, error_type):
+    class RequestError(Exception):
+        pass
+
+    def convert(_):
+        raise error_type("invalid image")
+
+    def load(_):
+        if stage == "load":
+            raise error_type("invalid image")
+        return SimpleNamespace(convert=convert)
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.host = SimpleNamespace(
+        Error=RequestError,
+        required=lambda request, key: request[key],
+        load_image=load,
+    )
+    with pytest.raises(RequestError, match="unable to decode frame 1") as raised:
+        adapter.invoke({"frame_paths": ["frame"] * 8}, None)
+    assert isinstance(raised.value.__cause__, error_type)

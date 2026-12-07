@@ -38,6 +38,7 @@ class Adapter:
 
     def invoke(self, request, artifact_base):
         import torch
+        from PIL.Image import DecompressionBombError
 
         paths = self.host.required(request, "frame_paths")
         error_message = "timesformer requires eight frame paths as nonempty text paths"
@@ -49,7 +50,12 @@ class Adapter:
             raise self.host.Error(error_message) from error
         if any(not isinstance(path, str) or not path for path in paths):
             raise self.host.Error(error_message)
-        frames = [self.host.load_image(path).convert("RGB") for path in paths]
+        frames = []
+        for index, path in enumerate(paths, start=1):
+            try:
+                frames.append(self.host.load_image(path).convert("RGB"))
+            except (OSError, SyntaxError, ValueError, DecompressionBombError) as error:
+                raise self.host.Error(f"timesformer unable to decode frame {index}") from error
         pixels = self.processor(frames, return_tensors="pt").pixel_values.to(
             self.spec.device, self.spec.dtype
         )
