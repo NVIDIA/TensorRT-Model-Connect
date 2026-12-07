@@ -144,10 +144,10 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
 } // namespace trtmc::sew_d
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.kv_cache_size_bytes != 0 ||
-        context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask) {
-        throw std::invalid_argument("unsupported SEW-D runtime options");
-    }
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("sew_d does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask)
+        throw std::invalid_argument("unsupported SEW-D task");
 
     auto config =
         trtmc::sew_d::parse_config(trtmc::sew_d::read_section(context.reader, "runtime.json"));

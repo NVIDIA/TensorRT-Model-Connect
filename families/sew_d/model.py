@@ -45,11 +45,9 @@ def build(request, writer):
         request.mtp_seq_len,
         request.graph_transform,
     )
-    if (
-        request.dynamic_kv_cache
-        or request.fp32_layers
-        or any(item is not None for item in unsupported)
-    ):
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("sew_d does not support dynamic_kv_cache")
+    if request.fp32_layers or any(item is not None for item in unsupported):
         raise ValueError("SEW-D does not support the requested build options")
 
     max_samples = request.max_sequence_length
