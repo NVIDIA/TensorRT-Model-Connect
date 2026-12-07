@@ -24,7 +24,7 @@ from tensorrt_model_connect import BuildRequest
         ({"max_batch_size": 2}, "requires batch, tensor and context parallel sizes of one"),
         ({"tensor_parallel_size": 2}, "requires batch, tensor and context parallel sizes of one"),
         ({"context_parallel_size": 2}, "requires batch, tensor and context parallel sizes of one"),
-        ({"quantization": "fp8"}, "does not support quantization or per-layer precision"),
+        ({"quantization": "fp8"}, "quantization=fp8 requires precision fp16"),
     ],
 )
 def test_rejects_unsupported_build_modes(tmp_path, options, error):

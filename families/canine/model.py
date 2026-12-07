@@ -10,6 +10,13 @@ from pathlib import Path
 
 import numpy as np
 
+from .quantization import (
+    FORMATS,
+    gemm_input_scales,
+    load_activation_scales,
+    quantize_fp8_weight,
+    reject_quantized_checkpoint,
+)
 from .support import TASKS
 
 _WIDTH = 768
@@ -79,7 +86,7 @@ _WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
 
 
 class _Graph:
-    def __init__(self, trt, network, weights, precision="fp32"):
+    def __init__(self, trt, network, weights, precision="fp32", fp8_scales=None):
         self.trt = trt
         self.network = network
         self.weights = weights
@@ -87,6 +94,8 @@ class _Graph:
         self.mm = trt.MatrixOperation
         self.dtype = _WORK_TYPES[precision]
         self.keep = []
+        self.fp8_scales = fp8_scales or {}
+        self.quantized_inputs = {}
 
     def read(self, key, shape):
         tensor = self.weights.get_slice(key)
@@ -108,6 +117,35 @@ class _Graph:
         if tensor.dtype == dtype:
             return tensor
         return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def constant_fp32(self, data):
+        data = np.ascontiguousarray(data, dtype=np.float32)
+        self.keep.append(data)
+        return self.network.add_constant(data.shape, data).get_output(0)
+
+    def fp8_input(self, x, scale):
+        """Quantize -> Dequantize of a GEMM input; projections of one input share it."""
+        key = (x.name, scale)
+        if key not in self.quantized_inputs:
+            value = self.constant_fp32([scale])
+            quantized = self.network.add_quantize(x, value, self.trt.DataType.FP8).get_output(0)
+            self.quantized_inputs[key] = self.network.add_dequantize(
+                quantized, value, self.trt.float16
+            ).get_output(0)
+        return self.quantized_inputs[key]
+
+    def fp8_weight(self, value):
+        """FP8 weight with one scale per output row, dequantized to fp16."""
+        packed, scale = quantize_fp8_weight(value)
+        self.keep.append(packed)
+        stored = self.network.add_constant(
+            packed.shape, self.trt.Weights(self.trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        dequantize = self.network.add_dequantize(
+            stored, self.constant_fp32(scale), self.trt.float16
+        )
+        dequantize.axis = 0
+        return dequantize.get_output(0)
 
     def elementwise(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -136,7 +174,13 @@ class _Graph:
         return layer.get_output(0)
 
     def linear(self, x, key, out_width):
-        weight = self.constant(self.read(key + ".weight", (out_width, x.shape[-1])))
+        value = self.read(key + ".weight", (out_width, x.shape[-1]))
+        scale = self.fp8_scales.get(key)
+        if scale is None:
+            weight = self.constant(value)
+        else:
+            weight = self.fp8_weight(value)
+            x = self.fp8_input(x, scale)
         bias = self.constant(self.read(key + ".bias", (out_width,))[None, :])
         projected = self.network.add_matrix_multiply(x, self.mm.NONE, weight, self.mm.TRANSPOSE)
         return self.elementwise(projected.get_output(0), bias, self.ew.SUM)
@@ -272,8 +316,13 @@ def _encoder(g, ids, mask, repeats, max_length):
     return tokens, pooled
 
 
-def _build_engine(weights, max_length, verbose, precision="fp32"):
+def _build_engine(weights, max_length, verbose, precision="fp32", fp8_scales=None):
+    """Serialize the plan. ``fp8_scales`` (fp16 only) maps a projection module name to its
+    static FP8 input scale; those projections run as FP8 W8A8 (see ``quantization.py``)."""
     import tensorrt as trt
+
+    if fp8_scales and precision != "fp16":
+        raise ValueError("CANINE FP8 quantization requires precision fp16")
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -282,13 +331,16 @@ def _build_engine(weights, max_length, verbose, precision="fp32"):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     profile = builder.create_optimization_profile()
     inputs = []
     for name in _INPUTS:
         inputs.append(network.add_input(name, trt.int32, (-1,)))
         profile.set_shape(name, (_RATE,), (min(_WINDOW, max_length),), (max_length,))
     config.add_optimization_profile(profile)
-    graph = _Graph(trt, network, weights, precision)
+    graph = _Graph(trt, network, weights, precision, fp8_scales)
     # The fp16 graph returns float32 features, so the runtime contract is unchanged.
     outputs = [graph.cast(output, trt.float32) for output in _encoder(graph, *inputs, max_length)]
     for output, name, shape in zip(
@@ -311,8 +363,15 @@ def build(request, writer):
         raise ValueError("CANINE requires one of its two feature tasks")
     if request.backend != "trt" or request.precision not in _WORK_TYPES:
         raise ValueError("CANINE-C requires the trt backend and fp16 or fp32 precision")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("CANINE-C does not support quantization or per-layer precision")
+    if request.fp32_layers:
+        raise ValueError("CANINE-C does not support per-layer precision")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"canine quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError(f"canine quantization={quantization} requires precision fp16")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -344,6 +403,14 @@ def build(request, writer):
     model_dir = Path(request.model_dir)
     _read_config(model_dir)
     with safe_open(model_dir / "model.safetensors", framework="np") as weights:
-        plan = _build_engine(weights, max_length, request.verbose, request.precision)
+        reject_quantized_checkpoint(
+            json.loads((model_dir / "config.json").read_text(encoding="utf-8")),
+            model_dir,
+            weights.keys(),
+        )
+        fp8_scales = None
+        if quantization is not None:
+            fp8_scales = gemm_input_scales(load_activation_scales())
+        plan = _build_engine(weights, max_length, request.verbose, request.precision, fp8_scales)
     writer.set_header(family="canine", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

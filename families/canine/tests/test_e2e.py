@@ -218,6 +218,12 @@ def test_fp16_reference_e2e(case_name, request, tmp_path):
     _check_case(case_name, request, tmp_path)
 
 
+@pytest.mark.gpu
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
 def _check_case(case_name, request, tmp_path):
     if case_name is None:
         selected = _selectors(request.config.getoption("--e2e-testcase"))
