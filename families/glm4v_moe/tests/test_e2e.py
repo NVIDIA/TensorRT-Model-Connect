@@ -76,7 +76,7 @@ def fixtures():
     return [image, checker, image.copy(), image.copy()]
 
 
-def check_inputs(root, runtime, tmp_path, processor, images):
+def check_inputs(root, native_build, tmp_path, processor, images):
     from PIL import Image
     from types import SimpleNamespace
     from transformers import Glm4vMoeConfig
@@ -123,7 +123,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
         )
     )
     result = subprocess.run(
-        [str(runtime / "glm4v_moe_tokenizer"), str(tokenizer_file), str(inputs)],
+        [str(native_build / "glm4v_moe_tokenizer"), str(tokenizer_file), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -182,7 +182,7 @@ def check_inputs(root, runtime, tmp_path, processor, images):
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
             [
-                str(runtime / "glm4v_moe_preprocess"),
+                str(native_build / "glm4v_moe_preprocess"),
                 str(source),
                 *map(str, image.shape[:2]),
                 str(destination),
@@ -264,6 +264,7 @@ def reference(root, images, case, processor, tmp_path):
                 do_sample=False,
                 use_cache=False,
                 repetition_penalty=1.0,
+                eos_token_id=[151329, 151336, 151338, 151343],
             )
             ids = output[0, inputs.input_ids.shape[1] :].tolist()
             expected.append(
@@ -276,12 +277,7 @@ def reference(root, images, case, processor, tmp_path):
     return expected
 
 
-def test_frontend(tmp_path):
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    check_inputs(root, runtime, tmp_path, processor_for(root), fixtures())
-
-
-def test_small_math():
+def check_small_math():
     from families.glm4v_moe.tests.math_check import check_math
 
     check_math()
@@ -299,9 +295,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_glm4v_moe.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "glm4v_moe_tokenizer", "glm4v_moe_preprocess", "glm4v_moe_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    with evidence_stage("reference_math"):
+        check_small_math()
     processor = processor_for(root)
     images = fixtures()
-    check_inputs(root, runtime, tmp_path, processor, images)
+    check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -369,7 +372,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "glm4v_moe_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "glm4v_moe_e2e"), str(bundle), str(runtime), str(inputs)]
         # Prefix replay reads the full checkpoint-scale plan set for every token.
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
@@ -379,7 +382,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "run",
             str(bundle),
             "--runtime-root",

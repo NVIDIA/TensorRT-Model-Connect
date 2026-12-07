@@ -109,8 +109,12 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
     TextResult result;
     for (int i = 0; i < c.max_new_tokens; ++i) {
         const auto next = predict(ids, features);
-        result.token_ids.push_back(next); ids.push_back(next);
-        if (c.eos_token_id == next || (c.eos_token_id == -1 && (next == 151329 || next == 151336 || next == 151338))) break;
+        result.token_ids.push_back(next);
+        // A generated image placeholder terminates the text continuation.
+        if (next == 151343 || c.eos_token_id == next ||
+            (c.eos_token_id == -1 && (next == 151329 || next == 151336 || next == 151338)))
+            break;
+        ids.push_back(next);
     }
     result.text = tokenizer_.decode(result.token_ids);
     return result;
