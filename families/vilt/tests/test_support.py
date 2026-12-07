@@ -16,6 +16,7 @@ def test_vqa_checkpoint_has_one_owner(architecture):
     assert family == "vilt"
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
+    assert support.default_precision == "fp16"
 
 
 def test_other_vilt_heads_are_not_claimed():

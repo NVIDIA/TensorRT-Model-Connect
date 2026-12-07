@@ -33,3 +33,15 @@ def test_qwen4_moe_support_rejects_other_qwen_models():
         {},
     ):
         assert describe(ModelMetadata(config=cfg, model_index={})) is None
+
+
+def test_qwen4_moe_support_rejects_quantized_checkpoints():
+    meta = ModelMetadata(
+        config={
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        model_index={},
+    )
+    assert describe(meta) is None

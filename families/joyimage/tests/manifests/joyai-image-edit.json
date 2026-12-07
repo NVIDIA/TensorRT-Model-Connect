@@ -1,0 +1,23 @@
+{
+  "name": "joyai-image-edit",
+  "hf_id": "jdopensource/JoyAI-Image-Edit-Diffusers",
+  "hf_revision": "4b41fb25d961f37668750178ccbb380da326201c",
+  "bundle": "joyai-image-edit.bundle",
+  "family": "joyimage",
+  "task": "images_text_to_image_edit",
+  "precision": "bf16",
+  "image_height": 1024,
+  "image_width": 1024,
+  "max_sequence_length": 1152,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "joyai-image-edit-recolor",
+      "premerge": true,
+      "prompt": "Change the color of the red ball on the left to blue. Keep the green ball, shadows and background unchanged.",
+      "num_inference_steps": 40,
+      "cfg_scale": 4.0,
+      "seed": 42
+    }
+  ]
+}

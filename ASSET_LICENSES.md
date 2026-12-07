@@ -62,6 +62,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
+- `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
 - `families/mm_grounding_dino/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
@@ -108,11 +109,15 @@ and saved losslessly as PNG (its pixels equal Pillow's decode of the
 
 Byte-identical copies of that PNG are stored at:
 
+- `families/align/tests/data/test_img.png`
+- `families/aria/tests/data/test_img.png`
 - `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
+- `families/eomt/tests/data/test_img.png`
 - `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
+- `families/shieldgemma2/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
 
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
@@ -128,6 +133,8 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/conditional_detr/tests/data/person.png` — byte-identical copy of
+  `families/vitpose/tests/data/person.png`, used to test clothing detection.
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
@@ -136,12 +143,24 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/glm_ocr/tests/data/orc_test_img_line.png` — the first line of that
   page (columns 0 to 839, rows 0 to 55, decoded and saved again as PNG), the
   single-line GLM-OCR E2E cases
+- `families/got_ocr2/tests/data/invoice.png` — synthetic invoice drawn with Pillow's default Aileron Regular font
+  (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/lighton_ocr/tests/data/invoice.png` — synthetic invoice with
   invented data rendered by the family-owned `generate_fixture.py`
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
 - `families/timm_regnet/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/timm_res2net/tests/data/stop.png` — byte-identical copy of
+- `families/timm_resnest/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/timm_xception/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
@@ -155,6 +174,10 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/qwen4_moe_fp8/tests/data/printed-tensor.png` — synthetic OCR text drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/swin2sr/tests/data/rectangle.png` — synthetic color and edge pattern drawn with Pillow
+- `families/swin2sr/tests/data/square.png` — synthetic landscape pattern drawn with Pillow
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the FP8
   E2E case (its top-1 class has a clear margin; the shared vehicle photograph
@@ -256,8 +279,8 @@ fixture and is distributed under the Apache License 2.0:
 
 ## Nemotron VoiceChat report audio
 
-`families/nemotron_voicechat/tests/assets/sample_general_input.flac` is a
-lossless FLAC conversion of the public
+`families/nemotron_voicechat/tests/assets/sample_general_input.flac` and
+`families/moonshine/tests/data/speech.flac` are lossless FLAC conversions of the public
 [`sample_general.wav`](https://github.com/NVIDIA%2DNeMo/Speech/blob/097dfe9e2f55baf653b83035868bdc89849f1b47/examples/speechlm2/sample_audio/sample_general.wav)
 fixture at Speech revision `097dfe9e2f55baf653b83035868bdc89849f1b47`,
 distributed under the Apache License 2.0.
@@ -500,3 +523,8 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 - `families/esmfold2/tests/data/ubiquitin.txt`
 
 <!-- Collaborative review anchor: batch 2. -->
+
+## Wav2Vec2 Conformer E2E speech
+
+`families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
+the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).

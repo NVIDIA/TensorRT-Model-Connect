@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "min_psnr_db": 20.0,
+    "min_no_edit_margin_db": 2.0
+  }
+}

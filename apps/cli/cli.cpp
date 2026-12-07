@@ -99,11 +99,13 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"embed",
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
+        {"retrieve-embeddings", {CommandKind::kRetrieveEmbeddings, {"--query", "--image"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"layout", {CommandKind::kLayout, {"--image"}}},
+        {"extract-audio-features", {CommandKind::kExtractAudioFeatures, {"--input"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -372,11 +374,15 @@ std::vector<std::uint32_t> parse_seeds(const std::string& text) {
     return seeds;
 }
 
-io::LoadedImage read_image(const std::string& path) {
-    io::LoadedImage image = io::read_image(path);
+io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+    io::LoadedImage image = io::read_image(path, expected_height, expected_width);
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
+}
+
+io::LoadedImage read_image(const std::string& path) {
+    return read_image(path, 0, 0);
 }
 
 constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
@@ -732,8 +738,9 @@ int dispatch_run(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     const io::LoadedImage image = read_image(require_option(command, "--image"));
-    config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
     auto& interface = require_interface<IVisionLanguageGeneration>(task);
+    config.max_new_tokens =
+        int_option(command, "--max-new-tokens", interface.default_vision_max_new_tokens(), 1);
     write_json(output, text_json(interface.generate(prompt, image.pixels.data(), image.height,
                                                     image.width, config)));
     return EXIT_SUCCESS;
@@ -881,6 +888,29 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, embedding_json(result));
         return EXIT_SUCCESS;
     }
+    case CommandKind::kRetrieveEmbeddings: {
+        if (has_option(command, "--query") == has_option(command, "--image"))
+            throw std::invalid_argument(
+                "retrieve-embeddings requires exactly one of --query or --image");
+        auto& retrieval = require_interface<IMultiVectorRetrieval>(task);
+        MultiVectorEmbeddingResult result;
+        if (has_option(command, "--query")) {
+            result = retrieval.embed_query(require_option(command, "--query"));
+        } else {
+            const auto [height, width] = retrieval.document_image_shape();
+            const auto image = read_image(require_option(command, "--image"), height, width);
+            result = retrieval.embed_document({image.pixels.data(), image.pixels.size()},
+                                              image.height, image.width);
+        }
+        require_finite(result.data, "retrieval embeddings");
+        if (result.num_vectors <= 0 || result.dim <= 0 ||
+            static_cast<std::uint64_t>(result.num_vectors) * result.dim != result.data.size())
+            throw std::runtime_error("retrieval returned invalid embedding geometry");
+        write_json(
+            output,
+            {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kRerank: {
         const float score = require_interface<IReranking>(task).rerank(
             require_option(command, "--query"), require_option(command, "--document"));
@@ -974,6 +1004,21 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"logits", result.logits},
                             {"top_class", result.top_class},
                             {"top_score", result.top_score}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kExtractAudioFeatures: {
+        auto& extractor = require_interface<IAudioFeatureExtractor>(task);
+        const auto audio = io::read_wav_interleaved(require_option(command, "--input"),
+                                                    std::numeric_limits<std::uint64_t>::max(),
+                                                    extractor.max_input_samples());
+        const auto result = extractor.extract(
+            {{audio.samples.data(), audio.samples.size()}, audio.sample_rate, audio.channels});
+        require_finite(result.features, "audio features");
+        write_json(output, {{"features", result.features},
+                            {"frames", result.frames},
+                            {"dim", result.dim},
+                            {"sample_rate", result.sample_rate},
+                            {"hop_length", result.hop_length}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDetect: {
@@ -1388,8 +1433,11 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
-        const TranscriptionConfig config = transcription_config(command, audio.sample_rate);
-        const auto result = require_interface<ITranscription>(task).transcribe(
+        auto& transcription = require_interface<ITranscription>(task);
+        TranscriptionConfig config = transcription_config(command, audio.sample_rate);
+        if (!has_option(command, "--max-output-tokens"))
+            config.max_output_tokens = transcription.default_max_output_tokens();
+        const auto result = transcription.transcribe(
             audio.samples.data(), checked_count(audio.samples.size(), "audio"), config);
         write_json(output, text_json(result));
         return EXIT_SUCCESS;
@@ -1787,7 +1835,7 @@ void print_usage(std::ostream& output) {
               "Execution commands:\n"
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
-              "  classify-video,\n"
+              "  classify-video, extract-audio-features, retrieve-embeddings,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
@@ -1817,6 +1865,8 @@ void print_usage(std::ostream& output) {
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
+              "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
+              "stride.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"

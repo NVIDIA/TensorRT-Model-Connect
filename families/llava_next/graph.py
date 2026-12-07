@@ -64,10 +64,18 @@ def matmul(net, x, y, *, transpose=False):
 
 
 def project(net, x, weight, bias=None, *, output=trt.float16):
-    value = matmul(net, x, constant(net, weight), transpose=True)
+    """``x @ weight.T`` as an FP16 GEMM (FP32 accumulation); the bias is added in FP32."""
+    value = net.add_matrix_multiply(
+        f16(net, x), trt.MatrixOperation.NONE, constant(net, weight), trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
     if bias is not None:
-        value = add(net, value, f32(net, constant(net, bias, shape=(1, bias.size))))
+        value = add(net, f32(net, value), f32(net, constant(net, bias, shape=(1, bias.size))))
     return cast(net, value, output)
+
+
+def project_fp32(net, x, weight):
+    """``x @ weight.T`` with FP32 operands and result, for logits beyond the FP16 range."""
+    return matmul(net, x, constant(net, weight), transpose=True)
 
 
 def rms_norm(net, x, weight, epsilon):
@@ -81,11 +89,13 @@ def rms_norm(net, x, weight, epsilon):
     return mul(net, normalized, constant(net, weight, shape=(1, weight.size)))
 
 
-def swiglu(net, x, gate_weight, up_weight, down_weight):
-    gate = project(net, x, gate_weight, output=trt.float32)
-    up = project(net, x, up_weight, output=trt.float32)
+def swiglu(net, x, gate_weight, up_weight, down_weight, *, projector=None):
+    """SwiGLU MLP; ``projector(net, x, weight, output)`` replaces ``project`` when given."""
+    projector = projector or (lambda net, x, weight, output: project(net, x, weight, output=output))
+    gate = projector(net, x, gate_weight, trt.float32)
+    up = projector(net, x, up_weight, trt.float32)
     silu = mul(net, gate, activate(net, gate, trt.ActivationType.SIGMOID))
-    return project(net, mul(net, silu, up), down_weight)
+    return projector(net, mul(net, silu, up), down_weight, trt.float16)
 
 
 def layer_norm(net, x, gamma, beta, epsilon):

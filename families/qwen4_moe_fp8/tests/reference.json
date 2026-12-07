@@ -1,0 +1,26 @@
+{
+  "hf_revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+  "transformers": "5.26.0",
+  "cases": {
+    "qwen4-35b-a3b-fp8-text": {
+      "prompt": "What is the capital of France? Answer with only the city name.",
+      "max_new_tokens": 8,
+      "image_pixels_crc32": null,
+      "reference_text": "Paris",
+      "reference_ids": [
+        57590,
+        248046
+      ]
+    },
+    "qwen4-35b-a3b-fp8-ocr": {
+      "prompt": "Read the word in this image. Return only the word.",
+      "max_new_tokens": 8,
+      "image_pixels_crc32": "a60ef765",
+      "reference_text": " tensor",
+      "reference_ids": [
+        15167,
+        248046
+      ]
+    }
+  }
+}

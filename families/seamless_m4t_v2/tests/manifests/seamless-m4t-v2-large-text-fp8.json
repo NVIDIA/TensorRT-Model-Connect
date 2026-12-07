@@ -5,7 +5,7 @@
   "family": "seamless_m4t_v2",
   "bundle": "seamless-m4t-v2-large-text-fp8.bundle",
   "task": "text_translation",
-  "precision": "fp32",
+  "precision": "fp16",
   "quantization": "fp8",
   "max_sequence_length": 128,
   "tensor_parallel_size": 1,
@@ -15,6 +15,7 @@
       "premerge": true,
       "max_new_tokens": 64,
       "min_equal_prefix_tokens": 6,
+      "max_guided_kl": 0.05,
       "inputs": [
         {
           "text": "My name is Sarah and I love learning new languages.",

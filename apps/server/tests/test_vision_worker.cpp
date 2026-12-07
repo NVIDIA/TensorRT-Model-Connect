@@ -20,7 +20,7 @@ void require(bool condition, const char* message) {
     if (!condition)
         throw std::runtime_error(message);
 }
-class Vision final : public trtmc::IVisionLanguageGeneration, public trtmc::ITextGeneration {
+class Vision : public trtmc::IVisionLanguageGeneration, public trtmc::ITextGeneration {
   public:
     int calls{0};
     int rejected{0};
@@ -50,6 +50,13 @@ class Vision final : public trtmc::IVisionLanguageGeneration, public trtmc::ITex
         return result;
     }
 };
+class FixedVision final : public Vision, public trtmc::IVisionLanguageInputShape {
+  public:
+    std::pair<std::int32_t, std::int32_t> vision_input_shape() const noexcept override {
+        return {4, 8};
+    }
+};
+
 void verify(const std::string& path) {
     Vision task;
     const Json valid{{"id", "vqa"},
@@ -103,6 +110,32 @@ void verify(const std::string& path) {
                 result.at("timing_scope") == "public_task_call_wall",
             "complete result and timing survive");
 }
+void verify_fixed_geometry(const std::string& path, const std::string& wrong_size) {
+    FixedVision task;
+    Json request{{"id", "wrong-size"},
+                 {"op", "generate_vision"},
+                 {"prompt", "Color?"},
+                 {"image_path", wrong_size},
+                 {"config", {{"top_k", 1}, {"seed", 42}}}};
+    std::stringstream input;
+    input << request.dump() << '\n';
+    request["id"] = "valid-size";
+    request["image_path"] = path;
+    input << request.dump() << '\n';
+    std::ostringstream output;
+    require(trtmc::server::run_task_worker(task, input, output) == 0,
+            "a wrong-size image leaves the worker usable");
+    std::vector<Json> replies;
+    std::istringstream stream(output.str());
+    for (std::string line; std::getline(stream, line);)
+        replies.push_back(Json::parse(line));
+    require(replies.size() == 3 && task.calls == 1 &&
+                replies[1].at("error").at("type") == "invalid_request_error" &&
+                replies[1].at("error").at("message") ==
+                    "image dimensions do not match the model profile" &&
+                replies[2].at("ok") == true,
+            "fixed dimensions are checked before dispatch and valid images still succeed");
+}
 // Any other exception, std::invalid_argument included, can come from a broken
 // runtime, so it still retires the worker before the next request runs.
 void verify_internal_failure(const std::string& path) {
@@ -132,15 +165,21 @@ void verify_internal_failure(const std::string& path) {
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
                       ("trtmc-vision-" + std::to_string(std::random_device{}()) + ".png");
+    auto wrong_size = path;
+    wrong_size.replace_extension(".small.png");
     try {
+        trtmc::cli::io::save_png(wrong_size.string(), std::vector<float>(3, 0.0F), 1, 1);
         std::vector<float> pixels(8 * 4 * 3, 0.0F);
         for (std::size_t i = 0; i < pixels.size(); i += 3)
             pixels[i] = 1.0F;
         trtmc::cli::io::save_png(path.string(), pixels, 8, 4);
         verify(path.string());
+        verify_fixed_geometry(path.string(), wrong_size.string());
         verify_internal_failure(path.string());
+        std::filesystem::remove(wrong_size);
         std::filesystem::remove(path);
     } catch (const std::exception& error) {
+        std::filesystem::remove(wrong_size);
         std::filesystem::remove(path);
         std::cerr << error.what() << '\n';
         return 1;

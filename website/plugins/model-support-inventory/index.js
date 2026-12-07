@@ -8,6 +8,8 @@ const path = require('path');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
+  multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
   document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
@@ -170,6 +172,7 @@ const TASKS = {
   image_text_to_instance_masks: ['Image and text to instance masks', 'Computer Vision', 'mask-generation', 'segment-prompted'],
   image_box_exemplars_to_instance_masks: ['Image and box exemplars to instance masks', 'Computer Vision', 'mask-generation', null],
   stereo_images_to_disparity: ['Stereo images to disparity', 'Computer Vision', 'depth-estimation', 'disparity'],
+  images_to_keypoint_matches: ['Image pair keypoint matching', 'Computer Vision', null, null],
   image_to_metric_geometry: ['Metric image geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   image_to_boxes: ['Image object detection', 'Computer Vision', 'object-detection', 'detect'],
   molecular_document_to_structure: ['Molecular document to structure', 'Molecular Modeling', null, 'predict-structure'],

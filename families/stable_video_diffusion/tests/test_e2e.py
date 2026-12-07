@@ -6,9 +6,11 @@
 The native runtime draws its noise from the same torch CPU generator stream the
 official pipeline uses with ``generator=torch.Generator("cpu").manual_seed(seed)``,
 so one seed is one starting point on both sides. The oracle is the official
-``StableVideoDiffusionPipeline`` in FP32 (TF32 off). An FP16 bundle is also
-held against the official FP16 pipeline's own distance to that FP32 run: the
-Euler sampler amplifies rounding, so FP16 parity is a bounded drift, not equality.
+``StableVideoDiffusionPipeline`` in FP32 (TF32 off). Because the 25-step Euler
+sampler amplifies rounding differences between TensorRT tactics, FP16 cases gate
+directly on frame fidelity against the official FP32 run (PSNR, plus windowed
+SSIM at full size) while recording the official FP16 shortfall (enforced only
+where a case threshold declares ``max_mean_psnr_shortfall_vs_official_fp16_db``).
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 CONFIG_OVERRIDES = ("min_guidance_scale", "max_guidance_scale", "fps", "motion_bucket_id",
                     "noise_aug_strength")
 DEFAULT_FPS = 7
+SSIM_WINDOW = 8
 SDK_LANGUAGES = {"c": "C", "cpp": "C++"}
 
 
@@ -325,6 +328,166 @@ def _frame_psnrs(native: np.ndarray, reference: np.ndarray) -> list[float]:
     return [_psnr(left, right) for left, right in zip(native, reference)]
 
 
+def _windowed_ssim(left: np.ndarray, right: np.ndarray, window: int = SSIM_WINDOW) -> float:
+    """Mean per-channel RGB SSIM over non-overlapping ``window`` x ``window`` tiles."""
+    assert left.shape == right.shape, f"image shapes differ: {left.shape} vs {right.shape}"
+    assert left.ndim == 3 and left.shape[2] == 3, f"expected [H, W, 3] RGB images, got {left.shape}"
+    assert not isinstance(window, bool) and isinstance(window, int) and window >= 1, (
+        f"invalid SSIM window: {window!r}")
+    assert left.shape[0] >= window and left.shape[1] >= window, (
+        f"image {left.shape[:2]} is smaller than {window}x{window} SSIM window")
+    assert left.shape[0] % window == 0 and left.shape[1] % window == 0, (
+        f"image {left.shape[:2]} must be divisible by {window}x{window} SSIM window")
+    assert np.isfinite(left).all() and np.isfinite(right).all(), "images must be finite"
+
+    def tiles(image: np.ndarray) -> np.ndarray:
+        values = image.astype(np.float64) / 255.0
+        height, width, channels = values.shape
+        return (
+            values.reshape(height // window, window, width // window, window, channels)
+            .transpose(0, 2, 4, 1, 3)
+            .reshape(-1, window * window)
+        )
+
+    left_tiles, right_tiles = tiles(left), tiles(right)
+    mean_left, mean_right = left_tiles.mean(axis=1), right_tiles.mean(axis=1)
+    covariance = (
+        (left_tiles - mean_left[:, None]) * (right_tiles - mean_right[:, None])
+    ).mean(axis=1)
+    luminance_term = (2.0 * mean_left * mean_right + 0.01 ** 2) / (
+        mean_left ** 2 + mean_right ** 2 + 0.01 ** 2
+    )
+    structure_term = (2.0 * covariance + 0.03 ** 2) / (
+        left_tiles.var(axis=1) + right_tiles.var(axis=1) + 0.03 ** 2
+    )
+    return float((luminance_term * structure_term).mean())
+
+
+def _frame_ssims(native: np.ndarray, reference: np.ndarray,
+                 window: int = SSIM_WINDOW) -> list[float]:
+    assert native.shape == reference.shape, (
+        f"clip shapes differ: {native.shape} vs {reference.shape}")
+    assert native.ndim == 4 and native.shape[0] > 0, (
+        f"expected non-empty [T, H, W, 3] clip, got {native.shape}")
+    return [_windowed_ssim(left, right, window) for left, right in zip(native, reference)]
+
+
+def _finite_threshold(value, label: str) -> float:
+    assert (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and np.isfinite(float(value))), f"invalid {label}: {value!r}"
+    return float(value)
+
+
+def _evaluate_fp16_shortfall(
+    native_psnrs: list[float], official_psnrs: list[float], thresholds: dict
+) -> tuple[dict, dict | None, float | None]:
+    """Evaluate mean PSNR shortfall against the official FP16 pipeline.
+
+    Returns ``(observation, enforced_check_or_none, limit_or_none)``. When the case
+    thresholds omit ``max_mean_psnr_shortfall_vs_official_fp16_db``, the shortfall is
+    recorded as informational evidence only (``enforced: False``).
+    """
+    assert native_psnrs and official_psnrs, "PSNR lists must be non-empty"
+    native_mean = float(np.mean(native_psnrs))
+    official_min = float(min(official_psnrs))
+    official_mean = float(np.mean(official_psnrs))
+    shortfall = official_mean - native_mean
+    has_limit = "max_mean_psnr_shortfall_vs_official_fp16_db" in thresholds
+    observation = {
+        "scope": "independent_reference",
+        "enforced": has_limit,
+        "official_fp16_min_frame_psnr_vs_fp32_db": official_min,
+        "official_fp16_mean_frame_psnr_vs_fp32_db": official_mean,
+        "native_mean_frame_psnr_vs_fp32_db": native_mean,
+        "mean_psnr_shortfall_vs_official_fp16_db": shortfall,
+    }
+    if not has_limit:
+        return observation, None, None
+    limit = _finite_threshold(
+        thresholds["max_mean_psnr_shortfall_vs_official_fp16_db"], "FP16 shortfall threshold")
+    observation["max_mean_psnr_shortfall_vs_official_fp16_db"] = limit
+    check = _check_row(
+        "mean_psnr_shortfall_vs_official_fp16",
+        "Mean PSNR shortfall vs the official FP16 pipeline (dB)",
+        "independent_reference",
+        shortfall,
+        "<=",
+        limit,
+    )
+    return observation, check, limit
+
+
+def _evaluate_reference_checks(
+    case_name: str, precision: str, native: np.ndarray, references: dict[str, np.ndarray],
+    thresholds: dict
+) -> tuple[list[dict], dict | None]:
+    """Compare native frames against official FP32 (and optionally official FP16)."""
+    exact = references["fp32"]
+    native_psnrs = _frame_psnrs(native, exact)
+    print(f"{FAMILY} {case_name} native {precision} vs official fp32: "
+          f"min {min(native_psnrs):.2f} mean {np.mean(native_psnrs):.2f} dB")
+    ref_checks = [
+        _check_row("min_frame_psnr_vs_official_fp32",
+                   "Native vs official FP32: min frame PSNR (dB)", "independent_reference",
+                   min(native_psnrs), ">=",
+                   _finite_threshold(thresholds["min_frame_psnr_vs_official_fp32"],
+                                     "min FP32 PSNR threshold")),
+        _check_row("mean_frame_psnr_vs_official_fp32",
+                   "Native vs official FP32: mean frame PSNR (dB)", "independent_reference",
+                   np.mean(native_psnrs), ">=",
+                   _finite_threshold(thresholds["min_mean_psnr_vs_official_fp32"],
+                                     "mean FP32 PSNR threshold")),
+    ]
+    has_min_ssim = "min_frame_ssim_vs_official_fp32" in thresholds
+    has_mean_ssim = "min_mean_ssim_vs_official_fp32" in thresholds
+    if has_min_ssim or has_mean_ssim:
+        # 8x8 per-channel RGB windowed SSIM against official FP32. For svd-xt-fp16
+        # (576 x 1024 x 25), healthy GB300 builds measure min 0.9296-0.9318 / mean
+        # 0.9803-0.9806 (official FP16: 0.9902 / 0.9932), whereas degraded clips fall below
+        # both bounds (4x box blur: min 0.8482 / mean 0.8526, additive noise std=8: min
+        # 0.6433 / mean 0.6476, 1-frame shift: min 0.7072 / mean 0.7412).
+        native_ssims = _frame_ssims(native, exact)
+        min_ssim, mean_ssim = float(min(native_ssims)), float(np.mean(native_ssims))
+        print(f"{FAMILY} {case_name} native {precision} vs official fp32 windowed SSIM: "
+              f"min {min_ssim:.4f} mean {mean_ssim:.4f}")
+        if has_min_ssim:
+            ref_checks.append(_check_row(
+                "min_frame_ssim_vs_official_fp32",
+                "Native vs official FP32: min frame windowed SSIM", "independent_reference",
+                min_ssim, ">=",
+                _finite_threshold(thresholds["min_frame_ssim_vs_official_fp32"],
+                                  "min FP32 SSIM threshold")))
+        if has_mean_ssim:
+            ref_checks.append(_check_row(
+                "mean_frame_ssim_vs_official_fp32",
+                "Native vs official FP32: mean windowed SSIM", "independent_reference",
+                mean_ssim, ">=",
+                _finite_threshold(thresholds["min_mean_ssim_vs_official_fp32"],
+                                  "mean FP32 SSIM threshold")))
+    fp16_observation = None
+    if "fp16" in references:
+        official_psnrs = _frame_psnrs(references["fp16"], exact)
+        print(f"{FAMILY} {case_name} official fp16 vs official fp32: "
+              f"min {min(official_psnrs):.2f} mean {np.mean(official_psnrs):.2f} dB")
+        # TensorRT tactic selection variance over 25 denoising steps moves full-size
+        # svd-xt-fp16 shortfalls across a range (1.04 to 4.85 dB on GB300) that overlaps
+        # FP16-accumulating builds (3.52 to 4.12 dB on GB300), so full-size shortfall is
+        # recorded as informational evidence while tests/test_graphs.py and
+        # tests/test_checkpoint_components.py deterministically guard FP32 accumulation.
+        # svd-xt-fp16-l0 retains its 2.2 dB bound: healthy -0.17 to 1.71 dB over nine B300
+        # runs and -1.04 to 0.32 dB over four GB300 builds; FP16-accumulating 2.72 to 3.23 dB
+        # over four B300 runs.
+        fp16_observation, shortfall_check, limit = _evaluate_fp16_shortfall(
+            native_psnrs, official_psnrs, thresholds)
+        shortfall = fp16_observation["mean_psnr_shortfall_vs_official_fp16_db"]
+        mode = f"bound <= {limit:.2f} dB" if limit is not None else "informational"
+        print(f"{FAMILY} {case_name} mean PSNR shortfall vs official fp16: "
+              f"{shortfall:.2f} dB ({mode})")
+        if shortfall_check is not None:
+            ref_checks.append(shortfall_check)
+    return ref_checks, fp16_observation
+
+
 def _check_row(name: str, label: str, scope: str, actual: float, operator: str,
                expected: float) -> dict:
     """One evidence-report row: the measured value, its limit and the verdict."""
@@ -350,7 +513,8 @@ def _animation(frames: np.ndarray, fps: int, path: Path) -> Path | None:
 
 
 def _record_reference(references: dict[str, np.ndarray], fps: int, tmp_path: Path,
-                      native_video: Path | None, precision: str, checks: list[dict]) -> None:
+                      native_video: Path | None, precision: str, checks: list[dict],
+                      *, fp16_enforced: bool = False) -> None:
     """The official clips next to the native one, and every check of the case with its limit."""
     if not evidence_enabled():
         return
@@ -363,8 +527,13 @@ def _record_reference(references: dict[str, np.ndarray], fps: int, tmp_path: Pat
     views = [{"title": "Sample 0 / reference", "video": videos["fp32"],
               "caption": "Official pipeline, FP32"}]
     if "fp16" in videos:
+        caption = (
+            "The precision reference of the FP16 shortfall check"
+            if fp16_enforced
+            else "Official pipeline, FP16 (informational comparison)"
+        )
         views.append({"title": "Official FP16 pipeline", "video": videos["fp16"],
-                      "caption": "The precision reference of the FP16 shortfall check"})
+                      "caption": caption})
     record_evidence("views", views)
     record_evidence("reference_comparison", {
         "label": f"Native {precision.upper()} frames vs the official FP32 pipeline",
@@ -445,43 +614,14 @@ def test_e2e(case_name: str, tmp_path: Path, request) -> None:
     with evidence_stage("reference"):
         references = {name: _quantize(_official(model_dir, manifest, case, image, name))
                       for name in case["reference_precisions"]}
-    exact = references["fp32"]
-    native_psnrs = _frame_psnrs(native, exact)
-    print(f"{FAMILY} {case_name} native {precision} vs official fp32: "
-          f"min {min(native_psnrs):.2f} mean {np.mean(native_psnrs):.2f} dB")
-    checks += [
-        _check_row("min_frame_psnr_vs_official_fp32",
-                   "Native vs official FP32: min frame PSNR (dB)", "independent_reference",
-                   min(native_psnrs), ">=", thresholds["min_frame_psnr_vs_official_fp32"]),
-        _check_row("mean_frame_psnr_vs_official_fp32",
-                   "Native vs official FP32: mean frame PSNR (dB)", "independent_reference",
-                   np.mean(native_psnrs), ">=", thresholds["min_mean_psnr_vs_official_fp32"]),
-    ]
-    shortfall = None
-    if "fp16" in references:
-        official_psnrs = _frame_psnrs(references["fp16"], exact)
-        print(f"{FAMILY} {case_name} official fp16 vs official fp32: "
-              f"min {min(official_psnrs):.2f} mean {np.mean(official_psnrs):.2f} dB")
-        # Each bound (thresholds/svd-xt-fp16*.json) lies above the shortfall of healthy FP16
-        # builds. FP16 tactic choices move the shortfall between builds of the same source, and
-        # the official FP16 run moves with the GPU: at 576 x 1024 it is about 1.4 dB closer to
-        # FP32 on GB300 than on B300. The bounds do not reliably reject builds whose linear and
-        # convolution layers accumulate in FP16 (values below); tests/test_graphs.py guards that
-        # defect on every GPU.
-        # svd-xt-fp16-l0, 2.2 dB: healthy -0.17 to 1.71 dB over nine B300 runs (-0.17, 0.14,
-        # 0.42, 0.43, 0.71, 0.99, 1.37, 1.65 and 1.71) and -1.04 to 0.32 dB over four GB300
-        # builds; FP16-accumulating 2.72 to 3.23 dB over four B300 runs (2.72, 3.05, 3.16 and
-        # 3.23) and 0.85 to 1.54 dB over four GB300 builds.
-        # svd-xt-fp16, 4.0 dB: healthy -0.47 to 1.88 dB over six B300 builds (-0.47, 0.72, 0.93,
-        # 1.23, 1.30 and 1.88) and 1.04 to 3.57 dB over ten GB300 builds; FP16-accumulating 3.56
-        # and 5.14 dB on B300, 3.52 and 4.12 dB on GB300.
-        shortfall = float(np.mean(official_psnrs)) - float(np.mean(native_psnrs))
-        checks.append(_check_row(
-            "mean_psnr_shortfall_vs_official_fp16",
-            "Mean PSNR shortfall vs the official FP16 pipeline (dB)", "independent_reference",
-            shortfall, "<=", thresholds["max_mean_psnr_shortfall_vs_official_fp16_db"]))
-    _record_reference(references, fps, tmp_path, native_video, precision, checks)
-    assert min(native_psnrs) >= float(thresholds["min_frame_psnr_vs_official_fp32"])
-    assert float(np.mean(native_psnrs)) >= float(thresholds["min_mean_psnr_vs_official_fp32"])
-    if shortfall is not None:
-        assert shortfall <= float(thresholds["max_mean_psnr_shortfall_vs_official_fp16_db"])
+    ref_checks, fp16_observation = _evaluate_reference_checks(
+        case_name, precision, native, references, thresholds)
+    checks += ref_checks
+    if fp16_observation is not None:
+        record_evidence("official_fp16_observation", fp16_observation)
+    _record_reference(
+        references, fps, tmp_path, native_video, precision, checks,
+        fp16_enforced=bool(fp16_observation and fp16_observation["enforced"]))
+    for check in ref_checks:
+        assert check["passed"], (
+            f"{check['name']}: {check['actual']} {check['operator']} {check['expected']}")

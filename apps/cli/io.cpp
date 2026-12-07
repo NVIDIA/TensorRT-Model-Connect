@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -102,7 +104,8 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
         throw std::runtime_error("write_wav: failed to write output stream");
 }
 
-LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes) {
+LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes,
+                                 std::size_t max_samples) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("read_wav: cannot open " + path);
@@ -157,6 +160,8 @@ LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff
             if (size > 16)
                 input.seekg(size - 16, std::ios::cur);
         } else if (std::string(id, 4) == "data") {
+            if (max_samples && (static_cast<std::size_t>(size) + 3U) / 4U > max_samples)
+                throw std::invalid_argument("read_wav: input exceeds the task sample limit");
             data.resize(static_cast<std::size_t>(size));
             read(data.data(), size);
         } else {
@@ -176,6 +181,8 @@ LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff
     const std::size_t bytes_per_sample = bits_per_sample / 8;
     if (bytes_per_sample == 0 || data.size() % (bytes_per_sample * num_channels) != 0)
         throw std::runtime_error("read_wav: incomplete sample frame");
+    if (max_samples && data.size() / bytes_per_sample > max_samples)
+        throw std::invalid_argument("read_wav: input exceeds the task sample limit");
     if (audio_format == 3 && bits_per_sample == 32) {
         result.samples.resize(data.size() / sizeof(float));
         if (!data.empty())
@@ -217,13 +224,30 @@ AudioResult read_wav(const std::string& path) {
     return result;
 }
 
-LoadedImage read_image(const std::string& path) {
+LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"),
+                                                                  std::fclose);
+    if (!file)
+        return {};
+
     int width = 0;
     int height = 0;
     int channels = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &width, &height, &channels, 3);
-    if (raw == nullptr)
+    const auto validate_shape = [&] {
+        if ((expected_height > 0 && height != expected_height) ||
+            (expected_width > 0 && width != expected_width))
+            throw std::invalid_argument("image dimensions do not match the model profile: " + path);
+    };
+    if (expected_height > 0 || expected_width > 0) {
+        if (!stbi_info_from_file(file.get(), &width, &height, &channels))
+            return {};
+        validate_shape();
+    }
+    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
+        stbi_load_from_file(file.get(), &width, &height, &channels, 3), stbi_image_free);
+    if (!raw)
         return {};
+    validate_shape();
 
     LoadedImage result;
     result.width = width;
@@ -231,8 +255,7 @@ LoadedImage read_image(const std::string& path) {
     const auto count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U;
     result.pixels.resize(count);
     for (std::size_t index = 0; index < count; ++index)
-        result.pixels[index] = static_cast<float>(raw[index]) / 255.0F;
-    stbi_image_free(raw);
+        result.pixels[index] = static_cast<float>(raw.get()[index]) / 255.0F;
     return result;
 }
 

@@ -407,10 +407,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 "reference_top_class": int(np.argmax(expected)),
             },
         )
-        with evidence_stage("comparison"):
-            assert maximum <= case["max_abs_error"]
-        with evidence_stage("comparison"):
-            assert np.argmax(actual) == np.argmax(expected)
+        # A 16-bit or quantized bundle may flip a near tie ("Alice lives in Paris." has
+        # one): its score for the reference's top relation must then be within
+        # ``top_class_margin`` of its own top score.
+        gap = float(np.max(actual) - actual[np.argmax(expected)])
+        margin = case.get("top_class_margin")
+        top_check = (
+            {
+                "name": "top_class",
+                "actual": int(np.argmax(actual)),
+                "operator": "==",
+                "expected": int(np.argmax(expected)),
+                "passed": bool(np.argmax(actual) == np.argmax(expected)),
+            }
+            if margin is None
+            else {
+                "name": "reference_top_class_gap",
+                "actual": gap,
+                "operator": "<=",
+                "expected": margin,
+                "passed": gap <= margin,
+            }
+        )
         _record_comparison(
             tmp_path,
             f"relation-{len(text)}-{int(np.argmax(actual))}",
@@ -424,13 +442,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                     "expected": case["max_abs_error"],
                     "passed": maximum <= case["max_abs_error"],
                 },
-                {
-                    "name": "top_class",
-                    "actual": int(np.argmax(actual)),
-                    "operator": "==",
-                    "expected": int(np.argmax(expected)),
-                    "passed": bool(np.argmax(actual) == np.argmax(expected)),
-                },
+                top_check,
             ],
         )
-        print(f"LUKE {text!r}: max_abs={maximum:.8g}, relation={labels[np.argmax(actual)]}")
+        print(
+            f"LUKE {text!r}: max_abs={maximum:.8g}, top-relation gap={gap:.4g}, "
+            f"relation={labels[np.argmax(actual)]}"
+        )
+        with evidence_stage("comparison"):
+            assert maximum <= case["max_abs_error"]
+        with evidence_stage("comparison"):
+            assert top_check["passed"], top_check
