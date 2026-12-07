@@ -111,7 +111,7 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         const auto next = predict(ids, features);
         result.token_ids.push_back(next);
         // A generated image placeholder terminates the text continuation.
-        if (next == 151343 || c.eos_token_id == next ||
+        if (next == kImageTokenId || c.eos_token_id == next ||
             (c.eos_token_id == -1 && (next == 151329 || next == 151336 || next == 151338)))
             break;
         ids.push_back(next);

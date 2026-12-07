@@ -264,7 +264,7 @@ def reference(root, images, case, processor, tmp_path):
                 do_sample=False,
                 use_cache=False,
                 repetition_penalty=1.0,
-                eos_token_id=[151329, 151336, 151338, 151343],
+                eos_token_id=[151329, 151336, 151338, model.config.image_token_id],
             )
             ids = output[0, inputs.input_ids.shape[1] :].tolist()
             expected.append(
@@ -295,7 +295,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_glm4v_moe.so").is_file()
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime)))
     helper_build = ["cmake", "--build", str(native_build), "--target", "glm4v_moe_tokenizer", "glm4v_moe_preprocess", "glm4v_moe_e2e"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})

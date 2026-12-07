@@ -8,16 +8,17 @@
 #include <vector>
 
 namespace trtmc::glm4v_moe {
+inline constexpr std::int32_t kImageTokenId = 151363;
 struct Positions { std::vector<std::int32_t> image_indices, coordinates; };
 inline Positions image_positions(const std::vector<std::int32_t>& ids, int capacity) {
     if (ids.size() > static_cast<std::size_t>(capacity)) throw std::invalid_argument("glm4v_moe prompt exceeds position capacity");
     Positions result{std::vector<std::int32_t>(capacity), std::vector<std::int32_t>(3 * capacity)};
     int position = 0, images = 0;
     for (std::size_t i = 0; i < ids.size();) {
-        if (ids[i] == 151363) {
+        if (ids[i] == kImageTokenId) {
             if (++images != 1 || i + 64 > ids.size()) throw std::invalid_argument("glm4v_moe requires one complete image block");
             for (int j = 0; j < 64; ++j) {
-                if (ids[i + j] != 151363) throw std::invalid_argument("glm4v_moe image placeholders must be contiguous");
+                if (ids[i + j] != kImageTokenId) throw std::invalid_argument("glm4v_moe image placeholders must be contiguous");
                 result.image_indices[i + j] = j;
                 result.coordinates[i + j] = position;
                 result.coordinates[capacity + i + j] = position + j / 8;
