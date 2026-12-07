@@ -257,11 +257,14 @@ def build_vision(config: ModelConfig, weights, *, verbose: bool = False) -> byte
             hidden = g.mul(hidden, g.scalar(_tanh(lw("gate_ffn")), 2))
         return g.add(x, hidden)
 
+    # Intermediate feature ``i`` is the input of local layer ``i``, as in Meta's
+    # reference and transformers up to 4.54. Later transformers releases take the
+    # output of layer ``i``, which shifts every feature block by one layer.
     intermediate = {}
     for index in range(vision.num_hidden_layers):
-        x = layer(x, f"transformer.layers.{index}", False)
         if index in vision.intermediate_layers_indices:
             intermediate[index] = x
+        x = layer(x, f"transformer.layers.{index}", False)
     x = g.layer_norm(x, w("layernorm_post.weight"), w("layernorm_post.bias"), TORCH_LAYER_NORM_EPS)
     x = g.add(g.reshape(x, (tiles, padded, width)), tile_table("post_tile_positional_embedding"))
     x = g.reshape(x, (rows, width))

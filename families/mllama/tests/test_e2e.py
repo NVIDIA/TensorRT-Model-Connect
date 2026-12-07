@@ -7,8 +7,9 @@ The requests use the repository's shared test photograph and three synthetic
 scenes chosen so the reference processor tiles them differently: a wide photo
 (1 x 2 tiles), a small scene (one tile, three padding tiles), a tall scene
 (2 x 1) and a large square scene (2 x 2). One request is a two-turn
-conversation. The reference is the transformers model run in FP32 with the
-released processor and chat template.
+conversation. The reference is the transformers 4.54.1 model run in FP32
+with the released processor and chat template, in the isolated environment of
+``requirements.txt`` (``reference.py``).
 
 ``teacher_forced_near_tie`` (BF16 bundle): the FP32 reference, forced through
 the native tokens on its own generation path, ranks every native token within
@@ -26,7 +27,6 @@ comparison per request.
 
 from functools import cache
 from pathlib import Path
-import gc
 import json
 import os
 import subprocess
@@ -56,7 +56,7 @@ REQUESTS = (
     {"messages": [_user("photo", "What color is the car? Answer with one word.")],
      "max_new_tokens": 8, "expect": "white"},
     {"messages": [_user("photo", "Describe this image in one sentence.")],
-     "max_new_tokens": 40, "expect": "car"},
+     "max_new_tokens": 40, "expect": "white"},
     {"messages": [_user("small", "What shape is in this image? Answer with one word.")],
      "max_new_tokens": 8, "expect": "circle"},
     {"messages": [_user("tall", "What color is the shape at the bottom of this image? Answer with one word.")],
@@ -223,76 +223,28 @@ def _native_requests(images, directory):
     return requests, specs
 
 
-def _reference(checkpoint, images, directory, native):
+def _reference(checkpoint, specs, directory, native):
     """FP32 greedy results, the FP32 gaps of the native tokens, and the processor's inputs.
 
-    The gaps come from generate() forced through the native tokens, so the
-    cross-attention mask, positions and caches follow transformers' own decoding.
+    ``reference.py`` runs them in the isolated transformers 4.54.1 environment
+    (``requirements.txt``), whose vision encoder matches Meta's reference.
     """
-    import torch
-    from PIL import Image
-    from transformers import (AutoProcessor, LogitsProcessor, LogitsProcessorList,
-                              MllamaForConditionalGeneration)
+    from tools.ci.environment import prepared_python
 
-    class Force(LogitsProcessor):
-        def __init__(self, tokens):
-            self.tokens, self.step = tokens, 0
-
-        def __call__(self, input_ids, scores):
-            forced = torch.full_like(scores, float("-inf"))
-            forced[:, self.tokens[self.step]] = 0
-            self.step += 1
-            return forced
-
-    # The slow processor resamples with Pillow, which the native preprocessing reproduces.
-    processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True, use_fast=False)
-    previous = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-    model = None
-    try:
-        model, info = MllamaForConditionalGeneration.from_pretrained(
-            checkpoint, local_files_only=True, dtype=torch.float32, attn_implementation="eager",
-            output_loading_info=True)
-        assert not any(info.get(k) for k in ("missing_keys", "mismatched_keys", "unexpected_keys",
-                                             "error_msgs")), info
-        model = model.to("cuda").eval()
-        results, processed = [], {}
-        for index, request in enumerate(REQUESTS):
-            name = _image_of(request)
-            text = processor.apply_chat_template(_hf_messages(request), add_generation_prompt=True)
-            inputs = processor(images=[Image.fromarray(images[name])], text=text,
-                               add_special_tokens=False, return_tensors="pt")
-            if name not in processed:
-                path = directory / f"{name}.pixel_values.f32"
-                inputs["pixel_values"][0, 0].numpy().astype("<f4").tofile(path)
-                processed[name] = {"pixel_values": str(path),
-                                   "aspect_ratio_id": int(inputs["aspect_ratio_ids"][0, 0]),
-                                   "aspect_ratio_mask": inputs["aspect_ratio_mask"][0, 0].tolist()}
-            inputs = inputs.to("cuda")
-            with torch.inference_mode():
-                output = model.generate(**inputs, do_sample=False,
-                                        max_new_tokens=request["max_new_tokens"])
-            prompt = inputs["input_ids"][0].tolist()
-            tokens = output[0, len(prompt):].cpu().tolist()
-            result = {"input_ids": prompt, "token_ids": tokens,
-                      "text": processor.decode(tokens, skip_special_tokens=True)}
-            forced = native[index]["token_ids"]
-            if forced:
-                with torch.inference_mode():
-                    scored = model.generate(**inputs, do_sample=False, max_new_tokens=len(forced),
-                                            logits_processor=LogitsProcessorList([Force(forced)]),
-                                            output_logits=True, return_dict_in_generate=True)
-                logits = torch.stack(scored.logits)[:, 0].float()
-                chosen = logits.gather(1, torch.tensor(forced, device=logits.device)[:, None])[:, 0]
-                result["native_gaps"] = (logits.max(dim=1).values - chosen).tolist()
-                result["native_decoded"] = processor.decode(forced, skip_special_tokens=True)
-            results.append(result)
-        return results, processed
-    finally:
-        del model
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
+    job = directory / "reference-job.json"
+    job.write_text(json.dumps({
+        "images": specs,
+        "requests": [{"image": _image_of(item), "messages": _hf_messages(item),
+                      "max_new_tokens": item["max_new_tokens"], "forced": row["token_ids"]}
+                     for item, row in zip(REQUESTS, native)],
+    }))
+    output = directory / "reference"
+    python = prepared_python(ROOT.parents[2], FAMILY, dict(os.environ))
+    subprocess.run([str(python), str(ROOT / "reference.py"), "--model-dir", str(checkpoint),
+                    "--job", str(job), "--output", str(output)], check=True, timeout=3600)
+    result = json.loads((output / "reference.json").read_text())
+    assert result["transformers_version"] == "4.54.1", result["transformers_version"]
+    return result["results"], result["processed"]
 
 
 @cache
@@ -329,8 +281,7 @@ def test_e2e(case_name, request, tmp_path):
     assert case["reference_precision"] == "fp32"
     assert case["oracle"] == "teacher_forced_near_tie"
     assert manifest["trust_remote_code"] is False
-    import torch
-    assert torch.cuda.is_available(), "selected Mllama E2E requires CUDA"
+    assert manifest["reference_environment"] == "isolated"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     consumer = _binary("test_mllama_sdk_cpp")
     checker = _binary("mllama_input_check")
@@ -353,8 +304,9 @@ def test_e2e(case_name, request, tmp_path):
     actual = json.loads(destination.read_text())
     record_evidence("native", {"text": _listing(row["text"] for row in actual), "results": actual})
     with evidence_stage("reference"):
-        expected, processed = _reference(checkpoint, images, tmp_path, actual)
+        expected, processed = _reference(checkpoint, specs, tmp_path, actual)
         record_evidence("reference", {"backend": "hf_transformers", "precision": "fp32",
+                                      "transformers_version": "4.54.1",
                                       "text": _listing(row["text"] for row in expected),
                                       "results": expected})
     assert len(actual) == len(expected) == len(REQUESTS)

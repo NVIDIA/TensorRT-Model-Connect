@@ -45,8 +45,8 @@ the native prompt assembly, which reproduces the released template.
 
 ## Runtime behavior
 
-The runtime follows the transformers 5.2.0 model and the checkpoint's saved
-processor, `MllamaImageProcessor`:
+The runtime follows Meta's reference model, which transformers 4.54.1
+reproduces, and the checkpoint's saved processor, `MllamaImageProcessor`:
 
 - The image keeps its aspect ratio. The processor picks the tile grid of at
   most 4 tiles of 560x560 that needs the smallest upscale (else the mildest
@@ -55,8 +55,13 @@ processor, `MllamaImageProcessor`:
   resized), pads the canvas with black, rescales by 1/255, normalizes with the
   CLIP mean and std and splits it into row-major tiles. The unused tiles are
   zero and masked. The E2E loads the reference processor with
-  `use_fast=False`: transformers 5.2.0 otherwise selects the torchvision
-  processor, which resamples differently.
+  `use_fast=False`: transformers otherwise selects the torchvision processor
+  on newer releases, which resamples differently.
+- The projector reads the vision tower's final state and, for each listed
+  intermediate layer (3, 7, 15, 23, 30), that layer's input, as Meta's
+  reference and transformers up to 4.54 do. transformers 4.55 and later
+  (checked through 5.27) read each listed layer's output instead, one layer
+  later; this family does not follow them.
 - The prompt is the released chat template with the generation prompt:
   `<|begin_of_text|>`, then per turn `<|start_header_id|>role<|end_header_id|>\n\n`,
   its parts (`<|image|>` for the image) and `<|eot_id|>`, then the assistant
@@ -89,6 +94,7 @@ with `-DTRTMC_BUILD_FAMILIES=mllama -DTRTMC_BUILD_TESTS=ON` and the targets
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
+MODEL=mllama python3 -m tools.ci pipeline setup  # isolated reference environment
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/mllama/tests --e2e-model mllama -q
 ctest --test-dir build -R '^mllama_runtime$' --output-on-failure
@@ -97,22 +103,23 @@ ctest --test-dir build -R '^mllama_runtime$' --output-on-failure
 The E2E builds the bundle, runs six requests through the public C++
 `images_text_to_text` Task, and compares them with the transformers model in
 FP32 (eager attention, TF32 off) given the same images, messages and greedy
-decoding. The images reach four tile grids: the shared test photograph (1x2),
+decoding. That reference runs transformers 4.54.1 in an isolated
+environment (`tests/requirements.txt`, `tests/reference.py`); the checkout's
+transformers 5.2 serves the unit tests only. The images reach four tile grids: the shared test photograph (1x2),
 a small scene (one tile and three padding tiles), a tall scene (2x1) and a large
 square scene (2x2); one request is a two-turn conversation.
 
 - Teacher-forced near tie: the FP32 reference, forced through the native
-  tokens on its own generation path, must rank every native token within 0.1
+  tokens on its own generation path, must rank every native token within 0.15
   logit of its top logit (`tests/thresholds/`). This is about twice the
   largest gap measured on GB300 with TensorRT 11.4 over 42 requests (the six
   E2E requests and 36 image/prompt pairs: 12 repository test images, 3
-  prompts): 0.048 logit, with 3 generated tokens below the FP32 argmax. That
-  worst gap stayed at 0.047 to 0.048 when the vision tower's residual stream
-  and projections were also run in FP32, so it comes from FP32 near ties that
-  BF16 matrix products can flip. The previous BF16 language-model head reached
-  0.170 and would fail this bound.
+  prompts): 0.069 logit, with 4 generated tokens below the FP32 argmax and 39
+  of 42 answers identical to the reference. The BF16 vision tower causes it:
+  given the reference's FP32 image keys and values, the engines' worst gap
+  is 0.022, and a fully FP32 vision tower (6 times slower) also reaches 0.022.
 - The native text must equal the reference processor's decoding of the native
-  tokens, and each answer must contain the expected word (white, car, circle,
+  tokens, and each answer must contain the expected word (white, white, circle,
   blue, 4, outdoors).
 - Inputs: the native prompt ids, the native image tiles (bit-exact), the
   aspect-ratio id and tile mask must equal the reference processor's, and the

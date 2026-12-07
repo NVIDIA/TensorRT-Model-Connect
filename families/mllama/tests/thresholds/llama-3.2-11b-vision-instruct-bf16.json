@@ -1,5 +1,5 @@
 {
   "threshold_overrides": {
-    "near_tie_logit_tolerance": 0.1
+    "near_tie_logit_tolerance": 0.15
   }
 }
