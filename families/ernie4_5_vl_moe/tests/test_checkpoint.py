@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoint packing tests with distinguishable expert banks."""
 
+import json
+
+import ml_dtypes
 import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
-from families.ernie4_5_vl_moe.checkpoint import pack_expert_bank
+from families.ernie4_5_vl_moe.checkpoint import CheckpointWeights, pack_expert_bank
 
 
 def source_weight(expert, projection):
@@ -47,3 +51,31 @@ def test_expert_bank_does_not_narrow_fp32_as_integer_bits():
 def test_expert_bank_rejects_cross_modality_shapes():
     with pytest.raises(ValueError, match="experts.2.gate_proj.weight"):
         pack_expert_bank(read_weight, "model.layers.1.mlp.experts", 2, 2, 2, 3)
+
+
+def write_shard(tmp_path, filename, dtype):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"expert": filename}})
+    )
+    save_file(
+        {"expert": np.array([1.5, -2], dtype=dtype)}, tmp_path / "model.safetensors"
+    )
+
+
+def test_shard_reads_original_bf16(tmp_path):
+    write_shard(tmp_path, "model.safetensors", ml_dtypes.bfloat16)
+    with CheckpointWeights(tmp_path, {"expert": ("BF16", (2,))}) as weights:
+        np.testing.assert_array_equal(weights["expert"].view(np.uint16), [0x3FC0, 0xC000])
+
+
+@pytest.mark.parametrize(
+    ("filename", "dtype", "msg"),
+    [
+        ("../model.safetensors", ml_dtypes.bfloat16, "Invalid ERNIE VL shard"),
+        ("model.safetensors", np.float32, "expert requires BF16"),
+    ],
+)
+def test_shard_rejects_invalid_filename_or_dtype(tmp_path, filename, dtype, msg):
+    write_shard(tmp_path, filename, dtype)
+    with pytest.raises(ValueError, match=msg), CheckpointWeights(tmp_path, {"expert": ("BF16", (2,))}):
+        pytest.fail("Invalid shard accepted")
