@@ -51,6 +51,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.pad_token_id = json.at("pad_token_id").get<std::int32_t>();
     const auto tokenizer_data = pg::section(context.reader, "tokenizer.json");
     auto tokenizer = pg::CreateBpeTokenizer(tokenizer_data.data(), tokenizer_data.size(), true);
-    return new pg::Pipeline(pg::engine(context, "encoder.plan"), pg::engine(context, "decoder.plan"),
-                            std::move(tokenizer), config);
+    return new pg::Pipeline(pg::engine(context, "encoder.plan"),
+                            pg::engine(context, "decoder.plan"), std::move(tokenizer), config);
 }
