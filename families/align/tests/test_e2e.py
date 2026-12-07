@@ -200,7 +200,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     bundle = tmp_path / MANIFEST["bundle"]
     image = ROOT / CASE["test_image"]
     queries = (CASE["query"], CASE["negative_query"])
-    record_evidence("inputs", {"image": image, "queries": list(queries)})
+    record_evidence("inputs", {"image": image, "query": "\n".join(queries)})
     reference = _reference(model_dir, image, queries)
 
     _build(model_dir, bundle, MANIFEST)

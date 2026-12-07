@@ -117,9 +117,10 @@ class Pipeline final : public internal::IModel, public internal::ITextImageToRel
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc::align;
-    if (context.reader.info().task != trtmc::internal::ITextImageToRelevance::kTask ||
-        context.kv_cache_size_bytes != 0)
-        throw std::invalid_argument("Unsupported ALIGN runtime task or KV cache setting");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("align does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::ITextImageToRelevance::kTask)
+        throw std::invalid_argument("Unsupported ALIGN runtime task");
 
     const auto payload = section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(payload);

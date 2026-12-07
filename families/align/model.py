@@ -16,34 +16,6 @@ def _json(directory, file):
     return json.loads((directory / file).read_text(encoding="utf-8"))
 
 
-def _validate_request(request):
-    if request.task != "text_image_to_relevance" or request.backend != "trt":
-        raise ValueError("ALIGN requires the TensorRT text_image_to_relevance task")
-    if request.precision != "fp32" or request.quantization not in {None, "none"}:
-        raise ValueError("ALIGN supports unquantized fp32")
-    if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
-        1,
-        1,
-        1,
-    ):
-        raise ValueError("ALIGN requires batch size and parallelism of one")
-    if (
-        request.fp32_layers
-        or request.dynamic_kv_cache
-        or request.video_num_frames is not None
-        or request.mtp_seq_len is not None
-        or request.graph_transform is not None
-    ):
-        raise ValueError("ALIGN does not support the requested optional build setting")
-    if request.max_sequence_length not in {None, _TEXT_LENGTH}:
-        raise ValueError("ALIGN requires a 64-token text window")
-    if request.image_height not in {None, _IMAGE_SIZE} or request.image_width not in {
-        None,
-        _IMAGE_SIZE,
-    }:
-        raise ValueError("ALIGN requires a 289 by 289 image crop")
-
-
 def _validate_config(config):
     vision = config["vision_config"]
     text = config["text_config"]
@@ -95,7 +67,33 @@ def _engine(weights, config, tower, verbose):
 
 def build(request, writer):
     """Build the family-owned engines and package the checkpoint's vocabulary."""
-    _validate_request(request)
+    if request.task != "text_image_to_relevance" or request.backend != "trt":
+        raise ValueError("ALIGN requires the TensorRT text_image_to_relevance task")
+    if request.precision != "fp32" or request.quantization not in {None, "none"}:
+        raise ValueError("ALIGN supports unquantized fp32")
+    if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
+        1,
+        1,
+        1,
+    ):
+        raise ValueError("ALIGN requires batch size and parallelism of one")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("align does not support dynamic_kv_cache")
+    if (
+        request.fp32_layers
+        or request.video_num_frames is not None
+        or request.mtp_seq_len is not None
+        or request.graph_transform is not None
+    ):
+        raise ValueError("ALIGN does not support the requested optional build setting")
+    if request.max_sequence_length not in {None, _TEXT_LENGTH}:
+        raise ValueError("ALIGN requires a 64-token text window")
+    if request.image_height not in {None, _IMAGE_SIZE} or request.image_width not in {
+        None,
+        _IMAGE_SIZE,
+    }:
+        raise ValueError("ALIGN requires a 289 by 289 image crop")
+
     import torch
 
     directory = request.model_dir
