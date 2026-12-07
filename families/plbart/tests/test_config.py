@@ -58,6 +58,9 @@ def test_explicit_generation_config_defaults_and_overrides():
     assert cfg_override.forced_eos_token_id == 2
     assert cfg_override.default_new_tokens == 12
 
+    cfg_pos_cap = Config.parse(MODEL, {"max_length": 32}, None)
+    assert cfg_pos_cap.default_new_tokens == 31
+
 
 def test_explicit_null_forced_eos_disables_it():
     cfg = Config.parse({**MODEL, "forced_eos_token_id": None}, None, None)

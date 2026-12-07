@@ -98,11 +98,7 @@ def _run_json(args, runtime: Path, stdin: str | None = None):
 def _model_dir() -> tuple[Path, str]:
     explicit = os.environ.get("TRTMC_PLBART_MODEL_DIR")
     if explicit:
-        directory = _required_path("TRTMC_PLBART_MODEL_DIR")
-        revision = (
-            MANIFEST["hf_revision"] if directory.name == MANIFEST["hf_revision"] else "unverified"
-        )
-        return directory, revision
+        return _required_path("TRTMC_PLBART_MODEL_DIR"), "unverified"
     from huggingface_hub import snapshot_download
 
     snapshot = Path(

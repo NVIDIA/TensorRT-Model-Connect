@@ -247,7 +247,7 @@ class Config:
             raise ValueError("PLBART length_penalty must be 1.0")
 
         max_length = _integer(effective, "max_length", 20, 2, max_positions + 1)
-        default_new_tokens = min(resolved_capacity, max_length)
+        default_new_tokens = min(resolved_capacity, max_length, max_positions - 1)
 
         return cls(
             d_model=d_model,
