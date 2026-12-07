@@ -9,10 +9,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from families.eomt import config as eomt_config
 from families.eomt import model as eomt_model
+from families.eomt import weights as eomt_weights
 
 
 def _base_config() -> dict:
@@ -76,6 +78,69 @@ def test_load_valid_config(tmp_path: Path) -> None:
     assert loaded.mlp_hidden_size == 256
     assert loaded.labels == ("person", "car", "road")
     assert loaded.num_labels == 3
+
+
+def _dinov3_config() -> dict:
+    values = _base_config()
+    del values["mlp_ratio"]
+    del values["use_swiglu_ffn"]
+    return {
+        **values,
+        "model_type": "eomt_dinov3",
+        "architectures": ["EomtDinov3ForUniversalSegmentation"],
+        "intermediate_size": 96,
+        "rope_parameters": {"rope_theta": 100.0},
+    }
+
+
+def test_dinov3_config_uses_the_checkpoint_mlp_width_and_rope(tmp_path: Path) -> None:
+    config = eomt_config.load(_write_dir(tmp_path, _dinov3_config(), _base_processor()))
+    assert config.mlp_hidden_size == 96
+    assert config.rope_theta == 100.0
+
+
+def test_dinov3_uses_native_projection_keys_without_key_bias(tmp_path: Path) -> None:
+    config = eomt_config.load(_write_dir(tmp_path, _dinov3_config(), _base_processor()))
+    tensors = eomt_weights.expected_tensors(config)
+    assert tensors["embeddings.patch_embeddings.weight"] == ((64, 3, 8, 8), "F32")
+    assert "embeddings.position_embeddings.weight" not in tensors
+    assert "layers.0.attention.k_proj.bias" not in tensors
+    assert tensors["layers.0.attention.o_proj.bias"] == ((64,), "F32")
+    assert tensors["layers.0.mlp.up_proj.weight"] == ((96, 64), "F32")
+    assert tensors["layers.0.mlp.down_proj.weight"] == ((64, 96), "F32")
+
+
+def test_dinov3_rope_uses_patch_centers_and_excludes_prefix(tmp_path: Path) -> None:
+    from families.eomt.rope import rotary_tables
+
+    config = eomt_config.load(_write_dir(tmp_path, _dinov3_config(), _base_processor()))
+    prefix = config.num_prefix_tokens + config.num_queries
+    cos, sin = rotary_tables(config, prefix)
+    assert cos.dtype == sin.dtype == np.float32
+    assert cos.shape == sin.shape == (1, 1, prefix + 16, 16)
+    np.testing.assert_array_equal(cos[0, 0, :prefix], 1.0)
+    np.testing.assert_array_equal(sin[0, 0, :prefix], 0.0)
+    # Patch (row=0, col=2) on a 4x4 grid is centered at (-0.75, 0.25).
+    angles = 2 * np.pi * np.array([[-0.75], [0.25]]) * 100.0 ** (-np.arange(4) / 4)
+    expected = np.tile(angles.ravel(), 2)
+    np.testing.assert_allclose(cos[0, 0, prefix + 2], np.cos(expected), atol=3e-7)
+    np.testing.assert_allclose(sin[0, 0, prefix + 2], np.sin(expected), atol=3e-7)
+
+
+@pytest.mark.parametrize(
+    "patch,message",
+    [
+        ({"use_gated_mlp": True}, "use_gated_mlp"),
+        ({"key_bias": True}, "key_bias"),
+        ({"num_attention_heads": 32}, "RoPE head width"),
+        ({"rope_parameters": {"rope_type": "linear"}}, "rope_type"),
+        ({"rope_parameters": {"rope_theta": 0.0}}, "rope_theta"),
+    ],
+)
+def test_dinov3_rejects_unsupported_topology(tmp_path: Path, patch: dict, message: str) -> None:
+    model_dir = _write_dir(tmp_path, {**_dinov3_config(), **patch}, _base_processor())
+    with pytest.raises((NotImplementedError, ValueError), match=message):
+        eomt_config.load(model_dir)
 
 
 def test_missing_and_duplicate_json_keys_rejected(tmp_path: Path) -> None:

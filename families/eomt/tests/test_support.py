@@ -3,16 +3,25 @@
 
 """Dependency-free checkpoint identity and default task tests for EoMT."""
 
+import pytest
+
 from families.eomt.support import describe
 from tensorrt_model_connect.model_support import ModelMetadata, Variant
 
 
-def test_checkpoint_identity_selects_semantic_segmentation():
+@pytest.mark.parametrize(
+    "model_type,architecture",
+    [
+        ("eomt", "EomtForUniversalSegmentation"),
+        ("eomt_dinov3", "EomtDinov3ForUniversalSegmentation"),
+    ],
+)
+def test_checkpoint_identity_selects_semantic_segmentation(model_type, architecture):
     support = describe(
         ModelMetadata(
             config={
-                "model_type": "eomt",
-                "architectures": ["EomtForUniversalSegmentation"],
+                "model_type": model_type,
+                "architectures": [architecture],
             },
             model_index={},
         )
@@ -26,7 +35,6 @@ def test_checkpoint_identity_selects_semantic_segmentation():
 
 def test_related_segmentation_checkpoints_are_not_claimed():
     for config in (
-        {"model_type": "eomt_dinov3", "architectures": ["EomtDinov3ForUniversalSegmentation"]},
         {"model_type": "videomt", "architectures": ["VideomtForUniversalSegmentation"]},
         {"model_type": "mask2former", "architectures": ["Mask2FormerForUniversalSegmentation"]},
         {"model_type": "oneformer", "architectures": ["OneFormerForUniversalSegmentation"]},

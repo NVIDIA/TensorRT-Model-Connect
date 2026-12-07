@@ -1,0 +1,17 @@
+{
+  "name": "eomt-dinov3-ade-semantic-large-512",
+  "hf_id": "tue-mps/eomt-dinov3-ade-semantic-large-512",
+  "hf_revision": "1d1f172700ab69371df7afe778fe133fff7dd521",
+  "bundle": "eomt-dinov3-ade-semantic-large-512.bundle",
+  "family": "eomt",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "eomt-dinov3-ade-semantic-large-512",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}
