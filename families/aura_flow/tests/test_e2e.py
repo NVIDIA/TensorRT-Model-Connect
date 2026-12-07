@@ -38,7 +38,14 @@ def pytest_generate_tests(metafunc):
         for argument in (metafunc.config.getoption("--e2e-testcase") or [])
         for value in argument.split(",")
     }
-    if FAMILY in model_selectors and case_selectors and CASE not in case_selectors:
+    owns_model_selection = bool({FAMILY, CASE} & model_selectors)
+    family_only = all(
+        Path(argument.split("::", 1)[0]).resolve().is_relative_to(ROOT.resolve())
+        for argument in metafunc.config.args
+    )
+    if case_selectors and CASE not in case_selectors and (
+        owns_model_selection or (not model_selectors and metafunc.config.args and family_only)
+    ):
         raise pytest.UsageError("the selected aura_flow testcase does not exist")
     enabled = bool(model_selectors or case_selectors)
     selected = (not model_selectors or bool({FAMILY, CASE} & model_selectors)) and (

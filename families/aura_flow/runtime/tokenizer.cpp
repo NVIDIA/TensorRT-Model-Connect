@@ -86,7 +86,10 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t embedding_rows) {
     if (vocabulary_.at("<s>") != kPad || vocabulary_.at("</s>") != kEos)
         throw std::invalid_argument(
             "AuraFlow tokenizer must use the checkpoint's padding and EOS IDs");
-    for (const auto& added : document.at("added_tokens")) {
+    const auto& added_tokens = document.at("added_tokens");
+    if (!added_tokens.is_array())
+        throw std::invalid_argument("AuraFlow added_tokens must be a JSON array");
+    for (const auto& added : added_tokens) {
         const auto content = added.at("content").get<std::string>();
         const auto id = checked_id(added.at("id"), embedding_rows);
         const auto known = vocabulary_.find(content);
@@ -105,7 +108,13 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t embedding_rows) {
         bytes_[i] = vocabulary_.at(std::string(symbol, sizeof(symbol)));
     }
     std::size_t rank = 0;
-    for (const auto& merge : model.at("merges")) {
+    const auto& merges = model.at("merges");
+    if (!merges.is_array())
+        throw std::invalid_argument("AuraFlow merges must be a JSON array");
+    const bool string_form = merges.empty() || merges.front().is_string();
+    for (const auto& merge : merges) {
+        if (merge.is_string() != string_form)
+            throw std::invalid_argument("mixed AuraFlow tokenizer merge formats");
         std::string left;
         std::string right;
         if (merge.is_array() && merge.size() == 2) {

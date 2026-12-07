@@ -7,7 +7,10 @@ import json
 
 
 def validate_tokenizer(payload: bytes, rows: int) -> None:
-    document = json.loads(payload)
+    document = json.loads(payload.decode("utf-8-sig"))
+    # Reject JSON values the native UTF-8 parser cannot read, including unpaired
+    # Unicode surrogates and the Python decoder's non-standard float constants.
+    json.dumps(document, allow_nan=False, ensure_ascii=False).encode("utf-8")
     model = document["model"]
     post = document["post_processor"]
     if (
@@ -58,7 +61,10 @@ def validate_tokenizer(payload: bytes, rows: int) -> None:
     seen = set()
     if not isinstance(model["merges"], list):
         raise ValueError("invalid AuraFlow tokenizer merges")
+    string_form = not model["merges"] or isinstance(model["merges"][0], str)
     for merge in model["merges"]:
+        if isinstance(merge, str) != string_form:
+            raise ValueError("mixed AuraFlow tokenizer merge formats")
         parts = merge.split(" ", 1) if isinstance(merge, str) else merge
         if not isinstance(parts, list) or len(parts) != 2 or any(not isinstance(part, str) for part in parts):
             raise ValueError("invalid AuraFlow tokenizer merge")

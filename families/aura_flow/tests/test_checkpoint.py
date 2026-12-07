@@ -117,3 +117,11 @@ def test_tokenizer_preflight_checks_runtime_ids():
     vocab["<0xFF>"] = 259
     with pytest.raises(ValueError, match="vocabulary"):
         validate_tokenizer(json.dumps(tokenizer).encode(), 259)
+
+    vocab["<0xFF>"] = 258
+    vocab.update({"a": 259, "b": 260, "ab": 261, "c": 262, "abc": 263})
+    tokenizer["model"]["merges"] = ["a b", "ab c"]
+    validate_tokenizer(json.dumps(tokenizer).encode(), 264)
+    tokenizer["model"]["merges"] = ["a b", ["ab", "c"]]
+    with pytest.raises(ValueError, match="mixed"):
+        validate_tokenizer(json.dumps(tokenizer).encode(), 264)
