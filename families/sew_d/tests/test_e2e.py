@@ -4,6 +4,7 @@
 """Compare the native SEW-D task against the pinned Transformers model."""
 
 import json
+from fnmatch import fnmatchcase
 import os
 import subprocess
 import wave
@@ -52,7 +53,8 @@ def _select(request, case_name):
         collected = {
             item.callspec.params.get("case_name")
             for item in request.session.items
-            if hasattr(item, "callspec") and item.name.startswith("test_e2e")
+            if hasattr(item, "callspec")
+            and fnmatchcase(getattr(item, "originalname", item.name), "test_*e2e")
         }
         if not testcases.intersection(collected):
             pytest.fail(f"selected testcases were not collected: {sorted(testcases)}")
@@ -118,6 +120,38 @@ def official_reference(model_dir, audio):
     return processor.decode(predicted), collapsed
 
 
+def _record_comparison(tmp_path, native, reference):
+    native_path, reference_path = tmp_path / "native.json", tmp_path / "reference.json"
+    native_path.write_text(json.dumps(native), encoding="utf-8")
+    reference_path.write_text(json.dumps(reference), encoding="utf-8")
+    scope = "independent_reference"
+    checks = []
+    for name, label in (("transcript", "Exact transcript"), ("token_ids", "Exact CTC IDs")):
+        equal = native[name] == reference[name]
+        checks.append(
+            {
+                "name": name,
+                "label": label,
+                "scope": scope,
+                "actual": int(equal),
+                "operator": "==",
+                "expected": 1,
+                "passed": equal,
+            }
+        )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Unpadded waveform transcription",
+            "scope": scope,
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": checks,
+        },
+    )
+
+
 @pytest.mark.parametrize("case_name", [CASE["name"]])
 def test_e2e(request, tmp_path, case_name):
     _select(request, case_name)
@@ -140,6 +174,11 @@ def test_e2e(request, tmp_path, case_name):
     record_evidence("inputs", {"audio": audio})
     record_evidence("native", {"transcript": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    _record_comparison(
+        tmp_path,
+        {"transcript": native_text, "token_ids": native_ids},
+        {"transcript": reference_text, "token_ids": reference_ids},
+    )
     assert reference_text and reference_ids
     assert native_text == reference_text
     assert native_ids == reference_ids

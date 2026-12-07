@@ -16,6 +16,14 @@ def _load_weights(directory):
     path = directory / "model.safetensors"
     weights = {}
     with safe_open(path, framework="numpy") as checkpoint:
+        names = set(checkpoint.keys())
+        training_only = {"sew_d.masked_spec_embed"}
+        missing = expected.keys() - names
+        extra = names - expected.keys() - training_only
+        if missing or extra:
+            raise ValueError(
+                f"SEW-D checkpoint weights: missing {sorted(missing)}, extra {sorted(extra)}"
+            )
         for name, shape in expected.items():
             tensor = checkpoint.get_slice(name)
             if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != "F32":

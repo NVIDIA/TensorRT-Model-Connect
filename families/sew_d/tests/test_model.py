@@ -36,3 +36,38 @@ def test_weight_norm_accumulates_without_float32_overflow():
     weight[:, :, 0] = 0
     with pytest.raises(ValueError, match="zero positional"):
         weight_normed_kernel(scale, weight)
+
+
+def test_checkpoint_rejects_unknown_tensors(tmp_path, monkeypatch):
+    from safetensors.numpy import save_file
+
+    from families.sew_d import config, model
+
+    monkeypatch.setattr(config, "weight_shapes", lambda: {"lm_head.bias": (2,)})
+    head = np.array([0, 1], dtype=np.float32)
+    checkpoint = tmp_path / "model.safetensors"
+    save_file({"lm_head.bias": head}, checkpoint)
+    np.testing.assert_array_equal(model._load_weights(tmp_path)["lm_head.bias"], head)
+    save_file({"lm_head.bias": head, "unrecognized.tensor": head}, checkpoint)
+    with pytest.raises(ValueError, match="unrecognized.tensor"):
+        model._load_weights(tmp_path)
+
+
+def test_preprocessing_uses_reference_defaults_and_rejects_null():
+    from families.sew_d.config import _preprocessing
+
+    assert _preprocessing({}) is True
+    assert (
+        _preprocessing({"sampling_rate": 16000, "feature_size": 1, "do_normalize": False}) is False
+    )
+    with pytest.raises(ValueError, match="sampling_rate"):
+        _preprocessing({"sampling_rate": None})
+
+
+def test_normalization_epsilons_distinguish_absent_default_from_null():
+    from families.sew_d.config import _epsilons
+
+    assert _epsilons({}) == (1e-7, 1e-5)
+    assert _epsilons({"layer_norm_eps": 1e-6, "feature_layer_norm_eps": 1e-4}) == (1e-6, 1e-4)
+    with pytest.raises(ValueError, match="finite normalization epsilons"):
+        _epsilons({"layer_norm_eps": None})

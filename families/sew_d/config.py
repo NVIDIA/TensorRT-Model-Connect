@@ -96,6 +96,23 @@ def _expect(data, fields):
             raise ValueError(f"SEW-D requires {key}={expected!r}, got {value!r}")
 
 
+def _preprocessing(pre):
+    defaults = {"sampling_rate": SAMPLE_RATE, "feature_size": 1, "return_attention_mask": False}
+    _expect(defaults | pre, defaults)
+    normalize = pre.get("do_normalize", True)
+    if type(normalize) is not bool:
+        raise ValueError("SEW-D do_normalize must be boolean")
+    return normalize
+
+
+def _epsilons(model):
+    values = model.get("layer_norm_eps", 1e-7), model.get("feature_layer_norm_eps", 1e-5)
+    for value in values:
+        if type(value) is not float or not 1e-12 <= value <= 1:
+            raise ValueError("SEW-D requires finite normalization epsilons in [1e-12, 1]")
+    return values
+
+
 def resolve(model_dir: Path):
     model = _object(model_dir / "config.json")
     _expect(
@@ -133,16 +150,8 @@ def resolve(model_dir: Path):
         "max_relative_positions": -1,
     }.items():
         _expect({option: model.get(option, default)}, {option: default})
-    eps = model.get("layer_norm_eps")
-    feature_eps = model.get("feature_layer_norm_eps", 1e-5)
-    for value in (eps, feature_eps):
-        if type(value) is not float or not 1e-12 <= value <= 1:
-            raise ValueError("SEW-D requires finite normalization epsilons in [1e-12, 1]")
-    pre = _object(model_dir / "preprocessor_config.json")
-    _expect(pre, {"sampling_rate": SAMPLE_RATE, "feature_size": 1, "return_attention_mask": False})
-    normalize = pre.get("do_normalize", True)
-    if type(normalize) is not bool:
-        raise ValueError("SEW-D do_normalize must be boolean")
+    eps, feature_eps = _epsilons(model)
+    normalize = _preprocessing(_object(model_dir / "preprocessor_config.json"))
 
     tokenizer = _object(model_dir / "tokenizer_config.json")
     _expect(
