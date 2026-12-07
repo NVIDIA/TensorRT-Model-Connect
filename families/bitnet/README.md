@@ -22,7 +22,7 @@ python -m tensorrt_model_connect build microsoft/bitnet-b1.58-2B-4T \
   --revision 04c3b9ad9361b824064a1f25ea60a8be9599b127 --family bitnet \
   --task text_generation --precision fp32 --tensor-parallel-size 1 \
   --max-sequence-length 128 --output bitnet-2b-4t.bundle
-trtmc run bitnet-2b-4t.bundle --runtime-root build \
+trtmc run bitnet-2b-4t.bundle \
   --prompt 'The capital of France is' --max-new-tokens 16
 ```
 
