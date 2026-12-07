@@ -321,15 +321,48 @@ def validate_decoder_topology(archive: OnnxArchive) -> None:
         "/mask_decoder/transformer/layers.1/cross_attn_image_to_token/Softmax",
         "/mask_decoder/transformer/final_attn_token_to_image/Softmax",
     }
-    actual_softmax = {n.name for n in archive.node_list if n.op_type == "Softmax"}
-    if actual_softmax != expected_softmax:
+    actual_softmax = {n.name: n for n in archive.node_list if n.op_type == "Softmax"}
+    if set(actual_softmax) != expected_softmax:
         raise ValueError(f"EdgeTAM decoder Softmax set mismatch: got {sorted(actual_softmax)}")
+
+    default_opset = max(
+        (int(o.version) for o in archive.model.opset_import if o.domain in ("", "ai.onnx")),
+        default=18,
+    )
+    from onnx import shape_inference
+
+    try:
+        inferred = shape_inference.infer_shapes(archive.model, strict_mode=True)
+    except Exception:
+        inferred = shape_inference.infer_shapes(archive.model)
+    inferred_ranks: dict[str, int] = {}
+    for vi in (
+        list(inferred.graph.input) + list(inferred.graph.value_info) + list(inferred.graph.output)
+    ):
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+            inferred_ranks[vi.name] = len(vi.type.tensor_type.shape.dim)
+
+    default_softmax_axis = -1 if default_opset >= 13 else 1
+    for name, node in actual_softmax.items():
+        attrs = _node_attrs(node)
+        axis = int(attrs.get("axis", default_softmax_axis))
+        if node.input[0] not in inferred_ranks:
+            raise ValueError(f"EdgeTAM decoder Softmax {name} input rank could not be inferred")
+        rank = inferred_ranks[node.input[0]]
+        if rank != 4:
+            raise ValueError(f"EdgeTAM decoder Softmax {name} expected rank-4 input, got {rank}")
+        norm_axis = axis + rank if axis < 0 else axis
+        if norm_axis != rank - 1:
+            raise ValueError(
+                f"EdgeTAM decoder Softmax {name} has axis={axis} (opset {default_opset}, "
+                f"rank {rank}); expected key dimension axis -1 or {rank - 1}"
+            )
 
     actual_sigmoids = {n.name for n in archive.node_list if n.op_type == "Sigmoid"}
     if actual_sigmoids != {"/mask_decoder/iou_prediction_head/Sigmoid"}:
         raise ValueError(f"EdgeTAM decoder Sigmoid set mismatch: got {sorted(actual_sigmoids)}")
 
-    # Verify key output producers and mask/upscale/head dependency chain.
+    # Verify key output producers, Slice constants (channels 1..3), and mask dot product.
     producers = {out: n for n in archive.node_list for out in n.output if out}
     expected_producers = {
         "pred_masks": ("Slice", "/mask_decoder/Slice_13"),
@@ -348,6 +381,64 @@ def validate_decoder_topology(archive: OnnxArchive) -> None:
         raise ValueError("EdgeTAM decoder pred_masks does not consume /mask_decoder/Reshape_14")
     if producers["iou_scores"].input[0] != "/mask_decoder/iou_prediction_head/Sigmoid_output_0":
         raise ValueError("EdgeTAM decoder iou_scores does not consume iou_prediction_head/Sigmoid")
+
+    def _slice_int_vec(tensor_name: str, label: str, node_name: str) -> list[int]:
+        if tensor_name not in archive.arrays:
+            raise ValueError(f"EdgeTAM decoder Slice {node_name} {label} must be constant")
+        arr = archive.arrays[tensor_name]
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(
+                f"EdgeTAM decoder Slice {node_name} {label} must have integer dtype, got {arr.dtype}"
+            )
+        return [int(v) for v in arr.ravel()]
+
+    def _check_head_slice(node: Any, expected_rank: int, source_channels: int) -> None:
+        if len(node.input) < 4:
+            raise ValueError(f"EdgeTAM decoder Slice {node.name} missing slice parameters")
+        starts = _slice_int_vec(node.input[1], "starts", node.name)
+        ends = _slice_int_vec(node.input[2], "ends", node.name)
+        axes = _slice_int_vec(node.input[3], "axes", node.name)
+        steps = (
+            _slice_int_vec(node.input[4], "steps", node.name)
+            if len(node.input) >= 5 and node.input[4]
+            else [1]
+        )
+        if len(axes) != 1 or len(starts) != 1 or len(ends) != 1 or len(steps) != 1:
+            raise ValueError(f"EdgeTAM decoder Slice {node.name} must slice one axis")
+        norm_ax = axes[0] + expected_rank if axes[0] < 0 else axes[0]
+        selected = list(range(*slice(starts[0], ends[0], steps[0]).indices(source_channels)))
+        if norm_ax != 2 or selected != [1, 2, 3]:
+            raise ValueError(
+                f"EdgeTAM decoder Slice {node.name} must select channels [1, 2, 3] on axis 2, "
+                f"got axis={axes[0]}, selected={selected} (source_channels={source_channels})"
+            )
+
+    concat_heads = archive.nodes.get("/mask_decoder/Concat_16")
+    if concat_heads is None or concat_heads.op_type != "Concat" or len(concat_heads.input) != 4:
+        raise ValueError("EdgeTAM decoder /mask_decoder/Concat_16 must concatenate 4 mask heads")
+    concat_axis = int(_node_attrs(concat_heads).get("axis", 0))
+    if concat_axis != 2:
+        raise ValueError(
+            f"EdgeTAM decoder /mask_decoder/Concat_16 must concatenate on axis 2, got {concat_axis}"
+        )
+    for inp_name in concat_heads.input:
+        inp_prod = producers.get(inp_name)
+        if inp_prod is None or inp_prod.op_type != "Unsqueeze":
+            raise ValueError(
+                f"EdgeTAM decoder /mask_decoder/Concat_16 input {inp_name!r} must come from Unsqueeze"
+            )
+    iou_bias = archive.arrays.get("mask_decoder.iou_prediction_head.proj_out.bias")
+    if iou_bias is None or tuple(iou_bias.shape) != (4,):
+        raise ValueError(
+            "EdgeTAM decoder mask_decoder.iou_prediction_head.proj_out.bias must have shape (4,)"
+        )
+    _check_head_slice(
+        producers["pred_masks"], expected_rank=5, source_channels=len(concat_heads.input)
+    )
+    _check_head_slice(
+        producers["iou_scores"], expected_rank=3, source_channels=int(iou_bias.shape[0])
+    )
+
     mask_mm = producers.get("/mask_decoder/MatMul_output_0")
     if mask_mm is None or mask_mm.op_type != "MatMul" or mask_mm.name != "/mask_decoder/MatMul":
         raise ValueError("EdgeTAM decoder is missing /mask_decoder/MatMul mask dot product")
@@ -355,7 +446,7 @@ def validate_decoder_topology(archive: OnnxArchive) -> None:
 
 def _validate_io_spec(
     values: Any,
-    expected: dict[str, tuple[int, tuple[int | None, ...]]],
+    expected: dict[str, tuple[int, tuple[int | str | None, ...]]],
     label: str,
 ) -> None:
     actual = {v.name: v for v in values}
@@ -375,7 +466,13 @@ def _validate_io_spec(
                 f"EdgeTAM {label} {name!r} has rank {len(dims)}, expected {len(expected_dims)}"
             )
         for idx, exp in enumerate(expected_dims):
-            if exp is not None:
+            if exp == "batch":
+                if dims[idx].HasField("dim_value") and dims[idx].dim_value != 1:
+                    raise ValueError(
+                        f"EdgeTAM {label} {name!r} batch dim {idx} must be dynamic or 1, "
+                        f"got {dims[idx].dim_value}"
+                    )
+            elif isinstance(exp, int):
                 if not dims[idx].HasField("dim_value") or dims[idx].dim_value != exp:
                     raise ValueError(f"EdgeTAM {label} {name!r} dim {idx} must be {exp}")
 
@@ -386,15 +483,15 @@ def load_vision_archive(model_dir: Path) -> OnnxArchive:
     archive = load_onnx_archive(model_dir / _VISION_ONNX, _VISION_DATA)
     _validate_io_spec(
         archive.model.graph.input,
-        {"pixel_values": (TensorProto.FLOAT, (None, 3, 1024, 1024))},
+        {"pixel_values": (TensorProto.FLOAT, ("batch", 3, 1024, 1024))},
         "vision_encoder inputs",
     )
     _validate_io_spec(
         archive.model.graph.output,
         {
-            "image_embeddings.0": (TensorProto.FLOAT, (None, 32, 256, 256)),
-            "image_embeddings.1": (TensorProto.FLOAT, (None, 64, 128, 128)),
-            "image_embeddings.2": (TensorProto.FLOAT, (None, 256, 64, 64)),
+            "image_embeddings.0": (TensorProto.FLOAT, ("batch", 32, 256, 256)),
+            "image_embeddings.1": (TensorProto.FLOAT, ("batch", 64, 128, 128)),
+            "image_embeddings.2": (TensorProto.FLOAT, ("batch", 256, 64, 64)),
         },
         "vision_encoder outputs",
     )
@@ -408,21 +505,21 @@ def load_decoder_archive(model_dir: Path) -> OnnxArchive:
     _validate_io_spec(
         archive.model.graph.input,
         {
-            "input_points": (TensorProto.FLOAT, (None, 1, None, 2)),
-            "input_labels": (TensorProto.INT64, (None, 1, None)),
-            "input_boxes": (TensorProto.FLOAT, (None, None, 4)),
-            "image_embeddings.0": (TensorProto.FLOAT, (None, 32, 256, 256)),
-            "image_embeddings.1": (TensorProto.FLOAT, (None, 64, 128, 128)),
-            "image_embeddings.2": (TensorProto.FLOAT, (None, 256, 64, 64)),
+            "input_points": (TensorProto.FLOAT, ("batch", 1, None, 2)),
+            "input_labels": (TensorProto.INT64, ("batch", 1, None)),
+            "input_boxes": (TensorProto.FLOAT, ("batch", None, 4)),
+            "image_embeddings.0": (TensorProto.FLOAT, ("batch", 32, 256, 256)),
+            "image_embeddings.1": (TensorProto.FLOAT, ("batch", 64, 128, 128)),
+            "image_embeddings.2": (TensorProto.FLOAT, ("batch", 256, 64, 64)),
         },
         "decoder inputs",
     )
     _validate_io_spec(
         archive.model.graph.output,
         {
-            "iou_scores": (TensorProto.FLOAT, (None, None, 3)),
-            "pred_masks": (TensorProto.FLOAT, (None, None, None, None, None)),
-            "object_score_logits": (TensorProto.FLOAT, (None, None, 1)),
+            "iou_scores": (TensorProto.FLOAT, ("batch", None, 3)),
+            "pred_masks": (TensorProto.FLOAT, ("batch", None, None, None, None)),
+            "object_score_logits": (TensorProto.FLOAT, ("batch", None, 1)),
         },
         "decoder outputs",
     )

@@ -426,17 +426,27 @@ def test_edgetam_e2e(case_name: str, request, tmp_path: Path) -> None:
         )
         np.testing.assert_allclose(c_bx_masks, cpp_bx_masks, atol=1e-6)
 
-    # 3. Independent ONNXRuntime + Sam2ImageProcessorFast FP32 reference
+    # 3. Independent ONNXRuntime + Sam2ImageProcessorFast FP32 reference.
+    # Both `trtmc` CLI (`detail::read_image`) and the C/C++ SDK consumers pass ImageFormat::Float32
+    # pixels in [0, 1], so all three native paths use the matching float32 reference path.
     with evidence_stage("reference"):
-        ref_pt_u8_iou, ref_pt_u8_masks = _reference_run(
-            model_dir, image_path, point_xy=(point_x, point_y), float_input=False
+        ref_pt_f32_iou, ref_pt_f32_masks = _reference_run(
+            model_dir, image_path, point_xy=(point_x, point_y), float_input=True
         )
-        ref_pt_f32_iou, ref_pt_f32_masks = ref_pt_u8_iou, ref_pt_u8_masks
+        ref_pt_u8_iou, ref_pt_u8_masks = ref_pt_f32_iou, ref_pt_f32_masks
         ref_bx_f32_iou, ref_bx_f32_masks = _reference_run(
-            model_dir, image_path, box_xyxy=box_xyxy, float_input=False
+            model_dir, image_path, box_xyxy=box_xyxy, float_input=True
         )
 
     # Compute parity metrics (CLI point, SDK point, SDK box)
+    assert cli_ious.shape == (3,)
+    assert ref_pt_u8_iou.shape == (3,)
+    assert ref_bx_f32_iou.shape == (3,)
+    c_pt_ious = np.asarray(c_pt["iou_scores"], dtype=np.float32)
+    c_bx_ious = np.asarray(c_bx["iou_scores"], dtype=np.float32)
+    assert c_pt_ious.shape == (3,)
+    assert c_bx_ious.shape == (3,)
+
     best_pt_idx = int(np.argmax(ref_pt_u8_iou))
     best_bx_idx = int(np.argmax(ref_bx_f32_iou))
 
@@ -445,16 +455,12 @@ def test_edgetam_e2e(case_name: str, request, tmp_path: Path) -> None:
     cli_logit_mean = float(np.mean(np.abs(cli_masks - ref_pt_u8_masks)))
     cli_mask_iou = _binary_iou(cli_masks[best_pt_idx], ref_pt_u8_masks[best_pt_idx])
 
-    sdk_pt_iou_diff = float(
-        np.max(np.abs(np.asarray(c_pt["iou_scores"], np.float32) - ref_pt_f32_iou))
-    )
+    sdk_pt_iou_diff = float(np.max(np.abs(c_pt_ious - ref_pt_f32_iou)))
     sdk_pt_logit_max = float(np.max(np.abs(c_pt_masks - ref_pt_f32_masks)))
     sdk_pt_logit_mean = float(np.mean(np.abs(c_pt_masks - ref_pt_f32_masks)))
     sdk_pt_mask_iou = _binary_iou(c_pt_masks[best_pt_idx], ref_pt_f32_masks[best_pt_idx])
 
-    sdk_bx_iou_diff = float(
-        np.max(np.abs(np.asarray(c_bx["iou_scores"], np.float32) - ref_bx_f32_iou))
-    )
+    sdk_bx_iou_diff = float(np.max(np.abs(c_bx_ious - ref_bx_f32_iou)))
     sdk_bx_logit_max = float(np.max(np.abs(c_bx_masks - ref_bx_f32_masks)))
     sdk_bx_logit_mean = float(np.mean(np.abs(c_bx_masks - ref_bx_f32_masks)))
     sdk_bx_mask_iou = _binary_iou(c_bx_masks[best_bx_idx], ref_bx_f32_masks[best_bx_idx])
@@ -564,7 +570,7 @@ def test_edgetam_e2e(case_name: str, request, tmp_path: Path) -> None:
     record_evidence(
         "reference_comparison",
         {
-            "label": "point prompt (CLI uint8 vs ONNXRuntime FP32)",
+            "label": "point prompt (CLI float32 vs ONNXRuntime FP32)",
             "scope": "independent_reference",
             "enforced": True,
             "native": native_pt_overlay,

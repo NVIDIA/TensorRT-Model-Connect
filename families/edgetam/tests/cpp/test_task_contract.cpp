@@ -56,12 +56,17 @@ class FakeTrtModule final : public ITrtModule {
 
     std::vector<float> last_coords;
     std::vector<std::int32_t> last_labels;
+    float last_first_pixel{0.0F};
     std::vector<std::vector<float>> storage;
     bool inject_nan_iou{false};
     bool inject_nan_mask{false};
 
     TensorMap forward(const TensorMap& in) override {
         storage.clear();
+        if (in.count("pixel_values")) {
+            const auto& pv = in.at("pixel_values");
+            last_first_pixel = static_cast<const float*>(pv.data)[0];
+        }
         if (in.count("point_coords")) {
             const auto& c = in.at("point_coords");
             const auto* ptr = static_cast<const float*>(c.data);
@@ -252,6 +257,7 @@ void test_metadata_validation() {
 
 void test_pipeline_execution_and_validation() {
     auto ve = make_vision();
+    auto* ve_raw = ve.get();
     auto dec = make_decoder(64);
     auto* dec_raw = dec.get();
     EdgeTamPipeline pipe(std::move(ve), std::move(dec), valid_metadata(), "image_points_to_masks");
@@ -261,6 +267,16 @@ void test_pipeline_execution_and_validation() {
 
     std::vector<std::uint8_t> img_u8(20 * 40 * 3, 128);
     internal::ImageView view{img_u8.data(), img_u8.size(), 20, 40, 3, internal::ImageFormat::UInt8};
+
+    // Float32 input must preserve 0.5F without uint8 quantization to 128/255.
+    std::vector<float> img_f32(20 * 40 * 3, 0.5F);
+    internal::ImageView f32_view{
+        img_f32.data(), img_f32.size() * sizeof(float), 20, 40, 3, internal::ImageFormat::Float32};
+    internal::PointPrompt f32_pt{{10.0F, 5.0F}, true};
+    (void)pipe.run(internal::ImagePointsToMasksRequest{f32_view, {&f32_pt, 1}}, {});
+    const float expected_red_half = (0.5F - 0.485F) / 0.229F;
+    check(std::abs(ve_raw->last_first_pixel - expected_red_half) < 1e-5F,
+          "float32 preprocessing preserves exact 0.5F without byte quantization");
 
     // Point prompt scales (10, 5) -> (256, 256) and appends trailing pad (-1)
     internal::PointPrompt pts[2] = {{{10.0F, 5.0F}, true}, {{30.0F, 15.0F}, false}};

@@ -204,18 +204,30 @@ def load_config(model_dir: Path) -> EdgeTamConfig:
     pre = _read_json(model_dir / "preprocessor_config.json")
     proc = _read_json(model_dir / "processor_config.json")
 
-    model_type = raw.get("model_type")
-    _require_supported(model_type == "edgetam", f"model_type must be 'edgetam', got {model_type!r}")
-    architectures = raw.get("architectures")
-    if architectures is not None:
+    model_type = None
+    if "model_type" in raw:
+        model_type = raw["model_type"]
+        if not isinstance(model_type, str):
+            raise ValueError("edgetam config.model_type must be a string")
+        _require_supported(
+            model_type == "edgetam", f"model_type must be 'edgetam', got {model_type!r}"
+        )
+    has_edgetam_arch = False
+    if "architectures" in raw:
+        architectures = raw["architectures"]
         if not isinstance(architectures, list) or not all(
             isinstance(a, str) for a in architectures
         ):
             raise ValueError("edgetam config.architectures must be a list of strings")
+        has_edgetam_arch = "EdgeTamModel" in architectures
         _require_supported(
-            "EdgeTamModel" in architectures,
+            has_edgetam_arch,
             f"architectures must include 'EdgeTamModel', got {architectures!r}",
         )
+    _require_supported(
+        model_type == "edgetam" or has_edgetam_arch,
+        "config must specify model_type='edgetam' or architectures=['EdgeTamModel']",
+    )
 
     image_size = _require_pos_int(raw, "image_size", "config")
     _require_supported(image_size == 1024, f"only image_size=1024 is supported, got {image_size}")

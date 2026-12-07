@@ -122,6 +122,35 @@ def test_load_config_rejects_unsupported_topology(tmp_path: Path) -> None:
         load_config(tmp_path)
 
 
+def test_load_config_accepts_architecture_without_model_type(tmp_path: Path) -> None:
+    _write_valid_checkpoint(tmp_path)
+    data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    del data["model_type"]
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    cfg = load_config(tmp_path)
+    assert cfg.image_size == 1024
+
+    del data["architectures"]
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(NotImplementedError, match="model_type='edgetam' or architectures"):
+        load_config(tmp_path)
+
+    # Explicit null for model_type or architectures must be rejected, not treated as absent.
+    _write_valid_checkpoint(tmp_path)
+    data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    data["model_type"] = None
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="config.model_type must be a string"):
+        load_config(tmp_path)
+
+    _write_valid_checkpoint(tmp_path)
+    data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    data["architectures"] = None
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="config.architectures must be a list"):
+        load_config(tmp_path)
+
+
 def test_load_config_rejects_numeric_zero_for_optional_false_booleans(tmp_path: Path) -> None:
     _write_valid_checkpoint(tmp_path)
     pre = json.loads((tmp_path / "preprocessor_config.json").read_text(encoding="utf-8"))

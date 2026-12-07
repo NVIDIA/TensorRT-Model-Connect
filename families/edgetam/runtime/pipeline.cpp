@@ -146,13 +146,11 @@ std::vector<float> prepare_pixel_values(const internal::ImageView& image,
         if (image.byte_size != count * sizeof(float))
             throw std::invalid_argument("EdgeTAM float32 RGB input has the wrong byte size");
         const auto* values = static_cast<const float*>(image.data);
-        std::vector<std::uint8_t> bytes(count);
         for (std::size_t i = 0; i < count; ++i) {
             if (!std::isfinite(values[i]) || values[i] < 0.0F || values[i] > 1.0F)
                 throw std::invalid_argument("EdgeTAM float32 RGB values must lie in [0, 1]");
-            bytes[i] = static_cast<std::uint8_t>(std::lround(values[i] * 255.0F));
         }
-        return preprocess_uint8(bytes.data(), height, width, config);
+        return preprocess_float32(values, height, width, config);
     }
     throw std::invalid_argument("EdgeTAM requires 8-bit or float32 RGB input");
 }
