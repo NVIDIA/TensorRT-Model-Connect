@@ -4,11 +4,16 @@
 
 
 def check_stages(tmp_path):
+    from unittest.mock import patch
+
     import torch
+    import transformers
     from transformers import DFineConfig, DFineForObjectDetection, HGNetV2Config
+    from transformers.models.d_fine import modeling_d_fine
     from families.dfine.model import build_engine
     from families.dfine.tests.trt_check import execute
 
+    assert transformers.__version__ == "5.3.0"
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -56,8 +61,17 @@ def check_stages(tmp_path):
     }
     plan = build_engine(weights, config.to_dict(), 64, 96, debug=True)
     actual = execute(plan, {"pixel_values": image})
+    decoder_boxes = []
+    distance_to_boxes = modeling_d_fine.distance2bbox
+
+    def capture_boxes(*args, **kwargs):
+        boxes = distance_to_boxes(*args, **kwargs)
+        decoder_boxes.append(boxes)
+        return boxes
+
     with torch.inference_mode():
-        expected = model(image)
+        with patch.object(modeling_d_fine, "distance2bbox", capture_boxes):
+            expected = model(image)
         backbone = model.model.backbone(image, torch.ones(1, 64, 96, device="cuda"))
         projected = [
             layer(value[0]) for layer, value in zip(model.model.encoder_input_proj, backbone)
@@ -72,6 +86,8 @@ def check_stages(tmp_path):
     }
     references.update({f"backbone_{i}": value[0] for i, value in enumerate(backbone)})
     references.update({f"encoder_{i}": value for i, value in enumerate(encoded)})
+    assert len(decoder_boxes) == config.decoder_layers
+    references.update({f"decoder_boxes_{i}": value for i, value in enumerate(decoder_boxes)})
     references.update(
         {
             f"decoder_hidden_{i}": value

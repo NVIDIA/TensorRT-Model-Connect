@@ -65,7 +65,7 @@ def fixtures():
     return images + [images[0].copy()]
 
 
-def check_preprocessing(processor, images, runtime, tmp_path):
+def check_preprocessing(processor, images, native_build, tmp_path):
     rng = np.random.default_rng(399)
     probes = images[:3] + [
         rng.integers(0, 256, (967, 321, 3), dtype=np.uint8),
@@ -76,7 +76,7 @@ def check_preprocessing(processor, images, runtime, tmp_path):
         (image.astype(np.float32) / np.float32(255)).tofile(source)
         subprocess.run(
             [
-                str(runtime / "dfine_preprocess"),
+                str(native_build / "dfine_preprocess"),
                 str(source),
                 *map(str, image.shape[:2]),
                 str(target),
@@ -162,8 +162,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "dfine"
     assert (runtime / "libtrtmc_model_dfine.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "dfine_preprocess", "dfine_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     images = fixtures()
-    check_preprocessing(RTDetrImageProcessor.from_pretrained(root), images, runtime, tmp_path)
+    check_preprocessing(RTDetrImageProcessor.from_pretrained(root), images, native_build, tmp_path)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -220,7 +225,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "inputs.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(runtime / "dfine_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "dfine_e2e"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -233,7 +238,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(image_file)
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "detect",
             str(bundle),
             "--runtime-root",

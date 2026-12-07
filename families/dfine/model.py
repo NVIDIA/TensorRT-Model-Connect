@@ -456,6 +456,10 @@ def build(request, writer):
     processor = json.loads((root / "preprocessor_config.json").read_text())
     validate(config, processor)
     weights = load_weights(root)
+    class_width = weights[f"model.decoder.class_embed.{config['decoder_layers'] - 1}.weight"].shape[0]
+    labels = config["id2label"]
+    if set(labels) != {str(label) for label in range(class_width)}:
+        raise ValueError("dfine checkpoint id2label keys must cover the class head outputs")
     plan = build_engine(weights, config, height, width, verbose=request.verbose)
     writer.set_header(family="dfine", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
@@ -466,7 +470,7 @@ def build(request, writer):
             "height": height,
             "width": width,
             "queries": config["num_queries"],
-            "labels": len(config["id2label"]),
-            "id2label": config["id2label"],
+            "labels": class_width,
+            "id2label": labels,
         },
     )
