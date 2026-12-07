@@ -254,10 +254,13 @@ def build(request, writer):
     eos = [eos] if isinstance(eos, int) else eos
     if not eos or any(type(token) is not int or not 0 <= token < config["vocab_size"] for token in eos):
         raise ValueError("bitnet requires valid EOS labels")
+    bos = config.get("bos_token_id")
+    if type(bos) is not int or not 0 <= bos < config["vocab_size"]:
+        raise ValueError("bitnet requires a valid BOS label")
     weights = load_weights(root, config)
     writer.set_header(family="bitnet", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "key_width": kv_width, "value_width": kv_width, "max_sequence_length": capacity,
-        "bos_token_id": config["bos_token_id"], "eos_token_ids": eos})
+        "bos_token_id": bos, "eos_token_ids": eos})
