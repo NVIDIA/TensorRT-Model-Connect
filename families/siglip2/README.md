@@ -169,3 +169,32 @@ ImageNet zero-shot (1000 held-out validation images, one per class, prompt
 top-1 68.7% to 68.8% for fp16 against 68.6% for PyTorch fp32, the same class for 99.6%
 to 99.8% of the images, embedding cosine 0.99995 on average (lowest 0.9994); no non-finite output on
 noise, black and white images and long or empty prompts.
+
+## FP8 quantization
+
+`--quantization fp8` quantizes q/k/v/`out_proj`, `fc1` and `fc2` of the 12 encoder
+layers of both towers: per-tensor FP8 weights (amax / 448, with a floor of 2^-24) made
+at build time and static per-tensor activation scales from `fp8_activation_scales.json`
+(ModelOpt `FP8_DEFAULT_CFG`, max calibration on 500 ImageNet validation images and
+`a photo of a <class>.` prompts, disjoint from the evaluation data; image layer 9
+`mlp.fc2` stays fp16 as an outlier). The patch-embedding Linear, the token embedding
+table, the position tables, the layer norms, the attention matmuls, the attention-pooling
+head and the text head stay fp16. Most of the checkpoint's weight is the 256000 x 768
+token embedding table, a gather that FP8 does not change, so the bundle shrinks by 21%
+only.
+
+Batch 1, TensorRT 11.4, both engines together (fp16 is the default build):
+
+| GPU | fp16 ms | FP8 ms | FP8 vs fp16 | bundle MiB fp16 / FP8 |
+|---|---|---|---|---|
+| B200 | 0.746 | 0.650 | 1.15x | 751.9 / 594.4 |
+| B300 | 0.686 | 0.615 | 1.12x | 751.9 / 594.4 |
+
+ImageNet zero-shot as above: top-1 68.5% with FP8 against 68.6% for PyTorch fp32, the
+same class for 93% of the images, image embedding cosine 0.995 on average (lowest
+0.974); no non-finite output.
+
+### NVFP4
+
+Not built: the encoders are short at batch 1 and most of the bundle is the token
+embedding table.

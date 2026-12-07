@@ -96,7 +96,7 @@ class Engine:
         return [json.dumps(layer) for layer in info["Layers"]]
 
 
-def run_tiny(torch, weights, cfg, precision) -> dict:
+def run_tiny(torch, weights, cfg, precision, quant_ctx=None) -> dict:
     """Build both tiny engines at ``precision`` and run them on fixed random inputs."""
     generator = torch.Generator(device="cuda").manual_seed(0)
     vision = cfg["vision"]
@@ -112,6 +112,8 @@ def run_tiny(torch, weights, cfg, precision) -> dict:
         generator=generator,
     )
     kwargs = {"precision": precision}
+    if quant_ctx is not None:
+        kwargs["quant_ctx"] = quant_ctx
     vision_plan = model_module.build_vision_engine(weights, cfg, **kwargs)
     text_plan = model_module.build_text_engine(weights, cfg, **kwargs)
     return {
