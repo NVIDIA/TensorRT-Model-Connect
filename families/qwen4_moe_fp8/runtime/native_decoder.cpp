@@ -19,7 +19,13 @@ struct SavedTensor {
     Tensor view() { return {bytes.data(), shape, dtype}; }
 };
 
-using Cache = std::unordered_map<std::string, SavedTensor>;
+struct CacheField {
+    std::string output;
+    DeviceTensor committed;
+    DeviceTensor candidate;
+};
+
+using Cache = std::unordered_map<std::string, CacheField>;
 using Module = std::unique_ptr<ITrtModule>;
 
 nlohmann::json metadata(const NativeDecoder::ReadSection& read, const char* key) {
@@ -46,6 +52,30 @@ void require_shape(const Tensor& t, DType type, std::vector<std::int64_t> shape)
     if (!t.data || t.dtype != type || t.shape != shape)
         throw std::runtime_error("Unexpected native Qwen4 FP8 stage output");
 }
+void check_cuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+void clear(DeviceTensor& buffer) {
+    check_cuda(cudaMemsetAsync(buffer.data(), 0, buffer.nbytes(), buffer.stream()),
+               "Cannot clear Qwen4 FP8 state");
+}
+
+CacheField make_cache_field(ITrtModule& module, const std::string& name, DType dtype,
+                            const std::vector<std::int64_t>& shape) {
+    const auto output = "new_" + name;
+    if (!module.has_input(name) || !module.has_output(output) ||
+        module.tensor_dtype(name) != dtype || module.tensor_dtype(output) != dtype ||
+        module.tensor_shape(name) != shape || module.tensor_shape(output) != shape)
+        throw std::runtime_error("Invalid Qwen4 FP8 cache tensor " + name);
+    CacheField field{output, DeviceTensor(shape, dtype, module.stream()),
+                     DeviceTensor(shape, dtype, module.stream())};
+    if (!field.committed.ok() || !field.candidate.ok())
+        throw std::runtime_error("Cannot allocate Qwen4 FP8 cache tensor " + name);
+    clear(field.committed);
+    return field;
+}
 } // namespace
 struct NativeDecoder::Impl {
     ReadSection read;
@@ -55,10 +85,10 @@ struct NativeDecoder::Impl {
     std::vector<std::string> kinds;
     NgramLookup ngram;
     std::array<std::int32_t, 2> history;
-    std::vector<float> rotary;
+    DeviceTensor rotary;
+    std::vector<Cache> caches;
     Module embed, head;
     std::vector<Module> layers;
-    std::vector<Cache> caches;
 
     Impl(IBackend& backend, const ReadSection& sections, ReadRows rows,
          const nlohmann::json& layout)
@@ -82,22 +112,34 @@ struct NativeDecoder::Impl {
         };
         embed = load("embed");
         head = load("head");
-        rotary.resize(static_cast<std::size_t>(capacity) * 64);
+        rotary = DeviceTensor({capacity, 64}, DType::kFloat32, embed->stream());
+        if (!rotary.ok())
+            throw std::runtime_error("Cannot allocate Qwen4 FP8 rotary cache");
+        clear(rotary);
         for (std::size_t i = 0; i < kinds.size(); ++i) {
-            Cache c;
+            auto layer = load("layer." + std::to_string(i));
+            Cache cache;
+            auto add = [&](const std::string& name, DType dtype, std::vector<std::int64_t> shape) {
+                cache.emplace(name, make_cache_field(*layer, name, dtype, shape));
+            };
             if (kinds[i] == "linear_attention") {
-                c.emplace("history", zeros(DType::kBFloat16, {3, 8192}));
-                c.emplace("state", zeros(DType::kFloat32, {32, 128, 128}));
+                add("history", DType::kBFloat16, {3, 8192});
+                add("state", DType::kFloat32, {32, 128, 128});
             } else if (kinds[i] == "full_attention") {
                 for (const char* name : {"key", "value"})
-                    c.emplace(name, zeros(DType::kBFloat16, {capacity, 2, 256}));
-                c.emplace("index_key", zeros(DType::kBFloat16, {capacity, 128}));
+                    add(name, DType::kBFloat16, {capacity, 2, 256});
+                add("index_key", DType::kBFloat16, {capacity, 128});
+                if (!layer->has_input("rotary") ||
+                    layer->tensor_dtype("rotary") != rotary.dtype() ||
+                    layer->tensor_shape("rotary") != rotary.shape())
+                    throw std::runtime_error("Invalid Qwen4 FP8 rotary input");
+                layer->bind_external("rotary", rotary.data());
             } else
                 throw std::invalid_argument("Unrecognized Qwen4 FP8 attention type");
             if (i == 1)
-                c.emplace("lexical_history", zeros(DType::kBFloat16, {9, 8192}));
-            caches.push_back(std::move(c));
-            layers.push_back(load("layer." + std::to_string(i)));
+                add("lexical_history", DType::kBFloat16, {9, 8192});
+            caches.push_back(std::move(cache));
+            layers.push_back(std::move(layer));
         }
         history = ngram.initial_history();
     }
@@ -116,10 +158,10 @@ void NativeDecoder::reset() {
     auto& d = *impl_;
     d.used = 0;
     d.history = d.ngram.initial_history();
-    std::fill(d.rotary.begin(), d.rotary.end(), 0.F);
+    clear(d.rotary);
     for (auto& layer : d.caches)
-        for (auto& field : layer)
-            std::fill(field.second.bytes.begin(), field.second.bytes.end(), 0);
+        for (auto& [name, field] : layer)
+            clear(field.committed);
 }
 std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
                                           const std::vector<Position>& positions,
@@ -152,43 +194,36 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         throw std::runtime_error("Invalid Qwen4 FP8 lexical row data");
     std::vector<std::int32_t> lexical_indices(words.begin(), words.end());
     std::iota(slot.begin(), slot.end(), d.used);
-    // Write only uncommitted rotary slots. A retry overwrites them, and no
-    // preceding causal query can attend to a block containing a future slot.
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        const auto row = rotary_row(positions[i], d.theta);
-        std::copy(row.begin(), row.end(),
-                  d.rotary.begin() + static_cast<std::size_t>(slot[i]) * 64);
-    }
-    const auto embedded =
-        d.embed->forward({{"ids", {const_cast<std::int32_t*>(ids.data()), {n}, DType::kInt32}},
-                          {"media_mask", {mask.data(), {n, 1}, DType::kInt32}},
-                          {"media_vectors", {vectors.data(), {n, 2048}, DType::kBFloat16}}});
+    const TensorMap embed_inputs{
+        {"ids", {const_cast<std::int32_t*>(ids.data()), {n}, DType::kInt32}},
+        {"media_mask", {mask.data(), {n, 1}, DType::kInt32}},
+        {"media_vectors", {vectors.data(), {n, 2048}, DType::kBFloat16}},
+    };
+    // Only this uncommitted slot changes. The embedding forward synchronizes
+    // the shared stream before the stack row can go out of scope.
+    const auto row = rotary_row(positions.front(), d.theta);
+    auto* rotary_slot =
+        static_cast<float*>(d.rotary.data()) + static_cast<std::size_t>(d.used) * 64;
+    check_cuda(cudaMemcpyAsync(rotary_slot, row.data(), row.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, d.rotary.stream()),
+               "Cannot upload Qwen4 FP8 rotary row");
+    const auto embedded = d.embed->forward(embed_inputs);
     auto hyper = embedded.at("hyper");
     require_shape(hyper, DType::kBFloat16, {n, 8192});
     SavedTensor working;
-    std::vector<Cache> next;
-    next.reserve(d.layers.size());
     for (std::size_t i = 0; i < d.layers.size(); ++i) {
         TensorMap inputs{{"hyper", hyper}};
         if (i == 1)
             inputs.emplace("lexical_indices",
                            Tensor{lexical_indices.data(), {n, 2048}, DType::kInt32});
-        if (d.kinds[i] == "full_attention") {
+        if (d.kinds[i] == "full_attention")
             inputs.emplace("position", Tensor{slot.data(), {n}, DType::kInt32});
-            inputs.emplace("rotary", Tensor{d.rotary.data(), {d.capacity, 64}, DType::kFloat32});
+        auto& layer = *d.layers[i];
+        for (auto& [name, field] : d.caches[i]) {
+            layer.bind_external(name, field.committed.data());
+            layer.bind_external(field.output, field.candidate.data());
         }
-        for (auto& field : d.caches[i])
-            inputs.emplace(field.first, field.second.view());
-        const auto output = d.layers[i]->forward(inputs);
-        Cache updated;
-        for (auto& [name, current] : d.caches[i]) {
-            const auto& value = output.at("new_" + name);
-            require_shape(value, current.dtype, current.shape);
-            auto copy = zeros(current.dtype, current.shape);
-            std::memcpy(copy.bytes.data(), value.data, copy.bytes.size());
-            updated.emplace(name, std::move(copy));
-        }
-        next.push_back(std::move(updated));
+        const auto output = layer.forward(inputs);
         const auto& result = output.at("hyper_out");
         require_shape(result, DType::kBFloat16, {n, 8192});
         if (working.bytes.empty())
@@ -205,7 +240,10 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         result.resize(d.vocab);
         std::memcpy(result.data(), logits.data, logits.nbytes());
     }
-    d.caches.swap(next);
+    // A failed layer or head leaves every committed input buffer unchanged.
+    for (auto& layer : d.caches)
+        for (auto& [name, field] : layer)
+            std::swap(field.committed, field.candidate);
     d.history = lexical.history;
     d.used += static_cast<int>(n);
     return result;

@@ -16,9 +16,16 @@ CHANNELS = 2 * _K + _V
 def _decay(g, activation, log_rate):
     zero, one = g.constant(0, np.float32), g.constant(1, np.float32)
     small = g.unary(g.unary(g.unary(activation, "ABS"), "NEG"), "EXP")
-    softplus = g.elt(
-        g.elt(activation, zero, "MAX"), g.unary(g.elt(one, small, "SUM"), "LOG"), "SUM"
-    )
+    sum_one = g.elt(one, small, "SUM")
+    log_sum = g.unary(sum_one, "LOG")
+    # Restore the lost low bits of small when the FP32 addition rounds it.
+    rounded_small = g.elt(sum_one, one, "SUB")
+    nonzero = g.elt(rounded_small, zero, "GREATER")
+    divisor = g.select(nonzero, rounded_small, one)
+    correction = g.select(nonzero, g.elt(log_sum, divisor, "DIV"), one)
+    accurate_log = g.elt(small, correction, "PROD")
+    log_term = g.select(g.elt(small, g.constant(0.0625, np.float32), "LESS"), accurate_log, log_sum)
+    softplus = g.elt(g.elt(activation, zero, "MAX"), log_term, "SUM")
     cutoff = g.constant(-16.0, np.float32)
     safe_softplus = g.elt(softplus, g.constant(np.finfo(np.float32).tiny, np.float32), "MAX")
     log_softplus = g.select(

@@ -132,6 +132,24 @@ struct Tokenizer::Impl {
             if (item.value("special", false))
                 special_ids.insert(id);
         }
+        // The compatibility file covers only the known added tokens. The
+        // provider registers the remaining vocabulary IDs as control markers,
+        // but keeps their literal text even when decoding skips known specials.
+        if (vocabulary.size() == 248044) {
+            const auto first_missing = vocabulary.size() + added.size();
+            if (first_missing < 248077)
+                throw std::invalid_argument("Incomplete Qwen4 FP8 compatibility vocabulary");
+            for (auto id = static_cast<int32_t>(first_missing); id < 248320; ++id) {
+                const auto marker = "<|reserved_token_" + std::to_string(id) + "|>";
+                if (vocab.count(marker) ||
+                    std::any_of(added.begin(), added.end(),
+                                [&](const auto& t) { return t.first == marker; }))
+                    throw std::invalid_argument("Duplicate Qwen4 FP8 reserved token");
+                added.emplace_back(marker, id);
+                inverse.emplace(id, marker);
+                longest_token = std::max(longest_token, marker.size());
+            }
+        }
         int extra = 256;
         for (int b = 0; b < 256; ++b) {
             const bool literal = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;

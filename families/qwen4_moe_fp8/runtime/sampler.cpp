@@ -61,13 +61,14 @@ float sanitized_min_p(float min_p) {
 }
 
 bool top_p_enabled(float top_p) {
-    return top_p > 0.0F && top_p < 1.0F - kSamplingEpsilon;
+    return top_p > 0.0F && top_p < 1.0F;
 }
 
 bool greedy_equivalent(const Qwen4Fp8SamplingParams& params) {
     const float temperature = sanitized_temperature(params.temperature);
     const float top_p = sanitized_top_p(params.top_p);
-    return params.top_k == 1 || temperature < kSamplingEpsilon || top_p <= 0.0F;
+    return temperature < kSamplingEpsilon || top_p <= 0.0F ||
+           (params.top_k == 1 && !top_p_enabled(top_p));
 }
 
 void topk_indices_and_softmax(FilteredDistribution& dist, const float* logits, int32_t n, int32_t k,
@@ -147,7 +148,8 @@ FilteredDistribution build_filtered_distribution(const float* logits, int32_t vo
     const float temperature = sanitized_temperature(params.temperature);
     const float top_p = sanitized_top_p(params.top_p);
     const float min_p = sanitized_min_p(params.min_p);
-    const int32_t k = params.top_k <= 0 ? n : std::min(params.top_k, n);
+    const bool unrestricted_k = params.top_k <= 0 || (params.top_k == 1 && top_p_enabled(top_p));
+    const int32_t k = unrestricted_k ? n : std::min(params.top_k, n);
     FilteredDistribution dist;
     topk_indices_and_softmax(dist, logits, n, k, temperature);
     int32_t keep = apply_min_p(dist, k, min_p);

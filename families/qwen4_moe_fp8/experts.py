@@ -15,8 +15,16 @@ def _round_activations(graph, rows, features):
     values = g.reshape(g.f32(rows), (-1, features // BLOCK_SIZE, BLOCK_SIZE))
     magnitude = g.unary(values, "ABS")
     mx = g.reduce(magnitude, "MAX", 2, keepdims=True)
-    inv_max = g.constant(1 / E4M3_MAX, np.float32)
-    scale = g.elt(g.elt(mx, inv_max, "PROD"), g.constant(MIN_SCALE, np.float32), "MAX")
+    tiled = (1, 1, 1)
+    floor = g.constant(np.full(tiled, MIN_SCALE, np.float32))
+    max_code = g.constant(np.full(tiled, E4M3_MAX, np.float32))
+    one = g.constant(np.ones(tiled, np.float32))
+    floor_cutoff = g.constant(E4M3_MAX * MIN_SCALE, np.float32)
+    use_floor = g.elt(mx, floor_cutoff, "LESS")
+    # Integrate the scale floor into the division. A constant divisor is
+    # lowered to reciprocal multiplication and can move an exact FP8 midpoint.
+    divisor = g.select(use_floor, one, max_code)
+    scale = g.elt(g.select(use_floor, floor, mx), divisor, "DIV")
     scaled = g.elt(magnitude, scale, "DIV")
 
     # Binary search the representable E4M3 magnitudes. Exact midpoint ties

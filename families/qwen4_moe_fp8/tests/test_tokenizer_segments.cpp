@@ -13,7 +13,7 @@
 namespace {
 using Json = nlohmann::json;
 
-std::string fixture() {
+std::string fixture(int base = 256, int count = 2) {
     Json vocabulary = Json::object();
     int next = 256;
     for (int byte = 0; byte < 256; ++byte) {
@@ -23,6 +23,16 @@ std::string fixture() {
         icu::UnicodeString(literal ? byte : next++).toUTF8String(token);
         vocabulary[token] = byte;
     }
+    for (int id = 256; id < base; ++id)
+        vocabulary["test-vocabulary-id-" + std::to_string(id)] = id;
+    Json tokens = Json::array({
+        {{"id", base}, {"content", "<|im_end|>"}, {"special", true}},
+        {{"id", base + 1}, {"content", u8"\u00e9!"}, {"special", false}},
+    });
+    for (int i = 2; i < count; ++i)
+        tokens.push_back({{"id", base + i},
+                          {"content", "<|fixture_special_" + std::to_string(i) + "|>"},
+                          {"special", true}});
     return Json{
         {"normalizer", nullptr},
         {"model",
@@ -51,10 +61,7 @@ std::string fixture() {
               })},
          }},
         {"decoder", {{"type", "ByteLevel"}}},
-        {"added_tokens", Json::array({
-                             {{"id", 256}, {"content", "<|im_end|>"}, {"special", true}},
-                             {{"id", 257}, {"content", u8"\u00e9!"}, {"special", false}},
-                         })},
+        {"added_tokens", tokens},
     }
         .dump();
 }
@@ -73,6 +80,25 @@ int main() {
     const auto added = tokenizer.encode(u8"\u00e9!", 1);
     if (added != std::vector<int32_t>{257} || tokenizer.decode(added) != u8"\u00e9!")
         throw std::runtime_error("Nonspecial added tokens must decode as literal text");
+    const trtmc::qwen4_moe_fp8::Tokenizer provider_tokenizer(fixture(248044, 33));
+    for (int32_t id = 248077; id < 248320; ++id) {
+        const std::string reserved = "<|reserved_token_" + std::to_string(id) + "|>";
+        if (provider_tokenizer.decode({id}) != reserved ||
+            provider_tokenizer.encode(reserved, 1, true) != std::vector<int32_t>{id})
+            throw std::runtime_error("Reserved IDs must match the provider's encode and decode");
+        const std::vector<int32_t> literal(reserved.begin(), reserved.end());
+        if (provider_tokenizer.encode(reserved, 32, false) != literal)
+            throw std::runtime_error("A reserved marker in a data segment must stay literal");
+    }
+    bool rejected = false;
+    try {
+        (void)provider_tokenizer.decode({248320});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    if (!rejected)
+        throw std::runtime_error("An ID outside the provider vocabulary must fail");
+
     try {
         (void)tokenizer.encode(marker, 1, false);
     } catch (const std::length_error&) {

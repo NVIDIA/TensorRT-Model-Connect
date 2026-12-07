@@ -82,26 +82,29 @@ int main() {
     params.temperature = 1.0F;
     params.top_k = 1;
     params.top_p = 0.9F;
-    params.seed = 42;
-    const auto sampler = trtmc::create_qwen4_fp8_sampler(params);
-    constexpr float logits[]{0.0F, 0.0F};
-    for (int trial = 0; trial < 16; ++trial)
-        if (sampler->sample(logits, 2, params).token_id != 0)
-            throw std::runtime_error("top_k=1 must retain just the first maximum");
+    params.seed = 11097318;
+    const auto nucleus = trtmc::create_qwen4_fp8_sampler(params);
+    constexpr float logits[]{0.0F, -0.01F};
+    const auto sampled = nucleus->sample(logits, 2, params);
+    if (sampled.token_id != 1 || sampled.logprob >= 0.0F)
+        throw std::runtime_error("Top-p with default top-k must sample the full vocabulary");
+
+    params.top_p = 1.0F;
+    const auto greedy = trtmc::create_qwen4_fp8_sampler(params);
     constexpr float separated_logits[]{10.0F, 9.0F};
-    if (sampler->sample(separated_logits, 2, params).logprob != 0.0F)
+    if (greedy->sample(separated_logits, 2, params).logprob != 0.0F)
         throw std::runtime_error("A one-token distribution must have zero log probability");
 
-    params.top_k = 2;
-    params.top_p = 1.0F;
     // This seed's first 32-bit draw is 0xffffffcf, which rounds to one in the old FP32 conversion.
-    params.seed = 11097318;
+    params.top_k = 3;
     const auto stochastic = trtmc::create_qwen4_fp8_sampler(params);
-    constexpr float underflow_logits[]{0.0F, -1000.0F};
-    if (stochastic->sample(underflow_logits, 2, params).token_id != 0)
-        throw std::runtime_error("A stochastic draw must exclude zero-probability tokens");
+    constexpr float underflow_logits[]{0.0F, -2.0F, -1000.0F};
+    if (stochastic->sample(underflow_logits, 3, params).token_id != 1)
+        throw std::runtime_error(
+            "An exhausted stochastic draw must fall back to the last positive token");
 
     stochastic->reset();
+    params.top_k = 2;
     constexpr float positive_tail_logits[]{0.0F, -20.0F};
     if (stochastic->sample(positive_tail_logits, 2, params).token_id != 0)
         throw std::runtime_error("The random draw must stay strictly below one");

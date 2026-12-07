@@ -25,7 +25,7 @@ def test_large_bf16_rms_and_per_block_fp8_rounding():
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     graph = Graph(network, None)
-    inp = network.add_input("input_values", trt.float32, (3, 128))
+    inp = network.add_input("input_values", trt.float32, (5, 128))
     dots = network.add_input("dots", trt.float32, (1, 4))
     rotary = network.add_input("angles", trt.float32, (1, 64))
     query = network.add_input("query_values", trt.float32, (1, 1, 128))
@@ -60,8 +60,10 @@ def test_large_bf16_rms_and_per_block_fp8_rounding():
     assert engine is not None
     context = engine.create_execution_context()
     assert context is not None
-    values = np.zeros((3, 128), dtype=np.float32)
+    values = np.zeros((5, 128), dtype=np.float32)
     values[0, :5] = [448, 1.0625, 1.1875, -1.0625, -1.1875]
+    values[3, :3] = [49, 133 / 1024, -133 / 1024]
+    values[4, :2] = [2**-124, -(2**-125)]
     values[1, :3] = [float(2**100), float(2**99), -float(2**98)]
     values[2] = float(2**100)
     x = torch.as_tensor(values, device="cuda")
@@ -178,8 +180,8 @@ def test_delta_decay_stays_finite_when_rate_and_softplus_cancel():
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     graph = Graph(network, None)
-    activation = network.add_input("activation", trt.float32, (1, 4))
-    log_rate = network.add_input("log_rate", trt.float32, (1, 4))
+    activation = network.add_input("activation", trt.float32, (1, 5))
+    log_rate = network.add_input("log_rate", trt.float32, (1, 5))
     output = _decay(graph, activation, log_rate)
     output.name = "decay"
     network.mark_output(output)
@@ -191,8 +193,8 @@ def test_delta_decay_stays_finite_when_rate_and_softplus_cancel():
     assert engine is not None
     context = engine.create_execution_context()
     assert context is not None
-    a = torch.tensor([[-100.0, -500.0, 4.0, -1.0]], device="cuda")
-    rate = torch.tensor([[100.0, 505.0, 0.2, -0.5]], device="cuda")
+    a = torch.tensor([[-100.0, -500.0, 4.0, -1.0, -15.0]], device="cuda")
+    rate = torch.tensor([[100.0, 505.0, 0.2, -0.5, 15.0]], device="cuda")
     out = torch.empty_like(a)
     assert context.set_tensor_address("activation", a.data_ptr())
     assert context.set_tensor_address("log_rate", rate.data_ptr())
