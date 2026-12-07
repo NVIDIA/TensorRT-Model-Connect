@@ -494,6 +494,7 @@ def _runtime_config(
         "precision": "bf16",
         "engine_backend": backend,
         **({"denoiser_residual_layout": "fp32_v1"} if profile.fp32_residual else {}),
+        **({"turbo_noise": "philox_cuda_bf16_v1"} if profile.online_attention else {}),
         "trt_version": trt_version,
         "trt_abi": trt_abi,
         **extra,

@@ -72,6 +72,8 @@ def test_runtime_metadata_never_enables_turbo_cache_or_unauthenticated_ref_workf
     standard_turbo = staged_build._runtime_config(
         **arguments, backend="trt", turbo_identity={"lora_strength": 1.0}
     )
+    assert standard_turbo["turbo_noise"] == "philox_cuda_bf16_v1"
+    assert "turbo_noise" not in original and "turbo_noise" not in turbo
     assert standard_turbo["denoiser_residual_layout"] == "fp32_v1"
     assert "denoiser_residual_layout" not in original and "denoiser_residual_layout" not in turbo
     assert standard_turbo["engine_backend"] == "trt"
