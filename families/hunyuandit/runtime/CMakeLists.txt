@@ -41,5 +41,7 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_hunyuandit_tokenize PRIVATE nlohmann_json::nlohmann_json ICU::uc)
   target_compile_options(test_hunyuandit_tokenize PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(test_hunyuandit_tokenize PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  # Family CI builds the CTest target before the E2E tokenizer parity check.
+  add_dependencies(test_hunyuandit_scheduler test_hunyuandit_tokenize)
   add_dependencies(trtmc_model_hunyuandit test_hunyuandit_tokenize)
 endif()
