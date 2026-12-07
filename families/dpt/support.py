@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("DPTForDepthEstimation",),
     tasks=("monocular_depth",),
     default_task="monocular_depth",
+    default_precision="fp16",
 )
