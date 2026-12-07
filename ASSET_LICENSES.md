@@ -505,3 +505,8 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 - `families/esmfold2/tests/data/ubiquitin.txt`
 
 <!-- Collaborative review anchor: batch 2. -->
+
+## Wav2Vec2 Conformer E2E speech
+
+`families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
+the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
