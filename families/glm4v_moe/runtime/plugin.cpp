@@ -4,6 +4,7 @@
  */
 #include "families/glm4v_moe/runtime/pipeline.h"
 #include "trtmc/runtime/family_factory.h"
+
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes)
@@ -19,5 +20,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         c.at("eos_token_ids") != nlohmann::json::array({151329, 151336, 151338}))
         throw std::runtime_error("glm4v_moe invalid runtime profile");
     return new trtmc::glm4v_moe::Pipeline(context.reader, context.backend,
-                                         trtmc::glm4v_moe::Tokenizer(json("tokenizer.json")));
+                                          trtmc::glm4v_moe::Tokenizer(json("tokenizer.json")));
 }

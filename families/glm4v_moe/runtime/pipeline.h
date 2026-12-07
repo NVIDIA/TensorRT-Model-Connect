@@ -13,6 +13,7 @@ class Pipeline final : public IVisionLanguageGeneration {
     Pipeline(BundleReader, IBackend&, Tokenizer);
     TextResult generate(const std::string&, const float*, std::int32_t, std::int32_t,
                         const TextGenerationConfig& = {}) override;
+
   private:
     std::unique_ptr<ITrtModule> load(const std::string&);
     std::int32_t predict(std::vector<std::int32_t>&, std::vector<std::uint16_t>&);

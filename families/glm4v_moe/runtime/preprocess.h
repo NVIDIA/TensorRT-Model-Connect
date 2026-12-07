@@ -4,4 +4,6 @@
  */
 #pragma once
 #include <vector>
-namespace trtmc::glm4v_moe { std::vector<float> preprocess(const float*, int, int); }
+namespace trtmc::glm4v_moe {
+std::vector<float> preprocess(const float*, int, int);
+}

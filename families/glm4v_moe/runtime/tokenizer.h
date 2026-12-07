@@ -7,11 +7,11 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
+#include <unicode/regex.h>
 #include <unordered_map>
 #include <vector>
-#include <nlohmann/json.hpp>
-#include <unicode/regex.h>
 
 namespace trtmc::glm4v_moe {
 class Tokenizer {
@@ -19,8 +19,10 @@ class Tokenizer {
     explicit Tokenizer(const nlohmann::json&);
     std::vector<std::int32_t> encode(const std::string&) const;
     std::vector<std::int32_t> encode_prompt(const std::string&, bool chat = false,
-                                           const std::string& system = {}, bool thinking = true) const;
+                                            const std::string& system = {},
+                                            bool thinking = true) const;
     std::string decode(const std::vector<std::int32_t>&) const;
+
   private:
     std::array<std::string, 256> symbols_;
     std::array<std::int32_t, 256> bytes_{};
@@ -32,4 +34,4 @@ class Tokenizer {
     std::vector<bool> special_, added_id_;
     std::unique_ptr<icu::RegexPattern> pattern_;
 };
-}
+} // namespace trtmc::glm4v_moe

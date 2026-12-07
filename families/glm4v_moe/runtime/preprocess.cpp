@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/glm4v_moe/runtime/preprocess.h"
+
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -24,14 +25,22 @@ std::vector<float> preprocess(const float* pixels, int height, int width) {
     output.reserve(256 * 1176);
     // Group patches by their 2x2 spatial merger, then C,T,patch-Y,patch-X.
     // The processor duplicates a still image for its two temporal samples.
-    for (int group_y = 0; group_y < 8; ++group_y) for (int group_x = 0; group_x < 8; ++group_x)
-        for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx)
-            for (int c = 0; c < 3; ++c) for (int t = 0; t < 2; ++t)
-                for (int y = 0; y < 14; ++y) for (int x = 0; x < 14; ++x) {
-                    const int iy = (group_y * 2 + dy) * 14 + y;
-                    const int ix = (group_x * 2 + dx) * 14 + x;
-                    output.push_back((static_cast<float>(bytes[(iy * 224 + ix) * 3 + c]) / 255.0F - mean[c]) / deviation[c]);
-                }
+    for (int group_y = 0; group_y < 8; ++group_y)
+        for (int group_x = 0; group_x < 8; ++group_x)
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx)
+                    for (int c = 0; c < 3; ++c)
+                        for (int t = 0; t < 2; ++t)
+                            for (int y = 0; y < 14; ++y)
+                                for (int x = 0; x < 14; ++x) {
+                                    const int iy = (group_y * 2 + dy) * 14 + y;
+                                    const int ix = (group_x * 2 + dx) * 14 + x;
+                                    output.push_back(
+                                        (static_cast<float>(bytes[(iy * 224 + ix) * 3 + c]) /
+                                             255.0F -
+                                         mean[c]) /
+                                        deviation[c]);
+                                }
     return output;
 }
-}
+} // namespace trtmc::glm4v_moe
