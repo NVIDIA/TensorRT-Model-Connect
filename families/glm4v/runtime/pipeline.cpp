@@ -65,6 +65,8 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
             static_cast<std::size_t>(config_.capacity))
         throw internal::ConfigError(
             "glm4v prompt and generation exceed the bundle sequence capacity");
+    if (!pixels || height != 224 || width != 224)
+        throw internal::ConfigError("glm4v requires a 224x224 RGB image");
     auto prepared = preprocess(pixels, height, width);
     auto images = output(vision_->forward({{"pixel_values", tensor(prepared.data(), {256, 1176})}}),
                          "image_features", {1, config_.latent_queries, config_.hidden_size});

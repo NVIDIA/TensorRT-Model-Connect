@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -72,8 +73,10 @@ int main(int argc, char** argv) {
             try {
                 task->generate(prompt, mode == 0 ? nullptr : pixels.data(), mode == 1 ? 0 : first_h,
                                first_w, config);
-            } catch (const std::exception&) {
+            } catch (const trtmc::internal::ConfigError&) {
                 rejected = true;
+            } catch (const std::exception&) {
+                rejected = mode > 1;
             }
             if (!rejected)
                 throw std::runtime_error("glm4v accepted an invalid image or generation request");
