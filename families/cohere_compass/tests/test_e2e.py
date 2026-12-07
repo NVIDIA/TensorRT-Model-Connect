@@ -75,7 +75,7 @@ def _check_testcase_selection(request, case_name):
     if not requested:
         return
     collected = {
-        callspec.id
+        callspec.params.get("case_name", callspec.id)
         for item in request.session.items
         if (getattr(item, "originalname", "") or "").endswith("e2e")
         and (callspec := getattr(item, "callspec", None)) is not None
@@ -162,14 +162,15 @@ def test_testcase_only_selection_rejects_unknown_cases(monkeypatch):
     with pytest.raises(pytest.fail.Exception, match=name):
         _check_testcase_selection(request, None)
 
-    request.session.items.append(
-        SimpleNamespace(
-            originalname="test_other_family_e2e",
-            callspec=SimpleNamespace(id=name),
-        )
-    )
-    with pytest.raises(pytest.skip.Exception, match="another family"):
-        _check_testcase_selection(request, None)
+    for callspec in (
+        SimpleNamespace(id=name, params={}),
+        SimpleNamespace(id="display-label", params={"case_name": name}),
+    ):
+        request.session.items = [
+            SimpleNamespace(originalname="test_other_family_e2e", callspec=callspec)
+        ]
+        with pytest.raises(pytest.skip.Exception, match="another family"):
+            _check_testcase_selection(request, None)
 
 
 @pytest.fixture(scope="module")
