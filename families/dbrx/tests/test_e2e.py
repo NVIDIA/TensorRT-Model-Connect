@@ -14,11 +14,26 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/tiny-dbrx.json").read_text(encoding="utf-8"))
-CASE = MANIFEST["testcases"][0]
 
 
-def _require_selected(case_name, request):
+def _load_cases() -> dict[str, tuple[dict, dict]]:
+    cases: dict[str, tuple[dict, dict]] = {}
+    for path in sorted((ROOT / "manifests").glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for case in manifest["testcases"]:
+            name = str(case["name"])
+            if name in cases:
+                raise ValueError(f"Duplicate DBRX E2E testcase name: {name}")
+            cases[name] = (manifest, case)
+    if not cases:
+        raise ValueError("DBRX requires at least one E2E manifest testcase")
+    return cases
+
+
+CASES = _load_cases()
+
+
+def _require_selected(case_name, manifest, request):
     config = request.config
     testcase_filters = {
         item.strip()
@@ -41,20 +56,32 @@ def _require_selected(case_name, request):
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("DBRX E2E has no explicit selection")
-    if model_filters and not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name}:
+    family_matches = {
+        name
+        for name, (m, _) in CASES.items()
+        if not model_filters or bool(model_filters & {m["family"], m["name"], name})
+    }
+    if model_filters and not family_matches:
         pytest.skip(f"{case_name} was not selected")
-    if testcase_filters and case_name not in testcase_filters:
+    if model_filters and not (model_filters & {manifest["family"], manifest["name"], case_name}):
+        pytest.skip(f"{case_name} was not selected")
+    if testcase_filters:
         collected = {
             str(params["case_name"])
             for item in request.session.items
             if (getattr(item, "originalname", "") or "").endswith("e2e")
             and "case_name" in (params := getattr(getattr(item, "callspec", None), "params", {}))
         }
-        if model_filters or not testcase_filters & collected:
+        if model_filters and not (testcase_filters & family_matches):
+            pytest.fail(
+                f"Requested testcase does not match any selected DBRX E2E case: {testcase_filters}"
+            )
+        if not model_filters and not (testcase_filters & collected):
             pytest.fail(
                 f"Requested testcase does not match any selected E2E case: {testcase_filters}"
             )
-        pytest.skip(f"{case_name} was not selected")
+        if case_name not in testcase_filters:
+            pytest.skip(f"{case_name} was not selected")
 
 
 def _native_dir():
@@ -113,17 +140,17 @@ def _run_json(command):
     return json.loads(run.stdout)
 
 
-@pytest.mark.parametrize("case_name", [CASE["name"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_e2e(case_name, request, tmp_path):
-    _require_selected(case_name, request)
-    case = CASE
+    manifest, case = CASES[case_name]
+    _require_selected(case_name, manifest, request)
 
     import torch
     from huggingface_hub import snapshot_download
 
     from tensorrt_model_connect import BuildRequest, build
 
-    assert MANIFEST["trust_remote_code"] is False
+    assert manifest["trust_remote_code"] is False
     assert torch.cuda.is_available(), "selected DBRX E2E requires CUDA"
     build_dir = _native_dir()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -136,10 +163,10 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("checkpoint"):
         directory = Path(
             snapshot_download(
-                repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+                repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
             )
         )
-    record_evidence("checkpoint", {"id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"id": manifest["hf_id"], "revision": manifest["hf_revision"]})
     prompt_path = ROOT / "data" / case["input_fixture"]
     prompt = json.loads(prompt_path.read_text(encoding="utf-8"))["prompt"]
     record_evidence(
@@ -151,17 +178,17 @@ def test_e2e(case_name, request, tmp_path):
         },
     )
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=directory,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     trtmc_bin = os.environ.get("TRTMC_BINARY")

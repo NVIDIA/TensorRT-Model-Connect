@@ -39,7 +39,8 @@ struct RuntimeConfig {
 };
 
 const internal::ConfigField kFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{32}, "Maximum generated tokens"},
+    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+     "Maximum generated tokens (defaults to min(32, remaining capacity))"},
 };
 
 std::vector<char> section(const BundleReader& reader, const char* name, std::uint64_t bound) {
@@ -165,10 +166,9 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         using Clock = std::chrono::steady_clock;
         const auto setup_start = Clock::now();
         internal::validate_config(kFields, supplied);
-        const auto count = *internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
-        if (count < 1 || count >= config_.capacity)
-            throw std::invalid_argument("DBRX max_new_tokens is outside the profile");
-        const auto budget = static_cast<std::size_t>(config_.capacity - count);
+        const auto explicit_count =
+            internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
+        const auto budget = resolve_prefix_budget(config_.capacity, explicit_count);
         std::vector<Id> input;
         if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
             input = tokenizer_->encode(*text, budget);
@@ -181,6 +181,7 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         if (input.empty() || std::any_of(input.begin(), input.end(),
                                          [&](Id id) { return id < 0 || id >= config_.vocab; }))
             throw std::invalid_argument("DBRX requires a nonempty, in-range prefix");
+        const auto count = resolve_max_new_tokens(config_.capacity, explicit_count, input.size());
 
         const std::lock_guard<std::mutex> lock(mutex_);
         cache_->reset();
@@ -206,7 +207,8 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         const auto ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        internal::TextResult result(tokenizer_->decode(generated), std::move(generated),
+        auto text = tokenizer_->decode(generated);
+        internal::TextResult result(std::move(text), std::move(generated),
                                     ms(prefill_start, decode_start), ms(decode_start, decode_end));
         result.setup_ms = ms(setup_start, prefill_start);
         return result;

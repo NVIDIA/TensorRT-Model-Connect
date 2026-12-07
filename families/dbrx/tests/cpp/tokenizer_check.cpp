@@ -18,6 +18,18 @@
 
 namespace {
 
+template <typename Ex, typename Fn>
+void expect_throws(Fn&& fn, const char* message) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const Ex&) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error(message);
+}
+
 nlohmann::json base_tokenizer_json() {
     using Json = nlohmann::json;
     auto vocab = Json::object();
@@ -126,44 +138,32 @@ void check_cpu_contract() {
     if (trtmc::dbrx::greedy_token(logits.data(), 262) != 261)
         throw std::runtime_error("DBRX excluded the top model ID without a tokenizer mapping");
     for (const auto size : {0, -1}) {
-        try {
-            static_cast<void>(trtmc::dbrx::greedy_token(logits.data(), size));
-            throw std::logic_error("DBRX accepted an empty or negative logits extent");
-        } catch (const std::invalid_argument&) {
-        }
+        expect_throws<std::invalid_argument>(
+            [&] { static_cast<void>(trtmc::dbrx::greedy_token(logits.data(), size)); },
+            "DBRX accepted an empty or negative logits extent");
     }
-    try {
-        static_cast<void>(trtmc::dbrx::greedy_token(nullptr, 262));
-        throw std::logic_error("DBRX accepted a missing logits buffer");
-    } catch (const std::invalid_argument&) {
-    }
+    expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(trtmc::dbrx::greedy_token(nullptr, 262)); },
+        "DBRX accepted a missing logits buffer");
     logits[261] = std::numeric_limits<float>::quiet_NaN();
-    try {
-        static_cast<void>(trtmc::dbrx::greedy_token(logits.data(), 262));
-        throw std::logic_error("DBRX accepted a non-finite logit");
-    } catch (const std::runtime_error&) {
-    }
-    try {
-        static_cast<void>(tokenizer.encode("abca<|endoftext|>", 2));
-        throw std::runtime_error("DBRX tokenizer exceeded the supplied budget");
-    } catch (const std::invalid_argument&) {
-    }
+    expect_throws<std::runtime_error>(
+        [&] { static_cast<void>(trtmc::dbrx::greedy_token(logits.data(), 262)); },
+        "DBRX accepted a non-finite logit");
+    expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(tokenizer.encode("abca<|endoftext|>", 2)); },
+        "DBRX tokenizer exceeded the supplied budget");
 
     // Reject non-1.0 version and noncontiguous added token IDs.
     auto bad_version = source;
     bad_version["version"] = "2.0";
-    try {
-        trtmc::dbrx::Tokenizer invalid(bad_version.dump(), 262);
-        throw std::runtime_error("DBRX accepted unsupported tokenizer version");
-    } catch (const std::invalid_argument&) {
-    }
+    expect_throws<std::invalid_argument>(
+        [&] { trtmc::dbrx::Tokenizer invalid(bad_version.dump(), 262); },
+        "DBRX accepted unsupported tokenizer version");
     auto bad_added = source;
     bad_added["added_tokens"][1]["id"] = 261;
-    try {
-        trtmc::dbrx::Tokenizer invalid(bad_added.dump(), 262);
-        throw std::runtime_error("DBRX accepted noncontiguous added token ID");
-    } catch (const std::invalid_argument&) {
-    }
+    expect_throws<std::invalid_argument>(
+        [&] { trtmc::dbrx::Tokenizer invalid(bad_added.dump(), 262); },
+        "DBRX accepted noncontiguous added token ID");
 
     // Large added-token vocabulary with overlapping prefixes matches leftmost-longest in linear
     // time.
@@ -188,6 +188,22 @@ void check_cpu_contract() {
     const std::string large_input = std::string(100000, ' ') + "<|tok_1|>extra<|tok_999|>";
     if (large_tok.encode(large_input, 4) != std::vector<std::int32_t>{1261, 261 + 999})
         throw std::runtime_error("DBRX trie matcher failed leftmost-longest on large added vocab");
+
+    // Small KV profiles resolve omitted max_new_tokens against remaining capacity while still
+    // rejecting explicit requests that exceed capacity.
+    if (trtmc::dbrx::resolve_prefix_budget(32, std::nullopt) != 31 ||
+        trtmc::dbrx::resolve_max_new_tokens(32, std::nullopt, 1) != 31 ||
+        trtmc::dbrx::resolve_max_new_tokens(32, std::nullopt, 20) != 12 ||
+        trtmc::dbrx::resolve_max_new_tokens(256, std::nullopt, 10) != 32 ||
+        trtmc::dbrx::resolve_prefix_budget(32, 1) != 31 ||
+        trtmc::dbrx::resolve_max_new_tokens(32, 1, 31) != 1)
+        throw std::runtime_error("DBRX continuation budget resolution mismatch");
+    expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(trtmc::dbrx::resolve_prefix_budget(32, 32)); },
+        "DBRX accepted explicit max_new_tokens == capacity");
+    expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(trtmc::dbrx::resolve_max_new_tokens(32, std::nullopt, 32)); },
+        "DBRX accepted prefix filling entire capacity");
 }
 
 } // namespace

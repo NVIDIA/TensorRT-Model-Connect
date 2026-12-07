@@ -8,6 +8,8 @@ from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
+
 from .config import read_json
 
 
@@ -59,8 +61,9 @@ def load_weights(directory: Path, shapes: dict[str, tuple[int, ...]]) -> dict:
             for tensor in tensors:
                 raw = reader.get_tensor(tensor)
                 if raw.dtype == torch.bfloat16:
-                    # Keep raw BF16 bits as uint16 so TRT Weights preserve exact storage.
-                    loaded[tensor] = raw.contiguous().view(torch.uint16).numpy()
+                    # Keep raw BF16 bits as uint16 so TRT Weights preserve exact storage
+                    # without requiring torch.uint16 (PyTorch >= 2.3).
+                    loaded[tensor] = raw.contiguous().view(torch.int16).numpy().view(np.uint16)
                 elif raw.dtype == torch.float32:
                     loaded[tensor] = raw.contiguous().numpy()
                 else:

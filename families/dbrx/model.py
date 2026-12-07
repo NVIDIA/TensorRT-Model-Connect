@@ -188,7 +188,7 @@ def build(request, writer) -> None:
         request.max_sequence_length,
         precision=request.precision,
         generation_config=generation_config,
-        tokenizer_eos_id=_tokenizer_eos_id(directory, tokenizer),
+        tokenizer_eos_id=lambda: _tokenizer_eos_id(directory, tokenizer),
     )
     if max(tokenizer.get_vocab().values(), default=-1) >= config.vocab_size:
         raise ValueError("DBRX tokenizer IDs exceed the embedding vocabulary")

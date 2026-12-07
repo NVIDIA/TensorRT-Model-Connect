@@ -112,6 +112,21 @@ class DbrxConfigTest(unittest.TestCase):
         # Missing generation_config falls back to tokenizer_eos_id when config lacks eos_token_id.
         cfg = read_config(TINY_CONFIG, 256, tokenizer_eos_id=100257)
         self.assertEqual(cfg.eos_token_ids, (100257,))
+
+        # Higher-priority EOS avoids evaluating a failing tokenizer fallback.
+        def _fail_fallback():
+            raise ValueError("obsolete tokenizer_config eos_token")
+
+        cfg_gen = read_config(
+            TINY_CONFIG, 256, generation_config=GEN_CONFIG, tokenizer_eos_id=_fail_fallback
+        )
+        self.assertEqual(cfg_gen.eos_token_ids, (100257, 100279))
+        cfg_raw = read_config(
+            TINY_CONFIG | {"eos_token_id": 100257}, 256, tokenizer_eos_id=_fail_fallback
+        )
+        self.assertEqual(cfg_raw.eos_token_ids, (100257,))
+        with self.assertRaisesRegex(ValueError, "obsolete tokenizer_config"):
+            read_config(TINY_CONFIG, 256, tokenizer_eos_id=_fail_fallback)
         # Explicit null in generation_config or config.json is rejected, not treated as absent.
         with self.assertRaises(ValueError):
             read_config(TINY_CONFIG, 256, generation_config={"eos_token_id": None})

@@ -5,6 +5,7 @@
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -147,7 +148,7 @@ def _resolve_eos(
     raw: dict,
     vocab_size: int,
     generation_config: dict | None,
-    tokenizer_eos_id: int | None,
+    tokenizer_eos_id: int | Callable[[], int | None] | None,
 ) -> tuple[int, ...]:
     if generation_config is not None and "eos_token_id" in generation_config:
         if generation_config["eos_token_id"] is None:
@@ -159,8 +160,9 @@ def _resolve_eos(
         if raw["eos_token_id"] is None:
             raise ValueError("DBRX config.json eos_token_id cannot be null")
         return _parse_eos_ids(raw["eos_token_id"], vocab_size, "eos_token_id")
-    if tokenizer_eos_id is not None:
-        return (_integer(tokenizer_eos_id, "tokenizer eos_token_id", 0, vocab_size - 1),)
+    resolved_eos = tokenizer_eos_id() if callable(tokenizer_eos_id) else tokenizer_eos_id
+    if resolved_eos is not None:
+        return (_integer(resolved_eos, "tokenizer eos_token_id", 0, vocab_size - 1),)
     raise ValueError(
         "DBRX requires eos_token_id in generation_config.json, config.json, or tokenizer"
     )
@@ -172,7 +174,7 @@ def read_config(
     *,
     precision: str = "bf16",
     generation_config: dict | None = None,
-    tokenizer_eos_id: int | None = None,
+    tokenizer_eos_id: int | Callable[[], int | None] | None = None,
 ) -> Config:
     if precision not in ("bf16", "fp32"):
         raise ValueError("DBRX supports only bf16 and fp32 precision")

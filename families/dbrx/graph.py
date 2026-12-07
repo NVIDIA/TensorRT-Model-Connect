@@ -283,11 +283,15 @@ def _moe_ffn(net: _Network, cfg: Config, normed: trt.ITensor, w: dict) -> trt.IT
 
     stacked = net.network.add_concatenation(expert_outputs)
     stacked.axis = 1
-    # Gather only the selected top-k experts so unselected experts never participate in 0 * value.
+    # Gather only the selected top-k experts, and zero out any expert whose softmax weight
+    # underflowed to 0.0 before multiplying so 0 * Inf never produces NaN.
     gather = net.network.add_gather(stacked.get_output(0), top_indices, 1)
     gather.num_elementwise_dims = 1
     selected = gather.get_output(0)
-    weighted = net.mul(selected, net.reshape(top_weights, (-1, top_k, 1)))
+    weights_3d = net.reshape(top_weights, (-1, top_k, 1))
+    has_weight = net.binary(weights_3d, net.scalar(0.0, 3), trt.ElementWiseOperation.GREATER)
+    safe_selected = net.network.add_select(has_weight, selected, net.scalar(0.0, 3)).get_output(0)
+    weighted = net.mul(safe_selected, weights_3d)
     return net.network.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << 1, False).get_output(0)
 
 
@@ -356,7 +360,7 @@ def _rope_tables(cfg: Config):
     angles = torch.arange(cfg.capacity, dtype=torch.float32)[:, None] * inverse[None, :]
     if cfg.precision == "bf16":
         return tuple(
-            table.to(torch.bfloat16).view(torch.uint16).numpy()
+            table.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
             for table in (angles.cos(), angles.sin())
         )
     return tuple(table.contiguous().numpy() for table in (angles.cos(), angles.sin()))
