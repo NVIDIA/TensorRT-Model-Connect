@@ -45,3 +45,35 @@ present in each image), the p > 0.5 masks of the fp16 engine have a mean IoU
 of 0.992 to 0.993 (fp32 engine: 0.9999) and a mean absolute probability error
 of 0.0003; no non-finite output on noise, black and white images and long
 prompts.
+
+## FP8 quantization study (not shipped)
+
+FP8 self-quantization of the CLIP encoder projections (q/k/v/`out_proj`,
+`fc1`, `fc2`; per-tensor weight scale amax / 448, static activation scales
+from ModelOpt `FP8_DEFAULT_CFG` max calibration on 200 COCO validation images
+with four class prompts each) was built and measured on TensorRT 11.4 against
+the fp16 default. It is not shipped: every recipe that gives a size gain moves
+the masks far from the original model, while the speed gain is at most 1.07x.
+This section records the numbers so the study does not have to be repeated;
+the FP8 code is not in the family.
+
+| Recipe (FP8 projections) | IoU vs PyTorch, mean / 5th percentile | mean abs prob error | FP8 vs fp16 (B300) | bundle MiB |
+|---|---|---|---|---|
+| none (fp16 default) | 0.992 / 0.973 | 0.0003 | 1.00x | 265 |
+| text tower only | 0.933 / 0.59 | 0.0030 | 1.03x | 232 |
+| image-tower `fc1` only | 0.924 / 0.66 | 0.0031 | 1.01x | 243 |
+| MLPs of both towers | 0.913 / 0.61 | 0.0043 | 1.03x | 199 |
+| image tower only | 0.898 / 0.49 | 0.0047 | 1.03x | 199 |
+| all, layer 0 and text layer 11 fp16 | 0.901 / 0.41 | 0.0046 | 1.06x | 178 |
+| all (B200: 1.07x) | 0.895 / 0.42 | 0.0052 | - | 166 |
+
+IoU of the p > 0.5 masks on the held-out pairs of the precision section. The
+decoder reads hidden states of image-tower layers 3, 6 and 9 without a norm,
+and the masks are thresholded at 0.5, so small errors move mask borders: even
+the text tower alone (it reaches the decoder only through FiLM) loses 6 points
+of IoU. No non-finite output in any recipe.
+
+### NVFP4
+
+Not built: FP8 already moves the masks too far, and the engines are short at
+batch 1 (0.3 and 0.5 ms).
