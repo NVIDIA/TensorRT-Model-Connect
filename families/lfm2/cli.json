@@ -99,9 +99,10 @@
           "type": "string",
           "choices": [
             "none",
-            "fp8"
+            "fp8",
+            "int4_awq"
           ],
-          "help": "Unquantized execution or the native calibrated FP8 profile"
+          "help": "Unquantized execution or a native calibrated FP8 or INT4 AWQ profile"
         },
         {
           "name": "edge_builder_python",

@@ -217,7 +217,11 @@ def _prepare(request, source, prefix, receipt, engine, limit, log):
 
 def try_build(request, writer, source: Path, limit: int) -> bool:
     """Return False before touching the writer if the unchanged native graph should run."""
-    if sys.platform != "linux" or request.backend != "trt" or request.graph_transform is not None:
+    if (
+        sys.platform != "linux"
+        or request.backend != "trt"
+        or getattr(request, "graph_transform", None) is not None
+    ):
         return False
     if limit < 2 or request.precision != "fp16" or request.quantization not in (None, "none"):
         return False
