@@ -1,0 +1,9 @@
+Zaya Model Family Notice
+
+This family targets Zaya causal language model checkpoints such as
+Zyphra/ZAYA1-8B, which are distributed separately by Zyphra under the Apache
+License, Version 2.0. No checkpoint weights are bundled in this repository.
+
+The standalone PyTorch reference in tests/reference.py follows the mathematical
+definition of ZayaForCausalLM in Hugging Face Transformers (Copyright 2026
+Zyphra and the HuggingFace Inc. team, Apache License, Version 2.0).
