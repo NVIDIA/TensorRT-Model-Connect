@@ -41,3 +41,37 @@ Reference preprocessing requires Pillow 13.x. Native resizing follows its
 shape-dependent pass order, including vertical-first filtering for strongly
 anisotropic downsampling, with byte rounding between passes. The native tests
 include independent Pillow 13 pixel goldens and a tall-image allocation bound.
+
+## FP8 quantization
+
+`--quantization fp8` quantizes the original checkpoint at build time. The
+encoder projections of both towers get per-tensor FP8 weights (amax / 448,
+with a floor of 2^-24) and static per-tensor activation scales from
+`fp8_activation_scales.json`, except the first and the last layer of each
+tower: image tower q/k/v/`out_proj`, `fc1`, `fc2`; text tower (BERT)
+query/key/value, `attention.output.dense`, `intermediate.dense`,
+`output.dense`. The patch convolution, embeddings, layer norms, attention
+matmuls, activations and the two final projections stay in the work
+precision. The scales were calibrated with ModelOpt (`FP8_DEFAULT_CFG`, max)
+on 500 ImageNet validation images and the class names under four prompt
+templates (`calibrate_fp8_scales.py`), disjoint from the evaluation images and
+prompt. Other model configs are refused and name the calibration tool.
+
+Batch 1, TensorRT 11.4, both engines together (fp16 is the default build):
+
+| GPU | fp16 ms | FP8 ms | FP8 vs fp16 | bundle MiB fp16 / FP8 |
+|---|---|---|---|---|
+| B200 | 0.698 | 0.658 | 1.06x | 361.7 / 229.2 |
+| B300 | 0.701 | 0.623 | 1.13x | 363.0 / 229.4 |
+
+ImageNet zero-shot as above: top-1 43.9% (B200) and 44.3% (B300) against
+44.5% for PyTorch fp32; the FP8 engine picks the PyTorch class on 90% of the
+images (most of these 1000-class choices have a small margin). Quantizing the
+edge layers as well costs 1.4 points (43.1%) for 1.18x on B300; quantizing
+only one tower or only the MLPs gives 43.6% to 44.1% at less size gain.
+
+### NVFP4
+
+Not built. Both engines are short at batch 1 (0.3 to 0.4 ms each) and FP8
+with half-size weights gives 1.06x to 1.13x, so weight reads are not the
+limit; NVFP4 would only lower the size further.

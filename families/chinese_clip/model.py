@@ -27,6 +27,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import config as config_module, vision_builder, graph as g
+from .quantization import calibrate_chinese_clip
 
 _SUPPORTED_TASKS = ("image_to_embedding", "text_to_embedding", "text_image_to_relevance")
 
@@ -45,6 +46,9 @@ def _open_torch_checkpoint(model_dir: Path) -> dict:
     return {key: value.numpy() for key, value in state.items()}
 
 
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 def _builder(precision, verbose, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -58,6 +62,10 @@ def _builder(precision, verbose, quant_ctx=None):
     if quant_ctx is not None:
         # Keep layer names so the plan inspector shows which kernels run.
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     return builder, network, config
 
 
@@ -209,12 +217,12 @@ def build(request, writer):
         or request.max_batch_size != 1
         or request.dynamic_kv_cache
         or request.fp32_layers
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "Chinese-CLIP supports unquantized fp16 or fp32 single-example inference"
+            "Chinese-CLIP supports fp16 or fp32 single-example inference, quantization fp8 or none"
         )
     directory = Path(request.model_dir)
     cfg = config_module.resolve(directory)
@@ -230,6 +238,11 @@ def build(request, writer):
     for name in ("visual_projection.weight", "text_projection.weight"):
         if weights[name].shape[0] != cfg["projection_dim"]:
             raise ValueError(f"Chinese-CLIP {name} rows must match projection_dim")
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
+    quant_ctx = None
+    if request.quantization == "fp8":
+        quant_ctx = calibrate_chinese_clip(weights, cfg, "fp8", precision=request.precision)
     from tokenizers import BertWordPieceTokenizer
 
     tokenizer = BertWordPieceTokenizer(str(directory / "vocab.txt"), lowercase=True)
@@ -237,7 +250,12 @@ def build(request, writer):
     writer.add_bytes(
         "vision.plan",
         build_vision_engine(
-            weights, cfg, image_size=size, precision=request.precision, verbose=request.verbose
+            weights,
+            cfg,
+            image_size=size,
+            precision=request.precision,
+            verbose=request.verbose,
+            quant_ctx=quant_ctx,
         ),
     )
     writer.add_bytes(
@@ -248,6 +266,7 @@ def build(request, writer):
             max_text_len=length,
             precision=request.precision,
             verbose=request.verbose,
+            quant_ctx=quant_ctx,
         ),
     )
     writer.add_bytes("tokenizer.json", tokenizer.to_str().encode())
