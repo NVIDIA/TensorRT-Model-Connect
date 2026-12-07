@@ -88,7 +88,7 @@ void tokenizer_parity(const Json& fixture) {
     auto check_layout = [&layout](const char* field, const Json& value) {
         auto unsupported = layout;
         unsupported[field] = value;
-        rejects([&] { load_tokenizer(unsupported); }, field);
+        rejects_with([&] { load_tokenizer(unsupported); }, field, field);
     };
     check_layout("normalizer", nullptr);
     check_layout("normalizer", {{"type", "Sequence"}, {"normalizers", Json::array()}});
@@ -97,11 +97,13 @@ void tokenizer_parity(const Json& fixture) {
     check_layout("post_processor", {{"type", "TemplateProcessing"}});
     bad = layout;
     bad["model"]["fuse_unk"] = true;
-    rejects([&] { load_tokenizer(bad); }, "accepted an unsupported fuse_unk setting");
+    rejects_with([&] { load_tokenizer(bad); }, "fuse_unk",
+                 "unsupported fuse_unk must be rejected explicitly");
 
     bad = layout;
     bad["model"]["fuse_unk"] = nullptr;
-    rejects([&] { load_tokenizer(bad); }, "accepted a null tokenizer boolean");
+    rejects_with([&] { load_tokenizer(bad); }, "fuse_unk",
+                 "null fuse_unk must be rejected explicitly");
 
     auto terminated = layout.dump();
     terminated.append("\0{}", 3);
