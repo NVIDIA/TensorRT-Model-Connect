@@ -24,7 +24,12 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Youtu must expose the abstract text generation Task");
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
-        auto tokenizer = trtmc::youtu::CreateBpeTokenizer(data.data(), data.size(), true);
+        const auto runtime = bundle.read_section("runtime.json");
+        const auto vocab_size = nlohmann::json::parse(runtime.begin(), runtime.end())
+                                    .at("vocab_size")
+                                    .get<std::size_t>();
+        auto tokenizer =
+            trtmc::youtu::CreateBpeTokenizer(data.data(), data.size(), vocab_size, true);
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             trtmc::TextGenerationConfig config;

@@ -601,10 +601,10 @@ class BpeTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<BpeTokenizer> Create(const char* tokenizer_json_data,
                                                 std::size_t tokenizer_json_size,
-                                                bool add_special_tokens = false) {
+                                                std::size_t vocab_size, bool add_special_tokens) {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
-        tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
+        tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size, vocab_size);
         return tokenizer;
     }
 
@@ -993,9 +993,11 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
-    void parse_vocab(const nlohmann::json& j) {
+    void parse_vocab(const nlohmann::json& j, std::size_t vocab_limit) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
+        if (vocab_size > vocab_limit)
+            throw std::runtime_error("youtu base vocabulary exceeds the model vocabulary size");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1041,13 +1043,13 @@ class BpeTokenizer final : public ITokenizer {
         }
     }
 
-    void parse_added_tokens(const nlohmann::json& j) {
+    void parse_added_tokens(const nlohmann::json& j, std::size_t vocab_limit) {
         if (!j.contains("added_tokens"))
             return;
         const auto& added = j.at("added_tokens");
         if (!added.is_array())
             throw std::runtime_error("Invalid tokenizer.json: added_tokens must be an array");
-        const auto id_limit = mVocab.size() + added.size();
+        const auto id_limit = std::min(vocab_limit, mVocab.size() + added.size());
         for (const auto& tok : added) {
             std::string content = tok.at("content").get<std::string>();
             const auto& token_id = tok.at("id");
@@ -1057,13 +1059,11 @@ class BpeTokenizer final : public ITokenizer {
                     "Invalid tokenizer.json: invalid added token ID or content");
             const auto id = token_id.get<int32_t>();
 
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
+            if (static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
             }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            mVocab[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1294,7 +1294,8 @@ class BpeTokenizer final : public ITokenizer {
         return {};
     }
 
-    void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
+    void parse_tokenizer_json(const char* json_data, std::size_t json_size,
+                              std::size_t vocab_limit) {
         nlohmann::json j;
         try {
             j = nlohmann::json::parse(json_data, json_data + json_size);
@@ -1312,9 +1313,9 @@ class BpeTokenizer final : public ITokenizer {
 
         mByteFallback = model.value("byte_fallback", false);
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
-        parse_vocab(j);
+        parse_vocab(j, vocab_limit);
         parse_merges(j);
-        parse_added_tokens(j);
+        parse_added_tokens(j, vocab_limit);
         parse_post_processor(j);
         detect_normalizer(j);
         detect_pre_tokenizer(j);
@@ -1471,8 +1472,9 @@ class BpeTokenizer final : public ITokenizer {
 
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
                                                std::size_t tokenizer_json_size,
-                                               bool add_special_tokens) {
-    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
+                                               std::size_t vocab_size, bool add_special_tokens) {
+    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, vocab_size,
+                                add_special_tokens);
 }
 
 } // namespace trtmc::youtu

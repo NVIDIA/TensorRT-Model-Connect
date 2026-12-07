@@ -85,7 +85,10 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     path = tmp_path / "tokenizer-texts.json"
     path.write_text(json.dumps(texts, ensure_ascii=False))
-    command = [str(native_build / "youtu_tokenizer"), str(model_dir / "tokenizer.json"), str(path)]
+    command = [
+        str(native_build / "youtu_tokenizer"), str(model_dir / "tokenizer.json"), str(path),
+        str(model_dir / "config.json"),
+    ]
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 

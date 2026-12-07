@@ -502,7 +502,6 @@ if(TRTMC_BUILD_TESTS)
 
   add_executable(test_task_api core/runtime/tests/test_task_api.cpp)
   target_include_directories(test_task_api PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(test_task_api PRIVATE trtmc_core)
   target_compile_options(test_task_api PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME task_api COMMAND test_task_api)
 

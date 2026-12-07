@@ -7,6 +7,7 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -25,7 +26,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (json.at("schema_version").get<int>() != 1)
         throw std::invalid_argument("youtu unsupported runtime schema");
     youtu::Config config;
-    config.vocab_size = json.at("vocab_size");
+    const auto& vocab_size = json.at("vocab_size");
+    if (!vocab_size.is_number_integer() || vocab_size <= 0 ||
+        vocab_size > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("youtu invalid model vocabulary size");
+    config.vocab_size = vocab_size.get<std::int32_t>();
     config.num_layers = json.at("num_layers");
     config.key_width = json.at("key_width");
     config.value_width = json.at("value_width");
@@ -34,7 +39,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.eos_token_id = json.at("eos_token_id");
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
+    auto native_tokenizer =
+        youtu::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), config.vocab_size, true);
     return new youtu::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-                               youtu::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
-                               config);
+                               std::move(native_tokenizer), config);
 }

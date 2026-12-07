@@ -8,18 +8,11 @@
 
 #include "runtime/primitives/trt_common.h"
 
-#include "trtmc/task.h"
-
 #include <algorithm>
 #include <cctype>
 #include <iostream>
 
 namespace trtmc {
-
-const TextGenerationConfig& ITextGeneration::omitted_config() noexcept {
-    static const TextGenerationConfig config;
-    return config;
-}
 
 const char* trt_severity_name(TrtLogSeverity severity) {
     switch (severity) {
