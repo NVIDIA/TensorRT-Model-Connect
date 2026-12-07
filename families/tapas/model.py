@@ -3,12 +3,12 @@
 
 """Build the TAPAS encoder and its three WTQ inference heads."""
 
-import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .config import TYPE_VOCAB_SIZES, TapasConfig
+from .config import TYPE_VOCAB_SIZES, TapasConfig, read_config
+from .tokenizer_data import SPECIAL_TOKENS, unicode_normalizer
 
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
@@ -203,13 +203,13 @@ def _build_engine(config: TapasConfig, weights, length: int, verbose: bool) -> b
 
 
 def _tokenizer_json(model_dir: Path, vocab_size: int) -> bytes:
-    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers
+    from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
 
     words = (model_dir / "vocab.txt").read_text(encoding="utf-8").splitlines()
     vocab = {word: index for index, word in enumerate(words)}
     if len(words) != vocab_size or len(vocab) != vocab_size or "" in vocab:
         raise ValueError("TAPAS vocabulary is inconsistent with the checkpoint config")
-    for token in ("[PAD]", "[UNK]", "[CLS]", "[SEP]", "[EMPTY]"):
+    for token in SPECIAL_TOKENS:
         if token not in vocab:
             raise ValueError(f"TAPAS vocabulary lacks {token}")
     if vocab["[PAD]"] != 0:
@@ -217,6 +217,7 @@ def _tokenizer_json(model_dir: Path, vocab_size: int) -> bytes:
     tokenizer = Tokenizer(models.WordPiece(vocab=vocab, unk_token="[UNK]"))
     tokenizer.normalizer = normalizers.BertNormalizer(lowercase=True)
     tokenizer.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+    tokenizer.add_special_tokens([AddedToken(token, normalized=False) for token in SPECIAL_TOKENS])
     return tokenizer.to_str().encode()
 
 
@@ -246,7 +247,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     ):
         raise ValueError("TAPAS received unsupported build options")
     model_dir = Path(request.model_dir)
-    config = TapasConfig.parse(json.loads((model_dir / "config.json").read_text(encoding="utf-8")))
+    config = read_config(model_dir / "config.json")
     length = request.max_sequence_length
     if length is None:
         length = min(config.max_position_embeddings, 512)
@@ -258,6 +259,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     writer.set_header(family="tapas", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)
+    writer.add_json("unicode.json", unicode_normalizer())
     writer.add_json(
         "runtime.json",
         {

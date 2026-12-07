@@ -21,7 +21,8 @@ class ITokenizer {
     virtual std::int32_t id_for_token(std::string_view token) const = 0;
 };
 
-std::unique_ptr<ITokenizer> CreateWordPieceTokenizer(const char* data, std::size_t size,
-                                                     std::size_t vocab_size);
+std::unique_ptr<ITokenizer> CreateWordPieceTokenizer(std::string_view tokenizer_data,
+                                                     std::size_t vocab_size,
+                                                     std::string_view unicode_data);
 
 } // namespace trtmc::tapas

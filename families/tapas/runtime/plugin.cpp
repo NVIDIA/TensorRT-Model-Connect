@@ -5,6 +5,7 @@
 
 #include "families/tapas/runtime/table.h"
 #include "families/tapas/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
@@ -156,10 +157,12 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("TAPAS requires context_question_answering without a KV cache");
     auto limits = read_limits(context.reader);
     const auto bytes = require_section(context.reader, "tokenizer.json");
-    auto tokenizer = CreateWordPieceTokenizer(bytes.data(), bytes.size(), limits.vocab_size);
+    const auto unicode = require_section(context.reader, "unicode.json");
+    auto tokenizer = CreateWordPieceTokenizer({bytes.data(), bytes.size()}, limits.vocab_size,
+                                              {unicode.data(), unicode.size()});
     if (!tokenizer)
         throw std::runtime_error("TAPAS bundle does not contain a usable WordPiece tokenizer");
     const auto plan = require_section(context.reader, "engine.plan");
-    auto loaded = trtmc::load_trt_module_from_plan(&context.backend, &plan, "engine.plan");
-    return new Pipeline(std::move(loaded.module), std::move(tokenizer), limits);
+    auto module = context.backend.create_module(plan.data(), plan.size(), {});
+    return new Pipeline(std::move(module), std::move(tokenizer), limits);
 }

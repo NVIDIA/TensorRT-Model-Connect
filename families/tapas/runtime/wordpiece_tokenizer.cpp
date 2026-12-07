@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -60,229 +61,112 @@ inline std::string char32_to_utf8(char32_t cp) {
     return r;
 }
 
-// ─── Unicode character classification (range-table lookup) ───
+// The builder supplies Unicode properties and lowercase/NFD mappings.
+enum Property { kSpace = 1, kControl = 2, kPunct = 4, kCased = 8, kIgnorable = 16 };
 
-struct UnicodeRange {
-    char32_t lo, hi;
-};
+constexpr std::array<std::string_view, 6> kSpecialTokens{"[PAD]", "[UNK]",  "[CLS]",
+                                                         "[SEP]", "[MASK]", "[EMPTY]"};
 
-inline bool in_ranges(char32_t cp, const UnicodeRange* ranges, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        if (cp >= ranges[i].lo && cp <= ranges[i].hi)
-            return true;
+bool is_cjk(char32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
+           (c >= 0x20000 && c <= 0x2A6DF) || (c >= 0x2A700 && c <= 0x2B73F) ||
+           (c >= 0x2B740 && c <= 0x2B81F) || (c >= 0x2B820 && c <= 0x2CEAF) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x2F800 && c <= 0x2FA1F);
+}
+
+unsigned unsigned_field(const nlohmann::json& value, unsigned maximum) {
+    if (!value.is_number_unsigned() || value.get<std::uint64_t>() > maximum)
+        throw std::runtime_error("Invalid TAPAS tokenizer table integer");
+    return value.get<unsigned>();
+}
+
+class UnicodeData {
+  public:
+    explicit UnicodeData(std::string_view source) {
+        if (source.size() > 2 * 1024 * 1024)
+            throw std::runtime_error("TAPAS Unicode data exceeds its size bound");
+        const auto data = nlohmann::json::parse(source);
+        const auto& ranges = data.at("ranges");
+        const auto& mappings = data.at("mappings");
+        if (!ranges.is_array() || !mappings.is_array() || ranges.size() > 10000 ||
+            mappings.size() > 30000)
+            throw std::runtime_error("Invalid TAPAS Unicode table shape");
+        for (const auto& r : ranges) {
+            if (!r.is_array() || r.size() != 3)
+                throw std::runtime_error("Invalid TAPAS Unicode range");
+            const auto first = unsigned_field(r[0], 0x10FFFF);
+            const auto last = unsigned_field(r[1], 0x10FFFF);
+            const auto property = unsigned_field(r[2], kPunct | kCased | kIgnorable);
+            if (first > last || (!ranges_.empty() && first <= ranges_.back().last) ||
+                (!property ||
+                 ((property & (kSpace | kControl)) && property != kSpace && property != kControl)))
+                throw std::runtime_error("Invalid TAPAS Unicode range");
+            ranges_.push_back({first, last, property});
+        }
+        for (const auto& item : mappings) {
+            if (!item.is_array() || item.size() != 2 || !item[1].is_string())
+                throw std::runtime_error("Invalid TAPAS Unicode mapping");
+            const auto c = unsigned_field(item[0], 0x10FFFF);
+            const auto replacement = item[1].get<std::string>();
+            if (replacement.size() > 64 || !mappings_.emplace(c, replacement).second)
+                throw std::runtime_error("Invalid TAPAS Unicode mapping");
+        }
     }
-    return false;
-}
 
-inline bool is_control_char(char32_t cp) {
-    if (cp == '\t' || cp == '\n' || cp == '\r')
-        return false;
-    return (cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F);
-}
+    unsigned property(char32_t character) const {
+        const auto upper =
+            std::upper_bound(ranges_.begin(), ranges_.end(), character,
+                             [](auto value, const auto& range) { return value < range.first; });
+        if (upper == ranges_.begin())
+            return 0;
+        const auto& range = *std::prev(upper);
+        return character <= range.last ? range.property : 0;
+    }
 
-constexpr UnicodeRange kWhitespaceRanges[] = {
-    {' ', ' '},       {'\t', '\r'}, // space, tab, LF, VT, FF, CR
-    {0x00A0, 0x00A0}, {0x1680, 0x1680}, {0x2000, 0x200A}, {0x2028, 0x2029},
-    {0x202F, 0x202F}, {0x205F, 0x205F}, {0x3000, 0x3000},
-};
+    std::string normalize_word(const std::u32string& word) const {
+        std::vector<bool> followed_by_cased(word.size());
+        bool next_cased = false;
+        for (auto i = word.size(); i > 0;) {
+            --i;
+            followed_by_cased[i] = next_cased;
+            const auto kind = property(word[i]);
+            if (!(kind & kIgnorable))
+                next_cased = (kind & kCased) != 0;
+        }
+        std::string result;
+        bool previous_cased = false;
+        for (std::size_t i = 0; i < word.size(); ++i) {
+            const auto c = word[i];
+            const auto mapping = mappings_.find(c);
+            if (c == 0x3A3 && previous_cased && !followed_by_cased[i])
+                result += char32_to_utf8(0x3C2);
+            else if (mapping != mappings_.end())
+                result += mapping->second;
+            else
+                result += char32_to_utf8(c);
+            const auto kind = property(c);
+            if (!(kind & kIgnorable))
+                previous_cased = (kind & kCased) != 0;
+        }
+        return result;
+    }
 
-inline bool is_whitespace(char32_t cp) {
-    return in_ranges(cp, kWhitespaceRanges,
-                     sizeof(kWhitespaceRanges) / sizeof(kWhitespaceRanges[0]));
-}
-
-constexpr UnicodeRange kPunctuationRanges[] = {
-    {33, 47},         {58, 64},         {91, 96},         {123, 126}, // ASCII punctuation
-    {0x2000, 0x206F},                                                 // General Punctuation
-    {0x3000, 0x303F},                                                 // CJK Symbols and Punctuation
-    {0xFE30, 0xFE4F},                                                 // CJK Compatibility Forms
-    {0xFE50, 0xFE6F},                                                 // Small Form Variants
-    {0xFF00, 0xFF0F},                                                 // Fullwidth
-    {0xFF1A, 0xFF20}, {0xFF3B, 0xFF40}, {0xFF5B, 0xFF65},
-};
-
-inline bool is_punctuation(char32_t cp) {
-    return in_ranges(cp, kPunctuationRanges,
-                     sizeof(kPunctuationRanges) / sizeof(kPunctuationRanges[0]));
-}
-
-constexpr UnicodeRange kCjkRanges[] = {
-    {0x4E00, 0x9FFF},   {0x3400, 0x4DBF},   {0x20000, 0x2A6DF}, {0x2A700, 0x2B73F},
-    {0x2B740, 0x2B81F}, {0x2B820, 0x2CEAF}, {0xF900, 0xFAFF},   {0x2F800, 0x2FA1F},
-};
-
-inline bool is_cjk_char(char32_t cp) {
-    return in_ranges(cp, kCjkRanges, sizeof(kCjkRanges) / sizeof(kCjkRanges[0]));
-}
-
-constexpr UnicodeRange kMnRanges[] = {
-    {0x0300, 0x036F}, // Combining Diacritical Marks
-    {0x1AB0, 0x1AFF}, // Extended
-    {0x1DC0, 0x1DFF}, // Supplement
-    {0x20D0, 0x20FF}, // For Symbols
-    {0xFE20, 0xFE2F}, // Combining Half Marks
-};
-
-inline bool is_mn_category(char32_t cp) {
-    return in_ranges(cp, kMnRanges, sizeof(kMnRanges) / sizeof(kMnRanges[0]));
-}
-
-// Simple NFD decomposition for common accented Latin characters
-inline void nfd_decompose(char32_t cp, std::vector<char32_t>& out) {
-    // Pre-composed Latin letters → base + combining mark
-    // This covers the most common accented characters
-    struct Decomposition {
-        char32_t composed;
-        char32_t base;
-        char32_t mark;
+  private:
+    struct Range {
+        unsigned first, last, property;
     };
-    static const Decomposition kDecomps[] = {
-        {0xC0, 'A', 0x0300}, {0xC1, 'A', 0x0301}, {0xC2, 'A', 0x0302}, {0xC3, 'A', 0x0303},
-        {0xC4, 'A', 0x0308}, {0xC5, 'A', 0x030A}, {0xC7, 'C', 0x0327}, {0xC8, 'E', 0x0300},
-        {0xC9, 'E', 0x0301}, {0xCA, 'E', 0x0302}, {0xCB, 'E', 0x0308}, {0xCC, 'I', 0x0300},
-        {0xCD, 'I', 0x0301}, {0xCE, 'I', 0x0302}, {0xCF, 'I', 0x0308}, {0xD1, 'N', 0x0303},
-        {0xD2, 'O', 0x0300}, {0xD3, 'O', 0x0301}, {0xD4, 'O', 0x0302}, {0xD5, 'O', 0x0303},
-        {0xD6, 'O', 0x0308}, {0xD9, 'U', 0x0300}, {0xDA, 'U', 0x0301}, {0xDB, 'U', 0x0302},
-        {0xDC, 'U', 0x0308}, {0xDD, 'Y', 0x0301}, {0xE0, 'a', 0x0300}, {0xE1, 'a', 0x0301},
-        {0xE2, 'a', 0x0302}, {0xE3, 'a', 0x0303}, {0xE4, 'a', 0x0308}, {0xE5, 'a', 0x030A},
-        {0xE7, 'c', 0x0327}, {0xE8, 'e', 0x0300}, {0xE9, 'e', 0x0301}, {0xEA, 'e', 0x0302},
-        {0xEB, 'e', 0x0308}, {0xEC, 'i', 0x0300}, {0xED, 'i', 0x0301}, {0xEE, 'i', 0x0302},
-        {0xEF, 'i', 0x0308}, {0xF1, 'n', 0x0303}, {0xF2, 'o', 0x0300}, {0xF3, 'o', 0x0301},
-        {0xF4, 'o', 0x0302}, {0xF5, 'o', 0x0303}, {0xF6, 'o', 0x0308}, {0xF9, 'u', 0x0300},
-        {0xFA, 'u', 0x0301}, {0xFB, 'u', 0x0302}, {0xFC, 'u', 0x0308}, {0xFD, 'y', 0x0301},
-        {0xFF, 'y', 0x0308},
-    };
-    for (const auto& d : kDecomps) {
-        if (cp == d.composed) {
-            out.push_back(d.base);
-            out.push_back(d.mark);
-            return;
-        }
-    }
-    out.push_back(cp);
-}
-
-// Simple ASCII lowercase (handles A-Z only; full Unicode tolower is complex)
-inline char32_t to_lower(char32_t cp) {
-    if (cp >= 'A' && cp <= 'Z')
-        return cp + 32;
-    // Latin-1 Supplement uppercase
-    if (cp >= 0xC0 && cp <= 0xD6)
-        return cp + 32;
-    if (cp >= 0xD8 && cp <= 0xDE)
-        return cp + 32;
-    return cp;
-}
-
-// ─── BertNormalizer ───
-
-std::string bert_clean_text(const std::string& text) {
-    std::string result;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        char32_t cp = utf8_to_char32(text, pos);
-        if (cp == 0 || cp == 0xFFFD || is_control_char(cp)) {
-            if (cp == '\t' || cp == '\n' || cp == '\r') {
-                result += ' ';
-            }
-            continue;
-        }
-        result += char32_to_utf8(cp);
-    }
-    return result;
-}
-
-std::string bert_handle_chinese(const std::string& text) {
-    std::string result;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        char32_t cp = utf8_to_char32(text, pos);
-        if (is_cjk_char(cp)) {
-            result += ' ';
-            result += char32_to_utf8(cp);
-            result += ' ';
-        } else {
-            result += char32_to_utf8(cp);
-        }
-    }
-    return result;
-}
-
-std::string bert_lowercase(const std::string& text) {
-    std::string result;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        char32_t cp = utf8_to_char32(text, pos);
-        result += char32_to_utf8(to_lower(cp));
-    }
-    return result;
-}
-
-std::string bert_strip_accents(const std::string& text) {
-    // NFD decompose, then remove Mn category characters
-    std::string result;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        char32_t cp = utf8_to_char32(text, pos);
-        std::vector<char32_t> decomposed;
-        nfd_decompose(cp, decomposed);
-        for (char32_t dcp : decomposed) {
-            if (!is_mn_category(dcp)) {
-                result += char32_to_utf8(dcp);
-            }
-        }
-    }
-    return result;
-}
-
-std::string bert_normalize(const std::string& text) {
-    return bert_strip_accents(bert_lowercase(bert_handle_chinese(bert_clean_text(text))));
-}
-
-std::vector<std::string> bert_pre_tokenize(const std::string& text) {
-    std::vector<std::string> tokens;
-    std::string current;
-    size_t pos = 0;
-
-    while (pos < text.size()) {
-        size_t start = pos;
-        char32_t cp = utf8_to_char32(text, pos);
-
-        if (is_whitespace(cp)) {
-            if (!current.empty()) {
-                tokens.push_back(std::move(current));
-                current.clear();
-            }
-            continue;
-        }
-
-        if (is_punctuation(cp)) {
-            if (!current.empty()) {
-                tokens.push_back(std::move(current));
-                current.clear();
-            }
-            tokens.push_back(text.substr(start, pos - start));
-            continue;
-        }
-
-        current += text.substr(start, pos - start);
-    }
-
-    if (!current.empty()) {
-        tokens.push_back(std::move(current));
-    }
-
-    return tokens;
-}
-
-// ─── WordPieceTokenizer ───
+    std::vector<Range> ranges_;
+    std::unordered_map<char32_t, std::string> mappings_;
+};
 
 class WordPieceTokenizer final : public ITokenizer {
   public:
-    WordPieceTokenizer(const char* data, std::size_t size, std::size_t vocab_size) {
-        if (size > 2 * 1024 * 1024)
+    WordPieceTokenizer(std::string_view source, std::size_t vocab_size,
+                       std::string_view unicode_data)
+        : unicode_(unicode_data) {
+        if (source.size() > 2 * 1024 * 1024)
             throw std::runtime_error("TAPAS tokenizer JSON exceeds its size bound");
-        const auto json = nlohmann::json::parse(data, data + size);
+        const auto json = nlohmann::json::parse(source);
         const auto& model = json.at("model");
         const auto& norm = json.at("normalizer");
         if (model.at("type") != "WordPiece" || model.at("unk_token") != "[UNK]" ||
@@ -291,132 +175,156 @@ class WordPieceTokenizer final : public ITokenizer {
             norm.at("clean_text") != true || norm.at("handle_chinese_chars") != true ||
             norm.at("lowercase") != true || !norm.at("strip_accents").is_null() ||
             json.at("pre_tokenizer").at("type") != "BertPreTokenizer" ||
-            !json.at("added_tokens").empty() || !json.at("post_processor").is_null())
+            !json.at("post_processor").is_null())
             throw std::runtime_error("Unsupported TAPAS tokenizer configuration");
-        const auto& vocab = model.at("vocab");
-        if (!vocab.is_object() || vocab.size() != vocab_size || vocab_size > 30522)
-            throw std::runtime_error("Invalid TAPAS WordPiece vocabulary size");
-        std::vector<bool> used(vocab_size);
-        for (const auto& [token, id] : vocab.items()) {
-            if (token.empty() || !id.is_number_unsigned() || id.get<std::uint64_t>() >= vocab_size)
-                throw std::runtime_error("Invalid TAPAS WordPiece entry");
-            const auto token_id = id.get<std::uint32_t>();
-            if (used[token_id])
-                throw std::runtime_error("Duplicate TAPAS WordPiece ID");
-            used[token_id] = true;
-            mTokenToId.emplace(token, static_cast<std::int32_t>(token_id));
-        }
-        mUnkId = id_for_token("[UNK]");
-        if (mUnkId < 0)
-            throw std::runtime_error("Missing TAPAS WordPiece unknown token");
+        read_vocab(model.at("vocab"), vocab_size);
+        validate_specials(json.at("added_tokens"));
+        unknown_id_ = id_for_token("[UNK]");
     }
 
     std::vector<std::int32_t> encode(const std::string& text) const override {
-        std::vector<std::int32_t> ids;
-        // BERT's tokenizer gives literal special tokens priority over punctuation splitting.
-        constexpr std::array<std::string_view, 6> specials{"[PAD]", "[UNK]",  "[CLS]",
-                                                           "[SEP]", "[MASK]", "[EMPTY]"};
-        const auto plain = [this, &ids](const std::string& segment) {
-            for (const auto& word : bert_pre_tokenize(bert_normalize(segment)))
-                tokenize_word(word, ids);
-        };
+        std::vector<std::int32_t> tokens;
         std::size_t begin = 0;
         for (auto position = text.find('['); position != std::string::npos;
              position = text.find('[', position + 1)) {
-            for (const auto token : specials) {
-                if (text.compare(position, token.size(), token) != 0)
+            for (const auto special : kSpecialTokens) {
+                if (text.compare(position, special.size(), special) != 0)
                     continue;
-                const auto id = id_for_token(token);
-                if (id < 0)
-                    break;
-                plain(text.substr(begin, position - begin));
-                ids.push_back(id);
-                begin = position + token.size();
+                encode_plain(text.substr(begin, position - begin), tokens);
+                tokens.push_back(id_for_token(special));
+                begin = position + special.size();
                 break;
             }
         }
-        plain(text.substr(begin));
-        return ids;
+        encode_plain(text.substr(begin), tokens);
+        return tokens;
     }
 
     std::int32_t id_for_token(std::string_view token) const override {
-        const auto it = mTokenToId.find(std::string(token));
-        return it == mTokenToId.end() ? -1 : it->second;
+        const auto it = vocabulary_.find(std::string(token));
+        return it == vocabulary_.end() ? -1 : it->second;
     }
 
   private:
-    void tokenize_word(const std::string& word, std::vector<int32_t>& ids) const {
-        if (word.empty())
-            return;
+    void read_vocab(const nlohmann::json& vocab, std::size_t size) {
+        if (!vocab.is_object() || vocab.size() != size || size < kSpecialTokens.size() ||
+            size > 30522)
+            throw std::runtime_error("Invalid TAPAS WordPiece vocabulary size");
+        std::vector<bool> used(size);
+        for (const auto& [token, id] : vocab.items()) {
+            const auto token_id = unsigned_field(id, static_cast<unsigned>(size - 1));
+            if (token.empty() || used[token_id])
+                throw std::runtime_error("Invalid or duplicate TAPAS WordPiece entry");
+            used[token_id] = true;
+            vocabulary_.emplace(token, static_cast<std::int32_t>(token_id));
+        }
+    }
 
-        // Count UTF-8 codepoints for max_input_chars_per_word check
-        size_t char_count = 0;
-        {
-            size_t p = 0;
-            while (p < word.size()) {
-                utf8_to_char32(word, p);
-                ++char_count;
+    void validate_specials(const nlohmann::json& tokens) const {
+        if (!tokens.is_array() || tokens.size() != kSpecialTokens.size())
+            throw std::runtime_error("Invalid TAPAS WordPiece special token list");
+        std::array<bool, kSpecialTokens.size()> seen{};
+        for (const auto& token : tokens) {
+            const auto content = token.at("content").get<std::string>();
+            const auto position = std::find(kSpecialTokens.begin(), kSpecialTokens.end(), content);
+            const auto id = id_for_token(content);
+            if (position == kSpecialTokens.end() || id < 0 ||
+                unsigned_field(token.at("id"), 30521) != static_cast<unsigned>(id) ||
+                token.at("normalized") != false || token.at("special") != true ||
+                token.at("single_word") != false || token.at("lstrip") != false ||
+                token.at("rstrip") != false)
+                throw std::runtime_error("Invalid TAPAS WordPiece special token");
+            const auto index = static_cast<std::size_t>(position - kSpecialTokens.begin());
+            if (seen[index])
+                throw std::runtime_error("Duplicate TAPAS WordPiece special token");
+            seen[index] = true;
+        }
+    }
+
+    void encode_plain(const std::string& text, std::vector<std::int32_t>& tokens) const {
+        std::u32string word;
+        auto flush = [&] {
+            if (!word.empty()) {
+                encode_normalized_word(unicode_.normalize_word(word), tokens);
+                word.clear();
+            }
+        };
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            const auto codepoint = utf8_to_char32(text, pos);
+            const auto property = unicode_.property(codepoint);
+            if (property == kControl)
+                continue;
+            if (property == kSpace) {
+                flush();
+                continue;
+            }
+            const bool separator = is_cjk(codepoint);
+            if (separator)
+                flush();
+            word.push_back(codepoint);
+            if (separator)
+                flush();
+        }
+        flush();
+    }
+
+    void encode_normalized_word(const std::string& word, std::vector<std::int32_t>& tokens) const {
+        std::size_t begin = 0;
+        for (std::size_t pos = 0; pos < word.size();) {
+            const auto start = pos;
+            if (unicode_.property(utf8_to_char32(word, pos)) & kPunct) {
+                tokenize_word(word.substr(begin, start - begin), tokens);
+                tokenize_word(word.substr(start, pos - start), tokens);
+                begin = pos;
             }
         }
-        if (static_cast<int32_t>(char_count) > 100) {
-            ids.push_back(mUnkId);
-            return;
-        }
+        tokenize_word(word.substr(begin), tokens);
+    }
 
-        std::vector<int32_t> sub_ids;
-        size_t start = 0;
-
-        while (start < word.size()) {
-            size_t end = word.size();
-            bool found = false;
-
-            while (end > start) {
-                std::string substr = word.substr(start, end - start);
-                if (start > 0)
-                    substr = "##" + substr;
-
-                auto it = mTokenToId.find(substr);
-                if (it != mTokenToId.end()) {
-                    sub_ids.push_back(it->second);
-                    found = true;
-                    start = end;
-                    break;
-                }
-
-                // Shrink by one UTF-8 codepoint from the end
-                end = shrink_utf8(word, start, end);
-            }
-
-            if (!found) {
-                ids.push_back(mUnkId);
+    void tokenize_word(const std::string& word, std::vector<std::int32_t>& output) const {
+        std::vector<std::size_t> boundaries{0};
+        for (std::size_t position = 0; position < word.size();) {
+            (void)utf8_to_char32(word, position);
+            boundaries.push_back(position);
+            if (boundaries.size() > 101) {
+                output.push_back(unknown_id_);
                 return;
             }
         }
-
-        ids.insert(ids.end(), sub_ids.begin(), sub_ids.end());
-    }
-
-    // Shrink end position by one UTF-8 codepoint
-    static size_t shrink_utf8(const std::string& s, size_t start, size_t end) {
-        if (end <= start)
-            return start;
-        // Walk backwards to find the start of the last codepoint
-        size_t pos = end - 1;
-        while (pos > start && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) {
-            --pos;
+        std::vector<std::int32_t> pieces;
+        for (std::size_t first = 0; first + 1 < boundaries.size();) {
+            auto last = boundaries.size() - 1;
+            for (; last > first; --last) {
+                auto key = word.substr(boundaries[first], boundaries[last] - boundaries[first]);
+                if (first != 0)
+                    key.insert(0, "##");
+                const auto id = id_for_token(key);
+                if (id >= 0) {
+                    pieces.push_back(id);
+                    break;
+                }
+            }
+            if (last == first) {
+                output.push_back(unknown_id_);
+                return;
+            }
+            first = last;
         }
-        return pos;
+        output.insert(output.end(), pieces.begin(), pieces.end());
     }
 
-    std::unordered_map<std::string, std::int32_t> mTokenToId;
-    std::int32_t mUnkId = -1;
+    UnicodeData unicode_;
+    std::unordered_map<std::string, std::int32_t> vocabulary_;
+    std::int32_t unknown_id_ = -1;
 };
 
 } // namespace
 
-std::unique_ptr<ITokenizer> CreateWordPieceTokenizer(const char* data, std::size_t size,
-                                                     std::size_t vocab_size) {
-    return std::make_unique<WordPieceTokenizer>(data, size, vocab_size);
+std::unique_ptr<ITokenizer> CreateWordPieceTokenizer(std::string_view tokenizer_data,
+                                                     std::size_t vocab_size,
+                                                     std::string_view unicode_data) {
+    return std::make_unique<WordPieceTokenizer>(tokenizer_data, vocab_size, unicode_data);
 }
 
 } // namespace trtmc::tapas

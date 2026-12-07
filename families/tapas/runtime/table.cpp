@@ -12,6 +12,7 @@
 #include <optional>
 #include <regex>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace trtmc::tapas {
 namespace {
@@ -23,9 +24,14 @@ void read_table(std::string_view context, Limits limits, Features& features) {
     if (context.size() > kMaxTableBytes)
         throw std::invalid_argument("TAPAS table JSON exceeds the input byte limit");
     // The only allowed tree is object -> rows array -> row array -> string.
-    const auto shallow = [](int depth, nlohmann::json::parse_event_t, nlohmann::json&) {
+    std::unordered_set<std::string> keys;
+    const auto shallow = [&keys](int depth, nlohmann::json::parse_event_t event,
+                                 nlohmann::json& value) {
         if (depth > 4)
             throw std::invalid_argument("TAPAS table JSON is nested too deeply");
+        if (event == nlohmann::json::parse_event_t::key && depth == 1 &&
+            !keys.insert(value.get<std::string>()).second)
+            throw std::invalid_argument("TAPAS table JSON contains a duplicate key");
         return true;
     };
     using Json = nlohmann::json;
@@ -177,6 +183,15 @@ struct Average {
     double value() const { return sum / static_cast<double>(count); }
 };
 
+bool selected_cell(const Average& cell) {
+    if (!cell.count)
+        return false;
+    const auto score = static_cast<float>(cell.value());
+    // The reference thresholds the FP32 sigmoid. Tiny positive scores can
+    // round to exactly 0.5, and negative scores need no exponential.
+    return score > 0.0F && 1.0F / (1.0F + std::exp(-score)) > 0.5F;
+}
+
 } // namespace
 
 Features prepare(std::string_view question, std::string_view context, Limits limits,
@@ -199,7 +214,8 @@ Features prepare(std::string_view question, std::string_view context, Limits lim
     };
     const std::string prompt(question);
     append(specials.cls, 0, {});
-    const auto question_tokens = encode(prompt);
+    const auto question_tokens =
+        is_empty_field(prompt) ? std::vector<std::int32_t>{specials.empty} : encode(prompt);
     if (question_tokens.empty())
         throw std::invalid_argument("TAPAS question has no tokens");
     for (auto id : question_tokens)
@@ -280,8 +296,7 @@ std::string answer(const Features& features, const std::vector<float>& cell_scor
     bool first = true;
     for (std::size_t row = 0; row < rows; ++row) {
         const auto& cell = cell_sums[(row + 1) * columns + col];
-        // sigmoid(mean_logit) > 0.5 is equivalent to a strictly positive mean.
-        if (cell.count && cell.value() > 0.0) {
+        if (selected_cell(cell)) {
             if (!first)
                 result += ", ";
             result += features.rows[row][col];

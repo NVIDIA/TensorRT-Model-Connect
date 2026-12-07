@@ -57,3 +57,15 @@ def test_reject_unsupported_graph_configuration(field, value):
     data[field] = value
     with pytest.raises(ValueError, match=field):
         TapasConfig.parse(data)
+
+
+def test_duplicate_checkpoint_config_key_is_rejected(tmp_path):
+    from families.tapas.config import read_config
+
+    import json
+
+    path = tmp_path / "config.json"
+    source = json.dumps(config())
+    path.write_text('{"model_type":"bert",' + source[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate key.*model_type"):
+        read_config(path)

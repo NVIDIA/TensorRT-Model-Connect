@@ -3,9 +3,11 @@
 
 """Validate the TAPAS WTQ inference topology before loading weights."""
 
+import json
 import math
 import struct
 from dataclasses import dataclass
+from pathlib import Path
 
 TYPE_VOCAB_SIZES = (3, 256, 256, 2, 256, 256, 10)
 AGGREGATION_LABELS = ("NONE", "SUM", "AVERAGE", "COUNT")
@@ -85,3 +87,18 @@ class TapasConfig:
             layer_norm_eps=_positive_float32(data, "layer_norm_eps", 1e-12),
             temperature=_positive_float32(data, "temperature", 1.0),
         )
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"TAPAS config contains duplicate key {key!r}")
+        data[key] = value
+    return data
+
+
+def read_config(path: Path) -> TapasConfig:
+    return TapasConfig.parse(
+        json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    )
