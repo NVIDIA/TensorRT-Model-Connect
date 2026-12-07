@@ -55,8 +55,11 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 ```
 
 Set `TRTMC_SOLAR_OPEN_MODEL_DIR` to the pinned local checkpoint,
-`TRTMC_RUNTIME_ROOT` to the native build directory and `TRTMC_BINARY` to its
-`trtmc` executable. The original reference uses Accelerate CPU offload when the
+`TRTMC_RUNTIME_ROOT` to the runtime library directory, and `TRTMC_BINARY` to
+the `trtmc` executable. Set `TRTMC_NATIVE_BUILD_DIR` to the CMake build tree
+configured with `-DTRTMC_BUILD_TESTS=ON`. The test builds
+`solar_open_tokenizer` and `solar_open_e2e` in that tree.
+The original reference uses Accelerate CPU offload when the
 complete BF16 checkpoint exceeds device memory. Exact token equality is the
 full-model correctness gate. FP16, FP32, quantized profiles and other checkpoints
 are not qualified by this profile.
