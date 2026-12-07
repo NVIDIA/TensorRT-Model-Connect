@@ -55,12 +55,19 @@ def check_stages(tmp_path):
         attn_implementation="eager",
     )
     model = DFineForObjectDetection(config).eval().cuda()
+    # Keep the tiny model's encoder proposals distinct so TopK tie order
+    # cannot obscure decoder parity.
+    for layer in model.model.modules():
+        if isinstance(layer, torch.nn.Conv2d):
+            torch.nn.init.kaiming_uniform_(layer.weight, nonlinearity="relu")
+    with torch.no_grad():
+        torch.nn.init.xavier_uniform_(model.model.enc_output[0].weight)
+        torch.nn.init.xavier_uniform_(model.model.enc_score_head.weight)
+        model.model.enc_score_head.bias.zero_()
     image = torch.rand(1, 3, 64, 96, device="cuda")
     weights = {
         name: value.detach().cpu().numpy().copy() for name, value in model.state_dict().items()
     }
-    plan = build_engine(weights, config.to_dict(), 64, 96, debug=True)
-    actual = execute(plan, {"pixel_values": image})
     decoder_boxes = []
     distance_to_boxes = modeling_d_fine.distance2bbox
 
@@ -77,6 +84,11 @@ def check_stages(tmp_path):
             layer(value[0]) for layer, value in zip(model.model.encoder_input_proj, backbone)
         ]
         encoded = model.model.encoder(projected).last_hidden_state
+    proposal_scores = expected.enc_outputs_class.amax(dim=-1)
+    selected_scores = proposal_scores.topk(config.num_queries + 1).values
+    assert torch.all(selected_scores[:, :-1] > selected_scores[:, 1:]), selected_scores
+    plan = build_engine(weights, config.to_dict(), 64, 96, debug=True)
+    actual = execute(plan, {"pixel_values": image})
     references = {
         "logits": expected.logits,
         "pred_boxes": expected.pred_boxes,
