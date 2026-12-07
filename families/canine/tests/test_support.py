@@ -11,7 +11,11 @@ def test_support_accepts_only_the_base_architecture():
     assert base.default_task == "text_to_token_features"
     assert base.tasks == ("text_to_token_features", "text_to_pooled_features")
     assert base.default_precision == "fp16"
-    assert {variant.precision for variant in base.variants} == {"fp16", "fp32"}
+    assert {(v.precision, v.quantization) for v in base.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    }
     assert (
         describe(
             ModelMetadata(
