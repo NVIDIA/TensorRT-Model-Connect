@@ -118,6 +118,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
+    assert expected[1]["token_ids"][-1] == 228 and len(expected[1]["token_ids"]) < case["max_new_tokens"]
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     record_evidence("reference", expected)
     bundle = tmp_path / MANIFEST["bundle"]
