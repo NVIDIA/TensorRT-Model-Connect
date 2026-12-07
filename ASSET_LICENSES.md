@@ -149,6 +149,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
 - `families/timm_regnet/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
