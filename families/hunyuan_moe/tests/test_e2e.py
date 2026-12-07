@@ -186,7 +186,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "hunyuan_moe"
     assert (runtime / "libtrtmc_model_hunyuan_moe.so").is_file()
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime)))
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime))).resolve()
     helper_build = [
         "cmake", "--build", str(native_build), "--target",
         "hunyuan_moe_tokenizer", "hunyuan_moe_e2e",
