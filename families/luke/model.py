@@ -9,6 +9,13 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import (
+    FORMATS,
+    gemm_input_scales,
+    load_activation_scales,
+    quantize_fp8_weight,
+    reject_quantized_checkpoint,
+)
 
 # Graph precision -> NumPy and TensorRT types of the work tensors.
 _WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
@@ -19,12 +26,18 @@ def build(request, writer):
         raise ValueError("LUKE requires text_entity_pair_to_relation_scores with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("luke does not support dynamic_kv_cache")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"luke quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError(f"luke quantization={quantization} requires precision fp16")
     if (
         request.precision not in _WORK_TYPES
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -57,8 +70,12 @@ def build(request, writer):
     state = torch.load(
         directory / "pytorch_model.bin", map_location="cpu", weights_only=True, mmap=True
     )
+    reject_quantized_checkpoint(cfg, directory, state)
     weights = {name: tensor.float().numpy() for name, tensor in state.items()}
     work_np, work = _WORK_TYPES[request.precision]
+    fp8_scales = {}
+    if quantization is not None:
+        fp8_scales = gemm_input_scales(cfg, load_activation_scales(cfg))
     # This Task uses role-specific masked entities, never arbitrary named IDs.
     weights["luke.entity_embeddings.entity_embeddings.weight"] = weights[
         "luke.entity_embeddings.entity_embeddings.weight"
@@ -72,6 +89,11 @@ def build(request, writer):
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    keep = []
+    quantized_inputs = {}
 
     def const(value, dtype=work_np):
         value = np.ascontiguousarray(value, dtype=dtype)
@@ -90,8 +112,43 @@ def build(request, writer):
     def mul(a, b):
         return net.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
+    def fp8_input(x, scale):
+        """Quantize -> Dequantize of a GEMM input; projections of one input share it."""
+        key = (x.name, scale)
+        if key not in quantized_inputs:
+            value = const(np.array([scale]), np.float32)
+            quantized = net.add_quantize(x, value, trt.DataType.FP8).get_output(0)
+            quantized_inputs[key] = net.add_dequantize(quantized, value, work).get_output(0)
+        return quantized_inputs[key]
+
+    def fp8_matmul(name, scale):
+        def matmul(network, x):
+            packed, row_scale = quantize_fp8_weight(weights[name + ".weight"])
+            keep.append(packed)
+            stored = network.add_constant(
+                packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+            ).get_output(0)
+            dequantize = network.add_dequantize(stored, const(row_scale, np.float32), work)
+            dequantize.axis = 0
+            return network.add_matrix_multiply(
+                fp8_input(x, scale),
+                trt.MatrixOperation.NONE,
+                dequantize.get_output(0),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+
+        return matmul
+
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights.get(name + ".bias"), work_np)
+        scale = fp8_scales.get(name.removeprefix("luke.encoder."))
+        return g.add_linear(
+            net,
+            x,
+            weights[name + ".weight"],
+            weights.get(name + ".bias"),
+            work_np,
+            matmul=None if scale is None else fp8_matmul(name, scale),
+        )
 
     def norm(x, name):
         return g.add_layer_norm(
