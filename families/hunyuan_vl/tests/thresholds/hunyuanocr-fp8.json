@@ -1,0 +1,5 @@
+{
+  "threshold_overrides": {
+    "fp8_departure_max_logit_gap": 3.0
+  }
+}

@@ -21,8 +21,11 @@ from .config import ModelConfig
 _DTYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 class _Graph:
-    def __init__(self, precision: str, verbose: bool):
+    def __init__(self, precision: str, verbose: bool, quant=None):
         if precision not in _DTYPES:
             raise ValueError("HunYuanVL precision must be fp32 or bf16")
         self.dtype = _DTYPES[precision]
@@ -38,6 +41,15 @@ class _Graph:
             self.config.clear_flag(trt.BuilderFlag.TF32)
         self.profile = self.builder.create_optimization_profile()
         self.constants = []
+        self.quant = quant
+        if quant is not None:
+            # Keep layer names so the plan inspector shows which kernels run.
+            self.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+            if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(
+                self.config, "all_build_routes", ""
+            ):
+                # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+                self.config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
 
     def cast(self, value, dtype):
         return value if value.dtype == dtype else self.network.add_cast(value, dtype).get_output(0)
@@ -82,7 +94,11 @@ class _Graph:
         ).get_output(0)
 
     def linear(self, value, weights, prefix, bias=False):
-        result = self.matmul(value, weights[prefix + ".weight"])
+        """``value @ W.T (+ b)``; an FP8 Q/DQ product when the quantization context names ``prefix``."""
+        if self.quant is not None and self.quant.should_quantize(prefix):
+            result = self.quant.matmul(self.network, value, prefix, weights[prefix + ".weight"])
+        else:
+            result = self.matmul(value, weights[prefix + ".weight"])
         if bias:
             result = self.add(result, self.constant(weights[prefix + ".bias"][None, :]))
         return result
@@ -193,6 +209,7 @@ def build_decoder(
     max_input_length: int,
     precision: str = "bf16",
     verbose: bool = False,
+    quant=None,
 ) -> bytes:
     """Build dynamic prefill/decode over a fixed-capacity host-placed cache.
 
@@ -204,7 +221,7 @@ def build_decoder(
     """
     if not 1 <= max_input_length <= max_cache_length <= config.max_position_embeddings:
         raise ValueError("HunYuanVL input/cache capacity exceeds the checkpoint context")
-    g = _Graph(precision, verbose)
+    g = _Graph(precision, verbose, quant)
     n, h, d = g.network, config.hidden_size, config.head_dim
     heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
     x = n.add_input("inputs_embeds", g.dtype, (-1, h))
