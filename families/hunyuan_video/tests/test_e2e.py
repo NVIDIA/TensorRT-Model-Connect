@@ -53,7 +53,7 @@ def checkpoint():
     )
 
 
-def check_tokenizers(root, runtime, tmp_path):
+def check_tokenizers(root, native_build, tmp_path):
     from transformers import LlamaTokenizerFast, CLIPTokenizer
     from diffusers.pipelines.hunyuan_video.pipeline_hunyuan_video import DEFAULT_PROMPT_TEMPLATE
     from families.hunyuan_video.tokenizers import descriptions
@@ -66,6 +66,7 @@ def check_tokenizers(root, runtime, tmp_path):
         "we're going\r\nhome",
         "&amp; A &lt; B",
         "A &#x26; B",
+        "A &#59; &#x3B; &#65; B",
         "<b>A &amp;amp; B</b>",
         "&amp;amp;amp; cool",
         "he's I'd THEY'LL",
@@ -89,7 +90,7 @@ def check_tokenizers(root, runtime, tmp_path):
     inputs.write_text(json.dumps(texts))
     paths.append(str(inputs))
     result = subprocess.run(
-        [str(runtime / "hunyuan_video_tokenizer"), *paths],
+        [str(native_build / "hunyuan_video_tokenizer"), *paths],
         check=True,
         capture_output=True,
         text=True,
@@ -163,11 +164,7 @@ def reference(root, case, initial, tmp_path):
     return results
 
 
-def test_frontend(tmp_path):
-    check_tokenizers(checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"]), tmp_path)
-
-
-def test_small_math():
+def check_small_math():
     from families.hunyuan_video.tests.text_check import check_text
     from families.hunyuan_video.tests.transformer_check import check_transformer
     from families.hunyuan_video.tests.vae_check import check_vae
@@ -185,6 +182,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "hunyuan_video"
     assert (runtime / "libtrtmc_model_hunyuan_video.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "hunyuan_video_tokenizer", "hunyuan_video_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    with evidence_stage("reference_math"):
+        check_small_math()
+    with evidence_stage("tokenizer"):
+        check_tokenizers(root, native_build, tmp_path)
     initial = [
         np.random.default_rng(seed).standard_normal((1, 16, 2, 8, 8)).astype(np.float32)
         for seed in case["seeds"]
@@ -232,7 +241,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [
-            str(runtime / "hunyuan_video_e2e"),
+            str(native_build / "hunyuan_video_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -259,7 +268,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         directory = tmp_path / "video"
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "generate-video",
             str(bundle),
             "--runtime-root",

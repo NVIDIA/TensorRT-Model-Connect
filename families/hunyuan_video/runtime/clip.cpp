@@ -100,7 +100,8 @@ std::string ClipTokenizer::unescape(const std::string& input) const {
                     throw std::invalid_argument("hunyuan_video unsupported numeric entity");
                 value = value * base + digit;
             }
-            if (valid && at > digits) {
+            // ftfy leaves numeric references unchanged when they decode to a semicolon.
+            if (valid && at > digits && value != ';') {
                 if (value > 127 ||
                     !((value >= 32 && value <= 126) || value == 9 || value == 10 || value == 13))
                     throw std::invalid_argument(
