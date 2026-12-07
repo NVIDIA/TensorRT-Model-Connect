@@ -106,6 +106,15 @@ def test_support_matches_ibert_masked_lm_only() -> None:
     assert describe(ModelMetadata(config={"model_type": "ibert", "architectures": ["IBertModel"]}, model_index={})) is None
     assert describe(ModelMetadata(config={"model_type": "ibert"}, model_index={})) is None
     assert describe(ModelMetadata(config={"model_type": "roberta", "architectures": ["IBertForMaskedLM"]}, model_index={})) is None
+    # Match load_config: reject quant_mode=true / non-bool, string architectures, singular architecture.
+    assert describe(ModelMetadata(config=_minimal_config(quant_mode=True), model_index={})) is None
+    assert describe(ModelMetadata(config=_minimal_config(quant_mode="false"), model_index={})) is None
+    assert describe(ModelMetadata(config={"model_type": "ibert", "architectures": "IBertForMaskedLM"}, model_index={})) is None
+    assert describe(ModelMetadata(config={"model_type": "ibert", "architecture": "IBertForMaskedLM"}, model_index={})) is None
+    # Omitted quant_mode remains discoverable.
+    omitted_qm = _minimal_config()
+    del omitted_qm["quant_mode"]
+    assert describe(ModelMetadata(config=omitted_qm, model_index={})) is not None
 
 
 def test_load_config_valid_and_omitted_defaults(tmp_path: Path) -> None:
@@ -231,12 +240,13 @@ def test_validate_tokenizer_json_accepts_valid_and_rejects_defects() -> None:
     with pytest.raises(ValueError, match="repeats added token id"):
         validate_tokenizer_json(json.dumps(dup_id).encode("utf-8"), cfg)
 
-    # Reject integer 0 for boolean fields fuse_unk / byte_fallback.
-    for field in ("fuse_unk", "byte_fallback"):
-        int_bool = _minimal_tokenizer_json(vocab_size=261)
-        int_bool["model"][field] = 0
-        with pytest.raises(ValueError, match="boolean false"):
-            validate_tokenizer_json(json.dumps(int_bool).encode("utf-8"), cfg)
+    # Reject integer 0 or true for unsupported boolean flags fuse_unk / byte_fallback / ignore_merges.
+    for field in ("fuse_unk", "byte_fallback", "ignore_merges"):
+        for bad_val in (0, True):
+            int_bool = _minimal_tokenizer_json(vocab_size=261)
+            int_bool["model"][field] = bad_val
+            with pytest.raises(ValueError, match="boolean false"):
+                validate_tokenizer_json(json.dumps(int_bool).encode("utf-8"), cfg)
 
     # Reject explicit null model.type (omitted model.type is valid for v1.0 RoBERTa tokenizer.json).
     null_type = _minimal_tokenizer_json(vocab_size=261)
@@ -291,17 +301,28 @@ def test_validate_tokenizer_json_accepts_valid_and_rejects_defects() -> None:
     with pytest.raises(ValueError, match="contiguous range"):
         validate_tokenizer_json(json.dumps(gap_base_doc).encode("utf-8"), cfg)
 
-    # Reject NaN/Infinity JSON constants even in unused fields.
+    # Reject NaN/Infinity JSON constants and overflowing floats (e.g. 1e400) even in unused fields.
     with pytest.raises(ValueError, match="Non-standard JSON constant"):
         validate_tokenizer_json(b'{"version": "1.0", "extra": NaN}', cfg)
+    with pytest.raises(ValueError, match="Non-finite JSON float"):
+        validate_tokenizer_json(b'{"version": "1.0", "extra": 1e400}', cfg)
 
 
-def test_read_bounded_bytes_enforces_size_before_reading(tmp_path: Path) -> None:
+def test_read_bounded_bytes_enforces_size_before_reading(tmp_path: Path, monkeypatch) -> None:
+    valid = tmp_path / "ok.json"
+    valid.write_bytes(b'{"ok": true}')
+    assert read_bounded_bytes(valid, 64, "test file") == b'{"ok": true}'
+
     oversized = tmp_path / "big.json"
     oversized.write_bytes(b"{" + b" " * 128 + b"}")
-    with pytest.raises(ValueError, match="size must be in"):
-        read_bounded_bytes(oversized, 64, "test file")
     empty = tmp_path / "empty.json"
     empty.write_bytes(b"")
+
+    def _forbid_open(self, *args, **kwargs):
+        raise AssertionError(f"read_bounded_bytes must not open invalid-size file {self}")
+
+    monkeypatch.setattr(Path, "open", _forbid_open)
+    with pytest.raises(ValueError, match="size must be in"):
+        read_bounded_bytes(oversized, 64, "test file")
     with pytest.raises(ValueError, match="size must be in"):
         read_bounded_bytes(empty, 64, "test file")

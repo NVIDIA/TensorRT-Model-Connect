@@ -70,7 +70,13 @@ void validate_utf8(std::string_view text) {
 }
 
 bool is_word_char(UChar32 cp) {
-    return cp == '_' || u_isalnum(cp);
+    // Match Unicode UAX#18 / Rust regex \w used by tokenizers single_word boundaries:
+    // Alphabetic, Mark (Mn/Mc/Me), Decimal_Number (Nd), Connector_Punctuation (Pc), Join_Control.
+    if (u_hasBinaryProperty(cp, UCHAR_ALPHABETIC) || u_hasBinaryProperty(cp, UCHAR_JOIN_CONTROL)) {
+        return true;
+    }
+    const auto mask = U_GET_GC_MASK(cp);
+    return (mask & (U_GC_M_MASK | U_GC_ND_MASK | U_GC_PC_MASK)) != 0;
 }
 
 bool is_whitespace_cp(UChar32 cp) {
@@ -264,7 +270,7 @@ struct ByteLevelBpeTokenizer::Impl {
                 }
             }
         }
-        for (const char* false_field : {"fuse_unk", "byte_fallback"}) {
+        for (const char* false_field : {"fuse_unk", "byte_fallback", "ignore_merges"}) {
             if (model.contains(false_field) && !model.at(false_field).is_null()) {
                 if (!model.at(false_field).is_boolean() || model.at(false_field).get<bool>()) {
                     throw std::invalid_argument(std::string("I-BERT tokenizer.json model.") +
@@ -512,13 +518,13 @@ struct ByteLevelBpeTokenizer::Impl {
         }
     }
 
-    void encode_plain_segment(std::string_view segment, bool at_input_start,
-                              std::vector<std::int32_t>& out, std::size_t max_body_tokens) const {
+    void encode_plain_segment(std::string_view segment, std::vector<std::int32_t>& out,
+                              std::size_t max_body_tokens) const {
         if (segment.empty() || out.size() > max_body_tokens) {
             return;
         }
         std::string owned;
-        if (add_prefix_space && at_input_start && segment.front() != ' ') {
+        if (add_prefix_space && segment.front() != ' ') {
             owned.reserve(segment.size() + 1);
             owned.push_back(' ');
             owned.append(segment.data(), segment.size());
@@ -620,12 +626,12 @@ struct ByteLevelBpeTokenizer::Impl {
         while (cursor < text.size() && out.size() <= max_body_tokens) {
             Match match;
             if (!find_next_added(text, cursor, match)) {
-                encode_plain_segment(text.substr(cursor), cursor == 0, out, max_body_tokens);
+                encode_plain_segment(text.substr(cursor), out, max_body_tokens);
                 break;
             }
             if (match.match_start > cursor) {
-                encode_plain_segment(text.substr(cursor, match.match_start - cursor), cursor == 0,
-                                     out, max_body_tokens);
+                encode_plain_segment(text.substr(cursor, match.match_start - cursor), out,
+                                     max_body_tokens);
             }
             if (out.size() <= max_body_tokens) {
                 out.push_back(added_tokens[match.token_index].id);

@@ -103,8 +103,6 @@ def pytest_generate_tests(metafunc) -> None:
 
 
 def _validate_selection(selection: str | None, request) -> None:
-    if selection is not None:
-        return
     requested = _selectors(request.config, "--e2e-testcase")
     if requested and not request.config.getoption("--e2e-model") and not request.config.getoption(
         "--e2e-models-file"
@@ -117,6 +115,8 @@ def _validate_selection(selection: str | None, request) -> None:
         missing = requested - collected
         if missing:
             pytest.fail(f"E2E selectors matched no collected cases: {sorted(missing)}")
+    if selection is not None:
+        return
     pytest.skip("Selected E2E cases belong to another collected family")
 
 

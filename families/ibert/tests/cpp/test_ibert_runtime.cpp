@@ -391,30 +391,61 @@ void test_tokenizer() {
     const auto capped_word = tok.encode_body(huge_word, 4);
     require(capped_word.size() == 5, "oversized single piece trips budget cap without full BPE");
 
-    // add_prefix_space=true applies only at the start of the full input, not after added tokens.
+    {
+        auto ignore_merges = parsed;
+        ignore_merges["model"]["ignore_merges"] = true;
+        require_throws(
+            [&] { ByteLevelBpeTokenizer bad(ignore_merges.dump(), vocab_size, 0, 2, mask_id); },
+            "ignore_merges=true rejected");
+    }
+
+    // add_prefix_space=true applies to every plain segment after added-token extraction.
     {
         const std::string pfx_json = build_minimal_tokenizer_json(true, true, true);
         const auto pfx_parsed = nlohmann::json::parse(pfx_json);
         const auto pfx_vocab = static_cast<std::int32_t>(pfx_parsed["model"]["vocab"].size());
         const auto pfx_mask = pfx_parsed["model"]["vocab"]["<mask>"].get<std::int32_t>();
-        const auto w_id = pfx_parsed["model"]["vocab"]["w"].get<std::int32_t>();
+        const auto gw_id = pfx_parsed["model"]["vocab"]["\xC4\xA0w"].get<std::int32_t>();
         ByteLevelBpeTokenizer pfx_tok(pfx_json, pfx_vocab, 0, 2, pfx_mask);
         const auto after_mask = pfx_tok.encode_body("<mask>w", 16);
-        require(after_mask.size() == 2 && after_mask[0] == pfx_mask && after_mask[1] == w_id,
-                "add_prefix_space does not inject leading space after an added token");
+        require(after_mask.size() == 2 && after_mask[0] == pfx_mask && after_mask[1] == gw_id,
+                "add_prefix_space prefixes each plain segment after an added token");
+    }
+
+    // single_word honors Unicode combining marks and connector punctuation as word characters.
+    {
+        auto sw_parsed = parsed;
+        sw_parsed["added_tokens"].push_back({{"id", vocab_size},
+                                             {"special", false},
+                                             {"content", "tag"},
+                                             {"single_word", true},
+                                             {"lstrip", false},
+                                             {"rstrip", false},
+                                             {"normalized", true}});
+        ByteLevelBpeTokenizer sw_tok(sw_parsed.dump(), vocab_size + 1, 0, 2, mask_id);
+        const auto standalone = sw_tok.encode_body("tag", 16);
+        require(standalone.size() == 1 && standalone[0] == vocab_size,
+                "single_word matches standalone added token");
+        // Combining acute accent (U+0301: 0xCC 0x81) is a word character, blocking match.
+        const auto with_mark = sw_tok.encode_body("tag\xCC\x81", 16);
+        require(with_mark.empty() || with_mark[0] != vocab_size,
+                "single_word does not match before combining mark");
+        // Connector punctuation (U+203F undertie: 0xE2 0x80 0xBF) also blocks match.
+        const auto with_pc = sw_tok.encode_body("tag\xE2\x80\xBF", 16);
+        require(with_pc.empty() || with_pc[0] != vocab_size,
+                "single_word does not match before connector punctuation");
     }
 
     // Malformed UTF-8 rejected.
     const std::string bad_utf8("\xC3\x28", 2);
     require_throws([&] { (void)tok.encode_body(bad_utf8, 16); }, "malformed UTF-8 rejected");
 
-    // Duplicate key in tokenizer.json rejected.
-    require_throws(
-        [&] {
-            ByteLevelBpeTokenizer bad(R"({"version":"1.0","version":"1.0"})", vocab_size, 0, 2,
-                                      mask_id);
-        },
-        "duplicate key in tokenizer.json rejected");
+    // Duplicate key in an otherwise valid tokenizer.json rejected.
+    {
+        const std::string dup_tok_json = "{\"version\":\"1.0\"," + tok_json.substr(1);
+        require_throws([&] { ByteLevelBpeTokenizer bad(dup_tok_json, vocab_size, 0, 2, mask_id); },
+                       "duplicate key in otherwise valid tokenizer.json rejected");
+    }
 }
 
 void test_pipeline_contract() {
@@ -484,16 +515,25 @@ void test_pipeline_contract() {
                    "NaN engine output rejected");
     mock->emit_nan = false;
 
-    // 6. Forward failure locks out further calls and calls sync().
-    mock->throw_on_forward = true;
-    mock->throw_on_sync = true;
-    require_throws([&] { (void)pipeline.run({std::string_view("hello")}, {}); },
-                   "forward failure propagates");
-    require(mock->sync_called, "sync attempted after forward failure");
-    mock->throw_on_forward = false;
-    mock->throw_on_sync = false;
-    require_throws([&] { (void)pipeline.run({std::string_view("hello")}, {}); },
-                   "subsequent calls rejected after failed execution");
+    // 6. Forward failure on a fresh pipeline enters forward(), attempts sync(), and locks out
+    // subsequent calls.
+    {
+        auto fail_engine_owner = std::make_unique<MockEngine>(8, vocab_size);
+        auto* fail_mock = fail_engine_owner.get();
+        IBertPipeline fail_pipeline(std::move(fail_engine_owner), tokenizer, cfg);
+        fail_mock->throw_on_forward = true;
+        fail_mock->throw_on_sync = true;
+        require(fail_mock->last_input_ids.empty() && !fail_mock->sync_called,
+                "fresh mock starts clean before forward failure");
+        require_throws([&] { (void)fail_pipeline.run({std::string_view("hello")}, {}); },
+                       "forward failure propagates");
+        require(!fail_mock->last_input_ids.empty(), "failing call entered MockEngine::forward()");
+        require(fail_mock->sync_called, "sync attempted after forward failure");
+        fail_mock->throw_on_forward = false;
+        fail_mock->throw_on_sync = false;
+        require_throws([&] { (void)fail_pipeline.run({std::string_view("hello")}, {}); },
+                       "subsequent calls rejected after failed execution");
+    }
 }
 
 } // namespace

@@ -82,8 +82,15 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant is not allowed: {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float is not allowed: {token!r}")
+    return value
+
+
 def parse_json_object(raw: bytes | str, label: str) -> dict[str, Any]:
-    """Parse a JSON object while rejecting duplicate keys and non-standard constants."""
+    """Parse a JSON object while rejecting duplicate keys and non-finite numbers."""
     if isinstance(raw, bytes):
         try:
             text = raw.decode("utf-8")
@@ -96,6 +103,7 @@ def parse_json_object(raw: bytes | str, label: str) -> dict[str, Any]:
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
         )
     except json.JSONDecodeError as error:
         raise ValueError(f"{label} is not valid JSON: {error}") from error
@@ -364,7 +372,7 @@ def validate_tokenizer_json(raw: bytes, config: IBertConfig) -> TokenizerSummary
             val = model[empty_field]
             if type(val) is not str or val != "":
                 raise ValueError(f"I-BERT tokenizer.json {empty_field} must be empty string or null")
-    for false_field in ("fuse_unk", "byte_fallback"):
+    for false_field in ("fuse_unk", "byte_fallback", "ignore_merges"):
         if false_field in model and model[false_field] is not None:
             if model[false_field] is not False:
                 raise ValueError(f"I-BERT tokenizer.json {false_field} must be boolean false or null")

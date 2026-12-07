@@ -9,10 +9,20 @@ _TASK = "masked_text_to_token_scores"
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
-    """Recognize I-BERT masked-language-model checkpoints."""
-    if metadata.model_type != "ibert":
+    """Recognize I-BERT masked-language-model checkpoints (quant_mode=false)."""
+    config = metadata.config
+    if config.get("model_type") != "ibert":
         return None
-    if "IBertForMaskedLM" not in metadata.architectures:
+    architectures = config.get("architectures")
+    if (
+        not isinstance(architectures, list)
+        or not architectures
+        or not all(isinstance(item, str) for item in architectures)
+        or "IBertForMaskedLM" not in architectures
+    ):
+        return None
+    quant_mode = config.get("quant_mode", False)
+    if quant_mode is not False:
         return None
     return FamilySupport(
         tasks=(_TASK,),
