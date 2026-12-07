@@ -25,3 +25,23 @@ include independent Pillow 13 pixel goldens and a tall-image allocation bound.
 
 Concurrent calls on one loaded pipeline serialize tokenization, both engines
 and the final mask copy. Separately loaded pipelines keep independent locks.
+
+## Precision
+
+Both engines build in fp16 by default; `--precision fp32` builds the previous
+fp32 engines (TF32 off). In fp16 the layer norms take their statistics in
+fp32, the conditional embedding crosses between the engines in fp32 and the
+mask probabilities leave the engine in fp32. Batch 1, TensorRT 11.4, both
+engines together (352 x 352 input):
+
+| GPU | fp32 ms | fp16 ms | fp16 vs fp32 | bundle MiB fp32 / fp16 |
+|---|---|---|---|---|
+| B200 | 4.223 | 0.900 | 4.7x | 523.9 / 265.2 |
+| B300 | 4.009 | 0.849 | 4.7x | 523.8 / 265.2 |
+
+Against PyTorch fp32 on 356 held-out COCO image / class-prompt pairs
+(validation images 2000 to 2199, prompts `a <class>` for up to two classes
+present in each image), the p > 0.5 masks of the fp16 engine have a mean IoU
+of 0.992 to 0.993 (fp32 engine: 0.9999) and a mean absolute probability error
+of 0.0003; no non-finite output on noise, black and white images and long
+prompts.
