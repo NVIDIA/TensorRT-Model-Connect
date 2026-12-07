@@ -6,6 +6,15 @@ import json
 import math
 
 
+def _unique_keys(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError(f"Duplicate ERNIE VL added token {key!r}")
+        values[key] = value
+    return values
+
+
 def export_tokenizer(directory):
     from sentencepiece.sentencepiece_model_pb2 import ModelProto
 
@@ -30,6 +39,9 @@ def export_tokenizer(directory):
 
     if len(pieces) != 100295 or len({entry[0] for entry in pieces}) != len(pieces):
         raise ValueError("Invalid ERNIE VL base vocabulary")
+    byte_pieces = {text for text, _, kind in pieces if kind == 6}
+    if byte_pieces != {f"<0x{value:02X}>" for value in range(256)}:
+        raise ValueError("Invalid ERNIE VL byte fallback pieces")
     for token_id, token in (
         (0, "<unk>"),
         (1, "<s>"),
@@ -41,7 +53,9 @@ def export_tokenizer(directory):
     ):
         if pieces[token_id][0] != token:
             raise ValueError(f"ERNIE VL tokenizer ID mismatch for {token}")
-    added = json.loads((directory / "added_tokens.json").read_text())
+    added = json.loads(
+        (directory / "added_tokens.json").read_text(), object_pairs_hook=_unique_keys
+    )
     if (
         not isinstance(added, dict)
         or any(not token or type(index) is not int for token, index in added.items())

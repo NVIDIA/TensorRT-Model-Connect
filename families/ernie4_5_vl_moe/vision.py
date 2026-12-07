@@ -46,8 +46,7 @@ def _vision_attention(graph, weights, name, hidden, config, cosine, sine):
         )
 
     query, key, value = rotate(part(0)), rotate(part(1)), part(2)
-    scores = graph.projection(query, key, transpose_rhs=True)
-    scaled = graph.mul(scores, graph.scalar(dim**-0.5, 4))
+    scaled = graph.attention_scores(query, key, dim**-0.5)
     probabilities = graph.cast(graph.softmax(scaled, 3), trt.bfloat16)
     context = graph.projection(probabilities, value, transpose_rhs=False)
     rows = graph.reshape(
@@ -85,10 +84,7 @@ def write_vision(writer, weights, config, max_patches, *, verbose):
             )
             hidden = graph.add(hidden, context)
             normal = _norm(graph, weights, prefix + ".norm2", hidden, 1e-6)
-            wide = graph.cast(_linear(graph, weights, prefix + ".mlp.fc1", normal), trt.float32)
-            sigmoid_input = graph.mul(wide, graph.scalar(1.702, 2))
-            sigmoid = net.add_activation(sigmoid_input, trt.ActivationType.SIGMOID).get_output(0)
-            gelu = graph.cast(graph.mul(wide, sigmoid), trt.bfloat16)
+            gelu = graph.quick_gelu(_linear(graph, weights, prefix + ".mlp.fc1", normal))
             hidden = graph.add(hidden, _linear(graph, weights, prefix + ".mlp.fc2", gelu))
         normal = _norm(graph, weights, "vision_model.ln", hidden, 1e-6)
         spatial = _resampler_mlp(

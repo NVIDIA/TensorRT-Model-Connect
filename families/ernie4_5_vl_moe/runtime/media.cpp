@@ -140,21 +140,16 @@ ImageSize resize_shape(ImageSize original, bool video, int max_patches) {
     const int max_pixels = max_patches * kPatch * kPatch;
     if (max_pixels < min_pixels)
         throw std::invalid_argument("ERNIE VL resize profile cannot fit the minimum pixels");
-    auto [height, width] = original;
-    if (height > 200 * width) {
-        width = std::max(kFactor, nearest_factor(width));
-        height = 200 * width;
-    } else if (width > 200 * height) {
-        height = std::max(kFactor, nearest_factor(height));
-        width = 200 * height;
-    }
-    int out_h = std::max(kFactor, nearest_factor(height));
-    int out_w = std::max(kFactor, nearest_factor(width));
+    const auto [height, width] = original;
+    if (height > 200 * width || width > 200 * height)
+        throw std::invalid_argument("ERNIE VL image aspect ratio exceeds 200");
+    int out_h = nearest_factor(height);
+    int out_w = nearest_factor(width);
     const auto area = static_cast<double>(height) * width;
     if (out_h * out_w > max_pixels) {
-        const double scale = std::sqrt(max_pixels / area);
-        out_h = kFactor * static_cast<int>(std::floor(height * scale / kFactor));
-        out_w = kFactor * static_cast<int>(std::floor(width * scale / kFactor));
+        const double beta = std::sqrt(area / max_pixels);
+        out_h = std::max(kFactor, kFactor * static_cast<int>(std::floor(height / beta / kFactor)));
+        out_w = std::max(kFactor, kFactor * static_cast<int>(std::floor(width / beta / kFactor)));
     } else if (out_h * out_w < min_pixels) {
         const double scale = std::sqrt(min_pixels / area);
         out_h = kFactor * static_cast<int>(std::ceil(height * scale / kFactor));

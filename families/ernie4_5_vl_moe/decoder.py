@@ -49,8 +49,7 @@ def _attention(graph, weights, config, prefix, hidden, slot, phases, capacity):
         updated.append(graph.reshape(present, (1, kv_heads, 1, capacity, dim)))
 
     query = graph.reshape(query, (1, kv_heads, heads // kv_heads, 1, dim))
-    scores = graph.projection(query, updated[0], transpose_rhs=True)
-    scores = graph.mul(scores, graph.scalar(dim**-0.5, 5))
+    scores = graph.attention_scores(query, updated[0], dim**-0.5)
     scores = graph.select(mask, graph.scalar(float("-inf"), 5), scores)
     probability = graph.cast(graph.softmax(scores, 4), trt.bfloat16)
     context = graph.projection(probability, updated[1], transpose_rhs=False)
@@ -62,6 +61,20 @@ def _dense(graph, weights, prefix, value):
     gate = graph.linear(value, weights[f"{prefix}.gate_proj.weight"])
     up = graph.linear(value, weights[f"{prefix}.up_proj.weight"])
     return graph.linear(graph.swi_glu(gate, up), weights[f"{prefix}.down_proj.weight"])
+
+
+def _weighted_experts(graph, result, scores, expert_ids, top, width):
+    scores = graph.reshape(graph.cast(scores, trt.bfloat16), (top, 1, 1))
+    products = graph.mul(graph.cast(result, trt.bfloat16), scores)
+    # Transformers updates the output by ascending expert ID, narrowing after each addition.
+    indices = graph.cast(expert_ids, trt.float32)
+    order = graph.network.add_topk(indices, trt.TopKOperation.MIN, top, 1).get_output(1)
+    products = graph.gather(products, order, 0)
+    total = graph.slice(products, (0, 0, 0), (1, 1, width), (1, 1, 1))
+    for index in range(1, top):
+        contribution = graph.slice(products, (index, 0, 0), (1, 1, width), (1, 1, 1))
+        total = graph.add(total, contribution)
+    return graph.reshape(total, (1, width))
 
 
 def _route(graph, weights, config, prefix, value, bank):
@@ -97,9 +110,7 @@ def _route(graph, weights, config, prefix, value, bank):
     gate = graph.slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1))
     up = graph.slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1))
     result = graph.projection(graph.swi_glu(gate, up), down, transpose_rhs=True)
-    widened = graph.cast(graph.cast(result, trt.bfloat16), trt.float32)
-    products = graph.mul(widened, graph.reshape(scores, (top, 1, 1)))
-    return graph.reduce(products, trt.ReduceOperation.SUM, 0, keep_dims=False)
+    return _weighted_experts(graph, result, scores, expert_ids, top, config.width)
 
 
 def _moe(graph, weights, config, prefix, value, modality):
@@ -109,8 +120,11 @@ def _moe(graph, weights, config, prefix, value, modality):
     text = _route(graph, weights, config, prefix, value, 0)
     media = _route(graph, weights, config, prefix, value, 1)
     shared = _dense(graph, weights, prefix + ".shared_experts", value)
-    combined = graph.add(graph.select(is_text, text, media), graph.cast(shared, trt.float32))
-    return graph.cast(combined, value.dtype)
+    return graph.add(graph.select(is_text, text, media), shared)
+
+
+def _logits(graph, value, weights):
+    return graph.cast(graph.linear(value, weights), trt.float32)
 
 
 def write_decoder(writer, weights, config, capacity, *, verbose):
@@ -143,7 +157,7 @@ def write_decoder(writer, weights, config, capacity, *, verbose):
     def head(graph, _builder, _options):
         hidden = graph.network.add_input("hidden", trt.bfloat16, (1, config.width))
         normal = graph.rms_norm(hidden, weights["model.norm.weight"], config.norm_eps)
-        logits = graph.linear(normal, weights["lm_head.weight"], dtype=trt.float32)
+        logits = _logits(graph, normal, weights["lm_head.weight"])
         graph.output(logits, "logits")
 
     write_plan(writer, "lm_head.plan", head, verbose=verbose)

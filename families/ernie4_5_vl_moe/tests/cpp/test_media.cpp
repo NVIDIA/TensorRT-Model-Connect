@@ -17,6 +17,12 @@ using trtmc::internal::ImageFormat;
 void requirements() {
     const auto image = resize_shape({224, 392}, false, 4096);
     const auto video = resize_shape({252, 336}, true, 4096);
+    const auto thin = resize_shape({10, 100}, false, 4096);
+    if (thin.height != 28 || thin.width != 196)
+        throw std::runtime_error("Thin images must select the upscale branch before clamping");
+    const auto narrow = resize_shape({127, 21}, false, 16);
+    if (narrow.height != 112 || narrow.width != 28)
+        throw std::runtime_error("Downscaling must preserve a minimum patch on both axes");
     if (image.height != 224 || image.width != 392 || video.height != 420 || video.width != 560)
         throw std::runtime_error("Unexpected reference resize geometry");
 

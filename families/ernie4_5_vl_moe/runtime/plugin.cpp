@@ -395,8 +395,8 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
         const auto setup = Clock::now();
         try {
             auto prompt = prepare_prompt<Media>(request, thinking);
-            if (count - 1 > capacity_ - static_cast<int64_t>(prompt.tokens.size()) ||
-                count - 1 > kPositionLimit - prompt.next_position)
+            if (!generation_fits(capacity_ - static_cast<int64_t>(prompt.tokens.size()),
+                                 prompt.next_position, count))
                 throw ConfigError("ERNIE VL generation exceeds the built context");
             for (auto& cache : caches_)
                 cuda_check(cudaMemsetAsync(cache.data(), 0, cache.nbytes(), stream_.get()));

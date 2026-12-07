@@ -17,6 +17,10 @@ using Position = std::array<int32_t, 3>;
 
 inline constexpr int32_t kPositionLimit = 131072;
 
+inline bool generation_fits(int64_t remaining_slots, int32_t next_position, int64_t count) {
+    return count <= remaining_slots && count - 1 <= kPositionLimit - next_position;
+}
+
 struct MediaPositions {
     std::vector<Position> tokens;
     int32_t next;

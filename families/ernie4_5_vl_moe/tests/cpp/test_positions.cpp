@@ -71,6 +71,9 @@ void test_rotary_phases() {
 
 int main() {
     try {
+        require(!generation_fits(0, 10, 1), "All generated tokens count against context");
+        require(generation_fits(1, kPositionLimit, 1), "The last output is not evaluated");
+        require(!generation_fits(2, kPositionLimit, 2), "Evaluated tokens need rotary positions");
         test_image_positions();
         test_video_positions();
         test_malformed_media();

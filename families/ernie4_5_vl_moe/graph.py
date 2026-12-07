@@ -140,7 +140,29 @@ class Graph:
     def swi_glu(self, gate, up):
         wide = self.cast(gate, trt.float32)
         sigmoid = self.network.add_activation(wide, trt.ActivationType.SIGMOID).get_output(0)
-        return self.cast(self.mul(self.mul(wide, sigmoid), self.cast(up, trt.float32)), gate.dtype)
+        silu = self.cast(self.mul(wide, sigmoid), gate.dtype)
+        product = self.mul(self.cast(silu, trt.float32), self.cast(up, trt.float32))
+        rounded = self.cast(self.cast(product, gate.dtype), trt.float32)
+        overflow = self.binary(
+            self.unary(rounded, trt.UnaryOperation.ABS),
+            self.scalar(float(np.finfo(np.float32).max), len(product.shape)),
+            trt.ElementWiseOperation.GREATER,
+        )
+        # Keep the finite product available to the down projection when BF16 narrowing overflows.
+        return self.select(overflow, product, rounded)
+
+    def attention_scores(self, query, key, scale):
+        projected = self.projection(query, key, transpose_rhs=True)
+        rounded = self.cast(self.cast(projected, query.dtype), trt.float32)
+        scaled = self.mul(rounded, self.scalar(scale, len(query.shape)))
+        return self.cast(self.cast(scaled, query.dtype), trt.float32)
+
+    def quick_gelu(self, value):
+        wide = self.cast(value, trt.float32)
+        scaled = self.mul(wide, self.scalar(1.702, len(value.shape)))
+        scaled = self.cast(self.cast(scaled, value.dtype), trt.float32)
+        sigmoid = self.network.add_activation(scaled, trt.ActivationType.SIGMOID).get_output(0)
+        return self.mul(value, self.cast(sigmoid, value.dtype))
 
     def output(self, tensor, name):
         tensor.name = name

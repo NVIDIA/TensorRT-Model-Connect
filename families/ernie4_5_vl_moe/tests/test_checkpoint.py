@@ -18,7 +18,7 @@ def source_weight(expert, projection):
     shape = (width, middle) if projection == "down_proj" else (middle, width)
     # The upper half of a float32 word is the stored BF16 representation.
     base = {"gate_proj": 0x3F80, "up_proj": 0x4000, "down_proj": 0x4040}[projection]
-    return np.full(shape, base + expert, dtype=np.uint16)
+    return np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) + base + expert * 8
 
 
 def read_weight(name):

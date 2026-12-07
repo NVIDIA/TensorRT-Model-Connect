@@ -65,3 +65,66 @@ def test_projection_retains_fp32_accumulation():
         lambda graph, value: graph.projection(value, graph.constant(weight), transpose_rhs=True),
     )
     np.testing.assert_array_equal(actual, [[257.0]])
+
+
+def test_silu_rounds_before_product():
+    actual = _execute(
+        np.array([[0.5]], dtype=np.float32),
+        lambda graph, gate: graph.swi_glu(
+            gate, graph.constant(np.array([[3]], dtype=ml_dtypes.bfloat16))
+        ),
+    )
+    np.testing.assert_array_equal(actual, [[0.9296875]])
+
+
+def test_quick_gelu_preserves_bf16_intermediates():
+    actual = _execute(np.array([[-1.5]], dtype=np.float32), lambda graph, x: graph.quick_gelu(x))
+    np.testing.assert_array_equal(actual, [[-0.109375]])
+
+
+def test_down_projection_recovers_finite_product_outside_bf16_range():
+    def assemble(graph, gate):
+        up = graph.constant(np.array([[254 / 64]], dtype=ml_dtypes.bfloat16))
+        product = graph.swi_glu(gate, up)
+        return graph.linear(product, np.array([[2.0**-126]], dtype=ml_dtypes.bfloat16))
+
+    actual = _execute(np.array([[129 / 128 * 2.0**126]], dtype=np.float32), assemble)
+    np.testing.assert_array_equal(actual, [[4.0]])
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 1, 2), (1, 1, 1, 1, 2)])
+def test_attention_scores_preserve_bf16_ties(shape):
+    keys = np.array([[1, 0], [1, 1]], dtype=ml_dtypes.bfloat16).reshape(
+        (1,) * (len(shape) - 2) + (2, 2)
+    )
+    actual = _execute(
+        np.array([256, 1], dtype=np.float32).reshape(shape),
+        lambda graph, query: graph.attention_scores(query, graph.constant(keys), 0.5),
+    )
+    np.testing.assert_array_equal(actual.flatten(), [128.0, 128.0])
+
+
+def test_lm_head_preserves_bf16_ties():
+    from families.ernie4_5_vl_moe.decoder import _logits
+
+    weights = np.array([[1, 0], [1, 1]], dtype=ml_dtypes.bfloat16)
+    actual = _execute(
+        np.array([[1, 1 / 256]], dtype=np.float32),
+        lambda graph, value: _logits(graph, value, weights),
+    )
+    np.testing.assert_array_equal(actual, [[1.0, 1.0]])
+
+
+def test_expert_weighting_rounds_products_and_uses_expert_order():
+    from families.ernie4_5_vl_moe.decoder import _weighted_experts
+
+    values = np.array(
+        [[[-1536, 0]], [[1536, 7]], [[6, 0]], [[0, 0]], [[0, 0]], [[0, 0]]], dtype=np.float32
+    )
+
+    def assemble(graph, outputs):
+        weights = graph.constant(np.full((1, 6), 1 / 6, dtype=np.float32))
+        ids = graph.constant(np.array([2, 0, 1, 3, 4, 5], dtype=np.int32))
+        return _weighted_experts(graph, outputs, weights, ids, 6, 2)
+
+    np.testing.assert_array_equal(_execute(values, assemble), [[0.0, 1.171875]])
