@@ -12,7 +12,13 @@ from tensorrt_model_connect.model_support import ModelMetadata
 from .support import describe
 
 
-def build_engine(weights, adapters, cfg, length, verbose=False):
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
+
+def build_engine(weights, adapters, cfg, length, verbose=False, precision="fp32"):
+    work_np, work = _WORK_TYPES[precision]
+    keep = []
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -23,8 +29,9 @@ def build_engine(weights, adapters, cfg, length, verbose=False):
     heads = cfg["num_attention_heads"]
     dim = width // heads
 
-    def const(value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
+    def const(value, dtype=work_np):
+        value = np.ascontiguousarray(value, dtype=dtype)
+        keep.append(value)
         return net.add_constant(value.shape, value).get_output(0)
 
     def op(a, b, kind):
@@ -101,10 +108,13 @@ def build_engine(weights, adapters, cfg, length, verbose=False):
         add(hidden, embeddings("roberta.embeddings.token_type_embeddings", zero)), "roberta.emb_ln"
     )
     valid_float = net.add_cast(valid, trt.float32).get_output(0)
+    valid_work = net.add_cast(valid, work).get_output(0)
+    # -1e9 is not finite in fp16 (and 0 * inf is NaN); the lowest finite value masks the same.
+    floor = max(-1e9, float(np.finfo(work_np).min))
     mask = reshape(
         mul(
-            op(const(np.ones(1)), valid_float, trt.ElementWiseOperation.SUB),
-            const(np.array([-1e9])),
+            op(const(np.ones(1)), valid_work, trt.ElementWiseOperation.SUB),
+            const(np.array([floor])),
         ),
         (1, 1, 1, length),
     )
@@ -159,6 +169,8 @@ def build_engine(weights, adapters, cfg, length, verbose=False):
         mlp = linear(hidden, prefix + ".mlp.fc1")
         mlp = net.add_activation(mlp, trt.ActivationType.GELU_ERF).get_output(0)
         hidden = norm(add(hidden, linear(mlp, prefix + ".mlp.fc2")), prefix + ".norm2")
+    # Mean pooling and the L2 normalization run in float32.
+    hidden = net.add_cast(hidden, trt.float32).get_output(0)
     total = net.add_reduce(
         mul(hidden, reshape(valid_float, (length, 1))), trt.ReduceOperation.SUM, 1, True
     ).get_output(0)
@@ -193,7 +205,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("jina_embeddings_v3 does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in _WORK_TYPES
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -205,7 +217,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Jina embedding supports a single fp32 text input")
+        raise NotImplementedError("Jina embedding supports a single fp16 or fp32 text input")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     length = request.max_sequence_length or 256
@@ -226,7 +238,10 @@ def build(request, writer):
             raise ValueError("Jina retrieval adapter scaling must be alpha=1, rank=4")
         adapters.append(load(name + "/adapter_model.safetensors"))
     writer.set_header(family="jina_embeddings_v3", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, adapters, cfg, length, request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, adapters, cfg, length, request.verbose, request.precision),
+    )
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     writer.add_json(
         "runtime.json",
