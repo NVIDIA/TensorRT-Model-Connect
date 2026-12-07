@@ -170,6 +170,7 @@ class TrtModuleImpl final : public ITrtModule {
     void validate_input_profile(const std::string& name, const BufferEntry& entry,
                                 const std::vector<int64_t>& shape, DType dtype) const;
     void grow_buffer(const std::string& name, BufferEntry& entry, std::size_t required_bytes);
+    void require_usable_stream() const;
     void upload_host_input(const std::string& name, const Tensor& tensor, BufferEntry& entry);
     void ensure_input_buffer(const std::string& name, BufferEntry& entry);
     void allocate_output_buffers(nvinfer1::ICudaEngine* engine, int32_t num_io);

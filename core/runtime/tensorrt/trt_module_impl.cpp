@@ -841,28 +841,33 @@ void TrtModuleImpl::enable_cuda_graph() {
     cuda_graph_->reset();
 }
 
-void TrtModuleImpl::upload_host_input(const std::string& name, const Tensor& tensor, BufferEntry& entry) {
+void TrtModuleImpl::upload_host_input(const std::string& name, const Tensor& tensor,
+                                      BufferEntry& entry) {
     const auto capacity =
         entry.lazy_input && !entry.is_external ? entry.input_capacity_bytes : entry.nbytes;
     auto copy_bytes = std::min(tensor.nbytes(), capacity);
     if (copy_bytes > 0 && tensor.data) {
-        const auto status = cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes,
-                                            cudaMemcpyHostToDevice, stream_);
+        const auto status =
+            cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes, cudaMemcpyHostToDevice, stream_);
         check_io_status(status, "input transfer", name);
         // A short upload must not inherit bytes from an earlier request.
         // External state and dynamically shaped buffers retain their own
         // lifetime and shape contracts.
         if (!entry.is_external && !entry.is_dynamic && copy_bytes < entry.nbytes) {
             const auto clear_status = cudaMemsetAsync(static_cast<char*>(entry.d_ptr) + copy_bytes,
-                                                     0, entry.nbytes - copy_bytes, stream_);
+                                                      0, entry.nbytes - copy_bytes, stream_);
             check_io_status(clear_status, "input padding", name);
         }
     }
 }
 
-void TrtModuleImpl::forward_async(const TensorMap& inputs) {
+void TrtModuleImpl::require_usable_stream() const {
     if (stream_failed_)
         throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
+}
+
+void TrtModuleImpl::forward_async(const TensorMap& inputs) {
+    require_usable_stream();
     try {
         upload_host_inputs(inputs);
         execute_enqueue();
@@ -1047,8 +1052,7 @@ void TrtModuleImpl::sync() {
 // --- Forward device async (GPU → GPU, no sync) ---
 
 void TrtModuleImpl::forward_device_async(const DeviceTensorMap& inputs) {
-    if (stream_failed_)
-        throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
+    require_usable_stream();
     // D2D copy input DeviceTensors into our buffers
     for (const auto& [name, dt_ptr] : inputs) {
         auto it = buffers_.find(name);
