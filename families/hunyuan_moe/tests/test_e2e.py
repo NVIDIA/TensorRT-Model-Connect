@@ -52,7 +52,7 @@ def checkpoint():
     )
 
 
-def check_tokenizer(root, runtime, tmp_path):
+def check_tokenizer(root, native_build, tmp_path):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -92,7 +92,7 @@ def check_tokenizer(root, runtime, tmp_path):
     path.write_text(tokenizer.backend_tokenizer.to_str())
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "hunyuan_moe_tokenizer"), str(path), str(inputs)],
+        [str(native_build / "hunyuan_moe_tokenizer"), str(path), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -174,11 +174,7 @@ def reference(root, case):
     return results
 
 
-def test_frontend(tmp_path):
-    check_tokenizer(checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"]), tmp_path)
-
-
-def test_small_math():
+def check_small_math():
     from families.hunyuan_moe.tests.math_check import check_math
 
     check_math()
@@ -190,6 +186,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "hunyuan_moe"
     assert (runtime / "libtrtmc_model_hunyuan_moe.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "hunyuan_moe_tokenizer", "hunyuan_moe_e2e",
+    ]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    with evidence_stage("reference_math"):
+        check_small_math()
+    with evidence_stage("tokenizer"):
+        check_tokenizer(root, native_build, tmp_path)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
@@ -226,7 +234,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests, ensure_ascii=False))
     with evidence_stage("native"):
-        command = [str(runtime / "hunyuan_moe_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "hunyuan_moe_e2e"), str(bundle), str(runtime), str(inputs)]
         # Prefix replay reads the full checkpoint-scale plan set for every token.
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
@@ -234,7 +242,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert actual == expected
     with evidence_stage("cli"):
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "run",
             str(bundle),
             "--runtime-root",
