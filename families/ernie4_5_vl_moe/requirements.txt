@@ -1,0 +1,3 @@
+ml-dtypes>=0.5,<1
+protobuf>=5,<8
+sentencepiece>=0.2,<1

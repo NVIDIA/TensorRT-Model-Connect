@@ -1,0 +1,170 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Check the public C++ Task with the same real media used by Transformers."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from families.ernie4_5_vl_moe.tests.reference import generate, load_model
+from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
+
+FAMILY = "ernie4_5_vl_moe"
+MANIFESTS = {
+    path.stem: json.loads(path.read_text())
+    for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
+}
+
+
+def _selected(request, name):
+    def values(option):
+        entries = request.config.getoption(option, default=[]) or []
+        return {part.strip() for entry in entries for part in entry.split(",") if part.strip()}
+
+    models = values("--e2e-model")
+    model_file = request.config.getoption("--e2e-models-file", default=None)
+    if model_file:
+        models.update(
+            line.strip()
+            for line in Path(model_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    cases = values("--e2e-testcase")
+    if models and not {name, FAMILY}.intersection(models):
+        pytest.skip("Another model family was selected")
+    if cases and name not in cases:
+        pytest.skip("Another testcase was selected")
+    if not models and not cases and os.environ.get("TRTMC_E2E") != "1":
+        pytest.skip("Select a real checkpoint testcase explicitly")
+
+
+def _checkpoint(manifest):
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            manifest["hf_id"],
+            revision=manifest["hf_revision"],
+            local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1",
+            allow_patterns=["*.safetensors", "*.json", "tokenizer.model"],
+        )
+    )
+
+
+def _media_file(directory, *, video):
+    from PIL import Image, ImageDraw, ImageFont
+
+    if video:
+        path = directory / "moving-red-square.gif"
+        frames = []
+        for x in (42, 154):
+            frame = Image.new("RGB", (336, 252), "white")
+            ImageDraw.Draw(frame).rectangle((x, 70, x + 111, 181), fill="red")
+            frames.append(frame)
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=500, loop=0)
+    else:
+        path = directory / "open-sign.png"
+        frame = Image.new("RGB", (392, 224), "white")
+        draw = ImageDraw.Draw(frame)
+        draw.rectangle((16, 16, 375, 207), outline="black", width=5)
+        draw.text(
+            (196, 111), "OPEN", fill="black", font=ImageFont.load_default(size=88), anchor="mm"
+        )
+        frame.save(path)
+    return path
+
+
+def _native(bundle, frames, prompt, directory, *, video, tokens):
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    runner = build_dir / "families" / FAMILY / "ernie_vl_inference_test"
+    if not runner.is_file():
+        raise FileNotFoundError(f"Build the family-owned Task runner: {runner}")
+    frame_records = []
+    for i, frame in enumerate(frames):
+        path = directory / f"frame-{i}.rgb"
+        path.write_bytes(frame.tobytes())
+        frame_records.append({"path": str(path), "height": frame.height, "width": frame.width})
+    payload = {
+        "frames": frame_records,
+        "prompt": prompt,
+        "video": video,
+        "thinking": False,
+        "max_new_tokens": tokens,
+    }
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    result = subprocess.run(
+        [runner, bundle, runtime],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=1800,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16")
+@pytest.mark.parametrize("case_name", sorted(MANIFESTS))
+def test_e2e(case_name, request, tmp_path):
+    _selected(request, case_name)
+    from PIL import Image, ImageSequence
+
+    manifest = MANIFESTS[case_name]
+    (case,) = manifest["testcases"]
+    assert case["reference_backend"] == "hf_transformers"
+    assert case["reference_precision"] == "bf16"
+    assert case["oracle"] == "token_exact"
+    video = manifest["task"] == "video_text_to_text"
+    path = _media_file(tmp_path, video=video)
+    with Image.open(path) as source:
+        frames = [frame.convert("RGB") for frame in ImageSequence.Iterator(source)]
+    prompt = case["prompt"]
+    record_evidence("inputs", {"prompt": prompt, "video" if video else "image": path})
+    checkpoint = _checkpoint(manifest)
+    record_evidence(
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
+    )
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                checkpoint,
+                bundle,
+                FAMILY,
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+            )
+        )
+    tokens = case["max_new_tokens"]
+    with evidence_stage("native"):
+        native = _native(bundle, frames, prompt, tmp_path, video=video, tokens=tokens)
+        record_evidence("native", native)
+    with evidence_stage("reference"):
+        import torch
+
+        model = load_model(checkpoint, "cuda:0")
+        try:
+            reference = generate(
+                checkpoint, frames, prompt, video=video, tokens=tokens, model=model
+            )
+        finally:
+            del model
+            torch.cuda.empty_cache()
+        record_evidence("reference", reference)
+    native_ids, reference_ids = native["token_ids"], reference["reference_ids"]
+    answer = case["expected_answer"]
+    assert native["text"].strip().removesuffix(".").casefold() == answer
+    assert reference["reference_text"].strip().removesuffix(".").casefold() == answer
+    assert native_ids == reference_ids

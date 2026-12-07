@@ -1,0 +1,21 @@
+{
+  "name": "ernie-4.5-vl-28b-a3b-thinking-video",
+  "hf_id": "baidu/ERNIE-4.5-VL-28B-A3B-Thinking",
+  "hf_revision": "e7487b6ff5e726e21bb8bcf9af83b34a82fcdaae",
+  "bundle": "ernie-vl-video.bundle",
+  "family": "ernie4_5_vl_moe",
+  "task": "video_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [{
+    "name": "ernie-4.5-vl-28b-a3b-thinking-video",
+    "premerge": true,
+    "prompt": "What color is the moving square? Answer with only the color.",
+    "expected_answer": "red",
+    "max_new_tokens": 8,
+    "reference_backend": "hf_transformers",
+    "reference_precision": "bf16",
+    "oracle": "token_exact"
+  }]
+}

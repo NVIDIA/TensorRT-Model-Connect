@@ -43,7 +43,12 @@ def expected_tensors(config) -> dict[str, tuple[str, tuple[int, ...]]]:
         prefix = f"model.layers.{layer}"
         norm(prefix + ".input_layernorm", width)
         norm(prefix + ".post_attention_layernorm", width)
-        for name, out_width in (("q_proj", width), ("k_proj", kv_width), ("v_proj", kv_width), ("o_proj", width)):
+        for name, out_width in (
+            ("q_proj", width),
+            ("k_proj", kv_width),
+            ("v_proj", kv_width),
+            ("o_proj", width),
+        ):
             projection(f"{prefix}.self_attn.{name}", out_width, width)
         feed_forward = prefix + ".mlp"
         if layer == 0:
@@ -51,7 +56,9 @@ def expected_tensors(config) -> dict[str, tuple[str, tuple[int, ...]]]:
             continue
         add(feed_forward + ".gate.weight", (width, text.experts_per_bank), "F32")
         add(feed_forward + ".gate.weight_1", (width, text.experts_per_bank), "F32")
-        add(feed_forward + ".moe_statics.e_score_correction_bias", (2, text.experts_per_bank), "F32")
+        add(
+            feed_forward + ".moe_statics.e_score_correction_bias", (2, text.experts_per_bank), "F32"
+        )
         for bank, middle in enumerate(text.expert_widths):
             for expert in range(text.experts_per_bank):
                 expert_id = bank * text.experts_per_bank + expert
@@ -72,7 +79,10 @@ def expected_tensors(config) -> dict[str, tuple[str, tuple[int, ...]]]:
 
     resampler = "model.resampler_model"
     spatial_width = 4 * width
-    for name, input_width in (("spatial_linear", spatial_width), ("temporal_linear", 2 * spatial_width)):
+    for name, input_width in (
+        ("spatial_linear", spatial_width),
+        ("temporal_linear", 2 * spatial_width),
+    ):
         prefix = f"{resampler}.{name}"
         projection(prefix + ".0", spatial_width, input_width, bias=True)
         projection(prefix + ".2", spatial_width, spatial_width, bias=True)
@@ -96,7 +106,9 @@ class CheckpointWeights:
         import ml_dtypes
         from safetensors import safe_open
 
-        index = json.loads((self.directory / "model.safetensors.index.json").read_text()).get("weight_map")
+        index = json.loads((self.directory / "model.safetensors.index.json").read_text()).get(
+            "weight_map"
+        )
         if not isinstance(index, dict) or index.keys() != self.tensors.keys():
             raise ValueError("ERNIE VL checkpoint index does not match the expected tensor names")
         by_file: dict[str, set[str]] = {}

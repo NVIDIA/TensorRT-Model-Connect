@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 
 from families.ernie4_5_vl_moe.config import CheckpointConfig, VisionConfig
+from families.ernie4_5_vl_moe.tests.reference import reference_config
 
 
 def checkpoint():
@@ -92,3 +95,10 @@ def test_reject_nonsplit_vision_attention():
     document["vision_config"]["attn_sep"] = False
     with pytest.raises(ValueError, match="attn_sep"):
         CheckpointConfig.from_document(document)
+
+
+def test_reference_selects_upstream_weight_converters(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint()))
+    config = reference_config(tmp_path)
+    assert config.model_type == "ernie4_5_vl_moe"
+    assert config.text_config.moe_intermediate_size == [1536, 512]

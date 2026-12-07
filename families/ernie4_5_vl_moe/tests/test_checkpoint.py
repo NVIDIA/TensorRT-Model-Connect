@@ -35,8 +35,12 @@ def test_expert_bank_keeps_bf16_bits_and_modality_offset(offset, middle):
     assert bank.gate_up.dtype == bank.down.dtype == np.dtype(np.uint16)
     for local in range(2):
         actual = local + offset
-        np.testing.assert_array_equal(bank.gate_up[local, :middle], source_weight(actual, "gate_proj"))
-        np.testing.assert_array_equal(bank.gate_up[local, middle:], source_weight(actual, "up_proj"))
+        np.testing.assert_array_equal(
+            bank.gate_up[local, :middle], source_weight(actual, "gate_proj")
+        )
+        np.testing.assert_array_equal(
+            bank.gate_up[local, middle:], source_weight(actual, "up_proj")
+        )
         np.testing.assert_array_equal(bank.down[local], source_weight(actual, "down_proj"))
 
 
@@ -57,9 +61,7 @@ def write_shard(tmp_path, filename, dtype):
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"expert": filename}})
     )
-    save_file(
-        {"expert": np.array([1.5, -2], dtype=dtype)}, tmp_path / "model.safetensors"
-    )
+    save_file({"expert": np.array([1.5, -2], dtype=dtype)}, tmp_path / "model.safetensors")
 
 
 def test_shard_reads_original_bf16(tmp_path):
@@ -77,5 +79,8 @@ def test_shard_reads_original_bf16(tmp_path):
 )
 def test_shard_rejects_invalid_filename_or_dtype(tmp_path, filename, dtype, msg):
     write_shard(tmp_path, filename, dtype)
-    with pytest.raises(ValueError, match=msg), CheckpointWeights(tmp_path, {"expert": ("BF16", (2,))}):
+    with (
+        pytest.raises(ValueError, match=msg),
+        CheckpointWeights(tmp_path, {"expert": ("BF16", (2,))}),
+    ):
         pytest.fail("Invalid shard accepted")
