@@ -42,8 +42,11 @@ def build(request, writer):
     """Compile the exact OneVision feature path and the Qwen2 generation path."""
     if request.backend != "trt" or request.task not in TASKS:
         raise ValueError("LLaVA-OneVision requires an image/video text task and the TensorRT backend")
-    if request.precision.lower() != "fp16" or request.quantization not in (None, "none"):
-        raise ValueError("LLaVA-OneVision supports unquantized fp16 weights only")
+    if request.precision.lower() != "fp16":
+        raise ValueError("LLaVA-OneVision supports fp16 weights only")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"llava_onevision supports quantization fp8 or none; got {request.quantization!r}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("llava_onevision does not support dynamic_kv_cache")
     for name, value, default in (
@@ -76,11 +79,16 @@ def build(request, writer):
     from .graph import build_decoder, build_vision
 
     with CheckpointWeights(root, expected_shapes(model)) as weights:
+        quant = None
+        if request.quantization == "fp8":
+            from .quantization import make_quant_context
+
+            quant = make_quant_context(expected_shapes(model), model, "fp8")
         writer.set_header(family="llava_onevision", task=request.task, backend=request.backend)
         writer.add_bytes("vision.plan", build_vision(
             model, weights, max_tiles=VISION_BATCH, verbose=request.verbose))
         writer.add_bytes("decoder.plan", build_decoder(
-            model, weights, capacity, chunk, verbose=request.verbose))
+            model, weights, capacity, chunk, verbose=request.verbose, quant=quant))
         with writer.open_section("embeddings.f16") as section:
             section.write(weights[f"{TEXT}.embed_tokens.weight"].astype("<f2", copy=False).tobytes())
         writer.add_bytes("newline.f32", weights["image_newline"].astype("<f4").tobytes())
