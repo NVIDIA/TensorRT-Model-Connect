@@ -112,8 +112,24 @@ def _validate_precompiled_charsmap(cmap: bytes) -> None:
     trie_bytes = struct.unpack_from("<I", cmap, 0)[0]
     if trie_bytes < 1024 or trie_bytes % 1024 != 0 or trie_bytes >= len(cmap) - 4:
         raise ValueError("Invalid SentencePiece precompiled_charsmap trie size")
-    if cmap[-1] != 0:
+    replacements = cmap[4 + trie_bytes :]
+    if not replacements or replacements[-1] != 0:
         raise ValueError("Invalid SentencePiece precompiled_charsmap string pool")
+    units = struct.unpack_from(f"<{trie_bytes // 4}I", cmap, 4)
+    n_units = len(units)
+    n_repl = len(replacements)
+    root = units[0]
+    if (root & 0x800000FF) != 0 or (root & 256) != 0 or ((root >> 10) << ((root & 512) >> 6)) == 0:
+        raise ValueError("Invalid SentencePiece precompiled_charsmap root")
+    for idx, unit in enumerate(units):
+        if (unit & 0x800000FF) <= 255:
+            child = idx ^ ((unit >> 10) << ((unit & 512) >> 6))
+            if (child | 255) >= n_units:
+                raise ValueError("Invalid SentencePiece precompiled_charsmap trie offset")
+            if (unit & 256) != 0 and (units[child] & 0x80000000) == 0:
+                raise ValueError("Invalid SentencePiece precompiled_charsmap leaf")
+        elif (unit & 0x7FFFFFFF) >= n_repl:
+            raise ValueError("Invalid SentencePiece precompiled_charsmap replacement offset")
 
 
 def parse_sentencepiece_model(data: bytes) -> dict[str, object]:
@@ -131,27 +147,35 @@ def parse_sentencepiece_model(data: bytes) -> dict[str, object]:
             trainer_raw = value
         elif field_number == 3:
             normalizer_raw = value
+        elif field_number == 5 and value:
+            raise ValueError("PLBART SentencePiece denormalizer_spec is not supported")
 
-    if not pieces_raw or trainer_raw is None:
-        raise ValueError("PLBART sentencepiece.bpe.model is missing pieces or trainer_spec")
+    if len(pieces_raw) < 4 or trainer_raw is None:
+        raise ValueError("PLBART sentencepiece.bpe.model requires trainer_spec and at least 4 pieces")
 
     model_type = 1
     declared_vocab_size = 0
     byte_fallback = False
+    treat_whitespace_as_suffix = False
     for field_number, wire_type, value in _parse_protobuf(trainer_raw):
-        if wire_type != 0 or not isinstance(value, int):
-            continue
-        if field_number == 3:
-            model_type = value
-        elif field_number == 4:
-            declared_vocab_size = value
-        elif field_number == 35:
-            byte_fallback = bool(value)
+        if wire_type == 0 and isinstance(value, int):
+            if field_number == 3:
+                model_type = value
+            elif field_number == 4:
+                declared_vocab_size = value
+            elif field_number == 24:
+                treat_whitespace_as_suffix = bool(value)
+            elif field_number == 35:
+                byte_fallback = bool(value)
+        elif wire_type == 2 and isinstance(value, bytes) and field_number == 53 and value:
+            raise ValueError("PLBART SentencePiece pretokenization_delimiter is not supported")
 
     if model_type != 2:
         raise ValueError(f"PLBART requires SentencePiece BPE (model_type=2), got {model_type}")
     if byte_fallback:
         raise ValueError("PLBART SentencePiece byte_fallback is not supported")
+    if treat_whitespace_as_suffix:
+        raise ValueError("PLBART SentencePiece treat_whitespace_as_suffix is not supported")
     if declared_vocab_size not in (0, len(pieces_raw)):
         raise ValueError(
             f"SentencePiece vocab_size ({declared_vocab_size}) disagrees with piece count ({len(pieces_raw)})"
@@ -169,13 +193,15 @@ def parse_sentencepiece_model(data: bytes) -> dict[str, object]:
                 add_dummy_prefix = bool(value)
             elif field_number == 4 and wire_type == 0 and isinstance(value, int):
                 remove_extra_whitespaces = bool(value)
-            elif field_number == 6 and wire_type == 0 and isinstance(value, int):
+            elif field_number == 5 and wire_type == 0 and isinstance(value, int):
                 escape_whitespaces = bool(value)
+            elif field_number == 6 and wire_type == 2 and isinstance(value, bytes) and value:
+                raise ValueError("PLBART SentencePiece normalization_rule_tsv is not supported")
 
     _validate_precompiled_charsmap(precompiled_charsmap)
 
     pieces: list[list[object]] = []
-    seen_normal: set[str] = set()
+    seen_pieces: set[str] = {"<unk>", "<s>", "</s>"}
     for idx, piece_buf in enumerate(pieces_raw):
         text = ""
         score = 0.0
@@ -201,9 +227,9 @@ def parse_sentencepiece_model(data: bytes) -> dict[str, object]:
         else:
             if piece_type != 1 or not text:
                 raise ValueError(f"Unsupported SentencePiece piece at index {idx}: type={piece_type}")
-            if text in seen_normal:
+            if text in seen_pieces:
                 raise ValueError(f"Duplicate SentencePiece normal piece: {text!r}")
-            seen_normal.add(text)
+            seen_pieces.add(text)
         pieces.append([text, float(score)])
 
     return {

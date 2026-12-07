@@ -47,6 +47,10 @@ def _build_spm(
     *,
     model_type: int = 2,
     byte_fallback: bool = False,
+    treat_whitespace_as_suffix: bool = False,
+    escape_whitespaces: bool = True,
+    normalization_rule_tsv: bytes = b"",
+    denormalizer_spec: bytes = b"",
 ) -> bytes:
     buf = bytearray()
     for text, score, ptype in pieces:
@@ -54,11 +58,20 @@ def _build_spm(
     trainer = (
         _field_varint(3, model_type)
         + _field_varint(4, len(pieces))
+        + _field_varint(24, 1 if treat_whitespace_as_suffix else 0)
         + _field_varint(35, 1 if byte_fallback else 0)
     )
     buf.extend(_field_bytes(2, trainer))
-    norm = _field_varint(3, 1) + _field_varint(4, 1) + _field_varint(6, 1)
+    norm = (
+        _field_varint(3, 1)
+        + _field_varint(4, 1)
+        + _field_varint(5, 1 if escape_whitespaces else 0)
+    )
+    if normalization_rule_tsv:
+        norm += _field_bytes(6, normalization_rule_tsv)
     buf.extend(_field_bytes(3, norm))
+    if denormalizer_spec:
+        buf.extend(_field_bytes(5, denormalizer_spec))
     return bytes(buf)
 
 
@@ -106,8 +119,14 @@ def test_rejects_non_bpe_or_byte_fallback_or_duplicate_piece():
         parse_sentencepiece_model(_build_spm(_BASE_PIECES, model_type=1))
     with pytest.raises(ValueError, match="byte_fallback"):
         parse_sentencepiece_model(_build_spm(_BASE_PIECES, byte_fallback=True))
+    with pytest.raises(ValueError, match="treat_whitespace_as_suffix"):
+        parse_sentencepiece_model(_build_spm(_BASE_PIECES, treat_whitespace_as_suffix=True))
     with pytest.raises(ValueError, match="Duplicate"):
         parse_sentencepiece_model(_build_spm([*_BASE_PIECES, ("b", -3.0, 1)]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        parse_sentencepiece_model(_build_spm([*_BASE_PIECES, ("<s>", -3.0, 1)]))
+    with pytest.raises(ValueError, match="at least 4 pieces"):
+        parse_sentencepiece_model(_build_spm(_BASE_PIECES[:3]))
     with pytest.raises(ValueError, match="Non-finite"):
         parse_sentencepiece_model(_build_spm([*_BASE_PIECES, ("c", float("nan"), 1)]))
 
@@ -120,3 +139,22 @@ def test_rejects_unmapped_model_vocab_ids(tmp_path):
     cfg_short = Config.parse({**MODEL, "vocab_size": 10}, None, None)
     with pytest.raises(ValueError, match="must equal model vocab_size"):
         tokenizer_config(tmp_path, cfg_short)
+
+
+def test_parses_escape_whitespaces_field_5_and_rejects_unsupported_specs():
+    parsed = parse_sentencepiece_model(_build_spm(_BASE_PIECES, escape_whitespaces=False))
+    assert parsed["escape_whitespaces"] is False
+    with pytest.raises(ValueError, match="normalization_rule_tsv"):
+        parse_sentencepiece_model(_build_spm(_BASE_PIECES, normalization_rule_tsv=b"a\tb\n"))
+    with pytest.raises(ValueError, match="denormalizer_spec"):
+        parse_sentencepiece_model(_build_spm(_BASE_PIECES, denormalizer_spec=b"\x0a\x01x"))
+
+    bad_cmap = struct.pack("<I", 1024) + (b"\x00" * 1024) + b"\x00"
+    bad_norm = _field_bytes(2, bad_cmap) + _field_varint(3, 1)
+    bad_spm = bytearray()
+    for text, score, ptype in _BASE_PIECES:
+        bad_spm.extend(_field_bytes(1, _piece(text, score, ptype)))
+    bad_spm.extend(_field_bytes(2, _field_varint(3, 2) + _field_varint(4, len(_BASE_PIECES))))
+    bad_spm.extend(_field_bytes(3, bad_norm))
+    with pytest.raises(ValueError, match="precompiled_charsmap root"):
+        parse_sentencepiece_model(bytes(bad_spm))

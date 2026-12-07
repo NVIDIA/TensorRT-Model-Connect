@@ -110,9 +110,27 @@ void test_runtime_config() {
     check(!trtmc::plbart::parse_runtime_config(no_forced).forced_eos_token_id.has_value(),
           "null forced_eos_token_id should be empty");
 
-    expect_throws(
-        [&] { (void)trtmc::plbart::parse_runtime_config(R"({"d_model":768,"d_model":768})"); },
-        "duplicate key must fail");
+    check(trtmc::plbart::parse_bundle_json(R"({"a":1,"b":2})").at("b").get<int>() == 2,
+          "valid bundle json failed");
+    expect_throws([&] { (void)trtmc::plbart::parse_bundle_json(R"({"a":1,"a":2})"); },
+                  "duplicate key in bundle json must fail");
+    expect_throws([&] { (void)trtmc::plbart::parse_bundle_json(std::string("{\"a\":1}\0", 8)); },
+                  "embedded NUL in bundle json must fail");
+
+    const std::string dup_full = R"({
+        "d_model": 768,
+        "d_model": 768,
+        "vocab_size": 50005,
+        "capacity": 1024,
+        "bos_token_id": 0,
+        "pad_token_id": 1,
+        "eos_token_id": 2,
+        "decoder_start_token_id": 0,
+        "forced_eos_token_id": 2,
+        "default_new_tokens": 20
+    })";
+    expect_throws([&] { (void)trtmc::plbart::parse_runtime_config(dup_full); },
+                  "duplicate key in complete runtime config must fail");
     expect_throws(
         [&] {
             (void)trtmc::plbart::parse_runtime_config(

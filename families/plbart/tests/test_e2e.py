@@ -95,10 +95,14 @@ def _run_json(args, runtime: Path, stdin: str | None = None):
     return json.loads(payloads[0])
 
 
-def _model_dir() -> Path:
+def _model_dir() -> tuple[Path, str]:
     explicit = os.environ.get("TRTMC_PLBART_MODEL_DIR")
     if explicit:
-        return _required_path("TRTMC_PLBART_MODEL_DIR")
+        directory = _required_path("TRTMC_PLBART_MODEL_DIR")
+        revision = (
+            MANIFEST["hf_revision"] if directory.name == MANIFEST["hf_revision"] else "unverified"
+        )
+        return directory, revision
     from huggingface_hub import snapshot_download
 
     snapshot = Path(
@@ -109,7 +113,7 @@ def _model_dir() -> Path:
         )
     )
     assert snapshot.name == MANIFEST["hf_revision"]
-    return snapshot
+    return snapshot, MANIFEST["hf_revision"]
 
 
 @pytest.fixture(scope="module")
@@ -120,7 +124,7 @@ def checkpoint(tmp_path_factory):
     from families.plbart.config import Config
     from families.plbart.tokenizer import tokenizer_config
 
-    directory = _model_dir()
+    directory, verified_revision = _model_dir()
     runtime = _required_path("TRTMC_RUNTIME_ROOT")
     binary = _required_path("TRTMC_BINARY")
     native_dir = _required_path("TRTMC_NATIVE_BUILD_DIR")
@@ -184,7 +188,7 @@ def checkpoint(tmp_path_factory):
         )
         assert not any(info[k] for k in ("missing_keys", "unexpected_keys", "mismatched_keys"))
         reference = model.cuda().eval()
-        yield binary, native_dir, runtime, bundle, reference, tokenizer
+        yield binary, native_dir, runtime, bundle, reference, tokenizer, verified_revision
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prior_matmul
         torch.backends.cudnn.allow_tf32 = prior_cudnn
@@ -241,13 +245,20 @@ def _check_generation(tmp_path: Path, label: str, native: dict, reference: dict)
 def test_plbart_reference_e2e(case_name: str, request, tmp_path: Path) -> None:
     import torch
 
-    binary, native_dir, runtime, bundle, reference, tokenizer = request.getfixturevalue("checkpoint")
+    binary, native_dir, runtime, bundle, reference, tokenizer, verified_revision = (
+        request.getfixturevalue("checkpoint")
+    )
     case = CASES[case_name]
     prompt = case["prompt"]
     count = int(case["max_new_tokens"])
     record_evidence("inputs", {"prompt": prompt, "max_new_tokens": count})
     record_evidence(
-        "checkpoint", {key: MANIFEST[key] for key in ("hf_id", "hf_revision", "precision")}
+        "checkpoint",
+        {
+            "hf_id": MANIFEST["hf_id"],
+            "hf_revision": verified_revision,
+            "precision": MANIFEST["precision"],
+        },
     )
 
     with evidence_stage("reference"), torch.inference_mode():
