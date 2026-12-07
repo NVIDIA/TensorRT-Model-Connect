@@ -46,6 +46,8 @@ class EomtConfig:
     image_mean: tuple[float, float, float]
     image_std: tuple[float, float, float]
     labels: tuple[str, ...]
+    intermediate_size: int | None = None
+    rope_theta: float | None = None
 
     @property
     def num_labels(self) -> int:
@@ -65,6 +67,8 @@ class EomtConfig:
 
     @property
     def mlp_hidden_size(self) -> int:
+        if self.intermediate_size is not None:
+            return self.intermediate_size
         return int(self.hidden_size * self.mlp_ratio)
 
     @property
@@ -208,10 +212,15 @@ def load(model_dir: Path) -> EomtConfig:
     config = _read_json(model_dir / "config.json")
     processor = _read_json(model_dir / "preprocessor_config.json")
 
-    _require(config.get("model_type") == "eomt", f"model_type {config.get('model_type')!r}")
+    model_type = config.get("model_type")
+    _require(model_type in ("eomt", "eomt_dinov3"), f"model_type {model_type!r}")
+    dinov3 = model_type == "eomt_dinov3"
+    architecture = (
+        "EomtDinov3ForUniversalSegmentation" if dinov3 else "EomtForUniversalSegmentation"
+    )
     architectures = config.get("architectures")
     _require(
-        isinstance(architectures, list) and "EomtForUniversalSegmentation" in architectures,
+        isinstance(architectures, list) and architecture in architectures,
         f"architectures {architectures!r}",
     )
 
@@ -246,6 +255,33 @@ def load(model_dir: Path) -> EomtConfig:
         raise ValueError(f"eomt mlp_ratio must be a positive number, got {mlp_ratio!r}")
     mlp_width = float(mlp_ratio) * hidden_size
     _require(mlp_width == int(mlp_width) and int(mlp_width) > 0, f"mlp_ratio {mlp_ratio!r}")
+
+    intermediate_size = None
+    rope_theta = None
+    if dinov3:
+        intermediate_size = _positive_int(
+            config.get("intermediate_size", 4096), "intermediate_size"
+        )
+        for name, expected in (
+            ("query_bias", True),
+            ("key_bias", False),
+            ("value_bias", True),
+            ("proj_bias", True),
+            ("mlp_bias", True),
+            ("use_gated_mlp", False),
+        ):
+            _require(config.get(name, expected) is expected, f"{name} must be {expected}")
+        _require((hidden_size // num_attention_heads) % 4 == 0, "RoPE head width must divide by 4")
+        rope = config.get("rope_parameters")
+        if rope is None:
+            rope = {}
+        _require(isinstance(rope, dict), "rope_parameters must be an object")
+        _require(rope.get("rope_type", "default") == "default", "rope_type must be default")
+        _require(set(rope) <= {"rope_type", "rope_theta"}, "unsupported rope_parameters keys")
+        rope_theta = _positive_float32(
+            rope.get("rope_theta", config.get("rope_theta", 100.0)), "rope_theta"
+        )
+        _require(rope_theta >= 1.0, "rope_theta must be at least 1")
 
     layer_norm_eps = _positive_float32(config.get("layer_norm_eps", 1e-6), "layer_norm_eps")
     num_queries = _positive_int(config.get("num_queries", 200), "num_queries")
@@ -330,4 +366,6 @@ def load(model_dir: Path) -> EomtConfig:
         image_mean=image_mean,
         image_std=image_std,
         labels=labels,
+        intermediate_size=intermediate_size,
+        rope_theta=rope_theta,
     )

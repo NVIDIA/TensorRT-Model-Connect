@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed float32 TensorRT graph for EoMT (`EomtForUniversalSegmentation`).
+"""Strongly typed float32 TensorRT graph for EoMT and EoMT-DINOv3.
 
 Builds the full ViT backbone, late query injection, optional deterministic masked attention on the
 final `num_blocks` layers, transposed-convolution upscale blocks, mask/class heads, and the
@@ -16,6 +16,7 @@ import numpy as np
 import tensorrt as trt
 
 from .config import LAYERNORM2D_EPS, EomtConfig
+from .rope import rotary_tables
 
 
 class GraphBuilder:
@@ -263,6 +264,7 @@ def _attention(
     prefix: str,
     config: EomtConfig,
     attention_mask: trt.ITensor | None,
+    rotary: tuple[trt.ITensor, trt.ITensor] | None,
 ) -> trt.ITensor:
     batch, seq_len, hidden = g.shape(hidden_states)
     heads = config.num_attention_heads
@@ -274,6 +276,15 @@ def _attention(
             tensor, reshape=(batch, seq_len, heads, head_dim), second_transpose=(0, 2, 1, 3)
         )
 
+    def rotate(tensor: trt.ITensor) -> trt.ITensor:
+        cos, sin = rotary
+        half_width = head_dim // 2
+        half_shape = (batch, heads, seq_len, half_width)
+        left = g.slice_static(tensor, (0, 0, 0, 0), half_shape)
+        right = g.slice_static(tensor, (0, 0, 0, half_width), half_shape)
+        rotated = g.concat([g.mul(right, g.scalar(-1.0, 4)), left], axis=3)
+        return g.add(g.mul(tensor, cos), g.mul(rotated, sin))
+
     q = split(
         g.linear(
             hidden_states, weights[f"{prefix}.q_proj.weight"], weights[f"{prefix}.q_proj.bias"]
@@ -281,7 +292,7 @@ def _attention(
     )
     k = split(
         g.linear(
-            hidden_states, weights[f"{prefix}.k_proj.weight"], weights[f"{prefix}.k_proj.bias"]
+            hidden_states, weights[f"{prefix}.k_proj.weight"], weights.get(f"{prefix}.k_proj.bias")
         )
     )
     v = split(
@@ -289,6 +300,9 @@ def _attention(
             hidden_states, weights[f"{prefix}.v_proj.weight"], weights[f"{prefix}.v_proj.bias"]
         )
     )
+    if rotary is not None:
+        q = rotate(q)
+        k = rotate(k)
 
     scores = g.mul(g.matmul(q, k, transpose_right=True), g.scalar(scale, 4))
     if attention_mask is not None:
@@ -296,9 +310,8 @@ def _attention(
     probs = g.softmax(scores, axis=3)
     context = g.matmul(probs, v)
     merged = g.shuffle(context, first_transpose=(0, 2, 1, 3), reshape=(batch, seq_len, hidden))
-    return g.linear(
-        merged, weights[f"{prefix}.out_proj.weight"], weights[f"{prefix}.out_proj.bias"]
-    )
+    out = "o_proj" if rotary is not None else "out_proj"
+    return g.linear(merged, weights[f"{prefix}.{out}.weight"], weights[f"{prefix}.{out}.bias"])
 
 
 def _layer(
@@ -308,6 +321,7 @@ def _layer(
     index: int,
     config: EomtConfig,
     attention_mask: trt.ITensor | None,
+    rotary: tuple[trt.ITensor, trt.ITensor] | None,
 ) -> trt.ITensor:
     prefix = f"layers.{index}"
     normed = g.layer_norm(
@@ -316,7 +330,7 @@ def _layer(
         weights[f"{prefix}.norm1.bias"],
         config.layer_norm_eps,
     )
-    attn = _attention(g, normed, weights, f"{prefix}.attention", config, attention_mask)
+    attn = _attention(g, normed, weights, f"{prefix}.attention", config, attention_mask, rotary)
     ls1 = g.constant(weights[f"{prefix}.layer_scale1.lambda1"].reshape(1, 1, config.hidden_size))
     hidden_states = g.add(g.mul(attn, ls1), hidden_states)
 
@@ -326,9 +340,14 @@ def _layer(
         weights[f"{prefix}.norm2.bias"],
         config.layer_norm_eps,
     )
-    mlp = g.linear(normed2, weights[f"{prefix}.mlp.fc1.weight"], weights[f"{prefix}.mlp.fc1.bias"])
+    up, down = ("up_proj", "down_proj") if rotary is not None else ("fc1", "fc2")
+    mlp = g.linear(
+        normed2, weights[f"{prefix}.mlp.{up}.weight"], weights[f"{prefix}.mlp.{up}.bias"]
+    )
     mlp = g.gelu(mlp)
-    mlp = g.linear(mlp, weights[f"{prefix}.mlp.fc2.weight"], weights[f"{prefix}.mlp.fc2.bias"])
+    mlp = g.linear(
+        mlp, weights[f"{prefix}.mlp.{down}.weight"], weights[f"{prefix}.mlp.{down}.bias"]
+    )
     ls2 = g.constant(weights[f"{prefix}.layer_scale2.lambda1"].reshape(1, 1, config.hidden_size))
     return g.add(g.mul(mlp, ls2), hidden_states)
 
@@ -426,21 +445,25 @@ def build_network(
     g = GraphBuilder(network)
     hidden = config.hidden_size
     num_patches = config.num_patches
+    patch_projection = "embeddings.patch_embeddings"
+    if config.rope_theta is None:
+        patch_projection += ".projection"
 
     patch_proj = g.conv2d(
         pixels,
-        weights["embeddings.patch_embeddings.projection.weight"],
-        weights["embeddings.patch_embeddings.projection.bias"],
+        weights[f"{patch_projection}.weight"],
+        weights[f"{patch_projection}.bias"],
         stride=config.patch_size,
         padding=0,
     )
     patch_tokens = g.shuffle(
         patch_proj, reshape=(1, hidden, num_patches), second_transpose=(0, 2, 1)
     )
-    pos_embed = g.constant(
-        weights["embeddings.position_embeddings.weight"].reshape(1, num_patches, hidden)
-    )
-    patch_tokens = g.add(patch_tokens, pos_embed)
+    if config.rope_theta is None:
+        pos_embed = g.constant(
+            weights["embeddings.position_embeddings.weight"].reshape(1, num_patches, hidden)
+        )
+        patch_tokens = g.add(patch_tokens, pos_embed)
 
     prefix_parts = [g.constant(weights["embeddings.cls_token"])]
     if config.num_register_tokens > 0:
@@ -451,6 +474,13 @@ def build_network(
     query_start_layer = config.num_hidden_layers - config.num_blocks
     attn_mask_probs = weights["attn_mask_probs"].tolist()
     attention_mask: trt.ITensor | None = None
+    rotary = None
+    query_rotary = None
+    if config.rope_theta is not None:
+        cos, sin = rotary_tables(config, config.num_prefix_tokens)
+        rotary = g.constant(cos), g.constant(sin)
+        cos, sin = rotary_tables(config, config.num_prefix_tokens + config.num_queries)
+        query_rotary = g.constant(cos), g.constant(sin)
 
     for idx in range(config.num_hidden_layers):
         if idx == query_start_layer:
@@ -458,6 +488,7 @@ def build_network(
                 weights["query.weight"].reshape(1, config.num_queries, hidden)
             )
             hidden_states = g.concat([queries_tensor, hidden_states], axis=1)
+            rotary = query_rotary
 
         if idx >= query_start_layer and attn_mask_probs[idx - query_start_layer] > 0.0:
             norm_hidden = g.layer_norm(
@@ -471,7 +502,7 @@ def build_network(
             )
             attention_mask = _build_attention_mask(g, intermediate_masks, config)
 
-        hidden_states = _layer(g, hidden_states, weights, idx, config, attention_mask)
+        hidden_states = _layer(g, hidden_states, weights, idx, config, attention_mask, rotary)
 
     sequence_output = g.layer_norm(
         hidden_states,

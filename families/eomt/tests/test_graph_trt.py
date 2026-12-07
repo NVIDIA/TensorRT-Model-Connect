@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Synthetic TensorRT graph parity against PyTorch EomtForUniversalSegmentation (GPU/TRT).
+"""Synthetic TensorRT graph parity against the PyTorch EoMT models (GPU/TRT).
 
 Verifies both unmasked inference (`attn_mask_probs = 0`, matching `coco_panoptic_eomt_large_640`)
 and deterministic masked attention (`attn_mask_probs = 1`), as well as `num_register_tokens = 0`.
@@ -45,21 +45,25 @@ def _run_trt_fp32(
 
 @covers_variant(precision="fp32")
 @pytest.mark.parametrize(
-    "attn_probs,num_registers",
+    "attn_probs,num_registers,dinov3",
     [
-        ([0.0, 0.0], 2),
-        ([1.0, 1.0], 2),
-        ([0.0, 1.0], 0),
+        ([0.0, 0.0], 2, False),
+        ([1.0, 1.0], 2, False),
+        ([0.0, 1.0], 0, False),
+        ([0.0, 1.0], 2, True),
     ],
-    ids=["unmasked-reg2", "masked-reg2", "mixed-reg0"],
+    ids=["unmasked-reg2", "masked-reg2", "mixed-reg0", "dinov3-mixed-reg2"],
 )
 def test_synthetic_trt_graph_matches_pytorch_reference(
-    attn_probs: list[float], num_registers: int
+    attn_probs: list[float], num_registers: int, dinov3: bool
 ) -> None:
     import torch
     import torch.nn.functional as F
     from transformers import EomtConfig as HfEomtConfig
-    from transformers import EomtForUniversalSegmentation
+    from transformers import (
+        AutoModelForUniversalSegmentation,
+        EomtDinov3Config,
+    )
 
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
@@ -68,7 +72,9 @@ def test_synthetic_trt_graph_matches_pytorch_reference(
         torch.backends.cudnn.allow_tf32 = False
         torch.manual_seed(42)
 
-        hf_cfg = HfEomtConfig(
+        reference_config = EomtDinov3Config if dinov3 else HfEomtConfig
+        mlp_config = {"intermediate_size": 96} if dinov3 else {"mlp_ratio": 4}
+        hf_cfg = reference_config(
             hidden_size=32,
             num_hidden_layers=3,
             num_attention_heads=4,
@@ -76,23 +82,28 @@ def test_synthetic_trt_graph_matches_pytorch_reference(
             image_size=32,
             patch_size=8,
             num_channels=3,
-            mlp_ratio=4,
             layer_norm_eps=1e-6,
             num_queries=6,
             num_register_tokens=num_registers,
             num_blocks=2,
             num_upscale_blocks=2,
-            use_swiglu_ffn=False,
             id2label={0: "person", 1: "car", 2: "road"},
             label2id={"person": 0, "car": 1, "road": 2},
+            **mlp_config,
         )
         ref_model = (
-            EomtForUniversalSegmentation(hf_cfg).to(device="cuda", dtype=torch.float32).eval()
+            AutoModelForUniversalSegmentation.from_config(hf_cfg)
+            .to(device="cuda", dtype=torch.float32)
+            .eval()
         )
         with torch.no_grad():
             ref_model.attn_mask_probs.copy_(
                 torch.tensor(attn_probs, device="cuda", dtype=torch.float32)
             )
+            if dinov3:
+                for layer in ref_model.layers:
+                    layer.attention.q_proj.weight.normal_(std=0.15)
+                    layer.attention.k_proj.weight.normal_(std=0.15)
 
         eomt_cfg = EomtConfig(
             image_size=32,
@@ -112,6 +123,8 @@ def test_synthetic_trt_graph_matches_pytorch_reference(
             image_mean=(0.485, 0.456, 0.406),
             image_std=(0.229, 0.224, 0.225),
             labels=("person", "car", "road"),
+            intermediate_size=96 if dinov3 else None,
+            rope_theta=100.0 if dinov3 else None,
         )
         weights = {
             k: v.detach().cpu().numpy().astype(np.float32, copy=True)

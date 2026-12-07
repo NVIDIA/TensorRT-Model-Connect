@@ -104,14 +104,26 @@ def test_resize_matches_torchvision_uint8_antialias(
     assert np.array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("source", [(382, 640), (640, 640), (1000, 600), (600, 1000), (17, 23)])
-def test_preprocess_matches_fast_processor(source: tuple[int, int], tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "source,size",
+    [
+        ((382, 640), 640),
+        ((640, 640), 640),
+        ((1000, 600), 640),
+        ((600, 1000), 640),
+        ((17, 23), 640),
+        ((382, 640), 512),
+    ],
+)
+def test_preprocess_matches_fast_processor(
+    source: tuple[int, int], size: int, tmp_path: Path
+) -> None:
     from PIL import Image
     from transformers import EomtImageProcessorFast
 
     processor = EomtImageProcessorFast(
         do_resize=True,
-        size={"shortest_edge": _SIZE, "longest_edge": _SIZE},
+        size={"shortest_edge": size, "longest_edge": size},
         resample=Image.Resampling.BILINEAR,
         do_pad=True,
         do_split_image=False,
@@ -131,16 +143,16 @@ def test_preprocess_matches_fast_processor(source: tuple[int, int], tmp_path: Pa
         "preprocess",
         tmp_path / "in.u8",
         *source,
-        _SIZE,
-        _SIZE,
-        _SIZE,
-        _SIZE,
+        size,
+        size,
+        size,
+        size,
         repr(_RESCALE),
         *map(repr, _MEAN),
         *map(repr, _STD),
         tmp_path / "out.f32",
     )
-    actual = np.fromfile(tmp_path / "out.f32", dtype=np.float32).reshape(3, _SIZE, _SIZE)
+    actual = np.fromfile(tmp_path / "out.f32", dtype=np.float32).reshape(3, size, size)
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     assert np.array_equal(actual, expected)
 

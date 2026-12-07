@@ -4,7 +4,7 @@
 """Direct build, native CLI and C/C++ SDK runs, and official Transformers reference for EoMT.
 
 The reference is `AutoImageProcessor` (`EomtImageProcessorFast`, matching the checkpoint's
-`preprocessor_config.json`) and `EomtForUniversalSegmentation` in float32 on the GPU with TF32
+`preprocessor_config.json`) and the checkpoint's Transformers model in float32 on the GPU with TF32
 disabled. Semantic scores are composed identically to `post_process_semantic_segmentation` and
 unpadded with `processor.unpad_image` so non-square inputs align with the original image geometry
 (on square inputs `unpad_image` is identical to `post_process_semantic_segmentation`). The test
@@ -164,7 +164,7 @@ def _labels(model_dir: Path) -> list[str]:
 def _reference(model_dir: Path, image) -> np.ndarray:
     import torch
     import torch.nn.functional as F
-    from transformers import AutoImageProcessor, EomtForUniversalSegmentation
+    from transformers import AutoImageProcessor, AutoModelForUniversalSegmentation
 
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
@@ -174,7 +174,7 @@ def _reference(model_dir: Path, image) -> np.ndarray:
         assert torch.get_float32_matmul_precision() == "highest"
         processor = AutoImageProcessor.from_pretrained(model_dir, local_files_only=True)
         model = (
-            EomtForUniversalSegmentation.from_pretrained(
+            AutoModelForUniversalSegmentation.from_pretrained(
                 model_dir, dtype=torch.float32, local_files_only=True
             )
             .to("cuda")
@@ -524,7 +524,7 @@ def test_an_explicit_selection_of_this_family_that_matches_no_case_is_an_error(
     assert _parametrized(
         {"--e2e-model": [f"another-family,{FAMILY}"], "--e2e-testcase": [case]}
     ) == [case]
-    assert _parametrized({"--e2e-models-file": str(models_file)}) == list(CASES)
+    assert _parametrized({"--e2e-models-file": str(models_file)}) == [case]
     for options in (
         {"--e2e-model": [FAMILY], "--e2e-testcase": ["no-such-case"]},
         {"--e2e-models-file": str(models_file), "--e2e-testcase": ["another-case"]},

@@ -3,7 +3,7 @@
 
 """Build an EoMT semantic-segmentation bundle.
 
-One float32 strongly typed TensorRT engine maps the preprocessed padded 640x640 image to the
+One float32 strongly typed TensorRT engine maps the preprocessed padded square image to the
 per-class semantic scores computed before unpadding and the final resize to the original image
 resolution. The native runtime owns the fast-processor preprocessing (aspect-preserving uint8
 antialiased bilinear resize, bottom-right zero padding, fused normalization), unpadding, bilinear
