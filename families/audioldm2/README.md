@@ -26,8 +26,9 @@ For local E2E validation, install the family dependencies, stage the pinned
 checkpoint in the Hub cache, and build the native CLI and consumers.
 
 ```sh
-python -m pip install -r families/audioldm2/requirements.txt
-cmake -S . -B build -DTRTMC_BUILD_TESTS=ON -DTRTMC_BUILD_FAMILIES=audioldm2
+python -m pip install -r families/audioldm2/requirements.txt pytest
+cmake -S . -B build -DTRTMC_BUILD_TESTS=ON -DTRTMC_BUILD_FAMILIES=audioldm2 \
+  -DTRTMC_ENABLE_BYOK=OFF
 cmake --build build --target trtmc trtmc_backend_trt trtmc_model_audioldm2 \
   audioldm2_e2e audioldm2_tokenizer
 TRTMC_RUNTIME_ROOT="$PWD/build" TRTMC_NATIVE_BUILD_DIR="$PWD/build" \
