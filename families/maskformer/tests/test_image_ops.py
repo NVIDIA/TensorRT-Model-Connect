@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.e2e
+
 # A 384 x 384 engine profile with the checkpoint's 1/255 rescale and ImageNet statistics.
 _SIZE = 384
 _RESCALE = 0.00392156862745098
@@ -44,8 +46,14 @@ def _tool() -> Path:
     return tool
 
 
-def _run(*arguments) -> None:
-    subprocess.run([str(_tool()), *(str(value) for value in arguments)], check=True, timeout=300)
+def _run(*arguments, capture_stderr: bool = False) -> None:
+    subprocess.run(
+        [str(_tool()), *(str(value) for value in arguments)],
+        check=True,
+        stderr=subprocess.PIPE if capture_stderr else None,
+        text=True,
+        timeout=300,
+    )
 
 
 def _image(seed: int, height: int, width: int) -> np.ndarray:
@@ -107,8 +115,23 @@ def test_preprocess_rejects_negative_standard_deviation(tmp_path: Path) -> None:
     source = tmp_path / "in.u8"
     output = tmp_path / "out.f32"
     source.write_bytes(bytes([12, 34, 56]))
-    with pytest.raises(subprocess.CalledProcessError):
-        _run("preprocess", source, 1, 1, 1, 1, _RESCALE, *_MEAN, -_STD[0], *_STD[1:], output)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _run(
+            "preprocess",
+            source,
+            1,
+            1,
+            1,
+            1,
+            _RESCALE,
+            *_MEAN,
+            -_STD[0],
+            *_STD[1:],
+            output,
+            capture_stderr=True,
+        )
+    assert error.value.returncode == 1
+    assert "normalize 8-bit values to finite float32 values" in error.value.stderr
     assert not output.exists()
 
 
@@ -116,8 +139,10 @@ def test_preprocess_rejects_trailing_rescale_text(tmp_path: Path) -> None:
     source = tmp_path / "in.u8"
     output = tmp_path / "out.f32"
     source.write_bytes(bytes([12, 34, 56]))
-    with pytest.raises(subprocess.CalledProcessError):
-        _run("preprocess", source, 1, 1, 1, 1, "1/255", *_MEAN, *_STD, output)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _run("preprocess", source, 1, 1, 1, 1, "1/255", *_MEAN, *_STD, output, capture_stderr=True)
+    assert error.value.returncode == 1
+    assert "invalid rescale factor" in error.value.stderr
     assert not output.exists()
 
 
