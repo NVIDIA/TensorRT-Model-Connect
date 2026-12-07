@@ -161,13 +161,18 @@ def build(request, writer):
         raise ValueError("mimo_v2_flash requires its published NFC byte BPE")
     pre_tokenizer = description.get("pre_tokenizer") or {}
     stages = pre_tokenizer.get("pretokenizers", ())
+    # The runtime admits only the published split grammar.
+    split_pattern = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+        r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
     if (
         pre_tokenizer.get("type") != "Sequence"
         or len(stages) != 2
         or stages[0].get("type") != "Split"
         or stages[0].get("behavior") != "Isolated"
         or stages[0].get("invert", True)
-        or not stages[0].get("pattern", {}).get("Regex")
+        or stages[0].get("pattern") != {"Regex": split_pattern}
         or stages[1].get("type") != "ByteLevel"
         or stages[1].get("add_prefix_space", True)
         or stages[1].get("use_regex", True)

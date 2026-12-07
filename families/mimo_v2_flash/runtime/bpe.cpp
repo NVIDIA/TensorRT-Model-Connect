@@ -4,6 +4,8 @@
  */
 #include "families/mimo_v2_flash/runtime/bpe.h"
 
+#include "trtmc/internal/config.h"
+
 #include <limits>
 #include <stdexcept>
 #include <unicode/normalizer2.h>
@@ -71,10 +73,15 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
         pre.at(0).at("invert").get<bool>() || pre.at(1).at("type") != "ByteLevel" ||
         pre.at(1).at("add_prefix_space").get<bool>() || pre.at(1).at("use_regex").get<bool>())
         throw std::invalid_argument("mimo_v2_flash unsupported pre-tokenizer");
+    // Compile the published split grammar, never a pattern supplied by a bundle.
+    constexpr auto split_pattern =
+        R"MIMO((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|)MIMO"
+        R"MIMO( ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)MIMO";
+    if (pre.at(0).at("pattern").at("Regex") != split_pattern)
+        throw std::invalid_argument("mimo_v2_flash unsupported tokenizer regex");
     UErrorCode status = U_ZERO_ERROR;
-    pattern_.reset(icu::RegexPattern::compile(
-        icu::UnicodeString::fromUTF8(pre.at(0).at("pattern").at("Regex").get<std::string>()), 0,
-        status));
+    pattern_.reset(
+        icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(split_pattern), 0, status));
     if (U_FAILURE(status) || !pattern_)
         throw std::invalid_argument("mimo_v2_flash invalid tokenizer regex");
 }
@@ -93,6 +100,10 @@ std::vector<std::int32_t> BpeTokenizer::encode(const std::string& text) const {
         std::unique_ptr<icu::RegexMatcher> matcher(pattern_->matcher(input, status));
         if (U_FAILURE(status))
             throw std::runtime_error("mimo_v2_flash tokenizer regex failed");
+        matcher->setTimeLimit(100, status);
+        matcher->setStackLimit(1024 * 1024, status);
+        if (U_FAILURE(status))
+            throw std::runtime_error("mimo_v2_flash tokenizer could not set regex limits");
         while (matcher->find(status)) {
             std::string raw;
             matcher->group(status).toUTF8String(raw);
@@ -118,6 +129,8 @@ std::vector<std::int32_t> BpeTokenizer::encode(const std::string& text) const {
             }
             result.insert(result.end(), ids.begin(), ids.end());
         }
+        if (status == U_REGEX_TIME_OUT || status == U_REGEX_STACK_OVERFLOW)
+            throw internal::ConfigError("mimo_v2_flash prompt exceeds tokenizer limits");
         if (U_FAILURE(status))
             throw std::runtime_error("mimo_v2_flash tokenizer matching failed");
     };
