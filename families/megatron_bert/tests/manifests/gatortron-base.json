@@ -1,0 +1,19 @@
+{
+  "name": "gatortron-base",
+  "family": "megatron_bert",
+  "task": "encoding",
+  "precision": "fp32",
+  "hf_id": "UFNLP/gatortron-base",
+  "hf_revision": "127a8d59fbac7cb9b4510ba403d8a1631630ecf9",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "bundle": "gatortron-base.bundle",
+  "testcases": [
+    {
+      "name": "gatortron-base",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "Bone scan: Negative for distant metastasis. Follow-up in 6 weeks."
+    }
+  ]
+}
