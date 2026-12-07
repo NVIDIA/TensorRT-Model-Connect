@@ -332,6 +332,23 @@ minimax_h3::SuperResolutionConfig load_super_resolution_config(const nlohmann::j
     return result;
 }
 
+void validate_tail_layout(const nlohmann::json& config, const std::vector<std::string>& sections) {
+    const bool partitioned = sections.size() == minimax_h3::kTurboTailSections.size();
+    if (config.contains("denoiser_tail_layout") != partitioned)
+        throw std::invalid_argument("MiniMax-H3 tail layout must match the declared sections");
+    if (partitioned && (config.at("denoiser_tail_layout") != "seven_by_seven_v1" ||
+                        !config.contains("denoiser_tail_layer_ranges")))
+        throw std::invalid_argument("Unsupported MiniMax-H3 tail layout or missing layer ranges");
+    if (config.contains("denoiser_tail_layer_ranges")) {
+        std::vector<std::array<int32_t, 2>> expected;
+        for (std::size_t segment = 0; segment < sections.size(); ++segment)
+            expected.push_back(minimax_h3_tail_layer_range(segment, sections.size()));
+        if (config.at("denoiser_tail_layer_ranges") != nlohmann::json(expected))
+            throw std::invalid_argument(
+                "MiniMax-H3 tail layer ranges do not match its segment contract");
+    }
+}
+
 MiniMaxH3DenoiserConfig load_denoiser_config(const nlohmann::json& config) {
     MiniMaxH3DenoiserConfig result;
     result.sampler = parse_minimax_h3_sampler(config.value("sampler", std::string("distilled")));
@@ -350,15 +367,7 @@ MiniMaxH3DenoiserConfig load_denoiser_config(const nlohmann::json& config) {
         load_plan_sections(config, "adaln_precompute_sections", "adaln_precompute_plan");
     result.denoiser_tail_sections =
         load_plan_sections(config, "denoiser_tail_sections", "denoiser_tail_plan");
-    if (config.contains("denoiser_tail_layer_ranges")) {
-        std::vector<std::array<int32_t, 2>> expected;
-        for (std::size_t segment = 0; segment < result.denoiser_tail_sections.size(); ++segment)
-            expected.push_back(
-                minimax_h3_tail_layer_range(segment, result.denoiser_tail_sections.size()));
-        if (config.at("denoiser_tail_layer_ranges") != nlohmann::json(expected))
-            throw std::invalid_argument(
-                "MiniMax-H3 tail layer ranges do not match its segment contract");
-    }
+    validate_tail_layout(config, result.denoiser_tail_sections);
     result.scheduler_grid_points = config.value("scheduler_grid_points", 50);
     result.transformer_forwards = config.value("transformer_forwards", 49);
     result.guidance_scale = config.value("guidance_scale", 1.0F);

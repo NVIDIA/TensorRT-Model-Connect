@@ -46,8 +46,9 @@ void test_shared_conditioning_activation_policy() {
         }
     }
     for (const char* name : {"denoiser_head_plan", "denoiser_tail_plan", "denoiser_tail_1_plan",
-                             "denoiser_finish_plan", "ref2va_denoiser_plan", "ref2va_dit_head_plan",
-                             "ref2va_dit_tail_plan", "ref2va_dit_finish_plan"}) {
+                             "denoiser_tail_0_plan", "denoiser_tail_6_plan", "denoiser_finish_plan",
+                             "ref2va_denoiser_plan", "ref2va_dit_head_plan", "ref2va_dit_tail_plan",
+                             "ref2va_dit_finish_plan"}) {
         check(uses_serial_execution_context(name),
               "H3 existing denoiser live-shape activation policy is unchanged");
     }
@@ -56,7 +57,7 @@ void test_shared_conditioning_activation_policy() {
           "fl2va_keyframe_vae_encoder_plan", "vae_tile_decoder_plan", "audio_vae_decoder_plan",
           "video_super_resolution_plan", "ref2va_shared_text_encoder_plan",
           "ref2va_shared_vision_encoder_plan", "unknown_plan", "text_encoder_5_plan",
-          "text_encoder_1_plan_extra"}) {
+          "text_encoder_1_plan_extra", "denoiser_tail_7_plan", "denoiser_tail_02_plan"}) {
         check(!uses_serial_execution_context(name),
               "H3 activation policy selects exact plan names, not timing labels or other stages");
     }
@@ -292,7 +293,7 @@ void test_segmented_plan_contracts() {
         rejected = true;
     }
     check(rejected, "AdaLN rejects final modulation in a later segment");
-    for (std::size_t count : {1U, 2U}) {
+    for (std::size_t count : {1U, 2U, 7U}) {
         std::array<int, 50> visits{};
         for (std::size_t segment = 0; segment < count; ++segment) {
             const auto range = minimax_h3_tail_layer_range(segment, count);
@@ -326,6 +327,21 @@ void test_segmented_plan_contracts() {
     config.scheduler_grid_points = 9;
     config.transformer_forwards = 8;
     validate_minimax_h3_sampler_config(config);
+    auto partitioned = config;
+    partitioned.fp32_residual = true;
+    partitioned.turbo_noise_math = trtmc::minimax_h3::TurboNoiseMath::kCuda;
+    partitioned.denoiser_tail_sections.assign(trtmc::minimax_h3::kTurboTailSections.begin(),
+                                              trtmc::minimax_h3::kTurboTailSections.end());
+    validate_minimax_h3_sampler_config(partitioned);
+    std::swap(partitioned.denoiser_tail_sections.front(),
+              partitioned.denoiser_tail_sections.back());
+    rejected = false;
+    try {
+        validate_minimax_h3_sampler_config(partitioned);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "Seven-part Turbo tail rejects reordered stages");
     config.adaln_precompute_sections = {"denoiser_tail_1_plan"};
     rejected = false;
     try {
