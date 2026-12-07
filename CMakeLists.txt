@@ -557,6 +557,12 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME document_encoding_cli COMMAND test_document_encoding_cli
     ${CMAKE_BINARY_DIR}/document-encoding-cli-test)
 
+  add_executable(test_audio_features_cli apps/cli/tests/test_audio_features_cli.cpp)
+  target_include_directories(test_audio_features_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_audio_features_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_features_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME audio_features_cli COMMAND test_audio_features_cli ${CMAKE_BINARY_DIR}/audio-features-cli-test)
+
 
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)

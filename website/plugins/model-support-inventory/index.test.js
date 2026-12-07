@@ -342,3 +342,14 @@ test('maps document encoding to its structured-input CLI', () => {
   const [profile] = collectModelSupportInventory(root).modelProfiles;
   assert.deepEqual(profile.cliCommands, ['encode-document']);
 });
+
+
+test('maps audio frame features to its implemented command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'audio_features';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['extract-audio-features']);
+});
