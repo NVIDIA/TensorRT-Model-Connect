@@ -9,10 +9,13 @@
 namespace trtmc::sam3_lite_text {
 class Pipeline final : public ITextPromptedSegmentation {
   public:
-    Pipeline(std::unique_ptr<ITrtModule>,std::unique_ptr<ITrtModule>,std::unique_ptr<ITrtModule>,Tokenizer);
-    PromptedSegmentationResult segment_prompted_text(const float*,std::int32_t,std::int32_t,const std::string&) override;
+    Pipeline(std::unique_ptr<ITrtModule>, std::unique_ptr<ITrtModule>, std::unique_ptr<ITrtModule>,
+             Tokenizer);
+    PromptedSegmentationResult segment_prompted_text(const float*, std::int32_t, std::int32_t,
+                                                     const std::string&) override;
+
   private:
-    std::unique_ptr<ITrtModule> vision_,text_,core_;
+    std::unique_ptr<ITrtModule> vision_, text_, core_;
     Tokenizer tokenizer_;
 };
-}
+} // namespace trtmc::sam3_lite_text
