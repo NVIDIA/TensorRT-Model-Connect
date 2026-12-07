@@ -153,7 +153,11 @@ class BundleWriter:
         self.add_bytes(name, data)
 
     def finish(self) -> None:
-        """Consume staged sections and atomically publish, aborting on write failure."""
+        """Atomically publish staged sections.
+
+        A publication failure aborts the writer. Callers must abort on errors
+        while preparing the section table or staging provenance.
+        """
 
         self._ensure_writable()
         if self._header is None:

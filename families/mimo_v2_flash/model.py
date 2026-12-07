@@ -159,8 +159,27 @@ def build(request, writer):
     description = json.loads(tokenizer.backend_tokenizer.to_str())
     if description["model"]["type"] != "BPE" or description["normalizer"] != {"type": "NFC"}:
         raise ValueError("mimo_v2_flash requires its published NFC byte BPE")
+    pre_tokenizer = description.get("pre_tokenizer") or {}
+    stages = pre_tokenizer.get("pretokenizers", ())
+    if (
+        pre_tokenizer.get("type") != "Sequence"
+        or len(stages) != 2
+        or stages[0].get("type") != "Split"
+        or stages[0].get("behavior") != "Isolated"
+        or stages[0].get("invert", True)
+        or not stages[0].get("pattern", {}).get("Regex")
+        or stages[1].get("type") != "ByteLevel"
+        or stages[1].get("add_prefix_space", True)
+        or stages[1].get("use_regex", True)
+    ):
+        raise ValueError("mimo_v2_flash unsupported pre-tokenizer")
     if tokenizer.eos_token_id != 151645 or tokenizer.bos_token_id is not None:
         raise ValueError("mimo_v2_flash invalid special tokens")
+    embedding_weights = weights_for(root, ("model.embed_tokens.",))
+    head_weights = weights_for(root, ("model.norm.", "lm_head."))
+    for name, group in (("model.embed_tokens.weight", embedding_weights), ("lm_head.weight", head_weights)):
+        if name not in group or tuple(group[name].shape) != (c["vocab_size"], c["hidden_size"]):
+            raise ValueError(f"mimo_v2_flash invalid checkpoint shape for {name}")
     writer.set_header(family="mimo_v2_flash", task=request.task, backend=request.backend)
 
     parameters = {}
@@ -176,7 +195,9 @@ def build(request, writer):
         with writer.open_section(name) as section:
             section.write(memoryview(plan))
 
-    emit("embedding.plan", weights_for(root, ("model.embed_tokens.",)), "embedding")
+    emit("embedding.plan", embedding_weights, "embedding")
+    emit("head.plan", head_weights, "head")
+    del embedding_weights, head_weights
     for layer in range(c["num_hidden_layers"]):
         emit(
             f"decoder_{layer}.plan",
@@ -184,7 +205,6 @@ def build(request, writer):
             "decoder",
             layer,
         )
-    emit("head.plan", weights_for(root, ("model.norm.", "lm_head.")), "head")
     writer.add_json("tokenizer.json", description)
     writer.add_json(
         "runtime.json",

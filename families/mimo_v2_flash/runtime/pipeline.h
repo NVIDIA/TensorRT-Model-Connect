@@ -8,11 +8,12 @@
 #include "trtmc/runtime/trt_backend.h"
 #include "trtmc/task.h"
 namespace trtmc::mimo_v2_flash {
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(BundleReader, IBackend&, BpeTokenizer, nlohmann::json);
     std::int32_t default_max_new_tokens() const override { return 8; }
-    TextResult generate(const std::string&, const TextGenerationConfig& = {}) override;
+    using ITextGeneration::generate;
+    TextResult generate(const std::string&, const TextGenerationConfig&) override;
 
   private:
     std::int32_t predict(std::vector<std::int32_t>&);

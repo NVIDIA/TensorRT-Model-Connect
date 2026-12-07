@@ -5,6 +5,7 @@
 #include "families/mimo_v2_flash/runtime/pipeline.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -68,11 +69,15 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend, BpeTokenizer tokenize
             shapes.insert(shapes.end(), {{256, 16, 32}, {256, 16, 32}, {256, 32, 16}});
         }
         const auto& entries = parameters_.at(name);
-        if (!reader_.find_section(name) || !entries.is_array() || entries.size() != shapes.size() + 1)
+        const bool legacy_unit = entries.size() == shapes.size() + 1;
+        if (!reader_.find_section(name) || !entries.is_array() ||
+            (!legacy_unit && entries.size() != shapes.size()))
             throw std::runtime_error("mimo_v2_flash invalid decoder parameter inventory");
         for (std::size_t i = 0; i < entries.size(); ++i) {
-            const auto key = i == 1 ? "fp8_unit" : "parameter_" + std::to_string(i == 0 ? 0 : i - 1);
-            const auto shape = i == 1 ? std::vector<std::int64_t>{1} : shapes[i == 0 ? 0 : i - 1];
+            const bool unit = legacy_unit && i == 1;
+            const auto index = legacy_unit && i > 1 ? i - 1 : i;
+            const auto key = unit ? "fp8_unit" : "parameter_" + std::to_string(index);
+            const auto shape = unit ? std::vector<std::int64_t>{1} : shapes[index];
             const auto section = name + "." + key + ".f32";
             const auto* info = reader_.find_section(section);
             std::uint64_t size = sizeof(float);
@@ -162,15 +167,24 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     auto ids = tokenizer_.encode(c.use_chat_template ? chat(prompt, c.system_prompt, c.enable_thinking) : prompt);
     if (ids.empty() || ids.size() > 64)
         throw std::invalid_argument("mimo_v2_flash requires 1-64 prompt tokens");
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const auto start = Clock::now();
+    auto prefilled = start;
     std::vector<std::int32_t> generated;
     for (int step = 0; step < c.max_new_tokens; ++step) {
         const auto next = predict(ids);
+        if (step == 0)
+            prefilled = Clock::now();
         generated.push_back(next);
         ids.push_back(next);
         if ((c.eos_token_id == -1 && next == 151645) || next == c.eos_token_id)
             break;
     }
     TextResult result;
+    result.prefill_ms = Milliseconds(prefilled - start).count();
+    if (generated.size() > 1)
+        result.decode_ms = Milliseconds(Clock::now() - prefilled).count();
     result.token_ids = generated;
     result.text = tokenizer_.decode(generated);
     return result;
