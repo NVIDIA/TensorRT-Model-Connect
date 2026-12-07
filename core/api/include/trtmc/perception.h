@@ -47,13 +47,16 @@ typedef struct {
 typedef struct {
     trtmc_image_input_v1 image;
 } trtmc_perception_image_request_v1;
-/* Row-major nonnegative class IDs at the exemplar image's resolution.
- * Class ID 0 denotes background. The caller owns the mask for the duration of run. */
+/* Row-major class IDs. Height and width match the exemplar image, and count equals height * width.
+ * Class IDs are nonnegative, with ID 0 denoting background. Consult the model family documentation
+ * for supported label ranges and image profiles. The caller owns the mask for the duration of run.
+ */
 typedef struct {
     const int32_t* labels;
     uint64_t count;
     uint32_t height, width;
 } trtmc_exemplar_label_map_view_v1;
+/* The two images may have different dimensions. The result has the target image's dimensions. */
 typedef struct {
     trtmc_image_input_v1 image, exemplar_image;
     trtmc_exemplar_label_map_view_v1 exemplar_mask;

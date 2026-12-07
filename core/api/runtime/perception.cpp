@@ -525,9 +525,12 @@ TRTMC_PERCEPTION_RUN(
                     in.exemplar_mask.width == exemplar.width &&
                     labels.size() == image_area(exemplar.height, exemplar.width),
                 "label map must align with the exemplar image");
+        const auto input =
+            (internal::ImageMaskExemplarToSemanticSegmentationRequest{image, exemplar, labels});
+        family.validate_request(input, options);
         for (const auto label : labels)
             require(label >= 0, "exemplar class IDs must be nonnegative");
-        auto result = family.run({image, exemplar, labels}, options);
+        auto result = family.run(input, options);
         valid_output(result.height == image.height && result.width == image.width,
                      "semantic result must retain target image dimensions");
         return result;

@@ -19,6 +19,12 @@ install(FILES ${PROJECT_SOURCE_DIR}/families/seggpt/NOTICE
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_seggpt_image_ops image_ops.cpp ../tests/cpp/test_image_ops.cpp)
+  target_include_directories(test_seggpt_image_ops PRIVATE ${PROJECT_SOURCE_DIR})
+  target_compile_options(test_seggpt_image_ops PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME seggpt_image_ops COMMAND test_seggpt_image_ops)
+  set_tests_properties(seggpt_image_ops PROPERTIES LABELS "cpu")
+
   add_executable(test_seggpt_sdk_cpp ../tests/sdk_consumer.cpp)
   target_link_libraries(test_seggpt_sdk_cpp PRIVATE trtmc_c)
   target_compile_options(test_seggpt_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)

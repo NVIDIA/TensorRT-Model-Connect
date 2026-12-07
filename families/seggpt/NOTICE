@@ -1,3 +1,6 @@
+The exemplar mask's nearest-neighbor coordinate stepping matches Pillow 13.0.0, src/libImaging/Geometry.c:
+https://github.com/python-pillow/Pillow/blob/13.0.0/src/libImaging/Geometry.c
+
 The 8-bit bicubic resampling in runtime/image_ops.cpp (coefficient computation, fixed-point normalization,
 pass order and accumulation) is adapted from Pillow 13.0.0, src/libImaging/Resample.c:
 https://github.com/python-pillow/Pillow/blob/13.0.0/src/libImaging/Resample.c

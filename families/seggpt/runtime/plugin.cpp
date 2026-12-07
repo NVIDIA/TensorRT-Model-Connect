@@ -100,11 +100,13 @@ std::vector<float>
 exemplar_mask(const internal::ImageMaskExemplarToSemanticSegmentationRequest& input,
               const std::vector<Color>& palette) {
     const auto& example = input.exemplar_image;
+    const auto rows = exemplar_nearest_indices(example.height, kSide);
+    const auto columns = exemplar_nearest_indices(example.width, kSide);
     std::vector<float> out(kPlane * 3);
     for (std::uint32_t y = 0; y < kSide; ++y) {
-        const auto sy = ((2 * y + 1) * example.height) / (2 * kSide);
+        const auto sy = rows[y];
         for (std::uint32_t x = 0; x < kSide; ++x) {
-            const auto sx = ((2 * x + 1) * example.width) / (2 * kSide);
+            const auto sx = columns[x];
             const auto& color = palette[input.exemplar_labels[sy * example.width + sx]];
             for (std::size_t c = 0; c < 3; ++c)
                 out[c * kPlane + y * kSide + x] = normalize(color[c], c);
@@ -137,10 +139,12 @@ std::vector<std::int32_t> decode(const float* predicted, std::uint32_t height, s
             }
         }
     }
+    const auto rows = segmentation_nearest_indices(kSide, height);
+    const auto columns = segmentation_nearest_indices(kSide, width);
     std::vector<std::int32_t> result(static_cast<std::size_t>(height) * width);
     for (std::uint32_t y = 0; y < height; ++y)
         for (std::uint32_t x = 0; x < width; ++x)
-            result[y * width + x] = labels[(y * kSide / height) * kSide + x * kSide / width];
+            result[y * width + x] = labels[rows[y] * kSide + columns[x]];
     return result;
 }
 
@@ -166,15 +170,20 @@ class SegGpt final : public internal::IModel,
         return {internal::bind<internal::IImageMaskExemplarToSemanticSegmentation>(*this)};
     }
 
-    internal::SemanticSegmentationResult
-    run(const internal::ImageMaskExemplarToSemanticSegmentationRequest& request,
-        internal::ConfigView config) override {
+    void validate_request(const internal::ImageMaskExemplarToSemanticSegmentationRequest& request,
+                          internal::ConfigView config) const override {
         if (!config.empty())
             throw internal::ConfigError("SegGPT has no runtime configuration");
         validate_image(request.image);
         const auto pixels = validate_image(request.exemplar_image);
         if (request.exemplar_labels.size() != pixels)
             throw std::invalid_argument("SegGPT label map must align with the exemplar image");
+    }
+
+    internal::SemanticSegmentationResult
+    run(const internal::ImageMaskExemplarToSemanticSegmentationRequest& request,
+        internal::ConfigView config) override {
+        validate_request(request, config);
         const auto [low, high] =
             std::minmax_element(request.exemplar_labels.begin(), request.exemplar_labels.end());
         if (*low < 0 || *high > kMaxLabel)

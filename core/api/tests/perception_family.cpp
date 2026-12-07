@@ -92,6 +92,11 @@ class PerceptionModel final : public IModel,
         }
         return {};
     }
+    void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest& request,
+                          ConfigView) const override {
+        if (request.exemplar_image.width > 3)
+            throw std::invalid_argument("fixture rejects exemplar image profile");
+    }
     SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest& request,
                                    ConfigView) override {
         SemanticSegmentationResult result;

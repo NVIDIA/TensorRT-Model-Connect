@@ -267,6 +267,18 @@ struct ObjectPoseResult {
     bool rigid{false};
 };
 
+class IImageMaskExemplarToSemanticSegmentation {
+  public:
+    using TaskInterface = IImageMaskExemplarToSemanticSegmentation;
+    static constexpr std::string_view kTask = "image_mask_exemplar_to_semantic_segmentation";
+    virtual ~IImageMaskExemplarToSemanticSegmentation() = default;
+    // Validate profile metadata before the SDK traverses the exemplar labels.
+    virtual void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                  ConfigView) const = 0;
+    virtual SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                           ConfigView) = 0;
+};
+
 #define TRTMC_PERCEPTION_INTERFACE(Name, Id, Result)                                               \
     class I##Name {                                                                                \
       public:                                                                                      \
@@ -275,9 +287,6 @@ struct ObjectPoseResult {
         virtual ~I##Name() = default;                                                              \
         virtual Result run(const Name##Request&, ConfigView) = 0;                                  \
     };
-TRTMC_PERCEPTION_INTERFACE(ImageMaskExemplarToSemanticSegmentation,
-                           "image_mask_exemplar_to_semantic_segmentation",
-                           SemanticSegmentationResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToSemanticSegmentation, "image_to_semantic_segmentation",
                            SemanticSegmentationResult)
 TRTMC_PERCEPTION_INTERFACE(ImagePointsToMasks, "image_points_to_masks", MasksResult)

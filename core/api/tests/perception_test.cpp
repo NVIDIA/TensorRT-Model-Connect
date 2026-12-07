@@ -288,6 +288,18 @@ void masks_and_geometry(const trtmc::Model& model, const trtmc::ImageInput& imag
     const std::int32_t negative[]{0, -1, 5, 0, 5, 0};
     rejects([&] { (void)exemplar.run({image, image, {{negative}, 2, 3}}); }, TRTMC_INVALID_ARGUMENT,
             "negative exemplar label IDs are rejected");
+    const std::uint8_t oversized_pixels[12]{};
+    const trtmc::ImageInput oversized({oversized_pixels}, 1, 4);
+    const std::int32_t oversized_labels[]{-1, 0, 0, 0};
+    bool rejected_profile_first = false;
+    try {
+        (void)exemplar.run({image, oversized, {{oversized_labels}, 1, 4}});
+    } catch (const trtmc::Error& error) {
+        rejected_profile_first =
+            error.code() == TRTMC_INVALID_ARGUMENT &&
+            std::string_view(error.what()) == "fixture rejects exemplar image profile";
+    }
+    check(rejected_profile_first, "exemplar profile validation precedes label scan");
     const trtmc::PointPrompt points[] = {{{1.5F, 0.5F}, false}, {{2.5F, 1.5F}, true}};
     auto p = model.task<trtmc::ImagePointsToMasks>().run({image, {points}});
     const auto pv = p.view();

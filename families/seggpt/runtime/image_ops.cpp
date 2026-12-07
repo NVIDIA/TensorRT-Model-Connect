@@ -157,4 +157,31 @@ std::vector<std::uint8_t> resize_bicubic_rgb8(const std::uint8_t* pixels, std::i
     return image;
 }
 
+std::vector<std::int32_t> exemplar_nearest_indices(std::int32_t input_size,
+                                                   std::int32_t output_size) {
+    require_extent(input_size, output_size, "exemplar mask axis");
+    std::vector<std::int32_t> indices(output_size);
+    // Pillow advances the center coordinate by repeated double-precision additions.
+    const double scale = static_cast<double>(input_size) / output_size;
+    double center = 0.5 * scale;
+    for (auto& index : indices) {
+        index = static_cast<std::int32_t>(center);
+        center += scale;
+    }
+    return indices;
+}
+
+std::vector<std::int32_t> segmentation_nearest_indices(std::int32_t input_size,
+                                                       std::int32_t output_size) {
+    require_extent(input_size, output_size, "segmentation mask axis");
+    std::vector<std::int32_t> indices(output_size);
+    // The reference uses a float32 ratio and product before truncating to a source index.
+    const float scale = static_cast<float>(input_size) / static_cast<float>(output_size);
+    for (std::int32_t i = 0; i < output_size; ++i) {
+        const float position = static_cast<float>(i) * scale;
+        indices[i] = std::min(static_cast<std::int32_t>(position), input_size - 1);
+    }
+    return indices;
+}
+
 } // namespace trtmc::seggpt
