@@ -1,0 +1,29 @@
+{
+  "name": "music-flamingo-2601",
+  "family": "musicflamingo",
+  "hf_id": "nvidia/music-flamingo-2601-hf",
+  "hf_revision": "6b5be086d52f65a1e204cb0faf70bf54e2741ecd",
+  "task": "audio_text_to_text",
+  "precision": "bf16",
+  "bundle": "music-flamingo-2601.bundle",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "music-flamingo-2601-short-melody",
+      "premerge": true,
+      "seconds": 8,
+      "prompt": "Does this recording consist of music or spoken speech? Answer exactly one word: music or speech.",
+      "expected_answer": "music",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "music-flamingo-2601-two-window-melody",
+      "premerge": true,
+      "seconds": 32,
+      "prompt": "Does this recording consist of music or spoken speech? Answer exactly one word: music or speech.",
+      "expected_answer": "music",
+      "max_new_tokens": 8
+    }
+  ]
+}
