@@ -101,8 +101,7 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextToImage>(*this, {fields_.data(), fields_.size()})};
 }
 
-std::vector<float> Pipeline::encode(std::string_view text) {
-    auto prompt = tokenizer_.encode(text, static_cast<std::size_t>(dims_.text_length));
+std::vector<float> Pipeline::encode(TokenizedPrompt& prompt) {
     const TensorMap input{
         {"input_ids", {prompt.ids.data(), {1, dims_.text_length}, DType::kInt32}},
         {"attention_mask", {prompt.mask.data(), {1, dims_.text_length}, DType::kInt32}},
@@ -168,12 +167,19 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         latent.assign(request.initial_latents.begin(), request.initial_latents.end());
     }
 
-    std::lock_guard lock(mutex_);
-    auto positive = encode(request.prompt);
-    std::vector<float> negative;
+    const auto text_length = static_cast<std::size_t>(dims_.text_length);
+    auto positive_tokens = tokenizer_.encode(request.prompt, text_length);
+    TokenizedPrompt negative_tokens;
     if (guidance > 1.0)
-        negative =
-            encode(*internal::config_get<std::string_view>(config, fields, "negative_prompt"));
+        negative_tokens = tokenizer_.encode(
+            *internal::config_get<std::string_view>(config, fields, "negative_prompt"),
+            text_length);
+
+    std::lock_guard lock(mutex_);
+    auto positive = encode(positive_tokens);
+    std::vector<float> negative;
+    if (!negative_tokens.ids.empty())
+        negative = encode(negative_tokens);
     const auto sigmas = flow_match_sigmas(static_cast<int>(steps), dims_.shift);
     for (std::size_t step = 0; step + 1 < sigmas.size(); ++step) {
         const float timestep = sigmas[step] * 1000.0F / 1000.0F;

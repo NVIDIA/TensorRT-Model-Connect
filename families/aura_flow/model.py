@@ -5,6 +5,7 @@
 
 from .checkpoint import ComponentWeights, load_checkpoint
 from .geometry import centered_position_indices
+from .tokenizer_asset import validate_tokenizer
 from .weight_shapes import decoder_shapes, denoiser_shapes, encoder_shapes
 
 
@@ -47,10 +48,22 @@ def build(request, writer):
     height = request.image_height or 768
     width = request.image_width or 768
     length = request.max_sequence_length or 256
+    if not (1 <= height <= 1536 and 1 <= width <= 1536):
+        raise ValueError("AuraFlow image sides must be in [1, 1536]")
     if height % patch_stride or width % patch_stride:
         raise ValueError(f"AuraFlow image dimensions must be multiples of {patch_stride}")
     if not 1 <= length <= 256:
         raise ValueError("AuraFlow sequence length must be in [1, 256]")
+    if (
+        checkpoint.encoder.width > 4096
+        or checkpoint.encoder.vocabulary > 1000000
+        or checkpoint.decoder.channels > 16
+        or checkpoint.scheduler_shift > 1000
+    ):
+        raise ValueError("AuraFlow checkpoint exceeds the runtime metadata limits")
+    tokenizer = (request.model_dir / "tokenizer/tokenizer.json").read_bytes()
+    validate_tokenizer(tokenizer, checkpoint.encoder.vocabulary)
+
     centered_position_indices(height // patch_stride, width // patch_stride, checkpoint.denoiser.positions)
     from .decoder import build_decoder
     from .denoiser import build_denoiser
@@ -63,7 +76,6 @@ def build(request, writer):
     denoiser.validate(denoiser_shapes(checkpoint))
     decoder.validate(decoder_shapes(checkpoint))
 
-    tokenizer = (request.model_dir / "tokenizer/tokenizer.json").read_bytes()
     writer.set_header(family="aura_flow", task=request.task, backend=request.backend)
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json("runtime.json", {

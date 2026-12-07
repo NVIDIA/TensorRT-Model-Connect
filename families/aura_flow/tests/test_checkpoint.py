@@ -71,3 +71,49 @@ def test_preflight_rejects_missing_required_weight(tmp_path):
     save_file({"other": np.zeros((1,), dtype=np.float32)}, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match="missing tensor"):
         ComponentWeights(tmp_path, "model").validate({"tensor": (1,)})
+
+
+def test_builder_rejects_geometry_the_runtime_cannot_load(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import families.aura_flow.model as model
+
+    checkpoint = SimpleNamespace(
+        decoder=SimpleNamespace(spatial_scale=8),
+        denoiser=SimpleNamespace(patch_size=2, positions=16384),
+    )
+    monkeypatch.setattr(model, "load_checkpoint", lambda _: checkpoint)
+    request = SimpleNamespace(
+        task="text_to_image", backend="trt", precision="fp32", max_batch_size=1,
+        tensor_parallel_size=1, context_parallel_size=1, fp32_layers=(), video_num_frames=None,
+        mtp_seq_len=None, quantization=None, dynamic_kv_cache=False, model_dir=Path("."),
+        image_height=1552, image_width=768, max_sequence_length=256,
+    )
+    with pytest.raises(ValueError, match="1536"):
+        model.build(request, object())
+
+
+def test_tokenizer_preflight_checks_runtime_ids():
+    from families.aura_flow.tokenizer_asset import validate_tokenizer
+
+    vocab = {"<s>": 1, "</s>": 2}
+    vocab.update({f"<0x{byte:02X}>": byte + 3 for byte in range(256)})
+    tokenizer = {
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": False},
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [{"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "</s>", "type_id": 0}}],
+            "special_tokens": {"</s>": {"ids": [2]}},
+        },
+        "model": {
+            "type": "BPE", "byte_fallback": True, "dropout": None, "continuing_subword_prefix": None,
+            "end_of_word_suffix": None, "vocab": vocab, "merges": [],
+        },
+        "added_tokens": [],
+    }
+    validate_tokenizer(json.dumps(tokenizer).encode(), 259)
+    vocab["<0xFF>"] = 259
+    with pytest.raises(ValueError, match="vocabulary"):
+        validate_tokenizer(json.dumps(tokenizer).encode(), 259)

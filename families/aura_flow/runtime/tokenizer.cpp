@@ -200,6 +200,8 @@ void Tokenizer::encode_segment(std::string_view text, bool at_start,
 }
 
 TokenizedPrompt Tokenizer::encode(std::string_view text, std::size_t length) const {
+    if (text.size() > 65536)
+        throw std::invalid_argument("AuraFlow prompt exceeds 65536 UTF-8 bytes");
     if (length == 0)
         throw std::invalid_argument("AuraFlow text length must be positive");
     TokenizedPrompt prompt;

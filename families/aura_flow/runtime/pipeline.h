@@ -42,7 +42,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
                               internal::ConfigView config) override;
 
   private:
-    std::vector<float> encode(std::string_view text);
+    std::vector<float> encode(TokenizedPrompt& prompt);
     std::vector<float> denoise(std::vector<float>& latent, std::vector<float>& embedding,
                                float timestep);
     internal::ImageResult decode(std::vector<float>& latent);

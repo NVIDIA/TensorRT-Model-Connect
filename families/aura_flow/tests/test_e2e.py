@@ -110,6 +110,7 @@ def test_checkpoint_e2e(case_name, tmp_path):
     build(BuildRequest(
         model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
         precision=manifest["precision"], image_height=height, image_width=width,
+        tensor_parallel_size=manifest["tensor_parallel_size"],
     ))
 
     shape = (1, 4, height // 8, width // 8)

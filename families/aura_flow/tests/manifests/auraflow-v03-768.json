@@ -6,6 +6,7 @@
   "family": "aura_flow",
   "task": "text_to_image",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "image_height": 768,
   "image_width": 768,
   "testcases": [

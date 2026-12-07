@@ -32,6 +32,24 @@ int main(int argc, char** argv) {
         if (!rejected)
             throw std::runtime_error("an invalid latent count was not rejected");
 
+        const std::string too_long(65537, 'a');
+        for (const bool negative : {false, true}) {
+            rejected = false;
+            try {
+                if (negative) {
+                    const trtmc::Config oversized_negative{{"guidance_scale", 3.5},
+                                                           {"negative_prompt", too_long}};
+                    (void)task.run({argv[3], {}}, oversized_negative);
+                } else {
+                    (void)task.run({too_long, {}}, sampling);
+                }
+            } catch (const std::exception& error) {
+                rejected = std::string(error.what()).find("65536 UTF-8 bytes") != std::string::npos;
+            }
+            if (!rejected)
+                throw std::runtime_error("an oversized prompt was not rejected");
+        }
+
         const auto image = task.run({argv[3], {}}, sampling);
         const auto height = std::stoul(argv[4]);
         const auto width = std::stoul(argv[5]);
