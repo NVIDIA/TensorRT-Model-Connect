@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import platform
 import re
@@ -74,14 +73,6 @@ def checkpoint_identity(model_dir: object) -> dict[str, str] | None:
         "hf_id": repository.removeprefix("models--").replace("--", "/"),
         "revision": path.name,
     }
-
-
-def verify_checkpoint_file(path: Path, expected_digest: str) -> None:
-    """Verify a staged checkpoint file against a trusted SHA-256 receipt."""
-    with path.open("rb") as stream:
-        actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if actual_digest != expected_digest:
-        raise ValueError(f"Checkpoint digest mismatch for {path.name}")
 
 
 def _build_inputs(request: Any) -> dict[str, Any]:

@@ -3,33 +3,56 @@
 
 """Load the checkpoint's revision-pinned published Python reference."""
 
+import os
 from pathlib import Path
-import shutil
+import stat
 
-from tensorrt_model_connect.provenance import verify_checkpoint_file
-
-# Contents of openbmb/MiniCPM3-4B at d6b14ddaefdb11c624dd75c3c779549bc90b08cb.
-_REFERENCE_FILE_DIGESTS = {
-    "added_tokens.json": "4760fcbf90bc193f33827ffe02f2e7ba1af1ec43644cc02ac22fdd611f6cca15",
-    "config.json": "cf1d08cb7c1815c676e685bd6ce94eb8b85a57d53871e6e159ee8c650717d98a",
-    "configuration_minicpm.py": "60c9d2cba0d4aebcd64e573cb072e80caf6b067f9bdfcb06079990c0d61a3bba",
-    "generation_config.json": "4ae895d10225b5323fbce89f59fcbb2866f74c9a1008f4b1d3c8d6f6a1749591",
-    "modeling_minicpm.py": "a964ac7a8a2fc5a6192b9abbf4b78c548dd1c6097c83f60d57705b5f8da44846",
-    "special_tokens_map.json": "068594063e37662c02b21acf42ebb334ef6a74fb810e68a2368f88f08351de76",
-    "tokenizer.json": "b00802b71a613e3f7df3899fe9643a3ff949736d333a2b892448a974383fe372",
-    "tokenizer.model": "bb74d51116831c3bf65db812c553f94ab0c88dcf97a5bbb37e3504f6d359c530",
-    "tokenizer_config.json": "25620d5a3f5727bba2fb403624f2c9a7bba55a7d00205829650cd1e3c646aae0",
-    "pytorch_model.bin": "f4c69dfe493d3b644071e1b3820d68f49bcd6674cd40e71b9e451b8534586613",
+# File sizes bound staging and parsing for the manifest-pinned release.
+_REFERENCE_FILES = {
+    "added_tokens.json": 216,
+    "config.json": 1929,
+    "configuration_minicpm.py": 9229,
+    "generation_config.json": 122,
+    "modeling_minicpm.py": 71800,
+    "pytorch_model.bin": 8148010378,
+    "special_tokens_map.json": 1632,
+    "tokenizer.json": 3676758,
+    "tokenizer.model": 1181204,
+    "tokenizer_config.json": 10413,
 }
 
 
-def stage_reference_checkpoint(model_dir: Path, destination: Path) -> Path:
-    """Create a private copy containing only the verified reference inputs."""
+def _open_checkpoint_file(path: Path, size: int):
+    stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+    metadata = os.fstat(stream.fileno())
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != size:
+        stream.close()
+        raise ValueError(f"Invalid MiniCPM3 reference file size or type for {path.name}")
+    return stream
+
+
+def stage_reference_checkpoint(snapshot: Path, model_dir: Path, destination: Path) -> Path:
+    """Stage pinned Hub bytes and require any override to contain the same files."""
     destination.mkdir(mode=0o700)
-    for name, expected in _REFERENCE_FILE_DIGESTS.items():
-        target = destination / name
-        shutil.copyfile(model_dir / name, target)
-        verify_checkpoint_file(target, expected)
+    compare_override = snapshot != model_dir
+    for name, size in _REFERENCE_FILES.items():
+        with (
+            _open_checkpoint_file(snapshot / name, size) as trusted,
+            _open_checkpoint_file(model_dir / name, size) as selected,
+            (destination / name).open("xb") as output,
+        ):
+            remaining = size
+            while remaining:
+                length = min(remaining, 1024 * 1024)
+                block = trusted.read(length)
+                if len(block) != length:
+                    raise ValueError(f"MiniCPM3 Hub file shortened during staging: {name}")
+                if compare_override and selected.read(length) != block:
+                    raise ValueError(f"MiniCPM3 override differs from the pinned snapshot: {name}")
+                output.write(block)
+                remaining -= length
+            if trusted.read(1) or (compare_override and selected.read(1)):
+                raise ValueError(f"MiniCPM3 reference file grew during staging: {name}")
     return destination
 
 

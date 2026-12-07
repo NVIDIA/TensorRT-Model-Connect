@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -43,12 +44,12 @@ def pytest_generate_tests(metafunc):
 
 
 def _checkpoint():
-    path = os.environ.get("TRTMC_MINICPM3_MODEL_DIR")
-    if path:
-        return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-                                  local_files_only=True))
+
+    snapshot = Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+                                      local_files_only=True))
+    override = os.environ.get("TRTMC_MINICPM3_MODEL_DIR")
+    return snapshot, Path(override) if override else snapshot
 
 
 def _reference(model_dir, prompts, max_new_tokens):
@@ -89,7 +90,7 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 
 
-def _run_reference(model_dir, native_build, work, case_name):
+def _run_reference(snapshot, model_dir, native_build, work, case_name):
     from tools.ci.environment import prepared_python
     from tools.e2e_evidence import record_evidence
 
@@ -103,9 +104,14 @@ def _run_reference(model_dir, native_build, work, case_name):
         str(path) for path in (repository / "core/builder", repository)
     )
     command = [str(python), "-m", "families.minicpm3.tests.test_e2e",
-               str(model_dir.resolve()), str(native_build.resolve()), str(work), case_name]
+               str(snapshot.resolve()), str(model_dir.resolve()), str(native_build.resolve()),
+               str(work), case_name]
     record_evidence("commands", {"argv": command})
-    subprocess.run(command, check=True, env=environment, cwd=repository, timeout=1800)
+    try:
+        subprocess.run(command, check=True, env=environment, cwd=repository, timeout=1800)
+    except BaseException:
+        shutil.rmtree(work / "checkpoint", ignore_errors=True)
+        raise
     record_evidence("reference_environment", json.loads((work / "environment.json").read_text()))
     return json.loads((work / "reference.json").read_text())
 
@@ -115,8 +121,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    model_dir = _checkpoint()
-    assert resolve_family(load_model_metadata(model_dir))[0] == "minicpm3"
+    snapshot, model_dir = _checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     helper_build = ["cmake", "--build", str(native_build), "--target", "minicpm3_tokenizer", "minicpm3_e2e"]
@@ -130,7 +135,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override",
+                  "reference_hf_revision": MANIFEST["hf_revision"]}
     if not os.environ.get("TRTMC_MINICPM3_MODEL_DIR"):
         checkpoint.update(
             source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
@@ -138,7 +144,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("checkpoint", checkpoint)
     reference_work = tmp_path / "reference"
     with evidence_stage("reference"):
-        expected = _run_reference(model_dir, native_build, reference_work, case_name)
+        expected = _run_reference(snapshot, model_dir, native_build, reference_work, case_name)
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     assert expected[case["eos_stop_prompt_index"]]["token_ids"][-1] == case["expected_eos_token_id"]
     record_evidence("reference", expected)
@@ -174,14 +180,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 if __name__ == "__main__":
     import transformers
 
-    model_dir, native_build, work = map(Path, sys.argv[1:4])
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[4])
+    snapshot, model_dir, native_build, work = map(Path, sys.argv[1:5])
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[5])
     from families.minicpm3.tests.decoder_check import check_cached_decoder
     from families.minicpm3.tests.reference import stage_reference_checkpoint
 
     assert transformers.__version__ == "4.41.2"
 
-    model_dir = stage_reference_checkpoint(model_dir, work / "checkpoint")
+    model_dir = stage_reference_checkpoint(snapshot, model_dir, work / "checkpoint")
+    if resolve_family(load_model_metadata(model_dir))[0] != "minicpm3":
+        raise ValueError("Pinned checkpoint is not MiniCPM3")
     check_cached_decoder(model_dir)
     _check_native_tokenizer(model_dir, native_build, work)
     prompts = [*case["prompts"], case["prompts"][0]]
