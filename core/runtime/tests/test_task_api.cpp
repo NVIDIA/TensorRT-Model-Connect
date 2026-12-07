@@ -77,6 +77,40 @@ class LegacyText final : public trtmc::ITextGeneration {
     }
 };
 
+class RequestDefaultsText final : public trtmc::ITextGeneration,
+                                  public trtmc::ITextGenerationRequestDefaults {
+  public:
+    std::int32_t default_max_new_tokens() const override { return 16; }
+
+    trtmc::TextResult generate(const std::string& prompt,
+                               const trtmc::TextGenerationConfig& config) override {
+        return {prompt, {config.max_new_tokens, config.eos_token_id}};
+    }
+
+    trtmc::TextResult generate_with_default_limit(const std::string& prompt,
+                                                  trtmc::TextGenerationConfig config) override {
+        config.max_new_tokens = 4;
+        return generate(prompt, config);
+    }
+};
+
+void test_request_defaults_dispatch() {
+    RequestDefaultsText task;
+    auto& text = static_cast<trtmc::ITextGeneration&>(task);
+    const auto automatic = text.generate_with_default_limit("hello");
+    if (automatic.text != "hello" || automatic.token_ids != std::vector<std::int32_t>{4, -1})
+        throw std::runtime_error("default generation did not use the request defaults capability");
+
+    trtmc::TextGenerationConfig config;
+    config.max_new_tokens = 8;
+    config.eos_token_id = 7;
+    const auto configured = text.generate_with_default_limit("hello", config);
+    if (configured.text != "hello" || configured.token_ids != std::vector<std::int32_t>{4, 7})
+        throw std::runtime_error("request defaults dispatch lost generation configuration");
+    if (text.generate("hello", config).token_ids != std::vector<std::int32_t>{8, 7})
+        throw std::runtime_error("explicit generation did not preserve its token limit");
+}
+
 void test_robot_observation() {
     const float pixels[] = {0.0F, 0.5F, 1.0F};
     const float state[] = {0.25F};
@@ -156,6 +190,7 @@ int main() {
     test_object_detection_task();
 
     test_text_and_embedding();
+    test_request_defaults_dispatch();
 
     std::cerr << "ALL PASSED\n";
     return 0;

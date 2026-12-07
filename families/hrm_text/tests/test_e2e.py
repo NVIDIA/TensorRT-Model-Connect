@@ -116,7 +116,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     consumer = native_build / "hrm_text_e2e"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    # Leave fewer slots than the native default to exercise CLI clamping.
+    prefix_tokens = MANIFEST["max_sequence_length"] - case["max_new_tokens"]
+    capacity_prompt = " grass" * prefix_tokens
+    prompts = [*case["prompts"], case["prompts"][0], capacity_prompt]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_HRM_TEXT_MODEL_DIR"):
@@ -126,6 +129,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     assert expected[0]["token_ids"][-1] == 11, "the short answer must exercise EOS stopping"
+    assert len(expected[-1]["source_ids"]) == prefix_tokens
     record_evidence("reference", expected)
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -146,10 +150,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         for native, reference in zip(actual, expected):
             assert reference["token_ids"] and reference["text"].strip()
             assert native == reference
-        assert actual[0] == actual[-1]
-    # Also exercise application dispatch through the ordinary native CLI.
-    command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
-               "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]
-    result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
-    record_evidence("commands", {"argv": command})
-    assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == expected[0]["token_ids"]
+        assert actual[0] == actual[-2]
+    with evidence_stage("cli"):
+        for index, flags in ((0, ["--max-new-tokens", str(case["max_new_tokens"])]), (-1, [])):
+            command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
+                       "--prompt", prompts[index], *flags]
+            record_evidence("commands", {"argv": command})
+            result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
+            tokens = json.loads(result.stdout.strip().splitlines()[-1])["token_ids"]
+            assert tokens == expected[index]["token_ids"]
