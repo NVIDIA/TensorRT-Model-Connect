@@ -25,6 +25,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import linear
 
 _LAYER_NORM_EPS = 1e-5
 _GRID_OFFSET = 0.5
@@ -48,11 +49,10 @@ def build_anchors(shapes):
     return np.where(valid, logits, np.inf).astype(np.float32)
 
 
-def _mlp(network, x, weights, prefix, layers, dtype, activation="relu"):
+def _mlp(network, x, weights, prefix, layers, dtype, activation="relu", quant_ctx=None):
     """The repeated Linear/ReLU head shape, with no activation on the last layer."""
     for index in range(layers):
-        x = g.add_linear(network, x, weights[f"{prefix}.layers.{index}.weight"],
-                         weights[f"{prefix}.layers.{index}.bias"], dtype=dtype)
+        x = linear(network, x, weights, f"{prefix}.layers.{index}", dtype, quant_ctx)
         if index < layers - 1:
             x = g.add_relu(network, x) if activation == "relu" else g.add_silu(network, x)
     return x
@@ -92,7 +92,7 @@ def _self_attention(network, x, weights, prefix, tokens, heads, head_dim, dtype)
 
 
 def _deformable_attention(network, query, position, memory, shapes, references, weights,
-                          prefix, cfg, dtype, debug=None):
+                          prefix, cfg, dtype, debug=None, quant_ctx=None):
     """Multi-scale deformable attention, built from grid sample.
 
     TensorRT's IGridSampleLayer reproduces torch's grid_sample exactly, so this
@@ -110,17 +110,14 @@ def _deformable_attention(network, query, position, memory, shapes, references, 
     head_dim = hidden // heads
     scale = cfg["offset_scale"]
 
-    value = g.add_linear(network, memory, weights[f"{prefix}.value_proj.weight"],
-                         weights[f"{prefix}.value_proj.bias"], dtype=dtype)
+    value = linear(network, memory, weights, f"{prefix}.value_proj", dtype, quant_ctx)
     # The offsets and attention weights are predicted from the query *with* its
     # position embedding added; the value is projected from the unposed memory.
     # Feeding the bare query instead still runs and still produces boxes, but
     # the offsets are wrong by 8.9 in absolute terms.
     posed = query if position is None else g.add_sum(network, query, position)
-    offsets = g.add_linear(network, posed, weights[f"{prefix}.sampling_offsets.weight"],
-                           weights[f"{prefix}.sampling_offsets.bias"], dtype=dtype)
-    raw_weights = g.add_linear(network, posed, weights[f"{prefix}.attention_weights.weight"],
-                               weights[f"{prefix}.attention_weights.bias"], dtype=dtype)
+    offsets = linear(network, posed, weights, f"{prefix}.sampling_offsets", dtype, quant_ctx)
+    raw_weights = linear(network, posed, weights, f"{prefix}.attention_weights", dtype, quant_ctx)
 
     shaped = network.add_shuffle(raw_weights)
     shaped.reshape_dims = (1, queries, heads, levels * points)
@@ -200,8 +197,8 @@ def _deformable_attention(network, query, position, memory, shapes, references, 
     merged.reshape_dims = (1, queries, heads * head_dim)
     if debug is not None:
         debug["merged"] = merged.get_output(0)
-    return g.add_linear(network, merged.get_output(0), weights[f"{prefix}.output_proj.weight"],
-                        weights[f"{prefix}.output_proj.bias"], dtype=dtype)
+    return linear(network, merged.get_output(0), weights, f"{prefix}.output_proj", dtype,
+                  quant_ctx)
 
 
 def _count_mlp_layers(weights, prefix):
@@ -212,7 +209,7 @@ def _count_mlp_layers(weights, prefix):
 
 
 def _decoder_layer(network, hidden, position, memory, shapes, references, weights,
-                   prefix, cfg, dtype):
+                   prefix, cfg, dtype, quant_ctx=None):
     """Self attention, deformable cross attention, feed forward. All post-norm."""
     queries = cfg["num_queries"]
     heads = cfg["decoder_attention_heads"]
@@ -221,24 +218,23 @@ def _decoder_layer(network, hidden, position, memory, shapes, references, weight
     # Self attention queries and keys carry the position embedding; values do not.
     posed = g.add_sum(network, hidden, position)
     attended = _self_attention_posed(network, posed, hidden, weights,
-                                     f"{prefix}.self_attn", queries, heads, head_dim, dtype)
+                                     f"{prefix}.self_attn", queries, heads, head_dim, dtype,
+                                     quant_ctx)
     hidden = g.add_layer_norm(network, g.add_sum(network, hidden, attended),
                               weights[f"{prefix}.self_attn_layer_norm.weight"],
                               weights[f"{prefix}.self_attn_layer_norm.bias"],
                               _LAYER_NORM_EPS, dtype=dtype)
 
     cross = _deformable_attention(network, hidden, position, memory, shapes, references,
-                                  weights, f"{prefix}.encoder_attn", cfg, dtype)
+                                  weights, f"{prefix}.encoder_attn", cfg, dtype,
+                                  quant_ctx=quant_ctx)
     hidden = g.add_layer_norm(network, g.add_sum(network, hidden, cross),
                               weights[f"{prefix}.encoder_attn_layer_norm.weight"],
                               weights[f"{prefix}.encoder_attn_layer_norm.bias"],
                               _LAYER_NORM_EPS, dtype=dtype)
 
-    inner = g.add_relu(network, g.add_linear(
-        network, hidden, weights[f"{prefix}.fc1.weight"],
-        weights[f"{prefix}.fc1.bias"], dtype=dtype))
-    out = g.add_linear(network, inner, weights[f"{prefix}.fc2.weight"],
-                       weights[f"{prefix}.fc2.bias"], dtype=dtype)
+    inner = g.add_relu(network, linear(network, hidden, weights, f"{prefix}.fc1", dtype, quant_ctx))
+    out = linear(network, inner, weights, f"{prefix}.fc2", dtype, quant_ctx)
     return g.add_layer_norm(network, g.add_sum(network, hidden, out),
                             weights[f"{prefix}.final_layer_norm.weight"],
                             weights[f"{prefix}.final_layer_norm.bias"],
@@ -246,13 +242,10 @@ def _decoder_layer(network, hidden, position, memory, shapes, references, weight
 
 
 def _self_attention_posed(network, posed, values, weights, prefix, tokens, heads,
-                          head_dim, dtype):
-    query = g.add_linear(network, posed, weights[f"{prefix}.q_proj.weight"],
-                         weights[f"{prefix}.q_proj.bias"], dtype=dtype)
-    key = g.add_linear(network, posed, weights[f"{prefix}.k_proj.weight"],
-                       weights[f"{prefix}.k_proj.bias"], dtype=dtype)
-    value = g.add_linear(network, values, weights[f"{prefix}.v_proj.weight"],
-                         weights[f"{prefix}.v_proj.bias"], dtype=dtype)
+                          head_dim, dtype, quant_ctx=None):
+    query = linear(network, posed, weights, f"{prefix}.q_proj", dtype, quant_ctx)
+    key = linear(network, posed, weights, f"{prefix}.k_proj", dtype, quant_ctx)
+    value = linear(network, values, weights, f"{prefix}.v_proj", dtype, quant_ctx)
 
     def split(tensor):
         layer = network.add_shuffle(tensor)
@@ -275,8 +268,7 @@ def _self_attention_posed(network, posed, values, weights, prefix, tokens, heads
     merge = network.add_shuffle(context)
     merge.first_transpose = (0, 2, 1, 3)
     merge.reshape_dims = (1, tokens, heads * head_dim)
-    return g.add_linear(network, merge.get_output(0), weights[f"{prefix}.out_proj.weight"],
-                        weights[f"{prefix}.out_proj.bias"], dtype=dtype)
+    return linear(network, merge.get_output(0), weights, f"{prefix}.out_proj", dtype, quant_ctx)
 
 
 def _inverse_sigmoid(network, x, dtype):
@@ -286,7 +278,7 @@ def _inverse_sigmoid(network, x, dtype):
     return network.add_unary(ratio, trt.UnaryOperation.LOG).get_output(0)
 
 
-def build_decoder(network, memory, shapes, weights, cfg, dtype=np.float32):
+def build_decoder(network, memory, shapes, weights, cfg, dtype=np.float32, quant_ctx=None):
     """Query selection then the decoder stack. Returns (logits, boxes)."""
     queries = cfg["num_queries"]
     total = sum(h * w for h, w in shapes)
@@ -299,17 +291,16 @@ def build_decoder(network, memory, shapes, weights, cfg, dtype=np.float32):
         memory, g.add_constant(network, (1, total, 1), valid, dtype=dtype),
         trt.ElementWiseOperation.PROD).get_output(0)
 
-    projected = g.add_linear(network, masked, weights["model.enc_output.0.weight"],
-                             weights["model.enc_output.0.bias"], dtype=dtype)
+    projected = linear(network, masked, weights, "model.enc_output.0", dtype, quant_ctx)
     output_memory = g.add_layer_norm(network, projected,
                                      weights["model.enc_output.1.weight"],
                                      weights["model.enc_output.1.bias"],
                                      _LAYER_NORM_EPS, dtype=dtype)
 
-    scores = g.add_linear(network, output_memory, weights["model.enc_score_head.weight"],
-                          weights["model.enc_score_head.bias"], dtype=dtype)
+    scores = linear(network, output_memory, weights, "model.enc_score_head", dtype, quant_ctx)
     bbox_layers = _count_mlp_layers(weights, "model.enc_bbox_head")
-    coords = _mlp(network, output_memory, weights, "model.enc_bbox_head", bbox_layers, dtype)
+    coords = _mlp(network, output_memory, weights, "model.enc_bbox_head", bbox_layers, dtype,
+                  quant_ctx=quant_ctx)
     # Masked anchors are infinite in the reference. Half precision tops out at
     # 65504, so a literal 1e10 would reach infinity only by overflowing on the
     # cast; a representable sentinel saturates the later sigmoid just the same.
@@ -337,19 +328,18 @@ def build_decoder(network, memory, shapes, weights, cfg, dtype=np.float32):
     logits = None
     for index in range(cfg["decoder_layers"]):
         position = _mlp(network, references, weights, "model.decoder.query_pos_head",
-                        pos_layers, dtype)
+                        pos_layers, dtype, quant_ctx=quant_ctx)
         level_refs = network.add_shuffle(references)
         level_refs.reshape_dims = (1, queries, 4)
         hidden = _decoder_layer(network, hidden, position, memory, shapes,
                                 level_refs.get_output(0), weights,
-                                f"model.decoder.layers.{index}", cfg, dtype)
+                                f"model.decoder.layers.{index}", cfg, dtype, quant_ctx)
         refine_layers = _count_mlp_layers(weights, f"model.decoder.bbox_embed.{index}")
         delta = _mlp(network, hidden, weights, f"model.decoder.bbox_embed.{index}",
-                     refine_layers, dtype)
+                     refine_layers, dtype, quant_ctx=quant_ctx)
         references = network.add_activation(
             g.add_sum(network, delta, _inverse_sigmoid(network, references, dtype)),
             trt.ActivationType.SIGMOID).get_output(0)
-        logits = g.add_linear(network, hidden,
-                              weights[f"model.decoder.class_embed.{index}.weight"],
-                              weights[f"model.decoder.class_embed.{index}.bias"], dtype=dtype)
+        logits = linear(network, hidden, weights, f"model.decoder.class_embed.{index}", dtype,
+                        quant_ctx)
     return logits, references
