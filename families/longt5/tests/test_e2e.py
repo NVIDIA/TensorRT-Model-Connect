@@ -4,8 +4,8 @@
 """Pinned LongT5 reference comparisons through the CLI and both SDKs.
 
 Oracles: a case without ``logit_margin`` (float32 bundle) must generate exactly the float32
-transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16
-bundles, whose rounding can flip a near tie) passes when every generated token is
+transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 and
+quantized bundles, whose rounding can flip a near tie) passes when every generated token is
 within that margin of the float32 model's largest logit given the same source and the
 bundle's own earlier tokens, and both SDKs return the CLI's tokens and text.
 """
@@ -216,7 +216,7 @@ def _check_outputs(output_dir, label, native_ids, native_text, reference_path, r
 
 def _check_near_greedy(output_dir, label, native_ids, native_text, cli_ids, cli_text, gaps,
                        margin, *, count, eos, decoded):
-    """A bf16 bundle: near-greedy against the reference, CLI == SDK."""
+    """A bf16 or quantized bundle: near-greedy against the reference, CLI == SDK."""
     actual_path = output_dir / f"{label}.json"
     actual_path.write_text(
         json.dumps({"token_ids": native_ids, "text": native_text}, ensure_ascii=False),

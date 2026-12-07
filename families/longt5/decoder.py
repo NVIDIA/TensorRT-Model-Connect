@@ -61,9 +61,12 @@ def _cross_attention(g, cfg, hidden, layer, slots, visible):
     return g.sum(hidden, g.linear(rows, f"{name}.o"))
 
 
-def build_decoder(config, weights, slots, capacity, verbose, precision="fp32"):
+def build_decoder(config, weights, slots, capacity, verbose, precision="fp32", fp8_scales=None):
     _logger, builder, network, options = network_builder(verbose)
-    g = Graph(network, weights, config.epsilon, precision)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, weights, config.epsilon, precision, fp8_scales)
     token_id = network.add_input("token_id", trt.int32, (1,))
     position = network.add_input("position", trt.int32, (1,))
     source_length = network.add_input("source_length", trt.int32, (1,))

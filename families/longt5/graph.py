@@ -23,10 +23,14 @@ class Graph:
     """Graph helpers. Floating-point constants default to the work type of ``precision``;
     the RMS-norm statistics and the engine inputs and outputs stay float32."""
 
-    def __init__(self, network, weights, epsilon, precision="fp32"):
+    def __init__(self, network, weights, epsilon, precision="fp32", fp8_scales=None):
         self.network = network
         self.weights = weights
         self.constants = []
+        # Module name (``encoder.block.N.layer.M.<attention>.q``, ...) -> static FP8 input
+        # scale of the projections that run as FP8 W8A8 (see ``quantization.py``).
+        self.fp8_scales = fp8_scales or {}
+        self.quantized_inputs = {}
         self.dtype, self.work = WORK_TYPES[precision]
         if self.dtype is None:
             import ml_dtypes
@@ -79,8 +83,39 @@ class Graph:
         ).get_output(0)
 
     def linear(self, value, prefix):
-        weight = self.constant(self.weights[f"{prefix}.weight"])
-        return self.matmul(value, weight, transpose_rhs=True)
+        scale = self.fp8_scales.get(prefix)
+        if scale is None:
+            weight = self.constant(self.weights[f"{prefix}.weight"])
+            return self.matmul(value, weight, transpose_rhs=True)
+        return self.matmul(
+            self.fp8_input(value, scale), self.fp8_weight(prefix), transpose_rhs=True
+        )
+
+    def fp8_input(self, value, scale):
+        """Quantize -> Dequantize of a GEMM input; projections of one input share it."""
+        key = (value.name, scale)
+        if key not in self.quantized_inputs:
+            factor = self.constant(np.array([scale]), np.float32)
+            quantized = self.network.add_quantize(value, factor, trt.DataType.FP8).get_output(0)
+            self.quantized_inputs[key] = self.network.add_dequantize(
+                quantized, factor, self.work
+            ).get_output(0)
+        return self.quantized_inputs[key]
+
+    def fp8_weight(self, prefix):
+        """FP8 weight with one scale per output row, dequantized to the work type."""
+        from .quantization import quantize_fp8_weight
+
+        packed, row_scale = quantize_fp8_weight(self.weights[f"{prefix}.weight"])
+        self.constants.append(packed)
+        stored = self.network.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        dequantize = self.network.add_dequantize(
+            stored, self.constant(row_scale, np.float32), self.work
+        )
+        dequantize.axis = 0
+        return dequantize.get_output(0)
 
     def concat(self, values, axis):
         layer = self.network.add_concatenation(values)
