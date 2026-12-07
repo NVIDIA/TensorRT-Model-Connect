@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import copy
+
+import pytest
+
+from families.cohere_compass.config import parse_config
+
+
+@pytest.fixture
+def config():
+    return {
+        "model_type": "cohere_compass",
+        "architectures": ["CohereCompassForConditionalGeneration"],
+        "tie_word_embeddings": True,
+        "text_config": {
+            "model_type": "cohere_compass_text",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 4,
+            "vocab_size": 256,
+            "head_dim": 16,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_parameters": {
+                "sliding_attention": {
+                    "rope_type": "default",
+                    "rope_theta": 50000,
+                    "mrope_interleaved": True,
+                    "mrope_section": [4, 2, 2],
+                },
+                "full_attention": None,
+            },
+            "sliding_window": 4096,
+            "max_position_embeddings": 500000,
+            "hidden_act": "silu",
+            "layer_norm_eps": 1e-5,
+            "logit_scale": 0.25,
+            "attention_bias": False,
+            "tie_word_embeddings": True,
+            "bos_token_id": 2,
+            "eos_token_id": 3,
+        },
+        "vision_config": {
+            "model_type": "cohere_compass_vision",
+            "hidden_size": 32,
+            "num_heads": 4,
+            "intermediate_size": 48,
+            "out_hidden_size": 64,
+            "num_position_embeddings": 16,
+            "depth": 4,
+            "deepstack_visual_indexes": [0, 1, 2],
+            "hidden_act": "gelu_pytorch_tanh",
+            "in_channels": 3,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+        },
+        "fusion_config": {"patch_embeddings": True},
+        "vision_start_token_id": 4,
+        "vision_end_token_id": 5,
+        "image_token_id": 6,
+        "video_token_id": 7,
+    }
+
+
+def test_supports_interleaving_and_deepstack(config):
+    parsed = parse_config(config)
+    assert parsed.text.rope_axes == (0, 1, 2, 0, 1, 2, 0, 0)
+    assert parsed.text.sliding_layers == (True, True, True, False)
+    assert parsed.vision.position_side == 4
+    assert parsed.vision.deepstack_layers == (0, 1, 2)
+    assert parsed.image_token_id == 6
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "error"),
+    [
+        ("text_config", "num_key_value_heads", 3, "num_key_value_heads"),
+        ("text_config", "vocab_size", True, "vocab_size"),
+        ("text_config", "layer_norm_eps", float("inf"), "layer_norm_eps"),
+        ("text_config", "layer_types", ["sliding_attention"], "layer_types"),
+        ("text_config", "layer_types", ["full_attention"] * 4, "layer_types"),
+        ("vision_config", "num_position_embeddings", 15, "num_position_embeddings"),
+        ("vision_config", "deepstack_visual_indexes", [0, 0], "deepstack_visual_indexes"),
+        ("vision_config", "out_hidden_size", 32, "out_hidden_size"),
+    ],
+)
+def test_rejects_incompatible_config(config, section, field, value, error):
+    config[section][field] = value
+    with pytest.raises(ValueError, match=error):
+        parse_config(config)
+
+
+def test_rejects_rope_in_full_attention(config):
+    rope = config["text_config"]["rope_parameters"]
+    rope["full_attention"] = copy.deepcopy(rope["sliding_attention"])
+    with pytest.raises(ValueError, match="full_attention"):
+        parse_config(config)
+
+
+def test_rejects_out_of_range_rotary_base(config):
+    config["text_config"]["rope_parameters"]["sliding_attention"]["rope_theta"] = 0.5
+    with pytest.raises(ValueError, match="rope_theta"):
+        parse_config(config)
+
+
+def test_nested_boolean_does_not_accept_integer(config):
+    config["fusion_config"]["patch_embeddings"] = 1
+    with pytest.raises(ValueError, match="fusion_config"):
+        parse_config(config)
