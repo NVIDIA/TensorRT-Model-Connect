@@ -1,7 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the public native Task and the independent Transformers reference."""
+"""Run the public native Task and the independent Transformers reference.
+
+An unquantized bundle must reproduce the Transformers FP32 greedy tokens exactly. An FP8 bundle
+(``quantization`` in its manifest) must give the expected answer, and the Transformers FP32
+model, forced through the native tokens of the answer and of a one-sentence description, must
+rank every native token within ``max_logit_gap`` of its top logit and agree with at least
+``min_top1_agreement`` of them: FP8 may leave the FP32 text after a near tie, but not for a
+clearly worse token.
+"""
 
 from __future__ import annotations
 
@@ -22,9 +30,13 @@ from tools.variant_coverage import covers_variant
 ROOT = Path(__file__).resolve().parent
 FAMILY = "llava_onevision"
 MAX_NEW_TOKENS = 8
-MANIFESTS = {
+ALL_MANIFESTS = {
     path.stem: json.loads(path.read_text(encoding="utf-8"))
     for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+MANIFESTS = {name: manifest for name, manifest in ALL_MANIFESTS.items() if not manifest.get("quantization")}
+FP8_MANIFESTS = {
+    name: manifest for name, manifest in ALL_MANIFESTS.items() if manifest.get("quantization") == "fp8"
 }
 
 
@@ -55,10 +67,10 @@ def _check_selection(request, name):
         }
         if cases - all_cases:
             pytest.fail(f"Requested testcases were not collected: {sorted(cases - all_cases)}")
-    if families and not families.intersection({FAMILY, *MANIFESTS}):
+    if families and not families.intersection({FAMILY, *ALL_MANIFESTS}):
         pytest.skip("Another model family was selected")
     eligible = (
-        set(MANIFESTS) if not families or FAMILY in families else families.intersection(MANIFESTS)
+        set(ALL_MANIFESTS) if not families or FAMILY in families else families.intersection(ALL_MANIFESTS)
     )
     if cases:
         eligible &= cases
@@ -100,7 +112,8 @@ def _inputs(case, directory, *, video):
     return frames
 
 
-def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
+def _run_native(runtime, bundle, directory, input_images, prompt, *, video, max_new_tokens=MAX_NEW_TOKENS,
+                check_rejection=True):
     from PIL import Image
 
     files = []
@@ -115,18 +128,21 @@ def _run_native(runtime, bundle, directory, input_images, prompt, *, video):
     assert runner.is_file(), f"Build owning test driver: {runner}"
     source = directory / "request.json"
     destination = directory / "result.json"
-    payload = {"files": files, "prompt": prompt, "video": video, "max_new_tokens": MAX_NEW_TOKENS}
+    payload = {"files": files, "prompt": prompt, "video": video, "max_new_tokens": max_new_tokens}
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     command = [runner, bundle, runtime, source, destination]
 
-    # A reserved text marker would fail during prompt preparation. The sampling
-    # error must win with valid media, before prompt handling or any forward call.
-    source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
-    rejected = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False)
-    assert rejected.returncode == 1, rejected.stderr
-    assert "0 < top_p <= 1" in rejected.stderr, rejected.stderr
-    assert not destination.exists()
+    if check_rejection:
+        # A reserved text marker would fail during prompt preparation. The sampling
+        # error must win with valid media, before prompt handling or any forward call.
+        source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
+        rejected = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False)
+        assert rejected.returncode == 1, rejected.stderr
+        assert "0 < top_p <= 1" in rejected.stderr, rejected.stderr
+        assert not destination.exists()
+    elif destination.exists():
+        destination.unlink()
 
     source.write_text(json.dumps(payload), encoding="utf-8")
     result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False)
@@ -147,7 +163,13 @@ def _fp32_reference(torch):
         torch.set_float32_matmul_precision(matmul_precision)
 
 
-def _reference(checkpoint, input_images, prompt, *, video, device="cuda"):
+def _reference(checkpoint, input_images, prompt, *, video, device="cuda", forced=None):
+    """Transformers FP32 greedy ids and text of ``prompt``.
+
+    ``forced`` maps a name to ``(prompt, native ids)``: the result then also has, for each, the
+    logit gap of every native token (top logit minus its logit, the model forced through the
+    preceding native tokens) and whether it is the top token.
+    """
     import numpy as np
     import torch
     from PIL import Image
@@ -179,17 +201,37 @@ def _reference(checkpoint, input_images, prompt, *, video, device="cuda"):
     label = "video" if video else "image"
     content = [{"type": label}] * (1 if video else len(images))
     content.append({"type": "text", "text": prompt})
-    text = processor.apply_chat_template([{"role": "user", "content": content}],
-                                         tokenize=False, add_generation_prompt=True)
     media = {"videos": [np.stack([np.asarray(image) for image in images])]} if video else {"images": images}
-    inputs = processor(text=text, **media, return_tensors="pt").to(device)
+
+    def prepare(question):
+        text = processor.apply_chat_template(
+            [{"role": "user", "content": [*content[:-1], {"type": "text", "text": question}]}],
+            tokenize=False, add_generation_prompt=True)
+        return processor(text=text, **media, return_tensors="pt").to(device)
+
+    inputs = prepare(prompt)
     with torch.inference_mode(), _fp32_reference(torch):
         model = LlavaOnevisionForConditionalGeneration.from_pretrained(
             checkpoint, local_files_only=True, dtype=torch.float32, attn_implementation="eager",
         ).eval().to(device)
         output = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
         ids = output[0, inputs.input_ids.shape[1]:].tolist()
-    return {"reference_ids": ids, "reference_text": tokenizer.decode(ids, skip_special_tokens=True)}
+        result = {"reference_ids": ids, "reference_text": tokenizer.decode(ids, skip_special_tokens=True)}
+        for name, (question, tokens) in (forced or {}).items():
+            forced_inputs = prepare(question)
+            length = forced_inputs.input_ids.shape[1]
+            sequence = torch.cat(
+                [forced_inputs.input_ids, torch.tensor([tokens], device=device)], dim=1)
+            extra = {key: value for key, value in forced_inputs.items()
+                     if key not in ("input_ids", "attention_mask")}
+            logits = model(input_ids=sequence, attention_mask=torch.ones_like(sequence),
+                           **extra).logits[0, length - 1:length - 1 + len(tokens)].float()
+            chosen = logits.gather(1, torch.tensor(tokens, device=device)[:, None])[:, 0]
+            result[name] = {
+                "gaps": (logits.max(-1).values - chosen).tolist(),
+                "top1": (logits.argmax(-1) == torch.tensor(tokens, device=device)).tolist(),
+            }
+    return result
 
 
 def _record_comparison(directory, actual, reference, expected_answer):
@@ -265,3 +307,65 @@ def test_e2e(case_name, request, tmp_path):
         reference = _reference(checkpoint, paths, prompt, video=video)
         record_evidence("reference", reference)
     _record_comparison(tmp_path, actual, reference, case["expected_answer"])
+
+
+def _answer_matches(text, expected_answer):
+    return text.strip().removesuffix(".").casefold() == expected_answer
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", sorted(FP8_MANIFESTS))
+def test_fp8_e2e(case_name, request, tmp_path):
+    _check_selection(request, case_name)
+    manifest = FP8_MANIFESTS[case_name]
+    case, = manifest["testcases"]
+    assert case["reference_backend"] == "hf_transformers" and case["reference_precision"] == "fp32"
+    assert case["oracle"] == "near_tie"
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    checkpoint = _checkpoint(manifest)
+    video = manifest["task"] == "video_text_to_text"
+    paths = _inputs(case, tmp_path, video=video)
+    prompt, description = case["prompt"], case["description_prompt"]
+    record_evidence("inputs", {"prompt": prompt, "description_prompt": description, "media": paths})
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        build(BuildRequest(
+            model_dir=checkpoint, output_path=bundle, family=FAMILY, task=manifest["task"],
+            precision=manifest["precision"], quantization=manifest["quantization"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+        ))
+    with evidence_stage("native"):
+        answer = _run_native(runtime, bundle, tmp_path, paths, prompt, video=video)
+        described = _run_native(runtime, bundle, tmp_path, paths, description, video=video,
+                                max_new_tokens=case["description_tokens"], check_rejection=False)
+        record_evidence("native", {"answer": answer, "description": described})
+    with evidence_stage("reference"):
+        reference = _reference(checkpoint, paths, prompt, video=video, forced={
+            "answer": (prompt, answer["token_ids"]), "description": (description, described["token_ids"]),
+        })
+        record_evidence("reference", reference)
+    gaps = reference["answer"]["gaps"] + reference["description"]["gaps"]
+    top1 = reference["answer"]["top1"] + reference["description"]["top1"]
+    agreement = sum(top1) / len(top1)
+    checks = [
+        {"name": "native_answer", "label": "Native answer matches the input", "scope": "contract",
+         "actual": answer["text"], "operator": "==", "expected": case["expected_answer"],
+         "passed": _answer_matches(answer["text"], case["expected_answer"])},
+        {"name": "max_logit_gap", "label": "Largest FP32 top logit minus native-token logit",
+         "scope": "independent_reference", "actual": max(gaps), "operator": "<=",
+         "expected": case["max_logit_gap"], "passed": max(gaps) <= case["max_logit_gap"]},
+        {"name": "top1_agreement", "label": "Native tokens that are the FP32 top token",
+         "scope": "independent_reference", "actual": agreement, "operator": ">=",
+         "expected": case["min_top1_agreement"], "passed": agreement >= case["min_top1_agreement"]},
+    ]
+    record_evidence("reference_comparison", {
+        "label": "FP8 answer and teacher-forced description against the FP32 model",
+        "scope": "independent_reference", "enforced": True, "checks": checks,
+    })
+    print(f"{FAMILY} {case_name}: answer {answer['text']!r}, max logit gap {max(gaps):.3f}, "
+          f"top-1 agreement {agreement:.3f} over {len(top1)} tokens, description {described['text']!r}")
+    assert answer["token_ids"] and described["token_ids"]
+    failed = [check for check in checks if not check["passed"]]
+    assert not failed, failed

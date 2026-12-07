@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/omdet_turbo/reference/adapter.py  # no generic open-vocabulary detection adapter
+
+benchmarks:
+  # OmDet-Turbo's runtime splits class labels on commas (families/omdet_turbo/runtime/postprocess.cpp):
+  # send all 80 COCO categories comma-separated with the family's NMS threshold and 0.1 score sweep.
+  coco_prompted:
+    request:
+      score_threshold: 0.1
+      nms_threshold: 0.5
+      prompt: >-
+        person, bicycle, car, motorcycle, airplane, bus, train, truck, boat, traffic light, fire hydrant,
+        stop sign, parking meter, bench, bird, cat, dog, horse, sheep, cow, elephant, bear, zebra, giraffe,
+        backpack, umbrella, handbag, tie, suitcase, frisbee, skis, snowboard, sports ball, kite, baseball
+        bat, baseball glove, skateboard, surfboard, tennis racket, bottle, wine glass, cup, fork, knife,
+        spoon, bowl, banana, apple, sandwich, orange, broccoli, carrot, hot dog, pizza, donut, cake, chair,
+        couch, potted plant, bed, dining table, toilet, tv, laptop, mouse, remote, keyboard, cell phone,
+        microwave, oven, toaster, sink, refrigerator, book, clock, vase, scissors, teddy bear, hair drier,
+        toothbrush

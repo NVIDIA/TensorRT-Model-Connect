@@ -78,6 +78,20 @@ typedef struct {
 typedef struct {
     trtmc_image_input_v1 left, right;
 } trtmc_stereo_images_request_v1;
+/* The two images may have different spatial dimensions. */
+typedef struct {
+    trtmc_image_input_v1 first, second;
+} trtmc_image_pair_request_v1;
+typedef struct {
+    trtmc_pixel_point_v1 first, second; /* Coordinates in each original image. */
+    uint64_t first_index, second_index; /* Zero-based indices within the two detections. */
+    float score;                        /* Confidence in [0, 1]. */
+} trtmc_keypoint_match_v1;
+typedef struct {
+    const trtmc_keypoint_match_v1* matches; /* Borrowed from the result handle. */
+    uint64_t count;                         /* Zero matches is a valid result. */
+    uint64_t first_keypoint_count, second_keypoint_count;
+} trtmc_keypoint_matches_view_v1;
 
 typedef struct {
     const int32_t* labels;
@@ -262,6 +276,7 @@ typedef struct {
 #define TRTMC_TASK_IMAGE_TEXT_TO_INSTANCE_MASKS "image_text_to_instance_masks"
 #define TRTMC_TASK_IMAGE_BOX_EXEMPLARS_TO_INSTANCE_MASKS "image_box_exemplars_to_instance_masks"
 #define TRTMC_TASK_STEREO_IMAGES_TO_DISPARITY "stereo_images_to_disparity"
+#define TRTMC_TASK_IMAGES_TO_KEYPOINT_MATCHES "images_to_keypoint_matches"
 #define TRTMC_TASK_IMAGE_TO_METRIC_GEOMETRY "image_to_metric_geometry"
 #define TRTMC_TASK_IMAGE_TO_BOXES "image_to_boxes"
 #define TRTMC_TASK_IMAGE_TEXT_TO_BOXES "image_text_to_boxes"
@@ -292,6 +307,8 @@ TRTMC_PERCEPTION_API(trtmc_image_box_exemplars_to_instance_masks_api_v1,
                      trtmc_image_exemplars_request_v1, trtmc_masks_view_v1)
 TRTMC_PERCEPTION_API(trtmc_stereo_images_to_disparity_api_v1, trtmc_stereo_images_request_v1,
                      trtmc_disparity_view_v1)
+TRTMC_PERCEPTION_API(trtmc_images_to_keypoint_matches_api_v1, trtmc_image_pair_request_v1,
+                     trtmc_keypoint_matches_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_metric_geometry_api_v1, trtmc_perception_image_request_v1,
                      trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_boxes_api_v1, trtmc_perception_image_request_v1,

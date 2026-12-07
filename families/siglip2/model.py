@@ -25,6 +25,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import config as config_module, text_builder, vision_builder
+from .quantization import calibrate_siglip2
 
 _SUPPORTED_TASKS = ("image_to_embedding", "text_to_embedding", "text_image_to_relevance")
 _SENTENCE_PIECE_SPACE = "▁"
@@ -270,15 +271,37 @@ def _tokenizer_contract(model_dir: Path, embedding_rows: int | None = None,
     return _token_id(tokenizer, _named_token(tokenizer_config, "pad_token"))
 
 
-def _builder(verbose):
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def _work_types(precision):
+    """numpy and TensorRT work types of an engine built at ``precision``."""
+    if precision == "fp16":
+        return np.float16, trt.float16
+    return np.float32, trt.float32
+
+
+def _to(network, tensor, dtype):
+    return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
+
+
+def _builder(verbose, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
-    # TF32 caps a matmul graph near 1e-4 relative error by default, which would hide
-    # real graph error behind a plausible number.
-    config.clear_flag(trt.BuilderFlag.TF32)
+    if precision == "fp32":
+        # TF32 caps a matmul graph near 1e-4 relative error by default, which would hide
+        # real graph error behind a plausible number.
+        config.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     return builder, network, config
 
 
@@ -289,8 +312,9 @@ def _serialize(builder, network, config, what):
     return bytes(plan)
 
 
-def build_vision_engine(weights, cfg, *, verbose=False) -> bytes:
-    builder, network, config = _builder(verbose)
+def build_vision_engine(weights, cfg, *, verbose=False, precision="fp32", quant_ctx=None) -> bytes:
+    builder, network, config = _builder(verbose, precision, quant_ctx)
+    work_np, work_trt = _work_types(precision)
     vision = cfg["vision"]
     budget = vision["max_num_patches"]
     patches = network.add_input("pixel_values", trt.float32, (-1, vision["patch_features"]))
@@ -301,18 +325,23 @@ def build_vision_engine(weights, cfg, *, verbose=False) -> bytes:
     profile.set_shape("position_weights", (1, vision["num_positions"]),
                       (budget, vision["num_positions"]), (budget, vision["num_positions"]))
     config.add_optimization_profile(profile)
-    embeds = vision_builder.build_vision_tower(network, patches, taps, weights, vision,
-                                               dtype=np.float32)
+    embeds = vision_builder.build_vision_tower(network, _to(network, patches, work_trt),
+                                               _to(network, taps, work_trt), weights, vision,
+                                               dtype=work_np, quant_ctx=quant_ctx)
+    embeds = _to(network, embeds, trt.float32)
     embeds.name = "image_embeds"
     network.mark_output(embeds)
     return _serialize(builder, network, config, "vision")
 
 
-def build_text_engine(weights, cfg, *, verbose=False) -> bytes:
-    builder, network, config = _builder(verbose)
+def build_text_engine(weights, cfg, *, verbose=False, precision="fp32", quant_ctx=None) -> bytes:
+    builder, network, config = _builder(verbose, precision, quant_ctx)
+    work_np, _ = _work_types(precision)
     text = cfg["text"]
     input_ids = network.add_input("input_ids", trt.int32, (text["max_text_len"],))
-    embeds = text_builder.build_text_tower(network, input_ids, weights, text, dtype=np.float32)
+    embeds = text_builder.build_text_tower(network, input_ids, weights, text, dtype=work_np,
+                                           quant_ctx=quant_ctx)
+    embeds = _to(network, embeds, trt.float32)
     embeds.name = "text_embeds"
     network.mark_output(embeds)
     return _serialize(builder, network, config, "text")
@@ -334,9 +363,9 @@ def build(request, writer) -> None:
         raise NotImplementedError("siglip2 does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("siglip2 does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
+    if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
-            f"siglip2 does not support quantization; got {request.quantization!r}")
+            f"siglip2 supports quantization fp8 or none; got {request.quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("siglip2 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -346,12 +375,9 @@ def build(request, writer) -> None:
         # patch budget; there is no fixed input size to build for.
         raise NotImplementedError("siglip2 sizes each image itself; image_height/width are not used")
 
-    # fp32, the checkpoint's own precision. A reduced-precision engine is not
-    # qualified for this family.
     precision = str(request.precision).lower()
-    if precision != "fp32":
-        raise NotImplementedError(
-            f"siglip2 builds fp32 only; {precision} is not qualified for this family")
+    if precision not in {"fp16", "fp32"}:
+        raise NotImplementedError(f"siglip2 builds fp16 or fp32; got {precision}")
 
     model_dir = Path(request.model_dir)
     weights = _open_checkpoint(model_dir)
@@ -375,10 +401,16 @@ def build(request, writer) -> None:
     logit_scale = float(math.exp(float(np.asarray(weights["logit_scale"]).reshape(()))))
     logit_bias = float(np.asarray(weights["logit_bias"]).reshape(()))
 
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
+    quant_ctx = None
+    if request.quantization == "fp8":
+        quant_ctx = calibrate_siglip2(weights, cfg, "fp8", precision=precision)
     writer.set_header(family="siglip2", task=request.task, backend=request.backend)
-    writer.add_bytes("vision.plan", build_vision_engine(weights, cfg,
-                                                        verbose=bool(request.verbose)))
-    writer.add_bytes("text.plan", build_text_engine(weights, cfg, verbose=bool(request.verbose)))
+    writer.add_bytes("vision.plan", build_vision_engine(
+        weights, cfg, verbose=bool(request.verbose), precision=precision, quant_ctx=quant_ctx))
+    writer.add_bytes("text.plan", build_text_engine(
+        weights, cfg, verbose=bool(request.verbose), precision=precision, quant_ctx=quant_ctx))
     writer.add_bytes("tokenizer.json", tokenizer_data)
     writer.add_json(
         "runtime.json",

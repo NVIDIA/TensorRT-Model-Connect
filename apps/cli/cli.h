@@ -33,6 +33,7 @@ enum class CommandKind {
     kDetect,
     kLayout,
     kExtractFeatures,
+    kExtractAudioFeatures,
     kPredictStructure,
     kDisparity,
     kDepth,
@@ -53,6 +54,11 @@ enum class CommandKind {
     kForecast,
     kControl,
     kGenerateWorld,
+    kEncodeAudio,
+    kDecodeAudio,
+    kClassifyVideo,
+    kEncodeDocument,
+    kRetrieveEmbeddings,
 };
 
 struct VideoReferenceArgument {

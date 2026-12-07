@@ -15,28 +15,28 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace trtmc::cli::io {
+namespace {
 
-void write_wav(const AudioResult& audio, const std::string& path) {
+void validate_audio_count(const AudioResult& audio) {
     // num_samples counts total scalar samples; zero means unspecified. The
     // interleaved writer validates the rest of the format.
     if (audio.num_samples < 0 ||
         (audio.num_samples != 0 &&
          static_cast<std::size_t>(audio.num_samples) != audio.samples.size()))
         throw std::runtime_error("write_wav: sample count does not match buffer");
-    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
-                          audio.num_channels, path);
 }
 
-void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
-                           std::int32_t channels, const std::string& path) {
+void validate_wav(Span<const float> samples, std::int32_t sample_rate, std::int32_t channels) {
     if (samples.empty())
         throw std::runtime_error("write_wav: empty audio");
     if (samples.data() == nullptr || sample_rate <= 0 || channels <= 0 ||
@@ -47,11 +47,36 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
         static_cast<std::uint64_t>(sample_rate) * channels * sizeof(float) >
             std::numeric_limits<std::uint32_t>::max())
         throw std::runtime_error("write_wav: audio exceeds RIFF size limits");
+}
+} // namespace
 
+void write_wav(const AudioResult& audio, const std::string& path) {
+    validate_audio_count(audio);
+    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                          audio.num_channels, path);
+}
+
+void write_wav(const AudioResult& audio, std::ostream& output) {
+    validate_audio_count(audio);
+    write_wav_interleaved({audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                          audio.num_channels, output);
+}
+
+void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
+                           std::int32_t channels, const std::string& path) {
+    validate_wav(samples, sample_rate, channels);
     std::ofstream output(path, std::ios::binary);
     if (!output)
         throw std::runtime_error("write_wav: cannot open " + path);
+    write_wav_interleaved(samples, sample_rate, channels, output);
+    output.close();
+    if (!output)
+        throw std::runtime_error("write_wav: failed to write " + path);
+}
 
+void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
+                           std::int32_t channels, std::ostream& output) {
+    validate_wav(samples, sample_rate, channels);
     const auto num_channels = static_cast<std::uint16_t>(channels);
     const std::uint16_t bits_per_sample = 32;
     const auto byte_rate = static_cast<std::uint32_t>(static_cast<std::uint64_t>(sample_rate) *
@@ -75,12 +100,12 @@ void write_wav_interleaved(Span<const float> samples, std::int32_t sample_rate,
     output.write("data", 4);
     output.write(reinterpret_cast<const char*>(&data_size), 4);
     output.write(reinterpret_cast<const char*>(samples.data()), data_size);
-    output.close();
     if (!output)
-        throw std::runtime_error("write_wav: failed to write " + path);
+        throw std::runtime_error("write_wav: failed to write output stream");
 }
 
-LoadedAudio read_wav_interleaved(const std::string& path) {
+LoadedAudio read_wav_interleaved(const std::string& path, std::uint64_t max_riff_bytes,
+                                 std::size_t max_samples) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("read_wav: cannot open " + path);
@@ -102,6 +127,8 @@ LoadedAudio read_wav_interleaved(const std::string& path) {
     const auto riff_end = static_cast<std::uint64_t>(riff_size) + 8;
     if (riff_size < 4 || riff_end > static_cast<std::uint64_t>(file_size))
         throw std::runtime_error("read_wav: truncated RIFF payload");
+    if (riff_end > max_riff_bytes)
+        throw std::invalid_argument("read_wav: RIFF payload exceeds the input size limit");
     char wave[4]{};
     read(wave, 4);
     if (std::string(wave, 4) != "WAVE")
@@ -133,6 +160,8 @@ LoadedAudio read_wav_interleaved(const std::string& path) {
             if (size > 16)
                 input.seekg(size - 16, std::ios::cur);
         } else if (std::string(id, 4) == "data") {
+            if (max_samples && (static_cast<std::size_t>(size) + 3U) / 4U > max_samples)
+                throw std::invalid_argument("read_wav: input exceeds the task sample limit");
             data.resize(static_cast<std::size_t>(size));
             read(data.data(), size);
         } else {
@@ -152,6 +181,8 @@ LoadedAudio read_wav_interleaved(const std::string& path) {
     const std::size_t bytes_per_sample = bits_per_sample / 8;
     if (bytes_per_sample == 0 || data.size() % (bytes_per_sample * num_channels) != 0)
         throw std::runtime_error("read_wav: incomplete sample frame");
+    if (max_samples && data.size() / bytes_per_sample > max_samples)
+        throw std::invalid_argument("read_wav: input exceeds the task sample limit");
     if (audio_format == 3 && bits_per_sample == 32) {
         result.samples.resize(data.size() / sizeof(float));
         if (!data.empty())
@@ -193,13 +224,30 @@ AudioResult read_wav(const std::string& path) {
     return result;
 }
 
-LoadedImage read_image(const std::string& path) {
+LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"),
+                                                                  std::fclose);
+    if (!file)
+        return {};
+
     int width = 0;
     int height = 0;
     int channels = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &width, &height, &channels, 3);
-    if (raw == nullptr)
+    const auto validate_shape = [&] {
+        if ((expected_height > 0 && height != expected_height) ||
+            (expected_width > 0 && width != expected_width))
+            throw std::invalid_argument("image dimensions do not match the model profile: " + path);
+    };
+    if (expected_height > 0 || expected_width > 0) {
+        if (!stbi_info_from_file(file.get(), &width, &height, &channels))
+            return {};
+        validate_shape();
+    }
+    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
+        stbi_load_from_file(file.get(), &width, &height, &channels, 3), stbi_image_free);
+    if (!raw)
         return {};
+    validate_shape();
 
     LoadedImage result;
     result.width = width;
@@ -207,8 +255,7 @@ LoadedImage read_image(const std::string& path) {
     const auto count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U;
     result.pixels.resize(count);
     for (std::size_t index = 0; index < count; ++index)
-        result.pixels[index] = static_cast<float>(raw[index]) / 255.0F;
-    stbi_image_free(raw);
+        result.pixels[index] = static_cast<float>(raw.get()[index]) / 255.0F;
     return result;
 }
 

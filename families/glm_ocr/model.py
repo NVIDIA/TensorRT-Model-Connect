@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from .checkpoint import Checkpoint, GlmOcrConfig, load_config
 from .decoder_engine import build_decoder_engines
 from .image_budget import patch_budget
+from .quantization import decoder_fp8_context
 from .vision_engine import build_vision_engine
 
 if TYPE_CHECKING:
@@ -78,8 +79,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("glm_ocr supports only the trt backend")
     if request.precision not in _PRECISIONS:
         raise ValueError(f"glm_ocr supports precision {_PRECISIONS}, not {request.precision!r}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"glm_ocr does not support quantization={request.quantization!r}")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"glm_ocr supports quantization fp8 or none, not {request.quantization!r}")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("glm_ocr FP8 needs precision bf16")
     if request.max_batch_size != 1:
         raise ValueError("glm_ocr supports only max_batch_size=1")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
@@ -104,13 +108,18 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.image_height is not None:
         max_patches = patch_budget(int(request.image_height), int(request.image_width), config)
     checkpoint = Checkpoint(model_dir, config)
+    quant = None
+    if request.quantization == "fp8":
+        # FP8 covers the decoder projections; the vision tower stays BF16 (see quantization.py).
+        quant = decoder_fp8_context(config, checkpoint, request.quantization, request.precision,
+                                    model_dir)
 
     writer.set_header(family="glm_ocr", task=request.task, backend=request.backend)
     writer.add_json("runtime.json", _runtime_contract(config, request.precision, max_rows, max_patches))
     writer.add_bytes("vision.plan", build_vision_engine(
         checkpoint, config, request.precision, max_patches, verbose=request.verbose))
     prefill, decode = build_decoder_engines(
-        checkpoint, config, request.precision, max_rows, verbose=request.verbose)
+        checkpoint, config, request.precision, max_rows, verbose=request.verbose, quant=quant)
     writer.add_bytes("prefill.plan", prefill)
     writer.add_bytes("decode.plan", decode)
     table = checkpoint.raw(_EMBEDDING)

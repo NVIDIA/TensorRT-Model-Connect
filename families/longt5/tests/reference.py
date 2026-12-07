@@ -46,3 +46,19 @@ def reference_ids(model, ids, count):
             if selected == model.config.eos_token_id:
                 break
     return output
+
+
+def greedy_gaps(model, ids, generated):
+    """Per generated token: the largest logit minus that token's logit, given the same prefix."""
+    import torch
+
+    source = torch.tensor([ids], dtype=torch.long, device=model.device)
+    start = [model.config.decoder_start_token_id]
+    # The last generated token is never fed back.
+    decoder = torch.tensor([start + generated[:-1]], dtype=torch.long, device=model.device)
+    with torch.inference_mode():
+        logits = model(
+            input_ids=source, attention_mask=torch.ones_like(source), decoder_input_ids=decoder
+        ).logits[0].float()
+    chosen = logits.gather(1, torch.tensor(generated, device=model.device)[:, None])[:, 0]
+    return (logits.max(dim=1).values - chosen).tolist()

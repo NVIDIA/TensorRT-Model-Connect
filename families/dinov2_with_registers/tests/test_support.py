@@ -14,7 +14,7 @@ def test_exact_register_backbone_has_one_owner():
         assert family == "dinov2_with_registers"
         assert support.tasks == ("image_to_token_and_pooled_features",)
         assert support.default_task == "image_to_token_and_pooled_features"
-        assert support.default_precision == "fp32"
+        assert support.default_precision == "fp16"
 
 
 def test_other_backbones_and_classification_heads_are_not_claimed():

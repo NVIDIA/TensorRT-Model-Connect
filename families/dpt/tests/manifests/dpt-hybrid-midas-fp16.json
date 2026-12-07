@@ -10,7 +10,7 @@
   "testcases": [
     {
       "name": "dpt-hybrid-midas-fp16-landscape",
-      "premerge": false,
+      "premerge": true,
       "test_image": "test_img.jpeg",
       "transpose": false,
       "min_depth_correlation": 0.99999,

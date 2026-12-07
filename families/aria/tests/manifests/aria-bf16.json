@@ -1,0 +1,24 @@
+{
+  "name": "aria-bf16",
+  "hf_id": "rhymes-ai/Aria",
+  "hf_revision": "53a09c77895d7025efa6239ea71cf1a8991064e8",
+  "bundle": "aria-bf16.bundle",
+  "family": "aria",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "aria-bf16",
+      "premerge": true,
+      "test_image": "data/test_img.png",
+      "prompt": "What type of vehicle is shown? Answer with one word.",
+      "expected_answer": "car",
+      "max_new_tokens": 16,
+      "reference_backend": "hf_transformers",
+      "reference_precision": "bf16",
+      "oracle": "token_exact"
+    }
+  ]
+}

@@ -109,7 +109,7 @@ def test_attention_bias_can_be_absent_without_weakening_required_biases(monkeypa
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     assert config.resolve(tmp_path, weights)["qkv_bias"] is False
     weight, bias = object(), object()
-    monkeypatch.setattr(encoder_builder.g, "add_linear", lambda net, x, w, b: (w, b))
+    monkeypatch.setattr(encoder_builder.g, "add_linear", lambda net, x, w, b, **_: (w, b))
     assert encoder_builder._linear(None, None, {"q.weight": weight}, "q", bias_required=False) == (
         weight,
         None,

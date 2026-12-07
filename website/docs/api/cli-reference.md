@@ -104,16 +104,31 @@ Common load options are:
 | Task | Command and primary inputs |
 | --- | --- |
 | Text or vision-language generation | `run` with `--prompt`, and optional `--image` |
-| Encoding and embedding | `encode --text TEXT`, `embed --text TEXT` |
+| Encoding and embedding | `encode --text TEXT`, `encode-document --input JSON`, `embed --text TEXT` |
 | Reranking | `rerank --query TEXT --document TEXT` |
-| Classification and features | `classify --image PATH`, `extract-features --image PATH` |
+| Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
-| Audio | `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
+| Audio | `extract-audio-features --input WAV`, `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
+| Audio codecs | `encode-audio --input WAV --output CODES.json [--num-codebooks N]`, `decode-audio --input CODES.json --output WAV` |
 | Transcription | `transcribe --input WAV`, repeatable-input `transcribe-batch`, or `transcribe-streaming --input WAV` |
 | Image and video generation | `generate-image`, `generate-image-batch`, or `generate-video`, each with the command-specific prompt/output options |
 | Numeric tasks | `solve --branch F32 [--trunk F32]`, `forecast --input F32 [--mask F32]` |
 | Robotics and world models | `control --image PATH --state F32`, `generate-world --prompt TEXT --image PATH --output DIR` |
+
+Audio codec bundles expose the native `IAudioCodec` Task. Encoding preserves
+interleaved PCM channel and sample-rate metadata and returns codebook-major
+integer indices. The JSON payload also carries the original audio frame count
+before padding and an opaque codec/profile identity. Decoding passes these
+fields to the owning family, which validates its codebook identity, index
+ranges, frame geometry, sample rate, and channel support. Zero codebooks selects
+the family's declared default; the CLI does not infer a bitrate or resample audio.
+
+Use token files only with bundles carrying the same family-validated codec
+identity; the model recipe defines compatibility across builds. Both commands
+limit input files to 8 MiB and write through an exclusively created descriptor
+in a private staging directory. They replace the destination after the write
+and checked close complete, preserving an existing output when writing fails.
 
 `F32` inputs are raw binary float32 files. Media inputs are decoded by private
 CLI code under `apps/cli/`; these file formats are not part of the C++ Task API.
@@ -152,3 +167,25 @@ Unknown commands, unknown command-specific options, duplicate options, task
 interface mismatches, invalid values, and missing DSOs fail with a nonzero exit
 status. Run `trtmc help` for the compiled executable's concise synopsis and
 `python -m tensorrt_model_connect build --help` for the exact build parser.
+
+`classify-video BUNDLE --frame first.png --frame second.png` preserves argument
+order and returns `logits`, `top_class`, and `top_score` as JSON. Supply all
+frames required by the family; each family owns its frame count and preprocessing.
+
+`encode-document BUNDLE --input page.json` accepts `token_ids`, one normalized
+`[left, top, right, bottom]` rectangle per token in `boxes`, and optional
+`attention_mask` and `token_type_ids` integer arrays. The family owns token
+vocabulary, length and mask validation. The output contains token-major
+`token_features`, `pooled_features`, `tokens`, and feature width `dim`.
+
+`extract-audio-features BUNDLE --input audio.wav` preserves the decoded sample
+rate and channels for family validation and returns frame-major `features`,
+`frames`, feature width `dim`, `sample_rate`, and the frame stride `hop_length`
+in PCM samples. Each family owns supported audio formats and preprocessing.
+
+### Multi-vector retrieval
+
+`trtmc retrieve-embeddings BUNDLE --query TEXT` embeds a retrieval query.
+Use `--image FILE` instead to embed a document image. Supply exactly one input.
+The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
+each row represents one vector. Input limits and formatting belong to the family.

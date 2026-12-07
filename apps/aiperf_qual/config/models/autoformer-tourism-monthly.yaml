@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/autoformer/reference/adapter.py  # AutoformerForPrediction (not PatchTST/PatchTSMixer)
+  mode: eager
+
+# Autoformer tourism-monthly requires 61 univariate history steps, horizon 24, and calendar/series controls.
+absolute:
+  - name: etth1
+    window: {columns: [OT], context_length: 61, prediction_length: 24, stride: 24, frequency: 0}
+    request: {series_id: 0, last_month: 12, series_age: 73}

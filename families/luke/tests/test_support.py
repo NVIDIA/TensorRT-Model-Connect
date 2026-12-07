@@ -11,6 +11,24 @@ def test_luke_checkpoint_has_one_owner():
     assert family == "luke"
     assert support.tasks == ("text_entity_pair_to_relation_scores",)
     assert support.default_task == "text_entity_pair_to_relation_scores"
+    assert support.default_precision == "fp16"
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_builder_rejects_other_precisions(tmp_path, precision):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.luke.model import build
+
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "luke.bundle",
+        family="luke",
+        precision=precision,
+        task="text_entity_pair_to_relation_scores",
+    )
+    with pytest.raises(NotImplementedError, match="fp16 or fp32"):
+        build(request, None)
 
 
 def test_builder_rejects_word_profile_above_runtime_limit(tmp_path):

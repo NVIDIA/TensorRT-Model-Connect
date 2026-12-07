@@ -1,0 +1,36 @@
+GLM-Image family: third-party notices
+
+1. Model pipeline, scheduler, and tokenizer contracts
+
+The GLM-Image text-to-image pipeline orchestration, FlowMatch Euler linear
+time-shift scheduler, DiT 2D rotary embeddings, and glyph extraction rules
+follow Hugging Face Diffusers v0.42.1
+(pipelines/glm_image/pipeline_glm_image.py,
+models/transformers/transformer_glm_image.py,
+schedulers/scheduling_flow_match_euler_discrete.py):
+https://github.com/huggingface/diffusers
+Copyright The HuggingFace Team, Tsinghua University & ZhipuAI.
+Licensed under Apache License 2.0.
+
+The GLM-Image autoregressive text decoder M-RoPE positions, processor target
+grid formatting, and ByT5 relative attention bucketing follow Hugging Face
+Transformers v5.2.0 (models/glm_image/modeling_glm_image.py,
+models/glm_image/processing_glm_image.py, models/t5/modeling_t5.py,
+models/byt5/tokenization_byt5.py):
+https://github.com/huggingface/transformers
+Copyright The HuggingFace Inc. team.
+Licensed under Apache License 2.0.
+
+2. Tokenizer
+
+runtime/tokenizer.cpp implements the Split pre-tokenizer, ByteLevel BPE (with
+ignore_merges and priority-queue merge ranking), and added-token matching of
+the Hugging Face tokenizers library:
+https://github.com/huggingface/tokenizers
+Copyright The HuggingFace Inc. team.
+Licensed under Apache License 2.0.
+
+3. Unicode data
+
+runtime/unicode_tables.h is generated from the Unicode Character Database via
+Python's unicodedata module; its license is in UNICODE_LICENSE.txt.

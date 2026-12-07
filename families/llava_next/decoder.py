@@ -7,10 +7,14 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import STEMS
 
 
-def build_decoder(checkpoint, cfg, length, verbose):
+def build_decoder(checkpoint, cfg, length, verbose, quant=None):
+    """``quant`` (a ``quantization.QuantContext``) makes the listed projections FP8."""
     logger, builder, net, options = g.network_builder(verbose)
+    if quant is not None:
+        quant.configure(options)
     profile = builder.create_optimization_profile()
     width, dim, heads, kv_heads = cfg.hidden, cfg.dim, cfg.heads, cfg.kv_heads
     kv_width = kv_heads * dim
@@ -67,10 +71,18 @@ def build_decoder(checkpoint, cfg, length, verbose):
         def weight(key, shape):
             return checkpoint.tensor(f"{prefix}.{key}.weight", shape)
 
+        def project(x, key, shape, output=trt.float16):
+            name = f"layer.{layer}.{STEMS[key]}"
+            if quant is None or not quant.quantized(name):
+                return g.project(net, x, weight(key, shape), output=output)
+            # The FP16 weight is only read to quantize it; the plan holds FP8 bytes.
+            source = checkpoint.tensor(f"{prefix}.{key}.weight", shape, keep=False)
+            return quant.project(net, x, source, name, output)
+
         x = g.rms_norm(net, hidden, weight("input_layernorm", (width,)), cfg.rms_eps)
-        q = rotate(g.project(net, x, weight("self_attn.q_proj", (width, width))), heads)
-        k = rotate(g.project(net, x, weight("self_attn.k_proj", (kv_width, width))), kv_heads)
-        v = g.project(net, x, weight("self_attn.v_proj", (kv_width, width)))
+        q = rotate(project(x, "self_attn.q_proj", (width, width)), heads)
+        k = rotate(project(x, "self_attn.k_proj", (kv_width, width)), kv_heads)
+        v = project(x, "self_attn.v_proj", (kv_width, width))
         present_k = row_major(k, kv_width)
         for name, tensor in (("k", present_k), ("v", v)):
             tensor.name = f"present_{name}_{layer}"
@@ -91,15 +103,26 @@ def build_decoder(checkpoint, cfg, length, verbose):
         q = g.reshape(net, q, (kv_heads, groups, -1, dim))
         context = g.attention(net, q, extend("k", present_k), extend("v", v), dim, attn_mask)
         context = g.reshape(net, context, (1, heads, -1, dim))
-        projected = g.project(
-            net, row_major(context, width), weight("self_attn.o_proj", (width, width))
-        )
+        projected = project(row_major(context, width), "self_attn.o_proj", (width, width))
         residual = g.add(net, hidden, projected)
         x = g.rms_norm(net, residual, weight("post_attention_layernorm", (width,)), cfg.rms_eps)
-        gate = weight("mlp.gate_proj", (cfg.intermediate, width))
-        up = weight("mlp.up_proj", (cfg.intermediate, width))
-        down = weight("mlp.down_proj", (width, cfg.intermediate))
-        hidden = g.add(net, residual, g.swiglu(net, x, gate, up, down))
+        if quant is None:
+            gate = weight("mlp.gate_proj", (cfg.intermediate, width))
+            up = weight("mlp.up_proj", (cfg.intermediate, width))
+            down = weight("mlp.down_proj", (width, cfg.intermediate))
+            hidden = g.add(net, residual, g.swiglu(net, x, gate, up, down))
+        else:
+            shapes = {
+                "mlp.gate_proj": (cfg.intermediate, width),
+                "mlp.up_proj": (cfg.intermediate, width),
+                "mlp.down_proj": (width, cfg.intermediate),
+            }
+
+            def projector(net, x, key, output):
+                return project(x, key, shapes[key], output)
+
+            mlp = g.swiglu(net, x, *shapes, projector=projector)
+            hidden = g.add(net, residual, mlp)
 
     shape = net.add_shape(hidden).get_output(0)
     start = net.add_elementwise(
@@ -113,11 +136,8 @@ def build_decoder(checkpoint, cfg, length, verbose):
         checkpoint.tensor("language_model.model.norm.weight", (width,)),
         cfg.rms_eps,
     )
-    logits = g.project(
-        net,
-        last,
-        checkpoint.tensor("language_model.lm_head.weight", (cfg.vocab, width)),
-        output=trt.float32,
+    logits = g.project_fp32(
+        net, last, checkpoint.tensor("language_model.lm_head.weight", (cfg.vocab, width))
     )
     logits.name = "logits"
     net.mark_output(logits)

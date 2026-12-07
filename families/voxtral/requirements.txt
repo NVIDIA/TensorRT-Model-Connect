@@ -9,3 +9,6 @@
 transformers==5.17.0
 mistral_common[audio]==1.13.1
 librosa==1.0.0
+
+# mistral_common's Hub integration requires huggingface-hub 1.31 or newer.
+huggingface-hub==1.31.0

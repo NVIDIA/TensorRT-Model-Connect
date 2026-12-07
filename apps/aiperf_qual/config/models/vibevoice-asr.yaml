@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  adapter: families/vibevoice_asr/reference/adapter.py
+  requirements: families/vibevoice_asr/tests/requirements.txt
+  model: microsoft/VibeVoice-ASR-HF
+  revision: f22241c2062b3b25272bf117397e03d73381037a
+  precision: bf16
+  mode: eager
   prepare: families/vibevoice_asr/reference/prepare.py
   prepare_inputs: [families/vibevoice_asr/model.py]
 

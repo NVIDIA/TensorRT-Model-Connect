@@ -613,7 +613,38 @@ if(TRTMC_BUILD_TESTS)
   )
   target_link_libraries(test_cli PRIVATE trtmc_cli trtmc_c nlohmann_json::nlohmann_json)
   target_compile_options(test_cli PRIVATE ${TRTMC_CXX_WARNINGS})
+  add_executable(test_retrieval_cli apps/cli/tests/test_retrieval_cli.cpp)
+  target_link_libraries(test_retrieval_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_retrieval_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME retrieval_cli COMMAND test_retrieval_cli)
   add_test(NAME cli COMMAND test_cli)
+
+  add_executable(test_audio_codec_cli apps/cli/tests/test_audio_codec_cli.cpp)
+  target_include_directories(test_audio_codec_cli PRIVATE
+    ${PROJECT_SOURCE_DIR}/core/runtime/include ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_audio_codec_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_codec_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME audio_codec_cli COMMAND test_audio_codec_cli ${CMAKE_BINARY_DIR}/audio-codec-cli-data)
+  add_executable(test_video_classification_cli apps/cli/tests/test_video_classification_cli.cpp)
+  target_include_directories(test_video_classification_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_video_classification_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_video_classification_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME video_classification_cli COMMAND test_video_classification_cli
+    ${CMAKE_BINARY_DIR}/video-classification-cli-test)
+
+  add_executable(test_document_encoding_cli apps/cli/tests/test_document_encoding_cli.cpp)
+  target_include_directories(test_document_encoding_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_document_encoding_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_document_encoding_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME document_encoding_cli COMMAND test_document_encoding_cli
+    ${CMAKE_BINARY_DIR}/document-encoding-cli-test)
+
+  add_executable(test_audio_features_cli apps/cli/tests/test_audio_features_cli.cpp)
+  target_include_directories(test_audio_features_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_audio_features_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_features_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME audio_features_cli COMMAND test_audio_features_cli ${CMAKE_BINARY_DIR}/audio-features-cli-test)
+
 
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)
@@ -1113,7 +1144,11 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_trt_module_dynamic_input PRIVATE ${TRTMC_CXX_WARNINGS})
   target_link_libraries(test_trt_module_dynamic_input PRIVATE ${CMAKE_DL_LIBS})
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(test_trt_module_dynamic_input PRIVATE "-Wl,--export-dynamic-symbol=cudaMemcpy")
+    target_link_options(test_trt_module_dynamic_input PRIVATE
+      "-Wl,--export-dynamic-symbol=cudaMemcpy"
+      "-Wl,--export-dynamic-symbol=cudaMemcpyAsync"
+      "-Wl,--export-dynamic-symbol=cudaStreamSynchronize"
+    )
   endif()
   add_test(NAME trt_module_dynamic_input COMMAND test_trt_module_dynamic_input)
   set_tests_properties(trt_module_dynamic_input PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
@@ -1221,6 +1256,7 @@ if(TRTMC_BUILD_TESTS)
       trtmc_api_test_text_family
       trtmc_api_test_language_family
       trtmc_api_test_numeric_family
+      trtmc_dataset_test_family
     )
     add_test(NAME benchmark_worker_e2e
       COMMAND test_benchmark_worker_e2e

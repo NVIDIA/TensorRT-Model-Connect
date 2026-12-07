@@ -82,7 +82,9 @@ def build_engine(weights, cfg, length, stream, verbose=False, quant=None, dtype=
     A 16-bit engine keeps FP32 islands where the 16-bit range or rounding is not
     enough: the RMSNorm statistics (the residual stream reaches about 1.1e4, so
     its square overflows FP16), the rotary embedding, the attention softmax and
-    the logits output. FP32 builds the same graph as before, all in FP32.
+    the logits output. FP32 builds the same graph as before, all in FP32. With
+    ``quant`` the covered projections run as FP8 GEMMs with FP32 accumulation
+    and return ``dtype``.
     """
     import torch
     from transformers import Qwen2_5OmniTextConfig
@@ -136,12 +138,12 @@ def build_engine(weights, cfg, length, stream, verbose=False, quant=None, dtype=
         return layer.get_output(0)
 
     def linear(x, key, *, require_bias=False):
-        x = cast(x, dtype)
         if quant is not None and quant.covers(key):
-            result = quant.matmul(net, x, key, weights[key + ".weight"])
+            # FP8 quantizes the input as it comes (FP32 after a norm) and returns ``dtype``.
+            result = quant.matmul(net, x, key, weights[key + ".weight"], dtype)
         else:
             result = net.add_matrix_multiply(
-                x,
+                cast(x, dtype),
                 trt.MatrixOperation.NONE,
                 const(weights[key + ".weight"], dtype),
                 trt.MatrixOperation.TRANSPOSE,
@@ -275,8 +277,11 @@ def build(request, writer):
         raise NotImplementedError(
             f"Qwen2.5 Omni precision must be fp16, bf16 or fp32, not {request.precision!r}"
         )
-    if quantized and request.precision != "fp32":
-        raise NotImplementedError("Qwen2.5 Omni --quantization fp8 requires --precision fp32")
+    if quantized and request.precision == "bf16":
+        raise NotImplementedError(
+            "Qwen2.5 Omni --quantization fp8 builds with --precision fp16 (the default) or fp32, "
+            "not bf16 (the BF16 engine alone is 9 times further from FP32 than FP8)"
+        )
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1

@@ -24,6 +24,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import config as config_module, head_builder, text_builder, vision_builder
+from .quantization import calibrate_owlvit
 
 _SUPPORTED_TASKS = ("image_text_to_boxes",)
 
@@ -80,6 +81,9 @@ def _tokenizer_json(model_dir: Path) -> bytes:
     return tokenizer.backend_tokenizer.to_str().encode("utf-8")
 
 
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 def _builder(precision, verbose, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -93,6 +97,10 @@ def _builder(precision, verbose, quant_ctx=None):
     if quant_ctx is not None:
         # Keep layer names so the plan inspector shows which kernels run.
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     return builder, network, config
 
 
@@ -174,9 +182,9 @@ def build(request, writer) -> None:
         raise NotImplementedError("owlvit does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("owlvit does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
+    if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
-            f"owlvit supports unquantized weights only; got {request.quantization!r}"
+            f"owlvit supports quantization fp8 or none; got {request.quantization!r}"
         )
     if request.fp32_layers:
         raise NotImplementedError("owlvit does not support mixed-precision layers")
@@ -210,9 +218,11 @@ def build(request, writer) -> None:
                 "owlvit phrase length is fixed at the checkpoint's position table"
             )
 
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
     quant_ctx = None
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("owlvit requires unquantized weights")
+    if request.quantization == "fp8":
+        quant_ctx = calibrate_owlvit(weights, cfg, "fp8")
 
     writer.set_header(family="owlvit", task=request.task, backend=request.backend)
     writer.add_bytes(

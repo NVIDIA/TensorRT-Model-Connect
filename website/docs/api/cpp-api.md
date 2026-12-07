@@ -265,3 +265,39 @@ primitives live in `libtrtmc_core.so`. A family factory receives a
 The reader exposes immutable metadata and on-demand section reads only. The
 factory must copy the lightweight reader into its pipeline if it will read a
 section after the factory returns; it must never retain the context reference.
+
+### Video classification bundles
+
+The release-coupled `IVideoClassification` Task accepts an ordered
+`VideoClassificationRequest::frames` sequence of `VideoFrameView` objects.
+Frames carry interleaved RGB bytes or RGB floats in [0,1], explicit scalar
+counts, and source dimensions. The caller owns storage throughout `classify()`.
+The family validates supported clip geometry and returns `ClassificationResult`
+with class logits, a top-class index and its score. The CLI equivalent uses
+`classify-video` with repeated `--frame FILE` arguments in time order.
+
+### Document encoding bundles
+
+The release-coupled `IDocumentEncoding` Task accepts a `DocumentEncodingRequest`
+with token IDs, normalized page rectangles, and optional attention and segment
+IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
+and explicit token and feature dimensions. The family owns vocabulary,
+geometry and supported-length validation. Keep a loaded Task alive while using
+it, as with the other `load_task()` interfaces.
+
+### Audio feature bundles
+
+The release-coupled `IAudioFeatureExtractor` Task accepts `AudioFeatureRequest`
+with an interleaved PCM span, sample rate and channel count. The caller retains
+sample storage throughout `extract()`. `AudioFeatureResult` returns frame-major
+features with frame count, feature width, sample rate and frame stride in PCM
+samples. The family owns supported formats, preprocessing and frame semantics.
+
+### Multi-vector retrieval Task
+
+`IMultiVectorRetrieval::embed_query(query)` and
+`embed_document(rgb_pixels, height, width)` return `MultiVectorEmbeddingResult`.
+The image span contains interleaved RGB floats in [0,1]. The result contains
+`num_vectors` rows of `dim` floats in row-major `data`. This preserves token-level
+representations for late-interaction retrieval. Family code owns input formatting,
+normalization, limits, and model execution.

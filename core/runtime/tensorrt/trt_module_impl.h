@@ -83,7 +83,7 @@ class TrtModuleImpl final : public ITrtModule {
     bool input_is_dynamic(const std::string& name) const override;
     void reset_execution_context() override;
     void set_timing_label(std::string label) override;
-    bool ok() const override { return ctx_ != nullptr; }
+    bool ok() const override { return ctx_ != nullptr && !stream_failed_; }
     void keep_alive(std::shared_ptr<void> resource) override;
 
   private:
@@ -117,6 +117,7 @@ class TrtModuleImpl final : public ITrtModule {
     bool use_cuda_graph_{false};
     bool backend_managed_cuda_graph_{false};
     bool alias_groups_ready_{true};
+    bool stream_failed_{false};
     std::unique_ptr<CudaGraphExec> cuda_graph_;
     std::vector<std::shared_ptr<void>> keep_alive_;
     std::unordered_map<std::string, void*> initial_external_bindings_;
@@ -169,7 +170,7 @@ class TrtModuleImpl final : public ITrtModule {
     void validate_input_profile(const std::string& name, const BufferEntry& entry,
                                 const std::vector<int64_t>& shape, DType dtype) const;
     void grow_buffer(const std::string& name, BufferEntry& entry, std::size_t required_bytes);
-    void upload_host_input(const Tensor& tensor, BufferEntry& entry);
+    void upload_host_input(const std::string& name, const Tensor& tensor, BufferEntry& entry);
     void ensure_input_buffer(const std::string& name, BufferEntry& entry);
     void allocate_output_buffers(nvinfer1::ICudaEngine* engine, int32_t num_io);
     void allocate_single_output(nvinfer1::ICudaEngine* engine, const std::string& name);
@@ -179,6 +180,7 @@ class TrtModuleImpl final : public ITrtModule {
                                   nvinfer1::OptProfileSelector selector);
     void update_dynamic_shape(const std::string& name, BufferEntry& entry,
                               const std::vector<int64_t>& new_shape);
+    void upload_host_inputs(const TensorMap& inputs);
     void execute_enqueue();
     void destroy_execution_context() noexcept;
     void flush_timing_events();

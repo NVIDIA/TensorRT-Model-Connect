@@ -1,0 +1,23 @@
+{
+  "name": "zoedepth-nyu-kitti",
+  "family": "zoedepth",
+  "hf_id": "Intel/zoedepth-nyu-kitti",
+  "hf_revision": "f364d4c7936e91f465abba182208dd68142bf0ca",
+  "trust_remote_code": false,
+  "task": "monocular_depth",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "image_height": 384,
+  "image_width": 512,
+  "bundle": "zoedepth-nyu-kitti.bundle",
+  "testcases": [
+    {
+      "name": "zoedepth-nyu-kitti-fp32",
+      "reference_precision": "fp32",
+      "premerge": true,
+      "depth_atol": 0.001,
+      "depth_rtol": 0.0005
+    }
+  ]
+}

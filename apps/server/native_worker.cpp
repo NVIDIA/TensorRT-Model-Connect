@@ -387,11 +387,15 @@ Json timed_transcription(Invoke&& invoke, Text&& extract_text) {
 }
 
 template <class Invoke>
-int run_transcription_protocol(Invoke&& invoke, std::istream& input, std::ostream& output) {
+int run_transcription_protocol(std::optional<std::int64_t> default_tokens, Invoke&& invoke,
+                               std::istream& input, std::ostream& output) {
+    Json ready{{"event", "ready"},
+               {"protocol_version", 1},
+               {"capabilities", Json::array({"audio_transcription"})}};
+    if (default_tokens && *default_tokens > 0)
+        ready["default_max_output_tokens"] = *default_tokens;
     return run_protocol(
-        {{"event", "ready"},
-         {"protocol_version", 1},
-         {"capabilities", Json::array({"audio_transcription"})}},
+        ready,
         {{"transcribe",
           [&](const Json& request) {
               cli::io::LoadedAudio audio;
@@ -467,30 +471,34 @@ int run_detection_protocol(Invoke&& invoke, Extract&& extract, std::istream& inp
 }
 
 template <class Generate>
-int run_vision_protocol(std::int64_t default_tokens, Generate&& generate, std::istream& input,
+int run_vision_protocol(std::int64_t default_tokens, std::int32_t expected_height,
+                        std::int32_t expected_width, Generate&& generate, std::istream& input,
                         std::ostream& output) {
-    return run_protocol({{"event", "ready"},
-                         {"protocol_version", 2},
-                         {"capabilities", Json::array({"vision_language_generation"})},
-                         {"default_max_new_tokens", default_tokens}},
-                        {{"generate_vision",
-                          [&](const Json& request) {
-                              const auto prompt = string_field(request, "prompt");
-                              cli::io::LoadedImage image;
-                              const auto path = string_field(request, "image_path");
-                              try {
-                                  image = cli::io::read_image(path);
-                              } catch (const std::exception&) {
-                                  throw ProtocolError("image must be a readable image file");
-                              }
-                              if (image.height <= 0 || image.width <= 0 || image.pixels.empty())
-                                  throw ProtocolError("image must contain RGB pixels");
-                              auto result = generate(prompt, image, request);
-                              result["image_height"] = image.height;
-                              result["image_width"] = image.width;
-                              return result;
-                          }}},
-                        input, output);
+    return run_protocol(
+        {{"event", "ready"},
+         {"protocol_version", 2},
+         {"capabilities", Json::array({"vision_language_generation"})},
+         {"default_max_new_tokens", default_tokens}},
+        {{"generate_vision",
+          [&](const Json& request) {
+              const auto prompt = string_field(request, "prompt");
+              cli::io::LoadedImage image;
+              const auto path = string_field(request, "image_path");
+              try {
+                  image = cli::io::read_image(path, expected_height, expected_width);
+              } catch (const std::invalid_argument&) {
+                  throw ProtocolError("image dimensions do not match the model profile");
+              } catch (const std::exception&) {
+                  throw ProtocolError("image must be a readable image file");
+              }
+              if (image.height <= 0 || image.width <= 0 || image.pixels.empty())
+                  throw ProtocolError("image must contain RGB pixels");
+              auto result = generate(prompt, image, request);
+              result["image_height"] = image.height;
+              result["image_width"] = image.width;
+              return result;
+          }}},
+        input, output);
 }
 
 std::vector<float> image_latents(const Json& request) {
@@ -773,9 +781,13 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
         if (!vision)
             throw std::invalid_argument("bundle does not implement vision-language generation");
         const auto* text = dynamic_cast<ITextGeneration*>(&task);
-        const auto defaults = text ? text->default_max_new_tokens() : 128;
+        const auto defaults = vision->default_vision_max_new_tokens(
+            text ? text->default_max_new_tokens() : TextGenerationConfig{}.max_new_tokens);
+        const auto* geometry = dynamic_cast<const IVisionLanguageInputShape*>(vision);
+        const auto [height, width] =
+            geometry ? geometry->vision_input_shape() : std::pair<std::int32_t, std::int32_t>{};
         return run_vision_protocol(
-            defaults,
+            defaults, height, width,
             [&](const std::string& prompt, const cli::io::LoadedImage& image, const Json& request) {
                 const auto config = parse_config(request, defaults);
                 if (!config.system_prompt.empty())
@@ -831,12 +843,14 @@ int run_existing_worker(ITask& task, std::istream& input, std::ostream& output,
         if (!transcription)
             throw std::invalid_argument("bundle does not implement transcription");
         return run_transcription_protocol(
+            transcription->default_max_output_tokens(),
             [&](const cli::io::LoadedAudio& audio, const Json& request) {
                 const auto value = request.value("config", Json::object());
                 if (!value.is_object())
                     throw ProtocolError("config must be an object");
                 validate_fields(value, {"max_output_tokens"});
                 TranscriptionConfig config;
+                config.max_output_tokens = transcription->default_max_output_tokens();
                 assign(value, "max_output_tokens", config.max_output_tokens);
                 if (config.max_output_tokens <= 0)
                     throw ProtocolError("config.max_output_tokens must be positive");
@@ -939,7 +953,7 @@ int run_model_worker(const Model& model, std::istream& input, std::ostream& outp
         const auto task = model.task<ImagesTextToText>();
         const auto fields = task.config_fields();
         return run_vision_protocol(
-            default_token_limit(fields),
+            default_token_limit(fields), 0, 0,
             [&](const std::string& prompt, const cli::io::LoadedImage& image, const Json& request) {
                 const auto config = parse_sdk_config(request, fields);
                 const auto input = ImagesTextToTextRequest::from_parts(
@@ -997,7 +1011,17 @@ int run_model_worker(const Model& model, std::istream& input, std::ostream& outp
     if (model.supports<SpeechTranscription>()) {
         const auto task = model.task<SpeechTranscription>();
         const auto fields = task.config_fields();
+        const auto default_tokens = [&]() -> std::optional<std::int64_t> {
+            for (const auto& name : {"max_output_tokens", "max_new_tokens"}) {
+                for (const auto& field : fields) {
+                    if (field.name == name && field.default_value && field.kind == ConfigKind::I64)
+                        return field.default_value->get<std::int64_t>();
+                }
+            }
+            return std::nullopt;
+        }();
         return run_transcription_protocol(
+            default_tokens,
             [&](const cli::io::LoadedAudio& audio, const Json& request) {
                 auto mapped = request;
                 auto supplied = mapped.find("config");
@@ -1247,6 +1271,8 @@ int run_text_worker(const Model& model, std::istream& input, std::ostream& outpu
 int run_bundle_worker(const std::string& bundle, const LoadOptions& options, std::istream& input,
                       std::ostream& output) {
     const auto primary = Bundle::open(bundle).info().task;
+    if (primary == IAudioCodec::kTask)
+        throw std::invalid_argument("native worker does not serve audio codec bundles");
     VideoGeometry geometry;
     if (primary == IImageGeneration::kTask || primary == TextToVideo::kTask ||
         primary == InitialImageTextToVideo::kTask) {

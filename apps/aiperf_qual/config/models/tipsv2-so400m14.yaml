@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/tipsv2/reference/adapter.py  # no generic image-text relevance adapter
+  requirements: families/tipsv2/requirements.txt
+  trust_remote_code: true

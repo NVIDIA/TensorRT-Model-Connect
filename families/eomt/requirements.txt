@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The reference EomtForUniversalSegmentation constructor builds EomtLoss, which requires scipy.
+scipy==1.18.1
+# Keep numpy within the base CI image's pinned range.
+numpy>=1.24,<2.5

@@ -1,0 +1,22 @@
+{
+  "name": "dac-44khz",
+  "hf_id": "descript/dac_44khz",
+  "hf_revision": "c1bc521685adf9cfe247bc39a5ca58917eda1ac4",
+  "family": "dac",
+  "task": "audio_codec",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "dac-44khz.bundle",
+  "testcases": [{
+    "name": "dac-44khz-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "sample_rate": 44100,
+    "codebooks": 9,
+    "hop_length": 512,
+    "waveform_atol": 0.0005,
+    "waveform_rtol": 0.0001,
+    "sample_lengths": [4410, 15435, 22050, 513, 4410]
+  }]
+}

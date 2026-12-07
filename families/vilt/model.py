@@ -8,25 +8,46 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from .quantization import calibrate_vilt
+
 CANVAS = 640
 PATCH = 32
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
-def build_engine(weights, cfg, length, verbose=False):
+def build_engine(weights, cfg, length, verbose=False, precision="fp32", quant_ctx=None):
+    """One VQA engine. Matmuls, attention and activations run in ``precision`` (fp16 or
+    fp32); layer norms take their statistics in fp32 and the logits are fp32."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
-    options.clear_flag(trt.BuilderFlag.TF32)
+    if precision == "fp32":
+        options.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(
+            options, "all_build_routes", ""
+        ):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
+    work_np, work_trt = (
+        (np.float16, trt.float16) if precision == "fp16" else (np.float32, trt.float32)
+    )
     width, heads = cfg["hidden_size"], cfg["num_attention_heads"]
     dim = width // heads
     patches = (CANVAS // PATCH) ** 2
     count = length + patches + 1
 
-    def const(value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
+    def const(value, dtype=work_np):
+        value = np.ascontiguousarray(value, dtype=dtype)
         return net.add_constant(value.shape, value).get_output(0)
+
+    def cast(x, dtype):
+        return x if x.dtype == dtype else net.add_cast(x, dtype).get_output(0)
 
     def op(a, b, kind):
         return net.add_elementwise(a, b, kind).get_output(0)
@@ -35,23 +56,28 @@ def build_engine(weights, cfg, length, verbose=False):
         return op(a, b, trt.ElementWiseOperation.SUM)
 
     def linear(x, key):
-        output = net.add_matrix_multiply(
-            x,
-            trt.MatrixOperation.NONE,
-            const(weights[key + ".weight"]),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        matmul = quant_ctx.matmul(key) if quant_ctx is not None else None
+        if matmul is not None:
+            output = matmul(net, x)
+        else:
+            output = net.add_matrix_multiply(
+                x,
+                trt.MatrixOperation.NONE,
+                const(weights[key + ".weight"]),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         return add(output, const(weights[key + ".bias"].reshape(1, -1)))
 
     def norm(x, key, eps=None):
+        # The statistics are taken in fp32 whatever the work precision.
         layer = net.add_normalization(
-            x,
-            const(weights[key + ".weight"].reshape(1, -1)),
-            const(weights[key + ".bias"].reshape(1, -1)),
+            cast(x, trt.float32),
+            const(weights[key + ".weight"].reshape(1, -1), np.float32),
+            const(weights[key + ".bias"].reshape(1, -1), np.float32),
             2,
         )
         layer.epsilon = cfg["layer_norm_eps"] if eps is None else eps
-        return layer.get_output(0)
+        return cast(layer.get_output(0), x.dtype)
 
     def concat(tensors, axis):
         layer = net.add_concatenation(tensors)
@@ -60,8 +86,10 @@ def build_engine(weights, cfg, length, verbose=False):
 
     ids = net.add_input("input_ids", trt.int32, (length,))
     valid = net.add_input("attention_mask", trt.int32, (length,))
-    pixels = net.add_input("pixel_values", trt.float32, (1, 3, CANVAS, CANVAS))
-    image_positions = net.add_input("image_positions", trt.float32, (patches + 1, width))
+    pixels = cast(net.add_input("pixel_values", trt.float32, (1, 3, CANVAS, CANVAS)), work_trt)
+    image_positions = cast(
+        net.add_input("image_positions", trt.float32, (patches + 1, width)), work_trt
+    )
     image_valid = net.add_input("image_mask", trt.int32, (patches + 1,))
     prefix = "vilt.embeddings"
     text = net.add_gather(
@@ -74,13 +102,9 @@ def build_engine(weights, cfg, length, verbose=False):
     text = norm(text, prefix + ".text_embeddings.LayerNorm")
     text = add(text, const(weights[prefix + ".token_type_embeddings.weight"][0:1]))
     projection = prefix + ".patch_embeddings.projection"
-    conv = net.add_convolution_nd(
-        pixels,
-        width,
-        (PATCH, PATCH),
-        np.ascontiguousarray(weights[projection + ".weight"]),
-        np.ascontiguousarray(weights[projection + ".bias"]),
-    )
+    conv_weight = np.ascontiguousarray(weights[projection + ".weight"], dtype=work_np)
+    conv_bias = np.ascontiguousarray(weights[projection + ".bias"], dtype=work_np)
+    conv = net.add_convolution_nd(pixels, width, (PATCH, PATCH), conv_weight, conv_bias)
     conv.stride_nd = (PATCH, PATCH)
     layer = net.add_shuffle(conv.get_output(0))
     layer.reshape_dims = (width, patches)
@@ -93,9 +117,11 @@ def build_engine(weights, cfg, length, verbose=False):
     )
     hidden = concat([text, image], 0)
     valid = net.add_cast(concat([valid, image_valid], 0), trt.float32).get_output(0)
-    mask = op(const(np.ones(1)), valid, trt.ElementWiseOperation.SUB)
-    mask = op(mask, const(np.array([-1e9])), trt.ElementWiseOperation.PROD)
-    layer = net.add_shuffle(mask)
+    mask = op(const(np.ones(1), np.float32), valid, trt.ElementWiseOperation.SUB)
+    # The padding penalty must stay finite in the work type: -1e9 is -inf in fp16.
+    penalty = -1e9 if work_trt == trt.float32 else -3.0e4
+    mask = op(mask, const(np.array([penalty]), np.float32), trt.ElementWiseOperation.PROD)
+    layer = net.add_shuffle(cast(mask, work_trt))
     layer.reshape_dims = (1, 1, 1, count)
     mask = layer.get_output(0)
 
@@ -137,7 +163,7 @@ def build_engine(weights, cfg, length, verbose=False):
     ).get_output(0)
     answer = norm(linear(pooled, "classifier.0"), "classifier.1", 1e-5)
     answer = net.add_activation(answer, trt.ActivationType.GELU_ERF).get_output(0)
-    logits = linear(answer, "classifier.3")
+    logits = cast(linear(answer, "classifier.3"), trt.float32)
     logits.name = "logits"
     net.mark_output(logits)
     plan = builder.build_serialized_network(net, options)
@@ -152,11 +178,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("vilt does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in ("fp16", "fp32")
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -165,7 +191,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "ViLT VQA supports one fp32 image/question with checkpoint resizing"
+            "ViLT VQA supports one fp16 or fp32 image/question with checkpoint resizing, "
+            "quantization fp8 or none"
         )
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
@@ -186,7 +213,15 @@ def build(request, writer):
     }
     labels = [cfg["id2label"][str(index)] for index in range(len(cfg["id2label"]))]
     writer.set_header(family="vilt", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, length, request.verbose))
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
+    quant_ctx = None
+    if request.quantization == "fp8":
+        quant_ctx = calibrate_vilt(weights, cfg, "fp8", precision=request.precision)
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, length, request.verbose, request.precision, quant_ctx),
+    )
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
