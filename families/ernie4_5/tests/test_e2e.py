@@ -19,7 +19,7 @@ MANIFEST = json.loads((ROOT / "manifests/ernie45-0.3b.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
@@ -38,8 +38,8 @@ def pytest_generate_tests(metafunc):
         if case_filters and case["name"] not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select ERNIE 4.5 E2E explicitly")]
-        parameters.append(pytest.param(case, id=case["name"], marks=marks))
-    metafunc.parametrize("case", parameters)
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
 
 
 def _checkpoint():
@@ -111,21 +111,31 @@ def _check_rotary_boundary():
     torch.testing.assert_close(actual, expected.reshape_as(actual), rtol=1e-6, atol=1e-6)
 
 
-def test_official_checkpoint_e2e(case, tmp_path):
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     _check_rotary_boundary()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "ernie4_5"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "ernie4_5_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_ernie4_5.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = runtime / "ernie4_5_e2e"
+    consumer = native_build / "ernie4_5_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    if not os.environ.get("TRTMC_ERNIE4_5_MODEL_DIR"):
+        checkpoint.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
+    record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"

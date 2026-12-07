@@ -68,6 +68,7 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     std::vector<std::vector<float>> keys(config_.num_layers, std::vector<float>(count));
     std::vector<std::vector<float>> values(config_.num_layers, std::vector<float>(count));
     std::int32_t position = 0;
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
     auto step = [&](std::int32_t token) {
         TensorMap inputs{
             {"input_ids", tensor(&token, {1}, DType::kInt32)},

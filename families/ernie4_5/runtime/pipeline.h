@@ -9,6 +9,8 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
+#include <mutex>
+
 namespace trtmc::ernie4_5 {
 
 struct Config {
@@ -20,7 +22,7 @@ struct Config {
     std::int32_t eos_token_id{2};
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
@@ -30,6 +32,7 @@ class Pipeline final : public ITextGeneration {
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;
+    std::mutex generation_mutex_;
 };
 
 } // namespace trtmc::ernie4_5
