@@ -23,6 +23,7 @@ from .graph_transform import GraphTransform, graph_transform
 
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_INT32_MAX = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,11 @@ class BuildRequest:
     precision: str
     backend: str = "trt"
     max_sequence_length: int | None = None
+    # Most prompt tokens one engine launch processes; None selects the family default.
+    # Not a prompt-length limit: max_sequence_length still bounds the prompt, and a family
+    # that chunks prompts runs a longer one as several launches. Only families that declare
+    # ACCEPTS_MAX_PREFILL_TOKENS receive a non-None value (see build()).
+    max_prefill_tokens: int | None = None
     image_height: int | None = None
     image_width: int | None = None
     video_num_frames: int | None = None
@@ -63,6 +69,12 @@ class BuildRequest:
             raise ValueError("backend must be 'trt' or 'trt_rtx'")
         if self.max_sequence_length is not None and self.max_sequence_length < 1:
             raise ValueError("max_sequence_length must be positive")
+        if self.max_prefill_tokens is not None and (
+            isinstance(self.max_prefill_tokens, bool)
+            or not isinstance(self.max_prefill_tokens, int)
+            or not 1 <= self.max_prefill_tokens <= _INT32_MAX
+        ):
+            raise ValueError("max_prefill_tokens must be a positive int32")
         for field in ("image_height", "image_width", "video_num_frames"):
             value = getattr(self, field)
             if value is not None and value < 1:
@@ -235,12 +247,31 @@ def select_backend(backend: str) -> None:
 _select_backend = select_backend  # Compatibility for existing Python callers.
 
 
+def _reject_unadopted_options(
+    family: str, family_module: ModuleType, request: BuildRequest
+) -> None:
+    """Fail before building when a family has not adopted an opt-in shared option.
+
+    A family adopts ``max_prefill_tokens`` by setting ``ACCEPTS_MAX_PREFILL_TOKENS = True``
+    in its ``model.py``; it then owns the default, range checks and profile construction.
+    """
+
+    if request.max_prefill_tokens is not None and (
+        getattr(family_module, "ACCEPTS_MAX_PREFILL_TOKENS", False) is not True
+    ):
+        raise NotImplementedError(
+            f"family {family!r} does not support max_prefill_tokens; omit it to build "
+            "with the family's own prefill limit"
+        )
+
+
 def build(request: BuildRequest) -> None:
     """Run one family builder and publish its bundle on success."""
 
     family = _resolve_family(request)
     _select_backend(request.backend)
     family_module = _load_family(family)
+    _reject_unadopted_options(family, family_module, request)
     writer = BundleWriter(request.output_path)
     writer.record_build(request)
     try:

@@ -44,6 +44,8 @@ def test_build_command_forwards_only_direct_inputs(monkeypatch, tmp_path: Path) 
                 "trt_rtx",
                 "--max-sequence-length",
                 "1024",
+                "--max-prefill-tokens",
+                "256",
                 "--image-height",
                 "512",
                 "--image-width",
@@ -76,6 +78,7 @@ def test_build_command_forwards_only_direct_inputs(monkeypatch, tmp_path: Path) 
     assert request.precision == "fp16"
     assert request.backend == "trt_rtx"
     assert request.max_sequence_length == 1024
+    assert request.max_prefill_tokens == 256
     assert request.image_height == 512
     assert request.image_width == 768
     assert request.video_num_frames == 17
@@ -103,6 +106,7 @@ def test_build_command_uses_the_family_owned_default_task(monkeypatch, tmp_path:
     assert captured[0].family == "example_owner"
     assert captured[0].task == "owner_default"
     assert captured[0].precision == "fp32"
+    assert captured[0].max_prefill_tokens is None
 
 
 def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path: Path) -> None:

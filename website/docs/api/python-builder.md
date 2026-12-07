@@ -29,6 +29,23 @@ resolved API directly.
 decides whether that directory is a Hugging Face snapshot or a prepared
 checkpoint; `BuildRequest` does not perform another discovery pass.
 
+## Prefill token limit
+
+`BuildRequest.max_prefill_tokens` bounds the prompt tokens that one engine
+launch processes. It is not a prompt-length limit: `max_sequence_length` still
+sets the KV-cache capacity and so the longest prompt, and a family that chunks
+prompts runs a longer prompt as several launches. `None` (the default) selects
+the family's own limit, and that default differs between families: some prefill
+a fixed chunk (for example 64 tokens), others take the whole prompt in one launch
+(the cache capacity). Each adopting family states its default in its README.
+
+The shared builder only checks that the value is a positive 32-bit integer and
+forwards it. A family adopts the option by setting
+`ACCEPTS_MAX_PREFILL_TOKENS = True` in its `model.py`. It then owns the default,
+the supported range, the optimization profile (including the tuning optimum),
+and how the bundle records the built limit. `build()` rejects a non-`None`
+value for any other family before it creates the bundle.
+
 ## Optional graph transform
 
 `BuildRequest.graph_transform` is an in-place callback invoked on the completed

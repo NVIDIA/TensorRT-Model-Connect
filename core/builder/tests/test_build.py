@@ -46,6 +46,11 @@ def test_build_request_is_a_plain_frozen_dataclass(tmp_path: Path) -> None:
     ("field", "value"),
     [
         ("max_sequence_length", 0),
+        ("max_prefill_tokens", 0),
+        ("max_prefill_tokens", -1),
+        ("max_prefill_tokens", 2**31),
+        ("max_prefill_tokens", True),
+        ("max_prefill_tokens", 64.0),
         ("image_height", 0),
         ("image_width", 0),
         ("video_num_frames", 0),
@@ -72,6 +77,11 @@ def test_build_request_rejects_invalid_direct_inputs(
     }
     with pytest.raises(ValueError):
         BuildRequest(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [None, 1, 2**31 - 1])
+def test_build_request_accepts_int32_prefill_token_limits(tmp_path: Path, value) -> None:
+    assert replace(_request(tmp_path), max_prefill_tokens=value).max_prefill_tokens == value
 
 
 def test_resolver_returns_only_the_explicit_family(tmp_path: Path) -> None:
@@ -187,6 +197,52 @@ def test_build_finishes_after_family_returns(monkeypatch, tmp_path: Path) -> Non
     assert events[1] == ("record", request)
     assert events[2][0:2] == ("build", request)
     assert events[3:] == ["finish"]
+
+
+@pytest.mark.parametrize("declared", [None, False, 1, "yes"])
+def test_build_rejects_prefill_token_limit_for_a_family_that_has_not_adopted_it(
+    monkeypatch, tmp_path: Path, declared: object
+) -> None:
+    family = SimpleNamespace(build=lambda request, writer: pytest.fail("family build reached"))
+    if declared is not None:
+        family.ACCEPTS_MAX_PREFILL_TOKENS = declared
+    monkeypatch.setattr(
+        build_core, "BundleWriter", lambda _destination: pytest.fail("bundle writer created")
+    )
+    monkeypatch.setattr(build_core, "_load_family", lambda _family: family)
+
+    with pytest.raises(NotImplementedError, match="'example' does not support max_prefill_tokens"):
+        build_core.build(replace(_request(tmp_path), max_prefill_tokens=128))
+
+
+def test_build_forwards_prefill_token_limit_to_a_family_that_adopted_it(
+    monkeypatch, tmp_path: Path
+) -> None:
+    received: list[BuildRequest] = []
+
+    class FakeWriter:
+        def __init__(self, _destination: Path) -> None:
+            pass
+
+        def record_build(self, _request: BuildRequest) -> None:
+            pass
+
+        def finish(self) -> None:
+            pass
+
+        def abort(self) -> None:
+            pytest.fail("build aborted")
+
+    family = SimpleNamespace(
+        ACCEPTS_MAX_PREFILL_TOKENS=True, build=lambda request, writer: received.append(request)
+    )
+    monkeypatch.setattr(build_core, "BundleWriter", FakeWriter)
+    monkeypatch.setattr(build_core, "_load_family", lambda _family: family)
+    request = replace(_request(tmp_path), max_prefill_tokens=128)
+
+    build_core.build(request)
+
+    assert received == [request]
 
 
 def test_build_runs_graph_transform_before_family_engine_serialization(

@@ -36,6 +36,12 @@ def _parser(prepare_family: object | None = None) -> argparse.ArgumentParser:
     build_parser.add_argument("--precision", choices=("fp16", "bf16", "fp32"))
     build_parser.add_argument("--backend", choices=("trt", "trt_rtx"), default="trt")
     build_parser.add_argument("--max-sequence-length", type=int)
+    build_parser.add_argument(
+        "--max-prefill-tokens",
+        type=int,
+        help="Most prompt tokens one engine launch processes (default: the family's own); "
+        "families that have not adopted it reject it",
+    )
     build_parser.add_argument("--image-height", type=int)
     build_parser.add_argument("--image-width", type=int)
     build_parser.add_argument("--video-num-frames", type=int)
@@ -127,6 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             family=family,
             task=task,
             max_sequence_length=args.max_sequence_length,
+            max_prefill_tokens=args.max_prefill_tokens,
             image_height=args.image_height,
             image_width=args.image_width,
             video_num_frames=args.video_num_frames,
