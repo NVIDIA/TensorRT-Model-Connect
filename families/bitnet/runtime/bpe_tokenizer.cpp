@@ -15,12 +15,12 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/regex.h>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unicode/regex.h>
-#include <unicode/unistr.h>
 
 namespace trtmc::bitnet {
 namespace {
@@ -627,7 +627,8 @@ class BpeTokenizer final : public ITokenizer {
         }
         if (text.empty()) {
             if (mAddSpecialTokens)
-                for (const auto id : mPostEosIds) result.push_back(id);
+                for (const auto id : mPostEosIds)
+                    result.push_back(id);
             return result;
         }
         auto segments = split_added_tokens(text);
@@ -1273,10 +1274,13 @@ class BpeTokenizer final : public ITokenizer {
             const auto& stage = stages[index];
             if (stage.value("type", "") != "Split" || stage.value("behavior", "") != "Isolated" ||
                 stage.value("invert", false) || !stage.at("pattern").contains("Regex"))
-                throw std::runtime_error("bitnet requires isolated, non-inverted Unicode regex splits");
+                throw std::runtime_error(
+                    "bitnet requires isolated, non-inverted Unicode regex splits");
             UErrorCode status = U_ZERO_ERROR;
-            const auto expression = icu::UnicodeString::fromUTF8(stage.at("pattern").at("Regex").get<std::string>());
-            std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(expression, 0, status));
+            const auto expression =
+                icu::UnicodeString::fromUTF8(stage.at("pattern").at("Regex").get<std::string>());
+            std::unique_ptr<icu::RegexPattern> pattern(
+                icu::RegexPattern::compile(expression, 0, status));
             if (U_FAILURE(status) || !pattern)
                 throw std::runtime_error("bitnet cannot compile its Unicode split expression");
             mRegexSplits.push_back(std::move(pattern));
@@ -1284,7 +1288,8 @@ class BpeTokenizer final : public ITokenizer {
         const auto& bytelevel = stages[1];
         if (bytelevel.value("type", "") != "ByteLevel" || bytelevel.value("use_regex", true) ||
             bytelevel.value("add_prefix_space", false))
-            throw std::runtime_error("bitnet requires ByteLevel without an additional regex or prefix space");
+            throw std::runtime_error(
+                "bitnet requires ByteLevel without an additional regex or prefix space");
     }
 
     std::vector<std::string> unicode_pre_tokenize(const std::string& text) const {
@@ -1299,7 +1304,8 @@ class BpeTokenizer final : public ITokenizer {
                     throw std::runtime_error("bitnet cannot initialize a Unicode split matcher");
                 std::int32_t cursor = 0;
                 auto append = [&](std::int32_t begin, std::int32_t end) {
-                    if (begin == end) return;
+                    if (begin == end)
+                        return;
                     std::string value;
                     source.tempSubStringBetween(begin, end).toUTF8String(value);
                     next.push_back(std::move(value));
@@ -1612,4 +1618,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::bitnet
