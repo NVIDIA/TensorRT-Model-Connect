@@ -33,9 +33,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     else
         config.eos_token_ids = {json.at("eos_token_id").get<std::int32_t>()};
     for (const auto& state : json.at("states"))
-        config.states.push_back({state.at("input"), state.at("output"), state.at("shape").get<std::vector<std::int64_t>>()});
+        config.states.push_back({state.at("input"), state.at("output"),
+                                 state.at("shape").get<std::vector<std::int64_t>>()});
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
-    return new falcon_h1::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
+    return new falcon_h1::Pipeline(
+        context.backend.create_module(plan.data(), plan.size(), {}),
         falcon_h1::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }

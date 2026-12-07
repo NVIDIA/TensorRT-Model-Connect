@@ -15,12 +15,12 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/regex.h>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unicode/regex.h>
-#include <unicode/unistr.h>
 
 namespace trtmc::falcon_h1 {
 namespace {
@@ -1252,19 +1252,25 @@ class BpeTokenizer final : public ITokenizer {
     void detect_pre_tokenizer(const nlohmann::json& j) {
         const auto& sequence = j.at("pre_tokenizer");
         if (sequence.value("type", "") != "Sequence")
-            throw std::runtime_error("falcon_h1 requires its ordered punctuation/Unicode/byte-level pipeline");
+            throw std::runtime_error(
+                "falcon_h1 requires its ordered punctuation/Unicode/byte-level pipeline");
         const auto& stages = sequence.at("pretokenizers");
         if (stages.size() != 4 || stages[0].value("type", "") != "Punctuation" ||
             stages[0].value("behavior", "") != "Contiguous")
             throw std::runtime_error("falcon_h1 requires contiguous punctuation splitting");
         for (const auto index : {1, 3}) {
-            if (stages[index].value("type", "") != "Split" || stages[index].value("behavior", "") != "Isolated" ||
-                stages[index].value("invert", false) || !stages[index].at("pattern").contains("Regex"))
-                throw std::runtime_error("falcon_h1 requires isolated, non-inverted Unicode splits");
+            if (stages[index].value("type", "") != "Split" ||
+                stages[index].value("behavior", "") != "Isolated" ||
+                stages[index].value("invert", false) ||
+                !stages[index].at("pattern").contains("Regex"))
+                throw std::runtime_error(
+                    "falcon_h1 requires isolated, non-inverted Unicode splits");
         }
         if (stages[2].value("type", "") != "ByteLevel" || stages[2].value("use_regex", true) ||
-            stages[2].value("add_prefix_space", false) || stages[3].at("pattern").at("Regex") != "[0-9]")
-            throw std::runtime_error("falcon_h1 requires ByteLevel followed by its ASCII digit split");
+            stages[2].value("add_prefix_space", false) ||
+            stages[3].at("pattern").at("Regex") != "[0-9]")
+            throw std::runtime_error(
+                "falcon_h1 requires ByteLevel followed by its ASCII digit split");
         // Tokenizers 0.22.2 defines punctuation as ASCII punctuation or Unicode P.
         // The final digit split commutes with ByteLevel because ASCII digits keep
         // their byte-level spelling and no other byte maps to an ASCII digit.
@@ -1274,7 +1280,8 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& expression : expressions) {
             UErrorCode status = U_ZERO_ERROR;
             const auto pattern_text = icu::UnicodeString::fromUTF8(expression);
-            std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(pattern_text, 0, status));
+            std::unique_ptr<icu::RegexPattern> pattern(
+                icu::RegexPattern::compile(pattern_text, 0, status));
             if (U_FAILURE(status) || !pattern)
                 throw std::runtime_error("falcon_h1 cannot compile its Unicode split expression");
             mRegexSplits.push_back(std::move(pattern));
@@ -1293,7 +1300,8 @@ class BpeTokenizer final : public ITokenizer {
                     throw std::runtime_error("falcon_h1 cannot initialize a Unicode split matcher");
                 std::int32_t cursor = 0;
                 auto append = [&](std::int32_t begin, std::int32_t end) {
-                    if (begin == end) return;
+                    if (begin == end)
+                        return;
                     std::string value;
                     source.tempSubStringBetween(begin, end).toUTF8String(value);
                     next.push_back(std::move(value));
@@ -1604,4 +1612,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::falcon_h1
