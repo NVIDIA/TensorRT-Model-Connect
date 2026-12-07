@@ -70,8 +70,10 @@ def test_projection_retains_fp32_accumulation():
 def test_silu_rounds_before_product():
     actual = _execute(
         np.array([[0.5]], dtype=np.float32),
-        lambda graph, gate: graph.swi_glu(
-            gate, graph.constant(np.array([[3]], dtype=ml_dtypes.bfloat16))
+        lambda graph, gate: graph.swi_glu_down(
+            gate,
+            graph.constant(np.array([[3]], dtype=ml_dtypes.bfloat16)),
+            graph.constant(np.ones((1, 1), dtype=ml_dtypes.bfloat16)),
         ),
     )
     np.testing.assert_array_equal(actual, [[0.9296875]])
@@ -85,11 +87,31 @@ def test_quick_gelu_preserves_bf16_intermediates():
 def test_down_projection_recovers_finite_product_outside_bf16_range():
     def assemble(graph, gate):
         up = graph.constant(np.array([[254 / 64]], dtype=ml_dtypes.bfloat16))
-        product = graph.swi_glu(gate, up)
-        return graph.linear(product, np.array([[2.0**-126]], dtype=ml_dtypes.bfloat16))
+        return graph.swi_glu_down(
+            gate, up, graph.constant(np.array([[2.0**-126]], dtype=ml_dtypes.bfloat16))
+        )
 
     actual = _execute(np.array([[129 / 128 * 2.0**126]], dtype=np.float32), assemble)
     np.testing.assert_array_equal(actual, [[4.0]])
+
+
+def test_down_projection_recovers_finite_result_after_fp32_product_overflow():
+    def assemble(graph, gate):
+        up = graph.constant(np.array([[2.0**100]], dtype=ml_dtypes.bfloat16))
+        down = graph.constant(np.array([[2.0**-100]], dtype=ml_dtypes.bfloat16))
+        return graph.swi_glu_down(gate, up, down)
+
+    actual = _execute(np.array([[2.0**100]], dtype=np.float32), assemble)
+    np.testing.assert_array_equal(actual, [[2.0**100]])
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_attention_scales_before_narrowing_a_large_finite_dot(scale):
+    key = np.array([[[[254 / 64]]]], dtype=ml_dtypes.bfloat16)
+    query = np.array([[[[129 / 128 * 2.0**126]]]], dtype=np.float32)
+    actual = _execute(query, lambda graph, x: graph.attention_scores(x, graph.constant(key), scale))
+    expected = 2.0**127 if scale == 0.5 else 129 / 128 * 2.0**126 * (254 / 64)
+    np.testing.assert_array_equal(actual.flatten(), [expected])
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 1, 2), (1, 1, 1, 1, 2)])

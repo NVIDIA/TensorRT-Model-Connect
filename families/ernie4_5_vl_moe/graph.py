@@ -137,25 +137,44 @@ class Graph:
         safe_divisor = self.select(degenerate, self.scalar(1, rank), divisor)
         return self.binary(scaled, safe_divisor, trt.ElementWiseOperation.DIV)
 
-    def swi_glu(self, gate, up):
-        wide = self.cast(gate, trt.float32)
-        sigmoid = self.network.add_activation(wide, trt.ActivationType.SIGMOID).get_output(0)
-        silu = self.cast(self.mul(wide, sigmoid), gate.dtype)
-        product = self.mul(self.cast(silu, trt.float32), self.cast(up, trt.float32))
-        rounded = self.cast(self.cast(product, gate.dtype), trt.float32)
-        overflow = self.binary(
-            self.unary(rounded, trt.UnaryOperation.ABS),
-            self.scalar(float(np.finfo(np.float32).max), len(product.shape)),
+    def _overflowed(self, tensor):
+        return self.binary(
+            self.unary(tensor, trt.UnaryOperation.ABS),
+            self.scalar(float(np.finfo(np.float32).max), len(tensor.shape)),
             trt.ElementWiseOperation.GREATER,
         )
-        # Keep the finite product available to the down projection when BF16 narrowing overflows.
-        return self.select(overflow, product, rounded)
+
+    def _round_or_keep(self, tensor, dtype):
+        narrowed = self.cast(self.cast(tensor, dtype), trt.float32)
+        return self.select(self._overflowed(narrowed), tensor, narrowed)
+
+    def swi_glu_down(self, gate, up, down):
+        rank = len(gate.shape)
+        wide = self.cast(gate, trt.float32)
+        sigmoid = self.network.add_activation(wide, trt.ActivationType.SIGMOID).get_output(0)
+        silu = self.cast(self.cast(self.mul(wide, sigmoid), gate.dtype), trt.float32)
+        right = self.cast(up, trt.float32)
+        product = self.mul(silu, right)
+        rounded = self._round_or_keep(product, gate.dtype)
+
+        # Scale only rows whose FP32 product overflows. Project before undoing
+        # either power-of-two factor so a finite down-projected result survives.
+        overflow = self.cast(self._overflowed(product), trt.float32)
+        overflow = self.reduce(overflow, trt.ReduceOperation.MAX, rank - 1)
+        rescale = self.binary(overflow, self.scalar(0, rank), trt.ElementWiseOperation.GREATER)
+        downscale = self.scalar(2.0**-64, rank)
+        scaled = self.mul(self.mul(silu, downscale), self.mul(right, downscale))
+        projection = self.projection(
+            self.select(rescale, scaled, rounded), down, transpose_rhs=True
+        )
+        factor = self.select(rescale, self.scalar(2.0**64, rank), self.scalar(1, rank))
+        return self.cast(self.mul(self.mul(projection, factor), factor), gate.dtype)
 
     def attention_scores(self, query, key, scale):
         projected = self.projection(query, key, transpose_rhs=True)
-        rounded = self.cast(self.cast(projected, query.dtype), trt.float32)
+        rounded = self._round_or_keep(projected, query.dtype)
         scaled = self.mul(rounded, self.scalar(scale, len(query.shape)))
-        return self.cast(self.cast(scaled, query.dtype), trt.float32)
+        return self._round_or_keep(scaled, query.dtype)
 
     def quick_gelu(self, value):
         wide = self.cast(value, trt.float32)

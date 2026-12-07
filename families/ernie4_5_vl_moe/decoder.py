@@ -60,7 +60,7 @@ def _attention(graph, weights, config, prefix, hidden, slot, phases, capacity):
 def _dense(graph, weights, prefix, value):
     gate = graph.linear(value, weights[f"{prefix}.gate_proj.weight"])
     up = graph.linear(value, weights[f"{prefix}.up_proj.weight"])
-    return graph.linear(graph.swi_glu(gate, up), weights[f"{prefix}.down_proj.weight"])
+    return graph.swi_glu_down(gate, up, graph.constant(weights[f"{prefix}.down_proj.weight"]))
 
 
 def _weighted_experts(graph, result, scores, expert_ids, top, width):
@@ -109,7 +109,7 @@ def _route(graph, weights, config, prefix, value, bank):
     projected = graph.cast(graph.projection(batch, gate_up, transpose_rhs=True), trt.bfloat16)
     gate = graph.slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1))
     up = graph.slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1))
-    result = graph.projection(graph.swi_glu(gate, up), down, transpose_rhs=True)
+    result = graph.swi_glu_down(gate, up, down)
     return _weighted_experts(graph, result, scores, expert_ids, top, config.width)
 
 
