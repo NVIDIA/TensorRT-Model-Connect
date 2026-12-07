@@ -102,7 +102,7 @@ def _run_reference(model_dir, native_build, work, case_name):
         str(path) for path in (repository / "core/builder", repository)
     )
     command = [str(python), "-m", "families.minicpm3.tests.test_e2e",
-               str(model_dir), str(native_build), str(work), case_name]
+               str(model_dir.resolve()), str(native_build.resolve()), str(work), case_name]
     record_evidence("commands", {"argv": command})
     subprocess.run(command, check=True, env=environment, cwd=repository, timeout=1800)
     record_evidence("reference_environment", json.loads((work / "environment.json").read_text()))
