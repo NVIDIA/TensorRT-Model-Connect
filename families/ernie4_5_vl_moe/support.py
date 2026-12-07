@@ -4,11 +4,9 @@
 
 from tensorrt_model_connect.model_support import Variant, family_support
 
-from .config import ARCHITECTURE, MODEL_TYPE
-
 describe = family_support(
-    model_types=(MODEL_TYPE,),
-    architectures=(ARCHITECTURE,),
+    model_types=("ernie4_5_moe_vl",),
+    architectures=("Ernie4_5_VLMoeForConditionalGeneration",),
     tasks=("images_text_to_text", "video_text_to_text"),
     default_task="images_text_to_text",
     default_precision="bf16",

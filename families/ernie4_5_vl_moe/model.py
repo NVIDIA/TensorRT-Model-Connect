@@ -20,18 +20,19 @@ def build(request, writer):
         raise ValueError("ERNIE VL requires an image/video text task and the TensorRT backend")
     if request.precision.lower() != "bf16" or request.quantization not in (None, "none"):
         raise ValueError("ERNIE VL supports unquantized BF16 weights only")
-    for name, default in (
-        ("max_batch_size", 1),
-        ("tensor_parallel_size", 1),
-        ("context_parallel_size", 1),
-        ("dynamic_kv_cache", False),
-        ("image_height", None),
-        ("image_width", None),
-        ("video_num_frames", None),
-        ("fp32_layers", ()),
-        ("mtp_seq_len", None),
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("ernie4_5_vl_moe does not support dynamic_kv_cache")
+    for name, value, default in (
+        ("max_batch_size", request.max_batch_size, 1),
+        ("tensor_parallel_size", request.tensor_parallel_size, 1),
+        ("context_parallel_size", request.context_parallel_size, 1),
+        ("image_height", request.image_height, None),
+        ("image_width", request.image_width, None),
+        ("video_num_frames", request.video_num_frames, None),
+        ("fp32_layers", request.fp32_layers, ()),
+        ("mtp_seq_len", request.mtp_seq_len, None),
     ):
-        if getattr(request, name) != default:
+        if value != default:
             raise ValueError(f"ERNIE VL does not expose {name}")
     directory = Path(request.model_dir)
     config = CheckpointConfig.from_document(json.loads((directory / "config.json").read_text()))

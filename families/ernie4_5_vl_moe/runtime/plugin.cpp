@@ -132,9 +132,10 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
                   DeviceTensor({1, kHidden}, DType::kBFloat16, stream_.get())},
           slot_({1}, DType::kInt32, stream_.get()), phases_({64}, DType::kFloat32, stream_.get()),
           modality_({1, 1}, DType::kInt32, stream_.get()) {
-        if (context.kv_cache_size_bytes ||
-            (task_ != IImagesTextToText::kTask && task_ != IVideoTextToText::kTask))
-            throw std::invalid_argument("Invalid ERNIE VL bundle task or cache option");
+        if (context.kv_cache_size_bytes)
+            throw std::invalid_argument("ernie4_5_vl_moe does not support --kv-cache-size");
+        if (task_ != IImagesTextToText::kTask && task_ != IVideoTextToText::kTask)
+            throw std::invalid_argument("Invalid ERNIE VL bundle task");
         if (table_.size() != std::size_t{kVocab} * kHidden * sizeof(uint16_t))
             throw std::invalid_argument("Invalid ERNIE VL embedding table");
         const auto config = Json::parse(read_string(context.reader, "runtime.json"));

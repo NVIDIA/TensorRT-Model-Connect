@@ -163,6 +163,7 @@ def write_plan(writer, section_name, populate, *, verbose=False, workspace_mib=4
     network = builder.create_network(flag)
     graph = Graph(network)
     options = builder.create_builder_config()
+    options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 2**20)
     populate(graph, builder, options)
