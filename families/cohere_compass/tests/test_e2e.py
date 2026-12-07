@@ -24,6 +24,13 @@ def pytest_generate_tests(metafunc):
     if "case_name" not in metafunc.fixturenames:
         return
     models = _selectors(metafunc.config, "--e2e-model")
+    models_file = metafunc.config.getoption("--e2e-models-file", default=None)
+    if models_file:
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
     testcases = _selectors(metafunc.config, "--e2e-testcase")
     selected = _selected_cases(models, testcases)
     if not (models or testcases or os.environ.get("TRTMC_E2E") == "1"):
@@ -98,6 +105,23 @@ def test_conflicting_explicit_selection_fails_instead_of_skips():
     with pytest.raises(ValueError, match="did not select"):
         _selected_cases({"cohere_compass"}, {"unrelated"})
     assert not _selected_cases({"unrelated"}, set())
+
+
+def test_models_file_selects_generation_cases(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    models_file = tmp_path / "models.txt"
+    models_file.write_text("# Selected models\ncohere_compass\n", encoding="utf-8")
+    monkeypatch.delenv("TRTMC_E2E", raising=False)
+    options = {"--e2e-models-file": str(models_file)}
+    calls = []
+    metafunc = SimpleNamespace(
+        fixturenames=["case_name"],
+        config=SimpleNamespace(getoption=lambda option, default=None: options.get(option, default)),
+        parametrize=lambda _, values: calls.extend(values),
+    )
+    pytest_generate_tests(metafunc)
+    assert calls == list(CASES)
 
 
 @pytest.fixture(scope="module")

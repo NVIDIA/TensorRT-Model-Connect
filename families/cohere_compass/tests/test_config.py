@@ -143,3 +143,49 @@ def test_chat_template_requires_exact_media_and_terminator_ids(config):
     tokens["<|IMAGE_PAD|>"] = [8, True]
     with pytest.raises(ValueError, match="IMAGE_PAD"):
         _require_chat_tokens(tokens, cfg)
+
+
+@pytest.fixture
+def processor():
+    return {
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "do_convert_rgb": True,
+        "do_resize": True,
+        "do_rescale": True,
+        "do_normalize": True,
+        "resample": 3,
+        "rescale_factor": 1 / 255,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+    }
+
+
+def test_image_processor_resizes_within_the_engine_profile(config, processor):
+    from families.cohere_compass.model import _image_profile
+
+    lower, upper, patches = _image_profile(processor, parse_config(config).vision)
+    assert lower == 65536
+    assert upper == patches * 16**2 == 1048576
+
+
+def test_build_rejects_capacity_below_the_shortest_image_request(config, processor, tmp_path):
+    import json
+
+    from families.cohere_compass.model import build
+    from tensorrt_model_connect import BuildRequest
+
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor), encoding="utf-8")
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "test.bundle",
+        family="cohere_compass",
+        task="images_text_to_text",
+        precision="bf16",
+        max_sequence_length=72,
+    )
+    with pytest.raises(ValueError, match=r"max_sequence_length must be in \[73, 2048\]"):
+        build(request, None)

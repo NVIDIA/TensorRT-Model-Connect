@@ -12,6 +12,8 @@ from .tokenizer_contract import load_tokenizer
 
 MAX_TOKENS = 2048
 MAX_PATCHES = 4096
+# BOS, two turn starts, user, assistant, two vision markers and one turn end.
+CHAT_FRAME_TOKENS = 8
 
 
 def _image_profile(raw, cfg):
@@ -38,9 +40,10 @@ def _image_profile(raw, cfg):
         raise ValueError("invalid image processor pixel bounds")
     limit = min(MAX_PATCHES, hi // cfg.patch_size**2)
     limit -= limit % cfg.merge_size**2
-    if lo > limit * cfg.patch_size**2:
+    maximum = limit * cfg.patch_size**2
+    if lo > maximum:
         raise ValueError("minimum image size exceeds the TensorRT profile")
-    return lo, hi, limit
+    return lo, maximum, limit
 
 
 def _serialize(writer, name, define, verbose):
@@ -99,13 +102,16 @@ def build(request, writer):
         raise ValueError("unsupported Cohere Compass build option")
     directory = Path(request.model_dir)
     cfg = parse_config(read_object(directory / "config.json"))
-    lengths = min(MAX_TOKENS, cfg.text.max_positions)
-    tokens = request.max_sequence_length if request.max_sequence_length is not None else lengths
-    if type(tokens) is not int or not 2 <= tokens <= lengths:
-        raise ValueError(f"max_sequence_length must be in [2, {lengths}]")
     min_pixels, max_pixels, max_patches = _image_profile(
         read_object(directory / "preprocessor_config.json"), cfg.vision
     )
+    pixels_per_image_token = (cfg.vision.patch_size * cfg.vision.merge_size) ** 2
+    min_image_tokens = (min_pixels + pixels_per_image_token - 1) // pixels_per_image_token
+    minimum = CHAT_FRAME_TOKENS + min_image_tokens + 1
+    lengths = min(MAX_TOKENS, cfg.text.max_positions)
+    tokens = request.max_sequence_length if request.max_sequence_length is not None else lengths
+    if type(tokens) is not int or not minimum <= tokens <= lengths:
+        raise ValueError(f"max_sequence_length must be in [{minimum}, {lengths}]")
     generation = read_object(directory / "generation_config.json")
     if generation.get("eos_token_id") != [cfg.text.eos_token_id]:
         raise ValueError("generation_config.json must agree with the model EOS token")

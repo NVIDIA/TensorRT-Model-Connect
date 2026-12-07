@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 using namespace trtmc::cohere_compass;
@@ -48,8 +49,8 @@ int main() {
             "incorrect RGB channel or temporal order");
     require(image.position_indices[0] == 0 && image.position_indices[12] == 15,
             "position-grid interpolation must align endpoints");
-    require(std::abs(image.sines[12] - std::sin(1.0F)) < 1e-6F &&
-                std::abs(image.sines[13] - std::sin(1.0F)) < 1e-6F,
+    require(image.sines[4] == 0 && std::abs(image.sines[5] - std::sin(1.0F)) < 1e-6F &&
+                std::abs(image.sines[8] - std::sin(1.0F)) < 1e-6F && image.sines[9] == 0,
             "vision rotary positions must use both spatial axes");
 
     constexpr std::uint8_t source[]{0, 10, 200, 250, 5, 55, 100, 200, 0, 250, 240, 20, 10, 250, 31};
@@ -72,7 +73,8 @@ int main() {
                 positions[10] == Position{3, 4, 6} && positions[11] == Position{7, 7, 7},
             "text positions must advance by the larger image dimension after image tokens");
     const auto sliding = attention_mask(4, 2);
-    require(sliding[0] == 0 && std::isinf(sliding[1]) && std::isinf(sliding[12]) &&
-                std::isinf(sliding[13]) && sliding[14] == 0 && sliding[15] == 0,
+    const auto excluded = -std::numeric_limits<float>::infinity();
+    require(sliding[0] == 0 && sliding[1] == excluded && sliding[12] == excluded &&
+                sliding[13] == excluded && sliding[14] == 0 && sliding[15] == 0,
             "sliding window must exclude older and future tokens");
 }

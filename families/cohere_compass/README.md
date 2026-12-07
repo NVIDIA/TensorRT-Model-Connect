@@ -4,6 +4,8 @@ The family builds CohereLabs/North-Micro-Vision-Instruct as a BF16 TensorRT
 bundle for the `images_text_to_text` Task. Generation accepts one RGB image
 and one user message, with deterministic greedy decoding on one GPU. The bundle
 runs the decoder over the full prefix at each generation step.
+Images above the 4,096-patch vision profile are resized to fit the profile.
+For this checkpoint the resized image is capped at 1,048,576 pixels.
 
 ```sh
 python -m tensorrt_model_connect build CohereLabs/North-Micro-Vision-Instruct \
