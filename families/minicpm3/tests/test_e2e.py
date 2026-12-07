@@ -58,7 +58,7 @@ def _reference(model_dir, prompts, max_new_tokens):
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False, local_files_only=True)
     model = reference_model(model_dir)
     results = []
     for prompt in prompts:
@@ -81,7 +81,7 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
     texts = ["The capital of France is", "The model supports raw completion.",
              "Café e\u0301 1234567890 中文かな 한국어", " A\tB\n\nC / 42! 😀",
              "<|begin_of_text|>Hello<|end_of_text|>", ""]
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False, local_files_only=True)
     path = tmp_path / "tokenizer-texts.json"
     path.write_text(json.dumps(texts, ensure_ascii=False))
     command = [str(native_build / "minicpm3_tokenizer"), str(model_dir / "tokenizer.json"), str(path)]
@@ -98,6 +98,7 @@ def _run_reference(model_dir, native_build, work, case_name):
     work.mkdir()
     environment = os.environ.copy()
     environment.pop("PYTHONHOME", None)
+    environment["HF_MODULES_CACHE"] = str(work / "modules")
     environment["PYTHONPATH"] = os.pathsep.join(
         str(path) for path in (repository / "core/builder", repository)
     )
@@ -135,14 +136,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
         )
     record_evidence("checkpoint", checkpoint)
+    reference_work = tmp_path / "reference"
     with evidence_stage("reference"):
-        expected = _run_reference(model_dir, native_build, tmp_path / "reference", case_name)
+        expected = _run_reference(model_dir, native_build, reference_work, case_name)
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     assert expected[case["eos_stop_prompt_index"]]["token_ids"][-1] == case["expected_eos_token_id"]
     record_evidence("reference", expected)
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
+        build(BuildRequest(reference_work / "checkpoint", bundle, MANIFEST["family"], MANIFEST["task"],
                            MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
                            tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
@@ -175,9 +177,11 @@ if __name__ == "__main__":
     model_dir, native_build, work = map(Path, sys.argv[1:4])
     case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[4])
     from families.minicpm3.tests.decoder_check import check_cached_decoder
+    from families.minicpm3.tests.reference import stage_reference_checkpoint
 
     assert transformers.__version__ == "4.41.2"
 
+    model_dir = stage_reference_checkpoint(model_dir, work / "checkpoint")
     check_cached_decoder(model_dir)
     _check_native_tokenizer(model_dir, native_build, work)
     prompts = [*case["prompts"], case["prompts"][0]]
