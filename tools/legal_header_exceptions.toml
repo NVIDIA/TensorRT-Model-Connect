@@ -20,3 +20,9 @@ path = "third_party/stb/stb_image_resize2.h"
 reason = "Vendored third-party source; preserve the upstream notices and bytes unchanged."
 license = "MIT OR Public Domain"
 source = "https://github.com/nothings/stb/blob/cf79a4819767b5c136712221be78c83e28c54a6a/stb_image_resize2.h"
+
+[[exceptions]]
+path = "families/minimax_h3/runtime/turbo_noise_coefficients.h"
+reason = "Preserve the copyright and MIT license on the SFU-Sim sine and cosine coefficients."
+license = "MIT"
+source = "https://github.com/hzX40000000/SFU-Sim/blob/42926e7c95e210e21b2a5a624368d60b24cbabfa/lib/libmufu_model.a"

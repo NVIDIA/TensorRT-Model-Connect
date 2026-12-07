@@ -15,7 +15,7 @@ version = "0.1.0"
 description = "Build model checkpoints into native TensorRT .bundle artifacts"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "ASSET_LICENSES.md"]
+license-files = ["LICENSE", "NOTICE", "ASSET_LICENSES.md", "families/minimax_h3/NOTICE"]
 requires-python = ">=3.12"
 dependencies = [
     "safetensors>=0.4",

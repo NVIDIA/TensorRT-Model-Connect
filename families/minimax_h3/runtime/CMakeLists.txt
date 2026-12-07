@@ -50,6 +50,11 @@ install(TARGETS trtmc_model_minimax_h3
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE"
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/minimax_h3
+  COMPONENT sdk
+)
+
 if(TRTMC_BUILD_TESTS)
   add_executable(test_minimax_h3_math
     ${PROJECT_SOURCE_DIR}/families/minimax_h3/tests/cpp/test_minimax_h3_math.cpp
