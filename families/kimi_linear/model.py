@@ -107,16 +107,18 @@ class Graph:
         result = self.mul(value, self.sigmoid(value))
         return self.cast(result, trt.float16) if half else result
 
-    def linear(self, x, name, router=False):
+    def linear(self, x, name, router=False, *, fp32_accumulation=False):
         value = self.weights.read(name + ".weight")
-        if router:
+        use_fp32 = router or fp32_accumulation
+        if use_fp32:
             x = self.cast(x, trt.float32)
-        return self.net.add_matrix_multiply(
+        projected = self.net.add_matrix_multiply(
             x,
             trt.MatrixOperation.NONE,
-            self.const(value, np.float32 if router else np.float16),
+            self.const(value, np.float32 if use_fp32 else np.float16),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
+        return self.cast(projected, trt.float16) if fp32_accumulation else projected
 
     def normalize(self, x, eps):
         value = self.cast(x, trt.float32)
@@ -171,7 +173,9 @@ class Graph:
         channels = heads * dim
         vectors = []
         for kind in ("q", "k", "v"):
-            projected = self.reshape(self.linear(hidden, prefix + f".{kind}_proj"), (channels, 1))
+            # Preserve projection accuracy before rounding to the FP16 convolution taps.
+            projected = self.linear(hidden, prefix + f".{kind}_proj", fp32_accumulation=True)
+            projected = self.reshape(projected, (channels, 1))
             history = net.add_input(f"conv_{kind}", trt.float16, (channels, kernel - 1))
             joined = net.add_concatenation([history, projected])
             joined.axis = 1
