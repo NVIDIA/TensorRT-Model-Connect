@@ -169,10 +169,12 @@ def check_math():
                 after_attention=captured["after_attention"],
                 post_norm=layer.post_attention_layernorm(captured["after_attention"].cuda()),
             )
+            # These intermediate differences are diagnostic. The assertions below
+            # separately gate attention output, decoder output and routing parity.
             for name, value in wanted.items():
                 diff = actual[name].float() - value.cpu().float()
                 print(
-                    "boundary",
+                    "diagnostic boundary",
                     length,
                     name,
                     "max",
