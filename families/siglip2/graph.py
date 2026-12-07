@@ -32,7 +32,13 @@ def add_sum(network, left, right):
 
 
 def add_layer_norm(network, inp, gamma, beta, eps):
-    """LayerNorm over the last axis, spelled out in fp32."""
+    """LayerNorm over the last axis, spelled out in fp32.
+
+    An fp16 input is cast to fp32 for the statistics and the result is cast back.
+    """
+    original = inp.dtype
+    if original != trt.float32:
+        inp = network.add_cast(inp, trt.float32).get_output(0)
     axis = len(inp.shape) - 1
     mean = network.add_reduce(inp, trt.ReduceOperation.AVG, 1 << axis, True).get_output(0)
     centred = network.add_elementwise(inp, mean, trt.ElementWiseOperation.SUB).get_output(0)
@@ -47,8 +53,11 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     shape = tuple([1] * (len(inp.shape) - 1) + [width])
     scaled = network.add_elementwise(normed, add_constant(network, shape, gamma),
                                      trt.ElementWiseOperation.PROD).get_output(0)
-    return network.add_elementwise(scaled, add_constant(network, shape, beta),
-                                   trt.ElementWiseOperation.SUM).get_output(0)
+    out = network.add_elementwise(scaled, add_constant(network, shape, beta),
+                                  trt.ElementWiseOperation.SUM).get_output(0)
+    if original != trt.float32:
+        out = network.add_cast(out, original).get_output(0)
+    return out
 
 
 def add_linear(network, inp, weight, bias=None, dtype=np.float32):
