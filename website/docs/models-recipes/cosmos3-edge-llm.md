@@ -12,12 +12,13 @@ The `cosmos3_edge` family implements text, image, video and mixed image/video
 reasoning for `nvidia/Cosmos3-Edge`. It is distinct from Cosmos3 Diffusers
 image/video generation and does not produce trajectories or policy actions.
 
-The family owns optional Edge-LLM offload (0.12 by default; 0.11 by explicit build-time selection) and a native TensorRT Python-graph /
+The family owns optional Edge-LLM offload and a native TensorRT Python-graph /
 Model Connect C++ fallback without ONNX. Compatible wheel-installed Python tools
 and source-installed tools use the same native SDK discovery contract.
 
-For 0.12, configure MC with `TRTMC_ENABLE_EDGELLM=ON` and
-`TRTMC_EDGELLM_RELEASE=0.12.0`. Build on the target GPU:
+Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK.
+During migration, add `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch.
+Build on the target GPU and use a runtime built for the same SDK patch:
 
 ```sh
 trtmc cosmos3_edge build "$MODEL_DIR" --task image_video_text_to_text \
@@ -25,11 +26,38 @@ trtmc cosmos3_edge build "$MODEL_DIR" --task image_video_text_to_text \
   --edge-builder-python "$EDGE_PYTHON" -o cosmos3-edge.bundle
 ```
 
+The default Edge build flow is `checkpoint-direct`. With the 0.12.1 SDK's ONNX
+tools installed, add `--edge-build-flow onnx` to the same family command and
+set `EDGE_PYTHON` to the interpreter with the matching Edge exporter.
+Model Connect exports the reasoning graphs, builds both engines, and packages
+them with the token embedding. It does not require an external checkpoint
+to load the resulting ONNX-built bundle.
+
 A compatible optional Edge SDK enables FP16 offload. Without one, or if Edge
 preparation fails, the original request falls back to native construction with
 a warning for a failed preparation. FP32 selects the pure TensorRT native graph.
 
-## 0.12: tested scope
+## 0.12.1 FP16 results
+
+The table reports normalized text edit distance against Transformers 5.24.0
+FP32/eager for the original weights, batch 1, capacity 1024. A score at or below
+0.15 passes. Each column is a separately built Model Connect bundle.
+
+| Input | Edge checkpoint-direct (A30) | Edge ONNX (A100) | Native TensorRT (A100) |
+|---|---:|---:|---:|
+| Chat: capital | 0.0000 | 0.0000 | 0.0000 |
+| Chat: arithmetic | 0.0000 | 0.0000 | 0.0000 |
+| Still image | 0.0000 | 0.0000 | 0.0000 |
+| Timestamped video | 0.7726 | 0.7726 | 0.6893 |
+| Image and video | 0.9045 | 0.7625 | 0.0000 |
+| Raw continuation | 0.6900 | 0.6900 | 0.6837 |
+
+All three routes matched the reference text and token IDs for both chat
+prompts and the still image. All six requests ran. Video and raw continuation
+are unqualified on all three routes; mixed image/video passes only on native.
+These results do not cover policy generation, other precisions, or other GPUs.
+
+## 0.12.0: tested scope
 
 On the original checkpoint (FP16, batch 1, capacity 1024, SM80), Edge and native
 both matched the independent HF FP32 token IDs on the two chat prompts and one

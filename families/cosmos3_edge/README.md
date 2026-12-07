@@ -35,10 +35,18 @@ python -m tensorrt_model_connect build /path/to/Cosmos3-Edge \
 ```
 
 The family selects the optional native Edge SDK at MC build time. Configure MC
-with `TRTMC_ENABLE_EDGELLM=ON` to use the default 0.12 SDK. For the older
-release, also set `TRTMC_EDGELLM_RELEASE=0.11.0`. Use a local SDK
+with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK, or add
+`TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch during migration.
+The runtime requires a bundle built for its SDK patch. For 0.11, set
+`TRTMC_EDGELLM_RELEASE=0.11.0`. Use a local SDK
 built for the worker's GPU, CUDA and TensorRT. Compatible Python tools can
-come from the official wheel or source. To name an isolated interpreter:
+come from the official wheel or source. On 0.12.1, the family command also accepts
+`--edge-build-flow onnx`. This runs the official reasoning exporter, then the
+installed SDK's LLM and visual builders. The resulting bundle contains embedded
+engine weights and the token embedding, not a second copy of the checkpoint.
+Checkpoint-direct remains the default; native fallback does not use ONNX.
+
+To name an isolated interpreter:
 
 ```sh
 trtmc cosmos3_edge build "$MODEL_DIR" --task image_video_text_to_text \
@@ -47,7 +55,7 @@ trtmc cosmos3_edge build "$MODEL_DIR" --task image_video_text_to_text \
 ```
 
 The family verifies the installed builder before invoking it. A Python wheel
-does not replace the native SDK; a build does not install packages. The 0.12
+does not replace the native SDK; a build does not install packages. The checkpoint-direct
 adapter requests the LLM and visual components, reads reasoning shards in
 place, and packages only the indexed shards plus the root checkpoint metadata.
 
@@ -68,7 +76,7 @@ binaries still require a compatible target GPU and software stack.
 The default sequence capacity is 2048. The selected capacity covers prompt and
 output; over-capacity requests fail instead of silently shortening generation.
 Indexed checkpoint shards may live in nested directories or a standard Hugging
-Face snapshot cache. Only reasoning-indexed shards are packaged, without a
+Face snapshot cache. For checkpoint-direct, only reasoning-indexed shards are packaged, without a
 second staging copy; unrelated VAE assets are not needed. Original shard files
 can contain other tensors, but only indexed reasoning weights are loaded.
 
@@ -96,6 +104,12 @@ of ignoring them. Requests do not expose tool calls or policy-generation control
 The independent oracle is Transformers FP32 with eager attention and TF32
 disabled, using the same checkpoint, prompt, pixels, frame selection and timestamps.
 The unchanged normalized text edit-distance limit is **0.15**.
+
+On 0.12.1, both Edge flows and the native fallback match the reference text
+and tokens on the two chat prompts and the still image. All six inputs run.
+Video and raw continuation miss the gate on all three routes; mixed image/video
+passes only on native. See the [per-route scores](../../website/docs/models-recipes/cosmos3-edge-llm.md#0121-fp16-results).
+
 
 ### 0.12 results
 
