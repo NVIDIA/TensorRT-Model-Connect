@@ -38,6 +38,18 @@ void rejects(F test, const char* message) {
     throw std::runtime_error(message);
 }
 
+template <class F>
+void rejects_with(F test, std::string_view expected_error, const char* message) {
+    try {
+        test();
+    } catch (const std::exception& error) {
+        require(std::string_view(error.what()).find(expected_error) != std::string_view::npos,
+                message);
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
 std::unique_ptr<ITokenizer> load_tokenizer(const Json& data, std::int32_t vocab_limit = 512) {
     auto json = data.dump();
     return CreateBpeTokenizer(json.data(), json.size(), vocab_limit);
@@ -93,8 +105,8 @@ void tokenizer_parity(const Json& fixture) {
 
     auto terminated = layout.dump();
     terminated.append("\0{}", 3);
-    rejects([&] { CreateBpeTokenizer(terminated.data(), terminated.size(), 512); },
-            "accepted tokenizer bytes after a raw NUL");
+    rejects_with([&] { CreateBpeTokenizer(terminated.data(), terminated.size(), 512); }, "raw NUL",
+                 "tokenizer must report the raw NUL in the input");
 
     bool early_rejection = false;
     try {
@@ -190,7 +202,13 @@ void wav_chunks() {
     auto invalid = bytes;
     invalid[4] = 48;
     std::istringstream bad(invalid);
-    rejects([&] { read_pcm16_wav(bad); }, "accepted a chunk larger than its RIFF bounds");
+    rejects_with([&] { read_pcm16_wav(bad); }, "RIFF length",
+                 "physical PCM bytes beyond the RIFF length must be rejected");
+    invalid = bytes;
+    invalid[16] = 127;
+    std::istringstream oversized_chunk(invalid);
+    rejects_with([&] { read_pcm16_wav(oversized_chunk); }, "chunk exceeds",
+                 "chunk size must be checked even with a correct RIFF length");
     std::istringstream truncated(bytes.substr(0, bytes.size() - 1));
     rejects([&] { read_pcm16_wav(truncated); }, "accepted a truncated WAV");
 }
@@ -222,8 +240,8 @@ void runtime_config_document() {
     require(parse_runtime_config({text.begin(), text.end()}).capacity == 1024,
             "JSON with trailing whitespace is valid");
     text.append("\0{}", 3);
-    rejects([&] { parse_runtime_config({text.begin(), text.end()}); },
-            "accepted runtime config bytes after raw NUL");
+    rejects_with([&] { parse_runtime_config({text.begin(), text.end()}); }, "raw NUL",
+                 "runtime config must report the raw NUL in the input");
 }
 
 void stream_completion_failures() {
