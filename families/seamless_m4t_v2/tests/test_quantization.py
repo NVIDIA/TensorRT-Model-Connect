@@ -215,9 +215,10 @@ def _request(tmp_path, **change):
 @pytest.mark.parametrize(
     "change, error",
     [
-        ({"quantization": "int8"}, "fp32 text translation"),
-        ({"quantization": "nvfp4"}, "fp32 text translation"),
-        ({"quantization": "fp8", "precision": "fp16"}, "fp32 text translation"),
+        ({"quantization": "int8"}, "fp16 or fp32 text translation"),
+        ({"quantization": "nvfp4"}, "fp16 or fp32 text translation"),
+        ({"quantization": "fp8", "precision": "fp16"}, "pass --precision fp32"),
+        ({"precision": "bf16"}, "fp16 \\(default\\) or fp32"),
     ],
 )
 def test_build_rejects_unsupported_quantization_requests(tmp_path, change, error):
@@ -297,7 +298,7 @@ def _tiny_model():
     return cfg, weights
 
 
-def test_tiny_fp8_engines_have_fp8_weights_and_track_fp32(monkeypatch):
+def test_tiny_fp16_and_fp8_engines_track_fp32(monkeypatch):
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     pytest.importorskip("transformers")
@@ -325,10 +326,14 @@ def test_tiny_fp8_engines_have_fp8_weights_and_track_fp32(monkeypatch):
         return [1] * count + [0] * (length - count)
 
     logits = {}
-    for name, quant in (("fp32", None), ("fp8", recipe)):
+    for name, quant, precision in (
+        ("fp32", None, "fp32"),
+        ("fp16", None, "fp16"),
+        ("fp8", recipe, "fp32"),
+    ):
         engines = [
             runtime.deserialize_cuda_engine(
-                build_engine(weights, cfg, length, decoder=d, quant=quant)
+                build_engine(weights, cfg, length, decoder=d, quant=quant, precision=precision)
             )
             for d in (False, True)
         ]
@@ -375,6 +380,7 @@ def test_tiny_fp8_engines_have_fp8_weights_and_track_fp32(monkeypatch):
             rows.append(output.clone())
         torch.cuda.synchronize()
         logits[name] = torch.cat(rows)
-    assert torch.isfinite(logits["fp8"]).all()
-    cosine = torch.nn.functional.cosine_similarity(logits["fp8"], logits["fp32"], dim=-1)
-    assert cosine.min() > 0.98, cosine
+    for name, minimum in (("fp16", 0.999), ("fp8", 0.98)):
+        assert torch.isfinite(logits[name]).all(), name
+        cosine = torch.nn.functional.cosine_similarity(logits[name], logits["fp32"], dim=-1)
+        assert cosine.min() > minimum, (name, cosine)

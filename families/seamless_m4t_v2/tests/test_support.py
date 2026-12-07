@@ -8,3 +8,4 @@ def test_seamless_m4t_v2_checkpoint_has_one_owner():
     assert family == "seamless_m4t_v2"
     assert support.tasks == ("text_translation",)
     assert support.default_task == "text_translation"
+    assert support.default_precision == "fp16"

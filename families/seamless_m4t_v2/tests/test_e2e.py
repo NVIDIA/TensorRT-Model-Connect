@@ -3,10 +3,10 @@
 
 """Pinned SeamlessM4T v2 native multilingual text translation parity.
 
-The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. An
-FP8 bundle (``quantization`` in the manifest) must start with the reference's
-first ``min_equal_prefix_tokens`` tokens, end with the end-of-sequence token
-and contain the expected word of each input.
+The FP16 (default) and FP32 bundles must reproduce the Hugging Face FP32 greedy
+tokens exactly. An FP8 bundle (``quantization`` in the manifest) must start with
+the reference's first ``min_equal_prefix_tokens`` tokens, end with the
+end-of-sequence token and contain the expected word of each input.
 """
 
 from __future__ import annotations
