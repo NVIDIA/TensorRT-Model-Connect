@@ -17,7 +17,7 @@ def test_checkpoint_identity_selects_keypoint_points():
     assert support is not None
     assert support.tasks == ("image_text_to_points",)
     assert support.default_task == "image_text_to_points"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_related_vision_checkpoints_are_not_claimed():
