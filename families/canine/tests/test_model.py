@@ -17,8 +17,8 @@ from tensorrt_model_connect import BuildRequest
 @pytest.mark.parametrize(
     ("options", "error"),
     [
-        ({"precision": "fp16"}, "requires the trt backend and FP32 precision"),
-        ({"precision": "bf16"}, "requires the trt backend and FP32 precision"),
+        ({"precision": "bf16"}, "requires the trt backend and fp16 or fp32 precision"),
+        ({"precision": "int8"}, "requires the trt backend and fp16 or fp32 precision"),
         ({"max_sequence_length": 3}, "sequence length must be between 4 and 2048"),
         ({"max_sequence_length": 2049}, "sequence length must be between 4 and 2048"),
         ({"max_batch_size": 2}, "requires batch, tensor and context parallel sizes of one"),
