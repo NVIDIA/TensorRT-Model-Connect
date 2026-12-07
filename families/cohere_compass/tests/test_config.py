@@ -5,6 +5,8 @@ import copy
 
 import pytest
 
+from families.cohere_compass.tokenizer_contract import _require_chat_tokens
+
 from families.cohere_compass.config import parse_config
 
 
@@ -86,6 +88,12 @@ def test_supports_interleaving_and_deepstack(config):
         ("vision_config", "num_position_embeddings", 15, "num_position_embeddings"),
         ("vision_config", "deepstack_visual_indexes", [0, 0], "deepstack_visual_indexes"),
         ("vision_config", "out_hidden_size", 32, "out_hidden_size"),
+        ("vision_config", "patch_size", 65, "patch_size"),
+        ("vision_config", "temporal_patch_size", 9, "temporal_patch_size"),
+        ("vision_config", "spatial_merge_size", 9, "spatial_merge_size"),
+        ("vision_config", "num_position_embeddings", 513**2, "num_position_embeddings"),
+        ("text_config", "hidden_size", 8193, "hidden_size"),
+        ("text_config", "sliding_window", 524289, "sliding_window"),
     ],
 )
 def test_rejects_incompatible_config(config, section, field, value, error):
@@ -111,3 +119,20 @@ def test_nested_boolean_does_not_accept_integer(config):
     config["fusion_config"]["patch_embeddings"] = 1
     with pytest.raises(ValueError, match="fusion_config"):
         parse_config(config)
+
+
+def test_chat_template_requires_exact_media_and_terminator_ids(config):
+    cfg = parse_config(config)
+    tokens = {
+        "<|START_OF_TURN_TOKEN|>": [9, False],
+        "<|USER_TOKEN|>": [10, False],
+        "<|CHATBOT_TOKEN|>": [11, False],
+        "<|END_OF_TURN_TOKEN|>": [3, True],
+        "<|VISION_START|>": [4, True],
+        "<|VISION_END|>": [5, True],
+        "<|IMAGE_PAD|>": [6, True],
+    }
+    _require_chat_tokens(tokens, cfg)
+    tokens["<|IMAGE_PAD|>"] = [8, True]
+    with pytest.raises(ValueError, match="IMAGE_PAD"):
+        _require_chat_tokens(tokens, cfg)

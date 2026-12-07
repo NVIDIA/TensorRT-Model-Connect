@@ -75,6 +75,6 @@ def define_vision(network, profile, cfg, weights, max_patches):
             "vision_cos": dim,
             "vision_sin": dim,
         },
-        (unit, min(max_patches, 256), max_patches),
+        (unit, min(max_patches, max(unit, 256 // unit * unit)), max_patches),
     )
     return g

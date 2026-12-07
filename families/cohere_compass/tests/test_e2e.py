@@ -155,7 +155,15 @@ def test_checkpoint_generation_e2e(case_name, request, tmp_path):
     expected = _reference(case, image)
     binary = _required_path("TRTMC_BINARY")
     runtime = _required_path("TRTMC_RUNTIME_ROOT", directory=True)
-    record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
+    record_evidence(
+        "inputs",
+        {
+            "image": image,
+            "prompt": case["prompt"],
+            "max_new_tokens": case["max_new_tokens"],
+            "temperature": 0,
+        },
+    )
     with evidence_stage("build"):
         bundle = request.getfixturevalue("original_bundle")
     with evidence_stage("native"):

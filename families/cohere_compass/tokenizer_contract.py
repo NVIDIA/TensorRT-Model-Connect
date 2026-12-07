@@ -175,18 +175,32 @@ def _require_bos(root, added, bos):
         raise ValueError("expected identity tokenization with the declared BOS available")
 
 
+def _require_chat_tokens(added, cfg):
+    media_and_terminator = {
+        "<|END_OF_TURN_TOKEN|>": cfg.text.eos_token_id,
+        "<|VISION_START|>": cfg.vision_start_token_id,
+        "<|VISION_END|>": cfg.vision_end_token_id,
+        "<|IMAGE_PAD|>": cfg.image_token_id,
+    }
+    for token, token_id in media_and_terminator.items():
+        if added.get(token) != [token_id, True]:
+            raise ValueError(f"tokenizer must map {token} to the configured special token")
+    for token in ("<|START_OF_TURN_TOKEN|>", "<|USER_TOKEN|>", "<|CHATBOT_TOKEN|>"):
+        if token not in added or added[token][1]:
+            raise ValueError(f"tokenizer must provide {token} as an added chat token")
+
+
 def load_tokenizer(path, cfg):
     root = read_object(path)
     model = _require_structure(root)
     vocab = model.get("vocab")
-    byte_map = _base_vocabulary(vocab, cfg.vocab_size)
-    added = _added_tokens(root.get("added_tokens"), vocab, cfg.vocab_size)
+    byte_map = _base_vocabulary(vocab, cfg.text.vocab_size)
+    added = _added_tokens(root.get("added_tokens"), vocab, cfg.text.vocab_size)
     if byte_map.keys() & added.keys():
         raise ValueError("an added token cannot replace a base byte token")
     merges = _merges(model.get("merges"), vocab, added)
-    _require_bos(root, added, cfg.bos_token_id)
-    if cfg.eos_token_id not in {index for index, _ in added.values()}:
-        raise ValueError("tokenizer does not declare the configured EOS token")
+    _require_bos(root, added, cfg.text.bos_token_id)
+    _require_chat_tokens(added, cfg)
     by_id = [[] for _ in range(len(vocab))]
     for token, index in vocab.items():
         if token in added:

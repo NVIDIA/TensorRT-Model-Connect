@@ -118,10 +118,10 @@ def _text_config(raw):
         or any(layer not in ("sliding_attention", "full_attention") for layer in layer_types)
     ):
         raise ValueError("layer_types must identify each decoder layer")
-    width = _integer(raw, "hidden_size")
+    width = _integer(raw, "hidden_size", 1, 8192)
     heads = _integer(raw, "num_attention_heads")
     kv_heads = _integer(raw, "num_key_value_heads")
-    head_dim = _integer(raw, "head_dim")
+    head_dim = _integer(raw, "head_dim", 2, 256)
     if heads % kv_heads:
         raise ValueError("num_key_value_heads must divide num_attention_heads")
     if head_dim % 2 or heads * head_dim != width:
@@ -145,7 +145,7 @@ def _text_config(raw):
         sliding_layers=tuple(layer == "sliding_attention" for layer in layer_types),
         rope_theta=theta,
         rope_axes=_rope_axes(rope, head_dim),
-        sliding_window=_integer(raw, "sliding_window"),
+        sliding_window=_integer(raw, "sliding_window", 1, 524288),
         max_positions=_integer(raw, "max_position_embeddings"),
         norm_epsilon=_positive(raw, "layer_norm_eps"),
         logit_scale=_positive(raw, "logit_scale"),
@@ -166,9 +166,9 @@ def _vision_config(raw, text):
     )
     width = _integer(raw, "hidden_size")
     heads = _integer(raw, "num_heads")
-    if width % (4 * heads):
-        raise ValueError("vision hidden_size must be divisible by four times num_heads")
-    positions = _integer(raw, "num_position_embeddings")
+    if width % (4 * heads) or width // heads > 256:
+        raise ValueError("vision hidden_size must give a supported head width divisible by four")
+    positions = _integer(raw, "num_position_embeddings", 1, 512**2)
     position_side = isqrt(positions)
     if position_side**2 != positions:
         raise ValueError("num_position_embeddings must be a square grid")
@@ -188,9 +188,9 @@ def _vision_config(raw, text):
         position_side=position_side,
         depth=depth,
         deepstack_layers=tuple(indices),
-        patch_size=_integer(raw, "patch_size"),
-        temporal_patch_size=_integer(raw, "temporal_patch_size"),
-        merge_size=_integer(raw, "spatial_merge_size"),
+        patch_size=_integer(raw, "patch_size", 1, 64),
+        temporal_patch_size=_integer(raw, "temporal_patch_size", 1, 8),
+        merge_size=_integer(raw, "spatial_merge_size", 1, 8),
     )
 
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "engine_contract.h"
 #include "prepare.h"
 
 #include <cmath>
@@ -17,6 +18,23 @@ void require(bool condition, const char* message) {
 }
 
 int main() {
+    const Binding patches{"patches", trtmc::DType::kFloat32, {4, 1536}, {4096, 1536}};
+    require_binding(patches, trtmc::DType::kFloat32, patches.minimum, patches.maximum);
+    bool rejected = false;
+    try {
+        require_binding(patches, trtmc::DType::kFloat32, patches.minimum, {4096, 512});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "mismatched binding dimension must fail before inference");
+    rejected = false;
+    try {
+        require_binding(patches, trtmc::DType::kBFloat16, patches.minimum, patches.maximum);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "mismatched binding dtype must fail before inference");
+
     using trtmc::internal::ImageFormat;
     using trtmc::internal::ImageView;
     const std::uint8_t pixels[]{255, 0, 10, 0, 255, 20, 30, 0, 255, 40, 50, 60};

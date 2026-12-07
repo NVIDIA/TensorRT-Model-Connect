@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "engine_contract.h"
 #include "pipeline.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
@@ -81,6 +82,79 @@ std::unique_ptr<ITrtModule> load(const FamilyContext& context, const char* name)
     return module;
 }
 
+void validate_engine(const ITrtModule& module, const std::vector<Binding>& inputs,
+                     const std::vector<Binding>& outputs) {
+    if (module.input_info().size() != inputs.size() ||
+        module.output_info().size() != outputs.size() || module.optimization_profile_count() != 1 ||
+        module.profile_idx() != 0)
+        throw std::invalid_argument(
+            "Cohere Compass engine has an unexpected I/O inventory or profile");
+    for (const auto& input : inputs) {
+        if (!module.has_input(input.name))
+            throw std::invalid_argument("Cohere Compass engine input is missing: " + input.name);
+        if (module.input_is_dynamic(input.name)) {
+            require_binding(input, module.tensor_dtype(input.name),
+                            module.input_profile_shape(input.name, 0, ProfileShapeSelector::kMin),
+                            module.input_profile_shape(input.name, 0, ProfileShapeSelector::kMax));
+        } else {
+            const auto shape = module.tensor_shape(input.name);
+            require_binding(input, module.tensor_dtype(input.name), shape, shape);
+        }
+    }
+    for (const auto& output : outputs) {
+        if (!module.has_output(output.name))
+            throw std::invalid_argument("Cohere Compass engine output is missing: " + output.name);
+        const auto shape = module.tensor_shape(output.name);
+        require_binding(output, module.tensor_dtype(output.name), shape, shape);
+    }
+}
+
+void validate_vision(const ITrtModule& engine, const RuntimeConfig& cfg) {
+    const auto& vision = cfg.vision;
+    const int unit = vision.merge * vision.merge;
+    const int maximum = vision.max_patches;
+    const int patch_width = 3 * vision.temporal * vision.patch * vision.patch;
+    const auto rows = [&](std::string name, DType dtype, int columns) {
+        return Binding{std::move(name), dtype, {unit, columns}, {maximum, columns}};
+    };
+    const std::vector<Binding> inputs{
+        rows("patches", DType::kFloat32, patch_width),
+        rows("position_indices", DType::kInt32, 4),
+        rows("position_factors", DType::kFloat32, 4),
+        rows("vision_cos", DType::kFloat32, vision.head_dim),
+        rows("vision_sin", DType::kFloat32, vision.head_dim),
+    };
+    const Shape feature_shape{maximum / unit, cfg.width};
+    std::vector<Binding> outputs{{"features", DType::kFloat32, feature_shape, feature_shape}};
+    for (int i = 0; i < cfg.deepstack; ++i)
+        outputs.push_back(
+            {"deepstack_" + std::to_string(i), DType::kFloat32, feature_shape, feature_shape});
+    validate_engine(engine, inputs, outputs);
+}
+
+void validate_decoder(const ITrtModule& engine, const RuntimeConfig& cfg) {
+    const int max = cfg.max_tokens;
+    const auto rows = [&](std::string name, DType dtype, int columns) {
+        return Binding{std::move(name), dtype, {1, columns}, {max, columns}};
+    };
+    std::vector<Binding> inputs{
+        {"token_ids", DType::kInt32, {1}, {max}},
+        {"last_token", DType::kInt32, {1}, {1}},
+        rows("image_mask", DType::kInt32, 1),
+        rows("image_features", DType::kFloat32, cfg.width),
+        rows("text_cos", DType::kFloat32, cfg.head_dim),
+        rows("text_sin", DType::kFloat32, cfg.head_dim),
+    };
+    for (int i = 0; i < cfg.deepstack; ++i)
+        inputs.push_back(rows("deepstack_" + std::to_string(i), DType::kFloat32, cfg.width));
+    if (cfg.full_attention)
+        inputs.push_back({"causal_mask", DType::kFloat32, {1, 1, 1}, {1, max, max}});
+    if (cfg.sliding_attention)
+        inputs.push_back({"sliding_mask", DType::kFloat32, {1, 1, 1}, {1, max, max}});
+    const Shape logits{1, cfg.vocab};
+    validate_engine(engine, inputs, {{"logits", DType::kFloat32, logits, logits}});
+}
+
 ITask* create(const FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("cohere_compass does not support --kv-cache-size");
@@ -95,7 +169,9 @@ ITask* create(const FamilyContext& context) {
         settings.image_id >= tokenizer->vocabulary_size())
         throw std::invalid_argument("Cohere Compass special token is outside the tokenizer");
     auto vision = load(context, "vision.plan");
+    validate_vision(*vision, settings);
     auto decoder = load(context, "decoder.plan");
+    validate_decoder(*decoder, settings);
     return new Pipeline(std::move(vision), std::move(decoder), std::move(tokenizer),
                         std::move(settings));
 }

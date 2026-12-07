@@ -34,7 +34,7 @@ def _image_profile(raw, cfg):
     if not isinstance(size, dict):
         raise ValueError("expected image processor size bounds")
     lo, hi = size.get("shortest_edge"), size.get("longest_edge")
-    if type(lo) is not int or type(hi) is not int or not unit <= lo <= hi:
+    if type(lo) is not int or type(hi) is not int or not unit <= lo <= hi <= 16777216:
         raise ValueError("invalid image processor pixel bounds")
     limit = min(MAX_PATCHES, hi // cfg.patch_size**2)
     limit -= limit % cfg.merge_size**2
@@ -109,7 +109,7 @@ def build(request, writer):
     generation = read_object(directory / "generation_config.json")
     if generation.get("eos_token_id") != [cfg.text.eos_token_id]:
         raise ValueError("generation_config.json must agree with the model EOS token")
-    tokenizer = load_tokenizer(directory / "tokenizer.json", cfg.text)
+    tokenizer = load_tokenizer(directory / "tokenizer.json", cfg)
     weights = Checkpoint(directory, cfg)
 
     from .decoder import define_decoder
