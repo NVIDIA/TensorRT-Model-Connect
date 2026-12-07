@@ -646,6 +646,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string decode(const std::vector<int32_t>& ids) const override {
+        if (mDecoderType == DecoderType::kSequence)
+            return decode_sequence(ids);
         std::string joined = join_vocab_tokens(ids);
         switch (mDecoderType) {
         case DecoderType::kByteLevel:
@@ -653,7 +655,7 @@ class BpeTokenizer final : public ITokenizer {
         case DecoderType::kMetaspace:
             return decode_metaspace(joined);
         case DecoderType::kSequence:
-            return decode_sequence(joined);
+            break;
         }
         return byte_decode(joined);
     }
@@ -905,18 +907,35 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Sequence decoder (SentencePiece BPE models: LLaMA, Mistral, Phi-3) ───
 
-    std::string decode_sequence(const std::string& joined) const {
-        std::string text = joined;
-        // Step 1: Apply Replace operations (e.g. ▁ → space)
-        for (const auto& rep : mSeqDecoderReplaces) {
-            text = string_replace_all(text, rep.pattern, rep.content);
+    std::string decode_sequence(const std::vector<int32_t>& ids) const {
+        std::string text;
+        std::string bytes;
+        const auto flush = [&]() {
+            if (is_valid_utf8(bytes)) {
+                text += bytes;
+            } else {
+                for (std::size_t i = 0; i < bytes.size(); ++i)
+                    text += "\xef\xbf\xbd";
+            }
+            bytes.clear();
+        };
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<std::size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            auto token = mVocab[id];
+            for (const auto& rep : mSeqDecoderReplaces)
+                token = string_replace_all(token, rep.pattern, rep.content);
+            const int byte = mSeqDecoderByteFallback && token.size() == 6
+                                 ? try_parse_byte_token(token, 0)
+                                 : -1;
+            if (byte >= 0) {
+                bytes.push_back(static_cast<char>(byte));
+            } else {
+                flush();
+                text += token;
+            }
         }
-        // Step 2: ByteFallback — convert <0xXX> tokens to raw bytes
-        if (mSeqDecoderByteFallback) {
-            text = apply_byte_fallback(text);
-        }
-        // Step 3: Fuse is implicit (tokens already joined)
-        // Step 4: Strip leading space
+        flush();
         if (mSeqDecoderStripLeft && !text.empty() && text[0] == ' ') {
             text.erase(0, 1);
         }
@@ -966,21 +985,15 @@ class BpeTokenizer final : public ITokenizer {
         return (h << 4) | l;
     }
 
-    static std::string apply_byte_fallback(const std::string& text) {
-        std::string result;
-        result.reserve(text.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            int byte_val = try_parse_byte_token(text, pos);
-            if (byte_val >= 0) {
-                result.push_back(static_cast<char>(byte_val));
-                pos += 6;
-            } else {
-                result.push_back(text[pos]);
-                ++pos;
-            }
+    static bool is_valid_utf8(const std::string& bytes) {
+        for (std::size_t pos = 0; pos < bytes.size();) {
+            const auto start = pos;
+            const auto cp = utf8_to_char32(bytes, pos);
+            if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ||
+                bytes.substr(start, pos - start) != utf32_to_utf8(cp))
+                return false;
         }
-        return result;
+        return true;
     }
 
     // ─── Byte-level encoding ───

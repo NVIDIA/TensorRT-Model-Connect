@@ -236,7 +236,7 @@ def compile_engine(config, weights, capacity, verbose=False):
     plan = builder.build_serialized_network(network, options)
     if plan is None:
         raise RuntimeError("minicpm3 TensorRT decoder build failed")
-    return bytes(plan)
+    return plan
 
 
 def build(request, writer):
@@ -263,7 +263,8 @@ def build(request, writer):
         raise ValueError("minicpm3 sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)
     writer.set_header(family="minicpm3", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    plan = compile_engine(config, weights, capacity, request.verbose)
+    writer.add_bytes("decoder.plan", memoryview(plan))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "key_width": key_width, "value_width": value_width, "max_sequence_length": capacity,
