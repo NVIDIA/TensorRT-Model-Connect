@@ -1,0 +1,24 @@
+{
+  "name": "video-llava-7b-image-video-bf16",
+  "hf_id": "LanguageBind/Video-LLaVA-7B-hf",
+  "hf_revision": "4cf9d8cfc76a54f46a4cb43be5368b46b7f0d736",
+  "bundle": "video-llava-image-video.bundle",
+  "family": "video_llava",
+  "task": "image_video_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "video-llava-7b-image-video-bf16",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "num_frames": 4,
+      "prompt": "What color is the moving square in the video? Answer with one word.",
+      "expected_answer": "red",
+      "reference_backend": "hf_transformers",
+      "reference_precision": "bf16",
+      "oracle": "token_exact"
+    }
+  ]
+}
