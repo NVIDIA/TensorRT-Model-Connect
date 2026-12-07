@@ -204,15 +204,23 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         plan = bundle_plan(bundle)
         for item in expected:
             actual = execute(plan, {"pixel_values": item["pixels"]})
+            # Close encoder proposal scores can permute decoder queries. Align
+            # the detections by box geometry and require a one-to-one match.
+            boxes = actual["pred_boxes"].numpy()
+            reference_boxes = item["pred_boxes"]
+            distances = np.abs(boxes[:, :, None, :] - reference_boxes[:, None, :, :]).sum(axis=-1)
+            matches = distances.argmin(axis=-1)
+            assert all(np.unique(indices).size == reference_boxes.shape[1] for indices in matches)
+            batch = np.arange(boxes.shape[0])[:, None]
             np.testing.assert_allclose(
                 actual["logits"].numpy(),
-                item["logits"],
+                item["logits"][batch, matches],
                 atol=case["logits_atol"],
                 rtol=case["logits_rtol"],
             )
             np.testing.assert_allclose(
-                actual["pred_boxes"].numpy(),
-                item["pred_boxes"],
+                boxes,
+                reference_boxes[batch, matches],
                 atol=case["boxes_atol"],
                 rtol=case["boxes_rtol"],
             )
