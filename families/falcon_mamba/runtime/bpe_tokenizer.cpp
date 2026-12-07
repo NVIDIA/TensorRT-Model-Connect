@@ -220,7 +220,15 @@ class BpeTokenizer final : public ITokenizer {
         if (mExplicitByteLevel) {
             encode_bytelevel(text, result);
         } else if (mIsMetaspace) {
-            encode_bpe_piece(split_codepoints(normalize_metaspace(text)), result);
+            encode_metaspace(text, result);
+        } else if (mRemoveSpaceDelimiter) {
+            std::string_view remaining(text);
+            for (auto space = remaining.find(' '); space != std::string_view::npos;
+                 space = remaining.find(' ')) {
+                encode_bpe_piece(split_codepoints(remaining.substr(0, space)), result);
+                remaining.remove_prefix(space + 1);
+            }
+            encode_bpe_piece(split_codepoints(remaining), result);
         } else {
             encode_bpe_piece(split_codepoints(text), result);
         }
@@ -262,7 +270,7 @@ class BpeTokenizer final : public ITokenizer {
         case DecoderType::kByteLevel:
             return decode_bytelevel(ids);
         case DecoderType::kMetaspace:
-            return decode_metaspace(join_vocab_tokens(ids));
+            return decode_metaspace(ids);
         case DecoderType::kSequence:
             return decode_sequence(ids);
         }
@@ -336,7 +344,8 @@ class BpeTokenizer final : public ITokenizer {
                 text = replace_whitespace_runs(text, step.content);
                 break;
             case NormalizerOperation::kPrepend:
-                text.insert(0, step.content);
+                if (!text.empty())
+                    text.insert(0, step.content);
                 break;
             }
         }
@@ -439,15 +448,25 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Encoding helpers ───
 
-    std::string normalize_metaspace(const std::string& text) const {
+    void encode_metaspace(const std::string& text, std::vector<int32_t>& result) const {
         auto normalized = string_replace_all(text, " ", mMetaspaceReplacement);
         if (mMetaspacePrepend &&
             normalized.compare(0, mMetaspaceReplacement.size(), mMetaspaceReplacement) != 0)
             normalized.insert(0, mMetaspaceReplacement);
-        return normalized;
+        const std::string_view span(normalized);
+        size_t start = 0;
+        if (mMetaspaceSplit) {
+            for (auto marker = span.find(mMetaspaceReplacement); marker != std::string_view::npos;
+                 marker = span.find(mMetaspaceReplacement, marker + mMetaspaceReplacement.size())) {
+                if (marker != start)
+                    encode_bpe_piece(split_codepoints(span.substr(start, marker - start)), result);
+                start = marker;
+            }
+        }
+        encode_bpe_piece(split_codepoints(span.substr(start)), result);
     }
 
-    static std::vector<std::string> split_codepoints(const std::string& text) {
+    static std::vector<std::string> split_codepoints(std::string_view text) {
         std::vector<std::string> symbols;
         const auto* cursor = text.data();
         const auto* end = cursor + text.size();
@@ -459,10 +478,17 @@ class BpeTokenizer final : public ITokenizer {
         return symbols;
     }
 
+    int32_t model_token_id(const std::string& token) const {
+        const auto it = mTokenToId.find(token);
+        if (it == mTokenToId.end() || static_cast<size_t>(it->second) >= mModelVocabSize)
+            return -1;
+        return it->second;
+    }
+
     std::vector<std::string> resolve_bpe_symbols(std::vector<std::string> symbols) const {
         std::vector<std::string> result;
         for (auto& symbol : symbols) {
-            if (mTokenToId.count(symbol)) {
+            if (model_token_id(symbol) >= 0) {
                 result.push_back(std::move(symbol));
                 continue;
             }
@@ -472,7 +498,7 @@ class BpeTokenizer final : public ITokenizer {
             for (const unsigned char byte : symbol) {
                 char token[7];
                 std::snprintf(token, sizeof(token), "<0x%02X>", static_cast<unsigned int>(byte));
-                if (!mTokenToId.count(token)) {
+                if (model_token_id(token) < 0) {
                     result.resize(previous);
                     break;
                 }
@@ -486,9 +512,9 @@ class BpeTokenizer final : public ITokenizer {
         if (!symbols.empty() && !mEndOfWordSuffix.empty())
             symbols.back() += mEndOfWordSuffix;
         for (const auto& token : apply_merges(resolve_bpe_symbols(std::move(symbols)))) {
-            const auto it = mTokenToId.find(token);
-            if (it != mTokenToId.end())
-                result.push_back(it->second);
+            const auto id = model_token_id(token);
+            if (id >= 0)
+                result.push_back(id);
         }
     }
 
@@ -531,27 +557,15 @@ class BpeTokenizer final : public ITokenizer {
         return joined;
     }
 
-    std::string decode_metaspace(const std::string& joined) const {
+    std::string decode_metaspace(const std::vector<int32_t>& ids) const {
         std::string result;
-        const std::string g_char = utf32_to_utf8(0x0120);
-        const std::string spiece_char = "\xe2\x96\x81"; // U+2581
-        size_t pos = 0;
-        while (pos < joined.size()) {
-            if (pos + g_char.size() <= joined.size() &&
-                joined.compare(pos, g_char.size(), g_char) == 0) {
-                result.push_back(' ');
-                pos += g_char.size();
-            } else if (pos + spiece_char.size() <= joined.size() &&
-                       joined.compare(pos, spiece_char.size(), spiece_char) == 0) {
-                result.push_back(' ');
-                pos += spiece_char.size();
-            } else {
-                result.push_back(joined[pos]);
-                ++pos;
-            }
-        }
-        if (!result.empty() && result[0] == ' ') {
-            result.erase(0, 1);
+        bool first = true;
+        for (const auto id : ids) {
+            if (id < 0 || static_cast<size_t>(id) >= mVocab.size() || mSpecialIds.count(id))
+                continue;
+            result += string_replace_all(mVocab[id], mDecoderMetaspaceReplacement,
+                                         first && mDecoderMetaspacePrepend ? "" : " ");
+            first = false;
         }
         return result;
     }
@@ -778,11 +792,11 @@ class BpeTokenizer final : public ITokenizer {
 
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
-        mVocab.resize(vocab_size);
+        mModelVocabSize = vocab_obj.size();
+        mVocab.resize(mModelVocabSize);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            if (!id.is_number_integer() || id < 0 || id >= vocab_size || token.empty())
+            if (!id.is_number_integer() || id < 0 || id >= mModelVocabSize || token.empty())
                 throw std::runtime_error("falcon_mamba requires a dense, integer BPE vocabulary");
             const auto token_id = id.get<std::int32_t>();
             if (!mVocab[token_id].empty())
@@ -859,6 +873,8 @@ class BpeTokenizer final : public ITokenizer {
             auto& patterns = normalized ? mNormalizedAddedTokenPatterns : mAddedTokenPatterns;
             if (normalized)
                 content = normalize_text(content);
+            if (content.empty())
+                throw std::runtime_error("falcon_mamba added token normalizes to empty text");
             patterns.push_back({std::move(content), id, tok.value("single_word", false),
                                 tok.value("lstrip", false), tok.value("rstrip", false)});
         }
@@ -910,12 +926,22 @@ class BpeTokenizer final : public ITokenizer {
         mPreTokenizerPattern = compile_regex(pattern);
     }
 
-    static bool is_space_split_pre_tokenizer(const nlohmann::json& pt, const std::string& pt_type) {
-        if (pt_type != "Split")
+    static std::string metaspace_replacement(const nlohmann::json& stage) {
+        auto replacement = stage.value("replacement", "\xe2\x96\x81");
+        if (icu::UnicodeString::fromUTF8(replacement).countChar32() != 1)
+            throw std::runtime_error(
+                "falcon_mamba requires a single Metaspace replacement character");
+        return replacement;
+    }
+
+    static bool metaspace_prepends(const nlohmann::json& stage) {
+        const bool add_prefix = stage.value("add_prefix_space", true);
+        const auto scheme = stage.value("prepend_scheme", add_prefix ? "always" : "never");
+        if (scheme == "never")
             return false;
-        if (!pt.contains("pattern") || !pt["pattern"].contains("String"))
-            return false;
-        return pt["pattern"]["String"].get<std::string>() == " ";
+        if (scheme == "always" && add_prefix)
+            return true;
+        throw std::runtime_error("falcon_mamba unsupported Metaspace prepend scheme: " + scheme);
     }
 
     void detect_pre_tokenizer(const nlohmann::json& j) {
@@ -940,33 +966,36 @@ class BpeTokenizer final : public ITokenizer {
             configure_pretokenizer_sequence(pt.at("pretokenizers"));
         } else if (pt_type == "Metaspace") {
             mIsMetaspace = true;
-            mMetaspaceReplacement = pt.value("replacement", "\xe2\x96\x81");
-            const auto scheme = pt.value("prepend_scheme", "");
-            mMetaspacePrepend =
-                scheme.empty() ? pt.value("add_prefix_space", true) : scheme != "never";
-        } else if (!pt_type.empty() && !is_space_split_pre_tokenizer(pt, pt_type)) {
-            throw std::runtime_error("Unsupported pre_tokenizer type: " + pt_type);
+            mMetaspaceReplacement = metaspace_replacement(pt);
+            mMetaspacePrepend = metaspace_prepends(pt);
+            mMetaspaceSplit = pt.value("split", true);
+        } else if (pt_type == "Split" && pt.at("pattern").value("String", "") == " " &&
+                   pt.value("behavior", "") == "Removed" && !pt.value("invert", false)) {
+            mRemoveSpaceDelimiter = true;
+        } else {
+            throw std::runtime_error("falcon_mamba unsupported pre_tokenizer type or settings: " +
+                                     pt_type);
         }
-    }
-
-    DecoderType classify_decoder_type(const nlohmann::json& j) const {
-        if (!j.contains("decoder") || j["decoder"].is_null()) {
-            return DecoderType::kPlain;
-        }
-        std::string dt = j["decoder"].value("type", "");
-        if (dt == "ByteLevel")
-            return DecoderType::kByteLevel;
-        if (dt == "Metaspace")
-            return DecoderType::kMetaspace;
-        if (dt == "Sequence")
-            return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
     }
 
     void detect_decoder(const nlohmann::json& j) {
-        mDecoderType = classify_decoder_type(j);
-        if (mDecoderType == DecoderType::kSequence) {
-            parse_sequence_decoder(j["decoder"]);
+        if (!j.contains("decoder") || j["decoder"].is_null()) {
+            mDecoderType = DecoderType::kPlain;
+            return;
+        }
+        const auto& decoder = j.at("decoder");
+        const auto type = decoder.at("type").get<std::string>();
+        if (type == "ByteLevel") {
+            mDecoderType = DecoderType::kByteLevel;
+        } else if (type == "Metaspace") {
+            mDecoderType = DecoderType::kMetaspace;
+            mDecoderMetaspaceReplacement = metaspace_replacement(decoder);
+            mDecoderMetaspacePrepend = metaspace_prepends(decoder);
+        } else if (type == "Sequence") {
+            mDecoderType = DecoderType::kSequence;
+            parse_sequence_decoder(decoder);
+        } else {
+            throw std::runtime_error("falcon_mamba unsupported decoder type: " + type);
         }
     }
 
@@ -1152,6 +1181,7 @@ class BpeTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
+    size_t mModelVocabSize = 0;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
@@ -1171,7 +1201,11 @@ class BpeTokenizer final : public ITokenizer {
     bool mAddSpecialTokens = false;
     bool mIsMetaspace = false;
     bool mMetaspacePrepend = true;
-    std::string mMetaspaceReplacement = "\xe2\x96\x81";
+    bool mMetaspaceSplit = true;
+    bool mRemoveSpaceDelimiter = false;
+    std::string mMetaspaceReplacement;
+    bool mDecoderMetaspacePrepend = true;
+    std::string mDecoderMetaspaceReplacement;
     bool mByteFallback = false;
     std::vector<NormalizerStep> mNormalizers;
     std::string mEndOfWordSuffix;
