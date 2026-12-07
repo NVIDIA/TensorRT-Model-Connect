@@ -75,7 +75,7 @@ def _required_path(value, label):
 
 
 def _sdk_consumer():
-    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR").resolve()
     consumer = native_build / "test_marigold_sdk_cpp"
     if not consumer.is_file():
         subprocess.run(

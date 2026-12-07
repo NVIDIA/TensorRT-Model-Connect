@@ -8,15 +8,17 @@ import pytest
 from . import test_e2e
 
 
+@pytest.mark.parametrize("relative_build_dir", [False, True])
 @pytest.mark.parametrize("already_built", [False, True])
-def test_sdk_consumer_uses_native_build_tree(tmp_path, monkeypatch, already_built):
+def test_sdk_consumer_uses_native_build_tree(tmp_path, monkeypatch, already_built, relative_build_dir):
     native_build = tmp_path / "native"
     native_build.mkdir()
     runtime_root = tmp_path / "wheel" / "bin"
     runtime_root.mkdir(parents=True)
     binary = runtime_root / "trtmc"
     binary.touch()
-    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", str(native_build))
+    monkeypatch.chdir(native_build)
+    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", "." if relative_build_dir else str(native_build))
     monkeypatch.setenv("TRTMC_RUNTIME_ROOT", str(runtime_root))
     monkeypatch.setenv("TRTMC_BINARY", str(binary))
 

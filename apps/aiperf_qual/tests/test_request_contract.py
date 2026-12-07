@@ -64,6 +64,22 @@ def test_image_edit_task_sdk_profile_uses_image_edit_defaults(monkeypatch):
     assert "intrinsic-map" in profile.excluded
 
 
+def test_super_resolution_profiles_are_excluded_from_instruction_edit_qualification(monkeypatch):
+    from trtmc_aiperf_qual import models
+    from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
+
+    root = Path(__file__).resolve().parents[3]
+    names = {
+        "swin2sr-classical-sr-x2-64-rectangle", "swin2sr-classical-sr-x2-64-square",
+    }
+    entries = [entry for entry in catalog_profiles(root) if entry.name in names]
+    assert {entry.name for entry in entries} == names
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: entries)
+    for profile in catalog(root):
+        assert profile.source == EXCLUSIONS_SOURCE
+        assert "empty prompt" in profile.excluded
+
+
 def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out():
     """An image profile with a configuration of its own states every control the pipeline would otherwise choose.
     A catalog profile without one that leaves a control unstated is left out with the controls it leaves, so a
