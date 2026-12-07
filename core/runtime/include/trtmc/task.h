@@ -621,8 +621,13 @@ class ITextGeneration : public virtual ITask {
             defaults ? defaults->default_max_new_tokens() : default_max_new_tokens();
         return generate(prompt, config);
     }
-    virtual TextResult generate(const std::string& prompt,
-                                const TextGenerationConfig& config = {}) = 0;
+    TextResult generate(const std::string& prompt) {
+        TextGenerationConfig config;
+        if (const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this))
+            config.max_new_tokens = defaults->default_max_new_tokens();
+        return generate(prompt, config);
+    }
+    virtual TextResult generate(const std::string& prompt, const TextGenerationConfig& config) = 0;
 };
 
 struct StructuredDecisionRequest {
