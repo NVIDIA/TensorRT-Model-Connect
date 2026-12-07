@@ -217,7 +217,6 @@ def _request(tmp_path, **change):
     [
         ({"quantization": "int8"}, "fp16 or fp32 text translation"),
         ({"quantization": "nvfp4"}, "fp16 or fp32 text translation"),
-        ({"quantization": "fp8", "precision": "fp16"}, "pass --precision fp32"),
         ({"precision": "bf16"}, "fp16 \\(default\\) or fp32"),
     ],
 )
@@ -299,6 +298,7 @@ def _tiny_model():
 
 
 def test_tiny_fp16_and_fp8_engines_track_fp32(monkeypatch):
+    """FP8 on the fp16 build (the default) and on the fp32 build."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     pytest.importorskip("transformers")
@@ -329,7 +329,8 @@ def test_tiny_fp16_and_fp8_engines_track_fp32(monkeypatch):
     for name, quant, precision in (
         ("fp32", None, "fp32"),
         ("fp16", None, "fp16"),
-        ("fp8", recipe, "fp32"),
+        ("fp8", recipe, "fp16"),
+        ("fp8_fp32", recipe, "fp32"),
     ):
         engines = [
             runtime.deserialize_cuda_engine(
@@ -343,7 +344,7 @@ def test_tiny_fp16_and_fp8_engines_track_fp32(monkeypatch):
                 .get_engine_information(trt.LayerInformationFormat.JSON)
                 .lower()
             )
-            assert ("fp8" in info or "e4m3" in info) == (name == "fp8"), name
+            assert ("fp8" in info or "e4m3" in info) == name.startswith("fp8"), name
 
         def ints(values):
             return torch.tensor(values, dtype=torch.int32, device="cuda")
@@ -380,7 +381,7 @@ def test_tiny_fp16_and_fp8_engines_track_fp32(monkeypatch):
             rows.append(output.clone())
         torch.cuda.synchronize()
         logits[name] = torch.cat(rows)
-    for name, minimum in (("fp16", 0.999), ("fp8", 0.98)):
+    for name, minimum in (("fp16", 0.999), ("fp8", 0.98), ("fp8_fp32", 0.98)):
         assert torch.isfinite(logits[name]).all(), name
         cosine = torch.nn.functional.cosine_similarity(logits[name], logits["fp32"], dim=-1)
         assert cosine.min() > minimum, (name, cosine)
