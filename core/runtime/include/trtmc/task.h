@@ -685,10 +685,6 @@ class IVisionLanguageGeneration : public virtual ITask {
         config.max_new_tokens = default_vision_max_new_tokens();
         return generate(prompt, image_pixels, image_height, image_width, config);
     }
-    TextResult generate_with_default_limit(const std::string& prompt, const float* image_pixels,
-                                           std::int32_t image_height, std::int32_t image_width) {
-        return generate(prompt, image_pixels, image_height, image_width);
-    }
 };
 
 class IImageGeneration : public virtual ITask {
