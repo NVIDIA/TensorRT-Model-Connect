@@ -16,9 +16,12 @@
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <deque>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace trtmc {
@@ -37,6 +40,20 @@ class ITrtActivationArena {
     virtual void end_enqueue() noexcept = 0;
     virtual void invalidate_shapes(nvinfer1::IExecutionContext* context) = 0;
     virtual void detach(nvinfer1::IExecutionContext* context) noexcept = 0;
+};
+
+void validate_serial_execution_context(const ModuleCreateOptions& options,
+                                       bool serial_execution_context);
+
+class TrtActivationArenas {
+  public:
+    explicit TrtActivationArenas(const char* backend) : backend_(backend) {}
+    std::shared_ptr<ITrtActivationArena> for_stream(cudaStream_t stream);
+
+  private:
+    const char* backend_;
+    std::mutex activation_arenas_mutex_;
+    std::map<std::pair<int, std::uintptr_t>, std::weak_ptr<ITrtActivationArena>> activation_arenas_;
 };
 
 class TrtModuleImpl final : public ITrtModule {

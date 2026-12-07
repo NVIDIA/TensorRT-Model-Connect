@@ -10,7 +10,6 @@
 
 #include "runtime/primitives/cuda_common.h"
 #include "runtime/tensorrt/trt_logger.h"
-#include "trt_activation_arena.h"
 #include "trt_module_impl.h"
 
 #include <NvInfer.h>
