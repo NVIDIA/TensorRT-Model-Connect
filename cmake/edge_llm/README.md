@@ -12,7 +12,10 @@ Use a fresh build directory with `TRTMC_ENABLE_EDGELLM=ON` and
 package or provision the [official v0.12.1 source](https://github.com/NVIDIA/TensorRT-Edge-LLM/releases/tag/v0.12.1).
 Use a matching builder environment; a 0.12.0 wheel is not a 0.12.1 builder.
 The SDK option alone does not enable a family or qualify a checkpoint.
-Rebuild NVFP4 MoE engines rather than reusing engines built with 0.12.0.
+An unported family rejects a 0.12.1 SDK receipt even with the matching Python
+builder. Wait for the family adapter to accept 0.12.1 before rebuilding its
+engines through Model Connect. For NVFP4 MoE, rebuild rather than reusing
+engines built with 0.12.0.
 
 ## Default SDK for Edge-enabled builds: 0.12.0
 
