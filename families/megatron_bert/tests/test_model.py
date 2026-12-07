@@ -44,6 +44,8 @@ def test_config_preserves_encoder_dimensions(tmp_path):
         ({"hidden_size": 7}, "divisible"),
         ({"num_attention_heads": True}, "num_attention_heads"),
         ({"is_decoder": True}, "encoder"),
+        ({"is_decoder": None}, "encoder"),
+        ({"add_cross_attention": 0}, "encoder"),
         ({"add_cross_attention": True}, "encoder"),
         ({"position_embedding_type": "relative_key"}, "absolute"),
         ({"layer_norm_eps": 0.0}, "layer_norm_eps"),
@@ -86,6 +88,24 @@ def test_reject_unsupported_build_before_checkpoint_load(tmp_path, override, err
         build(BuildRequest(**(arguments | override)), writer=None)
 
 
+def test_build_does_not_treat_zero_length_as_omitted(tmp_path):
+    """Validate an explicitly supplied window at the family entry point."""
+    from tensorrt_model_connect import BuildRequest
+
+    from ..model import build
+
+    request = BuildRequest(
+        model_dir=config_file(tmp_path),
+        output_path=tmp_path / "encoder.trtmc",
+        family="megatron_bert",
+        task="encoding",
+        precision="fp32",
+    )
+    object.__setattr__(request, "max_sequence_length", 0)
+    with pytest.raises(ValueError, match="max_sequence_length"):
+        build(request, writer=None)
+
+
 def test_config_uses_transformers_structural_defaults(tmp_path):
     """A metadata-only Megatron-BERT config inherits upstream dimensions."""
     tmp_path.joinpath("config.json").write_text('{"model_type":"megatron-bert"}', encoding="utf-8")
@@ -124,3 +144,24 @@ def test_rejects_unsupported_wordpiece_documents(field, replacement):
     _validate_tokenizer(document, 16)
     with pytest.raises(ValueError, match="WordPiece"):
         _validate_tokenizer(document | {field: replacement}, 16)
+
+
+def test_rejects_shifted_framing_on_nonempty_input(tmp_path, monkeypatch):
+    """A valid empty frame must not admit a displaced CLS on real tokens."""
+    from tokenizers.processors import TemplateProcessing
+    from transformers import AutoTokenizer, BertTokenizer
+
+    from ..model import _tokenizer
+
+    vocab = tmp_path / "vocab.txt"
+    vocab.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\ntext\n", encoding="utf-8")
+    tokenizer = BertTokenizer(vocab_file=str(vocab))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    config = EncoderConfig.load(config_file(tmp_path))
+    _tokenizer(tmp_path, config)
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="$A [CLS] [SEP]", special_tokens=[("[CLS]", 2), ("[SEP]", 3)]
+    )
+    assert tokenizer("")["input_ids"] == [2, 3]
+    with pytest.raises(ValueError, match="frame nonempty text"):
+        _tokenizer(tmp_path, config)

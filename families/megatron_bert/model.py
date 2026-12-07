@@ -44,7 +44,7 @@ class EncoderConfig:
         raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
         if raw.get("model_type") != "megatron-bert":
             raise ValueError("Megatron-BERT requires model_type='megatron-bert'")
-        if raw.get("is_decoder", False) or raw.get("add_cross_attention", False):
+        if any(raw.get(key, False) is not False for key in ("is_decoder", "add_cross_attention")):
             raise ValueError("Megatron-BERT supports bidirectional encoder checkpoints")
         if raw.get("position_embedding_type", "absolute") != "absolute":
             raise ValueError("Megatron-BERT requires absolute position embeddings")
@@ -146,6 +146,9 @@ def _tokenizer(model_dir: Path, config: EncoderConfig) -> tuple[bytes, int, int]
     ):
         raise ValueError("Megatron-BERT requires valid CLS and SEP single-sequence framing")
     probe = tokenizer("text", add_special_tokens=True)
+    payload = tokenizer("text", add_special_tokens=False)["input_ids"]
+    if probe["input_ids"] != [frame[0], *payload, frame[1]]:
+        raise ValueError("Megatron-BERT requires CLS and SEP to frame nonempty text")
     if probe["token_type_ids"] != [0] * len(probe["input_ids"]):
         raise ValueError("Megatron-BERT requires single-sequence token type zero")
     if tokenizer.truncation_side != "right":
@@ -180,7 +183,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     ):
         raise ValueError("Megatron-BERT supports text input")
     config = EncoderConfig.load(request.model_dir)
-    sequence_length = request.max_sequence_length or config.positions
+    sequence_length = (
+        config.positions if request.max_sequence_length is None else request.max_sequence_length
+    )
     if not 2 <= sequence_length <= config.positions:
         raise ValueError("max_sequence_length must allow special tokens and fit the checkpoint")
     tokenizer, cls_id, sep_id = _tokenizer(request.model_dir, config)

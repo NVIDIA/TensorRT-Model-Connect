@@ -15,9 +15,9 @@ namespace {
 
 using trtmc::megatron_bert::CreateWordPieceTokenizer;
 
-auto make_tokenizer(const nlohmann::json& config) {
+auto make_tokenizer(const nlohmann::json& config, int32_t vocab_limit = 16) {
     const auto text = config.dump();
-    return CreateWordPieceTokenizer(text.data(), text.size(), 16);
+    return CreateWordPieceTokenizer(text.data(), text.size(), vocab_limit);
 }
 
 template <class Callback>
@@ -46,13 +46,36 @@ int main() {
           "pre_tokenizer": {"type": "BertPreTokenizer"},
           "padding": null, "truncation": null,
           "added_tokens": [
+            {"id": 0, "content": "[UNK]", "special": true, "single_word": false,
+             "normalized": false, "lstrip": false, "rstrip": false},
             {"id": 3, "content": "[MASK]", "special": true, "single_word": false,
              "normalized": false, "lstrip": false, "rstrip": false}
           ]
         })");
+        require_rejected([&] { make_tokenizer(config, -1); });
         const auto tokenizer = make_tokenizer(config);
         if (tokenizer->encode("Ab [MASK] ab") != std::vector<int32_t>{1, 2, 3, 0})
             throw std::runtime_error("WordPiece changed the expected cased or special token IDs");
+
+        auto no_clean = config;
+        no_clean["normalizer"]["clean_text"] = false;
+        const auto unclean_tokenizer = make_tokenizer(no_clean);
+        if (unclean_tokenizer->encode("A\u0085A") != std::vector<int32_t>{1, 1} ||
+            tokenizer->encode("A\u0085A") != std::vector<int32_t>{0})
+            throw std::runtime_error("WordPiece changed U+0085 whitespace handling");
+        if (tokenizer->encode("A\U0002B820") != std::vector<int32_t>{0} ||
+            tokenizer->encode("A\U0002B920") != std::vector<int32_t>{1, 0} ||
+            tokenizer->encode("A\U0002B81F") != std::vector<int32_t>{1, 0})
+            throw std::runtime_error("WordPiece changed the reference CJK range boundaries");
+
+        // A missing [UNK] must not be searched across the suffix after each [MASK].
+        constexpr size_t repeats = 1000000;
+        std::string repeated;
+        repeated.reserve(repeats * 6);
+        for (size_t i = 0; i < repeats; ++i)
+            repeated += "[MASK]";
+        if (tokenizer->encode(repeated) != std::vector<int32_t>(repeats, 3))
+            throw std::runtime_error("WordPiece changed repeated special-token order");
 
         for (const std::string invalid :
              {"\xC2"
@@ -77,10 +100,10 @@ int main() {
         malformed["pre_tokenizer"]["type"] = "Whitespace";
         require_rejected([&] { make_tokenizer(malformed); });
         malformed = config;
-        malformed["added_tokens"][0]["lstrip"] = true;
+        malformed["added_tokens"][1]["lstrip"] = true;
         require_rejected([&] { make_tokenizer(malformed); });
         malformed = config;
-        malformed["added_tokens"][0]["id"] = 2;
+        malformed["added_tokens"][1]["id"] = 2;
         require_rejected([&] { make_tokenizer(malformed); });
         return 0;
     } catch (const std::exception& error) {

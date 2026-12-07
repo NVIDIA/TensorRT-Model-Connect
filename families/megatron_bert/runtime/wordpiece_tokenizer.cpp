@@ -101,8 +101,8 @@ inline bool is_control_char(char32_t cp) {
 
 constexpr UnicodeRange kWhitespaceRanges[] = {
     {' ', ' '},       {'\t', '\r'}, // space, tab, LF, VT, FF, CR
-    {0x00A0, 0x00A0}, {0x1680, 0x1680}, {0x2000, 0x200A}, {0x2028, 0x2029},
-    {0x202F, 0x202F}, {0x205F, 0x205F}, {0x3000, 0x3000},
+    {0x0085, 0x0085}, {0x00A0, 0x00A0}, {0x1680, 0x1680}, {0x2000, 0x200A},
+    {0x2028, 0x2029}, {0x202F, 0x202F}, {0x205F, 0x205F}, {0x3000, 0x3000},
 };
 
 inline bool is_whitespace(char32_t cp) {
@@ -167,7 +167,7 @@ inline bool is_punctuation(char32_t cp) {
 
 constexpr UnicodeRange kCjkRanges[] = {
     {0x4E00, 0x9FFF},   {0x3400, 0x4DBF},   {0x20000, 0x2A6DF}, {0x2A700, 0x2B73F},
-    {0x2B740, 0x2B81F}, {0x2B820, 0x2CEAF}, {0xF900, 0xFAFF},   {0x2F800, 0x2FA1F},
+    {0x2B740, 0x2B81F}, {0x2B920, 0x2CEAF}, {0xF900, 0xFAFF},   {0x2F800, 0x2FA1F},
 };
 
 inline bool is_cjk_char(char32_t cp) {
@@ -385,15 +385,24 @@ class WordPieceTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> ids;
+        std::vector<size_t> occurrences;
+        occurrences.reserve(mRawSpecialIds.size());
+        for (const auto id : mRawSpecialIds)
+            occurrences.push_back(text.find(mIdToToken[id]));
+
         size_t start = 0;
         while (start < text.size()) {
             size_t next = std::string::npos;
             int32_t special_id = -1;
             size_t special_size = 0;
-            for (int32_t id : mRawSpecialIds) {
+            for (size_t index = 0; index < mRawSpecialIds.size(); ++index) {
+                const auto id = mRawSpecialIds[index];
                 const auto& token = mIdToToken[id];
-                const auto pos = text.find(token, start);
-                if (pos < next || (pos == next && token.size() > special_size)) {
+                auto& pos = occurrences[index];
+                if (pos < start)
+                    pos = text.find(token, start);
+                if (pos != std::string::npos &&
+                    (pos < next || (pos == next && token.size() > special_size))) {
                     next = pos;
                     special_id = id;
                     special_size = token.size();
@@ -429,18 +438,13 @@ class WordPieceTokenizer final : public ITokenizer {
         if (word.empty())
             return;
 
-        // Count UTF-8 codepoints for max_input_chars_per_word check
         size_t char_count = 0;
-        {
-            size_t p = 0;
-            while (p < word.size()) {
-                utf8_to_char32(word, p);
-                ++char_count;
+        for (size_t pos = 0; pos < word.size();) {
+            utf8_to_char32(word, pos);
+            if (++char_count > static_cast<size_t>(mMaxCharsPerWord)) {
+                ids.push_back(mUnkId);
+                return;
             }
-        }
-        if (static_cast<int32_t>(char_count) > mMaxCharsPerWord) {
-            ids.push_back(mUnkId);
-            return;
         }
 
         std::vector<int32_t> sub_ids;
@@ -512,7 +516,8 @@ class WordPieceTokenizer final : public ITokenizer {
     }
 
     void parse_vocab(const nlohmann::json& vocab, int32_t limit) {
-        if (!vocab.is_object() || vocab.empty() || vocab.size() > static_cast<size_t>(limit))
+        if (limit <= 0 || !vocab.is_object() || vocab.empty() ||
+            vocab.size() > static_cast<size_t>(limit))
             throw std::invalid_argument("WordPiece vocabulary exceeds the embedding table");
         mIdToToken.resize(vocab.size());
         std::vector<bool> used(vocab.size());
