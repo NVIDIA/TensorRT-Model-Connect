@@ -15,6 +15,9 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
+#include <unicode/unistr.h>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -164,54 +167,18 @@ enum class Variant { kMamba, kQwen3, kBloom, kDeepSeek, kClip };
 
 // ── Character classification ──
 
-struct UnicodeRange {
-    char32_t lo, hi;
-};
-
-constexpr UnicodeRange kLetterRanges[] = {
-    {'A', 'Z'},         {'a', 'z'},       {0xB5, 0xB5},   // µ (micro sign, treated as letter)
-    {0xC0, 0xD6},       {0xD8, 0xF6},     {0xF8, 0x1BA},  // Latin-1 + Extended A/B
-    {0x1BC, 0x1BF},     {0x1C4, 0x293},   {0x295, 0x2AF}, // Latin Extended B cont.
-    {0x370, 0x373},     {0x376, 0x377},   {0x37B, 0x37D},   {0x37F, 0x37F}, // Greek
-    {0x386, 0x386},     {0x388, 0x38A},   {0x38C, 0x38C},   {0x38E, 0x3A1},
-    {0x3A3, 0x3F5},     {0x3F7, 0x481},   {0x48A, 0x52F},   // Greek + Cyrillic
-    {0x531, 0x556},     {0x559, 0x559},                     // Armenian
-    {0x560, 0x588},                                         // Armenian lowercase
-    {0x600, 0x6FF},                                         // Arabic
-    {0x900, 0x97F},                                         // Devanagari
-    {0xE00, 0xE7F},                                         // Thai
-    {0x10A0, 0x10C5},                                       // Georgian
-    {0x13A0, 0x13F5},                                       // Cherokee
-    {0x1C90, 0x1CBA},   {0x1CBD, 0x1CBF},                   // Georgian Extended
-    {0x1D00, 0x1D2B},   {0x1D6B, 0x1D77}, {0x1D79, 0x1D9A}, // Phonetic Extensions
-    {0x1E00, 0x1F15},   {0x1F18, 0x1F1D}, {0x1F20, 0x1F45}, // Latin Ext. Additional + Greek Ext.
-    {0x2C00, 0x2C5F},                                       // Glagolitic
-    {0x3040, 0x309F},                                       // Hiragana
-    {0x30A0, 0x30FF},                                       // Katakana
-    {0x3400, 0x4DBF},                                       // CJK Extension A
-    {0x4E00, 0x9FFF},                                       // CJK Unified Ideographs
-    {0xAC00, 0xD7AF},                                       // Hangul Syllables
-    {0xFB00, 0xFDFF},   // Alphabetic Presentation Forms + Arabic Forms
-    {0x10000, 0x1007F}, // Linear B Syllabary
-};
-
 inline bool is_letter(char32_t cp) {
-    for (const auto& r : kLetterRanges) {
-        if (cp >= r.lo && cp <= r.hi)
-            return true;
-    }
-    return false;
+    return u_isalpha(static_cast<UChar32>(cp));
 }
 
 inline bool is_digit(char32_t cp) {
-    return (cp >= '0' && cp <= '9');
+    const auto category = u_charType(static_cast<UChar32>(cp));
+    return category == U_DECIMAL_DIGIT_NUMBER || category == U_LETTER_NUMBER ||
+           category == U_OTHER_NUMBER;
 }
 
 inline bool is_whitespace(char32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C // VT, FF
-           || cp == 0xA0                   // non-breaking space
-           || cp == 0x2000 || cp == 0x200A // en space through hair space
-           || cp == 0x3000;                // ideographic space
+    return u_isUWhiteSpace(static_cast<UChar32>(cp));
 }
 
 // BLOOM punctuation set: .,!?...
@@ -619,9 +586,6 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> result;
-        if (text.empty())
-            return result;
-
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
                 result.push_back(bos_id);
@@ -710,17 +674,31 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
-    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
-        int32_t best_id = -1;
-        size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
-            if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
-                best_id = id;
-                best_len = content.size();
-            }
+    struct AddedToken {
+        std::string content;
+        std::int32_t id;
+        bool lstrip;
+    };
+
+    const AddedToken* find_added_token(const std::string& text, std::size_t pos) const {
+        for (const auto& token : mAddedTokenPatterns) {
+            if (text.compare(pos, token.content.size(), token.content) == 0)
+                return &token;
         }
-        return {best_id, best_len};
+        return nullptr;
+    }
+
+    static void strip_trailing_whitespace(std::string& text) {
+        auto end = static_cast<std::int32_t>(text.size());
+        while (end > 0) {
+            auto start = end;
+            UChar32 cp;
+            U8_PREV(text.data(), 0, start, cp);
+            if (!u_isUWhiteSpace(cp))
+                break;
+            end = start;
+        }
+        text.resize(static_cast<std::size_t>(end));
     }
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
@@ -731,10 +709,11 @@ class BpeTokenizer final : public ITokenizer {
         }
         size_t pos = 0;
         while (pos < text.size()) {
-            auto [best_id, best_len] = find_longest_added_token(text, pos);
-            if (best_id >= 0) {
-                segments.push_back({text.substr(pos, best_len), best_id});
-                pos += best_len;
+            if (const auto* token = find_added_token(text, pos)) {
+                if (token->lstrip && !segments.empty() && segments.back().added_id < 0)
+                    strip_trailing_whitespace(segments.back().text);
+                segments.push_back({token->content, token->id});
+                pos += token->content.size();
             } else {
                 if (segments.empty() || segments.back().added_id >= 0) {
                     segments.push_back({"", -1});
@@ -1009,7 +988,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1133,15 +1114,15 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            constexpr std::int64_t max_token_id = 1'048'575;
+            const auto raw_id = tok["id"].get<std::int64_t>();
+            if (raw_id < 0 || raw_id > max_token_id || content.empty())
+                throw std::invalid_argument("led invalid added token");
+            const auto id = static_cast<std::int32_t>(raw_id);
+            if (static_cast<std::size_t>(id) >= mVocab.size())
+                mVocab.resize(static_cast<std::size_t>(id) + 1);
+            mVocab[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1153,11 +1134,11 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            mAddedTokenPatterns.push_back({content, id, tok.value("lstrip", false)});
         }
         // Sort by length descending for longest-match-first
         std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+                  [](const auto& a, const auto& b) { return a.content.size() > b.content.size(); });
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1521,7 +1502,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::vector<AddedToken> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

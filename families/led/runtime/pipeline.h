@@ -24,7 +24,7 @@ struct Config {
     std::int32_t pad_token_id{0};
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
              std::unique_ptr<ITokenizer> tokenizer, Config config);

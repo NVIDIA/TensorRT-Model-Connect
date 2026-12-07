@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_model_connect import BuildRequest
+from families.led import model
 from families.led.model import build, load_weights, validate_config
 
 
@@ -19,6 +21,30 @@ def test_even_local_windows_and_separate_position_limits():
     with pytest.raises(ValueError, match="model_type"):
         validate_config({**config, "model_type": "bart"})
     assert config["max_encoder_position_embeddings"] > config["max_decoder_position_embeddings"]
+
+
+def test_build_uses_separate_source_and_decode_capacity(tmp_path, monkeypatch):
+    from transformers import AutoTokenizer, LEDConfig
+
+    config = LEDConfig(
+        attention_window=8, max_encoder_position_embeddings=64,
+        max_decoder_position_embeddings=16,
+    )
+    (tmp_path / "config.json").write_text(config.to_json_string())
+    tokenizer = Mock()
+    tokenizer.backend_tokenizer.to_str.return_value = "{}"
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    monkeypatch.setattr(model, "load_weights", lambda *args: {})
+    monkeypatch.setattr(model, "compile_engine", lambda *args, **kwargs: b"plan")
+    writer = Mock()
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "text_generation", "fp32",
+                           max_sequence_length=64)
+    build(request, writer)
+    name, runtime = writer.add_json.call_args.args
+    assert name == "runtime.json"
+    assert (runtime["max_source_length"], runtime["max_decode_length"]) == (64, 16)
+    with pytest.raises(ValueError, match="source capacity"):
+        build(replace(request, max_sequence_length=72), writer)
 
 
 def test_checkpoint_requires_global_projections(tmp_path):

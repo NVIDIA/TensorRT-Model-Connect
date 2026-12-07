@@ -57,7 +57,7 @@ std::int32_t Pipeline::default_max_new_tokens() const {
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
+    if (request.top_k != 1 || request.top_p != 1.0F || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 ||
         (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
