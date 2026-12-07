@@ -80,3 +80,47 @@ Reasons:
   28% to 38% smaller.
 - Quality: KL is 6.3x to 7.9x the FP8 KL (4.2x to 5.0x for NVFP4 MLP), and
   top-1 agreement falls from about 0.89 to about 0.70.
+
+### LFM2.5-2.6B with Edge-LLM 0.12.1
+
+The family can offload the unquantized, single-GPU FP16
+[`LiquidAI/LFM2.5-2.6B`](https://huggingface.co/LiquidAI/LFM2.5-2.6B)
+checkpoint. This is not the earlier LFM2-2.6B checkpoint: it has a different
+vocabulary, rotary configuration, and chat template. Native TensorRT remains
+available, including when an Edge build fails.
+
+```sh
+trtmc lfm2 build LiquidAI/LFM2.5-2.6B \
+  --revision 7141b56cd4650af95c7c7b86983443aed050c96a \
+  --precision fp16 --max-sequence-length 512 \
+  --edge-builder-python /path/to/edge-env/bin/python -o lfm2-5.bundle
+trtmc inspect lfm2-5.bundle
+trtmc run lfm2-5.bundle --prompt "The capital of France is" \
+  --max-new-tokens 8 --repetition-penalty 1.1
+```
+
+The default Edge build uses both checkpoint shards; no download is needed
+at inference. The SDK and builder must match. If Model Connect's Python
+environment does not contain the release builder dependencies (including
+Transformers 5.17.0), select a separate builder interpreter as above.
+A bundle containing `edge_llm.json` uses Edge; the native graph instead
+contains `engine.plan`. Treat a warned native retry as native, not as Edge.
+
+Edge uses the checkpoint’s EOS tokens; it cannot replace them with a per-request
+`TextGenerationConfig::eos_token_id`. If the application needs a custom EOS ID,
+pass `--native-only` to `trtmc lfm2 build` instead of the Edge builder options.
+This builds the native TensorRT graph even when a matching Edge SDK is installed.
+
+The optional `--edge-build-flow onnx` requires the release's ONNX exporter
+and SDK tools. On Linux x86_64 / A30, checkpoint-direct and native matched
+the independent BF16 reference IDs for raw and provider chat at batch 1.
+The ONNX build and inference ran, but the raw case failed the same exact-ID
+gate; that route is runnable, **not accuracy-qualified**. The 2.5 provider
+template always begins the assistant turn in thinking mode.
+
+The experimental weightless build (`--edge-build-flow weightless`) requires
+an SDK and runtime compiled with refit support. It also built and ran but did
+not meet the raw BF16 exact-ID gate on the tested system. Neither optional
+route is a substitute for a validated checkpoint-direct build. The Model
+Connect HTTP API does not expose the provider repetition penalty; the CLI
+results above do not qualify the equivalent HTTP request.
