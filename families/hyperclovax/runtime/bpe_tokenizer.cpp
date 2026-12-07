@@ -15,13 +15,13 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/normalizer2.h>
+#include <unicode/regex.h>
+#include <unicode/unistr.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unicode/regex.h>
-#include <unicode/normalizer2.h>
-#include <unicode/unistr.h>
 
 namespace trtmc::hyperclovax {
 namespace {
@@ -628,7 +628,8 @@ class BpeTokenizer final : public ITokenizer {
         }
         if (text.empty()) {
             if (mAddSpecialTokens)
-                for (const auto id : mPostEosIds) result.push_back(id);
+                for (const auto id : mPostEosIds)
+                    result.push_back(id);
             return result;
         }
         auto segments = split_added_tokens(text);
@@ -1277,7 +1278,8 @@ class BpeTokenizer final : public ITokenizer {
         // The ByteLevel pre-tokenizer's published, case-sensitive GPT-2 expression.
         const auto expression = icu::UnicodeString::fromUTF8(
             R"re('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)re");
-        std::unique_ptr<icu::RegexPattern> pattern(icu::RegexPattern::compile(expression, 0, status));
+        std::unique_ptr<icu::RegexPattern> pattern(
+            icu::RegexPattern::compile(expression, 0, status));
         if (U_FAILURE(status) || !pattern)
             throw std::runtime_error("hyperclovax cannot compile its ByteLevel expression");
         mRegexSplits.push_back(std::move(pattern));
@@ -1292,9 +1294,11 @@ class BpeTokenizer final : public ITokenizer {
                 UErrorCode status = U_ZERO_ERROR;
                 std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(source, status));
                 if (U_FAILURE(status) || !matcher)
-                    throw std::runtime_error("hyperclovax cannot initialize a Unicode split matcher");
+                    throw std::runtime_error(
+                        "hyperclovax cannot initialize a Unicode split matcher");
                 auto append = [&](std::int32_t begin, std::int32_t end) {
-                    if (begin == end) return;
+                    if (begin == end)
+                        return;
                     std::string value;
                     source.tempSubStringBetween(begin, end).toUTF8String(value);
                     next.push_back(std::move(value));
@@ -1605,4 +1609,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::hyperclovax
