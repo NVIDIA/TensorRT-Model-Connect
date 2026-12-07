@@ -24,7 +24,11 @@ def test_checkpoint_identity(model_type, architecture, supported):
         assert result.tasks == ("text_prediction_positions_to_token_scores",)
         assert result.default_task == result.tasks[0]
         assert result.default_precision == "fp16"
-        assert {variant.precision for variant in result.variants} == {"fp16", "fp32"}
+        assert {(v.precision, v.quantization) for v in result.variants} == {
+            ("fp16", None),
+            ("fp32", None),
+            ("fp16", "fp8"),
+        }
 
 
 @pytest.mark.parametrize("precision", ["bf16", "int8"])

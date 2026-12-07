@@ -114,6 +114,7 @@ def bundles(tmp_path_factory):
                 precision=manifest["precision"],
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             ))
             built[manifest["name"]] = output
         return built[manifest["name"]]
@@ -268,11 +269,26 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
     )
     worst = float(np.max(np.abs(native - reference)))
     disagreements = int(np.count_nonzero(native.argmax(1) != reference.argmax(1)))
+    cosine = float(np.min(
+        np.sum(native * reference, axis=1)
+        / (np.linalg.norm(native, axis=1) * np.linalg.norm(reference, axis=1))
+    ))
+    expected_log = reference - _logsumexp(reference)
+    divergence = float(np.max(np.sum(
+        np.exp(expected_log) * (expected_log - (native - _logsumexp(native))), axis=1
+    )))
     atol = case.get("logit_atol", _LOGIT_ATOL)
     checks = [
         ("logits", "Maximum absolute logit difference", worst, "<=", atol),
         ("argmax", "Prediction positions with a different top token", disagreements, "==", 0),
     ]
+    # FP8 cases bound the row cosine and the KL divergence instead of the logit error.
+    if "min_cosine" in case:
+        checks = [
+            ("cosine", "Minimum logit-row cosine", cosine, ">=", case["min_cosine"]),
+            ("kl", "Maximum row KL divergence", divergence, "<=", case["max_kl"]),
+            checks[1],
+        ]
     record_evidence(
         "reference_comparison",
         {
@@ -285,11 +301,24 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
                 {
                     "name": name, "label": label, "scope": "independent_reference",
                     "actual": actual, "operator": op, "expected": expected,
-                    "passed": actual <= expected if op == "<=" else actual == expected,
+                    "passed": _passed(actual, op, expected),
                 }
                 for name, label, actual, op, expected in checks
             ],
         },
     )
-    print(f"BigBird {case_name}: max_abs={worst:.6g} (bound {atol}), top-token changes={disagreements}")
-    assert worst <= atol and disagreements == 0
+    print(
+        f"BigBird {case_name}: max_abs={worst:.6g}, min_cosine={cosine:.6f}, "
+        f"max_kl={divergence:.6g}, top-token changes={disagreements}"
+    )
+    failed = [name for name, _, actual, op, expected in checks if not _passed(actual, op, expected)]
+    assert not failed, f"{case_name} failed {failed}"
+
+
+def _passed(actual, op, expected):
+    return {"<=": actual <= expected, ">=": actual >= expected, "==": actual == expected}[op]
+
+
+def _logsumexp(rows):
+    peak = rows.max(axis=1, keepdims=True)
+    return peak + np.log(np.sum(np.exp(rows - peak), axis=1, keepdims=True))
