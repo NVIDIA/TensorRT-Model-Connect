@@ -23,13 +23,25 @@ def _tower(raw):
     )
 
 
-def _network(verbose):
+def _work_types(precision):
+    """numpy and TensorRT work types of an engine built at ``precision``."""
+    if precision == "fp16":
+        return np.float16, trt.float16
+    return np.float32, trt.float32
+
+
+def _to(net, tensor, dtype):
+    return tensor if tensor.dtype == dtype else net.add_cast(tensor, dtype).get_output(0)
+
+
+def _network(verbose, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
-    options.clear_flag(trt.BuilderFlag.TF32)
+    if precision == "fp32":
+        options.clear_flag(trt.BuilderFlag.TF32)
     return builder, net, options, logger
 
 
@@ -40,37 +52,54 @@ def _plan(builder, net, options):
     return bytes(plan)
 
 
-def build_text(weights, cfg, verbose=False):
-    builder, net, options, _logger = _network(verbose)
+def build_text(weights, cfg, verbose=False, precision="fp32"):
+    builder, net, options, _logger = _network(verbose, precision)
+    work_np, _ = _work_types(precision)
     length = cfg["text_config"]["max_position_embeddings"]
     ids = net.add_input("input_ids", trt.int32, (length,))
     index = net.add_input("eos_index", trt.int32, (1,))
     features = text_builder.build_text_tower(
-        net, ids, index, weights, _tower(cfg["text_config"]), weights["clip.text_projection.weight"]
+        net,
+        ids,
+        index,
+        weights,
+        _tower(cfg["text_config"]),
+        weights["clip.text_projection.weight"],
+        dtype=work_np,
     )
+    features = _to(net, features, trt.float32)
     features.name = "conditional_embeddings"
     net.mark_output(features)
     return _plan(builder, net, options)
 
 
-def build_mask(weights, cfg, size, verbose=False):
+def build_mask(weights, cfg, size, verbose=False, precision="fp32"):
     import torch
 
-    builder, net, options, _logger = _network(verbose)
+    builder, net, options, _logger = _network(verbose, precision)
+    work_np, work_trt = _work_types(precision)
     vision = cfg["vision_config"]
     width = vision["hidden_size"]
     patch = vision["patch_size"]
     grid = size // patch
     raw = net.add_input("pixel_values", trt.float32, (1, 3, size, size))
     condition = net.add_input("conditional_embeddings", trt.float32, (1, cfg["projection_dim"]))
+    raw_work = _to(net, raw, work_trt)
+    condition_work = _to(net, condition, work_trt)
     prefix = "clip.vision_model"
     patches = g.add_conv2d(
-        net, raw, weights[prefix + ".embeddings.patch_embedding.weight"], stride=(patch, patch)
+        net,
+        raw_work,
+        weights[prefix + ".embeddings.patch_embedding.weight"],
+        stride=(patch, patch),
+        dtype=work_np,
     )
     flat = net.add_shuffle(patches)
     flat.reshape_dims = (width, grid * grid)
     flat.second_transpose = (1, 0)
-    cls = g.add_constant(net, (1, width), weights[prefix + ".embeddings.class_embedding"])
+    cls = g.add_constant(
+        net, (1, width), weights[prefix + ".embeddings.class_embedding"], dtype=work_np
+    )
     concat = net.add_concatenation([cls, flat.get_output(0)])
     concat.axis = 0
     table = weights[prefix + ".embeddings.position_embedding.weight"]
@@ -83,7 +112,9 @@ def build_mask(weights, cfg, size, verbose=False):
     )
     positions = positions.permute(0, 2, 3, 1).reshape(grid * grid, width).numpy()
     table = np.concatenate([table[:1], positions])
-    hidden = g.add_sum(net, concat.get_output(0), g.add_constant(net, table.shape, table))
+    hidden = g.add_sum(
+        net, concat.get_output(0), g.add_constant(net, table.shape, table, dtype=work_np)
+    )
     hidden = g.add_layer_norm(
         net,
         hidden,
@@ -95,11 +126,13 @@ def build_mask(weights, cfg, size, verbose=False):
     tower = _tower(vision)
     tower["num_layers"] = max(captures) + 1
     features = encoder_builder.build_layers(
-        net, hidden, weights, prefix, tower, capture=set(captures)
+        net, hidden, weights, prefix, tower, dtype=work_np, capture=set(captures)
     )
 
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights[name + ".bias"])
+        return g.add_linear(
+            net, x, weights[name + ".weight"], weights[name + ".bias"], dtype=work_np
+        )
 
     def norm(x, name):
         return g.add_layer_norm(
@@ -111,8 +144,8 @@ def build_mask(weights, cfg, size, verbose=False):
         reduced = linear(features[layer_index], f"decoder.reduces.{index}")
         output = reduced if output is None else g.add_sum(net, output, reduced)
         if index == cfg["conditional_layer"]:
-            multiply = linear(condition, "decoder.film_mul")
-            add = linear(condition, "decoder.film_add")
+            multiply = linear(condition_work, "decoder.film_mul")
+            add = linear(condition_work, "decoder.film_add")
             output = g.add_sum(
                 net,
                 net.add_elementwise(output, multiply, trt.ElementWiseOperation.PROD).get_output(0),
@@ -150,14 +183,14 @@ def build_mask(weights, cfg, size, verbose=False):
         output,
         cfg["reduce_dim"],
         (3, 3),
-        trt.Weights(np.ascontiguousarray(weights[prefix + ".0.weight"])),
-        trt.Weights(np.ascontiguousarray(weights[prefix + ".0.bias"])),
+        trt.Weights(np.ascontiguousarray(weights[prefix + ".0.weight"], dtype=work_np)),
+        trt.Weights(np.ascontiguousarray(weights[prefix + ".0.bias"], dtype=work_np)),
     )
     conv.padding_nd = (1, 1)
     output = net.add_activation(conv.get_output(0), trt.ActivationType.RELU).get_output(0)
     for index in (2, 4):
-        weight = np.ascontiguousarray(weights[f"{prefix}.{index}.weight"])
-        bias = np.ascontiguousarray(weights[f"{prefix}.{index}.bias"])
+        weight = np.ascontiguousarray(weights[f"{prefix}.{index}.weight"], dtype=work_np)
+        bias = np.ascontiguousarray(weights[f"{prefix}.{index}.bias"], dtype=work_np)
         kernel = tuple(weight.shape[-2:])
         deconv = net.add_deconvolution_nd(
             output, weight.shape[1], kernel, trt.Weights(weight), trt.Weights(bias)
@@ -166,7 +199,8 @@ def build_mask(weights, cfg, size, verbose=False):
         output = deconv.get_output(0)
         if index == 2:
             output = net.add_activation(output, trt.ActivationType.RELU).get_output(0)
-    output = net.add_activation(output, trt.ActivationType.SIGMOID).get_output(0)
+    output = net.add_activation(_to(net, output, trt.float32), trt.ActivationType.SIGMOID)
+    output = output.get_output(0)
     output.name = "masks"
     net.mark_output(output)
     return _plan(builder, net, options)
@@ -178,7 +212,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("clipseg does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in ("fp16", "fp32")
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -189,7 +223,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
         or request.max_sequence_length is not None
     ):
-        raise NotImplementedError("CLIPSeg supports single-example fp32 inference")
+        raise NotImplementedError("CLIPSeg supports single-example fp16 or fp32 inference")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     prep = json.loads((directory / "preprocessor_config.json").read_text())
@@ -223,8 +257,10 @@ def build(request, writer):
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
     writer.set_header(family="clipseg", task=request.task, backend=request.backend)
-    writer.add_bytes("text.plan", build_text(weights, cfg, request.verbose))
-    writer.add_bytes("mask.plan", build_mask(weights, cfg, size, request.verbose))
+    writer.add_bytes("text.plan", build_text(weights, cfg, request.verbose, request.precision))
+    writer.add_bytes(
+        "mask.plan", build_mask(weights, cfg, size, request.verbose, request.precision)
+    )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
