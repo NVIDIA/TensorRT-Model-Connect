@@ -1,5 +1,5 @@
 {
   "threshold_overrides": {
-    "teacher_forced_logit_margin": 1.5
+    "teacher_forced_logit_margin": 2.0
   }
 }
