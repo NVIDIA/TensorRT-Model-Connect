@@ -434,6 +434,46 @@ def test_safetensors_header_validated_before_loading_data(tmp_path: Path, monkey
         checkpoint.load_weights(tmp_path, cfg)
 
 
+def test_e2e_selector_handles_other_family_params_and_deselection() -> None:
+    """Validate --e2e-testcase accepts sibling E2E params and -k deselected cases, ignoring non-E2E."""
+    from families.ibert.tests import conftest as ibert_conftest, test_e2e
+
+    other_item = SimpleNamespace(
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="clef-invoice", params={"case": "clef-invoice"}),
+    )
+    deselected_item = SimpleNamespace(
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="ibert-roberta-base-two-masks", params={"case_name": "ibert-roberta-base-two-masks"}),
+    )
+    active_item = SimpleNamespace(
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="ibert-roberta-base-single-mask", params={"case_name": "ibert-roberta-base-single-mask"}),
+    )
+    non_e2e_item = SimpleNamespace(
+        originalname="test_unit",
+        callspec=SimpleNamespace(id="not-an-e2e-case", params={"case_name": "not-an-e2e-case"}),
+    )
+
+    def _make_request(tc_arg: str, remaining_items: list):
+        session = SimpleNamespace(items=remaining_items)
+        ibert_conftest.pytest_collection_modifyitems(
+            session, [other_item, deselected_item, active_item, non_e2e_item]
+        )
+        opts = {"--e2e-testcase": [tc_arg], "--e2e-model": [], "--e2e-models-file": None}
+        cfg = SimpleNamespace(getoption=lambda key: opts[key])
+        return SimpleNamespace(config=cfg, session=session)
+
+    # Other family's `case` parameter + `-k` deselected I-BERT case must both pass.
+    req_ok = _make_request("ibert-roberta-base-single-mask,ibert-roberta-base-two-masks,clef-invoice", [active_item])
+    test_e2e._validate_selection("ibert-roberta-base-single-mask", req_ok)
+
+    # Unknown typo or non-E2E test parameter must fail even when one valid I-BERT case matched.
+    req_bad = _make_request("ibert-roberta-base-single-mask,not-an-e2e-case", [active_item, non_e2e_item])
+    with pytest.raises(pytest.fail.Exception, match="not-an-e2e-case"):
+        test_e2e._validate_selection("ibert-roberta-base-single-mask", req_bad)
+
+
 def test_gpt2_byte_symbols_complete() -> None:
     symbols = gpt2_byte_symbols()
     assert len(symbols) == 256

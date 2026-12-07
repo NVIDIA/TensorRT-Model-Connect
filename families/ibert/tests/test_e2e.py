@@ -107,11 +107,19 @@ def _validate_selection(selection: str | None, request) -> None:
     if requested and not request.config.getoption("--e2e-model") and not request.config.getoption(
         "--e2e-models-file"
     ):
-        collected = {
-            item.callspec.params.get("case_name")
-            for item in request.session.items
-            if hasattr(item, "callspec") and (item.originalname or "").endswith("e2e")
-        }
+        collected = set(getattr(request.session, "_ibert_collected_e2e_names", ()))
+        for item in request.session.items:
+            if not (getattr(item, "originalname", "") or "").endswith("e2e"):
+                continue
+            callspec = getattr(item, "callspec", None)
+            if callspec is None:
+                continue
+            if isinstance(callspec.id, str) and callspec.id:
+                collected.add(callspec.id)
+            for key in ("case_name", "case", "testcase"):
+                value = callspec.params.get(key)
+                if isinstance(value, str) and value:
+                    collected.add(value)
         missing = requested - collected
         if missing:
             pytest.fail(f"E2E selectors matched no collected cases: {sorted(missing)}")
