@@ -10,8 +10,6 @@ import subprocess
 import sys
 
 import numpy as np
-import pytest
-
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
@@ -20,6 +18,8 @@ MANIFEST = json.loads((Path(__file__).parent / "manifests/kosmos-2-patch14-224.j
 
 
 def pytest_generate_tests(metafunc):
+    import pytest
+
     if "case_name" not in metafunc.fixturenames:
         return
     models, cases = set(), set()
