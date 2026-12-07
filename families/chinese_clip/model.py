@@ -98,17 +98,35 @@ def build_vision_engine(
     return _serialize(builder, network, config, "vision")
 
 
-def build_text_engine(weights, cfg, *, max_text_len, verbose=False):
-    builder, network, options = _builder("fp32", verbose)
+def build_text_engine(
+    weights, cfg, *, max_text_len, precision="fp32", verbose=False, quant_ctx=None
+):
+    """BERT text tower to the projected ``[1, projection_dim]`` text embedding.
+
+    The matmuls, GELU and attention run in the work precision; the layer norms take
+    their statistics in fp32 (``graph.add_layer_norm``) and the output is fp32.
+    """
+    builder, network, options = _builder(precision, verbose, quant_ctx)
+    work_np, work_trt = (
+        (np.float16, trt.float16) if precision == "fp16" else (np.float32, trt.float32)
+    )
     text = cfg["text"]
     width = text["hidden_size"]
 
     def const(key):
         value = weights[key]
-        return g.add_constant(network, value.shape, value)
+        return g.add_constant(network, value.shape, value, dtype=work_np)
 
     def linear(x, key):
-        return g.add_linear(network, x, weights[key + ".weight"], weights[key + ".bias"])
+        matmul = quant_ctx.matmul(key) if quant_ctx is not None else None
+        return g.add_linear(
+            network,
+            x,
+            weights[key + ".weight"],
+            weights[key + ".bias"],
+            dtype=work_np,
+            matmul=matmul,
+        )
 
     def norm(x, key):
         return g.add_layer_norm(
@@ -122,18 +140,26 @@ def build_text_engine(weights, cfg, *, max_text_len, verbose=False):
     ).get_output(0)
     positions = weights["text_model.embeddings.position_embeddings.weight"][:max_text_len]
     types = weights["text_model.embeddings.token_type_embeddings.weight"][:1]
-    hidden = g.add_sum(network, hidden, g.add_constant(network, positions.shape, positions))
+    hidden = g.add_sum(
+        network, hidden, g.add_constant(network, positions.shape, positions, dtype=work_np)
+    )
     hidden = norm(
-        g.add_sum(network, hidden, g.add_constant(network, types.shape, types)),
+        g.add_sum(network, hidden, g.add_constant(network, types.shape, types, dtype=work_np)),
         "text_model.embeddings.LayerNorm",
     )
+    # The padding penalty must stay finite in the work type: -1e9 is -inf in fp16.
+    penalty_value = -1e9 if work_trt == trt.float32 else -3.0e4
     valid = network.add_cast(valid, trt.float32).get_output(0)
     penalty = network.add_elementwise(
         g.add_constant(network, (1,), np.ones(1)), valid, trt.ElementWiseOperation.SUB
     ).get_output(0)
     penalty = network.add_elementwise(
-        penalty, g.add_constant(network, (1,), np.array([-1e9])), trt.ElementWiseOperation.PROD
+        penalty,
+        g.add_constant(network, (1,), np.array([penalty_value])),
+        trt.ElementWiseOperation.PROD,
     ).get_output(0)
+    if work_trt != trt.float32:
+        penalty = network.add_cast(penalty, work_trt).get_output(0)
     mask = network.add_shuffle(penalty)
     mask.reshape_dims = (1, 1, 1, max_text_len)
     for index in range(text["num_layers"]):
@@ -152,13 +178,15 @@ def build_text_engine(weights, cfg, *, max_text_len, verbose=False):
             g.add_sum(network, hidden, linear(attention, prefix + ".attention.output.dense")),
             prefix + ".attention.output.LayerNorm",
         )
-        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"))
+        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"), dtype=work_np)
         hidden = norm(
             g.add_sum(network, hidden, linear(inner, prefix + ".output.dense")),
             prefix + ".output.LayerNorm",
         )
     cls = network.add_slice(hidden, (0, 0), (1, width), (1, 1)).get_output(0)
-    output = g.add_linear(network, cls, weights["text_projection.weight"])
+    output = g.add_linear(network, cls, weights["text_projection.weight"], dtype=work_np)
+    if output.dtype != trt.float32:
+        output = network.add_cast(output, trt.float32).get_output(0)
     output.name = "text_embeds"
     network.mark_output(output)
     return _serialize(builder, network, options, "text")
@@ -175,7 +203,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("chinese_clip does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in ("fp16", "fp32")
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -185,7 +213,9 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Chinese-CLIP supports unquantized fp32 single-example inference")
+        raise NotImplementedError(
+            "Chinese-CLIP supports unquantized fp16 or fp32 single-example inference"
+        )
     directory = Path(request.model_dir)
     cfg = config_module.resolve(directory)
     size = cfg["vision"]["image_size"]
@@ -207,11 +237,18 @@ def build(request, writer):
     writer.add_bytes(
         "vision.plan",
         build_vision_engine(
-            weights, cfg, image_size=size, precision="fp32", verbose=request.verbose
+            weights, cfg, image_size=size, precision=request.precision, verbose=request.verbose
         ),
     )
     writer.add_bytes(
-        "text.plan", build_text_engine(weights, cfg, max_text_len=length, verbose=request.verbose)
+        "text.plan",
+        build_text_engine(
+            weights,
+            cfg,
+            max_text_len=length,
+            precision=request.precision,
+            verbose=request.verbose,
+        ),
     )
     writer.add_bytes("tokenizer.json", tokenizer.to_str().encode())
     writer.add_json(
