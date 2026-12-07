@@ -32,3 +32,6 @@ Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_glm4v`, `glm4v_e2e`,
 `glm4v_tokenizer`, and `glm4v_preprocess`. Run
 `pytest families/glm4v/tests --e2e-model glm4v -q` with
 `TRTMC_GLM4V_MODEL_DIR`, `TRTMC_RUNTIME_ROOT`, and `TRTMC_BINARY` configured.
+Set `TRTMC_NATIVE_BUILD_DIR` to the matching CMake build tree configured
+with `-DTRTMC_BUILD_TESTS=ON`. The test builds its native helper executables
+there and loads runtime libraries from `TRTMC_RUNTIME_ROOT`.
