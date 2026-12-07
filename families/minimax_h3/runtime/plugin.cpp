@@ -213,11 +213,12 @@ MiniMaxH3ModuleLoader make_loader(IBackend& backend, const BundleReader& source,
                                   RuntimeMemoryConfig memory, HotEngineConfig hot,
                                   std::string runtime_cache_path, bool cuda_graphs,
                                   const std::string& super_resolution_section,
-                                  std::shared_ptr<RuntimeCacheLease> cache_lease) {
+                                  std::shared_ptr<RuntimeCacheLease> cache_lease,
+                                  bool serial_standard_turbo) {
     BundleReader bundle(source.path());
     return [&backend, bundle = std::move(bundle), plans = std::move(plans), memory, hot,
             runtime_cache_path = std::move(runtime_cache_path), cuda_graphs,
-            super_resolution_section, cache_lease = std::move(cache_lease)](
+            super_resolution_section, cache_lease = std::move(cache_lease), serial_standard_turbo](
                const std::string& name, cudaStream_t stream,
                const std::vector<ModuleExternalBinding>& bindings, std::int32_t profile) {
         const auto found = plans.find(name);
@@ -242,6 +243,10 @@ MiniMaxH3ModuleLoader make_loader(IBackend& backend, const BundleReader& source,
                 options, bindings, budget,
                 minimax_h3::should_retain_hot_engine(name, hot.retain_engines),
                 minimax_h3::uses_serial_execution_context(name));
+        } else if (serial_standard_turbo && minimax_h3::uses_serial_execution_context(name)) {
+            module = backend.create_module_from_file(
+                bundle.path().c_str(), bundle.section_file_offset(name), found->second.length,
+                options, bindings, -1, false, true);
         } else {
             auto plan = require_section(bundle, name);
             // The standard backend resolves dynamic output dimensions while creating its
@@ -413,9 +418,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         const auto memory = load_runtime_memory_config(config, context.reader, context.cuda_graphs);
         auto cache_lease =
             make_runtime_cache_lease(context.backend, context.runtime_cache_path, memory.staged);
-        auto loader = make_loader(context.backend, context.reader, std::move(plans), memory,
-                                  load_hot_engine_config(config), context.runtime_cache_path,
-                                  context.cuda_graphs, sr.section, cache_lease);
+        auto loader =
+            make_loader(context.backend, context.reader, std::move(plans), memory,
+                        load_hot_engine_config(config), context.runtime_cache_path,
+                        context.cuda_graphs, sr.section, cache_lease,
+                        config.value("denoiser_tail_layout", std::string{}) == "seven_by_seven_v1");
         std::function<void()> cache_finalizer;
         if (cache_lease) {
             cache_finalizer = [cache_lease = std::move(cache_lease)] { cache_lease->finalize(); };

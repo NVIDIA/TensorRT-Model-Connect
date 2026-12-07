@@ -1420,7 +1420,9 @@ def test_rtx_backend_is_an_explicit_optional_dso() -> None:
     assert "BoundedPlanStreamReader" in source
     assert "apply_weight_streaming_budget" in source
     assert "retained_engines_" in source
-    assert "RtxActivationArena" in source
+    assert "TrtActivationArenas activation_arenas_" in source
+    trt_source = (REPO / "core/runtime/tensorrt/trt_backend.cpp").read_text(encoding="utf-8")
+    assert "TrtActivationArenas activation_arenas_" in trt_source
     for retired_surface in (
         "create_profile_modules(",
         "create_context_modules(",

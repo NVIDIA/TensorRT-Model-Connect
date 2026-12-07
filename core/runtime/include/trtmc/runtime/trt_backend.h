@@ -61,9 +61,9 @@ class IBackend {
     create_dual_profile_modules(const void* plan_data, size_t plan_size,
                                 const ModuleCreateOptions& options) = 0;
 
-    // Optional TensorRT-RTX capability for multi-GiB bundle sections. The
-    // backend validates the exact file range and lets TensorRT stream it
-    // directly instead of materializing a duplicate host buffer.
+    // Load a bounded plan section. Serial execution contexts may share
+    // activation memory on an explicit stream. Retention, weight streaming
+    // and direct deserialization from disk require TensorRT-RTX.
     virtual std::unique_ptr<ITrtModule>
     create_module_from_file(const char* plan_path, std::uint64_t plan_offset,
                             std::uint64_t plan_size, const ModuleCreateOptions& options,

@@ -659,29 +659,29 @@ void add_softmax_test_profile(nvinfer1::IBuilder& builder, nvinfer1::IBuilderCon
         !profile->setDimensions("input", nvinfer1::OptProfileSelector::kMAX,
                                 nvinfer1::Dims{2, {512, 16}}) ||
         config.addOptimizationProfile(profile) < 0)
-        throw std::runtime_error("cannot create the RTX test dynamic profile");
+        throw std::runtime_error("cannot create the TensorRT test dynamic profile");
 }
 
 trtmc::TrtUniquePtr<nvinfer1::IHostMemory> build_dynamic_softmax_plan() {
     static trtmc::TrtLogger logger;
     auto builder = trtmc::TrtUniquePtr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(logger));
     if (!builder)
-        throw std::runtime_error("cannot create the RTX test builder");
+        throw std::runtime_error("cannot create the TensorRT test builder");
     auto network = trtmc::TrtUniquePtr<nvinfer1::INetworkDefinition>(builder->createNetworkV2(0));
     auto config = trtmc::TrtUniquePtr<nvinfer1::IBuilderConfig>(builder->createBuilderConfig());
     if (!network || !config)
-        throw std::runtime_error("cannot create the RTX test network/config");
+        throw std::runtime_error("cannot create the TensorRT test network/config");
     auto* input =
         network->addInput("input", nvinfer1::DataType::kFLOAT, nvinfer1::Dims{2, {-1, 16}});
     if (!input)
-        throw std::runtime_error("cannot create the RTX test input");
+        throw std::runtime_error("cannot create the TensorRT test input");
     auto* scores = network->addMatrixMultiply(*input, nvinfer1::MatrixOperation::kNONE, *input,
                                               nvinfer1::MatrixOperation::kTRANSPOSE);
     if (!scores)
-        throw std::runtime_error("cannot create the RTX test matrix product");
+        throw std::runtime_error("cannot create the TensorRT test matrix product");
     auto* softmax = network->addSoftMax(*scores->getOutput(0));
     if (!softmax)
-        throw std::runtime_error("cannot create the RTX test softmax");
+        throw std::runtime_error("cannot create the TensorRT test softmax");
     softmax->setAxes(1U << 1U);
     softmax->getOutput(0)->setName("output");
     network->markOutput(*softmax->getOutput(0));
@@ -712,29 +712,26 @@ void check_shared_activation(const trtmc::ITrtModule& first, const trtmc::ITrtMo
     const auto* first_impl = dynamic_cast<const trtmc::TrtModuleImpl*>(&first);
     const auto* second_impl = dynamic_cast<const trtmc::TrtModuleImpl*>(&second);
     if (!first_impl || !second_impl)
-        throw std::runtime_error("unexpected RTX module implementation");
+        throw std::runtime_error("unexpected TensorRT module implementation");
     check(trtmc::TrtModuleImplTestPeer::shares_activation_arena(*first_impl, *second_impl),
-          "public RTX backend modules share a real arena on the explicit stream");
+          "public backend modules share a real arena on the explicit stream");
     check(trtmc::TrtModuleImplTestPeer::activation_profile_bytes(*first_impl) > 0,
           "real-arena test plan requires nonzero activation memory");
 }
 
-void test_real_rtx_activation_arena(cudaStream_t stream) {
+void test_real_activation_arena(cudaStream_t stream) {
     try {
         std::unique_ptr<trtmc::IBackend, decltype(&trtmc_destroy_backend)> backend(
             trtmc_create_backend(), &trtmc_destroy_backend);
         if (!backend)
             throw std::runtime_error("cannot create the selected backend");
-        if (std::string(backend->name()) != "trt_rtx") {
-            std::cout << "SKIP: real activation arena requires the RTX backend\n";
-            return;
-        }
         auto plan = build_dynamic_softmax_plan();
         if (!plan)
             throw std::runtime_error("cannot build the real-arena test plan");
         TemporaryArenaPlan temporary;
         {
             std::ofstream file(temporary.path, std::ios::binary);
+            file.put('!');
             file.write(static_cast<const char*>(plan->data()),
                        static_cast<std::streamsize>(plan->size()));
             file.close();
@@ -745,9 +742,17 @@ void test_real_rtx_activation_arena(cudaStream_t stream) {
         options.stream = stream;
         options.cuda_graphs = false;
         const auto path = temporary.path.u8string();
-        auto first = backend->create_module_from_file(path.c_str(), 0, plan->size(), options, {},
+        bool rejected_range = false;
+        try {
+            (void)backend->create_module_from_file(path.c_str(), 2, plan->size(), options, {}, -1,
+                                                   false, true);
+        } catch (const std::invalid_argument&) {
+            rejected_range = true;
+        }
+        check(rejected_range, "invalid file range is rejected before deserialization");
+        auto first = backend->create_module_from_file(path.c_str(), 1, plan->size(), options, {},
                                                       -1, false, true);
-        auto second = backend->create_module_from_file(path.c_str(), 0, plan->size(), options, {},
+        auto second = backend->create_module_from_file(path.c_str(), 1, plan->size(), options, {},
                                                        -1, false, true);
         if (!first || !second || !first->ok() || !second->ok())
             throw std::runtime_error("cannot create the real-arena serial modules");
@@ -763,7 +768,7 @@ void test_real_rtx_activation_arena(cudaStream_t stream) {
         check(cudaStreamSynchronize(stream) == cudaSuccess,
               "real-arena shape/context transitions finish without a CUDA error");
     } catch (const std::exception& error) {
-        std::cerr << "FAIL: real RTX activation arena: " << error.what() << '\n';
+        std::cerr << "FAIL: real activation arena: " << error.what() << '\n';
         ++failures;
     }
 }
@@ -883,7 +888,7 @@ int main() {
     test_serial_input_rejects_invalid_requests_before_allocation(*engine, stream);
     test_serial_external_input_stays_external(*engine, stream);
     test_serial_external_output_stays_external(*engine, stream);
-    test_real_rtx_activation_arena(stream);
+    test_real_activation_arena(stream);
 #if defined(__linux__)
     test_failed_upload_is_drained_before_next_request(*static_engine, stream);
     test_failed_sync_retires_module(*static_engine, stream);

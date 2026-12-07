@@ -26,7 +26,7 @@ namespace trtmc {
 class CudaGraphExec;
 class TrtModuleImplTestPeer;
 
-// Optional TensorRT-RTX coordinator for execution contexts which run serially
+// Optional TensorRT coordinator for execution contexts which run serially
 // on one stream and share a user-managed activation allocation.
 class ITrtActivationArena {
   public:
