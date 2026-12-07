@@ -313,14 +313,21 @@ if __name__ == "__main__":
 
     model_dir, native_build, work = map(Path, sys.argv[1:4])
     case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[4])
-    from transformers import CLIPImageProcessor, Kosmos2Processor, XLMRobertaTokenizerFast
+    from transformers import CLIPImageProcessor, Kosmos2Processor, PreTrainedTokenizerFast
     from families.kosmos2.tests.math_check import check_stages
 
     assert transformers.__version__ == "5.3.0"
     check_stages(work)
+    # Transformers 5.3 reconstructs the XLM-R frontend with an additional
+    # whitespace split. Use the tokenizer serialized by the checkpoint.
+    tokenizer_config = json.loads((model_dir / "tokenizer_config.json").read_text())
+    special = ("bos_token", "eos_token", "pad_token", "unk_token", "cls_token", "sep_token", "mask_token")
     processor = Kosmos2Processor(
         image_processor=CLIPImageProcessor.from_pretrained(model_dir),
-        tokenizer=XLMRobertaTokenizerFast.from_pretrained(model_dir),
+        tokenizer=PreTrainedTokenizerFast(
+            tokenizer_file=str(model_dir / "tokenizer.json"),
+            **{key: tokenizer_config[key] for key in special},
+        ),
     )
     images = fixtures()
     check_tokenizer(model_dir, native_build, work, processor)
