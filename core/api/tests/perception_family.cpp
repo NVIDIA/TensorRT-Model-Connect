@@ -25,6 +25,7 @@ class PerceptionModel final : public IModel,
                               public IImageTextToInstanceMasks,
                               public IImageBoxExemplarsToInstanceMasks,
                               public IStereoImagesToDisparity,
+                              public IImagesToKeypointMatches,
                               public IImageToMetricGeometry,
                               public IImageTextToBoxes,
                               public IBatchImageTextToBoxes,
@@ -53,6 +54,7 @@ class PerceptionModel final : public IModel,
             bind<IImageBoxExemplarsToInstanceMasks>(
                 *this, fields_for(IImageBoxExemplarsToInstanceMasks::kTask)),
             bind<IStereoImagesToDisparity>(*this, fields_for(IStereoImagesToDisparity::kTask)),
+            bind<IImagesToKeypointMatches>(*this, fields_for(IImagesToKeypointMatches::kTask)),
             bind<IImageToMetricGeometry>(*this, fields_for(IImageToMetricGeometry::kTask)),
             bind<IImageTextToBoxes>(*this, fields_for(IImageTextToBoxes::kTask)),
             bind<IImageTextToPoints>(*this, fields_for(IImageTextToPoints::kTask)),
@@ -247,6 +249,24 @@ class PerceptionModel final : public IModel,
         const auto area = static_cast<std::size_t>(request.left.height) * request.left.width;
         return {{std::vector<float>(area, first_pixel(request.left) - first_pixel(request.right)),
                  request.left.height, request.left.width}};
+    }
+    KeypointMatchesResult run(const ImagesToKeypointMatchesRequest& request,
+                              ConfigView config) override {
+        (void)options(IImagesToKeypointMatches::kTask, config);
+        const float first = first_pixel(request.first);
+        const float second = first_pixel(request.second);
+        if (first == 0)
+            return {};
+        KeypointMatch match{{1.5F, 1.0F}, {4.0F, 3.0F}, 1, 2, first + second};
+        if (first == 1.0F) {
+            match.second_index = 3;
+            match.score = 0.5F;
+        }
+        if (first == 0.75F)
+            match.score = std::numeric_limits<float>::quiet_NaN();
+        if (first == 0.25F)
+            match.second.x = static_cast<float>(request.second.width);
+        return {{match}, 2, 3};
     }
     MetricGeometryResult run(const ImageToMetricGeometryRequest& request,
                              ConfigView config) override {
