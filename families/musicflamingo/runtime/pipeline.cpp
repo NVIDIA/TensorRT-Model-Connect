@@ -5,6 +5,7 @@
 #include "families/musicflamingo/runtime/pipeline.h"
 
 #include "families/musicflamingo/runtime/prompt.h"
+#include "families/musicflamingo/runtime/stream_completion.h"
 #include "trtmc/runtime/trt_backend.h"
 
 #include <algorithm>
@@ -205,14 +206,17 @@ std::vector<internal::TaskInstance> MusicFlamingoPipeline::task_bindings() {
 void MusicFlamingoPipeline::reset_caches() {
     const auto bytes =
         static_cast<std::size_t>(config_.capacity * config_.kv_width) * element_size(config_.dtype);
-    for (std::int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
-        for (const char* stem : {"k", "v"}) {
-            checked(cudaMemsetAsync(decode_->device_ptr(cache_name("cache", stem, layer)), 0, bytes,
-                                    decode_->stream()),
-                    "KV-cache reset");
-        }
-    }
-    decode_->sync();
+    finish_stream(
+        [&] {
+            for (std::int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
+                for (const char* stem : {"k", "v"}) {
+                    checked(cudaMemsetAsync(decode_->device_ptr(cache_name("cache", stem, layer)),
+                                            0, bytes, decode_->stream()),
+                            "KV-cache reset");
+                }
+            }
+        },
+        [&] { decode_->sync(); });
 }
 
 // Runs `rows` prompt or generated rows at positions [position, position + rows),
@@ -232,23 +236,29 @@ std::vector<float> MusicFlamingoPipeline::run_rows(ITrtModule& module, const cha
         {"inputs_embeds", {const_cast<char*>(embeds), {rows, config_.hidden_size}, config_.dtype}},
         {"position_id", {positions.data(), {rows}, DType::kInt32}},
         {"attention_mask", {mask.data(), {rows, config_.capacity}, DType::kInt32}}};
-    module.forward_async(inputs);
-    const auto kv_row = static_cast<std::size_t>(config_.kv_width) * element_size(config_.dtype);
-    for (std::int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
-        for (const char* stem : {"k", "v"}) {
-            auto* cache = static_cast<char*>(decode_->device_ptr(cache_name("cache", stem, layer)));
-            checked(cudaMemcpyAsync(cache + static_cast<std::size_t>(position) * kv_row,
-                                    module.device_ptr(cache_name("present", stem, layer)),
-                                    static_cast<std::size_t>(rows) * kv_row,
-                                    cudaMemcpyDeviceToDevice, module.stream()),
-                    "KV-cache append");
-        }
-    }
     std::vector<float> logits(static_cast<std::size_t>(config_.vocab_size));
-    checked(cudaMemcpyAsync(logits.data(), module.device_ptr("logits"),
-                            logits.size() * sizeof(float), cudaMemcpyDeviceToHost, module.stream()),
-            "logits copy");
-    module.sync();
+    finish_stream(
+        [&] {
+            module.forward_async(inputs);
+            const auto kv_row =
+                static_cast<std::size_t>(config_.kv_width) * element_size(config_.dtype);
+            for (std::int64_t layer = 0; layer < config_.num_hidden_layers; ++layer) {
+                for (const char* stem : {"k", "v"}) {
+                    auto* cache =
+                        static_cast<char*>(decode_->device_ptr(cache_name("cache", stem, layer)));
+                    checked(cudaMemcpyAsync(cache + static_cast<std::size_t>(position) * kv_row,
+                                            module.device_ptr(cache_name("present", stem, layer)),
+                                            static_cast<std::size_t>(rows) * kv_row,
+                                            cudaMemcpyDeviceToDevice, module.stream()),
+                            "KV-cache append");
+                }
+            }
+            checked(cudaMemcpyAsync(logits.data(), module.device_ptr("logits"),
+                                    logits.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                    module.stream()),
+                    "logits copy");
+        },
+        [&] { module.sync(); });
     if (!std::all_of(logits.begin(), logits.end(),
                      [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("musicflamingo decoder produced non-finite logits at position " +

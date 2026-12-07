@@ -23,6 +23,8 @@ constexpr std::int64_t kMaxLayers = 128;
 }
 
 nlohmann::json parse_without_repeated_keys(const std::vector<char>& data) {
+    if (std::find(data.begin(), data.end(), '\0') != data.end())
+        invalid("JSON contains a raw NUL byte");
     std::vector<std::unordered_set<std::string>> keys;
     bool repeated = false;
     auto document =

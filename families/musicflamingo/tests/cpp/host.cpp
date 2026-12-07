@@ -4,12 +4,14 @@
  */
 
 #include "families/musicflamingo/runtime/prompt.h"
+#include "families/musicflamingo/runtime/stream_completion.h"
 #include "families/musicflamingo/runtime/wav.h"
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -85,6 +87,23 @@ void tokenizer_parity(const Json& fixture) {
     bad["model"]["fuse_unk"] = true;
     rejects([&] { load_tokenizer(bad); }, "accepted an unsupported fuse_unk setting");
 
+    bad = layout;
+    bad["model"]["fuse_unk"] = nullptr;
+    rejects([&] { load_tokenizer(bad); }, "accepted a null tokenizer boolean");
+
+    auto terminated = layout.dump();
+    terminated.append("\0{}", 3);
+    rejects([&] { CreateBpeTokenizer(terminated.data(), terminated.size(), 512); },
+            "accepted tokenizer bytes after a raw NUL");
+
+    bool early_rejection = false;
+    try {
+        tokenizer->encode(std::string(1024, 'a'), 1);
+    } catch (const std::invalid_argument& error) {
+        early_rejection = std::string_view(error.what()).find("pretoken") != std::string_view::npos;
+    }
+    require(early_rejection, "a provably over-budget word must fail before merge expansion");
+
     auto duplicate = fixture.at("tokenizer").dump();
     const auto vocab = duplicate.find("\"vocab\":{");
     require(vocab != std::string::npos, "missing vocabulary fixture");
@@ -103,6 +122,9 @@ void audio_and_prompt(const Json& fixture) {
 
     std::vector<float> pcm(321);
     pcm[160] = 0.25F;
+    pcm[0] = std::numeric_limits<float>::quiet_NaN();
+    rejects([&] { downmix(pcm.data(), pcm.size(), 1); }, "downmix accepted non-finite PCM");
+    pcm[0] = 0.0F;
     const AudioView clip{{pcm.data(), pcm.size()}, 16000, 1};
     const AudioTextPart parts[]{TextPartView{"abab"}, clip};
     const AudioTextMessage messages[]{{MessageRole::User, {parts, 2}}};
@@ -166,17 +188,98 @@ void wav_chunks() {
     require(read_pcm16_wav(source) == std::vector<float>{-1.0F, 0.5F},
             "PCM parsing must skip an odd-length padded metadata chunk");
     auto invalid = bytes;
-    invalid[16] = static_cast<char>(0x7F);
+    invalid[4] = 48;
     std::istringstream bad(invalid);
     rejects([&] { read_pcm16_wav(bad); }, "accepted a chunk larger than its RIFF bounds");
     std::istringstream truncated(bytes.substr(0, bytes.size() - 1));
     rejects([&] { read_pcm16_wav(truncated); }, "accepted a truncated WAV");
 }
 
+void runtime_config_document() {
+    const Json config = {
+        {"version", 1},
+        {"precision", "bf16"},
+        {"sample_rate", 16000},
+        {"chunk_samples", 480000},
+        {"n_fft", 400},
+        {"hop_length", 160},
+        {"num_mel_bins", 128},
+        {"mel_frames_per_chunk", 3000},
+        {"vocab_size", 512},
+        {"hidden_size", 8},
+        {"num_hidden_layers", 1},
+        {"kv_width", 2},
+        {"max_cache_length", 1024},
+        {"prefill_max_rows", 64},
+        {"audio_token_id", 279},
+        {"audio_bos_token_id", 280},
+        {"audio_eos_token_id", 281},
+        {"system_message", "Analyze music."},
+        {"audio_tokens_per_chunk", 750},
+        {"eos_token_ids", {283}},
+    };
+    auto text = config.dump() + " \n";
+    require(parse_runtime_config({text.begin(), text.end()}).capacity == 1024,
+            "JSON with trailing whitespace is valid");
+    text.append("\0{}", 3);
+    rejects([&] { parse_runtime_config({text.begin(), text.end()}); },
+            "accepted runtime config bytes after raw NUL");
+}
+
+void stream_completion_failures() {
+    int syncs = 0;
+    finish_stream([] {}, [&] { ++syncs; });
+    require(syncs == 1, "successful enqueue must synchronize once");
+    bool original_failure = false;
+    try {
+        finish_stream([] { throw std::invalid_argument("enqueue failed"); },
+                      [&] {
+                          ++syncs;
+                          throw std::runtime_error("sync failed");
+                      });
+    } catch (const std::invalid_argument&) {
+        original_failure = true;
+    }
+    require(syncs == 2 && original_failure,
+            "partial enqueue failure must drain the stream and preserve the original error");
+}
+
+void extensible_and_long_wav() {
+    constexpr char extensible[] =
+        "RIFF\x40\0\0\0WAVEfmt \x28\0\0\0\xfe\xff\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0"
+        "\x16\0\x10\0\x04\0\0\0\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71"
+        "data\x04\0\0\0\0\x80\0\x40";
+    const std::string raw(extensible, sizeof(extensible) - 1);
+    std::istringstream valid(raw);
+    require(read_pcm16_wav(valid) == std::vector<float>{-1.0F, 0.5F},
+            "compatible extensible PCM16 was rejected");
+    for (const auto offset : {36U, 38U, 44U}) {
+        auto bad = raw;
+        bad[offset] = 0;
+        std::istringstream malformed(bad);
+        rejects([&] { read_pcm16_wav(malformed); }, "accepted an incompatible PCM extension");
+    }
+    constexpr std::uint32_t cap = 16000U * 1200U * 2U;
+    auto long_wav = raw;
+    const auto write_u32 = [&](std::size_t pos, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i)
+            long_wav[pos + i] = static_cast<char>(value >> (8 * i));
+    };
+    long_wav.resize(68 + cap + 2);
+    write_u32(4, static_cast<std::uint32_t>(long_wav.size() - 8));
+    write_u32(64, cap + 2);
+    std::istringstream longer(std::move(long_wav));
+    const auto pcm = read_pcm16_wav(longer);
+    require(pcm.size() == cap / 2 && pcm.front() == -1.0F,
+            "valid long WAV must be truncated to the first twenty minutes");
+}
+
 void fft_lengths() {
     FrontendConfig config;
     validate_frontend(config, std::vector<float>(201 * config.num_mel_bins));
     config.n_fft = 14;
+    config.chunk_samples = 448000;
+    config.mel_frames_per_chunk = 2800;
     const std::vector<float> filters(8 * config.num_mel_bins);
     rejects([&] { validate_frontend(config, filters); },
             "frontend accepted an unsupported FFT length");
@@ -195,6 +298,9 @@ int main(int argc, char** argv) {
         audio_and_prompt(fixture);
         fft_lengths();
         wav_chunks();
+        runtime_config_document();
+        stream_completion_failures();
+        extensible_and_long_wav();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

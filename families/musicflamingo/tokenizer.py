@@ -63,7 +63,7 @@ def _validate_layout(tokenizer: dict, vocab_limit: int) -> dict:
     model = tokenizer.get("model")
     if not isinstance(model, dict) or model.get("type") != "BPE":
         raise ValueError("Music Flamingo tokenizer needs a BPE model")
-    if (any(model.get(flag) is not None and model[flag] is not False for flag in ("byte_fallback", "ignore_merges", "fuse_unk"))
+    if (any(model.get(flag, False) is not False for flag in ("byte_fallback", "ignore_merges", "fuse_unk"))
             or any(model.get(field) is not None for field in ("unk_token", "dropout"))
             or any(model.get(field) not in (None, "")
                    for field in ("continuing_subword_prefix", "end_of_word_suffix"))):

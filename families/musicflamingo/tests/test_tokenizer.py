@@ -25,3 +25,15 @@ def test_generation_can_stop_on_a_base_token(tmp_path):
     generation.write_text('{"eos_token_id": 279}')
     with pytest.raises(ValueError, match="EOS"):
         tokenizer_assets(tmp_path, config)
+
+
+def test_rejects_null_model_boolean(tmp_path):
+    fixture = Path(__file__).parent / "data/tokenizer-parity.json"
+    tokenizer = json.loads(fixture.read_text())["tokenizer"]
+    tokenizer["pre_tokenizer"]["pretokenizers"][1]["trim_offsets"] = True
+    tokenizer["model"]["fuse_unk"] = None
+    raw = {**config_json(), "audio_token_id": 279, "audio_bos_token_id": 280, "audio_eos_token_id": 281}
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 283}')
+    with pytest.raises(ValueError, match="BPE"):
+        tokenizer_assets(tmp_path, parse_config(raw))

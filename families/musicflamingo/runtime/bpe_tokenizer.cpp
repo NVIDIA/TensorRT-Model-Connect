@@ -482,6 +482,10 @@ class BpeTokenizer final : public ITokenizer {
     void encode_bytelevel(const std::string& text, std::vector<int32_t>& result,
                           size_t limit) const {
         for (const auto& word : pretok::pre_tokenize(text)) {
+            // Each merge result's UTF-8 size bounds the raw bytes it can represent.
+            if (!word.empty() && (word.size() - 1) / mMaxTokenBytes >= limit - result.size())
+                throw std::invalid_argument(
+                    "Music Flamingo pretoken exceeds the remaining token budget");
             auto tokens = apply_merges(byte_encode(word));
             if (tokens.size() > limit - result.size())
                 throw std::invalid_argument("Music Flamingo tokenizer exceeded the prompt budget");
@@ -714,6 +718,7 @@ class BpeTokenizer final : public ITokenizer {
             if (mTokenToId.count(first) == 0 || mTokenToId.count(second) == 0 ||
                 mTokenToId.count(first + second) == 0)
                 reject(entry, "an operand or the result is outside the vocabulary");
+            mMaxTokenBytes = std::max(mMaxTokenBytes, first.size() + second.size());
             if (!mMergeRank.emplace(std::make_pair(std::move(first), std::move(second)), rank++)
                      .second)
                 reject(entry, "duplicate pair");
@@ -798,6 +803,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
+        if (json_data == nullptr || std::char_traits<char>::find(json_data, json_size, '\0'))
+            throw std::invalid_argument("tokenizer.json is missing or contains a raw NUL byte");
         nlohmann::json j;
         try {
             std::vector<std::unordered_set<std::string>> keys;
@@ -840,10 +847,10 @@ class BpeTokenizer final : public ITokenizer {
                                  " is not supported: " + value.dump());
     }
 
-    // A boolean field: absent or null counts as `fallback`.
+    // A missing boolean field uses its default.
     static bool flag(const nlohmann::json& object, const char* key, bool fallback) {
         const auto it = object.find(key);
-        if (it == object.end() || it->is_null())
+        if (it == object.end())
             return fallback;
         if (!it->is_boolean())
             unsupported(key, *it);
@@ -923,6 +930,7 @@ class BpeTokenizer final : public ITokenizer {
     std::array<bool, 256> mAddedTokenStarts{};
     std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
     std::int64_t mVocabLimit = 0;
+    std::size_t mMaxTokenBytes = 1;
 };
 
 } // namespace
