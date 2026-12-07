@@ -73,7 +73,8 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest -q \
   --e2e-testcase voice-isolator-v1-offline-fp32
 ```
 
-Set `TRTMC_VOICE_ISOLATOR_MODEL_DIR` to the pinned local snapshot,
+Set `TRTMC_VOICE_ISOLATOR_MODEL_DIR` to a compatible local snapshot. E2E
+evidence marks an override's Hugging Face revision as unverified.
 `TRTMC_RUNTIME_ROOT` to the built runtime DSOs, and `TRTMC_NATIVE_BUILD_DIR`
 to their native build directory. Set `TRTMC_E2E_ARTIFACT_DIR` to retain the
 standard structured evidence. The E2E builds the bundle and native consumer,

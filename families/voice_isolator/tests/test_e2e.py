@@ -13,6 +13,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
+from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
 MANIFEST = json.loads(
     (Path(__file__).parent / "manifests/voice-isolator-v1-offline.json").read_text()
@@ -46,15 +47,12 @@ def pytest_generate_tests(metafunc):
 
 
 def checkpoint():
-    if path := os.environ.get("TRTMC_VOICE_ISOLATOR_MODEL_DIR"):
-        return Path(path)
+    local_override = os.environ.get("TRTMC_VOICE_ISOLATOR_MODEL_DIR")
+    if local_override:
+        return resolve_checkpoint(MANIFEST, local_override, None)
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    return resolve_checkpoint(MANIFEST, None, snapshot_download)
 
 
 def fixtures(case):
@@ -70,7 +68,7 @@ def fixtures(case):
 
 
 @covers_variant(precision="fp32")
-def test_official_checkpoint_e2e(case_name, tmp_path):
+def test_checkpoint_e2e(case_name, tmp_path):
     import torch
     from safetensors.torch import load_file
     from inworld.voice_isolation.model import VoiceIsolatorConfig, VoiceIsolatorNetwork
@@ -78,7 +76,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     assert MANIFEST["trust_remote_code"] is False
-    root = checkpoint()
+    root, resolved_revision = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -88,8 +86,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         "checkpoint",
         {
             "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": MANIFEST["hf_id"] if resolved_revision is not None else None,
+            "hf_revision": resolved_revision,
+            "revision_verified": resolved_revision is not None,
+            "source": "huggingface cache" if resolved_revision is not None else "local override",
         },
     )
     with evidence_stage("reference"):

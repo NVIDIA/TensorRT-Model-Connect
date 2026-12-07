@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -40,10 +41,12 @@ def test_checkpoint_metadata_and_weights_share_one_reader(monkeypatch):
             return tensor
 
     reader = Reader()
-    monkeypatch.setattr(model, "safe_open", lambda *_args, **_kwargs: reader)
+    safe_open = Mock(return_value=reader)
+    monkeypatch.setattr(model, "safe_open", safe_open)
 
     config, weights = model._load_checkpoint(Path("checkpoint.safetensors"))
 
     assert config == OFFLINE_CONFIG
     assert weights["weight"] is tensor
     assert reader.calls == ["metadata", "keys", "get_tensor:weight"]
+    safe_open.assert_called_once_with(Path("checkpoint.safetensors"), framework="np")

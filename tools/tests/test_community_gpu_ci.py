@@ -238,17 +238,6 @@ def test_checkpoint_staging_verifies_the_resolved_revision_without_config_json(
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
 
 
-def test_voice_isolator_offline_manifest_selects_its_pinned_checkpoint():
-    repository = Path(__file__).resolve().parents[2]
-
-    plan = community_gpu_ci.family_plan(repository, "voice_isolator")
-
-    assert plan.testcases == ("voice-isolator-v1-offline-fp32",)
-    assert plan.checkpoints == (
-        ("inworld/voice-isolator", "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970"),
-    )
-
-
 @pytest.mark.parametrize("executor", [None, "python", "native"])
 def test_gpu_run_builds_native_contract_before_family_e2e(
     tmp_path: Path,

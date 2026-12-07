@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+
+from tools import community_gpu_ci
+
+
+def test_offline_manifest_selects_its_pinned_checkpoint():
+    repository = Path(__file__).resolve().parents[3]
+
+    plan = community_gpu_ci.family_plan(repository, "voice_isolator")
+
+    assert plan.testcases == ("voice-isolator-v1-offline-fp32",)
+    assert plan.checkpoints == (
+        ("inworld/voice-isolator", "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970"),
+    )
