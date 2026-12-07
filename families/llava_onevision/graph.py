@@ -60,14 +60,25 @@ class _Graph:
     def mul(self, left, right):
         return self.binary(left, right, trt.ElementWiseOperation.PROD)
 
-    def linear(self, value, weights, prefix, bias=False):
-        """``value [rows, in] @ W[out, in]^T (+ b)`` on a 2-D activation."""
-        matrix = self.cast(self.constant(weights[prefix + ".weight"]), trt.float32)
-        result = self.network.add_matrix_multiply(
-            self.cast(value, trt.float32), trt.MatrixOperation.NONE,
-            matrix, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    def linear(self, value, weights, prefix, bias=False, *, fp32=False):
+        """``value [rows, in] @ W[out, in]^T (+ b)`` on a 2-D activation.
+
+        The product is an FP16 GEMM (FP32 accumulation) like the Transformers FP16 model;
+        ``fp32=True`` keeps an FP32 GEMM (TF32 off) for results beyond the FP16 range, such as
+        the logits. A bias is added in FP32.
+        """
+        weight = weights[prefix + ".weight"]
+        if fp32:
+            result = self.network.add_matrix_multiply(
+                self.cast(value, trt.float32), trt.MatrixOperation.NONE,
+                self.cast(self.constant(weight), trt.float32), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        else:
+            result = self.network.add_matrix_multiply(
+                self.cast(value, trt.float16), trt.MatrixOperation.NONE,
+                self.constant(weight), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if bias:
-            result = self.add(result, self.cast(self.constant(weights[prefix + ".bias"][None, :]), trt.float32))
+            result = self.add(self.cast(result, trt.float32),
+                              self.cast(self.constant(weights[prefix + ".bias"][None, :]), trt.float32))
         return self.cast(result, value.dtype)
 
     def patch_embedding(self, pixels, kernel, bias, patch):
@@ -236,5 +247,5 @@ def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *
     tail = n.add_slice(x, (0, 0), (1, hidden), (1, 1))
     tail.set_input(1, start.get_output(0))
     x = g.rms_norm(tail.get_output(0), weights, f"{TEXT}.norm", text.rms_norm_eps, trt.float32)
-    g.output(g.linear(x, weights, f"{TEXT}.embed_tokens"), "logits")
+    g.output(g.linear(x, weights, f"{TEXT}.embed_tokens", fp32=True), "logits")
     return g.finish("decoder")
