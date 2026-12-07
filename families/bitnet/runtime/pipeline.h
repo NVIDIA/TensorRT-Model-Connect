@@ -21,7 +21,7 @@ struct Config {
     std::vector<std::int32_t> eos_token_ids;
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer, Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;

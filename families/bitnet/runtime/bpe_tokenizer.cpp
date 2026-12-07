@@ -857,6 +857,15 @@ class BpeTokenizer final : public ITokenizer {
             if (!chars.empty() && !mEndOfWordSuffix.empty()) {
                 chars.back() += mEndOfWordSuffix;
             }
+            if (mIgnoreMerges) {
+                std::string piece;
+                for (const auto& ch : chars)
+                    piece += ch;
+                if (const auto it = mTokenToId.find(piece); it != mTokenToId.end()) {
+                    result.push_back(it->second);
+                    continue;
+                }
+            }
             auto tokens = apply_merges(std::move(chars));
             for (const auto& token : tokens) {
                 auto it = mTokenToId.find(token);
@@ -1014,7 +1023,9 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        icu::UnicodeString::fromUTF8(result).toUTF8String(decoded);
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1389,6 +1400,7 @@ class BpeTokenizer final : public ITokenizer {
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
         mByteFallback = model.value("byte_fallback", false);
+        mIgnoreMerges = model.value("ignore_merges", false);
         mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
         parse_vocab(j);
         parse_merges(j);
@@ -1568,6 +1580,7 @@ class BpeTokenizer final : public ITokenizer {
         false; // true for Normalizer Prepend, false for Metaspace first
     bool mSentencePiecePrependIfMissing = true;
     bool mByteFallback = false;
+    bool mIgnoreMerges = false;
     bool mNormalizeLowercase = false;
     bool mNormalizeWhitespace = false;
     std::string mEndOfWordSuffix;
