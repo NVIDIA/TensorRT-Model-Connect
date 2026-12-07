@@ -101,9 +101,17 @@ def _preprocessing(root, images, native_build, tmp_path, tolerance):
     inputs, requests = [], []
     for index, image in enumerate(images):
         path = tmp_path / f"image{index}.f32"
-        (np.asarray(image).astype(np.float32) / 255).tofile(path)
+        pixels = np.asarray(image).astype(np.float32)
+        if index == 1:
+            # Exercise the upstream float-to-byte conversion at half-step values.
+            pixels = np.minimum(pixels + 0.5, 255)
+        pixels /= 255
+        pixels.tofile(path)
         expected = processor.image_processor.preprocess(
-            images=image, header_text=DEFAULT_PROMPT, font_path=reference_font, return_tensors="pt"
+            images=pixels if index == 1 else image,
+            header_text=DEFAULT_PROMPT,
+            font_path=reference_font,
+            return_tensors="pt",
         )
         prefix = tmp_path / f"preprocessing{index}"
         command = [
