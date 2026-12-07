@@ -199,8 +199,14 @@ def parse_config(raw: dict, generation: dict | None) -> ReformerConfig:
     local_chunk = _int_field(raw, "local_attn_chunk_length", 64)
     local_before = _int_field(raw, "local_num_chunks_before", 1, low=0)
     local_after = _int_field(raw, "local_num_chunks_after", 0, low=0)
-    if "local" in layers and local_after != 0:
-        raise ValueError("Causal Reformer local attention requires local_num_chunks_after=0")
+    if "local" in layers:
+        if local_after != 0:
+            raise ValueError("Causal Reformer local attention requires local_num_chunks_after=0")
+        if local_before > 1:
+            raise ValueError(
+                "Reformer local attention supports local_num_chunks_before in {0, 1}; "
+                "values >= 2 repeat keys circularly on two-chunk sequences in the reference"
+            )
 
     lsh_chunk = _int_field(raw, "lsh_attn_chunk_length", 64)
     lsh_before = _int_field(raw, "lsh_num_chunks_before", 1, low=0)

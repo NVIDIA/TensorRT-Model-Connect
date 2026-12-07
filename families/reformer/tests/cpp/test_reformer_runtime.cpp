@@ -216,6 +216,36 @@ void test_sampler() {
     // top_p=0 keeps only top token.
     Sampler top_p_zero(SamplingParams{1.0, 0, 0.0, 0.0, 7});
     check(top_p_zero.sample({0.1f, 0.5f, 0.2f}) == 1, "top_p=0 picks argmax");
+
+    // top_p-only (default top_k=1) uses full vocabulary for nucleus sampling rather than argmax.
+    std::vector<float> equal_four{1.0f, 1.0f, 1.0f, 1.0f, -100.0f};
+    Sampler top_p_only(SamplingParams{1.0, 1, 0.9, 0.0, 99});
+    bool saw_non_argmax_top_p = false;
+    for (int i = 0; i < 32; ++i) {
+        const auto pick = top_p_only.sample(equal_four);
+        check(pick >= 0 && pick < 4, "top_p-only stays within nucleus");
+        if (pick != 0)
+            saw_non_argmax_top_p = true;
+    }
+    check(saw_non_argmax_top_p, "top_p-only with default top_k=1 samples beyond argmax");
+
+    // min_p-only (default top_k=1) also uses full vocabulary rather than collapsing to argmax.
+    Sampler min_p_only(SamplingParams{1.0, 1, 1.0, 0.1, 101});
+    bool saw_non_argmax_min_p = false;
+    for (int i = 0; i < 32; ++i) {
+        const auto pick = min_p_only.sample(equal_four);
+        check(pick >= 0 && pick < 4, "min_p-only stays within support");
+        if (pick != 0)
+            saw_non_argmax_min_p = true;
+    }
+    check(saw_non_argmax_min_p, "min_p-only with default top_k=1 samples beyond argmax");
+
+    // Explicit top_k > 1 still caps candidates before top_p.
+    Sampler explicit_top_k(SamplingParams{1.0, 2, 0.99, 0.0, 77});
+    for (int i = 0; i < 32; ++i) {
+        const auto pick = explicit_top_k.sample(equal_four);
+        check(pick == 0 || pick == 1, "explicit top_k=2 restricts candidates");
+    }
 }
 
 void test_text_config() {

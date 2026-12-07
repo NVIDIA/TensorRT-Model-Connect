@@ -17,7 +17,7 @@ constexpr std::uint64_t kDefaultSeed = 42;
 } // namespace
 
 Sampler::Sampler(const SamplingParams& params)
-    : params_(params), greedy_(params.temperature <= 0.0 ||
+    : params_(params), greedy_(params.temperature <= 0.0 || params.top_p <= 0.0 ||
                                (params.top_k == 1 && params.top_p >= 1.0 && params.min_p <= 0.0)),
       state_(params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : kDefaultSeed) {
     if (!std::isfinite(params.temperature) || params.temperature < 0.0 || params.top_k < 0 ||
@@ -48,7 +48,11 @@ std::int32_t Sampler::sample(const std::vector<float>& logits) {
                                          logits.begin());
     }
     const auto vocab = static_cast<std::int32_t>(logits.size());
-    const std::int32_t k = params_.top_k == 0 ? vocab : std::min(params_.top_k, vocab);
+    // When top_k is omitted (default 1) and top_p or min_p enables sampling, filter over the
+    // full vocabulary instead of collapsing to argmax.
+    const bool use_full_vocab =
+        params_.top_k == 0 || (params_.top_k == 1 && (params_.top_p < 1.0 || params_.min_p > 0.0));
+    const std::int32_t k = use_full_vocab ? vocab : std::min(params_.top_k, vocab);
     std::vector<std::int32_t> order(logits.size());
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + k, order.end(),

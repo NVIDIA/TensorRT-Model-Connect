@@ -71,6 +71,7 @@ def test_parse_config_generation_config_overrides_eos():
         (lambda c: c.update({"hidden_act": "gelu"}), "hidden_act"),
         (lambda c: c.update({"hidden_act": None}), "hidden_act"),
         (lambda c: c.update({"local_num_chunks_after": 1}), "local_num_chunks_after=0"),
+        (lambda c: c.update({"local_num_chunks_before": 2}), "local_num_chunks_before in"),
         (lambda c: c.update({"lsh_num_chunks_after": 1}), "lsh_num_chunks_after=0"),
         (lambda c: c.update({"attn_layers": []}), "attn_layers"),
         (lambda c: c.update({"attn_layers": ["dense"]}), "attn_layers"),

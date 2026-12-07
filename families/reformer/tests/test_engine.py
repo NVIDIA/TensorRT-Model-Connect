@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -85,6 +86,7 @@ def _run_trt_steps(plan: bytes, config, prompt_ids: list[int], decode_ids: list[
             ctx.set_tensor_address(f"cache_v_{layer}", v_ptr)
             ctx.set_tensor_address(f"present_k_{layer}", k_ptr)
             ctx.set_tensor_address(f"present_v_{layer}", v_ptr)
+        stream.wait_stream(torch.cuda.current_stream())
         assert ctx.execute_async_v3(stream.cuda_stream)
         stream.synchronize()
         return t_logits.cpu().numpy()[0]
@@ -177,11 +179,7 @@ def test_negative_controls_detect_broken_local_window_and_missing_self_mask(
 
     # Negative controls: local_num_chunks_before +/- 1 (0 and 2) must fail on prefill and decode.
     for wrong_before in (0, 2):
-        bad_raw = default_raw_config(axial=True)
-        bad_raw["local_num_chunks_before"] = wrong_before
-        bad_dir = tmp_path / f"window_{wrong_before}"
-        write_synthetic_checkpoint(bad_dir, raw_config=bad_raw, seed=19)
-        bad_cfg = load_config(bad_dir)
+        bad_cfg = dataclasses.replace(cfg, local_num_chunks_before=wrong_before)
         bad_plan = reformer_graph.build_engine(bad_cfg, weights, max_cache_length=16, verbose=False)
         bad_rows = _run_trt_steps(bad_plan, bad_cfg, prefill, decode, torch)
         for row, ref_row in zip(bad_rows, ref_rows):
