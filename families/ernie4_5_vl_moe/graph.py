@@ -144,7 +144,7 @@ class Graph:
             trt.ElementWiseOperation.GREATER,
         )
 
-    def _round_or_keep(self, tensor, dtype):
+    def round_or_keep(self, tensor, dtype):
         narrowed = self.cast(self.cast(tensor, dtype), trt.float32)
         return self.select(self._overflowed(narrowed), tensor, narrowed)
 
@@ -155,26 +155,30 @@ class Graph:
         silu = self.cast(self.cast(self.mul(wide, sigmoid), gate.dtype), trt.float32)
         right = self.cast(up, trt.float32)
         product = self.mul(silu, right)
-        rounded = self._round_or_keep(product, gate.dtype)
+        rounded = self.round_or_keep(product, gate.dtype)
+        overflow = self._overflowed(product)
+        zero = self.scalar(0, rank)
+        ordinary = self.select(overflow, zero, rounded)
 
-        # Scale only rows whose FP32 product overflows. Project before undoing
-        # either power-of-two factor so a finite down-projected result survives.
-        overflow = self.cast(self._overflowed(product), trt.float32)
-        overflow = self.reduce(overflow, trt.ReduceOperation.MAX, rank - 1)
-        rescale = self.binary(overflow, self.scalar(0, rank), trt.ElementWiseOperation.GREATER)
+        # Project overflow channels separately to preserve small channels in the same row.
         downscale = self.scalar(2.0**-64, rank)
         scaled = self.mul(self.mul(silu, downscale), self.mul(right, downscale))
-        projection = self.projection(
-            self.select(rescale, scaled, rounded), down, transpose_rhs=True
-        )
-        factor = self.select(rescale, self.scalar(2.0**64, rank), self.scalar(1, rank))
-        return self.cast(self.mul(self.mul(projection, factor), factor), gate.dtype)
+        projection = self.projection(self.select(overflow, scaled, zero), down, transpose_rhs=True)
+        factor = self.scalar(2.0**64, rank)
+        recovered = self.mul(self.mul(projection, factor), factor)
+        projected = self.projection(ordinary, down, transpose_rhs=True)
+        return self.cast(self.add(projected, recovered), gate.dtype)
 
     def attention_scores(self, query, key, scale):
         projected = self.projection(query, key, transpose_rhs=True)
-        rounded = self._round_or_keep(projected, query.dtype)
-        scaled = self.mul(rounded, self.scalar(scale, len(query.shape)))
-        return self._round_or_keep(scaled, query.dtype)
+        rounded = self.round_or_keep(projected, query.dtype)
+        factor = self.scalar(scale, len(query.shape))
+        scaled = self.mul(rounded, factor)
+        prescaled = self.projection(
+            self.mul(self.cast(query, trt.float32), factor), key, transpose_rhs=True
+        )
+        scores = self.select(self._overflowed(projected), prescaled, scaled)
+        return self.round_or_keep(scores, query.dtype)
 
     def quick_gelu(self, value):
         wide = self.cast(value, trt.float32)

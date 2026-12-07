@@ -124,7 +124,8 @@ def _moe(graph, weights, config, prefix, value, modality):
 
 
 def _logits(graph, value, weights):
-    return graph.cast(graph.linear(value, weights), trt.float32)
+    projected = graph.projection(value, graph.constant(weights), transpose_rhs=True)
+    return graph.round_or_keep(projected, value.dtype)
 
 
 def write_decoder(writer, weights, config, capacity, *, verbose):

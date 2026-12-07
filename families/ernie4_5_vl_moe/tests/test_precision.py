@@ -105,6 +105,34 @@ def test_down_projection_recovers_finite_result_after_fp32_product_overflow():
     np.testing.assert_array_equal(actual, [[2.0**100]])
 
 
+def test_down_projection_keeps_small_channels_beside_overflow():
+    def assemble(graph, gate):
+        up = graph.constant(np.array([[2.0**100, 2.0**-20]], dtype=ml_dtypes.bfloat16))
+        down = graph.constant(np.array([[0, 2.0**40]], dtype=ml_dtypes.bfloat16))
+        return graph.swi_glu_down(gate, up, down)
+
+    actual = _execute(np.array([[2.0**100, 2.0**-20]], dtype=np.float32), assemble)
+    np.testing.assert_array_equal(actual, [[0.5]])
+
+
+def test_attention_recovers_when_only_unscaled_dot_overflows_fp32():
+    key = np.array([[[[2.0**65]]]], dtype=ml_dtypes.bfloat16)
+    query = np.array([[[[2.0**65]]]], dtype=np.float32)
+    actual = _execute(
+        query, lambda graph, x: graph.attention_scores(x, graph.constant(key), 128**-0.5)
+    )
+    np.testing.assert_array_equal(actual.flatten(), [181 * 2.0**119])
+
+
+def test_lm_head_keeps_finite_logits_above_bf16_range():
+    from families.ernie4_5_vl_moe.decoder import _logits
+
+    weights = np.array([[254 / 64]], dtype=ml_dtypes.bfloat16)
+    query = np.array([[129 / 128 * 2.0**126]], dtype=np.float32)
+    actual = _execute(query, lambda graph, x: _logits(graph, x, weights))
+    np.testing.assert_array_equal(actual, [[2.0**128 - 2.0**114]])
+
+
 @pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_attention_scales_before_narrowing_a_large_finite_dot(scale):
     key = np.array([[[[254 / 64]]]], dtype=ml_dtypes.bfloat16)
