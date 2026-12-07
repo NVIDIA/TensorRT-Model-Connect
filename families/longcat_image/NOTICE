@@ -1,0 +1,6 @@
+The LongCat image-editing prompt template and the mathematical behavior of the
+LongCat denoiser are from Hugging Face Diffusers at commit
+8c54b38fea3d624d23d0e43c0c96037f080a79f9, under Apache License 2.0.
+https://github.com/huggingface/diffusers/tree/8c54b38fea3d624d23d0e43c0c96037f080a79f9
+
+Copyright 2025 MeiTuan LongCat-Image Team and The HuggingFace Team.
