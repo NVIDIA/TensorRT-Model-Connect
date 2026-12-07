@@ -74,6 +74,19 @@ def _required_path(value, label):
     return path
 
 
+def _sdk_consumer():
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    consumer = native_build / "test_marigold_sdk_cpp"
+    if not consumer.is_file():
+        subprocess.run(
+            ["cmake", "--build", str(native_build), "--target", consumer.name],
+            check=True,
+            timeout=900,
+        )
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"Marigold SDK consumer is not executable: {consumer}"
+    return consumer
+
+
 def _checkpoint():
     from huggingface_hub import snapshot_download
 
@@ -132,9 +145,8 @@ def test_e2e(tmp_path, request, case_name):
     import torch
 
     assert torch.cuda.is_available(), "Marigold E2E needs a CUDA GPU"
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
-    sdk = _required_path(binary.parent / "test_marigold_sdk_cpp", "test_marigold_sdk_cpp")
+    sdk = _sdk_consumer()
     height, width = (_MANIFEST[key] for key in ("image_height", "image_width"))
     assert _MANIFEST["trust_remote_code"] is False
     checkpoint = _checkpoint()
@@ -158,8 +170,10 @@ def test_e2e(tmp_path, request, case_name):
         "replay": {"latents": replay, "shape": list(latents.shape), "numpy_default_rng_seed": seed},
     })
     prefix = tmp_path / "native-"
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(root), env.get("LD_LIBRARY_PATH"))))
     subprocess.run([str(sdk), str(bundle), str(root), str(input_path), str(replay), str(steps), str(prefix)],
-                   check=True, timeout=900)
+                   check=True, timeout=900, env=env)
     references = _reference(checkpoint, input_path, latents, steps)
     views = []
     for index, name in enumerate(_APPEARANCE, start=1):
