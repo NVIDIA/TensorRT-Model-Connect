@@ -191,7 +191,8 @@ void load_byok_extension(const Command& command) {
                             command.options.at("--byok-name"), command.runtime_root);
 }
 
-std::string take_value(int argc, char** argv, int& index, const std::string& option) {
+std::string take_value(int argc, char** argv, int& index, const std::string& option,
+                       bool allow_empty = false) {
     if (index + 1 >= argc)
         throw std::invalid_argument(option + " requires a value");
     ++index;
@@ -200,7 +201,7 @@ std::string take_value(int argc, char** argv, int& index, const std::string& opt
                             option == "--context" || option == "--text" || option == "--query" ||
                             option == "--document" || option == "--system-prompt" ||
                             option == "--text-pair" || option == "--title" || option == "--body";
-    if (value.empty() && !text_input)
+    if (value.empty() && !text_input && !allow_empty)
         throw std::invalid_argument(option + " requires a non-empty value");
     return value;
 }
@@ -844,7 +845,9 @@ Command parse_args(int argc, char** argv) {
         }
         if (command.options.count(option) != 0)
             throw std::invalid_argument(option + " may be specified only once");
-        command.options.emplace(option, take_value(argc, argv, index, option));
+        const bool optional_negative_prompt =
+            command.kind == CommandKind::kGenerateAudioDiffusion && option == "--negative-prompt";
+        command.options.emplace(option, take_value(argc, argv, index, option, optional_negative_prompt));
     }
     const int byok_option_count = static_cast<int>(command.options.count("--byok-library") +
                                                    command.options.count("--byok-function") +

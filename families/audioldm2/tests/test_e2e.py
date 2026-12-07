@@ -54,7 +54,7 @@ def checkpoint():
     )
 
 
-def check_tokenizers(root, runtime, tmp_path):
+def check_tokenizers(root, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.audioldm2.tokenizers import t5_model
 
@@ -95,7 +95,7 @@ def check_tokenizers(root, runtime, tmp_path):
     model.write_bytes(t5_model(descriptions[1]))
     inputs.write_text(json.dumps(texts, ensure_ascii=False))
     result = subprocess.run(
-        [str(runtime / "audioldm2_tokenizer"), *paths, str(model), str(inputs)],
+        [str(native_build / "audioldm2_tokenizer"), *paths, str(model), str(inputs)],
         check=True,
         capture_output=True,
         text=True,
@@ -162,11 +162,7 @@ def reference(root, case, initial, tmp_path):
     return results
 
 
-def test_tokenizers(tmp_path):
-    check_tokenizers(checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"]), tmp_path)
-
-
-def test_small_math():
+def check_small_math():
     from families.audioldm2.tests.text_check import check_text
     from families.audioldm2.tests.audio_check import check_audio
 
@@ -182,6 +178,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "audioldm2"
     assert (runtime / "libtrtmc_model_audioldm2.so").is_file()
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "audioldm2_tokenizer", "audioldm2_e2e"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    with evidence_stage("reference_math"):
+        check_small_math()
+    with evidence_stage("tokenizer"):
+        check_tokenizers(root, native_build, tmp_path)
     initial = [
         np.random.default_rng(seed).standard_normal((1, 8, 64, 16)).astype(np.float32)
         for seed in case["seeds"]
@@ -227,7 +232,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [
-            str(runtime / "audioldm2_e2e"),
+            str(native_build / "audioldm2_e2e"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -250,7 +255,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         output = tmp_path / "audio.wav"
         command = [
-            str(runtime / "trtmc"),
+            os.environ["TRTMC_BINARY"],
             "generate-audio-diffusion",
             str(bundle),
             "--runtime-root",
@@ -272,9 +277,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--output",
             str(output),
         ]
-        if not case["negative_prompts"][0]:
-            position = command.index("--negative-prompt")
-            del command[position : position + 2]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         metadata = json.loads(result.stdout.strip().splitlines()[-1])
         assert (

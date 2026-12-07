@@ -235,9 +235,10 @@ sampling and chat options. Each family declares its supported options and frame 
 `trtmc generate-audio-diffusion MODEL.bundle --prompt TEXT --output AUDIO.wav`
 invokes the audio-diffusion Task. Controls are `--negative-prompt TEXT`,
 `--num-steps N`, `--guidance-scale X`, `--duration-seconds X`, and `--seed N`.
-Zero steps or duration and guidance minus one select family defaults. Seed minus
-one uses fresh entropy; nonnegative seeds request reproducible native generation.
-`--initial-latents-raw FILE` supplies a finite float32 latent tensor in the
-family's declared layout. The family validates supported profiles before running.
+Zero steps or duration and guidance minus one select family defaults. When the
+family generates its initial latents, seed minus one uses fresh entropy and
+nonnegative seeds make those latents reproducible. `--initial-latents-raw FILE`
+supplies a finite float32 latent tensor in the family's declared layout and takes
+precedence over the seed. The family validates supported profiles before running.
 Output is interleaved float32 PCM WAV and the JSON response includes
 `sample_rate`, `num_channels`, and total scalar `num_samples`.
