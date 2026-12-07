@@ -75,8 +75,12 @@ def build_with_tokenizer(tmp_path, monkeypatch):
     monkeypatch.setattr(model, "_validate_config", Mock())
     monkeypatch.setattr(model, "validate_preprocessor", Mock())
     monkeypatch.setattr(model, "_engine", Mock(return_value=b"engine"))
-    temperature = SimpleNamespace(item=lambda: 1.0, dtype=None)
-    torch = SimpleNamespace(float32="float32", load=Mock(return_value={"temperature": temperature}))
+    temperature = SimpleNamespace(
+        item=lambda: 1.0, numel=lambda: 1, dtype="float32", numpy=lambda: 1.0
+    )
+    archive = {"temperature": temperature}
+    torch = SimpleNamespace(float32="float32", load=Mock(return_value=archive))
+    torch.is_floating_point = lambda value: value.dtype in {"float32", "float16"}
     monkeypatch.setitem(sys.modules, "torch", torch)
     request = BuildRequest(
         model_dir=tmp_path,
@@ -86,11 +90,17 @@ def build_with_tokenizer(tmp_path, monkeypatch):
         precision="fp32",
     )
 
-    def run(settings, vocab):
+    def run(settings, vocab, *, checkpoint=None, special_tokens=None):
         (tmp_path / "tokenizer_config.json").write_text(
             json.dumps(config | settings), encoding="utf-8"
         )
         (tmp_path / "vocab.txt").write_bytes(vocab)
+        if checkpoint is not None:
+            torch.load.return_value = checkpoint
+        if special_tokens is not None:
+            (tmp_path / "special_tokens_map.json").write_text(
+                json.dumps(special_tokens), encoding="utf-8"
+            )
         writer = Mock()
         model.build(request, writer)
         return writer
@@ -116,3 +126,69 @@ def test_build_rejects_empty_vocabulary_entry(build_with_tokenizer):
     build, tokens = build_with_tokenizer
     with pytest.raises(ValueError, match="vocabulary"):
         build({}, ("\n".join((*tokens[:-1], "")) + "\n").encode())
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"strip_accents": False},
+        {"never_split": ["test"]},
+        {"do_basic_tokenize": False},
+        {"model_max_length": 64.0},
+        {"model_max_length": 63},
+    ],
+)
+def test_build_rejects_unsupported_wordpiece_settings(build_with_tokenizer, settings):
+    build, tokens = build_with_tokenizer
+    with pytest.raises(ValueError, match="WordPiece settings"):
+        build(settings, "\n".join(tokens).encode())
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "short", "missing_special"])
+def test_build_rejects_invalid_vocabulary(build_with_tokenizer, invalid):
+    build, tokens = build_with_tokenizer
+    replacement = {
+        "duplicate": (*tokens[:-1], tokens[0]),
+        "short": tokens[:-1],
+        "missing_special": (*tokens[:-1], "other"),
+    }[invalid]
+    with pytest.raises(ValueError, match="vocabulary"):
+        build({}, "\n".join(replacement).encode())
+
+
+@pytest.mark.parametrize("from_map", [False, True])
+def test_build_rejects_overridden_special_token(build_with_tokenizer, from_map):
+    build, tokens = build_with_tokenizer
+    override = {"cls_token": "[MASK]"}
+    with pytest.raises(ValueError, match="cls_token"):
+        build(
+            {} if from_map else override,
+            "\n".join(tokens).encode(),
+            special_tokens=override if from_map else None,
+        )
+
+
+@pytest.mark.parametrize("dtype,numel", [("float16", 1), ("float32", 2)])
+def test_build_rejects_invalid_temperature_tensor(build_with_tokenizer, dtype, numel):
+    build, tokens = build_with_tokenizer
+    temperature = SimpleNamespace(item=lambda: 1.0, numel=lambda: numel, dtype=dtype)
+    with pytest.raises(ValueError, match="temperature"):
+        build({}, "\n".join(tokens).encode(), checkpoint={"temperature": temperature})
+
+
+def test_build_identifies_low_precision_checkpoint_tensor(build_with_tokenizer):
+    build, tokens = build_with_tokenizer
+    temperature = SimpleNamespace(
+        item=lambda: 1.0, numel=lambda: 1, dtype="float32", numpy=lambda: 1.0
+    )
+    checkpoint = {
+        "temperature": temperature,
+        "text_projection.weight": SimpleNamespace(dtype="float16"),
+    }
+    with pytest.raises(ValueError, match="text_projection.weight"):
+        build({}, "\n".join(tokens).encode(), checkpoint=checkpoint)
+
+
+def test_validate_config_reports_missing_topology_fields():
+    with pytest.raises(ValueError, match="vision_config"):
+        model._validate_config({"model_type": "align"})

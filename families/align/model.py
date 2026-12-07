@@ -10,27 +10,49 @@ from .config import blocks, validate_preprocessor
 
 _IMAGE_SIZE = 289
 _TEXT_LENGTH = 64
+_SPECIAL_TOKENS = {
+    "pad_token": "[PAD]",
+    "unk_token": "[UNK]",
+    "cls_token": "[CLS]",
+    "sep_token": "[SEP]",
+    "mask_token": "[MASK]",
+}
 
 
 def _json(directory, file):
     return json.loads((directory / file).read_text(encoding="utf-8"))
 
 
+def _positive_integers(config, *keys):
+    for key in keys:
+        value = config.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"ALIGN checkpoint requires a positive integer {key}")
+
+
 def _validate_config(config):
+    for key in ("vision_config", "text_config"):
+        if not isinstance(config.get(key), dict):
+            raise ValueError(f"ALIGN checkpoint requires {key}")
     vision = config["vision_config"]
     text = config["text_config"]
+    _positive_integers(config, "projection_dim")
+    _positive_integers(vision, "image_size", "num_channels")
+    _positive_integers(
+        text, "vocab_size", "max_position_embeddings", "hidden_size", "num_attention_heads"
+    )
     projection = config["projection_dim"]
     if (
-        config["model_type"] != "align"
+        config.get("model_type") != "align"
         or projection != 640
         or vision["image_size"] != _IMAGE_SIZE
         or vision["num_channels"] != 3
-        or vision["pooling_type"] != "mean"
-        or vision["hidden_act"] != "swish"
+        or vision.get("pooling_type") != "mean"
+        or vision.get("hidden_act") != "swish"
         or blocks(vision)[-1].outputs != projection
         or text["vocab_size"] != 30522
-        or text["hidden_act"] != "gelu"
-        or text["position_embedding_type"] != "absolute"
+        or text.get("hidden_act") != "gelu"
+        or text.get("position_embedding_type") != "absolute"
         or text["max_position_embeddings"] < _TEXT_LENGTH
         or text["hidden_size"] % text["num_attention_heads"] != 0
     ):
@@ -107,7 +129,8 @@ def build(request, writer):
         or tokenizer.get("do_basic_tokenize") is not True
         or tokenizer.get("tokenize_chinese_chars") is not True
         or tokenizer.get("strip_accents") is False
-        or tokenizer.get("model_max_length") != _TEXT_LENGTH
+        or type(tokenizer.get("model_max_length")) is not int
+        or tokenizer["model_max_length"] != _TEXT_LENGTH
         or tokenizer.get("never_split")
     ):
         raise ValueError("Unsupported ALIGN WordPiece settings")
@@ -116,21 +139,37 @@ def build(request, writer):
         if tokenizer.get(setting, "right") != "right":
             raise ValueError(f"ALIGN requires right {setting}")
 
+    special_map = (
+        _json(directory, "special_tokens_map.json")
+        if (directory / "special_tokens_map.json").is_file()
+        else {}
+    )
+    for key, token in _SPECIAL_TOKENS.items():
+        if tokenizer.get(key, token) != token or special_map.get(key, token) != token:
+            raise ValueError(f"ALIGN WordPiece requires {key}={token}")
+
     entries = (directory / "vocab.txt").read_text(encoding="utf-8").removesuffix("\n").split("\n")
     if (
         len(entries) != config["text_config"]["vocab_size"]
         or len(set(entries)) != len(entries)
         or "" in entries
+        or not set(_SPECIAL_TOKENS.values()).issubset(entries)
     ):
         raise ValueError("ALIGN vocabulary does not match the text encoder")
 
     archive = torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True)
-    temperature = float(archive["temperature"].item())
+    scale = archive.get("temperature")
+    if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+        raise ValueError("ALIGN temperature must be a single float32 value")
+    temperature = float(scale.item())
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("ALIGN temperature must be finite and positive")
-    weights = {
-        name: value.numpy() for name, value in archive.items() if value.dtype == torch.float32
-    }
+    weights = {}
+    for name, value in archive.items():
+        if torch.is_floating_point(value):
+            if value.dtype != torch.float32:
+                raise ValueError(f"ALIGN checkpoint tensor {name} requires float32")
+            weights[name] = value.numpy()
     writer.set_header(family="align", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", _engine(weights, config, "vision", request.verbose))
     writer.add_bytes("text.plan", _engine(weights, config, "text", request.verbose))
