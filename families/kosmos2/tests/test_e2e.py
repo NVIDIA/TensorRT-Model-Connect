@@ -12,7 +12,6 @@ import sys
 import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-from tools.e2e_evidence import evidence_stage, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/kosmos-2-patch14-224.json").read_text())
 
@@ -202,6 +201,7 @@ def reference(root, images, case, processor):
 
 def _run_reference(model_dir, native_build, work, case_name):
     from tools.ci.environment import prepared_python
+    from tools.e2e_evidence import record_evidence
 
     repository = Path(__file__).resolve().parents[3]
     python = prepared_python(repository, "kosmos2", dict(os.environ))
@@ -220,6 +220,8 @@ def _run_reference(model_dir, native_build, work, case_name):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
     from PIL import Image
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
