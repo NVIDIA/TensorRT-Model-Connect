@@ -61,8 +61,10 @@ class CheckpointTest(unittest.TestCase):
         for key, value in (
             ("tie_word_embeddings", True),
             ("num_hidden_layers", 79),
+            ("num_hidden_layers", 80.0),
             ("num_attention_heads", 63),
             ("max_sequence_length", True),
+            ("max_sequence_length", 2048.0),
             ("rms_norm_eps", float("nan")),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -83,17 +85,41 @@ class CheckpointTest(unittest.TestCase):
                 index.shards["model.embed_tokens.weight"], index.shards["lm_head.weight"]
             )
 
-    def test_index_rejects_external_shard_and_duplicate_tensor(self):
+    def test_index_rejects_an_existing_shard_outside_checkpoint_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "checkpoint"
+            root.mkdir()
+            (root.parent / "outside.safetensors").touch()
+            index = root / "model.safetensors.index.json"
+            index.write_text('{"weight_map":{"model.norm.weight":"../outside.safetensors"}}')
+            with self.assertRaisesRegex(
+                ValueError, "Invalid IDEFICS shard for 'model.norm.weight'"
+            ):
+                CheckpointIndex.from_directory(root)
+
+    def test_index_rejects_duplicate_tensor_keys_with_existing_shards(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "one.safetensors").touch()
+            (root / "two.safetensors").touch()
+            index = root / "model.safetensors.index.json"
+            index.write_text('{"weight_map":{"w":"one.safetensors","w":"two.safetensors"}}')
+            with self.assertRaisesRegex(ValueError, "Duplicate IDEFICS JSON key: w"):
+                CheckpointIndex.from_directory(root)
+
+    def test_index_rejects_a_missing_shard(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             index = root / "model.safetensors.index.json"
-            for text in (
-                '{"weight_map":{"model.norm.weight":"../outside.safetensors"}}',
-                '{"weight_map":{"w":"one.safetensors","w":"two.safetensors"}}',
-            ):
-                with self.subTest(text=text), self.assertRaises(ValueError):
-                    index.write_text(text)
-                    CheckpointIndex.from_directory(root)
+            index.write_text('{"weight_map":{"w":"missing.safetensors"}}')
+            with self.assertRaisesRegex(ValueError, r"Missing IDEFICS shard: missing\.safetensors"):
+                CheckpointIndex.from_directory(root)
+
+    def test_vision_epsilon_preserves_the_default_and_an_explicit_value(self):
+        self.assertEqual(CheckpointConfig.from_dict(config()).vision_epsilon, 1e-5)
+        data = config()
+        data["vision_config"]["layer_norm_eps"] = 1e-6
+        self.assertEqual(CheckpointConfig.from_dict(data).vision_epsilon, 1e-6)
 
     def test_vision_epsilon_and_runtime_limits_are_checked(self):
         for value in (None, True, "1e-5", float("nan"), -1.0, 1e-200):
@@ -109,7 +135,7 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             checkpoint.capacity(0)
 
-    def test_weight_header_rejects_wrong_projection_and_embedding_shapes(self):
+    def test_weight_header_validates_dtype_and_shape(self):
         from families.idefics.checkpoint import validate_weight_header
 
         checkpoint = CheckpointConfig.from_dict(config())
@@ -122,5 +148,9 @@ class CheckpointTest(unittest.TestCase):
             ("model.gated_cross_attn_layers.0.cross_attn.k_proj.weight", (8192, 8192)),
             ("model.embed_tokens.additional_embedding.weight", (3, 8191)),
         ):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                validate_weight_header(name, shapes[name], shape, "BF16")
+            with self.subTest(name=name):
+                validate_weight_header(name, shapes[name], shapes[name], "BF16")
+                with self.assertRaisesRegex(ValueError, "Expected BF16 IDEFICS tensor"):
+                    validate_weight_header(name, shapes[name], shape, "BF16")
+                with self.assertRaisesRegex(ValueError, "got F32"):
+                    validate_weight_header(name, shapes[name], shapes[name], "F32")
