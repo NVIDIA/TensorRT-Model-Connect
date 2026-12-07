@@ -33,7 +33,6 @@ CtrlModel::CtrlModel(std::unique_ptr<ITrtModule> prefill, std::unique_ptr<ITrtMo
         !tokenizer_ || config_.vocab_size <= 0) {
         throw std::invalid_argument("CTRL model received an invalid runtime component");
     }
-    decode_->enable_cuda_graph();
 }
 
 std::vector<internal::TaskInstance> CtrlModel::task_bindings() {
@@ -64,6 +63,7 @@ void CtrlModel::step(ITrtModule& module, const std::int32_t* tokens, std::int32_
     TensorMap inputs;
     inputs["token_id"] = Tensor{const_cast<std::int32_t*>(tokens), {count}, DType::kInt32};
     cache_->prepare(inputs, count);
+    // Use ordinary enqueues because decode changes the key_positions shape at KV bucket boundaries.
     const auto outputs = module.forward(inputs);
     const auto found = outputs.find("logits");
     const auto vocab = static_cast<std::size_t>(config_.vocab_size);

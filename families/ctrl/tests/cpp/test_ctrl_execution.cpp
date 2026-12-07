@@ -5,6 +5,7 @@
 
 #include "families/ctrl/runtime/model.h"
 
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -15,8 +16,12 @@ using namespace trtmc;
 
 class TestModule final : public ITrtModule {
   public:
-    TensorMap forward(const TensorMap&) override {
+    TensorMap forward(const TensorMap& inputs) override {
         ++calls;
+        const auto rows = inputs.at("key_positions").shape.at(0);
+        if (graph_enabled && !key_rows.empty() && key_rows.back() != rows)
+            throw std::runtime_error("simulated deferred shape update during capture");
+        key_rows.push_back(rows);
         if (fail_next) {
             healthy = false;
             throw std::runtime_error("simulated stream synchronization failure");
@@ -29,8 +34,8 @@ class TestModule final : public ITrtModule {
     void forward_async(const TensorMap&) override {}
     void sync() override {}
     cudaStream_t stream() const override { return nullptr; }
-    void enable_cuda_graph() override {}
-    bool cuda_graph_active() const override { return false; }
+    void enable_cuda_graph() override { graph_enabled = true; }
+    bool cuda_graph_active() const override { return graph_enabled; }
     bool cuda_graph_captured() const override { return false; }
     int32_t profile_idx() const override { return 0; }
     std::vector<TensorInfo> input_info() const override { return {}; }
@@ -57,6 +62,8 @@ class TestModule final : public ITrtModule {
     float logits[2]{0.0F, 1.0F};
     std::vector<int64_t> logits_shape{1, 2};
     bool null_logits{false};
+    bool graph_enabled{false};
+    std::vector<int64_t> key_rows;
     int calls{0};
     bool fail_next{false};
     bool healthy{true};
@@ -67,18 +74,31 @@ void check(bool condition, const char* message) {
         throw std::runtime_error(message);
 }
 
-enum class Mode { Prefill, Decode, Logits };
+enum class Mode { Prefill, Decode, Logits, Bucket };
 
 void check_execution(Mode mode) {
     auto prefill = std::make_unique<TestModule>();
     auto decode = std::make_unique<TestModule>();
     auto* pre = prefill.get();
     auto* dec = decode.get();
-    ctrl::CtrlModel model(std::move(prefill), std::move(decode),
-                          std::make_unique<ctrl::KvCache>(1, 1, 1, 4, nullptr),
-                          std::make_unique<ctrl::Tokenizer>(
-                              R"({"format":"ctrl-bpe-v1","vocab":{"<unk>":0,"x":1},"merges":[]})"),
-                          ctrl::ModelConfig{2, {}});
+    ctrl::CtrlModel model(
+        std::move(prefill), std::move(decode),
+        std::make_unique<ctrl::KvCache>(1, 1, 1, mode == Mode::Bucket ? 64 : 4, nullptr),
+        std::make_unique<ctrl::Tokenizer>(
+            R"({"format":"ctrl-bpe-v1","vocab":{"<unk>":0,"x":1},"merges":[]})"),
+        ctrl::ModelConfig{2, {}});
+    if (mode == Mode::Bucket) {
+        std::array<std::int32_t, 31> prefix;
+        prefix.fill(1);
+        const internal::TextContinuationRequest request{
+            Span<const std::int32_t>{prefix.data(), prefix.size()}};
+        const internal::ConfigEntry config[]{{"max_new_tokens", std::int64_t{4}}};
+        check(model.run(request, {config, 1}).token_ids == std::vector<std::int32_t>{1, 1, 1, 1},
+              "generation must complete across a key-row bucket");
+        check(dec->key_rows == std::vector<int64_t>{32, 64, 64},
+              "the regression must exercise the 32-to-64 row transition");
+        return;
+    }
     const internal::TextContinuationRequest request{std::string_view("x")};
     const internal::ConfigEntry one[]{{"max_new_tokens", std::int64_t{1}}};
     const internal::ConfigEntry two[]{{"max_new_tokens", std::int64_t{2}}};
@@ -137,11 +157,16 @@ int main(int argc, char** argv) {
         check_execution(Mode::Decode);
         check_execution(Mode::Prefill);
         check_execution(Mode::Logits);
+        check_execution(Mode::Bucket);
     } else {
         const std::string_view mode(argv[1]);
-        check(mode == "decode" || mode == "prefill" || mode == "logits", "unknown test mode");
-        check_execution(mode == "decode"    ? Mode::Decode
-                        : mode == "prefill" ? Mode::Prefill
-                                            : Mode::Logits);
+        check(mode == "decode" || mode == "prefill" || mode == "logits" || mode == "bucket",
+              "unknown test mode");
+        if (mode == "bucket")
+            check_execution(Mode::Bucket);
+        else
+            check_execution(mode == "decode"    ? Mode::Decode
+                            : mode == "prefill" ? Mode::Prefill
+                                                : Mode::Logits);
     }
 }
