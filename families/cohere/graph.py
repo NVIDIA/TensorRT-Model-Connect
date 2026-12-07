@@ -19,7 +19,9 @@ from .config import CohereConfig
 from .rope import rope_tables
 from .weights import FP16, CohereWeights, LayerWeights
 
-PREFILL_CHUNK_TOKENS = 64
+# Each prefill call reads every weight once, so wider chunks shorten long prompts;
+# the profile's optimum also sets the tuned shape, so wider is slower for short ones.
+PREFILL_CHUNK_TOKENS = 256
 # Tactic-selection point for the active key rows; any count up to the capacity is valid.
 ACTIVE_KEY_ROWS_OPTIMUM = 256
 WORKSPACE_BYTES = 8 << 30
