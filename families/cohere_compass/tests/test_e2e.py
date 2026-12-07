@@ -38,6 +38,8 @@ def pytest_generate_tests(metafunc):
             pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selection required"))
             for name in selected
         ]
+    if testcases and not selected:
+        selected = [None]
     metafunc.parametrize("case_name", selected)
 
 
@@ -66,6 +68,22 @@ def _selectors(config, option):
         for name in value.split(",")
         if name.strip()
     }
+
+
+def _check_testcase_selection(request, case_name):
+    requested = _selectors(request.config, "--e2e-testcase")
+    if not requested:
+        return
+    collected = {
+        params.get("case_name")
+        for item in request.session.items
+        if (getattr(item, "originalname", "") or "").endswith("e2e")
+        and (params := getattr(getattr(item, "callspec", None), "params", {}))
+    }
+    if missing := requested - collected:
+        pytest.fail(f"Unknown E2E cases: {sorted(missing)}")
+    if case_name is None:
+        pytest.skip("Selected E2E cases belong to another family")
 
 
 def _reference(case, image):
@@ -124,6 +142,36 @@ def test_models_file_selects_generation_cases(tmp_path, monkeypatch):
     assert calls == list(CASES)
 
 
+def test_testcase_only_selection_rejects_unknown_cases(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("TRTMC_E2E", raising=False)
+    selected = []
+    name = "misspelled-case"
+    options = {"--e2e-testcase": [name]}
+    config = SimpleNamespace(getoption=lambda option, default=None: options.get(option, default))
+    pytest_generate_tests(
+        SimpleNamespace(
+            fixturenames=["case_name"],
+            config=config,
+            parametrize=lambda _, cases: selected.extend(cases),
+        )
+    )
+    assert selected == [None]
+    request = SimpleNamespace(config=config, session=SimpleNamespace(items=[]))
+    with pytest.raises(pytest.fail.Exception, match=name):
+        _check_testcase_selection(request, None)
+
+    request.session.items.append(
+        SimpleNamespace(
+            originalname="test_other_family_e2e",
+            callspec=SimpleNamespace(params={"case_name": name}),
+        )
+    )
+    with pytest.raises(pytest.skip.Exception, match="another family"):
+        _check_testcase_selection(request, None)
+
+
 @pytest.fixture(scope="module")
 def original_bundle(tmp_path_factory):
     from huggingface_hub import snapshot_download
@@ -174,6 +222,7 @@ def _run_json(command, runtime):
 @pytest.mark.trt
 @pytest.mark.e2e
 def test_checkpoint_generation_e2e(case_name, request, tmp_path):
+    _check_testcase_selection(request, case_name)
     case = CASES[case_name]
     image = ROOT / case["test_image"]
     expected = _reference(case, image)
