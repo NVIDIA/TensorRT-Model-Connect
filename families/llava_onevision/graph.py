@@ -14,9 +14,13 @@ from .config import ModelConfig
 
 
 
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 class _Graph:
-    def __init__(self, verbose: bool):
+    def __init__(self, verbose: bool, quant=None):
         self.dtype = trt.float16
+        self.quant = quant
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.network = self.builder.create_network(
@@ -27,6 +31,12 @@ class _Graph:
         self.config.clear_flag(trt.BuilderFlag.TF32)
         self.profile = self.builder.create_optimization_profile()
         self.constants = []
+        if quant is not None:
+            # Keep layer names so the plan inspector shows which kernels run.
+            self.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+            if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(self.config, "all_build_routes", ""):
+                # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+                self.config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
 
     def cast(self, value, dtype):
         return value if value.dtype == dtype else self.network.add_cast(value, dtype).get_output(0)
@@ -63,15 +73,18 @@ class _Graph:
     def linear(self, value, weights, prefix, bias=False, *, fp32=False):
         """``value [rows, in] @ W[out, in]^T (+ b)`` on a 2-D activation.
 
-        The product is an FP16 GEMM (FP32 accumulation) like the Transformers FP16 model;
-        ``fp32=True`` keeps an FP32 GEMM (TF32 off) for results beyond the FP16 range, such as
-        the logits. A bias is added in FP32.
+        The product is an FP16 GEMM (FP32 accumulation) like the Transformers FP16 model, or an
+        FP8 GEMM for a projection the quantization context selects; ``fp32=True`` keeps an FP32
+        GEMM (TF32 off) for results beyond the FP16 range, such as the logits. A bias is added
+        in FP32.
         """
         weight = weights[prefix + ".weight"]
         if fp32:
             result = self.network.add_matrix_multiply(
                 self.cast(value, trt.float32), trt.MatrixOperation.NONE,
                 self.cast(self.constant(weight), trt.float32), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        elif self.quant is not None and self.quant.should_quantize(prefix):
+            result = self.quant.matmul(self.network, value, prefix, weight)
         else:
             result = self.network.add_matrix_multiply(
                 self.cast(value, trt.float16), trt.MatrixOperation.NONE,
@@ -190,11 +203,12 @@ def build_vision(config: ModelConfig, weights, *, max_tiles: int, verbose: bool)
     return g.finish("vision")
 
 
-def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *, verbose: bool) -> bytes:
+def build_decoder(config: ModelConfig, weights, capacity: int, max_input: int, *, verbose: bool,
+                  quant=None) -> bytes:
     text = config.text
     if not 1 <= max_input <= capacity <= text.max_position_embeddings:
         raise ValueError("LLaVA-OneVision decoder input/cache capacity exceeds the checkpoint context")
-    g = _Graph(verbose)
+    g = _Graph(verbose, quant)
     n = g.network
     hidden, d = text.hidden_size, text.head_dim
     heads, kv_heads = text.num_attention_heads, text.num_key_value_heads
