@@ -18,8 +18,8 @@ the family-owned fallback.
   the experimental builder can run in the current Python installation if Edge
   and TensorRT match the SDK; otherwise use the SDK's bundled interpreter.
 - **Default Edge-enabled build: 0.12.0** (official revision `513dcd18291e587c80928911a480761352f3c2d8`):
-  configure MC with `TRTMC_ENABLE_EDGELLM=ON` and
-  `TRTMC_EDGELLM_RELEASE=0.12.0`. Pass
+  configure MC with `-DTRTMC_ENABLE_EDGELLM=ON` and
+  `-DTRTMC_EDGELLM_RELEASE=0.12.0`. Pass
   `--edge-builder-python /absolute/path/to/python` to `trtmc llama build`.
   The interpreter needs the release's builder (PyPI or from source),
   Transformers 5.17.0 and matching TensorRT bindings. If omitted, the
@@ -34,7 +34,7 @@ the family-owned fallback.
 
 - **0.12.1 migration build** (official revision
   `23aa9e4da4a549f15cf0357e0ab1b1d26071132e`): select
-  `TRTMC_EDGELLM_RELEASE=0.12.1` when configuring the Edge-enabled MC
+  `-DTRTMC_EDGELLM_RELEASE=0.12.1` when configuring the Edge-enabled MC
   build. Use the same family command with the matching 0.12.1 Python
   builder. MC checks the builder and runtime releases separately; an
   external SDK with no source revision must still match the bundle's
