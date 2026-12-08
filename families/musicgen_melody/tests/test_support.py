@@ -128,6 +128,8 @@ def test_omitted_fields_whose_reference_defaults_differ_are_rejected(part, key):
         ("text_encoder", "model_type", "umt5"),
         ("text_encoder", "d_model", 512),
         ("text_encoder", "feed_forward_proj", "gated-gelu"),
+        ("text_encoder", "dense_act_fn", "gelu"),
+        ("text_encoder", "is_gated_act", True),
     ],
 )
 def test_other_topologies_are_not_claimed(part, key, value):

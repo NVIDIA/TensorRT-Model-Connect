@@ -58,6 +58,8 @@ def describe(metadata):
         and _is_int(_field_or_default(t, "d_ff", 2048), 3072)
         and _is_int(_field_or_default(t, "vocab_size", 32128), 32128)
         and _field_or_default(t, "feed_forward_proj", "relu") == "relu"
+        and _field_or_default(t, "dense_act_fn", "relu") == "relu"
+        and _is_bool(_field_or_default(t, "is_gated_act", False), False)
     ):
         return None
     if not (

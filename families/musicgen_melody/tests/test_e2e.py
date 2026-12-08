@@ -5,10 +5,10 @@
 
 The FP32 case reproduces the official FP32 greedy waveform. The FP16 case scores
 the bundle's text and decoder engines under teacher forcing on the official greedy
-tokens (KL and top-1 of guided scores) and checks that the native audio is finite,
-audible, and prompt dependent. Both cases also execute the public C and C++ SDK
-consumers and record structured ``reference_comparison`` evidence with the actual
-prompt text and generated WAV files.
+tokens (KL and top-1 of guided scores, attached to score artifacts), verifies the
+FP16 bundle's EnCodec engine against the official reference on identical greedy
+codes, and checks that free-running native audio is finite, audible, and prompt
+dependent. Both cases also execute the public C and C++ SDK consumers.
 """
 
 import json
@@ -64,47 +64,132 @@ def _selection(config):
 
 
 def _collected_cases(items):
-    cases = set()
+    """Collect (family_name, case_name) pairs for all test_*e2e items in the session."""
+    pairs = set()
     for item in items:
         parameters = getattr(getattr(item, "callspec", None), "params", {})
         if (
             re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
             and "case_name" in parameters
         ):
-            cases.add(str(parameters["case_name"]))
-    return cases
+            parts = Path(str(getattr(item, "path", getattr(item, "fspath", "")))).parts
+            family = ""
+            if "families" in parts:
+                idx = parts.index("families")
+                if idx + 1 < len(parts):
+                    family = parts[idx + 1]
+            pairs.add((family, str(parameters["case_name"])))
+    return pairs
 
 
-def _require_selected(case_name, manifest, config, collected):
+def _session_has_match(models, testcases, collected_pairs):
+    for family, cname in collected_pairs:
+        model_ok = (not models) or bool({family, cname} & models)
+        if not model_ok and family == _FAMILY and cname in CASES:
+            model_ok = CASES[cname][0]["name"] in models
+        case_ok = (not testcases) or (cname in testcases)
+        if model_ok and case_ok:
+            return True
+    return False
+
+
+def _require_selected(case_name, manifest, config, collected_pairs):
     models, testcases = _selection(config)
     if os.environ.get("TRTMC_E2E") != "1" and not (models or testcases):
         pytest.skip("MusicGen Melody E2E requires an explicit family, model, or testcase selector")
+    model_match = (not models) or bool({_FAMILY, manifest["name"], case_name} & models)
+    case_match = (not testcases) or (case_name in testcases)
+    if model_match and case_match:
+        return
     if models and not ({_FAMILY, manifest["name"], case_name} & models):
-        pytest.skip(f"{case_name} was not selected")
-    if testcases and case_name not in testcases:
-        selected = {
-            name for name, (other, _, _) in CASES.items() if {_FAMILY, other["name"], name} & models
-        }
-        if models and not selected & testcases:
-            pytest.fail(
-                f"--e2e-testcase {sorted(testcases)} matches none of the selected "
-                f"{_FAMILY} cases: {sorted(selected)}"
-            )
-        if not models and not testcases & collected:
-            pytest.fail(
-                f"--e2e-testcase {sorted(testcases)} matches no E2E case collected in this session"
-            )
-        pytest.skip(f"{case_name} was not selected")
+        # Foreign-only --e2e-model selection skips cleanly even when that family is not collected.
+        if not ({_FAMILY} | {m["name"] for m, _, _ in CASES.values()} | set(CASES)) & models:
+            pytest.skip(f"{case_name} was not selected")
+    if (models or testcases) and not _session_has_match(models, testcases, collected_pairs):
+        pytest.fail(
+            f"E2E selection (--e2e-model {sorted(models)}, --e2e-testcase {sorted(testcases)}) "
+            "matches no E2E case collected in this session"
+        )
+    pytest.skip(f"{case_name} was not selected")
+
+
+def read_bundle_header(bundle):
+    bundle_path = Path(bundle)
+    file_size = bundle_path.stat().st_size
+    with bundle_path.open("rb") as built:
+        assert file_size >= 16 and built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        if header_size == 0 or header_size > min(file_size - 16, 16 * 1024 * 1024):
+            raise ValueError(f"Invalid bundle header size: {header_size}")
+        return json.loads(built.read(header_size))
 
 
 def read_section(bundle, name):
-    with bundle.open("rb") as built:
-        assert built.read(8) == b"BUNDLE\x01\x00"
+    bundle_path = Path(bundle)
+    file_size = bundle_path.stat().st_size
+    with bundle_path.open("rb") as built:
+        assert file_size >= 16 and built.read(8) == b"BUNDLE\x01\x00"
         header_size = struct.unpack("<Q", built.read(8))[0]
+        if header_size == 0 or header_size > min(file_size - 16, 16 * 1024 * 1024):
+            raise ValueError(f"Invalid bundle header size: {header_size}")
         header = json.loads(built.read(header_size))
         section = header["sections"][name]
-        built.seek(16 + header_size + section["offset"])
-        return built.read(section["length"])
+        offset = section["offset"]
+        length = section["length"]
+        data_start = 16 + header_size
+        if (
+            type(offset) is not int
+            or type(length) is not int
+            or offset < 0
+            or length < 0
+            or data_start + offset + length > file_size
+        ):
+            raise ValueError(f"Bundle section {name!r} bounds exceed file size")
+        built.seek(data_start + offset)
+        return built.read(length)
+
+
+def verify_bundle_provenance(bundle, manifest):
+    """Verify a bundle matches the requested family, task, precision, and sequence length."""
+    bundle_path = Path(bundle)
+    if not bundle_path.is_file():
+        raise FileNotFoundError(f"Bundle does not exist: {bundle_path}")
+    header = read_bundle_header(bundle_path)
+    if header.get("family") != _FAMILY or header.get("task") != manifest["task"]:
+        raise ValueError(
+            f"Bundle header ({header.get('family')}, {header.get('task')}) "
+            f"does not match ({_FAMILY}, {manifest['task']})"
+        )
+    sections = header.get("sections") or {}
+    if "trtmc.provenance.json" not in sections:
+        raise ValueError("Bundle lacks trtmc.provenance.json and cannot verify build.precision")
+    provenance = json.loads(read_section(bundle_path, "trtmc.provenance.json"))
+    build_info = provenance.get("build") or {}
+    actual_precision = build_info.get("precision")
+    if actual_precision != manifest["precision"]:
+        raise ValueError(
+            f"Bundle precision {actual_precision!r} does not match manifest "
+            f"precision {manifest['precision']!r}"
+        )
+    actual_seq = build_info.get("max_sequence_length")
+    if actual_seq is not None and actual_seq != manifest["max_sequence_length"]:
+        raise ValueError(
+            f"Bundle max_sequence_length {actual_seq!r} does not match manifest "
+            f"{manifest['max_sequence_length']!r}"
+        )
+    if "runtime.json" not in sections:
+        raise ValueError("Bundle lacks runtime.json")
+    runtime_cfg = json.loads(read_section(bundle_path, "runtime.json"))
+    if runtime_cfg.get("sequence_length") != manifest["max_sequence_length"]:
+        raise ValueError(
+            f"Bundle runtime.json sequence_length {runtime_cfg.get('sequence_length')!r} "
+            f"does not match manifest {manifest['max_sequence_length']!r}"
+        )
+    if runtime_cfg.get("audio_frames") != manifest["max_sequence_length"] - 4:
+        raise ValueError(
+            f"Bundle runtime.json audio_frames {runtime_cfg.get('audio_frames')!r} "
+            f"does not match manifest {manifest['max_sequence_length'] - 4!r}"
+        )
 
 
 class Engine:
@@ -122,15 +207,29 @@ class Engine:
         import tensorrt as trt
         import torch
 
+        trt_to_torch = {
+            trt.float32: torch.float32,
+            trt.float16: torch.float16,
+            trt.int32: torch.int32,
+        }
         outputs = {}
         for index in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(index)
+            expected_shape = tuple(self.engine.get_tensor_shape(name))
+            expected_dtype = self.engine.get_tensor_dtype(name)
             if self.engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
-                assert self.engine.get_tensor_dtype(name) == trt.float32
-                shape = tuple(self.engine.get_tensor_shape(name))
-                tensor = outputs[name] = torch.empty(shape, dtype=torch.float32, device="cuda")
+                assert expected_dtype == trt.float32
+                tensor = outputs[name] = torch.empty(
+                    expected_shape, dtype=torch.float32, device="cuda"
+                )
             else:
                 tensor = inputs[name] = inputs[name].contiguous()
+                assert tuple(tensor.shape) == expected_shape, (
+                    f"{name}: shape {tuple(tensor.shape)} != {expected_shape}"
+                )
+                assert tensor.dtype == trt_to_torch[expected_dtype], (
+                    f"{name}: dtype {tensor.dtype} != {expected_dtype}"
+                )
             self.context.set_tensor_address(name, tensor.data_ptr())
         stream = torch.cuda.current_stream()
         assert self.context.execute_async_v3(stream.cuda_stream)
@@ -144,11 +243,17 @@ def sampled_codebooks(next_position, length):
 
 
 def teacher_forced_scores(bundle, reference, tokenizer, prompt, length, guidance):
-    """Guided scores of the official FP32 model and of the bundle on official greedy tokens."""
+    """Guided scores of the official FP32 model and of the bundle on official greedy tokens.
+
+    Also decodes the official greedy codes through the bundle's ``codec.plan`` so FP16
+    codec parity is verified independently of free-running token drift.
+    """
     import torch
     import torch.nn.functional as F
 
-    text, decoder = (Engine(read_section(bundle, name)) for name in ("text.plan", "decoder.plan"))
+    text, decoder, codec = (
+        Engine(read_section(bundle, name)) for name in ("text.plan", "decoder.plan", "codec.plan")
+    )
     chroma_length = reference.config.chroma_length
     text_length = 64
     tail_length = text_length + length
@@ -198,6 +303,20 @@ def teacher_forced_scores(bundle, reference, tokenizer, prompt, length, guidance
                 sequence[:, cb, step + 1] = best[cb]
         expected_all = official(sequence[:, :, : length - 1]).float()
 
+    frames = length - 4
+    official_codes = torch.stack(
+        [sequence[0, cb, cb + 1 : cb + 1 + frames] for cb in range(4)], dim=0
+    )
+    with torch.inference_mode():
+        codec_ref_waveform = (
+            reference.audio_encoder.decode(official_codes[None, None, ...], audio_scales=[None])
+            .audio_values[0, 0]
+            .float()
+            .cpu()
+            .numpy()
+        )
+    codec_waveform = codec(audio_codes=official_codes.int())["waveform"][0, 0].cpu().numpy()
+
     audio_ids = torch.full((2, 4, tail_length), 2048, dtype=torch.int32, device="cuda")
     audio_ids[:, :, prompt_len : prompt_len + length] = sequence.int()
 
@@ -219,7 +338,14 @@ def teacher_forced_scores(bundle, reference, tokenizer, prompt, length, guidance
     reference_log, engine_log = F.log_softmax(expected, -1), F.log_softmax(actual, -1)
     kl = (reference_log.exp() * (reference_log - engine_log)).sum(-1)
     agree = (expected.argmax(-1) == actual.argmax(-1)).float()
-    return kl.cpu().numpy(), agree.cpu().numpy()
+    return (
+        kl.cpu().numpy(),
+        agree.cpu().numpy(),
+        expected.cpu().numpy(),
+        actual.cpu().numpy(),
+        codec_waveform,
+        codec_ref_waveform,
+    )
 
 
 def write_float_wav(path, samples, sample_rate=32000):
@@ -299,28 +425,26 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or str(runtime))
     assert torch.cuda.is_available()
     assert resolve_family(load_model_metadata(model_dir))[0] == _FAMILY
-    bundle = Path(
-        os.environ.get("TRTMC_MUSICGEN_MELODY_BUNDLE", str(tmp_path / manifest["bundle"]))
-    )
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        if "TRTMC_MUSICGEN_MELODY_BUNDLE" not in os.environ:
-            build(
-                BuildRequest(
-                    model_dir=model_dir,
-                    output_path=bundle,
-                    family=_FAMILY,
-                    task=manifest["task"],
-                    precision=manifest["precision"],
-                    tensor_parallel_size=manifest["tensor_parallel_size"],
-                    max_sequence_length=manifest["max_sequence_length"],
-                )
+        build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=bundle,
+                family=_FAMILY,
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
-        assert bundle.is_file()
+        )
+        verify_bundle_provenance(bundle, manifest)
         record_evidence("manifest", manifest)
     record_evidence("bundle", {"path": str(bundle)})
 
     reference_records, native_records, views = [], [], []
     ref_paths, native_paths = [], []
+    per_prompt_tf = []
     expected = []
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
@@ -341,11 +465,17 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                 .to("cuda")
                 .eval()
             )
-            per_prompt_tf = []
             if "teacher_forced_kl_mean_max" in thresholds:
                 kls, agreements = [], []
-                for prompt in case["prompts"]:
-                    kl, agree = teacher_forced_scores(
+                for index, prompt in enumerate(case["prompts"]):
+                    (
+                        kl,
+                        agree,
+                        ref_scores,
+                        nat_scores,
+                        codec_wav,
+                        codec_ref_wav,
+                    ) = teacher_forced_scores(
                         bundle,
                         reference,
                         tokenizer,
@@ -354,6 +484,16 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                         case["guidance_scale"],
                     )
                     assert np.isfinite(kl).all()
+                    assert np.isfinite(codec_wav).all()
+                    assert np.isfinite(codec_ref_wav).all()
+                    ref_scores_path = tmp_path / f"reference-scores-{index}.npy"
+                    nat_scores_path = tmp_path / f"native-scores-{index}.npy"
+                    codec_wav_path = tmp_path / f"codec-native-{index}.wav"
+                    codec_ref_wav_path = tmp_path / f"codec-reference-{index}.wav"
+                    np.save(ref_scores_path, ref_scores)
+                    np.save(nat_scores_path, nat_scores)
+                    write_float_wav(codec_wav_path, codec_wav, 32000)
+                    write_float_wav(codec_ref_wav_path, codec_ref_wav, 32000)
                     kls.append(kl)
                     agreements.append(agree)
                     per_prompt_tf.append(
@@ -363,6 +503,12 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                             "kl_p99": float(np.percentile(kl, 99)),
                             "kl_max": float(kl.max()),
                             "top1": float(agree.mean()),
+                            "ref_scores_path": ref_scores_path,
+                            "nat_scores_path": nat_scores_path,
+                            "codec_wav": codec_wav,
+                            "codec_wav_path": codec_wav_path,
+                            "codec_ref_wav": codec_ref_wav,
+                            "codec_ref_wav_path": codec_ref_wav_path,
                         }
                     )
                 kl, agree = np.concatenate(kls), np.concatenate(agreements)
@@ -372,7 +518,6 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                     "kl_p99": float(np.percentile(kl, 99)),
                     "kl_max": float(kl.max()),
                     "top1": float(agree.mean()),
-                    "per_prompt": per_prompt_tf,
                 }
                 record_evidence("teacher_forced", teacher_forced)
             for index, prompt in enumerate(case["prompts"]):
@@ -483,113 +628,180 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                     "relative_rmse": relative_rmse,
                 },
             )
-            checks = [
-                {
-                    "name": "native_waveform_rms",
-                    "label": "Native waveform RMS",
-                    "scope": "contract",
-                    "actual": native_rms,
-                    "operator": ">=",
-                    "expected": float(thresholds["waveform_rms_min"]),
-                    "passed": native_rms >= thresholds["waveform_rms_min"],
-                },
-                {
-                    "name": "reference_waveform_rms",
-                    "label": "Reference waveform RMS",
-                    "scope": "contract",
-                    "actual": ref_rms,
-                    "operator": ">=",
-                    "expected": float(thresholds["waveform_rms_min"]),
-                    "passed": ref_rms >= thresholds["waveform_rms_min"],
-                },
-                {
-                    "name": "prompt_relative_difference",
-                    "label": "Cross-prompt waveform relative difference",
-                    "scope": "contract",
-                    "actual": difference,
-                    "operator": ">=",
-                    "expected": float(thresholds["prompt_waveform_relative_difference_min"]),
-                    "passed": difference >= thresholds["prompt_waveform_relative_difference_min"],
-                },
-            ]
             if "waveform_cosine_min" in thresholds:
-                checks.extend(
-                    [
-                        {
-                            "name": "waveform_cosine",
-                            "label": "Waveform cosine similarity",
-                            "scope": "independent_reference",
-                            "actual": cosine,
-                            "operator": ">=",
-                            "expected": float(thresholds["waveform_cosine_min"]),
-                            "passed": cosine >= thresholds["waveform_cosine_min"],
-                        },
-                        {
-                            "name": "waveform_relative_rmse",
-                            "label": "Waveform relative RMSE",
-                            "scope": "independent_reference",
-                            "actual": relative_rmse,
-                            "operator": "<=",
-                            "expected": float(thresholds["waveform_relative_rmse_max"]),
-                            "passed": relative_rmse <= thresholds["waveform_relative_rmse_max"],
-                        },
-                    ]
+                record_evidence(
+                    "reference_comparison",
+                    {
+                        "label": f"Sample {index} waveform: {case['prompts'][index]}",
+                        "scope": "independent_reference",
+                        "enforced": True,
+                        "native": native_paths[index],
+                        "reference": ref_paths[index],
+                        "checks": [
+                            {
+                                "name": "native_waveform_rms",
+                                "label": "Native waveform RMS",
+                                "scope": "contract",
+                                "actual": native_rms,
+                                "operator": ">=",
+                                "expected": float(thresholds["waveform_rms_min"]),
+                                "passed": native_rms >= thresholds["waveform_rms_min"],
+                            },
+                            {
+                                "name": "reference_waveform_rms",
+                                "label": "Reference waveform RMS",
+                                "scope": "contract",
+                                "actual": ref_rms,
+                                "operator": ">=",
+                                "expected": float(thresholds["waveform_rms_min"]),
+                                "passed": ref_rms >= thresholds["waveform_rms_min"],
+                            },
+                            {
+                                "name": "prompt_relative_difference",
+                                "label": "Cross-prompt waveform relative difference",
+                                "scope": "contract",
+                                "actual": difference,
+                                "operator": ">=",
+                                "expected": float(
+                                    thresholds["prompt_waveform_relative_difference_min"]
+                                ),
+                                "passed": difference
+                                >= thresholds["prompt_waveform_relative_difference_min"],
+                            },
+                            {
+                                "name": "waveform_cosine",
+                                "label": "Waveform cosine similarity",
+                                "scope": "independent_reference",
+                                "actual": cosine,
+                                "operator": ">=",
+                                "expected": float(thresholds["waveform_cosine_min"]),
+                                "passed": cosine >= thresholds["waveform_cosine_min"],
+                            },
+                            {
+                                "name": "waveform_relative_rmse",
+                                "label": "Waveform relative RMSE",
+                                "scope": "independent_reference",
+                                "actual": relative_rmse,
+                                "operator": "<=",
+                                "expected": float(thresholds["waveform_relative_rmse_max"]),
+                                "passed": relative_rmse <= thresholds["waveform_relative_rmse_max"],
+                            },
+                        ],
+                    },
                 )
-            if "teacher_forced_kl_mean_max" in thresholds:
-                prompt_tf = per_prompt_tf[index]
-                checks.extend(
-                    [
-                        {
-                            "name": "teacher_forced_kl_mean",
-                            "label": "Teacher-forced guided KL mean (prompt)",
-                            "scope": "independent_reference",
-                            "actual": prompt_tf["kl_mean"],
-                            "operator": "<=",
-                            "expected": float(thresholds["teacher_forced_kl_mean_max"]),
-                            "passed": prompt_tf["kl_mean"]
-                            <= thresholds["teacher_forced_kl_mean_max"],
-                        },
-                        {
-                            "name": "teacher_forced_kl_max",
-                            "label": "Teacher-forced guided KL worst row (prompt)",
-                            "scope": "independent_reference",
-                            "actual": prompt_tf["kl_max"],
-                            "operator": "<=",
-                            "expected": float(thresholds["teacher_forced_kl_max_max"]),
-                            "passed": prompt_tf["kl_max"]
-                            <= thresholds["teacher_forced_kl_max_max"],
-                        },
-                        {
-                            "name": "teacher_forced_top1",
-                            "label": "Teacher-forced guided top-1 agreement (prompt)",
-                            "scope": "independent_reference",
-                            "actual": prompt_tf["top1"],
-                            "operator": ">=",
-                            "expected": float(thresholds["teacher_forced_top1_min"]),
-                            "passed": prompt_tf["top1"] >= thresholds["teacher_forced_top1_min"],
-                        },
-                    ]
-                )
-            record_evidence(
-                "reference_comparison",
-                {
-                    "label": f"Sample {index}: {case['prompts'][index]}",
-                    "scope": "independent_reference",
-                    "enforced": True,
-                    "native": native_paths[index],
-                    "reference": ref_paths[index],
-                    "checks": checks,
-                },
-            )
-            assert native_rms >= thresholds["waveform_rms_min"]
-            assert ref_rms >= thresholds["waveform_rms_min"]
-            if "waveform_cosine_min" in thresholds:
                 assert cosine >= thresholds["waveform_cosine_min"]
                 assert relative_rmse <= thresholds["waveform_relative_rmse_max"]
             if "teacher_forced_kl_mean_max" in thresholds:
-                assert per_prompt_tf[index]["kl_mean"] <= thresholds["teacher_forced_kl_mean_max"]
-                assert per_prompt_tf[index]["kl_max"] <= thresholds["teacher_forced_kl_max_max"]
-                assert per_prompt_tf[index]["top1"] >= thresholds["teacher_forced_top1_min"]
+                prompt_tf = per_prompt_tf[index]
+                # 1) Decoder teacher-forced score parity attached directly to score artifacts.
+                record_evidence(
+                    "reference_comparison",
+                    {
+                        "label": f"Sample {index} decoder scores: {case['prompts'][index]}",
+                        "scope": "independent_reference",
+                        "enforced": True,
+                        "native": prompt_tf["nat_scores_path"],
+                        "reference": prompt_tf["ref_scores_path"],
+                        "checks": [
+                            {
+                                "name": "teacher_forced_kl_mean",
+                                "label": "Teacher-forced guided KL mean (prompt)",
+                                "scope": "independent_reference",
+                                "actual": prompt_tf["kl_mean"],
+                                "operator": "<=",
+                                "expected": float(thresholds["teacher_forced_kl_mean_max"]),
+                                "passed": prompt_tf["kl_mean"]
+                                <= thresholds["teacher_forced_kl_mean_max"],
+                            },
+                            {
+                                "name": "teacher_forced_kl_max",
+                                "label": "Teacher-forced guided KL worst row (prompt)",
+                                "scope": "independent_reference",
+                                "actual": prompt_tf["kl_max"],
+                                "operator": "<=",
+                                "expected": float(thresholds["teacher_forced_kl_max_max"]),
+                                "passed": prompt_tf["kl_max"]
+                                <= thresholds["teacher_forced_kl_max_max"],
+                            },
+                            {
+                                "name": "teacher_forced_top1",
+                                "label": "Teacher-forced guided top-1 agreement (prompt)",
+                                "scope": "independent_reference",
+                                "actual": prompt_tf["top1"],
+                                "operator": ">=",
+                                "expected": float(thresholds["teacher_forced_top1_min"]),
+                                "passed": prompt_tf["top1"]
+                                >= thresholds["teacher_forced_top1_min"],
+                            },
+                        ],
+                    },
+                )
+                # 2) Codec parity on identical official greedy codes decoded by both TRT and PyTorch.
+                codec_obs = prompt_tf["codec_wav"].astype(np.float64)
+                codec_ref = prompt_tf["codec_ref_wav"].astype(np.float64)
+                assert codec_obs.shape == codec_ref.shape
+                codec_ref_rms = float(np.sqrt(np.mean(codec_ref**2)))
+                codec_rmse = float(
+                    np.sqrt(np.mean((codec_obs - codec_ref) ** 2)) / codec_ref_rms
+                )
+                codec_cosine = float(
+                    np.dot(codec_obs, codec_ref)
+                    / (np.linalg.norm(codec_obs) * np.linalg.norm(codec_ref))
+                )
+                record_evidence(
+                    "reference_comparison",
+                    {
+                        "label": f"Sample {index} codec on official codes: {case['prompts'][index]}",
+                        "scope": "independent_reference",
+                        "enforced": True,
+                        "native": prompt_tf["codec_wav_path"],
+                        "reference": prompt_tf["codec_ref_wav_path"],
+                        "checks": [
+                            {
+                                "name": "codec_waveform_cosine",
+                                "label": "Codec waveform cosine (official codes)",
+                                "scope": "independent_reference",
+                                "actual": codec_cosine,
+                                "operator": ">=",
+                                "expected": float(thresholds["codec_waveform_cosine_min"]),
+                                "passed": codec_cosine >= thresholds["codec_waveform_cosine_min"],
+                            },
+                            {
+                                "name": "codec_waveform_relative_rmse",
+                                "label": "Codec waveform relative RMSE (official codes)",
+                                "scope": "independent_reference",
+                                "actual": codec_rmse,
+                                "operator": "<=",
+                                "expected": float(thresholds["codec_waveform_relative_rmse_max"]),
+                                "passed": codec_rmse
+                                <= thresholds["codec_waveform_relative_rmse_max"],
+                            },
+                        ],
+                    },
+                )
+                # 3) Free-running FP16 waveform contract checks on the actual native/reference WAVs.
+                record_evidence(
+                    f"free_running_contract_{index}",
+                    {
+                        "native": native_paths[index],
+                        "reference": ref_paths[index],
+                        "native_waveform_rms": native_rms,
+                        "reference_waveform_rms": ref_rms,
+                        "prompt_relative_difference": difference,
+                        "passed": (
+                            native_rms >= thresholds["waveform_rms_min"]
+                            and ref_rms >= thresholds["waveform_rms_min"]
+                            and difference >= thresholds["prompt_waveform_relative_difference_min"]
+                        ),
+                    },
+                )
+                assert prompt_tf["kl_mean"] <= thresholds["teacher_forced_kl_mean_max"]
+                assert prompt_tf["kl_max"] <= thresholds["teacher_forced_kl_max_max"]
+                assert prompt_tf["top1"] >= thresholds["teacher_forced_top1_min"]
+                assert codec_cosine >= thresholds["codec_waveform_cosine_min"]
+                assert codec_rmse <= thresholds["codec_waveform_relative_rmse_max"]
+            assert native_rms >= thresholds["waveform_rms_min"]
+            assert ref_rms >= thresholds["waveform_rms_min"]
         assert difference >= thresholds["prompt_waveform_relative_difference_min"]
         if "teacher_forced_kl_mean_max" in thresholds:
             assert teacher_forced["kl_mean"] <= thresholds["teacher_forced_kl_mean_max"]

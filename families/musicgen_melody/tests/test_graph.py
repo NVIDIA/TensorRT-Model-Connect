@@ -96,7 +96,8 @@ def test_trt_graph_fp32_attention_mask_and_select_prevent_leakage_and_nan():
         stream.synchronize()
         return outputs
 
-    # 1) Attention with masked future score = +35000 must output exact past value (no leak).
+    # 1) Attention with masked future score = +70000 (overflows FP16 to +inf) must output exact
+    # past value [1.0, 2.0] when attention math stays in FP32.
     g = Graph(verbose=False, tf32=True)
     q = g.net.add_input("q", trt.float16, (1, 2, 2))
     k = g.net.add_input("k", trt.float16, (1, 2, 2))
@@ -107,7 +108,7 @@ def test_trt_graph_fp32_attention_mask_and_select_prevent_leakage_and_nan():
     res = run_plan(
         plan,
         {
-            "q": torch.tensor([[[100.0, 100.0], [1.0, 0.0]]], dtype=torch.float16, device="cuda"),
+            "q": torch.tensor([[[200.0, 200.0], [1.0, 0.0]]], dtype=torch.float16, device="cuda"),
             "k": torch.tensor([[[0.0, 0.0], [175.0, 175.0]]], dtype=torch.float16, device="cuda"),
             "v": torch.tensor([[[1.0, 2.0], [99.0, 99.0]]], dtype=torch.float16, device="cuda"),
         },
@@ -115,14 +116,14 @@ def test_trt_graph_fp32_attention_mask_and_select_prevent_leakage_and_nan():
     assert np.isfinite(res).all()
     assert np.allclose(res[0, 0], [1.0, 2.0], atol=1e-4)
 
-    # 2) add_select on masked text prefix avoids 0 * inf = NaN when audio_emb is inf.
+    # 2) Production select_tail() on masked text prefix avoids 0 * inf = NaN when audio_emb is inf.
+    from families.musicgen_melody.model import select_tail
+
     g2 = Graph(verbose=False, tf32=False)
     mask_in = g2.net.add_input("audio_mask", trt.int32, (1, 2, 1))
     aud_in = g2.net.add_input("audio_emb", trt.float32, (1, 2, 2))
     txt_in = g2.net.add_input("text_padded", trt.float32, (1, 2, 2))
-    zero_i32 = g2.const(np.zeros((1, 1, 1), dtype=np.int32), np.int32)
-    cond = g2.op(mask_in, zero_i32, trt.ElementWiseOperation.GREATER)
-    sel = g2.net.add_select(cond, aud_in, txt_in).get_output(0)
+    sel = select_tail(g2, mask_in, aud_in, txt_in)
     plan2 = g2.finish(sel, "tail")
     res2 = run_plan(
         plan2,

@@ -310,6 +310,15 @@ def build_text(state, config, verbose):
     return g.finish(x, "encoder_hidden_states")
 
 
+def select_tail(graph, audio_mask, audio_emb, text_padded):
+    """Select audio vs text embeddings without 0/1 multiplication (avoids 0 * inf = NaN)."""
+    import tensorrt as trt
+
+    zero_i32 = graph.const(np.zeros((1, 1, 1), dtype=np.int32), np.int32)
+    is_audio = graph.op(audio_mask, zero_i32, trt.ElementWiseOperation.GREATER)
+    return graph.net.add_select(is_audio, audio_emb, text_padded).get_output(0)
+
+
 def build_decoder(state, config, length, verbose, precision="fp16"):
     import tensorrt as trt
     from .graph import Graph
@@ -365,10 +374,7 @@ def build_decoder(state, config, length, verbose, precision="fp16"):
     audio_emb = embeddings[0]
     for y in embeddings[1:]:
         audio_emb = g.op(audio_emb, y)
-    # Select directly instead of multiplying by 0/1 so masked positions never evaluate 0 * inf.
-    zero_i32 = g.const(np.zeros((1, 1, 1), dtype=np.int32), np.int32)
-    is_audio = g.op(audio_mask, zero_i32, trt.ElementWiseOperation.GREATER)
-    tail = n.add_select(is_audio, audio_emb, text_padded).get_output(0)
+    tail = select_tail(g, audio_mask, audio_emb, text_padded)
 
     seq_cat = n.add_concatenation([chroma, tail])
     seq_cat.axis = 1
@@ -545,7 +551,12 @@ def validate_config(config):
     _require_bool(a, "use_causal_conv", False, default=True)
     _require_bool(a, "use_conv_shortcut", False, default=True)
     _require_bool(a, "normalize", False, default=False)
-    if _field_or_default(a, "upsampling_ratios", [8, 5, 4, 2]) != [8, 5, 4, 4]:
+    ratios = _field_or_default(a, "upsampling_ratios", [8, 5, 4, 2])
+    if (
+        not isinstance(ratios, list)
+        or not all(type(r) is int for r in ratios)
+        or ratios != [8, 5, 4, 4]
+    ):
         raise ValueError("MusicGen Melody requires audio_encoder.upsampling_ratios == [8, 5, 4, 4]")
     _require_int(a, "num_residual_layers", 1, default=1)
     _require_int(a, "num_filters", 64, default=32)
@@ -561,24 +572,92 @@ def validate_config(config):
     _require_int(t, "relative_attention_num_buckets", 32, default=32)
     _require_int(t, "relative_attention_max_distance", 128, default=128)
     _require_finite_float(t, "layer_norm_epsilon", default=1e-6)
+    if _field_or_default(t, "dense_act_fn", "relu") != "relu":
+        raise ValueError("MusicGen Melody requires text_encoder.dense_act_fn == 'relu'")
+    _require_bool(t, "is_gated_act", False, default=False)
     _require_bool(d, "scale_embedding", False, default=False)
     _require_bool(d, "add_cross_attention", False, default=False)
 
 
-def validate_tokenizer(root, text_vocab_size):
-    from transformers import AutoTokenizer
+_MAX_GENERATION_CONFIG_BYTES = 1024 * 1024
 
-    tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
-    backend_str = tokenizer.backend_tokenizer.to_str()
-    backend = json.loads(backend_str)
-    base_vocab = backend.get("model", {}).get("vocab")
+
+def validate_generation_config(root):
+    gen_path = root / "generation_config.json"
+    if not gen_path.is_file():
+        return
+    with gen_path.open("rb") as fh:
+        raw = fh.read(_MAX_GENERATION_CONFIG_BYTES + 1)
+    if len(raw) > _MAX_GENERATION_CONFIG_BYTES:
+        raise ValueError("MusicGen Melody generation_config.json exceeds 1 MiB size limit")
+    gen = json.loads(raw.decode("utf-8"))
+    if not isinstance(gen, dict):
+        raise ValueError("MusicGen Melody generation_config.json must be a JSON object")
+    for key in ("bos_token_id", "decoder_start_token_id", "pad_token_id"):
+        if key in gen and gen[key] is not None:
+            if type(gen[key]) is not int or gen[key] != 2048:
+                raise ValueError(
+                    f"MusicGen Melody generation_config.json requires {key}=2048, got {gen[key]!r}"
+                )
+    if gen.get("eos_token_id") is not None:
+        raise ValueError(
+            "MusicGen Melody fixed-length schedule does not support generation_config.eos_token_id"
+        )
+
+
+def _validate_tokenizer_backend_layout(backend, text_vocab_size):
+    model_cfg = backend.get("model")
+    if not isinstance(model_cfg, dict) or model_cfg.get("type") != "Unigram":
+        raise ValueError("MusicGen Melody requires a Unigram tokenizer backend")
+    base_vocab = model_cfg.get("vocab")
     if not isinstance(base_vocab, list) or not base_vocab:
         raise ValueError("MusicGen Melody tokenizer has empty or invalid base vocab")
-    max_id = len(base_vocab) - 1
+    norm = backend.get("normalizer")
+    if norm is not None:
+        if not isinstance(norm, dict):
+            raise ValueError("Invalid MusicGen Melody tokenizer normalizer")
+        ntype = norm.get("type")
+        if ntype == "Sequence":
+            items = norm.get("normalizers")
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                raise ValueError("Unsupported MusicGen Melody tokenizer normalizer sequence")
+            if items[0].get("type") != "Precompiled":
+                raise ValueError("Unsupported MusicGen Melody tokenizer normalizer")
+        elif ntype != "Precompiled":
+            raise ValueError(f"Unsupported MusicGen Melody tokenizer normalizer: {ntype!r}")
+    pt = backend.get("pre_tokenizer")
+    if not isinstance(pt, dict) or pt.get("type") != "Sequence":
+        raise ValueError("Unsupported MusicGen Melody tokenizer pre_tokenizer")
+    pts = pt.get("pretokenizers")
+    if (
+        not isinstance(pts, list)
+        or len(pts) != 2
+        or not isinstance(pts[0], dict)
+        or not isinstance(pts[1], dict)
+        or pts[0].get("type") != "WhitespaceSplit"
+        or pts[1].get("type") != "Metaspace"
+    ):
+        raise ValueError("Unsupported MusicGen Melody tokenizer pre_tokenizer sequence")
+    ms = pts[1]
+    if (
+        ms.get("replacement", "\u2581") != "\u2581"
+        or ms.get("add_prefix_space", True) is not True
+        or ms.get("prepend_scheme", "always") != "always"
+        or ms.get("split", True) is not True
+    ):
+        raise ValueError("Unsupported MusicGen Melody tokenizer Metaspace settings")
     added = backend.get("added_tokens") or []
+    for tok in added:
+        if not isinstance(tok, dict):
+            raise ValueError("Invalid added_tokens entry in tokenizer")
+        for flag in ("lstrip", "rstrip", "normalized", "single_word"):
+            if tok.get(flag, False) is not False:
+                raise ValueError(f"Unsupported tokenizer added_token flag: {flag}")
+    max_id = len(base_vocab) - 1
     extra_ids = sorted(
-        tok["id"] for tok in added if isinstance(tok, dict) and type(tok.get("id")) is int
-        and tok["id"] >= len(base_vocab)
+        tok["id"]
+        for tok in added
+        if isinstance(tok, dict) and type(tok.get("id")) is int and tok["id"] >= len(base_vocab)
     )
     if extra_ids:
         expected = list(range(len(base_vocab), len(base_vocab) + len(extra_ids)))
@@ -590,6 +669,15 @@ def validate_tokenizer(root, text_vocab_size):
             f"MusicGen Melody tokenizer vocab size {max_id + 1} exceeds "
             f"text_encoder.vocab_size {text_vocab_size}"
         )
+
+
+def validate_tokenizer(root, text_vocab_size):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
+    backend_str = tokenizer.backend_tokenizer.to_str()
+    backend = json.loads(backend_str)
+    _validate_tokenizer_backend_layout(backend, text_vocab_size)
     return backend_str.encode("utf-8")
 
 
@@ -620,6 +708,7 @@ def build(request, writer):
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text(encoding="utf-8"))
     validate_config(config)
+    validate_generation_config(root)
     text_vocab_size = _field_or_default(config["text_encoder"], "vocab_size", 32128)
     # Validate tokenizer vocabulary against text embedding rows before compiling engines.
     validate_tokenizer(root, text_vocab_size)

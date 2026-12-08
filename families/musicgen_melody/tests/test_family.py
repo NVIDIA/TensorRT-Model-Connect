@@ -32,6 +32,8 @@ _OWNED_CASES = {"musicgen-melody-fp16", "musicgen-melody-fp32"}
 
 
 def _require_checkpoint_host_selected(request):
+    from families.musicgen_melody.tests.test_e2e import _collected_cases, _session_has_match
+
     config = request.config
     models = {
         item.strip()
@@ -54,20 +56,24 @@ def _require_checkpoint_host_selected(request):
     }
     if not models and not testcases:
         return
-    if models:
-        if not models & _OWNED_NAMES:
-            pytest.skip("checkpoint host check skipped for another family selection")
-        if testcases:
-            selected_cases = (
-                _OWNED_CASES if "musicgen_melody" in models else (models & _OWNED_CASES)
+    if models and not (models & _OWNED_NAMES):
+        pytest.skip("checkpoint host check skipped for another family selection")
+    if testcases and not (testcases & _OWNED_CASES):
+        if not _session_has_match(models, testcases, _collected_cases(request.session.items)):
+            pytest.fail(
+                f"E2E selection (--e2e-model {sorted(models)}, --e2e-testcase {sorted(testcases)}) "
+                "matches no E2E case collected in this session"
             )
-            if not selected_cases & testcases:
+        pytest.skip("checkpoint host check skipped for another family testcase selection")
+    if models and testcases:
+        selected_cases = _OWNED_CASES if "musicgen_melody" in models else (models & _OWNED_CASES)
+        if not (selected_cases & testcases):
+            if not _session_has_match(models, testcases, _collected_cases(request.session.items)):
                 pytest.fail(
                     f"--e2e-testcase {sorted(testcases)} matches none of selected "
                     f"musicgen_melody cases: {sorted(selected_cases)}"
                 )
-    elif testcases and not testcases & _OWNED_CASES:
-        pytest.skip("checkpoint host check skipped for another family testcase selection")
+            pytest.skip("checkpoint host check skipped for non-matching case selector")
 
 
 def _valid_config():
@@ -215,6 +221,234 @@ def test_config_validation_rejects_omitted_unsupported_encodec_defaults():
         bad["text_encoder"]["layer_norm_epsilon"] = bad_eps
         with pytest.raises(ValueError):
             validate_config(bad)
+
+    # Conflicting T5 dense_act_fn, is_gated_act, and float upsampling_ratios must be rejected.
+    bad_act = copy.deepcopy(config)
+    bad_act["text_encoder"]["dense_act_fn"] = "gelu"
+    with pytest.raises(ValueError):
+        validate_config(bad_act)
+    bad_gated = copy.deepcopy(config)
+    bad_gated["text_encoder"]["is_gated_act"] = True
+    with pytest.raises(ValueError):
+        validate_config(bad_gated)
+    bad_ratios = copy.deepcopy(config)
+    bad_ratios["audio_encoder"]["upsampling_ratios"] = [8.0, 5.0, 4.0, 4.0]
+    with pytest.raises(ValueError):
+        validate_config(bad_ratios)
+    ok_act = copy.deepcopy(config)
+    ok_act["text_encoder"]["dense_act_fn"] = "relu"
+    ok_act["text_encoder"]["is_gated_act"] = False
+    validate_config(ok_act)
+
+
+def test_generation_config_and_tokenizer_layout_validation(tmp_path):
+    from families.musicgen_melody.model import (
+        _validate_tokenizer_backend_layout,
+        validate_generation_config,
+    )
+
+    validate_generation_config(tmp_path)
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 2048, "decoder_start_token_id": 2048, "pad_token_id": 2048}),
+        encoding="utf-8",
+    )
+    validate_generation_config(tmp_path)
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": 1}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="eos_token_id"):
+        validate_generation_config(tmp_path)
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"decoder_start_token_id": 0}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="decoder_start_token_id"):
+        validate_generation_config(tmp_path)
+
+    bad_norm_backend = {
+        "model": {"type": "Unigram", "vocab": [["<unk>", -10.0]]},
+        "normalizer": {"type": "Replace"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [{"type": "WhitespaceSplit"}, {"type": "Metaspace"}],
+        },
+    }
+    with pytest.raises(ValueError, match="normalizer"):
+        _validate_tokenizer_backend_layout(bad_norm_backend, 32128)
+
+
+def test_reference_adapter_rejects_compile_and_aligns_sampling():
+    from types import SimpleNamespace
+    from families.musicgen_melody.reference.adapter import Adapter
+
+    with pytest.raises(ValueError, match="compile mode"):
+        Adapter(SimpleNamespace(mode="compile"), SimpleNamespace())
+
+    captured = {}
+
+    class DummyInputs(dict):
+        def to(self, _device):
+            return self
+
+    class DummyAudio:
+        def __getitem__(self, _idx):
+            return self
+
+        def numel(self):
+            return 32000
+
+    class DummyModel:
+        config = SimpleNamespace(audio_encoder=SimpleNamespace(sampling_rate=32000))
+
+        def generate(self, **kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return DummyAudio()
+
+    class DummyHost:
+        def required(self, req, key):
+            return req[key]
+
+        def timed(self, fn):
+            return fn(), 1.0
+
+        def tensor_observation(self, samples, _base):
+            return {"numel": samples.numel()}
+
+        def invocation(self, obs, ms):
+            return (obs, ms)
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.spec = SimpleNamespace(device="cpu")
+    adapter.host = DummyHost()
+    adapter.tokenizer = lambda prompt, return_tensors="pt": DummyInputs(input_ids=[[1]])
+    adapter.model = DummyModel()
+    adapter.max_new_tokens = 53
+
+    # Prompt-only request uses the same sampling defaults as native plugin.cpp (when torch present).
+    try:
+        import torch as _torch  # noqa: F401
+    except ImportError:
+        adapter.invoke({"prompt": "rock", "do_sample": False, "guidance_scale": 3.0}, Path("."))
+        assert captured["do_sample"] is False and captured["use_cache"] is False
+    else:
+        adapter.invoke({"prompt": "rock"}, Path("."))
+        assert captured["do_sample"] is True
+        assert captured["top_k"] == 50
+        assert captured["temperature"] == 1.0
+        assert captured["guidance_scale"] == 3.0
+        assert captured["use_cache"] is False
+
+        # Explicit greedy mode omits sampling-only args; explicit top_k=0/temperature are forwarded.
+        adapter.invoke({"prompt": "rock", "do_sample": False, "guidance_scale": 2.5}, Path("."))
+        assert captured["do_sample"] is False
+        assert "top_k" not in captured and "temperature" not in captured
+        adapter.invoke(
+            {"prompt": "rock", "do_sample": True, "top_k": 0, "temperature": 1.5, "seed": 7},
+            Path("."),
+        )
+        assert captured["top_k"] == 0 and captured["temperature"] == 1.5
+
+    for bad_req in (
+        {"prompt": "rock", "do_sample": "false"},
+        {"prompt": "rock", "top_k": -1},
+        {"prompt": "rock", "temperature": 0.0},
+        {"prompt": "rock", "guidance_scale": 0.5},
+        {"prompt": "rock", "seed": -1},
+    ):
+        with pytest.raises(ValueError):
+            adapter.invoke(bad_req, Path("."))
+
+
+def test_bundle_provenance_verifies_precision_and_length(tmp_path):
+    from families.musicgen_melody.tests.test_e2e import verify_bundle_provenance
+
+    manifest = {
+        "task": "text_to_audio",
+        "precision": "fp16",
+        "max_sequence_length": 54,
+    }
+    # Bundle without provenance must be rejected.
+    no_prov = tmp_path / "no_prov.bundle"
+    writer = BundleWriter(no_prov)
+    writer.set_header(family="musicgen_melody", task="text_to_audio", backend="trt")
+    writer.add_json("runtime.json", {})
+    writer.finish()
+    with pytest.raises(ValueError, match="provenance"):
+        verify_bundle_provenance(no_prov, manifest)
+
+    # Bundle built with fp32 provenance must fail verification for an fp16 manifest.
+    fp32_bundle = tmp_path / "fp32.bundle"
+    writer = BundleWriter(fp32_bundle)
+    writer.set_header(family="musicgen_melody", task="text_to_audio", backend="trt")
+    writer.record_build(
+        BuildRequest(
+            model_dir=tmp_path,
+            output_path=fp32_bundle,
+            family="musicgen_melody",
+            task="text_to_audio",
+            precision="fp32",
+            max_sequence_length=54,
+        )
+    )
+    writer.finish()
+    with pytest.raises(ValueError, match="precision"):
+        verify_bundle_provenance(fp32_bundle, manifest)
+
+    # Bundle built with default max_sequence_length (None in provenance) but runtime.json=256 fails.
+    default_len_bundle = tmp_path / "fp16_default_len.bundle"
+    writer = BundleWriter(default_len_bundle)
+    writer.set_header(family="musicgen_melody", task="text_to_audio", backend="trt")
+    writer.add_json("runtime.json", {"sequence_length": 256, "audio_frames": 252})
+    writer.record_build(
+        BuildRequest(
+            model_dir=tmp_path,
+            output_path=default_len_bundle,
+            family="musicgen_melody",
+            task="text_to_audio",
+            precision="fp16",
+            max_sequence_length=None,
+        )
+    )
+    writer.finish()
+    with pytest.raises(ValueError, match="sequence_length"):
+        verify_bundle_provenance(default_len_bundle, manifest)
+
+    # Matching fp16 provenance + runtime.json passes.
+    fp16_bundle = tmp_path / "fp16.bundle"
+    writer = BundleWriter(fp16_bundle)
+    writer.set_header(family="musicgen_melody", task="text_to_audio", backend="trt")
+    writer.add_json("runtime.json", {"sequence_length": 54, "audio_frames": 50})
+    writer.record_build(
+        BuildRequest(
+            model_dir=tmp_path,
+            output_path=fp16_bundle,
+            family="musicgen_melody",
+            task="text_to_audio",
+            precision="fp16",
+            max_sequence_length=54,
+        )
+    )
+    writer.finish()
+    verify_bundle_provenance(fp16_bundle, manifest)
+
+
+def test_session_selection_skips_other_family_testcase_and_fails_empty():
+    from families.musicgen_melody.tests.test_e2e import _session_has_match
+
+    collected = {
+        ("musicgen", "musicgen-medium-fp32"),
+        ("musicgen_melody", "musicgen-melody-fp16"),
+        ("musicgen_melody", "musicgen-melody-fp32"),
+    }
+    assert _session_has_match(
+        {"musicgen", "musicgen_melody"}, {"musicgen-medium-fp32"}, collected
+    )
+    assert not _session_has_match(
+        {"musicgen_melody"}, {"musicgen-medium-fp32"}, collected
+    )
+    assert not _session_has_match(
+        {"musicgen", "musicgen_melody"}, {"nonexistent-case"}, collected
+    )
 
 
 def test_safetensors_loader_checks_header_before_reading_tensor_data(tmp_path, monkeypatch):
@@ -512,6 +746,9 @@ def test_native_tokenizer_matches_official_checkpoint(request, tmp_path):
         "▁hello",
         "▁hello world",
         "▁▁hello",
+        "e\u0301 jazz",
+        "e\u0301\u0300 jazz",
+        "e\u0301\u0300\u0300 jazz",
     ]
     official = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     tokenizer_json = tmp_path / "tokenizer.json"
@@ -524,6 +761,32 @@ def test_native_tokenizer_matches_official_checkpoint(request, tmp_path):
         check=True,
     )
     assert json.loads(result.stdout) == expected
+
+    # Also verify Precompiled normalizer grapheme-boundary parity against raw tokenizer.json:
+    # short clusters (<6 bytes, e.g. e\u0301) compose while 7-byte clusters stay uncomposed.
+    raw_tok_path = model_dir / "tokenizer.json"
+    if raw_tok_path.is_file():
+        from tokenizers import Tokenizer
+
+        raw_tok = Tokenizer.from_file(str(raw_tok_path))
+        norm_prompts = [
+            "e\u0301 jazz",
+            "e\u0301\u0300 jazz",
+            "e\u0301\u200d jazz",
+            "e\u0301\u0300\u0300 jazz",
+            "Cafe\u0301 music",
+        ]
+        raw_expected = [raw_tok.encode(p).ids for p in norm_prompts]
+        raw_res = subprocess.run(
+            [str(binary), str(raw_tok_path), *norm_prompts],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(raw_res.stdout) == raw_expected
+        # Control checks: short cluster (<6 bytes) composes while 6-byte ZWJ and 7-byte clusters do not.
+        assert raw_expected[0] != raw_expected[2]
+        assert raw_expected[0] != raw_expected[3]
 
 
 def test_bundle_preserves_the_official_tokenizer_backend(request, tmp_path):

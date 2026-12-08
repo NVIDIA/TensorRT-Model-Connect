@@ -135,8 +135,11 @@ std::string require_string_field(const nlohmann::json& obj, const char* key,
 
 class PrecompiledNormalizer {
   public:
+    static constexpr std::size_t kMaxEncodedBytes = 16 * 1024 * 1024;
+    static constexpr std::size_t kDefaultMaxOutputBytes = 4 * 1024 * 1024;
+
     void load(const std::string& encoded) {
-        if (encoded.empty() || encoded.size() % 4 == 1)
+        if (encoded.empty() || encoded.size() > kMaxEncodedBytes || encoded.size() % 4 == 1)
             throw std::runtime_error("Invalid MusicGen Melody normalization base64 length");
         const std::string alphabet =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -184,41 +187,104 @@ class PrecompiledNormalizer {
                      bytes.size() - size - 4);
     }
 
-    std::string normalize(const std::string& text) const {
+    std::string normalize(const std::string& text,
+                          std::size_t max_output_bytes = kDefaultMaxOutputBytes) const {
         if (units_.empty())
             throw std::runtime_error("MusicGen Melody normalization map is missing");
+        if (text.size() > max_output_bytes)
+            throw std::invalid_argument("Prompt exceeds normalized output byte budget");
         std::string output;
+        output.reserve(text.size());
         for (std::size_t pos = 0; pos < text.size();) {
-            std::size_t node = offset(units_[0]), matched = 0, replacement = 0;
-            for (std::size_t i = pos; i < text.size(); ++i) {
-                node ^= static_cast<unsigned char>(text[i]);
-                if (node >= units_.size())
-                    break;
-                const auto unit = units_[node];
-                if ((unit & 0x800000ffU) != static_cast<unsigned char>(text[i]))
-                    break;
-                node ^= offset(unit);
-                if (node >= units_.size())
-                    throw std::runtime_error("Invalid MusicGen Melody normalization trie offset");
-                if (unit & 0x100U) {
-                    replacement = units_[node] & 0x7fffffffU;
-                    matched = i - pos + 1;
+            const std::size_t cluster_end = next_grapheme_end(text, pos);
+            const std::size_t cluster_len = cluster_end - pos;
+            if (cluster_len < 6) {
+                std::size_t replacement = 0;
+                if (lookup_first_prefix(text, pos, cluster_end, replacement) != 0) {
+                    append_pool_string(output, replacement, max_output_bytes);
+                    pos = cluster_end;
+                    continue;
                 }
             }
-            if (matched != 0) {
-                const auto end = pool_.find('\0', replacement);
-                if (replacement >= pool_.size() || end == std::string::npos)
-                    throw std::runtime_error("Invalid MusicGen Melody normalization string offset");
-                output.append(pool_, replacement, end - replacement);
-                pos += matched;
-            } else {
-                output += char32_to_utf8(utf8_to_char32(text, pos));
+            // Clusters of 6+ bytes (or unmatched clusters) normalize one scalar at a time,
+            // matching HuggingFace spm_precompiled's Precompiled::transform.
+            for (std::size_t sp = pos; sp < cluster_end;) {
+                const auto [cp, char_len] = decode_utf8(text, sp);
+                std::size_t replacement = 0;
+                if (lookup_first_prefix(text, sp, sp + char_len, replacement) != 0) {
+                    append_pool_string(output, replacement, max_output_bytes);
+                } else {
+                    const std::string scalar = char32_to_utf8(cp);
+                    if (scalar.size() > max_output_bytes - output.size())
+                        throw std::invalid_argument("Normalized prompt exceeds byte budget");
+                    output += scalar;
+                }
+                sp += char_len;
             }
+            pos = cluster_end;
         }
         return output;
     }
 
   private:
+    static bool is_grapheme_extend(char32_t cp) {
+        return cp == 0x200CU || cp == 0x200DU || (cp >= 0x0300U && cp <= 0x036FU) ||
+               (cp >= 0x0483U && cp <= 0x0489U) || (cp >= 0x0591U && cp <= 0x05BDU) ||
+               cp == 0x05BFU || cp == 0x05C1U || cp == 0x05C2U || cp == 0x05C4U || cp == 0x05C5U ||
+               cp == 0x05C7U || (cp >= 0x0610U && cp <= 0x061AU) ||
+               (cp >= 0x064BU && cp <= 0x065FU) || cp == 0x0670U ||
+               (cp >= 0x06D6U && cp <= 0x06DCU) || (cp >= 0x06DFU && cp <= 0x06E4U) ||
+               cp == 0x06E7U || cp == 0x06E8U || (cp >= 0x06EAU && cp <= 0x06EDU) ||
+               (cp >= 0x1AB0U && cp <= 0x1AFFU) || (cp >= 0x1DC0U && cp <= 0x1DFFU) ||
+               (cp >= 0x20D0U && cp <= 0x20FFU) || (cp >= 0xFE00U && cp <= 0xFE0FU) ||
+               (cp >= 0xFE20U && cp <= 0xFE2FU);
+    }
+
+    static std::size_t next_grapheme_end(const std::string& text, std::size_t pos) {
+        const auto [first_cp, first_len] = decode_utf8(text, pos);
+        (void)first_cp;
+        std::size_t end = pos + first_len;
+        while (end < text.size()) {
+            const auto [cp, len] = decode_utf8(text, end);
+            if (!is_grapheme_extend(cp))
+                break;
+            end += len;
+        }
+        return end;
+    }
+
+    std::size_t lookup_first_prefix(const std::string& text, std::size_t start, std::size_t limit,
+                                    std::size_t& replacement) const {
+        std::size_t node = offset(units_[0]);
+        for (std::size_t i = start; i < limit; ++i) {
+            node ^= static_cast<unsigned char>(text[i]);
+            if (node >= units_.size())
+                break;
+            const auto unit = units_[node];
+            if ((unit & 0x800000ffU) != static_cast<unsigned char>(text[i]))
+                break;
+            node ^= offset(unit);
+            if (node >= units_.size())
+                throw std::runtime_error("Invalid MusicGen Melody normalization trie offset");
+            if (unit & 0x100U) {
+                replacement = units_[node] & 0x7fffffffU;
+                return i - start + 1;
+            }
+        }
+        return 0;
+    }
+
+    void append_pool_string(std::string& output, std::size_t replacement,
+                            std::size_t max_output_bytes) const {
+        const auto end = pool_.find('\0', replacement);
+        if (replacement >= pool_.size() || end == std::string::npos)
+            throw std::runtime_error("Invalid MusicGen Melody normalization string offset");
+        const std::size_t add_len = end - replacement;
+        if (add_len > max_output_bytes - output.size())
+            throw std::invalid_argument("Normalized prompt exceeds byte budget");
+        output.append(pool_, replacement, add_len);
+    }
+
     static std::uint32_t offset(std::uint32_t unit) {
         return (unit >> 10) << ((unit & 0x200U) >> 6);
     }
@@ -442,7 +508,14 @@ class UnigramTokenizer final : public ITokenizer {
 
     void append_plain_text(const std::string& text, std::vector<std::int32_t>& ids,
                            std::size_t content_budget) const {
-        const std::string normalized = mUsePrecompiled ? mNormalizer.normalize(text) : text;
+        const std::size_t norm_limit =
+            content_budget == std::numeric_limits<std::size_t>::max()
+                ? PrecompiledNormalizer::kDefaultMaxOutputBytes
+                : std::min<std::size_t>(PrecompiledNormalizer::kDefaultMaxOutputBytes,
+                                        std::max<std::size_t>(content_budget, 1) *
+                                            std::size_t{256});
+        const std::string normalized =
+            mUsePrecompiled ? mNormalizer.normalize(text, norm_limit) : text;
         for (const auto& word : whitespace_split(normalized)) {
             if (ids.size() >= content_budget)
                 throw std::invalid_argument("Prompt exceeds maximum token budget");
@@ -481,7 +554,51 @@ class UnigramTokenizer final : public ITokenizer {
         return result;
     }
 
+    struct DuplicateKeyChecker : nlohmann::json_sax<nlohmann::json> {
+        std::vector<std::unordered_set<std::string>> scopes;
+        bool duplicate = false;
+        bool null() override { return true; }
+        bool boolean(bool) override { return true; }
+        bool number_integer(number_integer_t) override { return true; }
+        bool number_unsigned(number_unsigned_t) override { return true; }
+        bool number_float(number_float_t, const string_t&) override { return true; }
+        bool string(string_t&) override { return true; }
+        bool binary(binary_t&) override { return true; }
+        bool start_object(std::size_t) override {
+            scopes.emplace_back();
+            return true;
+        }
+        bool key(string_t& val) override {
+            if (!scopes.empty() && !scopes.back().insert(val).second) {
+                duplicate = true;
+                return false;
+            }
+            return true;
+        }
+        bool end_object() override {
+            if (!scopes.empty())
+                scopes.pop_back();
+            return true;
+        }
+        bool start_array(std::size_t) override { return true; }
+        bool end_array() override { return true; }
+        bool parse_error(std::size_t, const std::string&,
+                         const nlohmann::detail::exception&) override {
+            return false;
+        }
+    };
+
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
+        if (json_data == nullptr || json_size == 0)
+            throw std::runtime_error("Invalid tokenizer.json: empty buffer");
+        if (std::find(json_data, json_data + json_size, '\0') != json_data + json_size)
+            throw std::runtime_error("Invalid tokenizer.json: embedded NUL byte");
+        DuplicateKeyChecker checker;
+        if (!nlohmann::json::sax_parse(json_data, json_data + json_size, &checker)) {
+            if (checker.duplicate)
+                throw std::runtime_error("Invalid tokenizer.json: duplicate JSON object key");
+            throw std::runtime_error("Failed to parse tokenizer.json");
+        }
         nlohmann::json j;
         try {
             j = nlohmann::json::parse(json_data, json_data + json_size);
@@ -656,12 +773,19 @@ class UnigramTokenizer final : public ITokenizer {
         auto sit = pp.find("single");
         if (sit == pp.end() || !sit->is_array())
             throw std::runtime_error("Invalid TemplateProcessing: missing single array");
-        bool seen_sequence = false;
+        const auto st_map_it = pp.find("special_tokens");
+        const bool has_st_map = st_map_it != pp.end() && !st_map_it->is_null();
+        if (has_st_map && !st_map_it->is_object())
+            throw std::runtime_error("Invalid TemplateProcessing: special_tokens must be object");
+        int sequence_count = 0;
         for (const auto& item : *sit) {
             if (!item.is_object() || item.size() != 1)
                 throw std::runtime_error("Invalid TemplateProcessing item");
             if (item.contains("Sequence")) {
-                seen_sequence = true;
+                ++sequence_count;
+                if (sequence_count > 1)
+                    throw std::runtime_error(
+                        "TemplateProcessing single may contain only one Sequence");
                 continue;
             }
             if (item.contains("SpecialToken")) {
@@ -669,17 +793,44 @@ class UnigramTokenizer final : public ITokenizer {
                 if (!st.is_object())
                     throw std::runtime_error("Invalid TemplateProcessing SpecialToken");
                 const std::string tok_str = require_string_field(st, "id", "");
-                auto it = mTokenToId.find(tok_str);
-                if (it == mTokenToId.end())
-                    throw std::runtime_error("Unknown TemplateProcessing SpecialToken: " + tok_str);
-                if (!seen_sequence && mBosId < 0)
-                    mBosId = it->second;
-                else
-                    mEosId = it->second;
+                std::int32_t resolved_id = -1;
+                if (has_st_map) {
+                    auto mit = st_map_it->find(tok_str);
+                    if (mit == st_map_it->end() || !mit->is_object())
+                        throw std::runtime_error(
+                            "TemplateProcessing SpecialToken missing from special_tokens: " +
+                            tok_str);
+                    auto ids_it = mit->find("ids");
+                    if (ids_it == mit->end() || !ids_it->is_array() || ids_it->size() != 1)
+                        throw std::runtime_error(
+                            "TemplateProcessing special_tokens entry must map to a single ID");
+                    resolved_id = require_int32((*ids_it)[0], 0,
+                                                static_cast<std::int64_t>(mIdToToken.size() - 1),
+                                                "special_tokens.ids[0]");
+                } else {
+                    auto it = mTokenToId.find(tok_str);
+                    if (it == mTokenToId.end())
+                        throw std::runtime_error("Unknown TemplateProcessing SpecialToken: " +
+                                                 tok_str);
+                    resolved_id = it->second;
+                }
+                if (sequence_count == 0) {
+                    if (mBosId >= 0)
+                        throw std::runtime_error(
+                            "TemplateProcessing allows at most one leading SpecialToken");
+                    mBosId = resolved_id;
+                } else {
+                    if (mEosId >= 0)
+                        throw std::runtime_error(
+                            "TemplateProcessing allows at most one trailing SpecialToken");
+                    mEosId = resolved_id;
+                }
                 continue;
             }
             throw std::runtime_error("Unsupported TemplateProcessing operation");
         }
+        if (sequence_count != 1)
+            throw std::runtime_error("TemplateProcessing single must contain exactly one Sequence");
     }
 
     std::int32_t extract_pp_id(const nlohmann::json& pp, const char* key) const {

@@ -28,9 +28,10 @@ MusicGen Melody combines three components:
 projections (`q_proj`, `k_proj`, `v_proj`, `out_proj`) in FP16 while keeping
 decoder edge layers `(0, 1, 46, 47)`, all LayerNorms, attention
 scores/masks/softmax, MLP (`fc1 -> GELU -> fc2`), residual additions,
-embeddings, codebook logits, T5, and EnCodec in FP32 (with TF32 enabled in
-`fp16` builds). `precision="fp32"` builds an all-FP32 decoder with TF32
-disabled.
+embeddings, and codebook logits in FP32, with TF32 enabled for the decoder
+only. The T5 text encoder (`text.plan`) and EnCodec decoder (`codec.plan`)
+always build in FP32 with TF32 disabled. `precision="fp32"` builds an all-FP32
+decoder with TF32 disabled.
 
 ## Build and Run
 
@@ -73,7 +74,16 @@ conditioning (audio-to-audio) is outside the `text_to_audio` Task contract.
 
 ## Validation
 
+The E2E tests resolve the pinned checkpoint from the local offline Hugging Face
+cache (`HF_HUB_CACHE`) or an explicit `TRTMC_MUSICGEN_MELODY_MODEL_DIR`
+override, and require `TRTMC_BINARY`, `TRTMC_RUNTIME_ROOT`, and
+`TRTMC_NATIVE_BUILD_DIR` to point to the built native targets:
+
 ```bash
+export TRTMC_BINARY="$PWD/build/trtmc"
+export TRTMC_RUNTIME_ROOT="$PWD/build"
+export TRTMC_NATIVE_BUILD_DIR="$PWD/build"
+# Optional: export TRTMC_MUSICGEN_MELODY_MODEL_DIR="/path/to/facebook-musicgen-melody"
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/musicgen_melody/tests --e2e-model musicgen_melody -q
