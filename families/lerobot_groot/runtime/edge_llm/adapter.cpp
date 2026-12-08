@@ -261,10 +261,16 @@ class EdgeTask final : public internal::IModel, public internal::IImagesStateTex
 ITask* create(const BundleReader& bundle) {
     const auto raw = bundle.read_section("edge_llm.json");
     auto marker = nlohmann::json::parse(raw.begin(), raw.end());
-    if (marker.at("version") != 1 || marker.at("edge_release") != "0.12.0" ||
+#if defined(TRTMC_GROOT_EDGE_PATCH_1)
+    constexpr auto release = "0.12.1";
+    constexpr auto revision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#else
+    constexpr auto release = "0.12.0";
+    constexpr auto revision = "513dcd18291e587c80928911a480761352f3c2d8";
+#endif
+    if (marker.at("version") != 1 || marker.at("edge_release") != release ||
         marker.at("precision") != "fp16" || marker.at("policy") != "libero_sim" ||
-        (!marker.at("edge_revision").is_null() &&
-         marker.at("edge_revision") != "513dcd18291e587c80928911a480761352f3c2d8"))
+        (!marker.at("edge_revision").is_null() && marker.at("edge_revision") != revision))
         throw std::runtime_error("Unsupported GR00T Edge bundle");
     validate_target(marker.at("target"));
     return new EdgeTask(bundle, marker);

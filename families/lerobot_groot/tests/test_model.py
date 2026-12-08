@@ -635,7 +635,7 @@ def test_packaged_runner_without_edge_receipt_stays_native(tmp_path, monkeypatch
     receipt = external / "share/trtmc/edge-llm.json"
     receipt.parent.mkdir(parents=True)
     receipt.write_text("{}")
-    monkeypatch.setattr(builder, "distribution", lambda _: SimpleNamespace(locate_file=lambda _: package))
+    monkeypatch.setattr(builder, "find_spec", lambda _: SimpleNamespace(origin=str(package / "__init__.py")))
     monkeypatch.setattr(builder, "cmake_prefixes", lambda: [external])
     assert builder._sdk_prefix() == package
     # A standalone/source installation without a packaged runner may use its own prefix.
