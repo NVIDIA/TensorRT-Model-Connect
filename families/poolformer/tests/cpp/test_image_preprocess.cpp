@@ -1,0 +1,102 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "families/poolformer/runtime/image_preprocess.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+template <typename Fn>
+void require_throws(Fn&& fn, const char* message) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, message);
+}
+
+} // namespace
+
+int main() {
+    using namespace trtmc::poolformer;
+
+    // Aspect-preserving shortest-edge resize math matches PoolFormerImageProcessor.
+    const auto sq = resized_dimensions(224, 224, 248);
+    require(sq.first == 248 && sq.second == 248, "square resize mismatch");
+    const auto wide = resized_dimensions(480, 640, 248);
+    require(wide.first == 248 && wide.second == 330, "landscape resize mismatch");
+    const auto tall = resized_dimensions(640, 480, 248);
+    require(tall.first == 330 && tall.second == 248, "portrait resize mismatch");
+
+    // Constant-color rectangular image maps to exact normalized channel values.
+    PreprocessConfig cfg;
+    cfg.image_size = 16;
+    cfg.resize_shortest_edge = 18;
+    cfg.image_mean = {0.485F, 0.456F, 0.406F};
+    cfg.image_std = {0.229F, 0.224F, 0.225F};
+
+    const std::int32_t h = 24;
+    const std::int32_t w = 36;
+    std::vector<std::uint8_t> u8_img(static_cast<std::size_t>(h * w * 3));
+    std::vector<float> f32_img(static_cast<std::size_t>(h * w * 3));
+    const std::uint8_t rgb[3] = {51, 128, 204};
+    for (std::size_t i = 0; i < static_cast<std::size_t>(h * w); ++i) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            u8_img[i * 3 + c] = rgb[c];
+            f32_img[i * 3 + c] = static_cast<float>(rgb[c]) / 255.0F;
+        }
+    }
+    const auto out_u8 = preprocess_image_u8(u8_img.data(), h, w, cfg);
+    const auto out_f32 = preprocess_image_f32(f32_img.data(), h, w, cfg);
+    require(out_u8.size() == 3U * 16U * 16U, "unexpected u8 output size");
+    require(out_u8 == out_f32, "u8 and f32 paths disagree on exact byte inputs");
+    for (std::size_t c = 0; c < 3; ++c) {
+        const float expected =
+            (static_cast<float>(static_cast<double>(rgb[c]) / 255.0) - cfg.image_mean[c]) /
+            cfg.image_std[c];
+        for (std::size_t p = 0; p < 16U * 16U; ++p) {
+            require(std::abs(out_u8[c * 256U + p] - expected) <= 1e-6F,
+                    "normalized constant pixel mismatch");
+        }
+    }
+
+    // Center crop retains only the middle region of a landscape image.
+    std::vector<std::uint8_t> striped(static_cast<std::size_t>(h * w * 3), 0);
+    for (std::int32_t y = 0; y < h; ++y) {
+        for (std::int32_t x = 9; x < 27; ++x) {
+            striped[static_cast<std::size_t>((y * w + x) * 3)] = 255;
+        }
+    }
+    PreprocessConfig unit_cfg{16, 18, {0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}};
+    const auto cropped = preprocess_image_u8(striped.data(), h, w, unit_cfg);
+    require(cropped[8 * 16 + 8] > 0.99F, "center pixel should reflect center stripe");
+
+    // Validation rejects invalid dimensions, non-finite pixels, and bad stats.
+    require_throws([&] { (void)resized_dimensions(0, 10, 18); }, "zero height accepted");
+    f32_img[0] = std::numeric_limits<float>::quiet_NaN();
+    require_throws([&] { (void)preprocess_image_f32(f32_img.data(), h, w, cfg); }, "NaN accepted");
+    PreprocessConfig bad_cfg = cfg;
+    bad_cfg.resize_shortest_edge = 12;
+    require_throws([&] { validate_preprocess_config(bad_cfg); }, "resize < crop accepted");
+    bad_cfg = cfg;
+    bad_cfg.image_std[1] = 0.0F;
+    require_throws([&] { validate_preprocess_config(bad_cfg); }, "zero std accepted");
+
+    std::cout << "poolformer image preprocess checks passed\n";
+    return 0;
+}
