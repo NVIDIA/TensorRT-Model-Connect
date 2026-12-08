@@ -120,7 +120,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     record_evidence("thresholds", tolerances)
     responses = json.loads(completed.stdout)
     assert len(responses) == len(requests)
-    for index, (ids, actual) in enumerate(zip(requests, responses, strict=True)):
+    for ids, actual in zip(requests, responses, strict=True):
         length = len(ids)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
@@ -129,8 +129,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ).last_hidden_state.numpy()[0]
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        record_evidence(f"native_{index}", native)
-        record_evidence(f"reference_{index}", expected)
+        record_evidence("native", native)
+        record_evidence("reference", expected)
         assert np.isfinite(native).all() and np.isfinite(expected).all()
         np.testing.assert_allclose(native, expected, **tolerances)
         assert [token["token_id"] for token in actual["tokens"]] == ids
