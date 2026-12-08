@@ -73,6 +73,7 @@ def _token_pieces(root, vocab_size):
     settings = read_json(root / "tokenizer_config.json")
     expected = {
         "do_upper_case": False, "bos_token": "<s>", "pad_token": "<pad>",
+        "clean_up_tokenization_spaces": False,
         "eos_token": "</s>", "unk_token": "<unk>",
     }
     check_values(settings, expected, defaults=expected)

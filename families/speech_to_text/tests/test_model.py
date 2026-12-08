@@ -101,3 +101,10 @@ def test_omitted_tokenizer_options_default(tmp_path, monkeypatch):
     path.write_text('{"do_upper_case": null}', encoding="utf-8")
     with pytest.raises(ValueError, match="do_upper_case"):
         _token_pieces(tmp_path, 4)
+
+    path.write_text('{"clean_up_tokenization_spaces": true}', encoding="utf-8")
+    with pytest.raises(ValueError, match="clean_up_tokenization_spaces"):
+        _token_pieces(tmp_path, 4)
+    path.write_text('{"clean_up_tokenization_spaces": null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="clean_up_tokenization_spaces"):
+        _token_pieces(tmp_path, 4)
