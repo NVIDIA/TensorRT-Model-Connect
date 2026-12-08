@@ -44,8 +44,8 @@ void grayscale(const internal::ImageView& image, float* output) {
     };
     for (std::size_t i = 0; i < kPixels; ++i) {
         const auto value = channel(i * 3);
-        if (!std::isfinite(value) || value < 0.0F || value > 1.0F ||
-            value != channel(i * 3 + 1) || value != channel(i * 3 + 2))
+        if (!std::isfinite(value) || value < 0.0F || value > 1.0F || value != channel(i * 3 + 1) ||
+            value != channel(i * 3 + 2))
             throw std::invalid_argument("SuperGlue requires normalized grayscale RGB pixels");
         output[i] = value;
     }
@@ -93,8 +93,8 @@ void sample(const float* grid, Candidate point, float* output) {
         float value = 0;
         for (int dy = 0; dy != 2 && top + dy < kRows; ++dy) {
             for (int dx = 0; dx != 2 && left + dx < kCols; ++dx) {
-                const float weight = (1.0F - std::abs(left + dx - x)) *
-                                     (1.0F - std::abs(top + dy - y));
+                const float weight =
+                    (1.0F - std::abs(left + dx - x)) * (1.0F - std::abs(top + dy - y));
                 value += weight * grid[(channel * kRows + top + dy) * kCols + left + dx];
             }
         }
@@ -124,8 +124,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
         return {internal::bind<internal::IImagesToKeypointMatches>(*this)};
     }
 
-    internal::KeypointMatchesResult run(
-        const internal::ImagesToKeypointMatchesRequest& request, internal::ConfigView config) override {
+    internal::KeypointMatchesResult run(const internal::ImagesToKeypointMatchesRequest& request,
+                                        internal::ConfigView config) override {
         if (!config.empty())
             throw internal::ConfigError("SuperGlue has no runtime options");
         std::vector<float> pixels(2 * kPixels);
@@ -147,7 +147,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
         if (candidates[0].empty() || candidates[1].empty())
             return result;
 
-        const auto n = static_cast<std::int64_t>(std::max(candidates[0].size(), candidates[1].size()));
+        const auto n =
+            static_cast<std::int64_t>(std::max(candidates[0].size(), candidates[1].size()));
         std::vector<float> xy(2 * n * 2), descriptors(2 * n * kDescriptor), point_scores(2 * n);
         std::vector<std::int32_t> mask(2 * n);
         for (std::size_t side = 0; side < candidates.size(); ++side) {
@@ -173,8 +174,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
         });
         const auto* matches = static_cast<const std::int32_t*>(
             tensor(matched, "matches", point_shape, DType::kInt32));
-        const auto* scores = static_cast<const float*>(
-            tensor(matched, "confidence", point_shape, DType::kFloat32));
+        const auto* scores =
+            static_cast<const float*>(tensor(matched, "confidence", point_shape, DType::kFloat32));
         for (std::size_t i = 0; i < candidates[0].size(); ++i) {
             if (!std::isfinite(scores[i]) || matches[i] < -1 || matches[i] >= n)
                 throw std::runtime_error("SuperGlue matcher returned an invalid score or index");
@@ -186,7 +187,10 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
             const auto a = candidates[0][i], b = candidates[1][j];
             result.matches.push_back({
                 {static_cast<float>(a.x), static_cast<float>(a.y)},
-                {static_cast<float>(b.x), static_cast<float>(b.y)}, i, j, scores[i],
+                {static_cast<float>(b.x), static_cast<float>(b.y)},
+                i,
+                j,
+                scores[i],
             });
         }
         return result;
@@ -200,14 +204,16 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
 } // namespace trtmc::superglue
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.kv_cache_size_bytes ||
-        context.reader.info().task != trtmc::internal::IImagesToKeypointMatches::kTask)
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("superglue does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IImagesToKeypointMatches::kTask)
         throw std::invalid_argument("Invalid SuperGlue runtime request");
     const auto load = [&](const char* name) {
         const auto bytes = context.reader.read_section(name);
         if (bytes.empty())
             throw std::runtime_error("SuperGlue plan is missing from the bundle");
-        return context.backend.create_module(bytes.data(), bytes.size(), trtmc::ModuleCreateOptions{});
+        return context.backend.create_module(bytes.data(), bytes.size(),
+                                             trtmc::ModuleCreateOptions{});
     };
     return new trtmc::superglue::Pipeline(load("detector.plan"), load("matcher.plan"));
 }

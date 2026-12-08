@@ -9,7 +9,6 @@ from pathlib import Path
 
 from .support import TASK
 
-FAMILY = "superglue"
 HEIGHT, WIDTH, MAX_POINTS = 480, 640, 2048
 
 
@@ -120,6 +119,7 @@ def _plan(builder, logger, graph, dynamic):
         errors = "\n".join(str(parser.get_error(index)) for index in range(parser.num_errors))
         raise RuntimeError(f"SuperGlue ONNX import failed: {errors}")
     settings = builder.create_builder_config()
+    settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 6 << 30)
     if dynamic:
@@ -139,13 +139,14 @@ def _plan(builder, logger, graph, dynamic):
 def build(request, writer):
     if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
         raise ValueError("SuperGlue requires FP32 TensorRT keypoint matching")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("superglue does not support dynamic_kv_cache")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
         or request.quantization not in (None, "none")
         or request.fp32_layers
-        or request.dynamic_kv_cache
         or request.graph_transform is not None
         or request.max_sequence_length is not None
         or request.image_height not in (None, HEIGHT)
@@ -166,6 +167,6 @@ def build(request, writer):
     detector, matcher = _networks(_load(root))
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    writer.set_header(family=FAMILY, task=request.task, backend=request.backend)
+    writer.set_header(family="superglue", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", _plan(builder, logger, detector, dynamic=False))
     writer.add_bytes("matcher.plan", _plan(builder, logger, matcher, dynamic=True))
