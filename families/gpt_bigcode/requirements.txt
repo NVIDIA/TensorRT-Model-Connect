@@ -1,0 +1,2 @@
+tokenizers==0.22.2
+huggingface-hub==1.21.0

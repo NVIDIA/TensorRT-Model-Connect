@@ -3,9 +3,10 @@ title: Hunyuan translation with Edge-LLM
 ---
 
 Hunyuan can use the Edge builder and C++ runtime for an original-weight
-translation checkpoint. When Model Connect is built with the optional 0.12.0
-SDK, pass the Python interpreter containing the matching Edge builder. It can
-be a PyPI or source installation; it does not replace the native SDK.
+translation checkpoint. Use the same patch release for the Python builder and
+the native SDK. During migration, configure Model Connect with
+`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1` to select 0.12.1;
+0.12.0 remains the default. A Python installation does not replace the native SDK.
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching

@@ -8,3 +8,4 @@ def test_clap_checkpoint_has_one_owner():
     assert family == "clap"
     assert support.tasks == ("text_to_embedding",)
     assert support.default_task == "text_to_embedding"
+    assert support.default_precision == "fp16"

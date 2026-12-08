@@ -12,3 +12,4 @@ def test_clipseg_owns_text_prompted_segmentation():
     assert family == "clipseg"
     assert support.tasks == ("text_prompted_segmentation",)
     assert support.default_task == "text_prompted_segmentation"
+    assert support.default_precision == "fp16"

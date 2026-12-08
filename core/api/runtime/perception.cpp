@@ -199,6 +199,24 @@ struct DisparityStorage final : ResultStorage {
     internal::DisparityResult value;
     trtmc_disparity_view_v1 view;
 };
+struct KeypointMatchesStorage final : ResultStorage {
+    explicit KeypointMatchesStorage(internal::KeypointMatchesResult result) {
+        matches.reserve(result.matches.size());
+        for (const auto& match : result.matches) {
+            valid_output(match.first_index < result.first_keypoint_count &&
+                             match.second_index < result.second_keypoint_count,
+                         "invalid index in keypoint match");
+            valid_output(std::isfinite(match.score) && match.score >= 0 && match.score <= 1,
+                         "invalid confidence in keypoint match");
+            matches.push_back({point_view(match.first), point_view(match.second), match.first_index,
+                               match.second_index, match.score});
+        }
+        view = {matches.data(), matches.size(), result.first_keypoint_count,
+                result.second_keypoint_count};
+    }
+    std::vector<trtmc_keypoint_match_v1> matches;
+    trtmc_keypoint_matches_view_v1 view{};
+};
 struct GeometryStorage final : ResultStorage {
     explicit GeometryStorage(internal::MetricGeometryResult result) : value(std::move(result)) {
         const auto area = output_area(value.height, value.width);
@@ -495,6 +513,28 @@ internal::TriangleMeshView mesh(const trtmc_triangle_mesh_v1& input) {
         return dispatch<internal::Interface, Store>(model, request, config, out, error, [          \
         ](internal::Interface & family, const Request& in, internal::ConfigView options) Body);    \
     }
+TRTMC_PERCEPTION_RUN(
+    semantic_exemplar, IImageMaskExemplarToSemanticSegmentation, SemanticStorage,
+    trtmc_image_mask_exemplar_request_v1, {
+        const auto image = image_input(in.image);
+        const auto exemplar = image_input(in.exemplar_image);
+        const auto labels = checked_span(in.exemplar_mask.labels, in.exemplar_mask.count);
+        require(reinterpret_cast<std::uintptr_t>(labels.data()) % alignof(std::int32_t) == 0,
+                "exemplar label map data is not aligned");
+        require(in.exemplar_mask.height == exemplar.height &&
+                    in.exemplar_mask.width == exemplar.width &&
+                    labels.size() == image_area(exemplar.height, exemplar.width),
+                "label map must align with the exemplar image");
+        const auto input =
+            (internal::ImageMaskExemplarToSemanticSegmentationRequest{image, exemplar, labels});
+        family.validate_request(input, options);
+        for (const auto label : labels)
+            require(label >= 0, "exemplar class IDs must be nonnegative");
+        auto result = family.run(input, options);
+        valid_output(result.height == image.height && result.width == image.width,
+                     "semantic result must retain target image dimensions");
+        return result;
+    })
 TRTMC_PERCEPTION_RUN(semantic, IImageToSemanticSegmentation, SemanticStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
@@ -565,6 +605,21 @@ TRTMC_PERCEPTION_RUN(stereo, IStereoImagesToDisparity, DisparityStorage,
                                  "rectified stereo image dimensions must match");
                          return family.run({left, right}, options);
                      })
+bool point_in_image(const internal::PixelPoint& value, const internal::ImageView& image) {
+    return value.x >= 0 && value.y >= 0 && static_cast<double>(value.x) < image.width &&
+           static_cast<double>(value.y) < image.height;
+}
+TRTMC_PERCEPTION_RUN(keypoint_matches, IImagesToKeypointMatches, KeypointMatchesStorage,
+                     trtmc_image_pair_request_v1, {
+                         const auto first = image_input(in.first);
+                         const auto second = image_input(in.second);
+                         auto result = family.run({first, second}, options);
+                         for (const auto& match : result.matches)
+                             valid_output(point_in_image(match.first, first) &&
+                                              point_in_image(match.second, second),
+                                          "invalid original-image coordinate in keypoint match");
+                         return result;
+                     })
 TRTMC_PERCEPTION_RUN(geometry, IImageToMetricGeometry, GeometryStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
@@ -631,6 +686,9 @@ trtmc_status TRTMC_CALL refine_pose(trtmc_model* model,
 
 #define TRTMC_PERCEPTION_TABLE(Name, Api, Function, Store, View)                                   \
     const Api Name{{1, 0, sizeof(Api)}, Function, result_view<Store, View>};
+TRTMC_PERCEPTION_TABLE(semantic_exemplar_api,
+                       trtmc_image_mask_exemplar_to_semantic_segmentation_api_v1, semantic_exemplar,
+                       SemanticStorage, trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_TABLE(semantic_api, trtmc_image_to_semantic_segmentation_api_v1, semantic,
                        SemanticStorage, trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_TABLE(points_api, trtmc_image_points_to_masks_api_v1, point_masks, MasksStorage,
@@ -649,6 +707,8 @@ TRTMC_PERCEPTION_TABLE(matting_api, trtmc_image_trimap_to_alpha_api_v1, matting,
                        trtmc_alpha_matte_view_v1)
 TRTMC_PERCEPTION_TABLE(stereo_api, trtmc_stereo_images_to_disparity_api_v1, stereo,
                        DisparityStorage, trtmc_disparity_view_v1)
+TRTMC_PERCEPTION_TABLE(keypoint_matches_api, trtmc_images_to_keypoint_matches_api_v1,
+                       keypoint_matches, KeypointMatchesStorage, trtmc_keypoint_matches_view_v1)
 TRTMC_PERCEPTION_TABLE(geometry_api, trtmc_image_to_metric_geometry_api_v1, geometry,
                        GeometryStorage, trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_TABLE(detected_boxes_api, trtmc_image_to_boxes_api_v1, detect_boxes,
@@ -733,22 +793,25 @@ Span<const TaskBinding> perception_task_bindings() noexcept {
     {                                                                                              \
         internal::Interface::kTask, 1, 0, &Table.header                                            \
     }
-    static const TaskBinding bindings[] = {B(IBatchImageTextToBoxes, boxes_batch_api),
-                                           B(IImageToSemanticSegmentation, semantic_api),
-                                           B(IImagePointsToMasks, points_api),
-                                           B(IImageBoxToMasks, box_api),
-                                           B(IImageMaskToMasks, prior_api),
-                                           B(IImageToMaskProposals, proposals_api),
-                                           B(IImageTextToInstanceMasks, text_masks_api),
-                                           B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
-                                           B(IImageTrimapToAlpha, matting_api),
-                                           B(IStereoImagesToDisparity, stereo_api),
-                                           B(IImageToMetricGeometry, geometry_api),
-                                           B(IImageToBoxes, detected_boxes_api),
-                                           B(IImageTextToBoxes, boxes_api),
-                                           B(IImageTextToPoints, ground_points_api),
-                                           B(IPoseHypothesesCropsToRefinedPoses, refine_api),
-                                           B(IRgbdMeshMaskToObjectPose, rgbd_api)};
+    static const TaskBinding bindings[] = {
+        B(IBatchImageTextToBoxes, boxes_batch_api),
+        B(IImageMaskExemplarToSemanticSegmentation, semantic_exemplar_api),
+        B(IImageToSemanticSegmentation, semantic_api),
+        B(IImagePointsToMasks, points_api),
+        B(IImageBoxToMasks, box_api),
+        B(IImageMaskToMasks, prior_api),
+        B(IImageToMaskProposals, proposals_api),
+        B(IImageTextToInstanceMasks, text_masks_api),
+        B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
+        B(IImageTrimapToAlpha, matting_api),
+        B(IStereoImagesToDisparity, stereo_api),
+        B(IImagesToKeypointMatches, keypoint_matches_api),
+        B(IImageToMetricGeometry, geometry_api),
+        B(IImageToBoxes, detected_boxes_api),
+        B(IImageTextToBoxes, boxes_api),
+        B(IImageTextToPoints, ground_points_api),
+        B(IPoseHypothesesCropsToRefinedPoses, refine_api),
+        B(IRgbdMeshMaskToObjectPose, rgbd_api)};
 #undef B
     return {bindings};
 }

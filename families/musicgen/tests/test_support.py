@@ -26,7 +26,7 @@ def test_exact_owner_and_task():
     assert family == "musicgen"
     assert support.tasks == ("text_to_audio",)
     assert support.default_task == "text_to_audio"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 @pytest.mark.parametrize(

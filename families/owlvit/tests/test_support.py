@@ -10,3 +10,4 @@ def test_owlvit_has_one_detection_owner():
     assert family == "owlvit"
     assert support.tasks == ("image_text_to_boxes",)
     assert support.default_task == "image_text_to_boxes"
+    assert support.default_precision == "fp16"

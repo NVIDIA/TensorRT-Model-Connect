@@ -74,6 +74,41 @@ builds, because tactic selection changes the rounding: another fp16 / bf16 build
 overall and 0.0092 / 0.026 on the speech rows (Transformers fp16 / bf16: 0.0035 / 0.037). On five calibration inputs
 the official Transformers pipeline in fp16 and in bf16 picks the float32 argmax at every step.
 
+## Quantization
+
+`quantization="fp8"` (fp16 or bf16 builds; the default stays `none`) quantizes the original checkpoint while the
+decoder engine is built (`quantization.py`); FP8 weights are never stored. No FP8 or NVFP4 checkpoint of this model
+exists. As in the public audio-LLM recipes, only the language model is quantized:
+
+| Part | Precision |
+|---|---|
+| q, k, v, o, gate, up and down projections of the 30 decoder layers | FP8 W8A8: weight scale `amax / 448`, static input scale |
+| `down_proj` of layer 2 (input scale 23 times the median of its kind) | build precision |
+| audio encoder, projector, embeddings, output head, norms | build precision |
+
+The input scales in `fp8_activation_scales.json` come from ModelOpt `FP8_DEFAULT_CFG` over 256 LibriSpeech
+validation-clean clips, each as the checkpoint's `en` transcription request followed by its teacher-forced transcript
+(`calibrate_scales.py`). The file is keyed by the decoder config and the first values of the final norm weight;
+other checkpoints raise. The FP8 Dequantize writes the build precision; the fused gate/up kernel is turned off.
+
+TensorRT 11.4, fp16 builds, decode step under a CUDA graph at cache row 423 of 4096, a 383-row prompt (the 23.3 s
+LibriSpeech clip), and a request of one 30 s encoder chunk, that prompt and 64 tokens (medians of 7 interleaved
+rounds):
+
+| GPU | Decode fp16 / FP8 | Prompt | Request | Decoder plan |
+|---|---|---|---|---|
+| B200 | 3.20 / 2.64 ms (1.21x) | 11.4 / 9.8 ms (1.16x) | 254 / 211 ms (1.20x) | 6.7 / 3.8 GiB |
+| B300 | 2.98 / 2.54 ms (1.17x) | 10.9 / 9.6 ms (1.13x) | 234 / 205 ms (1.14x) | 6.7 / 3.8 GiB |
+
+On 80 LibriSpeech test-clean clips (none used for calibration), `en`, the FP8 bundle's word error rate is
+2.8% (fp16 bundle 2.7%, Transformers float32 2.7%); teacher-forced along the float32 transcripts the mean KL
+divergence is 0.0011 to 0.0013 with 99.5% to 99.6% top-1 agreement (fp16 bundle: 0.00001 to 0.00002 and 99.9%). No non-finite logit occurred
+in these runs or in noise and silence clips decoded until the 4096-row cache was full.
+
+NVFP4 (block 16, `add_dynamic_quantize`, input scale = FP8 input scale / 6) was measured on B300 and is not used: with
+the MLP in NVFP4 the decode step is 1.03x faster than FP8 at 10.9 times the FP8 KL (0.012), with all projections in
+NVFP4 it is 0.98x of FP8 at 18.6 times the FP8 KL (word error rate 4.2%).
+
 ## Bundle
 
 `encoder.plan` (audio tower and projector, 1 to `max_audio_chunks` chunks), `decoder.plan` (profile 0: prefill
@@ -107,5 +142,10 @@ TRTMC_BINARY=<build>/trtmc TRTMC_RUNTIME_ROOT=<build> TRTMC_NATIVE_BUILD_DIR=<bu
 | `voxtral-mini-3b-2507` | fp16 | recording `en` (yes); LibriSpeech + recording + LibriSpeech, 53.8 s, two chunks, automatic language (yes) |
 | `voxtral-mini-3b-2507-fp32` | fp32 | LibriSpeech `en` (yes); two chunks (no); recording `en` cut at 5 tokens by `max_new_tokens` (no); ten chunks, 297.6 s, the largest encoder profile, 320 tokens up to cache position 4075 of 4096 (no) |
 | `voxtral-mini-3b-2507-bf16` | bf16 | LibriSpeech, automatic language (no) |
+| `voxtral-mini-3b-2507-fp8` | fp16, `quantization=fp8` | recording `en` (yes); two chunks, automatic language (yes) |
+
+The FP8 cases allow a teacher-forced gap of 4.0 logit (`thresholds/<case>.json`) and require the decoder engine,
+teacher-forced along the float32 transcript on the reference's own decoder input rows, to stay within a mean KL
+divergence of 0.005 (FP8: 0.0004 to 0.0005; activation scales times 0.3: 0.027 to 0.058; times 0.1: 1.1 to 5.3).
 
 The audio fixtures are byte-identical copies of repository fixtures; see `tests/data/README.md`.

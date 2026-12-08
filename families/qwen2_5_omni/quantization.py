@@ -9,9 +9,10 @@ built, one projection at a time. Weights are never stored in FP8.
 
 Recipe (W8A8, per-tensor scales): the q, k, v, o, gate, up and down projections
 of every Thinker decoder layer. The token embedding, the language-model head,
-the norms and the attention core keep the build precision (FP32). A projection
-whose calibrated scale is ``null`` (an outlier input, more than 20 times the
-median of its kind: the down projection of layer 26) stays FP32.
+the norms and the attention core keep the build precision (FP16 by default).
+A projection whose calibrated scale is ``null`` (an outlier input, more than 20
+times the median of its kind: the down projection of layer 26) keeps the build
+precision.
 
 Weight scale ``amax(W) / 448``; q, k and v share one weight scale (the largest
 amax of the three), as TensorRT runs the three projections of one input as one
@@ -20,11 +21,17 @@ GEMM. The activation scale is static, calibrated once offline with ModelOpt
 ``fp8_activation_scales.json``. Users do not run calibration; a checkpoint
 without scales raises. Each quantized projection becomes::
 
-    activation -> Quantize -> Dequantize(fp32) -> MatMul (+ bias)
+    activation -> Quantize -> Dequantize(fp32) -> MatMul -> cast to build precision (+ bias)
     FP8 weight -> Dequantize(fp32) ----------------^
 
-The attention is explicit (FP32 scores, softmax, matmul), so the FP8 Quantize
-in front of the attention output projection builds on TensorRT 11.4.
+The Dequantize layers output FP32 in every build precision: with FP16
+Dequantize outputs TensorRT 11.4 picks FP8 GEMM kernels that accumulate or
+write in FP16, and the FP16 Qwen2.5-Omni-7B engine gives non-finite logits on
+every step. With FP32 Dequantize outputs every FP8 GEMM accumulates in FP32;
+only its output is cast to FP16.
+
+The attention is explicit (FP32 softmax), so the FP8 Quantize in front of the
+attention output projection builds on TensorRT 11.4.
 """
 
 from __future__ import annotations
@@ -118,7 +125,7 @@ class ThinkerQuantContext:
     """Static FP8 activation scale (and shared weight amax) of each quantized projection.
 
     Keys are checkpoint weight stems, ``model.layers.N.mlp.up_proj``; a
-    projection without a key (and the language-model head) keeps FP32.
+    projection without a key (and the language-model head) keeps the build precision.
     """
 
     input_scales: dict[str, float]
@@ -139,8 +146,10 @@ class ThinkerQuantContext:
     def covers(self, key: str) -> bool:
         return key in self.input_scales
 
-    def matmul(self, network, value, key: str, weight):
-        """``value @ weight.T`` for the ``[out, in]`` FP32 ``weight`` of projection ``key``."""
+    def matmul(self, network, value, key: str, weight, dtype=None):
+        """``value @ weight.T`` in ``dtype`` (default: the input type) for the ``[out, in]``
+        FP32 ``weight`` of projection ``key``; Dequantize and MatMul run in FP32."""
+        dtype = value.dtype if dtype is None else dtype
         packed, weight_scale = quantize_fp8_weight(weight, self.weight_amax.get(key))
         rows, columns = packed.shape
         # trt.Weights and constants keep raw pointers: the buffers must outlive the build.
@@ -149,14 +158,17 @@ class ThinkerQuantContext:
             (rows, columns), trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
         ).get_output(0)
         w = network.add_dequantize(
-            constant, _scalar(network, weight_scale, self.keep_alive), value.dtype
+            constant, _scalar(network, weight_scale, self.keep_alive), trt.float32
         ).get_output(0)
         a_scale = _scalar(network, self.input_scales[key], self.keep_alive)
         q = network.add_quantize(value, a_scale, trt.DataType.FP8).get_output(0)
-        x = network.add_dequantize(q, a_scale, value.dtype).get_output(0)
-        return network.add_matrix_multiply(
+        x = network.add_dequantize(q, a_scale, trt.float32).get_output(0)
+        result = network.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        if dtype != trt.float32:
+            result = network.add_cast(result, dtype).get_output(0)
+        return result
 
 
 def thinker_quantization(cfg, weights, quantization: str) -> ThinkerQuantContext:

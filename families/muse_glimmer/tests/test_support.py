@@ -136,12 +136,47 @@ def test_edge_failure_retries_unchanged_native_once(request_and_route, monkeypat
     assert "Retrying native once" in caplog.text
 
 
-def test_publication_failure_does_not_retry_native(request_and_route, monkeypatch):
+@pytest.mark.parametrize(
+    "release,variant,fail_publish,expect_warning",
+    [
+        ("0.11.0", "autoregressive", True, False),
+        ("0.12.1", "dflash_tree", True, False),
+        ("0.12.1", "dflash_tree", False, True),
+        ("0.12.1", "dflash", False, False),
+        ("0.12.0", "dflash_tree", False, False),
+    ],
+)
+def test_edge_publication_does_not_retry_native(
+    request_and_route, monkeypatch, caplog, release, variant, fail_publish, expect_warning
+):
     request, _ = request_and_route
-    monkeypatch.setattr(builder, "prepare", lambda *args: ({}, {}))
-    monkeypatch.setattr(builder, "publish", lambda *args: (_ for _ in ()).throw(OSError("publish")))
-    with pytest.raises(OSError, match="publish"):
-        dispatch.build(request, object(), lambda *args: pytest.fail("must not retry"))
+    from families.muse_glimmer.build_request import coerce_request
+
+    companion = None if variant == "autoregressive" else request.model_dir / "draft"
+    request = replace(coerce_request(request), execution_variant=variant, companion=companion)
+    marker = {"execution_variant": variant}
+    published = []
+    monkeypatch.setattr(builder, "installed_package", lambda _: {"version": release})
+    monkeypatch.setattr(builder, "prepare", lambda *args: ({}, marker))
+
+    def publish(_request, _writer, _files, actual_marker):
+        if fail_publish:
+            raise OSError("publish")
+        published.append(actual_marker)
+
+    monkeypatch.setattr(builder, "publish", publish)
+
+    def native(*args):
+        pytest.fail("must not retry native after publication")
+
+    if fail_publish:
+        with pytest.raises(OSError, match="publish"):
+            dispatch.build(request, object(), native)
+        assert not published
+    else:
+        dispatch.build(request, object(), native)
+        assert published == [marker]
+    assert ("NVFP4 DDTree bundle is runnable" in caplog.text) == expect_warning
 
 
 def test_compatible_wheel_selected_and_sdk_python_is_fallback(monkeypatch):
@@ -161,7 +196,7 @@ def test_compatible_wheel_selected_and_sdk_python_is_fallback(monkeypatch):
     assert builder.exporter_python(package, {"tensorrt_version": "11.0.0.0"}) == package["python"]
 
 
-@pytest.mark.parametrize("release", ["0.11.0", "0.12.0"])
+@pytest.mark.parametrize("release", ["0.11.0", "0.12.0", "0.12.1"])
 def test_prepare_maps_to_wheel_exporter_and_native_onnx_builder(
     request_and_route, tmp_path, monkeypatch, release
 ):
@@ -176,8 +211,8 @@ def test_prepare_maps_to_wheel_exporter_and_native_onnx_builder(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x")
     package = {name: str(path) for name, path in paths.items()}
-    package.update(version=release, release_revision=builder.RELEASE_012)
-    module = "tensorrt_edgellm.onnx.cli" if release == "0.12.0" else "tensorrt_edgellm.scripts.export"
+    package.update(version=release, release_revision=builder.RELEASE_REVISIONS.get(release))
+    module = "tensorrt_edgellm.onnx.cli" if release in {"0.12.0", "0.12.1"} else "tensorrt_edgellm.scripts.export"
     monkeypatch.setattr(builder, "installed_package", lambda target: package)
     monkeypatch.setattr(builder, "exporter_python", lambda package, target, requested: package["python"])
     seen = []
@@ -209,7 +244,7 @@ def test_prepare_maps_to_wheel_exporter_and_native_onnx_builder(
     assert seen[0][0][2:4] == ["-m", module]
     assert seen[1][0][0] == package["onnx_builder"]
     assert seen[1][1]["EDGELLM_PLUGIN_PATH"] == package["plugin"]
-    if release == "0.12.0":
+    if release in {"0.12.0", "0.12.1"}:
         assert marker["edge_release"] == release and marker["builder_flow"] == "onnx"
     assert marker["weight_format"] == "nvfp4"
     assert "edge_llm/engine/llm.engine" in files
@@ -285,8 +320,8 @@ def test_prepare_maps_to_wheel_exporter_and_native_onnx_builder(
         paired_commands.clear()
         tree_destination = tmp_path / f"tree-{version}"
         tree_destination.mkdir()
-        if release != "0.12.0" or version != 2:
-            reason = "0.12.0 Edge SDK" if release != "0.12.0" else "V2 selector"
+        if release == "0.11.0" or version != 2:
+            reason = "0.12 Edge SDK" if release == "0.11.0" else "V2 selector"
             with pytest.raises(ValueError, match=reason):
                 builder.prepare(tree_request, raw_config(), target, tree_destination, log)
             assert not paired_commands
@@ -397,6 +432,34 @@ def test_native_checkpoint_uses_canonical_tensor_names(tmp_path, prefix, gate, s
     index.write_text(json.dumps({"weight_map": weight_map}))
     with pytest.raises(ValueError, match="Duplicate canonical Muse tensor"):
         Checkpoint(tmp_path, source_format=source_format)
+
+@pytest.mark.parametrize("release,revision", [
+    ("0.12.0", "513dcd18291e587c80928911a480761352f3c2d8"),
+    ("0.12.1", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e"),
+    ("0.12.1", None),
+])
+def test_sdk_release_and_revision_must_match(tmp_path, monkeypatch, release, revision):
+    target = {"arch": "x86_64", "sm": 120, "cuda_version": "13.4", "tensorrt_version": "11.4.0.106"}
+    data = {**target, "version": release, "release_revision": revision, "schema_version": 2,
+            "architectures": [120], "onnx": True, "all_native_kernels": True,
+            "plugin": "lib/edge.so", "onnx_builder": "bin/llm_build"}
+    for key in ("plugin", "onnx_builder"):
+        path = tmp_path / data[key]
+        path.parent.mkdir()
+        path.touch()
+    receipt = tmp_path / "share/trtmc/edge-llm.json"
+    receipt.parent.mkdir(parents=True)
+    monkeypatch.setattr(builder, "_sdk_prefixes", lambda: [tmp_path])
+    receipt.write_text(json.dumps(data))
+    package = builder.installed_package(target)
+    assert builder.release_marker(package) == {
+        "edge_release": release, "edge_revision": revision, "builder_flow": "onnx",
+    }
+    wrong = "0.12.0" if release == "0.12.1" else "0.12.1"
+    receipt.write_text(json.dumps({**data, "release_revision": builder.RELEASE_REVISIONS[wrong]}))
+    with pytest.raises(ValueError, match="revision/schema"):
+        builder.installed_package(target)
+
 
 def test_sdk_is_paired_with_active_runner(tmp_path, monkeypatch):
     from types import SimpleNamespace

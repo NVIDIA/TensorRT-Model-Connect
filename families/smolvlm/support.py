@@ -10,4 +10,5 @@ describe = family_support(
     architectures=("SmolVLMForConditionalGeneration",),
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",
+    default_precision="fp16",
 )

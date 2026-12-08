@@ -12,5 +12,6 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
     return FamilySupport(
         tasks=("text_prediction_positions_to_token_scores",),
         default_task="text_prediction_positions_to_token_scores",
-        variants=(Variant("fp32"),),
+        default_precision="fp16",
+        variants=(Variant("fp16"), Variant("fp32"), Variant("fp16", "fp8")),
     )

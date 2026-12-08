@@ -4,4 +4,4 @@ from tensorrt_model_connect.model_support import family_support
 
 describe=family_support(model_types=('chinese_clip',),architectures=('ChineseCLIPModel',),
     tasks=('image_to_embedding','text_to_embedding','text_image_to_relevance'),
-    default_task='text_image_to_relevance',default_precision='fp32')
+    default_task='text_image_to_relevance',default_precision='fp16')

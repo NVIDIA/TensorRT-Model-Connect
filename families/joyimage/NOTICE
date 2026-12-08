@@ -1,0 +1,19 @@
+JoyAI-Image-Edit-Diffusers checkpoint and metadata:
+https://huggingface.co/jdopensource/JoyAI-Image-Edit-Diffusers
+Revision 4b41fb25d961f37668750178ccbb380da326201c.
+The Apache-2.0 checkpoint is not distributed with this family.
+
+Reference implementations are from Hugging Face Diffusers (JoyImageEditPipeline,
+JoyImageEditTransformer3DModel, AutoencoderKLWan and FlowMatchEulerDiscreteScheduler)
+and Hugging Face Transformers (Qwen3-VL), licensed under Apache License 2.0.
+
+The resize filter and pass-order rules reproduce Pillow 13.0.0 RGB bilinear
+resampling (src/libImaging/Resample.c):
+https://github.com/python-pillow/Pillow/blob/13.0.0/src/libImaging/Resample.c
+See PILLOW_LICENSE.txt for the upstream copyright and permissions.
+
+The letter and number tables of the prompt tokenizer (runtime/unicode_categories.h)
+are derived from the Unicode Character Database 16.0.0, UnicodeData.txt:
+https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt
+Copyright 1991-2026 Unicode, Inc.
+Licensed under the Unicode License v3; see UNICODE_LICENSE.txt.

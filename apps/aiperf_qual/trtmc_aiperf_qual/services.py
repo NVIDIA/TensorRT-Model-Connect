@@ -153,6 +153,8 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
                "--manifest-root", str(repo / "families"), "--profile", model["catalog_profile"],
                "--backend", backend, "--port", str(port), "--full-observations",
                "--records", str(out / "records.jsonl"), "--scratch", str(out / "scratch")]
+    if operation := model.get("operation"):
+        command += ["--operation", operation]
     reference = model["reference"]
     if reference.get("latent_adapter"):
         command += ["--latent-replay-adapter", str(repo / reference["latent_adapter"])]

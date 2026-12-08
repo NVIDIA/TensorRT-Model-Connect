@@ -142,6 +142,11 @@ def _weight_map(model_dir: Path) -> dict[str, str]:
         return {name: _SINGLE for name in handle.keys()}
 
 
+def tensor_names(model_dir: Path) -> list[str]:
+    """Every tensor name of the checkpoint, from its index or its single file."""
+    return sorted(_weight_map(Path(model_dir)))
+
+
 class Checkpoint:
     """Opened shards plus the expected inventory; tensors are read one at a time."""
 

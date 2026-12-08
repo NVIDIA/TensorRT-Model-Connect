@@ -1,0 +1,25 @@
+{
+  "name": "mpt-tiny-random-fp32",
+  "bundle": "mpt-tiny-random-fp32.bundle",
+  "hf_id": "echarlaix/tiny-mpt-random-remote-code",
+  "hf_revision": "85e64794e74a6fb2e71e7055c7e0188ccdd32905",
+  "family": "mpt",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mpt-tiny-random-english",
+      "prompt": "The next line of the story begins",
+      "max_new_tokens": 8,
+      "premerge": true
+    },
+    {
+      "name": "mpt-tiny-random-unicode",
+      "prompt": "Café  ouvert.\n你好, world!",
+      "max_new_tokens": 8,
+      "premerge": true
+    }
+  ]
+}

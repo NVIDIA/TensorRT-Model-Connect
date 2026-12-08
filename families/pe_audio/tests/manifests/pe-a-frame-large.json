@@ -1,0 +1,23 @@
+{
+  "name": "pe-a-frame-large",
+  "hf_id": "facebook/pe-a-frame-large",
+  "hf_revision": "d7fd29e06effc0fe5630de3b6e4ca784876a1a16",
+  "family": "pe_audio",
+  "task": "audio_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "pe-a-frame-large.bundle",
+  "testcases": [{
+    "name": "pe-a-frame-large-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "sample_rate": 48000,
+    "samples": 96000,
+    "frames": 50,
+    "dim": 1024,
+    "hop_length": 1920,
+    "features_atol": 0.0005,
+    "features_rtol": 0.0001
+  }]
+}

@@ -33,6 +33,18 @@ void require_tensor(ITrtModule& engine, const std::string& name, const std::vect
         throw std::runtime_error("Invalid Qwen2.5 Omni Thinker tensor " + name);
 }
 
+// KV cache element type of the plan; bundles without the key hold an FP32 cache.
+DType cache_dtype(const nlohmann::json& cfg) {
+    const auto name = cfg.value("cache_dtype", std::string("float32"));
+    if (name == "float32")
+        return DType::kFloat32;
+    if (name == "float16")
+        return DType::kFloat16;
+    if (name == "bfloat16")
+        return DType::kBFloat16;
+    throw std::runtime_error("Invalid Qwen2.5 Omni Thinker cache_dtype " + name);
+}
+
 void check_copy(cudaError_t status) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("Qwen2.5 Omni Thinker CUDA copy failed: ") +
@@ -44,6 +56,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     Pipeline(std::unique_ptr<ITrtModule> engine, std::unique_ptr<ITokenizer> tokenizer,
              nlohmann::json cfg)
         : engine_(std::move(engine)), tokenizer_(std::move(tokenizer)), cfg_(std::move(cfg)),
+          cache_dtype_(cache_dtype(cfg_)),
           fields_{{"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
                    "Maximum generated tokens; defaults to min(32, remaining context)"},
                   {"do_sample", internal::ConfigKind::Bool, internal::ConfigValue{false},
@@ -60,7 +73,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         for (int32_t i = 0; i < layers; ++i) {
             const auto suffix = std::to_string(i);
             for (const auto* prefix : {"cache_k_", "cache_v_", "present_k_", "present_v_"})
-                require_tensor(*engine_, prefix + suffix, {1, heads, length, dim}, DType::kFloat32,
+                require_tensor(*engine_, prefix + suffix, {1, heads, length, dim}, cache_dtype_,
                                prefix[0] == 'p');
         }
     }
@@ -97,13 +110,14 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             if (id < 0 || id >= vocab)
                 throw std::invalid_argument("Invalid Qwen2.5 Omni Thinker token ID");
         const auto stream = engine_->stream();
-        const auto cache_count = static_cast<std::size_t>(heads) * length * dim;
+        const auto cache_bytes =
+            static_cast<std::size_t>(heads) * length * dim * dtype_size(cache_dtype_);
         std::vector<DeviceTensor> keys, values;
         keys.reserve(layers);
         values.reserve(layers);
         for (int32_t i = 0; i < layers; ++i) {
-            keys.push_back(DeviceTensor::zeros({1, heads, length, dim}, DType::kFloat32, stream));
-            values.push_back(DeviceTensor::zeros({1, heads, length, dim}, DType::kFloat32, stream));
+            keys.push_back(DeviceTensor::zeros({1, heads, length, dim}, cache_dtype_, stream));
+            values.push_back(DeviceTensor::zeros({1, heads, length, dim}, cache_dtype_, stream));
             if (!keys.back().ok() || !values.back().ok())
                 throw std::runtime_error("Qwen2.5 Omni Thinker could not allocate device KV state");
         }
@@ -127,12 +141,12 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
                                        stream));
             for (int32_t i = 0; i < layers; ++i) {
                 const auto suffix = std::to_string(i);
-                check_copy(
-                    cudaMemcpyAsync(keys[i].data(), engine_->device_ptr("present_k_" + suffix),
-                                    cache_count * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-                check_copy(
-                    cudaMemcpyAsync(values[i].data(), engine_->device_ptr("present_v_" + suffix),
-                                    cache_count * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check_copy(cudaMemcpyAsync(keys[i].data(),
+                                           engine_->device_ptr("present_k_" + suffix), cache_bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+                check_copy(cudaMemcpyAsync(values[i].data(),
+                                           engine_->device_ptr("present_v_" + suffix), cache_bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
             }
             engine_->sync();
             for (const auto value : logits)
@@ -168,6 +182,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     std::unique_ptr<ITrtModule> engine_;
     std::unique_ptr<ITokenizer> tokenizer_;
     nlohmann::json cfg_;
+    DType cache_dtype_;
     std::vector<internal::ConfigField> fields_;
 };
 } // namespace

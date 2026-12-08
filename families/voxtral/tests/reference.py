@@ -83,3 +83,19 @@ class VoxtralReference:
                             attention_mask=attention).logits[0]
         start = prompt.shape[1] - 1
         return logits[start : start + len(tokens) + 1].float()
+
+    def teacher_forced_rows(self, wav: Path, language: str | None, tokens: list[int]):
+        """The language model's float32 input rows for the prompt and ``tokens``, and the float32
+        log-probabilities that predict each of ``tokens``."""
+        return self._run(self._teacher_forced_rows, wav, language, tokens)
+
+    def _teacher_forced_rows(self, wav: Path, language: str | None, tokens: list[int]):
+        captured = {}
+        hook = self.model.get_decoder().register_forward_pre_hook(
+            lambda module, args, kwargs: captured.update(rows=kwargs.get("inputs_embeds")), with_kwargs=True)
+        try:
+            logits = self._teacher_forced_logits(wav, language, tokens)
+        finally:
+            hook.remove()
+        rows = captured["rows"][0].float().cpu()
+        return rows, torch.log_softmax(logits[: len(tokens)], -1).cpu()

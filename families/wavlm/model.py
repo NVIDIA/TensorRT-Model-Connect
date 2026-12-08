@@ -12,6 +12,7 @@ computed from that block's own input.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from pathlib import Path
 
 import ml_dtypes  # noqa: F401
@@ -25,18 +26,25 @@ _PREFIX = "wavlm."
 _PRECISIONS = ("fp32", "fp16")
 
 
-def _open_safetensors(model_dir: Path):
-    from safetensors import safe_open
-
-    path = Path(model_dir) / "model.safetensors"
-    if not path.is_file():
-        raise FileNotFoundError(f"Required safetensors checkpoint is missing: {path}")
-    return safe_open(str(path), framework="numpy")
-
-
 def _load(model_dir: Path):
-    with _open_safetensors(model_dir) as handle:
-        weights = {name: handle.get_tensor(name).astype(np.float32) for name in handle.keys()}
+    safetensors_path = model_dir / "model.safetensors"
+    torch_path = model_dir / "pytorch_model.bin"
+    if safetensors_path.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(safetensors_path), framework="numpy") as handle:
+            weights = {name: handle.get_tensor(name).astype(np.float32) for name in handle.keys()}
+    elif torch_path.is_file():
+        import torch
+
+        state = torch.load(str(torch_path), map_location="cpu", weights_only=True)
+        if not isinstance(state, Mapping) or not state or not all(
+            isinstance(name, str) and isinstance(value, torch.Tensor) for name, value in state.items()
+        ):
+            raise ValueError("wavlm pytorch_model.bin must hold a nonempty tensor state dictionary")
+        weights = {name: value.detach().to(torch.float32).numpy() for name, value in state.items()}
+    else:
+        raise FileNotFoundError(f"WavLM checkpoint needs {safetensors_path} or {torch_path}")
     shapes = {name: tuple(value.shape) for name, value in weights.items()}
     return weights, shapes
 

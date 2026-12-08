@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/oneformer/reference/adapter.py
+  requirements: families/oneformer/requirements.txt
+
+# OneFormer Cityscapes predicts 19 Cityscapes classes rather than ADE20K's 150 classes:
+# compare pixel-level semantic label maps against the official OneFormer reference on 50 COCO images.
+absolute: [semantic_mask_parity]
+benchmarks:
+  semantic_mask_parity:
+    suite: semantic-mask-parity
+    metric: family_parity
+    gate:
+      checker: families.oneformer.reference.validation:check_semantic_mask_parity
+      min_pixel_accuracy: 0.99
+    suite_definition:
+      suite: oneformer-coco-masks-50
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 50}
+      fields: {image: image_path}

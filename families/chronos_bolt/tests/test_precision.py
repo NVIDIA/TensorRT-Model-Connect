@@ -133,7 +133,8 @@ def tiny(tmp_path: Path) -> Path:
 def _capture_precision(monkeypatch) -> list[str]:
     seen: list[str] = []
 
-    def fake_network(config, weights, *, precision, verbose):
+    def fake_network(config, weights, *, precision, verbose, quant_ctx=None):
+        assert quant_ctx is None  # these builds are not quantized
         seen.append(precision)
         return b"plan"
 

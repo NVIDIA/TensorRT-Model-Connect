@@ -1,0 +1,33 @@
+{
+  "name": "ibert-roberta-base",
+  "hf_id": "kssteven/ibert-roberta-base",
+  "hf_revision": "4f98e9110b04a8958444d3af8ed39287834fbb90",
+  "bundle": "ibert-roberta-base.bundle",
+  "family": "ibert",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ibert-roberta-base-single-mask",
+      "premerge": true,
+      "text": "Paris is the <mask> of France."
+    },
+    {
+      "name": "ibert-roberta-base-two-masks",
+      "premerge": true,
+      "text": "Water freezes at <mask> degrees Celsius and boils at <mask> degrees."
+    },
+    {
+      "name": "ibert-roberta-base-unicode-no-mask",
+      "premerge": true,
+      "text": "Café naïve — don't stop at Zürich or 東京!"
+    },
+    {
+      "name": "ibert-roberta-base-token-ids",
+      "premerge": true,
+      "token_ids": [0, 133, 724, 9, 301, 16, 50264, 4, 2]
+    }
+  ]
+}

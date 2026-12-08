@@ -11,9 +11,10 @@ Recipe (W8A8, per-tensor scales): every linear projection of the 24 text
 encoder layers (self-attention q, k, v, out; ffn fc1, fc2) and of the 24 text
 decoder layers (the same plus cross-attention q, k, v, out). The token
 embedding, the sinusoidal positions, the language-model head, the layer norms
-and the attention core keep the build precision (FP32). A projection whose
-calibrated scale is ``null`` (an outlier input, more than 20 times the median
-of its kind) stays FP32; the calibrated checkpoint has none.
+and the attention core keep the build precision (FP16 by default, FP32 with
+``precision="fp32"``). A projection whose calibrated scale is ``null`` (an
+outlier input, more than 20 times the median of its kind) keeps the build
+precision; the calibrated checkpoint has none.
 
 Weight scale ``amax(W) / 448``. Projections that read one input (self-attention
 q, k and v; cross-attention k and v) share one weight scale, the largest amax
@@ -23,11 +24,14 @@ static, calibrated once offline with ModelOpt ``FP8_DEFAULT_CFG`` (max) by
 Users do not run calibration; a checkpoint without scales raises. Each
 quantized projection becomes::
 
-    activation -> Quantize -> Dequantize(fp32) -> MatMul (+ bias)
-    FP8 weight -> Dequantize(fp32) ----------------^
+    activation -> Quantize -> Dequantize(build dtype) -> MatMul (+ bias)
+    FP8 weight -> Dequantize(build dtype) ----------------^
 
-The attention is explicit (FP32 scores, softmax, matmul), so the FP8 Quantize
-in front of the attention output projections builds on TensorRT 11.4.
+The Dequantize writes the build dtype, so in the FP16 build the FP8 GEMMs
+write FP16; the largest projection output on the calibration and stress
+inputs is about 6500, far below the FP16 limit. The attention is explicit
+(scores, softmax, matmul in the build dtype), so the FP8 Quantize in front of
+the attention output projections builds on TensorRT 11.4.
 """
 
 from __future__ import annotations
@@ -145,7 +149,7 @@ class QuantContext:
     """Static FP8 input scale (and shared weight amax) of each quantized projection.
 
     Keys are checkpoint weight stems, ``text_decoder.layers.N.ffn.fc1``; a
-    projection without a key (and the language-model head) keeps FP32.
+    projection without a key (and the language-model head) keeps the build precision.
     """
 
     input_scales: dict[str, float]
@@ -160,7 +164,10 @@ class QuantContext:
         return key in self.input_scales
 
     def matmul(self, network, value, key: str, weight):
-        """``value @ weight.T`` for the ``[out, in]`` FP32 ``weight`` of projection ``key``."""
+        """``value @ weight.T`` for the ``[out, in]`` FP32 ``weight`` of projection ``key``.
+
+        The Dequantize and the product use ``value``'s dtype (the build precision).
+        """
         packed, weight_scale = quantize_fp8_weight(weight, self.weight_amax.get(key))
         rows, columns = packed.shape
         # trt.Weights and constants keep raw pointers: the buffers must outlive the build.

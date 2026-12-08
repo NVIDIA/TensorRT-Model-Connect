@@ -46,3 +46,18 @@ while later unresolved lookups see the replacement. A changed kernel contract
 requires a new versioned name. Successful bindings and their libraries remain
 loaded for the process lifetime, including after a later registration or engine
 load fails. Family registration therefore does not promise transaction rollback.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The family builds fp32 only: rounding differences at the
+GELU and the MLP output projection are amplified by the later low-variance
+normalization (see above), so these two run as fp32 CUDA operations, and the
+E2E test allows a maximum alpha error of 5e-5. The model is small:
+`hustvl/vitmatte-small-composition-1k` has about 25.8M parameters, of which
+about 21.2M are in the linear layers of the 12 ViT-S blocks (width 384). That
+is about 103 MB in fp32, which reads in about 0.013 ms at about 8 TB/s, so at
+batch 1 and a 512 x 512 input the engine is not bound by weight reads and an
+FP8 GEMM gain would be negligible. The MLP output projection, a third of the
+linear weights, runs outside TensorRT and would stay fp32. NVFP4 was not tried
+for the same reasons.

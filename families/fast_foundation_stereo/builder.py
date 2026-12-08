@@ -131,7 +131,9 @@ def build_feature_engine(
     max_disparity: int,
     valid_iters: int,
     verbose: bool = False,
+    quantization: str | None = None,
 ) -> bytes:
+    """Build the feature engine; ``quantization="fp8"`` runs the eligible 2-D convolutions in FP8."""
     from .native_feature import add_feature_graph
     from .native_graph import NativeGraph
 
@@ -151,7 +153,17 @@ def build_feature_engine(
         # explicitly removes excess feature error that the disparity
         # refinement otherwise amplifies past the parity gate.
         graph = NativeGraph(network, trt, fp16=fp16, fp32_conv_accumulation=True)
+        fp8 = None
+        if quantization not in (None, "none"):
+            from .quantization import feature_fp8_context
+
+            fp8 = graph.fp8 = feature_fp8_context(model, quantization)
         outputs = add_feature_graph(graph, model, left, right, fp16=fp16)
+        if fp8 is not None and len(set(fp8.built)) != len(fp8.scales):
+            raise RuntimeError(
+                f"FP8 quantized {len(set(fp8.built))} of {len(fp8.scales)} "
+                "calibrated feature convolutions"
+            )
         _mark_feature_outputs(graph, network, outputs, fp16=fp16)
         return _serialize_network(
             trt,

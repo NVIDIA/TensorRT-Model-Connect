@@ -9,7 +9,10 @@ from . import graph as g
 
 
 class Graph:
-    def __init__(self, weights, verbose):
+    """One strongly typed network whose matmuls, attention and activations run in
+    ``precision`` (fp16 or fp32); the layer norms take their statistics in fp32."""
+
+    def __init__(self, weights, verbose, precision="fp32"):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -17,12 +20,18 @@ class Graph:
         )
         self.options = self.builder.create_builder_config()
         self.options.builder_optimization_level = 3
-        self.options.clear_flag(trt.BuilderFlag.TF32)
+        if precision == "fp32":
+            self.options.clear_flag(trt.BuilderFlag.TF32)
+        self.dtype = np.float16 if precision == "fp16" else np.float32
+        self.trt_dtype = trt.float16 if precision == "fp16" else trt.float32
         self.weights = weights
 
-    def const(self, x):
-        x = np.ascontiguousarray(x, dtype=np.float32)
+    def const(self, x, dtype=None):
+        x = np.ascontiguousarray(x, dtype=self.dtype if dtype is None else dtype)
         return self.net.add_constant(x.shape, x).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape):
         layer = self.net.add_shuffle(x)
@@ -37,7 +46,11 @@ class Graph:
 
     def linear(self, x, name):
         return g.add_linear(
-            self.net, x, self.weights[name + ".weight"], self.weights.get(name + ".bias")
+            self.net,
+            x,
+            self.weights[name + ".weight"],
+            self.weights.get(name + ".bias"),
+            dtype=self.dtype,
         )
 
     def norm(self, x, name, eps):

@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit native Task qualification against the pinned official text reference."""
+"""Explicit native Task qualification against the pinned official text reference.
+
+A case may set ``min_cosine`` and ``max_l2`` (defaults 0.99 and 0.1); the FP8 cases
+(``quantization`` in the manifest) use tighter bounds than their measured drift allows for a
+build with wrong activation scales.
+"""
 
 import json
 import os
@@ -93,6 +98,7 @@ def test_embedding_e2e(case_name, tmp_path):
                 precision=manifest["precision"],
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
                 max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest.get("quantization"),
             )
         )
     subprocess.run(
@@ -134,8 +140,11 @@ def test_embedding_e2e(case_name, tmp_path):
         expected = np.asarray(reference["embedding"], dtype=np.float32)
     record_evidence("native", {"embedding": actual.tolist(), "interface": "text_to_embedding"})
     record_evidence("reference", {**reference, "hf_revision": manifest["hf_revision"]})
+    min_cosine = float(case.get("min_cosine", 0.99))
+    max_l2 = float(case.get("max_l2", 0.1))
     record_evidence(
-        "thresholds", {"cosine_similarity": 0.99, "l2_distance": 0.1, "norm_tolerance": 0.001}
+        "thresholds",
+        {"cosine_similarity": min_cosine, "l2_distance": max_l2, "norm_tolerance": 0.001},
     )
     with evidence_stage("compare"):
         assert actual.shape == expected.shape == (768,)
@@ -143,6 +152,6 @@ def test_embedding_e2e(case_name, tmp_path):
         assert abs(float(np.linalg.norm(actual)) - 1) <= 0.001
         assert (
             float(np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected)))
-            >= 0.99
+            >= min_cosine
         )
-        assert float(np.linalg.norm(actual - expected)) <= 0.1
+        assert float(np.linalg.norm(actual - expected)) <= max_l2

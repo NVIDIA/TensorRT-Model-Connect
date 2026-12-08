@@ -1,0 +1,9 @@
+{
+  "threshold_overrides": {
+    "bad_2px_fraction": 0.15,
+    "finite_fraction": 1.0,
+    "global_cosine": 0.99,
+    "mean_abs_error": 2.0,
+    "nonnegative_fraction": 1.0
+  }
+}

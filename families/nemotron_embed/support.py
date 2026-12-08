@@ -12,6 +12,6 @@ def describe(metadata):
         and metadata.config.get("pooling") == "avg"
     ):
         return FamilySupport(
-            tasks=("text_to_embedding",), default_task="text_to_embedding", default_precision="fp32"
+            tasks=("text_to_embedding",), default_task="text_to_embedding", default_precision="bf16"
         )
     return None

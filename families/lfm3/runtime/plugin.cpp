@@ -8,6 +8,10 @@
 #include "families/lfm3/runtime/plugin_helpers.h"
 #include "trtmc/runtime/family_factory.h"
 
+#ifdef TRTMC_LFM3_EDGE_012
+#include "families/lfm3/runtime/edge_llm/adapter.h"
+#endif
+
 #include <cmath>
 #include <cstdint>
 #include <nlohmann/json.hpp>
@@ -143,6 +147,13 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
 } // namespace
 
 ITask* create(const FamilyContext& context) {
+    if (context.reader.find_section("edge_llm.json")) {
+#ifdef TRTMC_LFM3_EDGE_012
+        return edge_llm::create(context.reader);
+#else
+        throw std::runtime_error("This LFM3 bundle requires a runtime built with Edge-LLM 0.12.1");
+#endif
+    }
     const RuntimeConfig config = parse_runtime_config(context.reader);
     auto decoder = load_module(context.backend, require_section(context.reader, "engine.plan"));
     const cudaStream_t stream = decoder->stream();

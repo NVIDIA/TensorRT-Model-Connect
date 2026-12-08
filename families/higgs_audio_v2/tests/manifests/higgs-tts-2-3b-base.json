@@ -1,0 +1,34 @@
+{
+  "name": "higgs-tts-2-3b-base",
+  "hf_id": "bosonai/higgs-tts-2-3b-base",
+  "hf_revision": "d80c511612b3040ff2877ce3d408747df1739f11",
+  "hf_dependencies": [
+    {"repo_id": "bosonai/higgs-audio-v2-tokenizer", "revision": "815a03f1b57dcb5ae918db415f22cd0c8a6f0f54"}
+  ],
+  "family": "higgs_audio_v2",
+  "task": "audio_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "trust_remote_code": false,
+  "bundle": "higgs-tts-2-3b-base.bundle",
+  "testcases": [
+    {
+      "name": "higgs-tts-2-3b-base-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "Hello, this is a test.",
+        "The sun is shining.",
+        "Good morning.",
+        "Hello, this is a test."
+      ],
+      "max_new_tokens": 32,
+      "ras_win_len": null,
+      "ras_win_max_num_repeat": null,
+      "exact_tokens": true,
+      "waveform_atol": 5e-05,
+      "waveform_rtol": 5e-05
+    }
+  ]
+}

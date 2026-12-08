@@ -186,8 +186,12 @@ def build_engine(
     profiles: list[dict[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]]],
     *,
     verbose: bool,
+    configure: Callable[[trt.IBuilderConfig], None] | None = None,
 ) -> bytes:
-    """Build one serialized engine from a network populated by ``populate``."""
+    """Build one serialized engine from a network populated by ``populate``.
+
+    ``configure`` adjusts the builder config (the FP8 build options).
+    """
     _LOGGER.min_severity = trt.Logger.VERBOSE if verbose else trt.Logger.WARNING
     builder = trt.Builder(_LOGGER)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -197,6 +201,8 @@ def build_engine(
     config.builder_optimization_level = 3
     # FP32 graphs must compute FP32 products, not TF32 ones.
     config.clear_flag(trt.BuilderFlag.TF32)
+    if configure is not None:
+        configure(config)
     for shapes in profiles:
         profile = builder.create_optimization_profile()
         for name, (low, opt, high) in shapes.items():

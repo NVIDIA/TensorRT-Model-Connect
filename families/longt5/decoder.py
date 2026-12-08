@@ -42,8 +42,9 @@ def _self_attention(g, cfg, hidden, layer, capacity, bias, visible):
             f"cache_{role}_{layer}", trt.float32, (capacity, cfg.attention_width)
         )
         present = g.linear(normalized, f"{name}.{role}")
-        g.output(present, f"present_{role}_{layer}")
-        cache.append(g.concat([prior, present], 0))
+        # The self-attention cache stays float32 at the engine boundary.
+        g.output(g.cast(present, trt.float32), f"present_{role}_{layer}")
+        cache.append(g.concat([g.cast(prior, g.work), present], 0))
     rows = _decoder_attention(g, cfg, query, *cache, capacity + 1, bias, visible)
     return g.sum(hidden, g.linear(rows, f"{name}.o"))
 
@@ -55,13 +56,17 @@ def _cross_attention(g, cfg, hidden, layer, slots, visible):
     query = g.linear(normalized, f"{name}.q")
     keys = g.network.add_input(f"cross_k_{layer}", trt.float32, (slots, cfg.attention_width))
     values = g.network.add_input(f"cross_v_{layer}", trt.float32, (slots, cfg.attention_width))
+    keys, values = g.cast(keys, g.work), g.cast(values, g.work)
     rows = _decoder_attention(g, cfg, query, keys, values, slots, g.scalar(0.0, 3), visible)
     return g.sum(hidden, g.linear(rows, f"{name}.o"))
 
 
-def build_decoder(config, weights, slots, capacity, verbose):
+def build_decoder(config, weights, slots, capacity, verbose, precision="fp32", fp8_scales=None):
     _logger, builder, network, options = network_builder(verbose)
-    g = Graph(network, weights, config.epsilon)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, weights, config.epsilon, precision, fp8_scales)
     token_id = network.add_input("token_id", trt.int32, (1,))
     position = network.add_input("position", trt.int32, (1,))
     source_length = network.add_input("source_length", trt.int32, (1,))
@@ -78,5 +83,5 @@ def build_decoder(config, weights, slots, capacity, verbose):
         hidden = _cross_attention(g, config, hidden, layer, slots, cross_visible)
         hidden = g.feed_forward(hidden, f"decoder.block.{layer}.layer.2")
     hidden = g.rms_norm(hidden, "decoder.final_layer_norm")
-    g.output(g.linear(hidden, "lm_head"), "logits")
+    g.output(g.cast(g.linear(hidden, "lm_head"), trt.float32), "logits")
     return serialize(builder, network, options, "decoder")

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-pytest_plugins = ("tools.e2e_evidence", "tools.e2e_known_failures")
+pytest_plugins = ("tools.e2e_evidence",)
 
 
 if os.environ.get("TRTMC_TEST_INSTALLED_WHEEL") != "1":

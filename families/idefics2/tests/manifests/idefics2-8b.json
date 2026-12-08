@@ -1,0 +1,22 @@
+{
+  "name": "idefics2-8b",
+  "hf_id": "HuggingFaceM4/idefics2-8b",
+  "hf_revision": "2c42686c57fe21cf0348c9ce1077d094b72e7698",
+  "family": "idefics2",
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "image_height": 378,
+  "image_width": 378,
+  "trust_remote_code": false,
+  "bundle": "idefics2-8b.bundle",
+  "testcases": [{
+    "name": "idefics2-8b-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "max_new_tokens": 8,
+    "prompts": ["Describe this image in one sentence.", "Describe this image in one sentence.",
+                "What colors are visible?", "Describe this image in one sentence."]
+  }]
+}
