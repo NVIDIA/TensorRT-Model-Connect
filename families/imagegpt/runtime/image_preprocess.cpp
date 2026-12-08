@@ -74,12 +74,12 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
+std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
                                const PillowSpan& span) {
     std::int64_t sum = kPillowRounding;
     for (std::size_t index = 0; index < span.weights.size(); ++index) {
         sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
+                   source[(static_cast<std::size_t>(span.first) + index) * stride]) *
                span.weights[index];
     }
     if (sum <= 0)
@@ -117,7 +117,7 @@ std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t inpu
                 const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
                 const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
                 output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, output_w * 3, span)) /
+                                     horizontal.data() + source_offset, static_cast<std::size_t>(output_w) * 3U, span)) /
                                  255.0F;
             }
         }

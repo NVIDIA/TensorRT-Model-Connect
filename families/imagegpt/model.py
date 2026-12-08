@@ -10,15 +10,16 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from tensorrt_model_connect.model_support import ModelMetadata
+
+from .support import describe
+
 
 def resolve(root):
     root = Path(root)
     cfg = json.loads((root / "config.json").read_text())
     processor = json.loads((root / "preprocessor_config.json").read_text())
-    if cfg.get("model_type") != "imagegpt" or cfg.get("architectures", []) not in (
-        [],
-        ["ImageGPTForCausalImageModeling"],
-    ):
+    if describe(ModelMetadata(cfg, {})) is None:
         raise ValueError("imagegpt requires causal-image-model metadata")
     if (
         cfg.get("activation_function") != "quick_gelu"
