@@ -321,4 +321,6 @@ def build(request, writer):
     writer.set_header(family="levit", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
     writer.add_json("runtime.json", runtime)
-    writer.add_json("image_input_limits.json", {"max_decoded_pixels": 16_000_000})
+    writer.add_json(
+        "image_input_limits.json", {"max_decoded_pixels": 16_000_000, "max_decode_bytes": 512 << 20}
+    )
