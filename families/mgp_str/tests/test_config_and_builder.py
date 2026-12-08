@@ -617,6 +617,7 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     monkeypatch.setattr(model_mod, "BPE_VOCAB_SHA256", fake_hashes["gpt2/vocab.json"])
     monkeypatch.setattr(model_mod, "WP_VOCAB_SHA256", fake_hashes["bert/vocab.txt"])
     monkeypatch.setenv("TRTMC_MGP_STR_MODEL_DIR", str(ext_dir))
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor_cache"))
 
     def snapshot_only_main_ckpt(
         repo_id, revision=None, allow_patterns=None, local_files_only=False

@@ -159,7 +159,8 @@ def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
         for rel, want_sha in PINNED_EXTERNAL_FILE_SHA256.items():
             data = cfg_mod._read_bounded_bytes(root / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel)
             got_sha = hashlib.sha256(data).hexdigest()
-            assert got_sha == want_sha, f"staged {rel} SHA-256 {got_sha} != {want_sha}"
+            if got_sha != want_sha:
+                raise ValueError(f"staged {rel} SHA-256 {got_sha} != {want_sha}")
             payloads[rel] = data
         return payloads
     return None
@@ -245,13 +246,10 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
     import shutil
     import tempfile
 
-    os.environ.setdefault(
-        "TORCHINDUCTOR_CACHE_DIR", str(Path(tempfile.gettempdir()) / f"torchinductor_{os.getuid()}")
-    )
-
     from huggingface_hub import snapshot_download
     from transformers import (
-        AutoTokenizer,
+        BertTokenizerFast,
+        GPT2TokenizerFast,
         MgpstrProcessor,
         MgpstrTokenizer,
         ProcessorMixin,
@@ -285,7 +283,8 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
                     data = cfg_mod._read_bounded_bytes(
                         checkpoint / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel
                     )
-                    assert hashlib.sha256(data).hexdigest() == PINNED_EXTERNAL_FILE_SHA256[rel]
+                    if hashlib.sha256(data).hexdigest() != PINNED_EXTERNAL_FILE_SHA256[rel]:
+                        raise ValueError(f"colocated {rel} SHA-256 mismatch")
                     staged_payloads[req_file] = data
             elif ext_payloads is not None:
                 staged_payloads = {
@@ -314,10 +313,10 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
 
         image_processor = ViTImageProcessor.from_pretrained(str(checkpoint), local_files_only=True)
         char_tokenizer = MgpstrTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
-        bpe_tokenizer = AutoTokenizer.from_pretrained(
+        bpe_tokenizer = GPT2TokenizerFast.from_pretrained(
             dep_dirs["openai-community/gpt2"], local_files_only=True
         )
-        wp_tokenizer = AutoTokenizer.from_pretrained(
+        wp_tokenizer = BertTokenizerFast.from_pretrained(
             dep_dirs["google-bert/bert-base-uncased"], local_files_only=True
         )
     finally:

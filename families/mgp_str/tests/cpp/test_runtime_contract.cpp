@@ -612,8 +612,11 @@ void test_verify_engine_io_contract() {
     std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
     tmpl_buf.push_back('\0');
     const char* created_dir = ::mkdtemp(tmpl_buf.data());
-    check(created_dir != nullptr, "mkdtemp for bundle envelope test");
-    TempDirGuard guard{created_dir ? std::filesystem::path(created_dir) : std::filesystem::path{}};
+    if (created_dir == nullptr) {
+        check(false, "mkdtemp for bundle envelope test");
+        return;
+    }
+    TempDirGuard guard{std::filesystem::path(created_dir)};
     const auto tmp_bundle = guard.dir / "test.bundle";
     {
         std::ofstream out(tmp_bundle, std::ios::binary | std::ios::trunc);
