@@ -1,0 +1,22 @@
+{
+  "name": "dit-xl-2-256-fp32",
+  "hf_id": "facebook/DiT-XL-2-256",
+  "hf_revision": "eab87f77abd5aef071a632f08807fbaab0b704d0",
+  "bundle": "dit-xl-2-256-fp32.bundle",
+  "family": "dit",
+  "task": "text_to_image",
+  "precision": "fp32",
+  "image_height": 256,
+  "image_width": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "dit-xl-2-256-fp32",
+      "premerge": true,
+      "prompt": "golden retriever",
+      "num_inference_steps": 25,
+      "guidance_scale": 4.0,
+      "seed": 33
+    }
+  ]
+}
