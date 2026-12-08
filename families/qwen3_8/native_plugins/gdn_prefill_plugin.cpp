@@ -8,11 +8,10 @@
 // rule (intra-chunk, inter-chunk), gated RMSNorm.
 //
 // Static mode: exactly seq_len rows per call. Dynamic mode (field "dynamic" = 1): the row count T
-// is read from the input shapes at run time (1 <= T <= seq_len, the profile maximum), so a prompt of
-// up to seq_len tokens is one call and needs no padding.
-// A prompt of N tokens runs as ceil(N / seq_len) calls. The last call may be padded: `valid_len`
-// gives the number of real tokens. Padding does not change the states, and output rows at or
-// after `valid_len` are zero.
+// is read from the input shapes at run time (1 <= T <= seq_len, the profile maximum), so a prompt
+// of up to seq_len tokens is one call and needs no padding. A prompt of N tokens runs as ceil(N /
+// seq_len) calls. The last call may be padded: `valid_len` gives the number of real tokens. Padding
+// does not change the states, and output rows at or after `valid_len` are zero.
 //
 // Inputs : qkv[T,conv_dim] z[T,d_inner] a[T,H] b[T,H]            (fp16 or bf16, same type)
 //          conv_state[conv_dim,4]                                 (same type as qkv)
@@ -25,6 +24,8 @@
 //            kq [H,2T,D], k_w (k_w^T [H,D,T] for the CUDA chain kernel), qk_mask [H,T,chunk]
 //            (fp32, fp16 with the CUDA chain kernel), v_corr [H,T,D] (fp32), g_cum [H,T] (fp32).
 
+#include "cubin_launch.h"
+
 #include <NvInferRuntime.h>
 #include <array>
 #include <cstddef>
@@ -33,8 +34,6 @@
 #include <string>
 #include <vector>
 
-#include "cubin_launch.h"
-
 namespace trtmc {
 namespace {
 
@@ -42,10 +41,10 @@ constexpr int32_t kNumInputs = 12;
 constexpr int32_t kNumOutputs = 3;
 constexpr int32_t kConvKernel = 4;
 constexpr int32_t kNumStages = 6;
-constexpr char const* kStageField[kNumStages] = {"cubin_conv", "cubin_conv_state", "cubin_gate",
-                                                 "cubin_intra", "cubin_inter", "cubin_norm"};
-constexpr char const* kStageSymbol[kNumStages] = {"gdnp_conv", "gdnp_conv_state", "gdnp_gate",
-                                                  "gdnp_intra", "gdnp_inter", "gdnp_norm"};
+constexpr char const* kStageField[kNumStages] = {"cubin_conv",  "cubin_conv_state", "cubin_gate",
+                                                 "cubin_intra", "cubin_inter",      "cubin_norm"};
+constexpr char const* kStageSymbol[kNumStages] = {"gdnp_conv",  "gdnp_conv_state", "gdnp_gate",
+                                                  "gdnp_intra", "gdnp_inter",      "gdnp_norm"};
 
 } // namespace
 
@@ -68,19 +67,32 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
                 if (name == "threads" && f.length == kNumStages)
                     for (int32_t s = 0; s < kNumStages; ++s)
                         threads_[s] = static_cast<int32_t const*>(f.data)[s];
-                else if (name == "num_heads") num_heads_ = as_int();
-                else if (name == "num_kv_heads") num_kv_heads_ = as_int();
-                else if (name == "head_dim") head_dim_ = as_int();
-                else if (name == "conv_dim") conv_dim_ = as_int();
-                else if (name == "seq_len") seq_len_ = as_int();
-                else if (name == "act_bytes") act_bytes_ = as_int();
-                else if (name == "conv_block") conv_block_ = as_int();
-                else if (name == "block_v") block_v_ = as_int();
-                else if (name == "chunk") chunk_ = as_int();
-                else if (name == "dynamic") dynamic_ = as_int();
-                else if (name == "conv_rows") conv_rows_ = as_int();
-                else if (name == "inter_cuda") inter_cuda_ = as_int();
-                else if (name == "inter_smem") inter_smem_ = as_int();
+                else if (name == "num_heads")
+                    num_heads_ = as_int();
+                else if (name == "num_kv_heads")
+                    num_kv_heads_ = as_int();
+                else if (name == "head_dim")
+                    head_dim_ = as_int();
+                else if (name == "conv_dim")
+                    conv_dim_ = as_int();
+                else if (name == "seq_len")
+                    seq_len_ = as_int();
+                else if (name == "act_bytes")
+                    act_bytes_ = as_int();
+                else if (name == "conv_block")
+                    conv_block_ = as_int();
+                else if (name == "block_v")
+                    block_v_ = as_int();
+                else if (name == "chunk")
+                    chunk_ = as_int();
+                else if (name == "dynamic")
+                    dynamic_ = as_int();
+                else if (name == "conv_rows")
+                    conv_rows_ = as_int();
+                else if (name == "inter_cuda")
+                    inter_cuda_ = as_int();
+                else if (name == "inter_smem")
+                    inter_smem_ = as_int();
             } else if (f.type == nvinfer1::PluginFieldType::kINT8) {
                 for (int32_t s = 0; s < kNumStages; ++s)
                     if (name == kStageField[s])
@@ -90,8 +102,8 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
         }
         valid_ = num_heads_ > 0 && num_kv_heads_ > 0 && head_dim_ > 0 && conv_dim_ > 0 &&
                  seq_len_ > 0 && (act_bytes_ == 2) && conv_block_ > 0 && block_v_ > 0 &&
-                 head_dim_ % block_v_ == 0 && chunk_ > 0 && conv_rows_ > 0 && (inter_cuda_ == 0 || inter_smem_ > 0) &&
-                 (dynamic_ != 0 || seq_len_ % chunk_ == 0);
+                 head_dim_ % block_v_ == 0 && chunk_ > 0 && conv_rows_ > 0 &&
+                 (inter_cuda_ == 0 || inter_smem_ > 0) && (dynamic_ != 0 || seq_len_ % chunk_ == 0);
         for (int32_t s = 0; s < kNumStages; ++s)
             valid_ = valid_ && !cubins_[s].empty() && threads_[s] > 0;
     }
@@ -187,16 +199,18 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
                     cudaStream_t stream) noexcept override {
         if (!valid_ || workspace == nullptr)
             return -1;
-        int32_t const rows = dynamic_ != 0 ? static_cast<int32_t>(input_desc[0].dims.d[0]) : seq_len_;
+        int32_t const rows =
+            dynamic_ != 0 ? static_cast<int32_t>(input_desc[0].dims.d[0]) : seq_len_;
         if (rows < 1 || rows > seq_len_)
             return -1;
         std::array<LoadedKernel, kNumStages> kernels;
         for (int32_t s = 0; s < kNumStages; ++s)
-            if (!get_kernel(cubins_[s], (s == 4 && inter_cuda_ != 0) ? "gdn_inter" : kStageSymbol[s], kernels[s]))
+            if (!get_kernel(cubins_[s],
+                            (s == 4 && inter_cuda_ != 0) ? "gdn_inter" : kStageSymbol[s],
+                            kernels[s]))
                 return -1;
 
-        int32_t const T = rows, H = num_heads_, NK = num_kv_heads_, D = head_dim_,
-                      CD = conv_dim_;
+        int32_t const T = rows, H = num_heads_, NK = num_kv_heads_, D = head_dim_, CD = conv_dim_;
         // Buffers are laid out for the maximum row count so the carve-up does not depend on T.
         std::size_t const Tm = seq_len_;
         // The chunk-indexed operands cover whole chunks: a call shorter than one chunk still
@@ -215,11 +229,12 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
         std::size_t const hd_h = align_up(static_cast<std::size_t>(H) * Tp * D * hb);
         std::size_t const hd_f = align_up(static_cast<std::size_t>(H) * Tp * D * 4);
         std::size_t const CS_ = chunk_;
-        void* const kq = wq;                                    // [H, NC, 2 CS, D]: k_cumdecay, then q * exp(g_cum)
-        void* const kw = wq + 2 * hd_h;                         // [H, NC, CS, D] (CUDA: [H, NC, D, CS])
-        void* const vc = wq + 3 * hd_h;                         // [H, NC, CS, D] fp32
-        void* const qm = wq + 3 * hd_h + hd_f;                  // [H, NC, CS, CS]
-        void* const gc = wq + 3 * hd_h + hd_f + align_up(static_cast<std::size_t>(H) * Tp * CS_ * hb);
+        void* const kq = wq;                   // [H, NC, 2 CS, D]: k_cumdecay, then q * exp(g_cum)
+        void* const kw = wq + 2 * hd_h;        // [H, NC, CS, D] (CUDA: [H, NC, D, CS])
+        void* const vc = wq + 3 * hd_h;        // [H, NC, CS, D] fp32
+        void* const qm = wq + 3 * hd_h + hd_f; // [H, NC, CS, CS]
+        void* const gc =
+            wq + 3 * hd_h + hd_f + align_up(static_cast<std::size_t>(H) * Tp * CS_ * hb);
         auto* const yb = static_cast<char*>(y);
         std::size_t const qk_bytes = static_cast<std::size_t>(NK) * D * act_bytes_;
         auto cast = [](void const* p) { return const_cast<void*>(p); };
@@ -234,30 +249,34 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
             {cast(inputs[6]), 1, {CD, 0, 0, 0}},           // bias
             {y, 2, {T, CD, 0, 0}},                         // y
         }};
-        if (!launch(kernels[0], {conv_tiles, static_cast<unsigned>((T + conv_rows_ - 1) / conv_rows_), 1}, static_cast<unsigned>(threads_[0]), conv.data(), 5, stream))
+        if (!launch(kernels[0],
+                    {conv_tiles, static_cast<unsigned>((T + conv_rows_ - 1) / conv_rows_), 1},
+                    static_cast<unsigned>(threads_[0]), conv.data(), 5, stream))
             return -1;
 
         // 2. new conv state = last 4 real inputs
         std::array<Arr, 4> conv_state{{
             {cast(inputs[0]), 2, {T, CD, 0, 0}},
             {cast(inputs[4]), 2, {CD, kConvKernel, 0, 0}},
-            {cast(inputs[11]), 1, {1, 0, 0, 0}},           // valid_len
+            {cast(inputs[11]), 1, {1, 0, 0, 0}}, // valid_len
             {outputs[1], 2, {CD, kConvKernel, 0, 0}},
         }};
-        if (!launch(kernels[1], {conv_tiles, 1, 1}, static_cast<unsigned>(threads_[1]), conv_state.data(), 4, stream))
+        if (!launch(kernels[1], {conv_tiles, 1, 1}, static_cast<unsigned>(threads_[1]),
+                    conv_state.data(), 4, stream))
             return -1;
 
         // 3. gate / beta for all T rows
         std::array<Arr, 7> gate{{
-            {cast(inputs[3]), 2, {T, H, 0, 0}}, // b
-            {cast(inputs[2]), 2, {T, H, 0, 0}}, // a
-            {cast(inputs[7]), 1, {H, 0, 0, 0}}, // A
-            {cast(inputs[8]), 1, {H, 0, 0, 0}}, // dt_bias
+            {cast(inputs[3]), 2, {T, H, 0, 0}},  // b
+            {cast(inputs[2]), 2, {T, H, 0, 0}},  // a
+            {cast(inputs[7]), 1, {H, 0, 0, 0}},  // A
+            {cast(inputs[8]), 1, {H, 0, 0, 0}},  // dt_bias
             {cast(inputs[11]), 1, {1, 0, 0, 0}}, // valid_len
             {beta, 2, {T, H, 0, 0}},
             {g, 2, {T, H, 0, 0}},
         }};
-        if (!launch(kernels[2], {static_cast<unsigned>(T), 1, 1}, static_cast<unsigned>(threads_[2]), gate.data(), 7, stream))
+        if (!launch(kernels[2], {static_cast<unsigned>(T), 1, 1},
+                    static_cast<unsigned>(threads_[2]), gate.data(), 7, stream))
             return -1;
 
         // 4a. per chunk: decay, triangular solve (WY form), corrected values. q, k, v are strided
@@ -274,21 +293,30 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
             {vc, 4, {H, NC, CS, D}},
             {gc, 3, {H, NC, CS, 0}},
         }};
-        if (!launch(kernels[3], {static_cast<unsigned>(H), static_cast<unsigned>(NC), 1}, static_cast<unsigned>(threads_[3]),
-                    intra.data(), 10, stream))
+        if (!launch(kernels[3], {static_cast<unsigned>(H), static_cast<unsigned>(NC), 1},
+                    static_cast<unsigned>(threads_[3]), intra.data(), 10, stream))
             return -1;
 
         // 4b. state passing over the chunks and the chunk outputs
         if (inter_cuda_ != 0) {
-            void* p_kq = kq; void* p_kw = kw; void* p_qm = qm; void* p_vc = vc; void* p_gc = gc;
-            void* p_o = o; void* p_s0 = cast(inputs[10]); void* p_s1 = outputs[2];
+            void* p_kq = kq;
+            void* p_kw = kw;
+            void* p_qm = qm;
+            void* p_vc = vc;
+            void* p_gc = gc;
+            void* p_o = o;
+            void* p_s0 = cast(inputs[10]);
+            void* p_s1 = outputs[2];
             int32_t a_nc = NC, a_t = T, a_h = H;
-            void* args[] = {&p_kq, &p_kw, &p_qm, &p_vc, &p_gc, &p_o, &p_s0, &p_s1, &a_nc, &a_t, &a_h};
-            if (cuFuncSetAttribute(kernels[4].function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            void* args[] = {&p_kq, &p_kw, &p_qm, &p_vc, &p_gc, &p_o,
+                            &p_s0, &p_s1, &a_nc, &a_t,  &a_h};
+            if (cuFuncSetAttribute(kernels[4].function,
+                                   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                    inter_smem_) != CUDA_SUCCESS)
                 return -1;
-            if (cuLaunchKernel(kernels[4].function, static_cast<unsigned>(H), static_cast<unsigned>(D / 64), 1,
-                               static_cast<unsigned>(threads_[4]), 1, 1, static_cast<unsigned>(inter_smem_),
+            if (cuLaunchKernel(kernels[4].function, static_cast<unsigned>(H),
+                               static_cast<unsigned>(D / 64), 1, static_cast<unsigned>(threads_[4]),
+                               1, 1, static_cast<unsigned>(inter_smem_),
                                reinterpret_cast<CUstream>(stream), args, nullptr) != CUDA_SUCCESS)
                 return -1;
         } else {
@@ -302,10 +330,10 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
                 {cast(inputs[10]), 4, {1, H, D, D}},
                 {outputs[2], 4, {1, H, D, D}},
             }};
-            if (!launch(kernels[4], {static_cast<unsigned>(H), static_cast<unsigned>(D / block_v_), 1}, static_cast<unsigned>(threads_[4]),
-                        inter.data(), 8, stream))
+            if (!launch(kernels[4],
+                        {static_cast<unsigned>(H), static_cast<unsigned>(D / block_v_), 1},
+                        static_cast<unsigned>(threads_[4]), inter.data(), 8, stream))
                 return -1;
-
         }
 
         // 5. gated RMSNorm, zero for padding rows
@@ -316,7 +344,8 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
             {cast(inputs[11]), 1, {1, 0, 0, 0}},
             {outputs[0], 2, {T * H, D, 0, 0}},
         }};
-        return launch(kernels[5], {static_cast<unsigned>(T * H), 1, 1}, static_cast<unsigned>(threads_[5]), norm.data(), 5, stream)
+        return launch(kernels[5], {static_cast<unsigned>(T * H), 1, 1},
+                      static_cast<unsigned>(threads_[5]), norm.data(), 5, stream)
                    ? 0
                    : -1;
     }
@@ -336,8 +365,8 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
         fields_.push_back({"conv_rows", &conv_rows_, nvinfer1::PluginFieldType::kINT32, 1});
         fields_.push_back({"inter_cuda", &inter_cuda_, nvinfer1::PluginFieldType::kINT32, 1});
         fields_.push_back({"inter_smem", &inter_smem_, nvinfer1::PluginFieldType::kINT32, 1});
-        fields_.push_back({"threads", threads_.data(), nvinfer1::PluginFieldType::kINT32,
-                           kNumStages});
+        fields_.push_back(
+            {"threads", threads_.data(), nvinfer1::PluginFieldType::kINT32, kNumStages});
         for (int32_t s = 0; s < kNumStages; ++s)
             fields_.push_back({kStageField[s], cubins_[s].data(), nvinfer1::PluginFieldType::kINT8,
                                static_cast<int32_t>(cubins_[s].size())});
@@ -349,10 +378,11 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
   private:
     std::size_t workspace_bytes() const noexcept {
         std::size_t const T = seq_len_, H = num_heads_, D = head_dim_, CD = conv_dim_;
-        std::size_t const Tp = (T + chunk_ - 1) / chunk_ * chunk_;  // whole chunks, see enqueue
+        std::size_t const Tp = (T + chunk_ - 1) / chunk_ * chunk_; // whole chunks, see enqueue
         return align_up(T * CD * act_bytes_) + align_up(T * H * 4) + align_up(T * H * act_bytes_) +
-               align_up(T * H * D * act_bytes_) + 3 * align_up(H * Tp * D * (inter_cuda_ != 0 ? 2 : 4)) +
-               align_up(H * Tp * D * 4) + align_up(H * Tp * static_cast<std::size_t>(chunk_) * (inter_cuda_ != 0 ? 2 : 4)) +
+               align_up(T * H * D * act_bytes_) +
+               3 * align_up(H * Tp * D * (inter_cuda_ != 0 ? 2 : 4)) + align_up(H * Tp * D * 4) +
+               align_up(H * Tp * static_cast<std::size_t>(chunk_) * (inter_cuda_ != 0 ? 2 : 4)) +
                align_up(H * Tp * 4);
     }
 

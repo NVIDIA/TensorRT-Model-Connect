@@ -69,7 +69,7 @@ void Qwen38PrefillRunner::bind_module_state(ITrtModule& module) {
         const auto li = static_cast<std::size_t>(i);
         module.bind_external("cache_k" + suffix, kv.cache_k(i).data());
         module.bind_external("cache_v" + suffix, kv.cache_v(i).data());
-        if (native_)  // the updated-cache outputs alias the cache inputs, bound with them
+        if (native_) // the updated-cache outputs alias the cache inputs, bound with them
             continue;
         module.bind_external("present_k" + suffix, present_k_[li].data());
         module.bind_external("present_v" + suffix, present_v_[li].data());
@@ -122,16 +122,16 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
         mask_buf_.assign(static_cast<std::size_t>(rows) * static_cast<std::size_t>(kv_len),
                          kMaskedScore);
         for (int32_t i = 0; i < rows; ++i) {
-            float* row = mask_buf_.data() +
-                         static_cast<std::size_t>(i) * static_cast<std::size_t>(kv_len);
+            float* row =
+                mask_buf_.data() + static_cast<std::size_t>(i) * static_cast<std::size_t>(kv_len);
             std::fill(row, row + pos0, 0.0F);
             std::fill(row + cache_cols, row + cache_cols + i + 1, 0.0F);
         }
     }
 
     int32_t valid_len = n;
-    int32_t write_idx = pos0;   // native KV cache: where this call's rows go, and how many rows
-    int32_t kv_rows = pos0 + rows;  // attention reads (filled + new)
+    int32_t write_idx = pos0;      // native KV cache: where this call's rows go, and how many rows
+    int32_t kv_rows = pos0 + rows; // attention reads (filled + new)
     TensorMap inputs;
     {
         Tensor t;
@@ -198,7 +198,7 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
                    "failed to copy hidden states");
     }
 
-    if (native_) {  // the engine wrote the K/V rows; only the position moves
+    if (native_) { // the engine wrote the K/V rows; only the position moves
         kv.set_position(pos0 + n);
         ssm.advance(n);
         return;

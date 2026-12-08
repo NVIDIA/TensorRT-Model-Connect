@@ -222,7 +222,8 @@ void Qwen38KvCache::prepare_step(TensorMap& inputs, int32_t seq_len) {
     write_position_input(inputs, seq_len);
     if (native_) {
         if (seq_len != 1)
-            throw std::runtime_error("Qwen38KvCache: the native KV cache decodes one token per step");
+            throw std::runtime_error(
+                "Qwen38KvCache: the native KV cache decodes one token per step");
         write_native_decode_inputs(inputs);
         return;
     }
@@ -280,7 +281,8 @@ void Qwen38KvCache::bind_to(ITrtModule& module) {
 
 void Qwen38KvCache::bind_cache_inputs(ITrtModule& module) {
     if (native_)
-        throw std::runtime_error("Qwen38KvCache: a native KV cache has no separate cache-input binding");
+        throw std::runtime_error(
+            "Qwen38KvCache: a native KV cache has no separate cache-input binding");
     // A read-only consumer can use different position inputs (e.g. batched
     // position_ids). It must not change the owning decoder's step contract.
     for (int32_t i = 0; i < num_layers_; ++i) {
@@ -295,7 +297,8 @@ void Qwen38KvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
     if (seq_len <= 0)
         return;
     if (native_)
-        throw std::runtime_error("Qwen38KvCache::write_prefill_kv: the native KV cache is written by the engine");
+        throw std::runtime_error(
+            "Qwen38KvCache::write_prefill_kv: the native KV cache is written by the engine");
     if (seq_len > max_length_)
         throw std::runtime_error("Qwen38KvCache::write_prefill_kv: seq_len exceeds max_length");
     if (static_cast<int32_t>(prefill_k.size()) != num_layers_ ||
@@ -320,7 +323,8 @@ void Qwen38KvCache::append_prefill_kv(const std::vector<const void*>& prefill_k,
     if (seq_len <= 0)
         return;
     if (native_)
-        throw std::runtime_error("Qwen38KvCache::append_prefill_kv: the native KV cache is written by the engine");
+        throw std::runtime_error(
+            "Qwen38KvCache::append_prefill_kv: the native KV cache is written by the engine");
     if (position_ + seq_len > max_length_)
         throw std::runtime_error("Qwen38KvCache::append_prefill_kv: append exceeds max_length");
     if (static_cast<int32_t>(prefill_k.size()) != num_layers_ ||
@@ -350,7 +354,7 @@ void Qwen38KvCache::advance(int32_t n_tokens) {
     // n_tokens > 1 reserved for future batched prefill (TASK-10).
     assert(n_tokens == 1 && "Qwen38KvCache::advance: only n_tokens==1 supported");
     (void)n_tokens;
-    if (native_) {  // the engine already wrote the row
+    if (native_) { // the engine already wrote the row
         position_ = std::min(position_ + 1, max_length_);
         return;
     }

@@ -31,7 +31,8 @@ void* open_native_plugin_library() {
 } // namespace
 
 bool load_native_plugin_library() {
-    static void* const handle = open_native_plugin_library(); // never closed: keeps the plugins registered
+    static void* const handle =
+        open_native_plugin_library(); // never closed: keeps the plugins registered
     return handle != nullptr;
 }
 

@@ -51,8 +51,8 @@
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -1205,18 +1205,30 @@ int main(int argc, char** argv) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
         return 77;
-    std::cerr << "RUN test_native_media_positions()\n"; test_native_media_positions();
-    std::cerr << "RUN test_native_media_bindings()\n"; test_native_media_bindings();
-    std::cerr << "RUN test_dflash2_selector_distribution()\n"; test_dflash2_selector_distribution();
-    std::cerr << "RUN test_dspark_rejection_sampling()\n"; test_dspark_rejection_sampling();
-    std::cerr << "RUN test_mtp_draft_cache_isolation()\n"; test_mtp_draft_cache_isolation();
-    std::cerr << "RUN test_mtp_sampling_lifecycle()\n"; test_mtp_sampling_lifecycle();
-    std::cerr << "RUN test_argmax_recurrent()\n"; test_argmax_recurrent();
-    std::cerr << "RUN test_mamba_pipeline()\n"; test_mamba_pipeline();
-    std::cerr << "RUN test_rwkv_pipeline()\n"; test_rwkv_pipeline();
-    std::cerr << "RUN test_hybrid_pipeline()\n"; test_hybrid_pipeline();
-    std::cerr << "RUN test_native_kv_cache()\n"; test_native_kv_cache();
-    std::cerr << "RUN test_generate_applies_chat_template()\n"; test_generate_applies_chat_template();
+    std::cerr << "RUN test_native_media_positions()\n";
+    test_native_media_positions();
+    std::cerr << "RUN test_native_media_bindings()\n";
+    test_native_media_bindings();
+    std::cerr << "RUN test_dflash2_selector_distribution()\n";
+    test_dflash2_selector_distribution();
+    std::cerr << "RUN test_dspark_rejection_sampling()\n";
+    test_dspark_rejection_sampling();
+    std::cerr << "RUN test_mtp_draft_cache_isolation()\n";
+    test_mtp_draft_cache_isolation();
+    std::cerr << "RUN test_mtp_sampling_lifecycle()\n";
+    test_mtp_sampling_lifecycle();
+    std::cerr << "RUN test_argmax_recurrent()\n";
+    test_argmax_recurrent();
+    std::cerr << "RUN test_mamba_pipeline()\n";
+    test_mamba_pipeline();
+    std::cerr << "RUN test_rwkv_pipeline()\n";
+    test_rwkv_pipeline();
+    std::cerr << "RUN test_hybrid_pipeline()\n";
+    test_hybrid_pipeline();
+    std::cerr << "RUN test_native_kv_cache()\n";
+    test_native_kv_cache();
+    std::cerr << "RUN test_generate_applies_chat_template()\n";
+    test_generate_applies_chat_template();
     if (failures > 0) {
         std::cerr << failures << " FAILED\n";
         return failures;

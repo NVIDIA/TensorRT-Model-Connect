@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <NvInferRuntime.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,8 +20,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#include <NvInferRuntime.h>
 
 namespace trtmc {
 
@@ -114,6 +113,8 @@ inline bool is_half_type(nvinfer1::DataType t) noexcept {
     return t == nvinfer1::DataType::kHALF || t == nvinfer1::DataType::kBF16;
 }
 
-inline std::size_t align_up(std::size_t v) noexcept { return (v + kAlign - 1) / kAlign * kAlign; }
+inline std::size_t align_up(std::size_t v) noexcept {
+    return (v + kAlign - 1) / kAlign * kAlign;
+}
 
 } // namespace trtmc
