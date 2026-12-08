@@ -53,14 +53,20 @@ def _select(config, case_name):
 def _fixtures(tmp_path):
     from PIL import Image
 
+    image_path = TESTS / "data" / "astronaut.png"
+    record_evidence("source_photo", image_path)
+    with Image.open(image_path) as source:
+        gray = source.convert("L")
+
     files = []
-    for name in ("office.png", "office-nearby.png"):
-        image_path = TESTS / "data" / name
-        record_evidence("input_image", image_path)
-        with Image.open(image_path) as source:
-            gray = source.convert("L").resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
+    for name, crop in (
+        ("first.png", (16, 48, 464, 384)),
+        ("second.png", (32, 56, 480, 392)),
+    ):
         target = tmp_path / name
-        gray.convert("RGB").save(target)
+        image = gray.crop(crop).resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
+        image.convert("RGB").save(target)
+        record_evidence("input_image", target)
         files.append(target)
     return files
 
