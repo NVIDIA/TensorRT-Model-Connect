@@ -5,7 +5,11 @@
 
 #include "cli/io.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
+#include <list>
+#include <new>
 #include <utility>
 
 namespace {
@@ -17,8 +21,48 @@ class ImageDecodeBudget {
     explicit ImageDecodeBudget(std::size_t bytes)
         : previous_(std::exchange(active_decode_budget, bytes == 0 ? nullptr : this)),
           remaining_(bytes) {}
-    ~ImageDecodeBudget() { active_decode_budget = previous_; }
+    ~ImageDecodeBudget() {
+        active_decode_budget = previous_;
+        for (void* memory : allocations_)
+            std::free(memory);
+    }
 
+    void* allocate(std::size_t bytes) {
+        if (!charge(bytes))
+            return nullptr;
+        void* memory = std::malloc(bytes);
+        if (memory) {
+            try {
+                allocations_.push_back(memory);
+            } catch (const std::bad_alloc&) {
+                std::free(memory);
+                return nullptr;
+            }
+        }
+        return memory;
+    }
+
+    void* reallocate(void* memory, std::size_t bytes) {
+        if (!memory)
+            return allocate(bytes);
+        if (bytes == 0) {
+            forget(memory);
+            std::free(memory);
+            return nullptr;
+        }
+        if (!charge(bytes))
+            return nullptr;
+        const auto entry = std::find(allocations_.begin(), allocations_.end(), memory);
+        void* resized = std::realloc(memory, bytes);
+        if (resized && entry != allocations_.end())
+            *entry = resized;
+        return resized;
+    }
+
+    void forget(void* memory) { allocations_.remove(memory); }
+    bool exhausted() const { return exhausted_; }
+
+  private:
     bool charge(std::size_t bytes) {
         if (bytes > remaining_) {
             exhausted_ = true;
@@ -28,40 +72,39 @@ class ImageDecodeBudget {
         return true;
     }
 
-    bool exhausted() const { return exhausted_; }
-
-  private:
     ImageDecodeBudget* previous_;
     std::size_t remaining_;
     bool exhausted_ = false;
+    std::list<void*> allocations_;
 };
 
-bool can_allocate_image_bytes(std::size_t bytes) {
-    return active_decode_budget == nullptr || active_decode_budget->charge(bytes);
-}
-
 void* allocate_image_bytes(std::size_t bytes) {
-    return can_allocate_image_bytes(bytes) ? std::malloc(bytes) : nullptr;
+    return active_decode_budget ? active_decode_budget->allocate(bytes) : std::malloc(bytes);
 }
 
 void* reallocate_image_bytes(void* memory, std::size_t bytes) {
     // Charge the complete request because realloc may allocate a new buffer.
-    return can_allocate_image_bytes(bytes) ? std::realloc(memory, bytes) : nullptr;
+    return active_decode_budget ? active_decode_budget->reallocate(memory, bytes)
+                                : std::realloc(memory, bytes);
+}
+
+void free_image_bytes(void* memory) {
+    if (active_decode_budget)
+        active_decode_budget->forget(memory);
+    std::free(memory);
 }
 } // namespace
 
 #define STBI_MALLOC(size) allocate_image_bytes(size)
 #define STBI_REALLOC(memory, size) reallocate_image_bytes(memory, size)
-#define STBI_FREE(memory) std::free(memory)
+#define STBI_FREE(memory) free_image_bytes(memory)
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-#include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -307,6 +350,8 @@ LoadedImage read_image(const std::string& path, int expected_height, int expecte
     {
         ImageDecodeBudget budget(max_decode_bytes);
         raw.reset(stbi_load_from_file(file.get(), &width, &height, &channels, 3));
+        // Transfer the successful output out of the decoder's allocation scope.
+        budget.forget(raw.get());
         if (budget.exhausted())
             throw std::invalid_argument("image exceeds the decoder allocation budget: " + path);
     }
