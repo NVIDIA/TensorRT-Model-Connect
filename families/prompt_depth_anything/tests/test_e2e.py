@@ -20,8 +20,9 @@ MANIFEST = json.loads(
 )
 
 
-def test_official_checkpoint_e2e(pytestconfig, tmp_path):
-    if not _selected(pytestconfig):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
         pytest.skip("select prompt_depth_anything with an explicit E2E selector")
     import torch
     from PIL import Image
@@ -94,7 +95,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path):
         np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
 
 
-def _selected(config):
+def _selected(config, case_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(value.split(","))
@@ -110,6 +111,6 @@ def _selected(config):
         cases.update(value.split(","))
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"]}))
-        and (not cases or MANIFEST["name"] in cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
     )

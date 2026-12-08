@@ -1,5 +1,8 @@
 # Prompt Depth Anything no-prompt depth
 
+Install this family's build dependencies with
+`python -m pip install -r families/prompt_depth_anything/requirements.txt`.
+
 This family builds `depth-anything/prompt-depth-anything-vits-hf` at revision
 `6f3768a5383d95a904ec00d2a7ca3bd186f8797e` for `monocular_depth`, FP32,
 batch one, and one GPU. It implements the complete 12-layer DINOv2 backbone,
