@@ -1,0 +1,20 @@
+{
+  "name": "t5gemma-2-1b-1b",
+  "family": "t5gemma2",
+  "task": "text_continuation",
+  "hf_id": "google/t5gemma-2-1b-1b",
+  "hf_revision": "dd0a2683227859151b1730ca3a63087df5b5f39b",
+  "bundle": "t5gemma-2-1b-1b.trtmc",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "decoder_start_token_id": 2,
+  "testcases": [
+    {
+      "name": "t5gemma-2-1b-1b-text",
+      "premerge": true,
+      "prompts": ["The capital of France is", "Translate English to German: The house is small."],
+      "max_new_tokens": 8
+    }
+  ]
+}

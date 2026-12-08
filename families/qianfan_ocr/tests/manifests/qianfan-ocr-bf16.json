@@ -1,0 +1,29 @@
+{
+  "name": "qianfan-ocr-bf16",
+  "hf_id": "baidu/Qianfan-OCR",
+  "hf_revision": "623bf5d20d446abdb36606aa4547cd0c18886fe5",
+  "family": "qianfan_ocr",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "bundle": "qianfan-ocr-bf16.bundle",
+  "testcases": [
+    {
+      "name": "qianfan-ocr-bf16-invoice",
+      "premerge": true,
+      "image": "data/invoice.png",
+      "prompt": "Read the text in the image. Return only the text.",
+      "visible_text": "INVOICE 1024",
+      "max_new_tokens": 32
+    },
+    {
+      "name": "qianfan-ocr-bf16-total",
+      "premerge": true,
+      "image": "data/total.png",
+      "prompt": "Read the text in the image. Return only the text.",
+      "visible_text": "TOTAL 42.00",
+      "max_new_tokens": 32
+    }
+  ]
+}

@@ -6,6 +6,7 @@
 #include "cli/cli.h"
 
 #include "bundle_provenance.h"
+#include "cli/codec_output.h"
 #include "cli/family_cli.h"
 #include "cli/io.h"
 #include "cli/sdk_dispatch.h"
@@ -33,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -93,13 +95,18 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kEncode,
           {"--text", "--text-pair", "--token-ids", "--segment-ids", "--attention-mask",
            "--blocked-attention", "--prediction-positions"}}},
+        {"encode-document", {CommandKind::kEncodeDocument, {"--input"}}},
         {"embed",
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
+        {"retrieve-embeddings", {CommandKind::kRetrieveEmbeddings, {"--query", "--image"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
+        {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
+        {"detect-keypoints", {CommandKind::kDetectKeypoints, {"--image", "--regions"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"layout", {CommandKind::kLayout, {"--image"}}},
+        {"extract-audio-features", {CommandKind::kExtractAudioFeatures, {"--input"}}},
         {"extract-features", {CommandKind::kExtractFeatures, {"--image"}}},
         {"predict-structure",
          {CommandKind::kPredictStructure,
@@ -111,7 +118,14 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"segment-prompted",
          {CommandKind::kSegmentPrompted,
           {"--image", "--prompt", "--point-x", "--point-y", "--foreground"}}},
+        {"describe-video",
+         {CommandKind::kDescribeVideo,
+          {"--frame", "--prompt", "--max-new-tokens", "--temperature", "--top-k", "--top-p",
+           "--min-p", "--seed", "--repetition-penalty", "--use-chat-template", "--generation-mode",
+           "--system-prompt"}}},
         {"video-segment", {CommandKind::kVideoSegment, {"--frame", "--prompt"}}},
+        {"encode-audio", {CommandKind::kEncodeAudio, {"--input", "--output", "--num-codebooks"}}},
+        {"decode-audio", {CommandKind::kDecodeAudio, {"--input", "--output"}}},
         {"generate-audio",
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
@@ -152,6 +166,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
            "--num-steps", "--seed", "--guidance-scale", "--cfg-scale", "--initial-latents-raw"}}},
         {"solve", {CommandKind::kSolve, {"--branch", "--trunk"}}},
         {"forecast", {CommandKind::kForecast, {"--input", "--mask", "--frequency"}}},
+        {"forecast-conditioned", {CommandKind::kForecastConditioned, {"--input"}}},
         {"control", {CommandKind::kControl, {"--image", "--state", "--output"}}},
         {"generate-world",
          {CommandKind::kGenerateWorld,
@@ -366,12 +381,21 @@ std::vector<std::uint32_t> parse_seeds(const std::string& text) {
     return seeds;
 }
 
-io::LoadedImage read_image(const std::string& path) {
-    io::LoadedImage image = io::read_image(path);
+io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width,
+                           std::size_t max_pixels = 0, std::size_t max_decode_bytes = 0) {
+    io::LoadedImage image =
+        io::read_image(path, expected_height, expected_width, max_pixels, max_decode_bytes);
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
 }
+
+io::LoadedImage read_image(const std::string& path, std::size_t max_pixels,
+                           std::size_t max_decode_bytes) {
+    return read_image(path, 0, 0, max_pixels, max_decode_bytes);
+}
+
+constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
 
 AudioResult read_audio(const std::string& path) {
     AudioResult audio = io::read_wav(path);
@@ -724,8 +748,9 @@ int dispatch_run(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     const io::LoadedImage image = read_image(require_option(command, "--image"));
-    config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
     auto& interface = require_interface<IVisionLanguageGeneration>(task);
+    config.max_new_tokens =
+        int_option(command, "--max-new-tokens", interface.default_vision_max_new_tokens(), 1);
     write_json(output, text_json(interface.generate(prompt, image.pixels.data(), image.height,
                                                     image.width, config)));
     return EXIT_SUCCESS;
@@ -873,12 +898,89 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, embedding_json(result));
         return EXIT_SUCCESS;
     }
+    case CommandKind::kRetrieveEmbeddings: {
+        if (has_option(command, "--query") == has_option(command, "--image"))
+            throw std::invalid_argument(
+                "retrieve-embeddings requires exactly one of --query or --image");
+        auto& retrieval = require_interface<IMultiVectorRetrieval>(task);
+        MultiVectorEmbeddingResult result;
+        if (has_option(command, "--query")) {
+            result = retrieval.embed_query(require_option(command, "--query"));
+        } else {
+            const auto [height, width] = retrieval.document_image_shape();
+            const auto image = read_image(require_option(command, "--image"), height, width);
+            result = retrieval.embed_document({image.pixels.data(), image.pixels.size()},
+                                              image.height, image.width);
+        }
+        require_finite(result.data, "retrieval embeddings");
+        if (result.num_vectors <= 0 || result.dim <= 0 ||
+            static_cast<std::uint64_t>(result.num_vectors) * result.dim != result.data.size())
+            throw std::runtime_error("retrieval returned invalid embedding geometry");
+        write_json(
+            output,
+            {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kRerank: {
         const float score = require_interface<IReranking>(task).rerank(
             require_option(command, "--query"), require_option(command, "--document"));
         if (!std::isfinite(score))
             throw std::runtime_error("reranking returned a non-finite score");
         write_json(output, {{"score", score}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kEncodeDocument: {
+        auto& encoder = require_interface<IDocumentEncoding>(task);
+        constexpr std::streamoff kMaxDocumentBytes = 1024 * 1024;
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxDocumentBytes)
+            throw std::invalid_argument("document JSON must be nonempty and at most 1 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::invalid_argument("cannot read document JSON");
+        const auto input = nlohmann::json::parse(bytes);
+        auto integers = [&](const char* name, bool required) {
+            std::vector<std::int32_t> values;
+            if (!input.contains(name) && !required)
+                return values;
+            const auto& array = input.at(name);
+            if (!array.is_array())
+                throw std::invalid_argument(std::string(name) + " must be an integer array");
+            for (const auto& value : array) {
+                if (!value.is_number_integer() ||
+                    (value.is_number_unsigned() && value.get<std::uint64_t>() > 2147483647ULL) ||
+                    (!value.is_number_unsigned() && (value.get<std::int64_t>() < -2147483648LL ||
+                                                     value.get<std::int64_t>() > 2147483647LL)))
+                    throw std::invalid_argument(std::string(name) +
+                                                " requires signed 32-bit integers");
+                values.push_back(value.get<std::int32_t>());
+            }
+            return values;
+        };
+        DocumentEncodingRequest request;
+        request.token_ids = integers("token_ids", true);
+        request.attention_mask = integers("attention_mask", false);
+        request.token_type_ids = integers("token_type_ids", false);
+        const auto& boxes = input.at("boxes");
+        if (!boxes.is_array())
+            throw std::invalid_argument("boxes must be an array of rectangles");
+        for (const auto& box : boxes) {
+            if (!box.is_array() || box.size() != 4)
+                throw std::invalid_argument(
+                    "boxes must contain exactly four coordinates per rectangle");
+            if (!std::all_of(box.begin(), box.end(),
+                             [](const auto& value) { return value.is_number(); }))
+                throw std::invalid_argument("box coordinates must be numbers");
+            request.boxes.push_back(box.get<std::array<float, 4>>());
+        }
+        const auto result = encoder.encode(request);
+        require_finite(result.token_features, "document token features");
+        require_finite(result.pooled_features, "document pooled features");
+        write_json(output, {{"token_features", result.token_features},
+                            {"pooled_features", result.pooled_features},
+                            {"tokens", result.tokens},
+                            {"dim", result.dim}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kClassify: {
@@ -891,6 +993,94 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"logits", result.logits},
                             {"top_class", result.top_class},
                             {"top_score", result.top_score}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kClassifyVideo: {
+        auto& classifier = require_interface<IVideoClassification>(task);
+        if (command.frames.empty())
+            throw std::invalid_argument("classify-video requires at least one --frame");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        VideoClassificationRequest request;
+        for (const auto& image : images)
+            request.frames.push_back({image.pixels.data(), image.pixels.size(), image.height,
+                                      image.width, VideoFrameFormat::kRgbFloat32});
+        const auto result = classifier.classify(request);
+        require_finite(result.logits, "video classification logits");
+        if (!std::isfinite(result.top_score))
+            throw std::runtime_error("video classification returned a non-finite top score");
+        write_json(output, {{"logits", result.logits},
+                            {"top_class", result.top_class},
+                            {"top_score", result.top_score}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kExtractAudioFeatures: {
+        auto& extractor = require_interface<IAudioFeatureExtractor>(task);
+        const auto audio = io::read_wav_interleaved(require_option(command, "--input"),
+                                                    std::numeric_limits<std::uint64_t>::max(),
+                                                    extractor.max_input_samples());
+        const auto result = extractor.extract(
+            {{audio.samples.data(), audio.samples.size()}, audio.sample_rate, audio.channels});
+        require_finite(result.features, "audio features");
+        write_json(output, {{"features", result.features},
+                            {"frames", result.frames},
+                            {"dim", result.dim},
+                            {"sample_rate", result.sample_rate},
+                            {"hop_length", result.hop_length}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kDetectKeypoints: {
+        const auto image = read_image(require_option(command, "--image"));
+        KeypointDetectionRequest request;
+        request.pixels = {image.pixels.data(), image.pixels.size()};
+        request.height = image.height;
+        request.width = image.width;
+        if (has_option(command, "--regions")) {
+            std::ifstream file(command.options.at("--regions"), std::ios::binary | std::ios::ate);
+            const auto size = file.tellg();
+            if (!file || size < 0 || size > 16 * 1024)
+                throw std::invalid_argument(
+                    "keypoint regions JSON must be readable and at most 16 KiB");
+            std::string contents(static_cast<std::size_t>(size), '\0');
+            file.seekg(0);
+            if (!file.read(contents.data(), size))
+                throw std::invalid_argument("cannot read keypoint regions JSON");
+            const auto regions = nlohmann::json::parse(contents);
+            if (!regions.is_array())
+                throw std::invalid_argument("keypoint regions must be an array");
+            for (const auto& region : regions) {
+                if (!region.is_array() || region.size() != 4 ||
+                    !std::all_of(region.begin(), region.end(),
+                                 [](const auto& value) { return value.is_number(); }))
+                    throw std::invalid_argument(
+                        "each keypoint region requires four numeric coordinates");
+            }
+            request.regions = regions.get<std::vector<std::array<float, 4>>>();
+        }
+        const auto result = require_interface<IKeypointDetection>(task).detect_keypoints(request);
+        auto instances = nlohmann::json::array();
+        for (const auto& instance : result.instances) {
+            auto points = nlohmann::json::array();
+            for (const auto& point : instance.keypoints) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+                    !std::isfinite(point.score))
+                    throw std::runtime_error(
+                        "keypoint detection returned nonfinite coordinates or scores");
+                points.push_back({{"x", point.x},
+                                  {"y", point.y},
+                                  {"score", point.score},
+                                  {"label", point.label}});
+            }
+            for (float coordinate : instance.box)
+                if (!std::isfinite(coordinate))
+                    throw std::runtime_error("keypoint detection returned a nonfinite region");
+            instances.push_back({{"keypoints", std::move(points)}, {"box", instance.box}});
+        }
+        write_json(output, {{"instances", std::move(instances)},
+                            {"height", result.height},
+                            {"width", result.width}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kDetect: {
@@ -1122,6 +1312,42 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"width", result.width}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kDescribeVideo: {
+        if (command.frames.empty())
+            throw std::invalid_argument("describe-video requires at least one --frame");
+        const auto prompt = require_option(command, "--prompt");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        std::vector<VideoFrameView> frames;
+        frames.reserve(images.size());
+        for (const auto& image : images)
+            frames.push_back({image.pixels.data(), image.pixels.size(), image.height, image.width,
+                              VideoFrameFormat::kRgbFloat32});
+        TextGenerationConfig config;
+        config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
+        config.temperature = float_option(command, "--temperature", 1);
+        config.top_k = int_option(command, "--top-k", 1, 0);
+        config.top_p = float_option(command, "--top-p", 1);
+        config.min_p = float_option(command, "--min-p", 0);
+        config.seed = int_option(command, "--seed", -1);
+        config.repetition_penalty = float_option(command, "--repetition-penalty", 1);
+        if (config.temperature < 0 || config.top_p < 0 || config.top_p > 1 || config.min_p < 0 ||
+            config.min_p > 1 || config.repetition_penalty <= 0)
+            throw std::invalid_argument("describe-video invalid sampling configuration");
+        if (has_option(command, "--use-chat-template"))
+            config.use_chat_template =
+                parse_bool(command.options.at("--use-chat-template"), "--use-chat-template");
+        if (has_option(command, "--generation-mode"))
+            config.text_generation_mode = command.options.at("--generation-mode");
+        if (has_option(command, "--system-prompt"))
+            config.system_prompt = command.options.at("--system-prompt");
+        write_json(output,
+                   text_json(require_interface<IVideoLanguageGeneration>(task).generate_video(
+                       prompt, {frames.data(), frames.size()}, config)));
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kVideoSegment: {
         if (command.frames.empty())
             throw std::invalid_argument("video-segment requires at least one --frame");
@@ -1157,6 +1383,72 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                                      {"width", frame.width}});
         }
         write_json(output, {{"frames", std::move(output_frames)}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kEncodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        const auto audio =
+            io::read_wav_interleaved(require_option(command, "--input"), kMaxCodecInputBytes);
+        const auto tokens = codec.encode({{audio.samples.data(), audio.samples.size()},
+                                          audio.sample_rate,
+                                          audio.channels,
+                                          int_option(command, "--num-codebooks", 0, 0)});
+        nlohmann::json encoded{{"codes", tokens.codes},
+                               {"codebooks", tokens.codebooks},
+                               {"frames", tokens.frames},
+                               {"audio_frames", tokens.audio_frames},
+                               {"sample_rate", tokens.sample_rate},
+                               {"channels", tokens.channels},
+                               {"codec_id", tokens.codec_id}};
+        const auto path = require_option(command, "--output");
+        write_codec_output(path, [&](std::ostream& file) { file << encoded.dump() << '\n'; });
+        write_json(output,
+                   {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kDecodeAudio: {
+        auto& codec = require_interface<IAudioCodec>(task);
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > kMaxCodecInputBytes)
+            throw std::invalid_argument("codec token JSON must be nonempty and at most 8 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::runtime_error("unable to read codec input");
+        const auto json = nlohmann::json::parse(bytes);
+        auto integer = [](const nlohmann::json& value) -> std::int64_t {
+            if (!value.is_number_integer() ||
+                (value.is_number_unsigned() &&
+                 value.get<std::uint64_t>() >
+                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+                throw std::invalid_argument("codec metadata requires signed-range integers");
+            return value.get<std::int64_t>();
+        };
+        auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
+            const auto number = integer(value);
+            if (number < std::numeric_limits<std::int32_t>::min() ||
+                number > std::numeric_limits<std::int32_t>::max())
+                throw std::invalid_argument("codec integer exceeds int32 range");
+            return static_cast<std::int32_t>(number);
+        };
+        AudioCodecTokens tokens;
+        tokens.codebooks = integer32(json.at("codebooks"));
+        tokens.frames = integer(json.at("frames"));
+        tokens.audio_frames = integer(json.at("audio_frames"));
+        tokens.sample_rate = integer32(json.at("sample_rate"));
+        tokens.channels = integer32(json.at("channels"));
+        tokens.codec_id = json.at("codec_id").get<std::string>();
+        if (!json.at("codes").is_array())
+            throw std::invalid_argument("codec codes must be an integer array");
+        for (const auto& code : json.at("codes"))
+            tokens.codes.push_back(integer32(code));
+        const auto audio = codec.decode(tokens);
+        const auto path = require_option(command, "--output");
+        write_codec_output(path, [&](std::ostream& file) { io::write_wav(audio, file); });
+        write_json(output, {{"output", path},
+                            {"sample_rate", audio.sample_rate},
+                            {"channels", audio.num_channels},
+                            {"num_samples", audio.num_samples}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kGenerateAudio: {
@@ -1239,8 +1531,11 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
-        const TranscriptionConfig config = transcription_config(command, audio.sample_rate);
-        const auto result = require_interface<ITranscription>(task).transcribe(
+        auto& transcription = require_interface<ITranscription>(task);
+        TranscriptionConfig config = transcription_config(command, audio.sample_rate);
+        if (!has_option(command, "--max-output-tokens"))
+            config.max_output_tokens = transcription.default_max_output_tokens();
+        const auto result = transcription.transcribe(
             audio.samples.data(), checked_count(audio.samples.size(), "audio"), config);
         write_json(output, text_json(result));
         return EXIT_SUCCESS;
@@ -1430,6 +1725,88 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         const auto frequency = int_option(command, "--frequency", 0, 0);
         const auto result = require_interface<ITimeSeriesForecast>(task).forecast(
             {{values.data(), values.size()}, {mask.data(), mask.size()}, frequency});
+        require_finite(result.values, "forecast values");
+        write_json(output, {{"values", result.values}, {"shape", result.shape}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kForecastConditioned: {
+        std::ifstream input(require_option(command, "--input"));
+        if (!input)
+            throw std::invalid_argument("cannot open conditioned forecast JSON");
+        const auto json = nlohmann::json::parse(input);
+        if (!json.is_object())
+            throw std::invalid_argument("conditioned forecast input must be an object");
+        const std::vector<std::string> fields{"past_values",
+                                              "observed_mask",
+                                              "past_time_features",
+                                              "future_time_features",
+                                              "static_categorical_features",
+                                              "static_real_features"};
+        for (const auto& item : json.items())
+            if (std::find(fields.begin(), fields.end(), item.key()) == fields.end())
+                throw std::invalid_argument("unknown conditioned forecast input: " + item.key());
+        const auto numeric_array = [](const nlohmann::json& array, const char* name) {
+            if (!array.is_array() || !std::all_of(array.begin(), array.end(), [](const auto& item) {
+                    return item.is_number();
+                }))
+                throw std::invalid_argument(std::string(name) + " must contain only numbers");
+            auto values = array.get<std::vector<float>>();
+            require_finite(values, name);
+            return values;
+        };
+        const auto values = numeric_array(json.at("past_values"), "past_values");
+        const auto mask =
+            numeric_array(json.value("observed_mask", nlohmann::json::array()), "observed_mask");
+        const auto real = numeric_array(json.value("static_real_features", nlohmann::json::array()),
+                                        "static_real_features");
+        if (values.empty() || (!mask.empty() && mask.size() != values.size()))
+            throw std::invalid_argument(
+                "conditioned forecast past values and mask have incompatible sizes");
+        std::vector<std::int32_t> categorical;
+        const auto categories = json.value("static_categorical_features", nlohmann::json::array());
+        if (!categories.is_array())
+            throw std::invalid_argument("static categorical features must be an array");
+        for (const auto& value : categories) {
+            constexpr auto low = std::numeric_limits<std::int32_t>::min();
+            constexpr auto high = std::numeric_limits<std::int32_t>::max();
+            if (value.is_number_unsigned()) {
+                if (value.get<std::uint64_t>() > static_cast<std::uint64_t>(high))
+                    throw std::invalid_argument("static categorical features must be int32 values");
+            } else if (!value.is_number_integer() || value.get<std::int64_t>() < low ||
+                       value.get<std::int64_t>() > high) {
+                throw std::invalid_argument("static categorical features must be int32 values");
+            }
+            categorical.push_back(value.get<std::int32_t>());
+        }
+        std::vector<float> past, future;
+        auto matrix = [&](const char* name, std::vector<float>& data) {
+            const auto& rows = json.at(name);
+            if (!rows.is_array() || rows.empty() || !rows.at(0).is_array() || rows.at(0).empty())
+                throw std::invalid_argument(std::string(name) + " must be a nonempty matrix");
+            const auto columns = rows.at(0).size();
+            for (const auto& row : rows) {
+                if (!row.is_array() || row.size() != columns)
+                    throw std::invalid_argument(std::string(name) + " must be rectangular");
+                const auto values = numeric_array(row, name);
+                data.insert(data.end(), values.begin(), values.end());
+            }
+            return ForecastFeatureMatrix{{data.data(), data.size()},
+                                         checked_count(rows.size(), name),
+                                         checked_count(columns, name)};
+        };
+        const auto past_matrix = matrix("past_time_features", past);
+        const auto future_matrix = matrix("future_time_features", future);
+        if (past_matrix.rows != checked_count(values.size(), "past values") ||
+            past_matrix.columns != future_matrix.columns)
+            throw std::invalid_argument("conditioned forecast time feature dimensions differ");
+        const ConditionalForecastRequest request{{values.data(), values.size()},
+                                                 {mask.data(), mask.size()},
+                                                 past_matrix,
+                                                 future_matrix,
+                                                 {categorical.data(), categorical.size()},
+                                                 {real.data(), real.size()}};
+        const auto result =
+            require_interface<IConditionalTimeSeriesForecast>(task).forecast(request);
         require_finite(result.values, "forecast values");
         write_json(output, {{"values", result.values}, {"shape", result.shape}});
         return EXIT_SUCCESS;
@@ -1636,13 +2013,16 @@ void print_usage(std::ostream& output) {
               "  trtmc inspect BUNDLE\n"
               "  trtmc COMMAND BUNDLE [--runtime-root DIR] [OPTIONS]\n\n"
               "Execution commands:\n"
-              "  run, encode, embed, rerank, classify, detect, layout, extract-features,\n"
+              "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
+              "extract-features,\n"
+              "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
-              "  segment-prompted, video-segment, generate-audio, transcribe,\n"
+              "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
+              "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"
-              "  solve, forecast, control, generate-world\n\n"
+              "  solve, forecast, forecast-conditioned, control, generate-world\n\n"
               "Text diffusion replay options:\n"
               "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
               "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
@@ -1651,6 +2031,9 @@ void print_usage(std::ostream& output) {
               "  [--cfg-scale S] [--sde-gamma S]\n\n"
               "Text generation options:\n"
               "  [--source-language-token-id N] [--forced-bos-token-id N]\n\n"
+              "Audio codec input and output:\n"
+              "  encode-audio --input WAV --output CODES.json [--num-codebooks N]\n"
+              "  decode-audio --input CODES.json --output WAV\n\n"
               "Offline transcription options:\n"
               "  [--beam-size N] [--length-penalty F] [--punctuation true|false]\n"
               "  [--max-input-seconds F] [--segment-length-seconds F]\n"
@@ -1661,8 +2044,16 @@ void print_usage(std::ostream& output) {
               "  .yaml/.yml, .json and .b2rq select their declared encodings.\n"
               "  SDK output defaults to prediction.cif or prediction.pdb.\n\n"
               "Audio classification input:\n"
+              "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
+              "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
+              "stride.\n"
+              "  detect-keypoints BUNDLE --image FILE [--regions JSON] returns source-image points "
+              "and scores.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
+              "Video classification input:\n"
+              "  classify-video BUNDLE --frame FILE [--frame FILE ...]\n"
+              "  Scores ordered RGB frames.\n\n"
               "BYOK options:\n"
               "  --byok-library DSO --byok-function FUNCTION --byok-name KERNEL\n\n"
               "Runtime-sized KV cache:\n"

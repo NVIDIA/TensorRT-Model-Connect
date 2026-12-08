@@ -66,6 +66,11 @@ class IImageTrimapToAlpha {
 struct ImageToSemanticSegmentationRequest {
     ImageView image;
 };
+struct ImageMaskExemplarToSemanticSegmentationRequest {
+    ImageView image, exemplar_image;
+    // Row-major nonnegative IDs aligned to exemplar_image; zero is background.
+    Span<const std::int32_t> exemplar_labels;
+};
 struct ImagePointsToMasksRequest {
     ImageView image;
     Span<const PointPrompt> points;
@@ -95,6 +100,22 @@ struct ImageBoxExemplarsToInstanceMasksRequest {
 struct StereoImagesToDisparityRequest {
     ImageView left;
     ImageView right;
+};
+struct ImagesToKeypointMatchesRequest {
+    ImageView first;
+    ImageView second;
+};
+struct KeypointMatch {
+    PixelPoint first;
+    PixelPoint second;
+    std::uint64_t first_index{0};
+    std::uint64_t second_index{0};
+    float score{0};
+};
+struct KeypointMatchesResult {
+    std::vector<KeypointMatch> matches;
+    std::uint64_t first_keypoint_count{0};
+    std::uint64_t second_keypoint_count{0};
 };
 struct ImageToMetricGeometryRequest {
     ImageView image;
@@ -246,6 +267,18 @@ struct ObjectPoseResult {
     bool rigid{false};
 };
 
+class IImageMaskExemplarToSemanticSegmentation {
+  public:
+    using TaskInterface = IImageMaskExemplarToSemanticSegmentation;
+    static constexpr std::string_view kTask = "image_mask_exemplar_to_semantic_segmentation";
+    virtual ~IImageMaskExemplarToSemanticSegmentation() = default;
+    // Validate profile metadata before the SDK traverses the exemplar labels.
+    virtual void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                  ConfigView) const = 0;
+    virtual SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                           ConfigView) = 0;
+};
+
 #define TRTMC_PERCEPTION_INTERFACE(Name, Id, Result)                                               \
     class I##Name {                                                                                \
       public:                                                                                      \
@@ -264,6 +297,8 @@ TRTMC_PERCEPTION_INTERFACE(ImageTextToInstanceMasks, "image_text_to_instance_mas
 TRTMC_PERCEPTION_INTERFACE(ImageBoxExemplarsToInstanceMasks,
                            "image_box_exemplars_to_instance_masks", MasksResult)
 TRTMC_PERCEPTION_INTERFACE(StereoImagesToDisparity, "stereo_images_to_disparity", DisparityResult)
+TRTMC_PERCEPTION_INTERFACE(ImagesToKeypointMatches, "images_to_keypoint_matches",
+                           KeypointMatchesResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToMetricGeometry, "image_to_metric_geometry", MetricGeometryResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToBoxes, "image_to_boxes", DetectedBoxesResult)
 TRTMC_PERCEPTION_INTERFACE(ImageTextToBoxes, "image_text_to_boxes", GroundedBoxesResult)

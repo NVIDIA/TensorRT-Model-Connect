@@ -46,9 +46,10 @@ LATENT = (8, 16)
 # FP16-accumulating tactics it must reject (relative L2 ratios, healthy / plain FP16):
 # image encoder 1.5 / 2.9 (1.5 with every attention and activation precision tried),
 # VAE encoder 0.8 / 2.1 (an FP16 encoder: bundles of a VAE with force_upcast build it in
-# FP32, and the test then judges it as FP32), VAE decoder 0.8 / 2.9. The UNet measures
-# 1.0 / 1.1 at these shapes, so its bound only limits general precision loss; FP16
-# accumulation in the UNet is caught by the end-to-end FP16 shortfall bound.
+# FP32, and the test then judges it as FP32), VAE decoder 0.8 / 2.9; on a GB300 the image
+# encoder measures 0.7 / 3.2 and the VAE decoder 0.8 / 2.9. The UNet measures 1.0 / 1.1 at
+# these shapes (1.3 / 1.2 on the GB300), so its bound only limits general precision loss;
+# tests/test_graphs.py guards FP16 accumulation in every FP16 network.
 # An FP32 engine's largest error moves between builds of the same network, as TensorRT picks
 # its FP32 convolution (Winograd among them) and GEMM kernels by timing, and the reference's
 # own FP32 error moves with the PyTorch build and the GPU (UNet: 1.8e-4 to 3.3e-4). The FP32
@@ -75,11 +76,12 @@ def model_dir() -> Path:
 
 @pytest.fixture(autouse=True)
 def _exact_fp32():
-    matmul, cudnn = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
+    matmul, cudnn = torch.get_float32_matmul_precision(), torch.backends.cudnn.allow_tf32
+    torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     yield
-    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = matmul, cudnn
+    torch.set_float32_matmul_precision(matmul)
+    torch.backends.cudnn.allow_tf32 = cudnn
 
 
 def _check_io(engine, inputs: dict, outputs: dict) -> None:

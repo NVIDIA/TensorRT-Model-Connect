@@ -241,7 +241,15 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return inter_area / union_area if union_area > 0.0 else 0.0
 
 
-def _assert_parity(actual: dict, expected: list[dict]) -> None:
+def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None) -> None:
+    """Match native detections to the reference.
+
+    A case may set `min_parity_score`: only detections at or above that score are
+    matched. The FP8 case does, because FP8 moves the score of a near-tie label
+    (truck on the car of the test image, 0.41) by up to 0.06, close to the 0.3
+    runtime threshold; its quantization is checked on the encoder memory instead.
+    """
+    min_score = float((case or {}).get("min_parity_score", 0.0))
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     classes = actual.get("classes", [])
@@ -259,8 +267,13 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
         for index in range(len(scores))
     ]
     assert expected, "official rt_detr_v2 reference returned no detections"
-    native = sorted(native, key=lambda item: -item["score"])
-    reference = sorted(expected, key=lambda item: -item["score"])
+    native = sorted(
+        (item for item in native if item["score"] >= min_score), key=lambda item: -item["score"]
+    )
+    reference = sorted(
+        (item for item in expected if item["score"] >= min_score), key=lambda item: -item["score"]
+    )
+    assert reference, f"official rt_detr_v2 reference has no detection at score {min_score}"
     assert len(native) == len(reference), (
         f"detection count mismatch: native={len(native)} reference={len(reference)}"
     )
@@ -288,6 +301,69 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
         matched.add(best_match)
 
 
+def _assert_encoder_memory(model_dir: Path, manifest: dict, case: dict) -> None:
+    """Compare the encoder memory (the decoder input) of the build recipe with PyTorch fp32.
+
+    The detections cannot tell a good FP8 build from one with too small activation
+    scales: a too small scale clips the AIFI layer, but the detections move by less
+    than the fp16-to-FP8 noise of the scores. The encoder memory has a fixed token
+    order and shows the clipping directly. This builds an engine of the backbone
+    and the hybrid encoder with the same quantization as the bundle and bounds the
+    relative L2 error of its output against the PyTorch model on the same pixels.
+    """
+    import numpy as np
+    import tensorrt as trt
+    import torch
+    from PIL import Image
+    from transformers import AutoImageProcessor, RTDetrV2ForObjectDetection
+
+    from families.rt_detr_v2 import config as config_module, model as family_model
+    from families.rt_detr_v2.quantization import calibrate_rt_detr_v2
+
+    image = Image.open(_asset(case["test_image"])).convert("RGB")
+    processor = AutoImageProcessor.from_pretrained(str(model_dir))
+    pixels = processor(images=image, return_tensors="pt")["pixel_values"].float()
+    reference = RTDetrV2ForObjectDetection.from_pretrained(str(model_dir)).eval()
+    captured = {}
+
+    def keep_memory(_module, _args, kwargs):
+        captured["memory"] = kwargs["encoder_hidden_states"].detach().clone()
+
+    hook = reference.model.decoder.register_forward_pre_hook(keep_memory, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            reference(pixel_values=pixels)
+    finally:
+        hook.remove()
+    expected = captured["memory"].numpy().astype(np.float64)
+
+    cfg = config_module.resolve(model_dir, image_size=int(manifest["image_height"]))
+    weights = family_model._load_weights(model_dir)
+    quant_ctx = None
+    if manifest.get("quantization") not in (None, "none"):
+        quant_ctx = calibrate_rt_detr_v2(
+            cfg, weights, manifest["quantization"], precision=manifest["precision"]
+        )
+    plan = family_model.build_encoder_engine(
+        weights, cfg, precision=manifest["precision"], quant_ctx=quant_ctx
+    )
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    device_pixels = pixels.cuda().contiguous()
+    memory = torch.empty(tuple(engine.get_tensor_shape("memory")), device="cuda")
+    context.set_tensor_address("pixel_values", device_pixels.data_ptr())
+    context.set_tensor_address("memory", memory.data_ptr())
+    context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    actual = memory.cpu().numpy().astype(np.float64)
+
+    assert actual.shape == expected.shape, (actual.shape, expected.shape)
+    assert np.isfinite(actual).all(), "encoder memory has non-finite values"
+    error = float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
+    bound = float(case["max_memory_error"])
+    assert error <= bound, f"encoder memory relative error {error:.4f} > {bound}"
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     model_dir = _model_dir(manifest)
@@ -296,4 +372,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
-    _assert_parity(actual, expected)
+    _assert_parity(actual, expected, case)
+    if "max_memory_error" in case:
+        _assert_encoder_memory(model_dir, manifest, case)

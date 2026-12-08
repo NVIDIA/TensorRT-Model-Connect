@@ -22,12 +22,15 @@ void check(bool condition, const char* message) {
         ++failures;
     }
 }
-void bundle(const std::filesystem::path& path, std::string task) {
+void bundle(const std::filesystem::path& path, std::string task, std::string limits = {}) {
+    json sections = {{"engine.plan", {{"offset", 0}, {"length", 4}}}};
+    if (!limits.empty())
+        sections["image_input_limits.json"] = {{"offset", 4}, {"length", limits.size()}};
     const auto header = json{{"format", 1},
                              {"family", "features_fixture"},
                              {"task", std::move(task)},
                              {"backend", "fake"},
-                             {"sections", {{"engine.plan", {{"offset", 0}, {"length", 4}}}}}}
+                             {"sections", std::move(sections)}}
                             .dump();
     std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -36,6 +39,7 @@ void bundle(const std::filesystem::path& path, std::string task) {
         out.put(static_cast<char>((static_cast<uint64_t>(header.size()) >> shift) & 255U));
     out.write(header.data(), header.size());
     out.write("PLAN", 4);
+    out.write(limits.data(), limits.size());
 }
 struct Run {
     int status;
@@ -147,10 +151,55 @@ void anonymous_classification(const Fixture& fixture) {
           "CLI does not fabricate missing class names or vocabulary identity");
 }
 
+void image_pixel_limits(const Fixture& fixture) {
+    const auto path = fixture.root / "features-image-limit.bundle";
+    const auto bmp = fixture.root / "features-top-down.bmp";
+    const auto oversize = fixture.root / "features-large.ppm";
+    // 1×1 RGB BMP with a signed height of -1 and a padded red pixel.
+    const unsigned char top_down[] = {
+        'B', 'M', 58,  0,   0,   0,   0, 0, 0,  0, 54, 0, 0, 0, 40, 0, 0,   0, 1, 0,
+        0,   0,   255, 255, 255, 255, 1, 0, 24, 0, 0,  0, 0, 0, 4,  0, 0,   0, 0, 0,
+        0,   0,   0,   0,   0,   0,   0, 0, 0,  0, 0,  0, 0, 0, 0,  0, 255, 0,
+    };
+    std::ofstream(bmp, std::ios::binary)
+        .write(reinterpret_cast<const char*>(top_down), sizeof(top_down));
+    const char ppm[] = "P6\n2 1\n255\n\x80\x40\x10\x80\x40\x10";
+    std::ofstream(oversize, std::ios::binary).write(ppm, sizeof(ppm) - 1);
+    for (const auto& [command, task] : {
+             std::pair{"classify", trtmc::ImageToClassScores::kTask},
+             std::pair{"embed", trtmc::ImageToEmbedding::kTask},
+         }) {
+        const auto invoke_image = [&](const auto& image) {
+            return run({"trtmc", command, path.string(), "--runtime-root", fixture.root.string(),
+                        "--image", image.string()});
+        };
+        bundle(path, std::string(task));
+        check(invoke_image(oversize).status == 0,
+              "legacy feature bundles keep the decoder default");
+        bundle(path, std::string(task), R"({"max_decoded_pixels":1})");
+        const auto top_down_result = invoke_image(bmp);
+        check(top_down_result.status == 0, "bounded image input accepts top-down BMP");
+        if (top_down_result.status != 0)
+            std::cerr << top_down_result.error;
+        const auto oversized_result = invoke_image(oversize);
+        check(oversized_result.status != 0 &&
+                  oversized_result.error.find("decoded pixel limit") != std::string::npos,
+              "classification and embedding enforce their bundle pixel limit");
+        bundle(path, std::string(task), R"({"max_decoded_pixels":1,"max_decode_bytes":1})");
+        const auto exhausted = invoke_image(bmp);
+        check(exhausted.status != 0 &&
+                  exhausted.error.find("decoder allocation budget") != std::string::npos,
+              "an in-budget image stops at the decoder allocation budget");
+        bundle(path, std::string(task));
+        check(invoke_image(bmp).status == 0, "the decoder budget does not affect later calls");
+    }
+}
+
 void exercise(const Fixture& f) {
     using namespace trtmc;
     global_pooled_contracts(f);
     anonymous_classification(f);
+    image_pixel_limits(f);
     auto token = f.success("encode", TextToTokenFeatures::kTask, {"--text", "abc"});
     check(token.at("dim") == 2 && token.at("values") == json::array({1, 3}) &&
               token.at("shape") == json::array({1, 2}) &&

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+add_library(trtmc_model_dfine SHARED pipeline.cpp plugin.cpp preprocess.cpp)
+target_include_directories(trtmc_model_dfine PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+target_link_libraries(trtmc_model_dfine PRIVATE trtmc_core nlohmann_json::nlohmann_json)
+target_compile_options(trtmc_model_dfine PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(trtmc_model_dfine PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+install(TARGETS trtmc_model_dfine LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+if(TRTMC_BUILD_TESTS)
+  add_executable(dfine_e2e ${PROJECT_SOURCE_DIR}/families/dfine/tests/cpp/e2e_consumer.cpp)
+  target_link_libraries(dfine_e2e PRIVATE trtmc_runtime nlohmann_json::nlohmann_json)
+  set_target_properties(dfine_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(dfine_preprocess ${PROJECT_SOURCE_DIR}/families/dfine/tests/cpp/preprocess_consumer.cpp preprocess.cpp)
+  target_include_directories(dfine_preprocess PRIVATE ${PROJECT_SOURCE_DIR})
+  set_target_properties(dfine_preprocess PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()

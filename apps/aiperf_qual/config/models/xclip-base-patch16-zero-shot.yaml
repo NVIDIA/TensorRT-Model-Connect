@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/x_clip/reference/adapter.py
+
+# Catalog testcase uses synthetic crops without an image_path: time the first Imagenette zero-shot clip.
+performance:
+  suite: {from_benchmark: imagenette-zero-shot}

@@ -100,6 +100,27 @@ Always check status, even when the returned error handle is null: an allocation
 failure can prevent error-detail allocation. C++ wrappers turn failures into
 `trtmc::Error`, retaining the C status, and release handles through RAII.
 
+## Structured ranking
+
+`StructuredRanking` (`structured_ranking`, version 1.0) consumes named contiguous
+host tensors with FP32, INT32 or INT64 elements. Each feature supplies its name,
+shape and byte span. Core checks storage, unique names and overflow; the family
+owns tensor names, axes, valid shapes/values, batching and padding. One `run`
+performs one native scoring operation and returns an owned FP32 matrix indexed
+by input row and candidate, plus its score kind. Core preserves order and padding
+and validates finite scores (probabilities also lie in [0,1]). No sorting or
+candidate selection occurs in the shared contract.
+
+C callers use `trtmc_structured_ranking_api_v1` from `trtmc/ranking.h`.
+`configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
+controls/statistics through the same Task table; unsupported families report
+`supported=0` and reject configuration. Exactly one cap is positive, or both are
+zero for the family default. Accounting, accepted ranges and valid lifecycle
+states remain family-owned. Calls serialize with `run` on the same model.
+Input views borrow through synchronous execution; nested output views borrow
+the result lifetime. See the [DLRMv3 family](https://github.com/NVIDIA/TensorRT-Model-Connect/tree/main/families/hstu)
+for a concrete mixed-tensor schema and C/C++ consumers.
+
 ## Config and ownership
 
 `text.config_fields()` returns the family-declared fields for that loaded Task.
@@ -244,3 +265,66 @@ primitives live in `libtrtmc_core.so`. A family factory receives a
 The reader exposes immutable metadata and on-demand section reads only. The
 factory must copy the lightweight reader into its pipeline if it will read a
 section after the factory returns; it must never retain the context reference.
+
+### Video classification bundles
+
+The release-coupled `IVideoClassification` Task accepts an ordered
+`VideoClassificationRequest::frames` sequence of `VideoFrameView` objects.
+Frames carry interleaved RGB bytes or RGB floats in [0,1], explicit scalar
+counts, and source dimensions. The caller owns storage throughout `classify()`.
+The family validates supported clip geometry and returns `ClassificationResult`
+with class logits, a top-class index and its score. The CLI equivalent uses
+`classify-video` with repeated `--frame FILE` arguments in time order.
+
+### Document encoding bundles
+
+The release-coupled `IDocumentEncoding` Task accepts a `DocumentEncodingRequest`
+with token IDs, normalized page rectangles, and optional attention and segment
+IDs. `DocumentEncodingResult` returns token-major features, a pooled vector,
+and explicit token and feature dimensions. The family owns vocabulary,
+geometry and supported-length validation. Keep a loaded Task alive while using
+it, as with the other `load_task()` interfaces.
+
+### Audio feature bundles
+
+The release-coupled `IAudioFeatureExtractor` Task accepts `AudioFeatureRequest`
+with an interleaved PCM span, sample rate and channel count. The caller retains
+sample storage throughout `extract()`. `AudioFeatureResult` returns frame-major
+features with frame count, feature width, sample rate and frame stride in PCM
+samples. The family owns supported formats, preprocessing and frame semantics.
+
+### Multi-vector retrieval Task
+
+`IMultiVectorRetrieval::embed_query(query)` and
+`embed_document(rgb_pixels, height, width)` return `MultiVectorEmbeddingResult`.
+The image span contains interleaved RGB floats in [0,1]. The result contains
+`num_vectors` rows of `dim` floats in row-major `data`. This preserves token-level
+representations for late-interaction retrieval. Family code owns input formatting,
+normalization, limits, and model execution.
+
+### Forecasting with time and static features
+
+`IConditionalTimeSeriesForecast::forecast(const ConditionalForecastRequest&)`
+returns a `ForecastResult`. Its request borrows past values, an optional observed
+mask, past and future `ForecastFeatureMatrix` values, static int32 category IDs
+and static float features. Each feature matrix contains a row-major float span
+and explicit row and column counts. An empty observed mask means every past
+value is observed. The family validates feature meanings, shapes and category
+ranges. Borrowed spans remain valid until the synchronous call returns.
+
+### Keypoint detection bundles
+
+The release-coupled `IKeypointDetection` Task accepts `KeypointDetectionRequest`
+with an interleaved RGB float span, source dimensions and optional pixel-space
+regions. The caller retains image storage throughout `detect_keypoints()`.
+`KeypointDetectionResult` contains instances with source-space coordinates,
+scores, labels and corner-form regions. The family owns region defaults,
+preprocessing, point semantics and confidence calibration.
+
+### Video-language generation Task
+
+`IVideoLanguageGeneration::generate_video(prompt, frames, config)` takes an
+ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
+`TextResult`. Each frame carries RGB byte or float storage, an element count,
+height, width, and format. Frame limits, preprocessing, prompting, and model
+execution belong to the family.

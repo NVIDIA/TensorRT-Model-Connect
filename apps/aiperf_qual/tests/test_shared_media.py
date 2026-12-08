@@ -92,12 +92,12 @@ def test_media_without_a_store_is_a_configuration_error_but_text_needs_none(tmp_
     assert text.samples[0]["request"] == {"prompt": "hello"}
 
 
-def test_the_server_is_started_with_the_runs_media_store(tmp_path, monkeypatch):
+def test_the_server_is_started_with_the_runs_media_store_and_operation(tmp_path, monkeypatch):
     environment = Environment({"repo": str(tmp_path), "bundle_root": str(tmp_path / "engines"),
                                "runtime_root": str(tmp_path / "build"), "worker": str(tmp_path / "worker"),
                                "serve_python": "python3", "ports": {"candidate": 9000, "reference": 9100},
                                "hf_datasets_cache": str(tmp_path / "datasets")})
-    model = {"catalog_profile": "p", "candidate": {"bundle": "p/p.bundle", "precision": "fp16"}, "reference": {}}
+    model = {"catalog_profile": "p", "operation": "segment_prompted", "candidate": {"bundle": "p/p.bundle", "precision": "fp16"}, "reference": {}}
 
     def refuse(command, **options):
         raise RuntimeError("not started")
@@ -112,6 +112,7 @@ def test_the_server_is_started_with_the_runs_media_store(tmp_path, monkeypatch):
 
         command = json.loads((out / "command.json").read_text())
         assert command[command.index("--media-root") + 1] == str(tmp_path / "datasets" / "trtmc-media")
+        assert command[command.index("--operation") + 1] == "segment_prompted"
 
 
 def test_a_profile_drops_images_it_cannot_encode_and_letterboxes_into_its_built_size(tmp_path):

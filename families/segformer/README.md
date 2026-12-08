@@ -6,45 +6,40 @@ for example `nvidia/segformer-b0-finetuned-ade-512-512`) for the
 checkpoint input size), output `logits` (class scores at 1/4 of the input
 resolution). The encoder is a hierarchical transformer (overlap patch
 embedding, efficient self-attention with sequence reduction, Mix-FFN); the
-decode head is a light all-MLP head. The b0 premerge manifest uses fp16. The
-family has no quantized build.
+decode head is a light all-MLP head. The b0 premerge manifest uses fp16.
+`--quantization fp8` builds an FP8 engine for the calibrated b0 and b5 ADE20K
+checkpoints (see below); the default stays unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the encoder linears was built and measured on TensorRT
-11.4 (and 11.1) for `nvidia/segformer-b0-finetuned-ade-512-512` and
-`nvidia/segformer-b5-finetuned-ade-640-640`. It is not shipped: the plan is 19%
-(b0) to 28% (b5) smaller, but latency is 0.97x to 1.00x of fp16 at batch 1 on
-B200 and B300, and 1% to 2% of the pixels change class against the fp16
-engine. This section records the recipe, the method and the numbers, so that
-the study does not have to be repeated. The FP8 code was not merged; this
-family has no FP8 build.
+`--quantization fp8` (with fp16 precision) quantizes the encoder linears of
+`nvidia/segformer-b0-finetuned-ade-512-512` and
+`nvidia/segformer-b5-finetuned-ade-640-640` to FP8. The default build is
+unchanged (`--quantization none`). FP8 makes the plan 19% (b0) to 28% (b5)
+smaller at about the fp16 latency (0.97x to 1.02x at batch 1). ADE20K mIoU
+against the ground truth does not drop, but 2.1% (b0) and 0.9% (b5) of the
+pixels change class against the fp16 engine.
 
-### Summary and decision
+### Summary
 
-TensorRT 11.4, batch 1, B200 / B300 (x is fp16 time over FP8 time):
+Re-measured on the shipped code, batch 1 (x is fp16 time over FP8 time):
 
-| Item | fp16 (manifest) | FP8 (fp16 engine) | FP8 vs fp16 |
+| Item | fp16 (default) | FP8 | FP8 vs fp16 |
 |---|---|---|---|
-| b0 512 latency | 0.456 / 0.433 ms | 0.471 / 0.437 ms | 0.97x / 0.99x |
-| b5 640 latency | 3.749 / 3.484 ms | 3.874 / 3.498 ms | 0.97x / 1.00x |
-| b0 / b5 plan size (B200) | 10.1 / 178.3 MiB | 8.1 / 129.2 MiB | -19% / -28% |
-| b0 / b5 ADE20K mIoU (B200) | 0.3260 / 0.4482 | 0.3285 / 0.4486 | +0.003 / +0.000 |
+| b0 512 latency, B200 / B300, TensorRT 11.4 | 0.460 / 0.436 ms | 0.472 / 0.436 ms | 0.98x / 1.00x |
+| b0 512 latency, B200 / B300, TensorRT 11.1 | 0.489 / 0.453 ms | 0.497 / 0.460 ms | 0.98x / 0.98x |
+| b5 640 latency, B200 / B300, TensorRT 11.4 | 3.808 / 3.479 ms | 3.737 / 3.499 ms | 1.02x / 0.99x |
+| b0 / b5 plan size (B200) | 10.1 / 178.4 MiB | 8.1 / 129.1 MiB | -19% / -28% |
+| b0 / b5 ADE20K mIoU, B200 (fp32 engine 0.3260 / 0.4482) | 0.3260 / 0.4482 | 0.3285 / 0.4486 | +0.003 / +0.000 |
 | b0 / b5 pixels equal to the fp16 engine (B200) | 1.0000 | 0.9790 / 0.9915 | 2.1% / 0.9% changed |
 | Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for SegFormer.
+Why there is no speedup: at batch 1 every encoder matmul is small (hidden size
+32 to 512) and takes about 9 to 13 us in fp16 and in FP8 alike (layer
+profiler). The FP8 GEMM saves no time, and the extra Quantize and layout kernels
+take a little.
 
-- Speed: at batch 1 every encoder matmul is small (hidden size 32 to 512) and
-  takes about 9 to 13 us in fp16 and in FP8 alike (layer profiler). The FP8
-  GEMM saves no time, and the extra Quantize and layout kernels make FP8
-  slightly slower.
-- Quality: mIoU against the ground truth does not drop, but 2.1% (b0) and 0.9%
-  (b5) of the pixels change class against the fp16 engine (mIoU of the FP8 map
-  against the fp16 map: 0.87 and 0.95). The fp32 engine changes 0.05%.
-- The only gain is plan size (2 MiB for b0, 49 MiB for b5).
-
-### Recipe that was measured
+### Recipe
 
 No FP8 or NVFP4 SegFormer checkpoint exists on the Hub (`nvidia/` and the model
 repos), and no official quantization config exists for it. The recipe follows
@@ -63,6 +58,11 @@ head. Each quantized projection is built as
 | Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration), 200 ADE20K validation images; stored per model config (depths, hidden sizes, heads, reduction ratios, input size and a weight fingerprint) |
 | Outlier rule | a scale above 20x the median of the same projection in the other blocks stays fp16; measured: no outlier (largest ratio 3.3, `mlp.fc2` of b5; largest input amax 38) |
 | Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+To support another checkpoint, run
+`python -m families.segformer.calibrate_fp8_scales` (see its help) and add the
+printed table to `fp8_activation_scales.json`.
 
 ### Method
 
@@ -81,8 +81,17 @@ head. Each quantized projection is built as
   eager enqueue, median of 5 interleaved rounds of 300 runs.
 - Checkpoints: b0 at the manifest revision; b5 from the Hub (only a
   `pytorch_model.bin`, converted to safetensors for the study).
+- Summary table: the shipped code, the same harness (b5 latency and the
+  ADE20K numbers) and, for b0 latency, the public build path with CUDA graph
+  replay, median of 9 interleaved rounds of 200 runs.
+- E2E: the `segformer-b0-ade-fp8` premerge case builds the FP8 bundle and runs
+  the native runtime against the PyTorch class map of the test image with its
+  own bounds (pixel agreement at least 0.97, mIoU at least 0.88; the fp16 case
+  keeps 0.99 and 0.94). The calibrated build is at 0.986 and 0.937; builds with
+  the activation scales multiplied by 0.1 (agreement 0.23) or 0.3 (0.938) fail;
+  x3 scales pass.
 
-### Results
+### Study results
 
 Speed and size (x is fp16 time over FP8 time, CUDA graph; eager in the last
 latency column):
@@ -114,10 +123,9 @@ differs; TensorRT 11.1 is within 0.001):
 | b5 | FP8 | 0.4486 (0.4491) | 0.8215 | 0.9915 (0.9918) | 0.946 (0.947) | 0 |
 
 mIoU against the ground truth stays the same, but the FP8 class map moves away
-from the fp16 engine. The b0 premerge case compares the engine class map with
-the PyTorch reference (pixel agreement at least 0.99, mIoU at least 0.94). On
-the held-out images the FP8 b0 map is at 0.979 and 0.87 against the fp16 map,
-so an FP8 b0 bundle would likely fail that case (not run).
+from the fp16 engine. On the held-out images the FP8 b0 map is at 0.979 and
+0.87 against the fp16 map, so the FP8 E2E case has its own, looser bounds
+(above).
 
 Kernel time per group, TensorRT 11.4, batch 1, B200 (layer profiler, ms
 (count); the profiler adds a fixed cost per layer, so only the comparison
@@ -149,11 +157,10 @@ with more quality loss.
 |---|---|
 | FP8 attention output projection | does not compile on TensorRT 11.4 (see the recipe table) |
 | Batch above 1, tensor-parallel FP8 | the family builds batch 1 only |
-| SegFormer-B1 to B4, H100, the native runtime with an FP8 bundle, the full 2000-image validation set | not measured |
+| SegFormer-B1 to B4, H100, GB300, the full 2000-image validation set | not measured |
 | Percentile or entropy calibration | not measured |
 
 ### When to revisit
 
 - A use case that needs larger batches or larger inputs, where the encoder
   matmuls become compute bound.
-- A plan size limit that matters more than latency (the only measured gain).

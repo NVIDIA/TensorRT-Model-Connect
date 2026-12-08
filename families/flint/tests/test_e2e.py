@@ -71,7 +71,7 @@ def test_flint_e2e(request, tmp_path, case_name):
     import torch
     from tensorrt_model_connect import BuildRequest, build
     from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-    from families.flint.tests.reference import Reference
+    from families.flint.reference.equations import Reference
 
     assert manifest["trust_remote_code"] is False
     assert case["reference_precision"] == manifest["precision"]

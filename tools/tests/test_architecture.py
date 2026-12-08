@@ -428,6 +428,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/include/trtmc/internal/perception.h",
         "core/runtime/include/trtmc/internal/point_cloud.h",
         "core/runtime/include/trtmc/internal/recurrent.h",
+        "core/runtime/include/trtmc/internal/ranking.h",
         "core/runtime/include/trtmc/internal/scores.h",
         "core/runtime/include/trtmc/internal/speech.h",
         "core/runtime/include/trtmc/internal/stream.h",
@@ -504,7 +505,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
     for group in (
         "audio", "features", "numeric", "stream", "video", "perception",
         "language", "tracking", "speech", "action", "recurrent", "structure",
-        "point_cloud",
+        "point_cloud", "ranking",
     ):
         expected_api.update(
             {
@@ -527,6 +528,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/legal_header_exceptions.toml",
         "tools/legal_headers.py",
         "tools/model_ci.py",
+        "tools/nightly_waive_list.json",
         "tools/model_benchmark.py",
         "tools/pr_metadata.py",
         "tools/test_impact.py",
@@ -556,6 +558,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/tests/test_family_impact.py",
         "tools/tests/test_merge_ready_slack_alert.py",
         "tools/tests/test_new_ci.py",
+        "tools/tests/test_nightly_waive_list.py",
         "tools/tests/test_model_benchmark.py",
         "tools/tests/test_pr_metadata.py",
         "tools/tests/test_process_github_files.py",
@@ -945,6 +948,7 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
             module = "families." + ".".join(relative_path.with_suffix("").parts)
             package = module if path.name == "__init__.py" else module.rsplit(".", 1)[0]
             owner_module = f"families.{family.name}"
+            is_test = "tests" in path.relative_to(family).parts
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level:
                     relative_module = "." * node.level + (node.module or "")
@@ -961,7 +965,6 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
                                 f"{relative_module}->{resolved}"
                             )
 
-                is_test = "tests" in path.relative_to(family).parts
                 modules: list[str] = []
                 if isinstance(node, ast.Import):
                     modules.extend(alias.name for alias in node.names)

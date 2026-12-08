@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import tensorrt as trt
 
-from .checkpoint import BF16, GraniteMoeWeights
+from .checkpoint import BF16, GraniteMoeWeights, quantized_tensors
 from .config import GraniteMoeConfig, load_config, read_object
 from .graph import add_profiles, define_network
 from .tokenizer_contract import validate_tokenizer
@@ -33,7 +33,7 @@ def _log(message: str) -> None:
 
 
 def _build_plan(
-    cfg: GraniteMoeConfig, weights: GraniteMoeWeights, max_cache: int, verbose: bool
+    cfg: GraniteMoeConfig, weights: GraniteMoeWeights, max_cache: int, verbose: bool, quant=None
 ) -> tuple[trt.IHostMemory, int]:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -42,7 +42,9 @@ def _build_plan(
     config.builder_optimization_level = 1
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, cfg, weights, max_cache)
+    if quant is not None:
+        quant.configure(config)
+    graph = define_network(network, cfg, weights, max_cache, quant)
     chunk = add_profiles(builder, config, max_cache)
     plan = builder.build_serialized_network(network, config)
     del graph, network, config, builder
@@ -85,10 +87,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("granitemoe supports only task=text_continuation")
     if request.backend != "trt":
         raise ValueError("granitemoe supports only the trt backend")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(
-            f"granitemoe does not support quantization={request.quantization!r}"
-        )
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"granitemoe quantization must be none or fp8, not {quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("granitemoe does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
@@ -96,6 +97,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in _STORAGE:
         raise ValueError("granitemoe precision must be bf16 (native) or fp32")
+    if quantization != "none" and precision != "bf16":
+        raise ValueError("granitemoe FP8 quantization requires bf16 precision")
 
     model_dir = Path(request.model_dir)
     cfg = load_config(model_dir)
@@ -107,14 +110,26 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     tokenizer = validate_tokenizer(model_dir / "tokenizer.json", cfg.vocab_size)
     eos_token_ids = _eos_token_ids(model_dir, cfg)
 
+    if quantization != "none":
+        quantized = quantized_tensors(model_dir)
+        if quantized:
+            raise ValueError(
+                "granitemoe checkpoint is already quantized; FP8 self-quantization needs the "
+                f"original BF16 checkpoint (found {quantized[0]})"
+            )
     started = time.monotonic()
     weights = GraniteMoeWeights(model_dir, cfg, _STORAGE[precision])
     _log(
         f"loaded {weights.nbytes() / 2**30:.2f} GiB of {precision} weights "
         f"in {time.monotonic() - started:.0f} s"
     )
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights.tensors["final_norm"], quantization)
     started = time.monotonic()
-    plan, chunk = _build_plan(cfg, weights, max_cache, bool(request.verbose))
+    plan, chunk = _build_plan(cfg, weights, max_cache, bool(request.verbose), quant)
     weights.release()
     _log(f"built a {plan.nbytes / 2**30:.2f} GiB engine in {time.monotonic() - started:.0f} s")
 

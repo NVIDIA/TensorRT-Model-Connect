@@ -1,0 +1,17 @@
+{
+  "name": "maskformer-swin-tiny-coco",
+  "hf_id": "facebook/maskformer-swin-tiny-coco",
+  "hf_revision": "347b42f4c1c918246faf1e295fe350df3e5d718f",
+  "bundle": "maskformer-swin-tiny-coco.bundle",
+  "family": "maskformer",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "maskformer-swin-tiny-coco",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

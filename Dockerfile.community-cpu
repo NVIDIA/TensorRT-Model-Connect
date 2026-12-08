@@ -19,6 +19,7 @@ ENV PIP_NO_CACHE_DIR=1
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       build-essential \
+      ccache \
       cmake \
       cuda-cudart-dev-13-4 \
       cuda-nvcc-13-4 \
@@ -28,6 +29,9 @@ RUN apt-get update && \
       ninja-build \
       nlohmann-json3-dev \
       libicu-dev \
+      libopencv-core-dev \
+      libopencv-imgproc-dev \
+      libsentencepiece-dev \
       pkg-config \
       python3.12 \
       python3.12-dev \
@@ -72,7 +76,15 @@ RUN multiarch="$(gcc -dumpmachine)" && \
     test -d "/usr/lib/${multiarch}" && \
     test -d "/usr/include/${multiarch}" && \
     ln -s "/usr/lib/${multiarch}" /opt/trtmc-tensorrt-lib && \
-    ln -s "/usr/include/${multiarch}" /opt/trtmc-tensorrt-include
+    ln -s "/usr/include/${multiarch}" /opt/trtmc-tensorrt-include && \
+    printf '%s\n' \
+      'compiler_check = content' \
+      'direct_mode = false' \
+      'compression = true' \
+      'compression_level = 6' \
+      'sloppiness =' \
+      > /etc/trtmc-ccache.conf && \
+    chmod 0444 /etc/trtmc-ccache.conf
 
 ENV TRT_LIB_DIR=/opt/trtmc-tensorrt-lib
 ENV TRT_INC_DIR=/opt/trtmc-tensorrt-include

@@ -7,8 +7,13 @@ const fs = require('fs');
 const path = require('path');
 
 const TASKS = {
+  audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
+  multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
+  video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
+  document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
   document_layout: ['Document layout', 'Computer Vision', null, 'layout'],
   embedding: ['Embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
@@ -18,6 +23,7 @@ const TASKS = {
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_geometry: ['Monocular geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
+  keypoint_detection: ['Keypoint detection', 'Computer Vision', 'keypoint-detection', 'detect-keypoints'],
   object_detection: ['Object detection', 'Computer Vision', 'object-detection', 'detect'],
   points_to_semantic_segmentation: ['Point-cloud segmentation', 'Computer Vision', null, null],
   pose_hypothesis_refinement: ['Pose hypothesis refinement', 'Robotics', 'robotics', null],
@@ -29,12 +35,15 @@ const TASKS = {
   speech_to_speech: ['Speech to speech', 'Audio', 'audio-to-audio', 'speak'],
   stereo_disparity: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'disparity'],
   structure_prediction: ['Structure prediction', 'Biology', 'protein-folding', null],
+  structured_ranking: ['Structured ranking', 'Recommendation', null, null],
   structured_decision: ['Structured decisions', 'Multimodal', null, 'decide'],
   text_generation: ['Text generation', 'Natural Language Processing', 'text-generation', 'run'],
   text_prompted_segmentation: ['Text-prompted segmentation', 'Computer Vision', 'mask-generation', 'segment'],
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
+  conditional_time_series_forecast: ['Conditioned time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast-conditioned'],
   transcription: ['Speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   transcription_streaming: ['Streaming speech recognition', 'Audio', 'automatic-speech-recognition', 'transcribe'],
+  video_classification: ['Video classification', 'Computer Vision', 'video-classification', 'classify-video'],
   video_segmentation: ['Video segmentation', 'Computer Vision', 'image-segmentation', 'video-segment'],
   vision_language_generation: ['Vision-language generation', 'Multimodal', 'image-text-to-text', 'run'],
   world_model_generation: ['World-model generation', 'Computer Vision', 'image-to-video', 'generate-world'],
@@ -67,6 +76,7 @@ const TASKS = {
   title_body_to_embedding: ['Title and body embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   masked_text_to_token_scores: ['Masked text token scores', 'Natural Language Processing', 'fill-mask', 'encode'],
   text_pair_to_pretraining_relation_scores: ['Text-pair pretraining relation scores', 'Natural Language Processing', null, 'encode'],
+  text_entity_pair_to_relation_scores: ['Entity-pair relation scores', 'Natural Language Processing', null, null],
   text_to_replaced_token_scores: ['Replaced-token scores', 'Natural Language Processing', null, 'encode'],
   text_prediction_positions_to_token_scores: ['Selected-position token scores', 'Natural Language Processing', null, 'encode'],
   image_to_token_features: ['Image token features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
@@ -156,6 +166,7 @@ const TASKS = {
   batch_series_to_quantile_forecast: ['Batch quantile forecasting', 'Time Series', null, null],
   batch_series_to_point_and_quantile_forecast: ['Batch point and quantile forecasting', 'Time Series', null, null],
 
+  image_mask_exemplar_to_semantic_segmentation: ['Exemplar-conditioned semantic segmentation', 'Computer Vision', 'image-segmentation', null],
   image_to_semantic_segmentation: ['Semantic image segmentation', 'Computer Vision', 'image-segmentation', 'segment'],
   image_points_to_masks: ['Image and points to masks', 'Computer Vision', 'mask-generation', 'segment'],
   image_box_to_masks: ['Image and box to masks', 'Computer Vision', 'mask-generation', null],
@@ -165,6 +176,7 @@ const TASKS = {
   image_text_to_instance_masks: ['Image and text to instance masks', 'Computer Vision', 'mask-generation', 'segment-prompted'],
   image_box_exemplars_to_instance_masks: ['Image and box exemplars to instance masks', 'Computer Vision', 'mask-generation', null],
   stereo_images_to_disparity: ['Stereo images to disparity', 'Computer Vision', 'depth-estimation', 'disparity'],
+  images_to_keypoint_matches: ['Image pair keypoint matching', 'Computer Vision', null, null],
   image_to_metric_geometry: ['Metric image geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   image_to_boxes: ['Image object detection', 'Computer Vision', 'object-detection', 'detect'],
   molecular_document_to_structure: ['Molecular document to structure', 'Molecular Modeling', null, 'predict-structure'],
@@ -227,6 +239,11 @@ const TASKS = {
   batch_text_to_audio_video: ['Batch text to audio and video', 'Multimodal', null, null],
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
+
+function taskCommands(taskName) {
+  const commands = TASKS[taskName][3];
+  return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
+}
 
 function readJson(filePath) {
   try {
@@ -306,7 +323,7 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].map((name) => TASKS[name][3]).filter(Boolean))].sort(),
+    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -340,7 +357,7 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: TASKS[taskName][3] ? [TASKS[taskName][3]] : [],
+      cliCommands: taskCommands(taskName),
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }

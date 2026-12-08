@@ -154,6 +154,7 @@ add_library(trtmc_c SHARED
   core/api/runtime/action.cpp
   core/api/runtime/recurrent.cpp
   core/api/runtime/structure.cpp
+  core/api/runtime/ranking.cpp
 )
 add_library(trtmc::c ALIAS trtmc_c)
 target_include_directories(trtmc_c
@@ -534,7 +535,44 @@ if(TRTMC_BUILD_TESTS)
   )
   target_link_libraries(test_cli PRIVATE trtmc_cli trtmc_c nlohmann_json::nlohmann_json)
   target_compile_options(test_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_executable(test_retrieval_cli apps/cli/tests/test_retrieval_cli.cpp)
+  target_link_libraries(test_retrieval_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_retrieval_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME retrieval_cli COMMAND test_retrieval_cli)
   add_test(NAME cli COMMAND test_cli)
+
+  add_executable(test_audio_codec_cli apps/cli/tests/test_audio_codec_cli.cpp)
+  target_include_directories(test_audio_codec_cli PRIVATE
+    ${PROJECT_SOURCE_DIR}/core/runtime/include ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_audio_codec_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_codec_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME audio_codec_cli COMMAND test_audio_codec_cli ${CMAKE_BINARY_DIR}/audio-codec-cli-data)
+  add_executable(test_video_classification_cli apps/cli/tests/test_video_classification_cli.cpp)
+  target_include_directories(test_video_classification_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_video_classification_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_video_classification_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME video_classification_cli COMMAND test_video_classification_cli
+    ${CMAKE_BINARY_DIR}/video-classification-cli-test)
+
+  add_executable(test_document_encoding_cli apps/cli/tests/test_document_encoding_cli.cpp)
+  target_include_directories(test_document_encoding_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_document_encoding_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_document_encoding_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME document_encoding_cli COMMAND test_document_encoding_cli
+    ${CMAKE_BINARY_DIR}/document-encoding-cli-test)
+
+  add_executable(test_audio_features_cli apps/cli/tests/test_audio_features_cli.cpp)
+  target_include_directories(test_audio_features_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_audio_features_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_features_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME audio_features_cli COMMAND test_audio_features_cli ${CMAKE_BINARY_DIR}/audio-features-cli-test)
+
+  add_executable(test_keypoint_cli apps/cli/tests/test_keypoint_cli.cpp)
+  target_include_directories(test_keypoint_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_keypoint_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_keypoint_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME keypoint_cli COMMAND test_keypoint_cli ${CMAKE_BINARY_DIR}/keypoint-cli-test)
+
 
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)
@@ -732,6 +770,19 @@ if(TRTMC_BUILD_TESTS)
     BUILD_RPATH "\$ORIGIN/../.."
   )
 
+  add_library(trtmc_conditional_forecast_fixture SHARED apps/cli/tests/conditional_forecast_family.cpp)
+  target_include_directories(trtmc_conditional_forecast_fixture PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_conditional_forecast_fixture PRIVATE trtmc_core)
+  set_target_properties(trtmc_conditional_forecast_fixture PROPERTIES
+    OUTPUT_NAME trtmc_model_conditional_forecast_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}"
+    BUILD_RPATH "\$ORIGIN/../..")
+  add_executable(test_conditional_forecast_cli apps/cli/tests/test_conditional_forecast_cli.cpp)
+  target_link_libraries(test_conditional_forecast_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_conditional_forecast_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_conditional_forecast_cli trtmc_api_test_backend trtmc_conditional_forecast_fixture)
+  add_test(NAME conditional_forecast_cli COMMAND test_conditional_forecast_cli "${_trtmc_api_test_runtime_root}")
+
   add_executable(test_c_api core/api/tests/test_c_api.c)
   target_link_libraries(test_c_api PRIVATE trtmc_c)
   target_compile_options(test_c_api PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -753,7 +804,7 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME sdk_cli_e2e COMMAND test_sdk_cli "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_cli_e2e PROPERTIES LABELS "cpu;e2e")
 
-  foreach(_trtmc_fixture IN ITEMS text image image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud)
+  foreach(_trtmc_fixture IN ITEMS text image image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud ranking)
     add_library(trtmc_api_test_${_trtmc_fixture}_family SHARED
       core/api/tests/${_trtmc_fixture}_family.cpp
     )
@@ -882,6 +933,19 @@ if(TRTMC_BUILD_TESTS)
     "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_detection_structure_cli_e2e PROPERTIES LABELS "cpu;e2e")
 
+  add_library(trtmc_test_video_language_family SHARED apps/cli/tests/video_language_family.cpp)
+  target_include_directories(trtmc_test_video_language_family PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_test_video_language_family PRIVATE trtmc_core nlohmann_json::nlohmann_json)
+  set_target_properties(trtmc_test_video_language_family PROPERTIES
+    OUTPUT_NAME trtmc_model_video_language_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}")
+  add_executable(test_video_language_cli apps/cli/tests/test_video_language_cli.cpp)
+  target_link_libraries(test_video_language_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_video_language_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_video_language_cli trtmc_api_test_backend trtmc_test_video_language_family)
+  add_test(NAME video_language_cli COMMAND test_video_language_cli "${_trtmc_api_test_runtime_root}")
+  set_tests_properties(video_language_cli PROPERTIES LABELS "cpu;e2e")
+
   add_executable(test_sdk_language_cli apps/cli/tests/test_sdk_language_cli.cpp)
   target_link_libraries(test_sdk_language_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
   target_compile_options(test_sdk_language_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -889,7 +953,7 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME sdk_language_cli_e2e COMMAND test_sdk_language_cli "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_language_cli_e2e PROPERTIES LABELS "cpu;e2e")
 
-  foreach(_trtmc_group IN ITEMS image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud)
+  foreach(_trtmc_group IN ITEMS image_boxes audio features numeric stream video perception language tracking speech action recurrent structure point_cloud ranking)
     add_executable(test_${_trtmc_group}_c_api core/api/tests/${_trtmc_group}_c_test.c)
     add_executable(test_${_trtmc_group}_cpp_api core/api/tests/${_trtmc_group}_test.cpp)
     foreach(_trtmc_language IN ITEMS c cpp)
@@ -978,7 +1042,11 @@ if(TRTMC_BUILD_TESTS)
   )
   target_compile_options(test_trt_module_dynamic_input PRIVATE -Wall -Wextra -Wpedantic)
   target_link_libraries(test_trt_module_dynamic_input PRIVATE ${CMAKE_DL_LIBS})
-  target_link_options(test_trt_module_dynamic_input PRIVATE "-Wl,--export-dynamic-symbol=cudaMemcpy")
+  target_link_options(test_trt_module_dynamic_input PRIVATE
+    "-Wl,--export-dynamic-symbol=cudaMemcpy"
+    "-Wl,--export-dynamic-symbol=cudaMemcpyAsync"
+    "-Wl,--export-dynamic-symbol=cudaStreamSynchronize"
+  )
   add_test(NAME trt_module_dynamic_input COMMAND test_trt_module_dynamic_input)
   set_tests_properties(trt_module_dynamic_input PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
@@ -1084,6 +1152,7 @@ if(TRTMC_BUILD_TESTS)
       trtmc_api_test_text_family
       trtmc_api_test_language_family
       trtmc_api_test_numeric_family
+      trtmc_dataset_test_family
     )
     add_test(NAME benchmark_worker_e2e
       COMMAND test_benchmark_worker_e2e

@@ -19,6 +19,12 @@ namespace trtmc {
 
 namespace {
 
+void check_io_status(cudaError_t status, const char* operation, const std::string& name) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("TensorRT ") + operation + " failed for " + name +
+                                 ": " + cudaGetErrorString(status));
+}
+
 bool engine_has_io_tensor(nvinfer1::ICudaEngine* engine, const std::string& expected_name) {
     for (int32_t index = 0; index < engine->getNbIOTensors(); ++index) {
         const char* name = engine->getIOTensorName(index);
@@ -49,6 +55,8 @@ DType TrtModuleImpl::from_trt_dtype(nvinfer1::DataType dt) {
         return DType::kBFloat16;
     case nvinfer1::DataType::kINT32:
         return DType::kInt32;
+    case nvinfer1::DataType::kINT64:
+        return DType::kInt64;
     case nvinfer1::DataType::kINT8:
         return DType::kInt8;
     case nvinfer1::DataType::kFP8:
@@ -137,6 +145,20 @@ void TrtModuleImpl::discover_tensor_aliases(nvinfer1::ICudaEngine* engine) {
     }
 }
 
+nvinfer1::Dims TrtModuleImpl::initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                            const std::string& name) const {
+    auto dims = engine->getTensorShape(name.c_str());
+    if (dims_are_dynamic(dims)) {
+        if (engine->getTensorIOMode(name.c_str()) != nvinfer1::TensorIOMode::kINPUT)
+            throw std::invalid_argument("dynamic output prebinding is unsupported: " + name);
+        dims =
+            engine->getProfileShape(name.c_str(), profile_idx_, nvinfer1::OptProfileSelector::kMAX);
+        if (dims.nbDims < 0 || dims_are_dynamic(dims))
+            throw std::invalid_argument("prebinding requires a bounded input profile: " + name);
+    }
+    return dims;
+}
+
 void TrtModuleImpl::validate_initial_external_bindings(
     nvinfer1::ICudaEngine* engine, const std::vector<ModuleExternalBinding>& external_bindings) {
     for (const auto& binding : external_bindings) {
@@ -155,11 +177,7 @@ void TrtModuleImpl::validate_initial_external_bindings(
                                         "' must be bound after module creation");
         }
 
-        const auto dims = engine->getTensorShape(binding.tensor_name.c_str());
-        if (dims_are_dynamic(dims)) {
-            throw std::invalid_argument("tensor '" + binding.tensor_name +
-                                        "' is dynamic; prebinding requires a static shape");
-        }
+        const auto dims = initial_external_binding_dims(engine, binding.tensor_name);
         std::vector<int64_t> shape;
         const auto required_bytes = compute_alloc_bytes(
             dims, from_trt_dtype(engine->getTensorDataType(binding.tensor_name.c_str())), shape);
@@ -227,6 +245,8 @@ void TrtModuleImpl::reset_execution_context() {
 }
 
 TrtModuleImpl::~TrtModuleImpl() {
+    if (stream_failed_)
+        (void)cudaStreamSynchronize(stream_);
     flush_timing_events();
     // CUDA Graphs may contain TensorRT collective launches that retain the
     // distributed communicator. Destroy the captured graph before member
@@ -604,9 +624,7 @@ TensorMap TrtModuleImpl::forward(const TensorMap& inputs) {
         auto& staging = host_output_staging_[name];
         const auto status =
             cudaMemcpy(staging.data(), entry.d_ptr, runtime_nbytes, cudaMemcpyDeviceToHost);
-        if (status != cudaSuccess)
-            throw std::runtime_error("TensorRT output transfer failed for " + name + ": " +
-                                     cudaGetErrorString(status));
+        check_io_status(status, "output transfer", name);
 
         Tensor t;
         t.data = staging.data();
@@ -627,6 +645,20 @@ void TrtModuleImpl::enable_cuda_graph() {
 }
 
 void TrtModuleImpl::forward_async(const TensorMap& inputs) {
+    if (stream_failed_)
+        throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
+    try {
+        upload_host_inputs(inputs);
+        execute_enqueue();
+    } catch (...) {
+        // Callers can release host buffers when submission fails. Wait for
+        // any accepted uploads before the exception leaves this call.
+        sync();
+        throw;
+    }
+}
+
+void TrtModuleImpl::upload_host_inputs(const TensorMap& inputs) {
     // Upload inputs H2D, updating shapes for dynamic engines
     for (const auto& [name, tensor] : inputs) {
         auto it = buffers_.find(name);
@@ -644,18 +676,20 @@ void TrtModuleImpl::forward_async(const TensorMap& inputs) {
 
         auto copy_bytes = std::min(tensor.nbytes(), entry.nbytes);
         if (copy_bytes > 0 && tensor.data) {
-            cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes, cudaMemcpyHostToDevice, stream_);
+            const auto status = cudaMemcpyAsync(entry.d_ptr, tensor.data, copy_bytes,
+                                                cudaMemcpyHostToDevice, stream_);
+            check_io_status(status, "input transfer", name);
             // A short upload must not inherit bytes from an earlier request.
             // External state and dynamically shaped buffers retain their own
             // lifetime and shape contracts.
             if (!entry.is_external && !entry.is_dynamic && copy_bytes < entry.nbytes) {
-                cudaMemsetAsync(static_cast<char*>(entry.d_ptr) + copy_bytes, 0,
-                                entry.nbytes - copy_bytes, stream_);
+                const auto clear_status =
+                    cudaMemsetAsync(static_cast<char*>(entry.d_ptr) + copy_bytes, 0,
+                                    entry.nbytes - copy_bytes, stream_);
+                check_io_status(clear_status, "input padding", name);
             }
         }
     }
-
-    execute_enqueue();
 }
 
 void TrtModuleImpl::execute_enqueue() {
@@ -790,14 +824,18 @@ void TrtModuleImpl::flush_timing_events() {
 void TrtModuleImpl::sync() {
     const auto status = cudaStreamSynchronize(stream_);
     collect_timing_events(false);
-    if (status != cudaSuccess)
+    if (status != cudaSuccess) {
+        stream_failed_ = true;
         throw std::runtime_error(std::string("TensorRT stream synchronization failed: ") +
                                  cudaGetErrorString(status));
+    }
 }
 
 // --- Forward device async (GPU → GPU, no sync) ---
 
 void TrtModuleImpl::forward_device_async(const DeviceTensorMap& inputs) {
+    if (stream_failed_)
+        throw std::runtime_error("TensorRT stream is unusable after a synchronization failure");
     // D2D copy input DeviceTensors into our buffers
     for (const auto& [name, dt_ptr] : inputs) {
         auto it = buffers_.find(name);

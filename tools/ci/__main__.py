@@ -20,6 +20,8 @@ STAGES = (
     "lint",
     "source-quality",
     "premerge-unit",
+    "premerge-unit-python",
+    "premerge-unit-cpp",
     "package",
     "setup",
     "selective-e2e",

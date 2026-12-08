@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP8 self-quantization of the Qwen2.5 Omni Thinker: recipe, scales, rejected configs, tiny engines."""
+"""Qwen2.5 Omni Thinker FP8 self-quantization (recipe, scales, rejected configs) and tiny
+FP32 / FP16 / BF16 engines and FP16 / FP32 FP8 engines."""
 
 import io
 import json
@@ -199,7 +200,8 @@ def _request(tmp_path, **change):
     [
         ({"quantization": "int8"}, "quantization"),
         ({"quantization": "nvfp4"}, "quantization"),
-        ({"quantization": "fp8", "precision": "fp16"}, "fp32"),
+        ({"quantization": "fp8", "precision": "bf16"}, "not bf16"),
+        ({"precision": "int8"}, "precision"),
     ],
 )
 def test_build_rejects_unsupported_quantization_requests(tmp_path, change, error):
@@ -270,12 +272,84 @@ def _tiny_thinker():
     return cfg, weights
 
 
-def test_tiny_fp8_engine_has_fp8_weights_and_tracks_fp32(monkeypatch):
+def _run_tiny(cfg, weights, **build_options):
+    """Logits of 4 steps of a tiny engine driven like the runtime, and whether it holds FP8."""
+    import tensorrt as trt
+    import torch
+
+    from families.qwen2_5_omni.model import build_engine
+
+    length, kv, dim = 16, cfg["num_key_value_heads"], cfg["head_dim"]
+    stream = io.BytesIO()
+    build_engine(weights, cfg, length, stream, **build_options)
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(stream.getvalue())
+    context = engine.create_execution_context()
+    info = (
+        engine.create_engine_inspector()
+        .get_engine_information(trt.LayerInformationFormat.JSON)
+        .lower()
+    )
+    cache_dtype = {
+        trt.float32: torch.float32,
+        trt.float16: torch.float16,
+        trt.bfloat16: torch.bfloat16,
+    }[engine.get_tensor_dtype("cache_k_0")]
+    assert engine.get_tensor_dtype("logits") == trt.float32
+    caches = [torch.zeros(1, kv, length, dim, device="cuda", dtype=cache_dtype) for _ in range(4)]
+    presents = [torch.zeros_like(cache) for cache in caches]
+    token = torch.zeros(1, dtype=torch.int32, device="cuda")
+    position = torch.zeros(1, dtype=torch.int32, device="cuda")
+    output = torch.zeros(1, cfg["vocab_size"], device="cuda")
+    tensors = {"input_ids": token, "position": position, "logits": output}
+    for layer in range(2):
+        tensors[f"cache_k_{layer}"], tensors[f"cache_v_{layer}"] = caches[2 * layer : 2 * layer + 2]
+        tensors[f"present_k_{layer}"], tensors[f"present_v_{layer}"] = presents[
+            2 * layer : 2 * layer + 2
+        ]
+    for tensor_name, tensor in tensors.items():
+        context.set_tensor_address(tensor_name, tensor.data_ptr())
+    rows = []
+    for step, token_id in enumerate((5, 17, 42, 7)):
+        token.fill_(token_id)
+        position.fill_(step)
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        for cache, present in zip(caches, presents):
+            cache.copy_(present)
+        rows.append(output.clone())
+    torch.cuda.synchronize()
+    return torch.cat(rows), "fp8" in info or "e4m3" in info, cache_dtype
+
+
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_fp8_projection_dequantizes_in_fp32_and_returns_the_build_type(precision):
+    """FP16 Dequantize outputs let TensorRT pick FP16-accumulating FP8 GEMMs (non-finite
+    logits on the 7B model); the projection must dequantize and multiply in FP32."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     if not torch.cuda.is_available():
+        pytest.skip("TensorRT network definition requires CUDA")
+    kind = {"fp16": trt.float16, "fp32": trt.float32}[precision]
+    builder = trt.Builder(trt.Logger(trt.Logger.ERROR))
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    value = network.add_input("x", kind, (1, 16))
+    weight = np.random.default_rng(0).standard_normal((4, 16)).astype(np.float32)
+    context = ThinkerQuantContext({"model.layers.0.mlp.up_proj": 0.1})
+    result = context.matmul(network, value, "model.layers.0.mlp.up_proj", weight, kind)
+    assert result.dtype == kind
+    layers = [network.get_layer(index) for index in range(network.num_layers)]
+    dequantize = [layer for layer in layers if layer.type == trt.LayerType.DEQUANTIZE]
+    matmul = [layer for layer in layers if layer.type == trt.LayerType.MATRIX_MULTIPLY]
+    assert len(dequantize) == 2 and len(matmul) == 1
+    assert all(layer.get_output(0).dtype == trt.float32 for layer in dequantize + matmul)
+
+
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_tiny_fp8_engine_has_fp8_weights_and_tracks_fp32(monkeypatch, precision):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
         pytest.skip("TensorRT build requires CUDA")
-    from families.qwen2_5_omni.model import build_engine
+    from families.qwen2_5_omni.model import PRECISIONS
 
     cfg, weights = _tiny_thinker()
     scales = {f"model.layers.{layer}.{stem}": 0.03 for layer in range(2) for stem in PROJECTIONS}
@@ -283,45 +357,31 @@ def test_tiny_fp8_engine_has_fp8_weights_and_tracks_fp32(monkeypatch):
     monkeypatch.setattr(quantization, "load_activation_scales", lambda cfg, weights: scales)
     recipe = thinker_quantization(cfg, weights, "fp8")
     assert len(recipe.input_scales) == 13 and len(recipe.weight_amax) == 6
-    length, kv, dim = 16, cfg["num_key_value_heads"], cfg["head_dim"]
-    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    logits = {}
-    for name, quant in (("fp32", None), ("fp8", recipe)):
-        stream = io.BytesIO()
-        build_engine(weights, cfg, length, stream, quant=quant)
-        engine = runtime.deserialize_cuda_engine(stream.getvalue())
-        context = engine.create_execution_context()
-        info = (
-            engine.create_engine_inspector()
-            .get_engine_information(trt.LayerInformationFormat.JSON)
-            .lower()
-        )
-        assert ("fp8" in info or "e4m3" in info) == (name == "fp8"), name
-        caches = [torch.zeros(1, kv, length, dim, device="cuda") for _ in range(4)]
-        presents = [torch.zeros(1, kv, length, dim, device="cuda") for _ in range(4)]
-        token = torch.zeros(1, dtype=torch.int32, device="cuda")
-        position = torch.zeros(1, dtype=torch.int32, device="cuda")
-        output = torch.zeros(1, cfg["vocab_size"], device="cuda")
-        tensors = {"input_ids": token, "position": position, "logits": output}
-        for layer in range(2):
-            tensors[f"cache_k_{layer}"], tensors[f"cache_v_{layer}"] = caches[
-                2 * layer : 2 * layer + 2
-            ]
-            tensors[f"present_k_{layer}"], tensors[f"present_v_{layer}"] = presents[
-                2 * layer : 2 * layer + 2
-            ]
-        for tensor_name, tensor in tensors.items():
-            context.set_tensor_address(tensor_name, tensor.data_ptr())
-        rows = []
-        for step, token_id in enumerate((5, 17, 42, 7)):
-            token.fill_(token_id)
-            position.fill_(step)
-            assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-            for cache, present in zip(caches, presents):
-                cache.copy_(present)
-            rows.append(output.clone())
-        torch.cuda.synchronize()
-        logits[name] = torch.cat(rows)
-    assert torch.isfinite(logits["fp8"]).all()
-    cosine = torch.nn.functional.cosine_similarity(logits["fp8"], logits["fp32"], dim=-1)
+    reference, has_fp8, _ = _run_tiny(cfg, weights)
+    assert not has_fp8
+    logits, has_fp8, cache_dtype = _run_tiny(
+        cfg, weights, quant=recipe, dtype=PRECISIONS[precision]
+    )
+    assert has_fp8
+    assert cache_dtype == {"fp16": torch.float16, "fp32": torch.float32}[precision]
+    assert torch.isfinite(logits).all()
+    cosine = torch.nn.functional.cosine_similarity(logits, reference, dim=-1)
     assert cosine.min() > 0.98, cosine
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_tiny_16bit_engine_has_a_16bit_cache_and_tracks_fp32(precision):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("TensorRT build requires CUDA")
+    from families.qwen2_5_omni.model import PRECISIONS
+
+    cfg, weights = _tiny_thinker()
+    reference, _, _ = _run_tiny(cfg, weights)
+    logits, has_fp8, cache_dtype = _run_tiny(cfg, weights, dtype=PRECISIONS[precision])
+    assert not has_fp8
+    assert cache_dtype == {"fp16": torch.float16, "bf16": torch.bfloat16}[precision]
+    assert torch.isfinite(logits).all()
+    cosine = torch.nn.functional.cosine_similarity(logits, reference, dim=-1)
+    assert cosine.min() > 0.99, cosine

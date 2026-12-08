@@ -135,6 +135,28 @@ benchmarks:
   # bundle's window, against the native model's (cosine and relative L2, as the encoders).
   token_score_parity: {suite: token-score-parity, suite_definition: uniref50-test-200, metric: vector_parity,
                        truncate_tokens: 254, gate: {field: logits, min_cosine: 0.999, max_relative_l2: 0.02}}
+  document_feature_parity:
+    suite: document-feature-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: document-words-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+      request:
+        normalized_boxes: true
+        words:
+          - {text: "Invoice", box: [0.1, 0.2, 0.32, 0.3]}
+          - {text: "Total", box: [0.35, 0.2, 0.58, 0.3]}
+          - {text: "42.00", box: [0.62, 0.2, 0.85, 0.3]}
   # Relative monocular depth (Depth Anything) against the native map on 50 COCO images: the family's E2E gate.
   # A quantized (NVFP4) candidate carries its weight error on every image: about twice the worst one measured on
   # this suite (correlation 0.9946, relative error 0.0174), as the robot-model gates are derived.
@@ -168,6 +190,8 @@ benchmarks:
           gate: {margin: 1.0}}
   flores_nllb: {suite: flores200-en-fr, suite_definition: flores200-en-fr-nllb-1012, metric: chrf, fit_prompt: true, min_new_tokens: 16,
           gate: {margin: 1.0}}
+  flores_translation: {suite: flores200-en-fr-translation, suite_definition: flores200-en-fr-translation-1012,
+          metric: chrf, fit_prompt: true, min_new_tokens: 16, gate: {margin: 1.0}}
   # RefCOCO grounding: the first box of the answer against the gold box (IoU >= 0.5).
   refcoco: {suite: refcoco, suite_definition: refcoco-val-1500, metric: box_iou50,
             gate: {margin: 1.5}}
@@ -235,6 +259,14 @@ tasks:
   image_video_text_to_text:
     absolute: [ocrbench]
     performance: {output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
+  # Audio and text to text (Qwen2-Audio): LibriSpeech clips prompted to transcribe verbatim.
+  audio_text_to_text:
+    absolute: [{name: librispeech, request: {prompt: "Transcribe the spoken English in this audio. Output only the transcription."}}]
+    performance: {output_grader: parity_wer}
+  # Video and text to text (LLaVA-OneVision video): OCRBench images repeated as 4-frame clips on both sides.
+  video_text_to_text:
+    absolute: [{name: ocrbench, request: {enable_thinking: null, num_frames: 4}}]
+    performance: {output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
 
   classification: &classify
     absolute: [imagenet]
@@ -250,6 +282,25 @@ tasks:
   text_to_token_features:
     <<: *encode
     reference: {options: {all_tokens: true}}
+  # Token/head-level classification logits (EuroBERT, privacy filter): conversion parity of the flat
+  # ``values`` logit tensor against the family's Transformers TokenClassification reference.
+  text_to_head_scores:
+    absolute: [encoder_parity]
+    performance: {output_grader: parity_vector}
+  text_translation:
+    absolute: [flores_translation]
+    performance: {suite: {from_benchmark: flores200-en-fr-translation},
+                  output_grader: parity_edit_distance, output_grader_params: {max_distance: 0.15}}
+  # Entity-pair relation classification (LUKE): profile states its relation-logit parity suite (config/models).
+  text_entity_pair_to_relation_scores:
+    performance: {output_grader: parity_top1}
+  # Document token feature encoders (LayoutLMv2, LayoutLMv3, LiLT): conversion parity of text token features
+  # on 20 seeded COCO images paired with normalized word boxes.
+  document_words_to_token_features:
+    absolute: [document_feature_parity]
+    performance: {output_grader: parity_vector}
+  document_encoding:
+    performance: {output_grader: parity_vector}
   embedding: &embed
     absolute: [sts, retrieval]
     performance: {output_grader: parity_vector}
@@ -261,6 +312,7 @@ tasks:
   image_features: &image_features
     performance: {output_grader: parity_numeric, output_grader_params: {min_cosine: 0.99}}
   image_to_token_and_pooled_features: *image_features
+  image_to_token_features: *image_features
 
   object_detection:
     absolute: [coco]
@@ -274,13 +326,21 @@ tasks:
   image_text_to_boxes:
     absolute: [coco_prompted]
     performance: {output_grader: parity_boxes}
+  # Prompted keypoint localization (ViTPose): profile states its keypoint parity benchmark (config/models).
+  image_text_to_points:
+    performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
+  document_layout:
+    performance: {output_grader: parity_boxes}
 
-  segmentation:
+  segmentation: &segment
     absolute: [ade20k]
     performance: {output_grader: parity_mask}
-  prompted_segmentation:
+  image_to_semantic_segmentation: *segment
+  prompted_segmentation: &point_segmentation
+    operation: segment_prompted
     absolute: [sam_point]
     performance: {output_grader: parity_mask, output_grader_params: {min_mask_iou: 0.7}}
+  image_points_to_masks: *point_segmentation
   text_prompted_segmentation:
     absolute: [sam3_text]
     performance: {output_grader: parity_numeric}
@@ -303,6 +363,12 @@ tasks:
                      gate: {margin: 2.0, relative_margin: 0.10}}]
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   text_to_audio: *generate_audio
+  text_to_speech:
+    supplementary: [{check: tts_intelligibility, suite: seedtts-en-200-plain, asr_model: openai/whisper-large-v3-turbo,
+                     asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9,
+                     gate: {margin: 2.0, relative_margin: 0.10}}]
+    performance: {suite: seedtts-en-200-plain, output_grader: parity_audio,
+                  measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   speech_to_speech:
     absolute: [speech_parity]
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
@@ -317,15 +383,15 @@ tasks:
     # both sides (latent replay), which makes them comparable pixel by pixel: how much further TRTMC is
     # from the native fp32 render of the first 10 prompts than the native half-precision run.
     supplementary: [{check: replay_parity, suite: partiprompts-30, informational: true, video_samples: 3,
-                     latent_replay_families: [flux, pixart, qwen_image, qwen_image2_1, z_image, chroma, wan_t2v],
+                     latent_replay_families: [flux, pixart, qwen_image, qwen_image2_1, z_image, chroma, wan_t2v, lcm],
                      parity_floor_samples: 10, max_psnr_gap_db: 3.0, max_ssim_gap: 0.05,
                      quantized_gap: {max_psnr_gap_db: 6.0, max_ssim_gap: 0.1},
                      fallback_min: {psnr_db: 19.0, ssim: 0.8}, min_pass_rate: 0.9},
                     # Text-to-image with caller latents when supported: GenEval-style (all 553 prompts over its six
                     # tags, OWLv2 detections and CLIP colors, exact counts), paired right/wrong per prompt, margin 5 points.
                     {check: geneval, suite: geneval-full,
-                     only_families: [flux, pixart, qwen_image, z_image, stable_diffusion, chroma, qwen_image2_1],
-                     latent_replay_families: [flux, pixart, qwen_image, qwen_image2_1, z_image, stable_diffusion, chroma],
+                     only_families: [flux, pixart, qwen_image, z_image, stable_diffusion, chroma, qwen_image2_1, lcm],
+                     latent_replay_families: [flux, pixart, qwen_image, qwen_image2_1, z_image, stable_diffusion, chroma, lcm],
                      detector: google/owlv2-base-patch16-ensemble,
                      detector_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d,
                      clip_model: openai/clip-vit-large-patch14, clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41,
@@ -342,7 +408,7 @@ tasks:
     performance: &media_policy {output_grader: parity_image, output_grader_params: {min_psnr: 0, min_ssim: -1},
                      measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   text_to_image: *generate_image  # image_generation under its Task SDK name
-  image_edit:  # edit inputs are model-specific: the catalog testcase
+  image_edit: &image_edit  # edit inputs are model-specific: the catalog testcase
     reference: {precision: bf16}
     # Edits of ten Imagenette images with the same initial noise on both sides (latent replay),
     # measured like image generation's replay parity (informational).
@@ -359,6 +425,7 @@ tasks:
                      dino_model: facebook/dino-vits16, dino_revision: abe3b354cb6a9b6f146096b14a4a9d7eecbcb4bd,
                      gate: {margin: 1.0}}]
     performance: *media_policy
+  images_text_to_image_edit: *image_edit  # image_edit under its Task SDK name
   world_model_generation:  # world-model inputs are model-specific: the catalog testcase
     reference: {precision: bf16}
     # 10 COCO images with the catalog's prompt, action, and camera, the same seed on both sides: video
@@ -372,6 +439,29 @@ tasks:
     # noise differently, so pixel fidelity and prompt following are not covered.
     supplementary: [{check: world_model_parity, suite: coco-initial-image-video-10, min_psnr_db: 5.0, min_ssim: 0.1}]
     performance: {<<: *media_policy, suite: coco-initial-image-video-1}
+  video_text_to_video_edit:
+    reference: {precision: bf16}
+    supplementary: [{check: world_model_parity, suite: coco-initial-image-video-10, min_psnr_db: 5.0, min_ssim: 0.1}]
+    performance: {<<: *media_policy, suite: coco-initial-image-video-1}
+  masked_video_text_to_video:
+    supplementary: [{check: world_model_parity, suite: coco-initial-image-video-10, min_psnr_db: 30.0, min_ssim: 0.95}]
+    performance: {<<: *media_policy, suite: coco-initial-image-video-1}
+  text_to_audio_video:
+    reference: {precision: bf16}
+    supplementary: [{check: geneval, entry: vbench-objects, suite: vbench-objects-20, metric: clip_t, video: true,
+                     detector: google/owlv2-base-patch16-ensemble,
+                     detector_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d,
+                     clip_model: openai/clip-vit-large-patch14, clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41,
+                     detector_threshold: 0.2, gate: {margin: 1.0}}]
+    performance: *media_policy
+  text_to_video:
+    reference: {precision: bf16}
+    supplementary: [{check: geneval, entry: vbench-objects, suite: vbench-objects-20, metric: clip_t, video: true,
+                     detector: google/owlv2-base-patch16-ensemble,
+                     detector_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d,
+                     clip_model: openai/clip-vit-large-patch14, clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41,
+                     detector_threshold: 0.2, gate: {margin: 1.0}}]
+    performance: *media_policy
 
   time_series_forecast: &forecast
     absolute: [etth1]
@@ -383,8 +473,29 @@ tasks:
   audio_to_class_scores:
     absolute: [audioset]
     performance: {output_grader: parity_top1}
+  audio_to_timed_labels:
+    performance: {output_grader: parity_vector}
+  spectrogram_to_audio:
+    performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  image_trimap_to_alpha:
+    performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
+  audio_codebook_tokens_to_audio:
+    performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  audio_codec:
+    performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  video_classification:
+    performance: {output_grader: parity_top1}
+  spectrogram_to_frame_features:
+    performance: {output_grader: parity_vector}
   text_image_to_relevance:
     absolute: [imagenette_zero_shot]
+    performance: {output_grader: parity_numeric}
+  text_video_to_relevance:
+    absolute: [{name: imagenette_zero_shot, letterbox: {image: [224, 224]}, request: {num_frames: 32}}]
+    performance: {output_grader: parity_numeric}
+  video_to_token_features:
+    performance: {output_grader: parity_vector}
+  text_prediction_positions_to_token_scores:
     performance: {output_grader: parity_numeric}
   masked_text_to_token_scores:
     absolute: [token_score_parity]
@@ -395,6 +506,12 @@ tasks:
   points_to_semantic_segmentation:  # the family's reference prepares the checkpoint (reference.prepare)
     absolute: [s3dis_area5]
     performance: {output_grader: parity_labels}
+  points_to_embedding:
+    performance: {output_grader: parity_vector}
+  spatial_features_to_class_scores:
+    performance: {output_grader: parity_vector}
+  structured_ranking:
+    performance: {output_grader: parity_vector}
   structured_decision:  # the family states its release implementation (reference.adapter)
     absolute: [decision_parity]
     performance: {output_grader: parity_numeric}
@@ -423,6 +540,7 @@ tasks:
   stereo_disparity:
     absolute: [disparity_parity]
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
-  monocular_geometry:
+  monocular_geometry: &geometry
     absolute: [geometry_parity]
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
+  image_to_metric_geometry: *geometry

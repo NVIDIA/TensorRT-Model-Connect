@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/bevfusion-bev
+
+reference:
+  requirements: families/bevfusion/requirements.txt
+  prepare: families/bevfusion/reference/prepare.py
+  adapter: families/bevfusion/reference/adapter.py
+  precision: fp32
+  mode: eager
+
+absolute: [spatial_score_parity]
+benchmarks:
+  spatial_score_parity:
+    suite: bevfusion-score-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: bevfusion-bev-maps-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/bevfusion/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: bevfusion-score-parity}

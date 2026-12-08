@@ -1,0 +1,11 @@
+{
+  "name": "cvt-13",
+  "hf_id": "microsoft/cvt-13",
+  "hf_revision": "84e365a5f6a5ca987486abb25f3d8e5265cdc44d",
+  "family": "cvt",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "cvt-13.bundle",
+  "testcases": [{"name": "cvt-13", "premerge": true}]
+}

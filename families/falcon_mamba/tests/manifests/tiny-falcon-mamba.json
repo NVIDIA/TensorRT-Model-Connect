@@ -1,0 +1,23 @@
+{
+  "name": "tiny-falcon-mamba",
+  "hf_id": "trl-internal-testing/tiny-FalconMambaForCausalLM",
+  "hf_revision": "32e6aa438302dfac0af01c357d268d631c3467ab",
+  "bundle": "tiny-falcon-mamba.bundle",
+  "family": "falcon_mamba",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "tiny-falcon-mamba-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of France is",
+        "A quick brown fox jumps over the lazy dog."
+      ]
+    }
+  ]
+}

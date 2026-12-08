@@ -50,7 +50,8 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
   if(DEFINED _hunyuan_sdk)
     if(TARGET TensorRTEdgeLLM::Core)
-      target_compile_definitions(test_hunyuan_contract PRIVATE TRTMC_HUNYUAN_EDGE_012=1)
+      target_compile_definitions(test_hunyuan_contract PRIVATE TRTMC_HUNYUAN_EDGE_012=1
+        TRTMC_HUNYUAN_TEST_RELEASE="${TRTMC_EDGELLM_RELEASE}")
     endif()
     target_compile_definitions(test_hunyuan_contract PRIVATE TRTMC_HAS_EDGE_LLM=1)
     target_include_directories(test_hunyuan_contract PRIVATE

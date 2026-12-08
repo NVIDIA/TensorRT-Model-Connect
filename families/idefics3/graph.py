@@ -10,8 +10,19 @@ import tensorrt as trt
 
 
 def add_constant(network, shape, values, dtype=np.float32):
+    """A constant of ``dtype``: a NumPy type, or a TensorRT type (bf16 is stored in fp32
+    and cast)."""
+    if isinstance(dtype, trt.DataType):
+        storage = np.float16 if dtype == trt.float16 else np.float32
+        data = np.ascontiguousarray(np.asarray(values, dtype=storage).reshape(shape))
+        output = network.add_constant(shape, data).get_output(0)
+        return output if output.dtype == dtype else network.add_cast(output, dtype).get_output(0)
     data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
     return network.add_constant(shape, data).get_output(0)
+
+
+def add_cast(network, tensor, dtype):
+    return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
 
 
 def add_sum(network, left, right):
@@ -63,7 +74,7 @@ def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None
     if matmul is not None:
         out = matmul(network, inp)
     else:
-        weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
+        weight = np.asarray(weight)
         shape = (1,) * (rank - 2) + tuple(weight.shape)
         constant = add_constant(network, shape, weight.reshape(shape), dtype=dtype)
         out = network.add_matrix_multiply(
@@ -72,13 +83,17 @@ def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None
     if bias is None:
         return out
     bias_shape = (1,) * (rank - 1) + (-1,)
-    bias = np.asarray(bias, dtype=dtype).reshape(bias_shape)
+    bias = np.asarray(bias).reshape(bias_shape)
     return network.add_elementwise(
         out, add_constant(network, bias.shape, bias, dtype=dtype), trt.ElementWiseOperation.SUM
     ).get_output(0)
 
 
 def add_conv2d(network, inp, weight, bias=None, stride=(1, 1), dtype=np.float32):
+    if isinstance(dtype, trt.DataType):
+        # The patch convolution runs once per view; it stays fp32 and its output takes ``dtype``.
+        output = add_conv2d(network, add_cast(network, inp, trt.float32), weight, bias, stride)
+        return add_cast(network, output, dtype)
     weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
     out_channels, _, kernel_h, kernel_w = weight.shape
     layer = network.add_convolution_nd(
@@ -140,23 +155,21 @@ def add_attention(network, query, key, value, *, num_heads, head_dim):
         layer.second_transpose = (0, 2, 1, 3)
         return layer.get_output(0)
 
+    # The product runs in the input type, as the reference's eager attention does;
+    # scaling and softmax run in fp32 in every precision.
     scores = network.add_matrix_multiply(
         to_heads(query, q_seq),
         trt.MatrixOperation.NONE,
         to_heads(key, kv_seq),
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
-    scale = add_constant(
-        network,
-        (1, 1, 1, 1),
-        np.full((1,), 1.0 / np.sqrt(head_dim)),
-        dtype=np.dtype(trt.nptype(scores.dtype)),
-    )
+    scores = add_cast(network, scores, trt.float32)
+    scale = add_constant(network, (1, 1, 1, 1), np.full((1,), 1.0 / np.sqrt(head_dim)))
     scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.PROD).get_output(0)
     weights = network.add_softmax(scores)
     weights.axes = 1 << 3
     context = network.add_matrix_multiply(
-        weights.get_output(0),
+        add_cast(network, weights.get_output(0), value.dtype),
         trt.MatrixOperation.NONE,
         to_heads(value, kv_seq),
         trt.MatrixOperation.NONE,

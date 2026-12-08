@@ -12,6 +12,17 @@ const test = require('node:test');
 const modelSupportInventoryPlugin = require('./index');
 const {collectModelSupportInventory} = modelSupportInventoryPlugin;
 
+test('structured ranking exposes a local recipe without unsupported CLI or HF claims', context => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'structured_ranking');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'structured_ranking');
+  assert.equal(recipe.label, 'Structured ranking');
+  assert.equal(recipe.recipeCount, 1);
+  assert.deepEqual(recipe.families[0].cliCommands, []);
+  assert.equal(recipe.hfUrl, null);
+});
+
 test('head-score recipes are discovered without hidden or vocabulary claims', () => {
   const root = repository();
   addTaskManifest(root, 'text_to_head_scores');
@@ -179,6 +190,7 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
     'pose_hypotheses_crops_to_refined_poses',
     'batch_series_to_point_forecast',
     'recurrent_tokens_to_logits',
+    'text_entity_pair_to_relation_scores',
     'text_to_audio_video',
   ]) addTaskManifest(root, task);
   const inventory = collectModelSupportInventory(root);
@@ -216,6 +228,19 @@ test('document layout recipes use the implemented layout command', (context) => 
   assert.deepEqual(recipe.families[0].cliCommands, ['layout']);
   assert.deepEqual(inventory.modelProfiles.find((profile) => profile.task === 'document_layout')
     .cliCommands, ['layout']);
+});
+
+test('audio codec recipes advertise both integer encode and decode commands', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_codec', 'beta');
+  const inventory = collectModelSupportInventory(root);
+  const profile = inventory.modelProfiles.find((item) => item.task === 'audio_codec');
+  assert.deepEqual(profile.cliCommands, ['decode-audio', 'encode-audio']);
+  const recipe = inventory.taskRecipes.find((item) => item.task === 'audio_codec');
+  assert.equal(recipe.category, 'Audio');
+  assert.equal(recipe.hfUrl, null);
+  assert.deepEqual(recipe.families[0].cliCommands, ['encode-audio', 'decode-audio']);
 });
 
 test('rejects unknown Tasks including inherited object property names', (context) => {
@@ -295,4 +320,74 @@ test('requires the complete family shape', () => {
   const root = repository();
   fs.rmSync(path.join(root, 'families', 'beta', 'runtime', 'CMakeLists.txt'));
   assert.throws(() => collectModelSupportInventory(root), /missing families\/beta\/runtime/);
+});
+
+
+test('maps ordered video classification to its implemented command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'video_classification';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['classify-video']);
+});
+
+test('maps document encoding to its structured-input CLI', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'document_encoding';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['encode-document']);
+});
+
+test('maps audio frame features to its implemented command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'audio_features';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['extract-audio-features']);
+});
+
+test('maps multi-vector retrieval to its query and image command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'multi_vector_retrieval';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['retrieve-embeddings']);
+});
+
+test('conditioned forecast recipes expose the structured forecast command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'conditional_time_series_forecast');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'conditional_time_series_forecast');
+  assert.equal(recipe.label, 'Conditioned time-series forecasting');
+  assert.deepEqual(recipe.families[0].cliCommands, ['forecast-conditioned']);
+});
+
+test('maps keypoint detection to its implemented region-aware command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'keypoint_detection';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['detect-keypoints']);
+});
+
+test('maps video-language generation to its ordered-frame command', () => {
+  const root = repository();
+  const manifest = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(manifest));
+  payload.task = 'video_language_generation';
+  fs.writeFileSync(manifest, JSON.stringify(payload));
+  const [profile] = collectModelSupportInventory(root).modelProfiles;
+  assert.deepEqual(profile.cliCommands, ['describe-video']);
 });

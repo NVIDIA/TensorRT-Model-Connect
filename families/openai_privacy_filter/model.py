@@ -3,8 +3,9 @@
 
 """Bundle builder for the privacy-filter token classifiers.
 
-The bundle carries one FP32 engine (``input_ids [T] -> logits [T, labels]``,
-``1 <= T <= max_sequence_length``), the checkpoint's ``tokenizer.json`` and a
+The bundle carries one engine (``input_ids [T] -> logits [T, labels]``,
+``1 <= T <= max_sequence_length``) whose GEMMs run in the requested precision
+(``fp16`` by default, ``bf16`` or ``fp32``), the checkpoint's ``tokenizer.json`` and a
 ``runtime.json`` with the vocabulary size, the label names in output-column
 order and the sequence bound. The runtime returns the raw per-token logits
 through ``text_to_head_scores``.
@@ -27,12 +28,18 @@ TASK = "text_to_head_scores"
 # Default engine bound: the checkpoints' pre-extension context length.
 DEFAULT_MAX_SEQUENCE_LENGTH = 4096
 OPTIMIZATION_PROFILE_OPT_LENGTH = 512
+# Precisions of the GEMMs; the residual stream, router and logits are float32 in all of them.
+PRECISIONS = ("fp16", "bf16", "fp32")
 
 
-def _build_engine(config: ModelConfig, model_dir: Path, max_length: int, verbose: bool) -> bytes:
+def _build_engine(
+    config: ModelConfig, model_dir: Path, max_length: int, precision: str, verbose: bool
+) -> bytes:
     import tensorrt as trt
 
     from .graph import INPUT_NAME, build_network
+
+    dtype = {"fp16": trt.float16, "bf16": trt.bfloat16, "fp32": trt.float32}[precision]
 
     weights = load_weights(model_dir, config)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -42,7 +49,7 @@ def _build_engine(config: ModelConfig, model_dir: Path, max_length: int, verbose
     builder_config.builder_optimization_level = 3
     # Float32 GEMMs must not round their inputs to TF32.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    graph = build_network(network, config, weights, max_length)
+    graph = build_network(network, config, weights, max_length, dtype)
     profile = builder.create_optimization_profile()
     profile.set_shape(
         INPUT_NAME, (1,), (min(OPTIMIZATION_PROFILE_OPT_LENGTH, max_length),), (max_length,)
@@ -60,8 +67,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError(f"{FAMILY} supports only the trt backend")
     if request.task != TASK:
         raise ValueError(f"{FAMILY} supports only the {TASK} task")
-    if str(request.precision).lower() != "fp32":
-        raise ValueError(f"{FAMILY} builds float32 engines only (precision fp32)")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS:
+        raise ValueError(f"{FAMILY} builds {', '.join(PRECISIONS)} engines, got {precision!r}")
     if request.quantization not in (None, "none"):
         raise NotImplementedError(f"{FAMILY} does not support quantization")
     if request.fp32_layers:
@@ -95,7 +103,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     tokenizer = model_dir / "tokenizer.json"
     if not tokenizer.is_file():
         raise FileNotFoundError(f"{FAMILY} requires the checkpoint's tokenizer.json")
-    plan = _build_engine(config, model_dir, max_length, bool(request.verbose))
+    plan = _build_engine(config, model_dir, max_length, precision, bool(request.verbose))
     writer.set_header(family="openai_privacy_filter", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer.read_bytes())

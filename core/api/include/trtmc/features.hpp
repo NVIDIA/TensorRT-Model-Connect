@@ -76,6 +76,11 @@ struct TextPairToPretrainingRelationScoresRequest {
     std::string first;
     std::string second;
 };
+using EntityByteSpan = trtmc_entity_byte_span_v1;
+struct TextEntityPairToRelationScoresRequest {
+    std::string text;
+    EntityByteSpan subject, object;
+};
 struct TextToReplacedTokenScoresRequest {
     TextSource text;
 };
@@ -588,6 +593,10 @@ feature_request(const ImageToClassScoresRequest& input) {
 
 // The template only repeats ownership and C-table invocation. Each trait below
 // fixes a distinct request, result, interface ID and table; no runtime type guessing.
+inline auto feature_request(const TextEntityPairToRelationScoresRequest& input) {
+    return trtmc_text_entity_pair_to_relation_scores_request_v1{c_string(input.text), input.subject,
+                                                                input.object};
+}
 template <class Traits>
 class FeatureTask {
   public:
@@ -673,6 +682,12 @@ struct TextPairToPretrainingRelationScoresTraits {
     using Request = TextPairToPretrainingRelationScoresRequest;
     using Result = LabelScoresResult;
     using Table = trtmc_text_pair_to_pretraining_relation_scores_api_v1;
+};
+struct TextEntityPairToRelationScoresTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES;
+    using Request = TextEntityPairToRelationScoresRequest;
+    using Result = LabelScoresResult;
+    using Table = trtmc_text_entity_pair_to_relation_scores_api_v1;
 };
 struct TextToReplacedTokenScoresTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_TEXT_TO_REPLACED_TOKEN_SCORES;
@@ -764,6 +779,8 @@ using TitleBodyToEmbedding = detail::FeatureTask<detail::TitleBodyToEmbeddingTra
 using MaskedTextToTokenScores = detail::FeatureTask<detail::MaskedTextToTokenScoresTraits>;
 using TextPairToPretrainingRelationScores =
     detail::FeatureTask<detail::TextPairToPretrainingRelationScoresTraits>;
+using TextEntityPairToRelationScores =
+    detail::FeatureTask<detail::TextEntityPairToRelationScoresTraits>;
 using TextToReplacedTokenScores = detail::FeatureTask<detail::TextToReplacedTokenScoresTraits>;
 using TextPredictionPositionsToTokenScores =
     detail::FeatureTask<detail::TextPredictionPositionsToTokenScoresTraits>;

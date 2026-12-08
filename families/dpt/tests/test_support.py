@@ -80,7 +80,7 @@ def test_model_type_resolves_to_monocular_depth():
     assert support is not None
     assert support.tasks == ("monocular_depth",)
     assert support.default_task == "monocular_depth"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_architecture_also_resolves():

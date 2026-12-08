@@ -64,6 +64,20 @@ batching, tensor/context parallelism, videos, tools, and conversation histories
 are rejected. Image resizing uses Pillow-compatible bicubic filtering to
 384 by 384; RGB input is normalized with the checkpoint's channel statistics.
 
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantized builds. The
+model is small (about 0.25B parameters: a ViT-B/16 vision encoder over 577
+patch tokens and a 12-layer, width 768 text decoder) and runs at batch 1; the
+decoder recomputes at most 64 positions per step (the manifest capacity). At
+this size the time goes to kernel launches and small GEMMs, not to weight
+reads. The vision projections run in the family's FP32 plugins, and there is
+no 16-bit build for FP8 to start from. The closest measured precedent is
+`facebook/bart-base` (width 768, 6 + 6 layers): FP8 on its fp16 engine was
+0.93x (B200) and 0.94x (B300) of fp16 end to end and was not shipped (see
+`families/bart/README.md`). NVFP4 saves weight reads only, which do not bound
+this model. Not measured on GPU for this family.
+
 ## Validation
 
 The family manifest pins the checkpoint revision and declares the immutable

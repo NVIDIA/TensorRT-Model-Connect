@@ -1,0 +1,3 @@
+<start_of_turn>user
+Summarize in one sentence: The city planted 300 trees along three bus routes last spring. The project aims to give riders more shade while they wait during the summer.<end_of_turn>
+<start_of_turn>model

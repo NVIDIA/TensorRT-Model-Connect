@@ -15,7 +15,70 @@ Use `--edge-builder-python /absolute/path/to/python` on `trtmc internvl build`
 to select compatible wheel- or source-installed tools without changing MC's
 Python dependencies. A build does not install anything or cross-compile.
 
-## 0.12 image and decoder profiles
+## 0.12.1: SDK, Python builder, and prepared FP8
+
+During the migration, select the native SDK with
+`-DTRTMC_EDGELLM_RELEASE=0.12.1`. Install the matching Python builder in
+a separate environment. For example, use
+`python -m pip install 'tensorrt-edgellm[builder]==0.12.1'` and install
+the TensorRT Python bindings matching the SDK. Model Connect probes its
+current Python interpreter by default. To use a different environment,
+pass its absolute interpreter path to `--edge-builder-python`. The wheel
+includes Python tools and native runtime libraries, not the C++ development
+headers and static libraries. On the original InternVL3-1B FP16
+checkpoint, this wheel and the source-built SDK produced an Edge bundle
+that matched the independent FP32 image and text token IDs on SM80.
+
+Original InternVL3 HF FP16 and published group128 GEMM AWQ checkpoints use
+the direct builder. AWQ needs a native SDK built with all INT4 kernels
+(`TRTMC_EDGELLM_ALL_KERNELS=ON`) and a builder environment with PyTorch
+for the original tensor-only shards. Leave `--quantization` unset on a
+published AWQ checkpoint to preserve its packed values. Python callers
+explicitly requesting `int4_awq` also use the same weights on native
+fallback. A conflicting explicit weight format is rejected.
+InternVL3.5 HF FP16 and prepared ModelOpt FP8 checkpoints
+use the ONNX flow: enable `TRTMC_EDGELLM_ONNX=ON` and install the release's
+`onnx` extra in the matching builder environment (Transformers 5.17.0).
+Keep Model Connect's reference environment separate.
+
+For prepared static FP8, pass the HF-native checkpoint **with its calibrated
+decoder weights and scales**, not the original dense checkpoint. Vision,
+the output head and the KV cache remain dense. The native TensorRT fallback
+consumes the same packed decoder weights and scales without ONNX or
+recalibration. This differs from native self-quantization of an original
+checkpoint.
+
+Measured results below use batch 1, TP1, context 4096, the vehicle image
+and the raw continuation. The raw-text NED limit is 0.15.
+
+| Checkpoint and format | Result on these two inputs |
+| --- | --- |
+| InternVL3 1B/2B and InternVL3.5 1B/2B/4B/8B, FP16 | Edge and native passed both checks. |
+| InternVL3-14B, FP16 | Edge and native on SM100 passed both checks. |
+| InternVL3.5-14B, FP16 | Edge on SM103 and the native fallback on SM80 passed both checks. The SM80 Edge build hit the allocation limit below. |
+| InternVL3-8B, FP16 | Edge passed both. Native matched the image but missed raw text (NED 0.500). |
+| Published InternVL3 1B/2B/8B/14B, group128 AWQ | Both backends passed against each checkpoint's own dequantized FP32 reference. Native 8B raw text passed at NED 0.147; it was not token-exact. |
+| InternVL3 1B/2B/8B and InternVL3.5 1B/2B/4B/8B, prepared FP8 | Edge passed the decoded image and visual-health checks, but raw text failed. Native passed both except InternVL3-2B raw text (NED 0.361). |
+
+For InternVL3.5-14B FP16 at context 4096, the 0.12.1 ONNX decoder builder
+requested one 51,468,871,936-byte allocation on x86-64 SM80 with CUDA 13.3
+and TensorRT 11.4.0.106. When total GPU memory is below that allocation on
+this profile, Model Connect warns and tries native TensorRT. This is a
+lower bound for this build, not a minimum VRAM claim for other profiles.
+
+With prepared FP8, both 14B checkpoints passed the Edge image check but
+returned only ` Paris` on the raw prompt. Text NED was 0.844
+for InternVL3 on SM103 and 0.872 for InternVL3.5 on SM120. The official
+Edge runner reproduced both on the same engines. The native fallbacks for
+InternVL3 on SM100 and InternVL3.5 on SM120 passed both checks using the
+corresponding prepared weights; image and raw token IDs were exact.
+
+The official runner reproduced the raw-text issue on the original 1B FP8
+engine: prefill logits were finite, but every logit was NaN at the first
+decode step. The ONNX route stays runnable; successful execution is not an
+accuracy pass. Regular GPU results do not qualify the separate Safety SDK.
+
+## 0.12.0 image and decoder profiles
 
 The original InternVL3 HF checkpoint uses the direct LLM and visual builder.
 The visual profile keeps the source processor's patch limits and reserves

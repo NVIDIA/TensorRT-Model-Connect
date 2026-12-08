@@ -1,0 +1,25 @@
+{
+  "name": "glm4.1v-9b-thinking",
+  "hf_id": "zai-org/GLM-4.1V-9B-Thinking",
+  "hf_revision": "3c1471e51dc811b589d4d12b1c1c7c1c941267c2",
+  "family": "glm4v",
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "image_height": 224,
+  "image_width": 224,
+  "trust_remote_code": false,
+  "bundle": "glm4.1v-9b-thinking.bundle",
+  "testcases": [{
+    "name": "glm4.1v-9b-thinking-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "max_new_tokens": 16,
+    "use_chat_template": true,
+    "vision_atol": 0.003,
+    "vision_rtol": 0.001,
+    "prompts": ["Describe this image in one sentence.", "Describe this image in one sentence.",
+                "What colors are visible?", "Describe this image in one sentence."]
+  }]
+}

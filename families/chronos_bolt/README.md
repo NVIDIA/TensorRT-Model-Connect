@@ -3,19 +3,24 @@
 This family builds Chronos-Bolt forecasters (`amazon/chronos-bolt-tiny` in the
 manifests; mini, small and base build from the same code path) for
 `series_to_quantile_forecast` as one TensorRT engine: a T5 encoder-decoder, batch 1,
-context 2048, fp32 (default) or fp16. The family has no quantized build.
+context 2048, fp32 (default) or fp16, and FP8 on the fp16 graph
+(`quantization=fp8`, see below).
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization on top of the fp16 graph was built and measured on
-TensorRT 11.4 (and 11.1) for the four Chronos-Bolt models. It is not shipped:
-at batch 1 FP8 is 0.99x of fp16 for tiny (the manifest model) and 1.05x to
-1.12x for small and base, and the forecast deviation from the reference grows
-about 10x over fp16. This section records the recipe and the numbers, so that
-the study does not have to be repeated. The FP8 code was not merged; this
-family has no FP8 build.
+`--precision fp16 --quantization fp8` quantizes the original checkpoint at build
+time. The default build is unchanged (fp32, no quantization). FP8 with fp32, with
+`fp32_layers` and with an already quantized checkpoint (`hf_quant_config.json`,
+`quantization_config` or `weight_scale` tensors) is refused, and so is a model
+config without calibrated scales.
 
-### Recipe that was measured
+```sh
+trtmc build amazon/chronos-bolt-tiny -o chronos-bolt-tiny-fp8.bundle \
+    --revision a0e552de83495b5c28c14c71c374f3e33280b340 \
+    --task series_to_quantile_forecast --precision fp16 --quantization fp8
+```
+
+### Recipe
 
 No FP8 or NVFP4 checkpoint of Chronos-Bolt exists on the Hub (only the fp32
 checkpoints and community ONNX exports), and no official quantization config
@@ -25,53 +30,60 @@ exists for it. Each quantized linear is built as
 
 | Choice | Decision |
 |---|---|
-| Quantized | encoder self-attention q/k/v and feed-forward `wi`, `wo`; decoder cross-attention k/v and feed-forward `wi`, `wo` (tiny and mini 24, small 36, base 72 modules) |
-| Not quantized | attention output `o` (FP8 after the fused attention does not build on TensorRT 11.4; it builds on 11.1), decoder self-attention and cross-attention q (one row), patch embedding, quantile head, norms, attention, instance normalization |
-| Weight scale | per tensor, amax / 448, at build time |
-| Activation scale | static, per tensor; ModelOpt `FP8_DEFAULT_CFG` (max calibration) on 512 public windows (`monash_electricity_hourly`, `m4_daily`), not the evaluation data |
-| Dequantize type | fp16; no non-finite value |
+| Quantized | encoder self-attention q/k/v (one shared input scale) and feed-forward `wi`, `wo`; decoder cross-attention k/v (one shared input scale) and feed-forward `wi`, `wo` (tiny and mini 24, small 36, base 72 modules) |
+| Not quantized | attention output `o` (an FP8 Quantize right after the fused attention does not build on TensorRT 11.4), decoder self-attention and cross-attention q (one row), patch embedding, quantile head, norms, attention, instance normalization |
+| Weight scale | per tensor, amax / 448, at build time (FP8 weights are not stored) |
+| Activation scale | static, per tensor; ModelOpt `FP8_DEFAULT_CFG` (max calibration) on 512 windows of `monash_electricity_hourly` and `m4_daily` (`autogluon/chronos_datasets` revision `eeecad0b82a8c237e212ce6f8d1abecb513e2cec`, seed 0), not the evaluation data; stored in `fp8_activation_scales.json` for tiny, mini, small and base, keyed by the model config and two weight sums |
+| Outlier rule | a projection whose input scale is above 20x the median of the same projection in the other blocks is stored as `null` and stays fp16; none in the four models |
+| Dequantize type | fp16 (no non-finite value); the remaining fp16 matmuls keep their fp32 accumulation |
 
 ### Results
 
-TensorRT 11.4.0.106, B200 and B300, CUDA graph replay, median of interleaved
-rounds; quality on 414 M4 hourly and 862 traffic held-out series (TensorRT
-11.4, B200). Deviation is the mean absolute difference to the reference
-`ChronosBoltPipeline` (fp32), divided by the MASE scale of each series.
+TensorRT 11.4.0.106, batch 1, CUDA graph replay, median of 21 interleaved rounds,
+ms; B200 / B300. The default build is fp32.
 
-| Item | fp16 | FP8 | FP8 vs fp16 |
-|---|---|---|---|
-| tiny, batch 1, B200 / B300 | 0.228 / 0.232 ms | 0.231 / 0.235 ms | 0.99x / 0.99x |
-| mini, batch 1, B200 / B300 | 0.343 / 0.323 ms | 0.339 / 0.324 ms | 1.01x / 1.00x |
-| small, batch 1, B200 / B300 | 0.437 / 0.466 ms | 0.400 / 0.418 ms | 1.09x / 1.12x |
-| base, batch 1, B200 / B300 | 0.980 / 0.950 ms | 0.903 / 0.902 ms | 1.09x / 1.05x |
-| base, batch 32, B200 / B300 (study-only batched graph) | 2.587 / 2.475 ms | 2.288 / 2.160 ms | 1.13x / 1.15x |
-| Plan size, tiny / base (B200) | 17.7 / 394.9 MiB | 12.5 / 253.2 MiB | -29% / -36% |
-| base M4 hourly MASE (reference 0.8365) | 0.8366 | 0.8383 | +0.2% |
-| base M4 hourly deviation | 0.0035 | 0.033 | 9.5x |
-| MASE and WQL, all models and sets | within 0.04% of the reference | within 0.7% of the reference | - |
-| Non-finite forecasts (1276 held-out and 12 stress series, 4 models) | 0 | 0 | - |
+| Model | fp32 (default) | fp16 | FP8 | FP8 vs fp32 | FP8 vs fp16 | plan fp32 / fp16 / FP8 (MiB) |
+|---|---|---|---|---|---|---|
+| tiny (manifest) | 0.372 / 0.356 | 0.228 / 0.230 | 0.237 / 0.233 | 1.57x / 1.52x | 0.96x / 0.99x | 34.1 / 17.7 / 12.5 |
+| mini | 0.492 / 0.514 | 0.287 / 0.268 | 0.283 / 0.271 | 1.74x / 1.90x | 1.01x / 0.99x | 82.5 / 42.0 / 29.4 |
+| small | 1.018 / 0.982 | 0.436 / 0.459 | 0.420 / 0.412 | 2.42x / 2.38x | 1.04x / 1.11x | 183.7 / 92.9 / 61.5 |
+| base | 2.554 / 2.497 | 0.985 / 0.947 | 0.928 / 0.900 | 2.75x / 2.77x | 1.06x / 1.05x | 786.0 / 394.9 / 253.2 |
 
-TensorRT 11.1 (B200, base, batch 1): fp16 0.995 ms, FP8 0.896 ms (1.11x), same
-quality within noise.
+Quality against the original fp32 model (`ChronosBoltPipeline`), all 414 M4
+hourly (horizon 48) and 862 traffic (horizon 24) series, not used for
+calibration; MASE with the median quantile (season 24), WQL over 9 quantiles.
+Deviation is the mean absolute difference to the reference forecast divided by
+the MASE scale of each series. B200; B300 gives the same numbers within 0.0001.
 
-### Why it is not shipped
+| Model | Data | Reference MASE / WQL | fp16 MASE / WQL | FP8 MASE / WQL | deviation fp16 / FP8 |
+|---|---|---|---|---|---|
+| tiny | M4 hourly | 0.9313 / 0.02103 | 0.9312 / 0.02103 | 0.9276 / 0.02097 | 0.0039 / 0.067 |
+| tiny | traffic | 0.8835 / 0.2575 | 0.8837 / 0.2575 | 0.8795 / 0.2563 | 0.0007 / 0.014 |
+| mini | M4 hourly | 0.9227 / 0.02439 | 0.9227 / 0.02440 | 0.9254 / 0.02428 | 0.0036 / 0.041 |
+| mini | traffic | 0.8357 / 0.2436 | 0.8356 / 0.2435 | 0.8326 / 0.2428 | 0.0007 / 0.011 |
+| small | M4 hourly | 0.8665 / 0.02034 | 0.8668 / 0.02034 | 0.8700 / 0.02056 | 0.0035 / 0.042 |
+| small | traffic | 0.8603 / 0.2519 | 0.8604 / 0.2519 | 0.8626 / 0.2526 | 0.0007 / 0.010 |
+| base | M4 hourly | 0.8365 / 0.02532 | 0.8366 / 0.02532 | 0.8380 / 0.02544 | 0.0035 / 0.033 |
+| base | traffic | 0.7845 / 0.2315 | 0.7845 / 0.2315 | 0.7845 / 0.2314 | 0.0007 / 0.009 |
 
-- No gain for tiny and mini, including the manifest model.
-- 5% to 12% for small and base at batch 1. At batch 1 the encoder GEMMs have
-  129 rows and the decoder GEMMs 1 row, so the time is mostly per-kernel cost
-  (about 100 to 270 kernels); FP8 only cuts the GEMM share.
-- The forecast deviation from the reference is about 10x the fp16 deviation.
+MASE and WQL stay within 0.5% of the reference (some better, some worse), but
+the forecast moves about 10x to 20x more than with fp16. No non-finite forecast
+on the 1276 held-out series and 12 stress series (constant, one or eight observed values,
+levels scaled by 1e7 and 1e-7, spikes, a level shift, a random walk, noise, half
+missing) for any model. TensorRT 11.1
+(B200) builds the FP8 engines with no non-finite forecast.
+
+### Test
+
+The premerge case `chronos-bolt-tiny-official-fp8` checks the forecast of the
+manifest input against the reference pipeline with a relative L2 bound of 3.5e-4
+and a pointwise bound of 0.085 (FP8: 2.0e-4 and 0.053 on B200 and B300). Builds
+with the activation scales multiplied by 0.1 (1.6e-3, 0.51) and 0.3 (5.9e-4, 0.12)
+fail it. Scales x3 give 8.6e-5 and 0.027 and pass: in e4m3, larger scales only lose
+resolution near zero.
 
 ### NVFP4 (not tried)
 
 At batch 1 the GEMMs have 129 rows or fewer and the time is bound by kernel
 count, not by weight reads. FP8 already shows that halving the weight bytes
-gives 0% to 12%, so 4-bit weights cannot pay here.
-
-### When to revisit
-
-- The family accepts batch above 1 (FP8 gives 1.13x to 1.15x for base at
-  batch 32).
-- A TensorRT release after 11.4 that builds FP8 on the attention output
-  projection after the fused attention (more GEMM time in FP8).
-- A calibration that brings the forecast deviation close to the fp16 level.
+gives 0% to 11% over fp16, so 4-bit weights cannot pay here.

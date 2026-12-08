@@ -69,6 +69,7 @@ from .checkpoint_mapper import WeightDict
 from .parallel import ParallelConfig, normalize_parallel_config
 from . import graph_ops
 from . import magpie_tokenizer
+from .quantization import calibrate_magpie, configure_quantized_build, make_matmul_fn
 
 
 if TYPE_CHECKING:
@@ -393,6 +394,12 @@ class _MagpieTTSModel:
         weights["_xa_n_heads"] = xa_n_heads
         weights["_xa_d_head"] = xa_d_head
         weights["_enc_kernel_size"] = enc_kernel_size
+        # A ModelOpt / NeMo quantized checkpoint stores scale or amax tensors next to the
+        # weights; FP8 self-quantization refuses it (see quantization.calibrate_magpie).
+        weights["_quantized_tensors"] = sorted(
+            key for key in state_dict
+            if key.endswith(("_scale", "_amax", ".amax")) or "_quantizer." in key
+        )[:3]
 
         # --- Encoder weights ---
         weights["enc_pos_embedding"] = _to_np(state_dict["encoder.position_embeddings.weight"])
@@ -635,6 +642,7 @@ class _MagpieTTSModel:
         trt_config = builder.create_builder_config()
         trt_config.builder_optimization_level = 1
         trt_config.clear_flag(trt.BuilderFlag.TF32)
+        configure_quantized_build(trt_config, quant_ctx)
 
         # Dynamic inputs: seq_len varies from 1 (decode) to ctx_len (prefill)
         input_embed = network.add_input("input_embed", trt.float32, (-1, hidden))
@@ -813,6 +821,7 @@ class _MagpieTTSModel:
                 cross_attn_prior=layer_prior,
                 dtype=layer_np_dtype,
                 cross_kv_projected=cross_kv_projected,
+                quant_ctx=quant_ctx,
             )
             hidden_state = result["hidden"]
             present_k_outputs.append(result["present_k"])
@@ -908,6 +917,7 @@ class _MagpieTTSModel:
         weights: WeightDict,
         *,
         precision: str = "fp32",
+        quant_ctx=None,
         verbose: bool = False,
     ) -> bytes | None:
         """Build the MagpieTTS text encoder plan."""
@@ -917,7 +927,9 @@ class _MagpieTTSModel:
             and 12 in {int(layer) for layer in config.raw.get("_fp32_layers", ())}
             else precision
         )
-        return _build_magpie_encoder(weights, precision=encoder_precision, verbose=verbose)
+        return _build_magpie_encoder(
+            weights, precision=encoder_precision, quant_ctx=quant_ctx, verbose=verbose
+        )
 
     def build_extra_engines(
         self,
@@ -1004,7 +1016,7 @@ class _MagpieTTSModel:
 
 
 def _build_magpie_encoder(
-    weights: WeightDict, *, precision: str = "fp32", verbose: bool = False
+    weights: WeightDict, *, precision: str = "fp32", quant_ctx=None, verbose: bool = False
 ) -> bytes:
     """Build the MagpieTTS text encoder TRT engine.
 
@@ -1036,6 +1048,7 @@ def _build_magpie_encoder(
     tc = builder.create_builder_config()
     tc.builder_optimization_level = 1
     tc.clear_flag(trt.BuilderFlag.TF32)
+    configure_quantized_build(tc, quant_ctx)
 
     eps_tensor = graph_ops.add_constant(
         network, (1, 1), np.array([1e-5], dtype=work_np_dtype), dtype=work_np_dtype
@@ -1088,6 +1101,8 @@ def _build_magpie_encoder(
             num_heads=enc_heads,
             seq_length=max_pos,
             dtype=work_np_dtype,
+            quant_ctx=quant_ctx,
+            weight_prefix=pfx,
         )
 
         # Residual
@@ -1163,6 +1178,8 @@ def _add_causal_self_attention(
     num_heads,
     seq_length,
     dtype=np.float32,
+    quant_ctx=None,
+    weight_prefix="",
 ):
     """Full-sequence causal self-attention (no KV cache).
 
@@ -1172,17 +1189,12 @@ def _add_causal_self_attention(
     Uses a lower-triangular causal mask constant.
     """
     head_dim = hidden_size // num_heads
+    matmul = make_matmul_fn(network, dtype, quant_ctx, graph_ops)
 
     # Q, K, V projections: [seq, hidden] @ [hidden, hidden] = [seq, hidden]
-    q = graph_ops.add_matmul_rhs_constant(
-        network, hidden, hidden_size, hidden_size, w_q, dtype=dtype
-    )
-    k = graph_ops.add_matmul_rhs_constant(
-        network, hidden, hidden_size, hidden_size, w_k, dtype=dtype
-    )
-    v = graph_ops.add_matmul_rhs_constant(
-        network, hidden, hidden_size, hidden_size, w_v, dtype=dtype
-    )
+    q = matmul(hidden, hidden_size, hidden_size, w_q, f"{weight_prefix}.w_q")
+    k = matmul(hidden, hidden_size, hidden_size, w_k, f"{weight_prefix}.w_k")
+    v = matmul(hidden, hidden_size, hidden_size, w_v, f"{weight_prefix}.w_v")
 
     context_flat = graph_ops.add_attention_from_rows(
         network,
@@ -1197,9 +1209,7 @@ def _add_causal_self_attention(
     )
 
     # Output projection
-    out = graph_ops.add_matmul_rhs_constant(
-        network, context_flat, hidden_size, hidden_size, w_o, dtype=dtype
-    )
+    out = matmul(context_flat, hidden_size, hidden_size, w_o, f"{weight_prefix}.w_o")
 
     return out
 
@@ -1425,6 +1435,7 @@ def _add_magpie_decoder_layer(
     cross_attn_prior=None,
     dtype=np.float32,
     cross_kv_projected=False,
+    quant_ctx=None,
 ):
     """Single MagpieTTS decoder layer with dynamic seq_len support.
 
@@ -1439,6 +1450,7 @@ def _add_magpie_decoder_layer(
     """
     attention_size = hidden_size
     xa_attention_size = xa_n_heads * xa_d_head  # 1 * 128 = 128
+    matmul = make_matmul_fn(network, dtype, quant_ctx, graph_ops)
 
     # --- Self-attention ---
     normed = graph_ops.add_layer_norm(
@@ -1451,15 +1463,9 @@ def _add_magpie_decoder_layer(
         dtype=dtype,
     )
 
-    q = graph_ops.add_matmul_rhs_constant(
-        network, normed, hidden_size, attention_size, weights[f"{prefix}.w_q"], dtype=dtype
-    )
-    k = graph_ops.add_matmul_rhs_constant(
-        network, normed, hidden_size, attention_size, weights[f"{prefix}.w_k"], dtype=dtype
-    )
-    v = graph_ops.add_matmul_rhs_constant(
-        network, normed, hidden_size, attention_size, weights[f"{prefix}.w_v"], dtype=dtype
-    )
+    q = matmul(normed, hidden_size, attention_size, weights[f"{prefix}.w_q"], f"{prefix}.w_q")
+    k = matmul(normed, hidden_size, attention_size, weights[f"{prefix}.w_k"], f"{prefix}.w_k")
+    v = matmul(normed, hidden_size, attention_size, weights[f"{prefix}.w_v"], f"{prefix}.w_v")
 
     present_k = k
     present_v = v
@@ -1484,9 +1490,7 @@ def _add_magpie_decoder_layer(
     )
 
     # Output projection + residual
-    sa = graph_ops.add_matmul_rhs_constant(
-        network, cf, attention_size, hidden_size, weights[f"{prefix}.w_o"], dtype=dtype
-    )
+    sa = matmul(cf, attention_size, hidden_size, weights[f"{prefix}.w_o"], f"{prefix}.w_o")
     psa = network.add_elementwise(hidden, sa, trt.ElementWiseOperation.SUM).get_output(0)
 
     # --- Asymmetric cross-attention ---
@@ -1508,13 +1512,12 @@ def _add_magpie_decoder_layer(
             network, cross_v, weights, prefix, hidden_size, eps_tensor, dtype
         )
 
-    cq = graph_ops.add_matmul_rhs_constant(
-        network,
+    cq = matmul(
         cn_query,
         hidden_size,
         xa_attention_size,
         weights[f"{prefix}.cross_w_q"],
-        dtype=dtype,
+        f"{prefix}.cross_w_q",
     )
     if cross_kv_projected:
         ck_proj, cv_proj = cross_k, cross_v
@@ -1589,13 +1592,12 @@ def _add_magpie_decoder_layer(
     ccf.first_transpose = trt.Permutation([1, 0, 2])
     ccf.reshape_dims = (-1, xa_attention_size)
 
-    ca = graph_ops.add_matmul_rhs_constant(
-        network,
+    ca = matmul(
         ccf.get_output(0),
         xa_attention_size,
         hidden_size,
         weights[f"{prefix}.cross_w_o"],
-        dtype=dtype,
+        f"{prefix}.cross_w_o",
     )
     pca = network.add_elementwise(psa, ca, trt.ElementWiseOperation.SUM).get_output(0)
 
@@ -1610,13 +1612,9 @@ def _add_magpie_decoder_layer(
         dtype=dtype,
     )
 
-    fc1 = graph_ops.add_matmul_rhs_constant(
-        network, fn, hidden_size, ffn_dim, weights[f"{prefix}.w_fc1"], dtype=dtype
-    )
+    fc1 = matmul(fn, hidden_size, ffn_dim, weights[f"{prefix}.w_fc1"], f"{prefix}.w_fc1")
     act = graph_ops.add_activation(network, fc1, "gelu_new", dtype=dtype)
-    fc2 = graph_ops.add_matmul_rhs_constant(
-        network, act, ffn_dim, hidden_size, weights[f"{prefix}.w_fc2"], dtype=dtype
-    )
+    fc2 = matmul(act, ffn_dim, hidden_size, weights[f"{prefix}.w_fc2"], f"{prefix}.w_fc2")
 
     out = network.add_elementwise(pca, fc2, trt.ElementWiseOperation.SUM).get_output(0)
 
@@ -1665,8 +1663,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
     if request.task != "audio_generation":
         raise ValueError("magpie_tts supports only task=audio_generation")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("MagpieTTS does not support quantization")
+    quantized = request.quantization not in {None, "none"}
+    if quantized and request.precision != "fp16":
+        raise ValueError("MagpieTTS quantization requires precision=fp16")
+    if quantized and request.fp32_layers:
+        raise ValueError("MagpieTTS quantization does not support fp32_layers")
 
     model_dir = Path(request.model_dir)
     archives = sorted(model_dir.glob("*.nemo")) if model_dir.is_dir() else [model_dir]
@@ -1675,11 +1676,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     config = ModelConfig(model_type="magpie_tts")
     parallel = ParallelConfig(tp_size=int(request.tensor_parallel_size))
     parallel.validate()
+    if quantized and parallel.enabled:
+        raise ValueError("MagpieTTS tensor-parallel builds do not support quantization")
     max_length = int(request.max_sequence_length or 512)
     config.raw["_model_dir"] = str(model_dir)
     config.raw["_fp32_layers"] = tuple(request.fp32_layers)
     model = _MagpieTTSModel()
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = (
+        calibrate_magpie(weights, graph_ops, request.quantization) if quantized else None
+    )
 
     writer.set_header(family="magpie_tts", task=request.task, backend=request.backend)
     if parallel.enabled:
@@ -1705,6 +1711,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
                 weights,
                 max_length,
                 precision=request.precision,
+                quant_ctx=quant_ctx,
                 verbose=request.verbose,
                 parallel_config=parallel,
                 cross_kv_projected=True,
@@ -1722,6 +1729,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         config,
         weights,
         precision=request.precision,
+        quant_ctx=quant_ctx,
         verbose=request.verbose,
     )
     if encoder is None:

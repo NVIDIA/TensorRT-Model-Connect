@@ -32,6 +32,7 @@ import tensorrt as trt
 
 from .checkpoint import DecoderConfig, Weights
 from .graph import Graph, new_builder, serialize
+from .quantization import STEMS, weight_amax
 
 _LM = "model.language_model"
 _MASKED_SCORE = -1.0e30
@@ -41,6 +42,12 @@ KEY_BLOCK = 512
 
 def layer_name(base: str, index: int) -> str:
     return f"{base}_{index}"
+
+
+def quantized_name(module: str) -> str:
+    """``model.language_model.layers.N.mlp.up_proj`` -> ``layer.N.w_up`` (the scale-file name)."""
+    index, stem = module[len(f"{_LM}.layers.") :].split(".", 1)
+    return f"layer.{index}.{STEMS[stem]}"
 
 
 def rope_tables(cfg: DecoderConfig, capacity: int) -> tuple[np.ndarray, np.ndarray]:
@@ -54,11 +61,14 @@ def rope_tables(cfg: DecoderConfig, capacity: int) -> tuple[np.ndarray, np.ndarr
 
 
 class _Decoder:
-    def __init__(self, graph: Graph, cfg: DecoderConfig, weights: Weights, capacity: int) -> None:
+    def __init__(
+        self, graph: Graph, cfg: DecoderConfig, weights: Weights, capacity: int, quant=None
+    ) -> None:
         self.g = graph
         self.cfg = cfg
         self.w = weights
         self.capacity = capacity
+        self.quant = quant
 
     def norm(self, rows: trt.ITensor, name: str) -> trt.ITensor:
         hidden = self.cfg.hidden_size
@@ -67,12 +77,28 @@ class _Decoder:
         )
 
     def projection(
-        self, rows: trt.ITensor, name: str, out_features: int, in_features: int, bias: bool
+        self,
+        rows: trt.ITensor,
+        name: str,
+        out_features: int,
+        in_features: int,
+        bias: bool,
+        amax: float | None = None,
     ) -> trt.ITensor:
-        return self.g.linear(
-            rows,
-            self.w.bf16(f"{name}.weight", (out_features, in_features)),
-            self.w.bf16(f"{name}.bias", (out_features,)) if bias else None,
+        """``rows @ W.T (+ b)``; FP8 when quantized, with weight scale ``amax / 448`` if given."""
+        weight = self.w.bf16(f"{name}.weight", (out_features, in_features))
+        bias_values = self.w.bf16(f"{name}.bias", (out_features,)) if bias else None
+        quantized = quantized_name(name)
+        if self.quant is not None and self.quant.quantized(quantized):
+            return self.quant.linear(self.g, rows, weight, bias_values, quantized, amax)
+        return self.g.linear(rows, weight, bias_values)
+
+    def qkv_amax(self, prefix: str) -> float | None:
+        """The largest q, k or v weight magnitude of a layer: their shared FP8 weight scale."""
+        if self.quant is None:
+            return None
+        return max(
+            weight_amax(self.w.bf16(f"{prefix}.self_attn.{kind}_proj.weight")) for kind in "qkv"
         )
 
     def heads(self, rows: trt.ITensor, num_heads: int) -> trt.ITensor:
@@ -156,7 +182,10 @@ def build_decoder_engine(
     capacity: int,
     max_prefill_rows: int,
     verbose: bool = False,
+    quant=None,
 ) -> bytes:
+    """The decoder engine; ``quant`` (a ``quantization.QuantContext``) makes the listed
+    projections FP8."""
     if capacity % KEY_BLOCK or not KEY_BLOCK <= capacity <= cfg.max_position_embeddings:
         raise ValueError(
             f"vibevoice_asr KV capacity {capacity} must be a multiple of {KEY_BLOCK} in "
@@ -164,8 +193,10 @@ def build_decoder_engine(
         )
     max_prefill_rows = max(1, min(max_prefill_rows, capacity))
     builder, network, config = new_builder(verbose, optimization_level=3, workspace_bytes=16 << 30)
+    if quant is not None:
+        quant.configure(config)
     g = Graph(network)
-    d = _Decoder(g, cfg, weights, capacity)
+    d = _Decoder(g, cfg, weights, capacity, quant)
     hidden = cfg.hidden_size
     kv_size = cfg.num_kv_heads * cfg.head_dim
 
@@ -213,9 +244,10 @@ def build_decoder_engine(
     for index, (cache_k, cache_v) in enumerate(caches):
         prefix = f"{_LM}.layers.{index}"
         normed = d.norm(rows, f"{prefix}.input_layernorm.weight")
-        query = d.projection(normed, f"{prefix}.self_attn.q_proj", hidden, hidden, True)
-        key = d.projection(normed, f"{prefix}.self_attn.k_proj", kv_size, hidden, True)
-        value = d.projection(normed, f"{prefix}.self_attn.v_proj", kv_size, hidden, True)
+        amax = d.qkv_amax(prefix)
+        query = d.projection(normed, f"{prefix}.self_attn.q_proj", hidden, hidden, True, amax)
+        key = d.projection(normed, f"{prefix}.self_attn.k_proj", kv_size, hidden, True, amax)
+        value = d.projection(normed, f"{prefix}.self_attn.v_proj", kv_size, hidden, True, amax)
         query = d.rope(d.heads(query, cfg.num_heads), cos, sin)
         key = d.rope(d.heads(key, cfg.num_kv_heads), cos, sin)
         value = d.heads(value, cfg.num_kv_heads)

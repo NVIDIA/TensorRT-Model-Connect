@@ -1,0 +1,19 @@
+{
+  "name": "align-base",
+  "family": "align",
+  "hf_id": "kakaobrain/align-base",
+  "hf_revision": "e96a37facc7b1f59090ece82293226b817afd6ba",
+  "bundle": "align-base.bundle",
+  "task": "text_image_to_relevance",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "align-base",
+      "premerge": true,
+      "test_image": "data/test_img.png",
+      "query": "a photo of a car",
+      "negative_query": "a photo of a cat"
+    }
+  ]
+}

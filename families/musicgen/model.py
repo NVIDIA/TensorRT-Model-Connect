@@ -3,9 +3,15 @@
 
 """T5 + delayed-codebook MusicGen + non-causal 32 kHz EnCodec, in TensorRT.
 
-The initial FP32 path recomputes a bounded causal sequence at each step. It
-intentionally exposes no cache or parallelism claim. All neural computation,
-including both codec LSTMs, runs in the bundle's TensorRT engines.
+The decoder recomputes a bounded causal sequence at each step. It intentionally
+exposes no cache or parallelism claim. All neural computation, including both
+codec LSTMs, runs in the bundle's TensorRT engines.
+
+``precision="fp16"`` (the default) builds the decoder linears and attention in
+fp16, except the decoder layers in ``TF32_LAYERS``, which stay FP32 with TF32
+matmuls. The residual stream, LayerNorms, embeddings and logits stay FP32, and
+the T5 and EnCodec engines are FP32 in every build. ``precision="fp32"`` builds
+the FP32 decoder without TF32.
 """
 
 import json
@@ -17,6 +23,13 @@ from .support import describe
 
 
 TEXT_LENGTH = 64
+PRECISIONS = ("fp16", "fp32")
+# Decoder layers kept FP32 (TF32 matmuls) in the fp16 build. TensorRT may pick
+# fp16-accumulating GEMM kernels for fp16 matmuls on some GPUs (B300); these
+# edge layers carry most of the resulting error.
+TF32_LAYERS = (0, 1, 46, 47)
+# Large finite mask value for 16-bit attention (fp16 cannot hold the FP32 lowest value).
+MASK_16BIT = -30000.0
 
 
 def relative_buckets(length, buckets=32, distance=128):
@@ -70,11 +83,12 @@ def build_text(state, config, verbose):
     return g.finish(x, "encoder_hidden_states")
 
 
-def build_decoder(state, config, length, verbose):
+def build_decoder(state, config, length, verbose, precision="fp32"):
     import tensorrt as trt
     from .graph import Graph
 
-    g = Graph(verbose)
+    half = precision == "fp16"
+    g = Graph(verbose, tf32=half)
     n = g.net
     c = config["decoder"]
     h, heads, codebooks = c["hidden_size"], c["num_attention_heads"], c["num_codebooks"]
@@ -101,12 +115,18 @@ def build_decoder(state, config, length, verbose):
     )
     phase = np.arange(length, dtype=np.float32)[:, None] * frequency[None, :]
     x = g.op(x, g.const(np.concatenate((np.cos(phase), np.sin(phase)), axis=1)[None]))
-    causal = np.where(
-        np.arange(length)[None, :] > np.arange(length)[:, None], np.finfo(np.float32).min, 0.0
-    ).astype(np.float32)[None, None]
+    masked = MASK_16BIT if half else np.finfo(np.float32).min
+    causal = np.where(np.arange(length)[None, :] > np.arange(length)[:, None], masked, 0.0).astype(
+        np.float32
+    )[None, None]
     mask = g.const(causal)
+    if half:
+        encoder_mask = g.op(
+            encoder_mask, g.scalar(encoder_mask, MASK_16BIT), trt.ElementWiseOperation.MAX
+        )
     for i in range(c["num_hidden_layers"]):
         p = root + f".layers.{i}"
+        dtype = trt.float16 if half and i not in TF32_LAYERS else trt.float32
         for name, norm_name, source, attn_mask in (
             ("self_attn", "self_attn_layer_norm", None, mask),
             ("encoder_attn", "encoder_attn_layer_norm", encoder, encoder_mask),
@@ -114,25 +134,34 @@ def build_decoder(state, config, length, verbose):
             y = g.norm(
                 x, state[p + f".{norm_name}.weight"], state[p + f".{norm_name}.bias"], epsilon=1e-5
             )
-            q = g.linear(y, state[p + f".{name}.q_proj.weight"])
+            q = g.linear(y, state[p + f".{name}.q_proj.weight"], dtype=dtype)
             source = y if source is None else source
-            k, v = [g.linear(source, state[p + f".{name}.{key}_proj.weight"]) for key in ("k", "v")]
+            k, v = [
+                g.linear(source, state[p + f".{name}.{key}_proj.weight"], dtype=dtype)
+                for key in ("k", "v")
+            ]
             y = g.attention(q, k, v, heads, attn_mask, (h // heads) ** -0.5)
-            x = g.op(x, g.linear(y, state[p + f".{name}.out_proj.weight"]))
+            y = g.linear(y, state[p + f".{name}.out_proj.weight"], dtype=dtype)
+            x = g.op(x, g.cast(y, trt.float32))
         y = g.norm(
             x,
             state[p + ".final_layer_norm.weight"],
             state[p + ".final_layer_norm.bias"],
             epsilon=1e-5,
         )
-        y = g.linear(y, state[p + ".fc1.weight"])
+        y = g.linear(y, state[p + ".fc1.weight"], dtype=dtype)
         y = n.add_activation(y, trt.ActivationType.GELU_ERF).get_output(0)
-        x = g.op(x, g.linear(y, state[p + ".fc2.weight"]))
+        y = g.linear(y, state[p + ".fc2.weight"], dtype=dtype)
+        x = g.op(x, g.cast(y, trt.float32))
     x = g.norm(
         x, state[root + ".layer_norm.weight"], state[root + ".layer_norm.bias"], epsilon=1e-5
     )
     x = n.add_gather(x, position, 1).get_output(0)
-    logits = [g.linear(x, state[f"decoder.lm_heads.{i}.weight"]) for i in range(codebooks)]
+    head_type = trt.float16 if half else trt.float32
+    logits = [
+        g.cast(g.linear(x, state[f"decoder.lm_heads.{i}.weight"], dtype=head_type), trt.float32)
+        for i in range(codebooks)
+    ]
     concat = n.add_concatenation(logits)
     concat.axis = 1
     return g.finish(concat.get_output(0), "logits")
@@ -220,8 +249,8 @@ def validate_request(
 ):
     if task != "text_to_audio" or backend != "trt":
         raise ValueError("MusicGen requires task=text_to_audio and backend=trt")
-    if precision != "fp32":
-        raise ValueError("MusicGen currently supports fp32 only")
+    if precision not in PRECISIONS:
+        raise ValueError("MusicGen supports precision fp16 (default) or fp32")
     if tensor_parallel_size != 1 or context_parallel_size != 1:
         raise ValueError("MusicGen currently supports one GPU only")
     if dynamic_kv_cache:
@@ -291,13 +320,13 @@ def build(request, writer):
     state = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True, mmap=True)
     state = {key: tensor.float().numpy() for key, tensor in state.items()}
     writer.set_header(family="musicgen", task=request.task, backend=request.backend)
-    for name, function, args in (
-        ("text.plan", build_text, ()),
-        ("decoder.plan", build_decoder, (length,)),
-        ("codec.plan", build_codec, (length - 4,)),
+    for name, function, args, options in (
+        ("text.plan", build_text, (), {}),
+        ("decoder.plan", build_decoder, (length,), {"precision": request.precision}),
+        ("codec.plan", build_codec, (length - 4,), {}),
     ):
         print(f"[musicgen] Building {name}", flush=True)
-        writer.add_bytes(name, function(state, config, *args, request.verbose))
+        writer.add_bytes(name, function(state, config, *args, request.verbose, **options))
     writer.add_json(
         "runtime.json",
         {

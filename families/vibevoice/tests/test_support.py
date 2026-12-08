@@ -4,7 +4,7 @@
 """Dependency-free semantic Task discovery for vibevoice."""
 
 from families.vibevoice.support import describe
-from tensorrt_model_connect.model_support import ModelMetadata
+from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 _ORIGINAL = {
     "model_type": "vibevoice",
@@ -48,3 +48,11 @@ def test_neighbouring_vibevoice_models_are_not_claimed():
     ):
         config = dict(_ORIGINAL, model_type=model_type, architectures=[])
         assert describe(ModelMetadata(config=config, model_index={})) is None
+
+
+def test_original_layout_with_asr_head_belongs_to_asr():
+    metadata = ModelMetadata(config=dict(_ORIGINAL, architectures=["VibeVoiceForASRTraining"]), model_index={})
+    assert describe(metadata) is None
+    family, support = resolve_family(metadata)
+    assert family == "vibevoice_asr"
+    assert support.tasks == ("speech_transcription",)

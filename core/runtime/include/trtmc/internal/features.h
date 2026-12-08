@@ -640,4 +640,21 @@ class IDocumentWordsToTokenFeatures {
                                             ConfigView) = 0;
 };
 
+// End-exclusive UTF-8 byte offsets. Subject and object are ordered semantic
+// roles, even when the object precedes the subject in the text.
+struct EntityByteSpan {
+    uint64_t begin{0}, end{0};
+};
+struct TextEntityPairToRelationScoresRequest {
+    std::string_view text;
+    EntityByteSpan subject, object;
+};
+class ITextEntityPairToRelationScores {
+  public:
+    using TaskInterface = ITextEntityPairToRelationScores;
+    static constexpr std::string_view kTask = "text_entity_pair_to_relation_scores";
+    virtual ~ITextEntityPairToRelationScores() = default;
+    virtual LabelScoresResult run(const TextEntityPairToRelationScoresRequest&, ConfigView) = 0;
+};
+
 } // namespace trtmc::internal

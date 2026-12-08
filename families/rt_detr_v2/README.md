@@ -6,50 +6,106 @@ fp32 (the manifest uses fp16). The engine holds the ResNet-D backbone, the
 hybrid encoder (one AIFI transformer layer on the stride-32 level, then the CCFM
 fusion of RepVGG convolutions) and the decoder (query selection on 8400 anchors,
 3 layers with self-attention, deformable cross-attention and a feed-forward, box
-and class heads). The family has no quantized build.
+and class heads). `--quantization fp8` builds an FP8 engine (see below); the
+default stays unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the linear layers was built and measured on TensorRT
-11.4 (and 11.1) for `PekingU/rtdetr_v2_r18vd`. It is not shipped: no part and no
-combination of parts is faster than fp16 beyond the run-to-run spread (0.98x to
-1.03x on B200 and B300), the plan is only 3% smaller with the default parts,
-and each quantized part moves 2 to 3 percent of the detections at the runtime
-score threshold (COCO AP stays at the fp16 level). This section records the
-recipe, the method and the numbers, so that the study does not have to be
-repeated. The FP8 code was not merged; this family has no FP8 build.
+`--quantization fp8` (with the default fp16 precision) quantizes 12 linears to
+FP8: the AIFI transformer layer of the hybrid encoder (6) and the value and
+output projections of the deformable cross-attention (6). The default build is
+unchanged (`--quantization none`). FP8 runs at the fp16 latency, makes the
+bundle about 2% smaller and keeps COCO AP. All other parts stay fp16; the
+measurements of every part are kept below so that the study does not have to be
+repeated.
 
-### Summary and decision
+### Summary
 
-| Item | fp16 (manifest) | FP8 default, 12 linears (fp16 engine) | FP8 vs fp16 |
+Re-measured on the shipped code, batch 1, 640 x 640:
+
+| Item | fp16 (default) | FP8 | FP8 vs fp16 |
 |---|---|---|---|
-| Latency, batch 1, B200 / B300 (TensorRT 11.4) | 0.727 / 0.705 ms | 0.723 / 0.703 ms | 1.01x / 1.00x |
-| Latency, all 44 linears, B200 / B300 (TensorRT 11.4) | 0.727 / 0.705 ms | 0.726 / 0.698 ms | 1.00x / 1.01x |
-| Plan size, default / all 44 linears | 42.8 MiB | 41.6 / 39.0 MiB | -3% / -9% |
-| COCO-style AP, B200 / B300 (PyTorch fp32 0.5080) | 0.5077 / 0.5077 | 0.5085 / 0.5094 | at the fp16 level |
-| Detections at score 0.3 matching PyTorch (prec / rec), B200 | 0.992 / 0.990 | 0.976 / 0.974 | 2 percent move |
-| Non-finite outputs | 0 | 0 (sampling pair on 11.4: all) | see Results |
+| Latency, B200, TensorRT 11.4 / 11.1 | 0.669 / 0.669 ms | 0.663 / 0.664 ms | 1.01x / 1.01x |
+| Latency, B300, TensorRT 11.4 / 11.1 | 0.645 / 0.645 ms | 0.641 / 0.642 ms | 1.01x / 1.00x |
+| Bundle size, B200 / B300, TensorRT 11.4 | 42.4 / 42.8 MiB | 41.4 / 41.4 MiB | -2% / -3% |
+| COCO AP, 200 held-out images, native runtime at score 0.3, B200 / B300 (PyTorch fp32 0.4974) | 0.4974 / 0.4975 | 0.4994 / 0.4953 | -0.2 to +0.2 point |
+| Precision / recall vs PyTorch, same images, B200 | 0.983 / 0.985 | 0.970 / 0.968 | -1.3 / -1.7 points |
+| Non-finite outputs | 0 | 0 | none |
 
-Numbers of this table: one TensorRT 11.4 job per GPU on the current family code
-(the spot check in Results). The per-part tables come from earlier jobs on the
-same family code and the same TensorRT versions.
+Speed: the public build path, plan timed with CUDA graph replay, median of 9
+interleaved rounds of 200 runs. Quality: native runtime (`trtmc detect`, score
+0.3) on COCO validation images 300 to 499 (held out from the calibration
+images) against PyTorch fp32 with the same threshold; AP is `pycocotools` AP
+of the thresholded detections against the COCO boxes of these images.
 
-Decision: do not ship FP8 for RT-DETR v2.
+Why there is no speedup:
 
-- Speed: the engine runs in about 0.7 ms as 182 small kernels. The linear GEMMs
+- The engine runs in about 0.7 ms as 182 small kernels. The linear GEMMs
   (the FP8 candidates) are 22% of the kernel time, about 9 microseconds each,
   close to the launch floor. FP8 makes them 4% faster (355 to 342
   microseconds), and the added Quantize and cast kernels (about 45
   microseconds) take that back.
 - The convolutions (42% of the kernel time) have no FP8 path in this family and
   stay fp16.
-- Size: the weights are 42 MiB; reading them takes about 5 microseconds, under
-  1% of the latency, so the engine is not weight-bandwidth bound. The plan is
-  3% smaller with the default parts and 9% smaller with all 44 linears.
-- Quality: AP is kept, but the detection set at the 0.3 threshold drifts by 2
-  to 3 percent per part and 5 percent with all parts, for no speed gain.
+- The weights are 42 MiB; reading them takes about 5 microseconds, under 1% of
+  the latency, so the engine is not weight-bandwidth bound.
+- The default parts are the two that move the detections least. Each part moves
+  2 to 3 percent of the detections at the 0.3 threshold and the effect adds up
+  (5 percent with all 44 linears), for no speed gain.
 
-### Recipe that was measured
+### E2E check
+
+The premerge case `rtdetr-v2-r18-fp8` builds the FP8 bundle, runs the native
+runtime on the test image and matches its detections at score 0.6 and above to
+PyTorch fp32 (box IoU at least 0.5, score error at most 0.05). Lower scores are
+left out: the truck label on the car of the test image (0.41) moves by up to
+0.06 between FP8 builds, too close to the 0.3 threshold for a count check.
+
+The detections alone cannot tell a good FP8 build from a broken one, so the case
+also bounds the encoder memory (the decoder input), which an engine of the
+backbone and hybrid encoder with the same quantization writes out
+(`model.build_encoder_engine`): its relative L2 error against PyTorch fp32 on the
+same pixels must be at most 0.05.
+
+Encoder memory error against PyTorch fp32 on the test image (bound 0.05):
+
+| Build | B200, 11.4 | B300, 11.4 | B200, 11.1 | B300, 11.1 |
+|---|---|---|---|---|
+| fp16 engine (floor) | 0.006 | 0.007 | - | - |
+| FP8, calibrated scales | 0.024 | 0.024 | 0.023 | 0.024 |
+| FP8, all activation scales x0.3 | 0.103 | 0.104 | 0.103 | 0.103 |
+| FP8, all activation scales x0.1 | 0.324 | 0.324 | 0.324 | 0.324 |
+| FP8, all activation scales x3 (reported) | 0.022 | 0.022 | 0.022 | 0.023 |
+
+The calibrated build is about 2x inside the bound, scales x0.3 about 2x outside
+and x0.1 more than 6x outside. Scales x3 pass: a larger scale only loses
+resolution near zero. On 10 more images (COCO validation and other test images
+of this repository) the calibrated build stays at 0.012 to 0.024 and scales
+x0.3 reach 0.039 to 0.107, so the test image is a good choice, not a typical
+one.
+
+Why the detections do not show too small activation scales:
+
+- The scales come from max calibration over 256 images, so a single image uses
+  only part of the range: on the test image the inputs of the value and output
+  projections reach 8% to 18% of the clip value, the AIFI inputs 22% to 78%.
+  With all scales x0.3 only AIFI `fc1` and `fc2` clip (1.8% and 0.1% of the
+  values); their output error grows from 0.017 to 0.094 and from 0.021 to 0.100.
+  The value and output projections do not clip, and their output error stays at
+  0.026 to 0.031.
+- AIFI runs on the 400 tokens of the stride-32 level only. Its error reaches the
+  8400-token memory through the CCFM fusion and is diluted there: the memory
+  error grows from 0.023 to 0.103, while the class logits and boxes stay inside
+  the noise between the fp16 engine and PyTorch.
+- The detection score error is set by one near-tie: the car of the test image is
+  also a truck at score 0.41. That second label moves by up to 0.04 in any
+  engine (fp16 0.005, FP8 0.043, scales x0.3 0.027), in a direction that does
+  not follow the scale. Box IoU separates the builds by half a pixel only.
+- The decoder outputs cannot be compared query by query: the top-k query
+  selection already orders the queries of the fp16 engine differently from
+  PyTorch (relative error of the last decoder layer 0.59 for fp16).
+
+### Recipe
 
 No FP8 or NVFP4 checkpoint of RT-DETR v2 exists on the Hub, and no official
 quantization config exists for it. The layer list follows the usual guidance
@@ -63,13 +119,17 @@ same scale share one Quantize/Dequantize pair.
 | Choice | Decision |
 |---|---|
 | Parts (55 linears in total) | `aifi` (6), `decoder_self` (q, k, v, out of 3 layers; 12), `decoder_value` (value and output projection of the deformable attention; 6), `decoder_sampling` (sampling offsets and attention weights; 6), `decoder_ffn` (6), `query_select` (encoder output projection, class and box heads; 4), `refine` (query position head, per-layer box deltas and class heads; 10) |
-| Measured default | `aifi` + `decoder_value` (12 linears), the two parts that move the detections least together |
+| Default (shipped) | `aifi` + `decoder_value` (12 linears), the two parts that move the detections least together |
 | fp16 | all convolutions (backbone, CCFM, input projections), norms, attention matmuls and softmax, grid sample, top-k; a linear whose input or output width is not a multiple of 16 (position head input of 4, last box-head layers with 4 outputs) |
 | Weight scale | per tensor, amax / 448, at build time |
 | Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the transformers `RTDetrV2ForObjectDetection` model, 256 COCO validation images resized like the runtime |
 | Outlier rule | a scale above 20x the median of its kind stays fp16; measured: no outlier |
 | Dequantize type | fp16; no non-finite value except the sampling pair on 11.4 (below), fp32 Dequantize was not needed |
 | Scale table key | model config (hidden size, layers, feed-forward sizes, queries, labels, input size) and a numeric weight fingerprint |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+To support another checkpoint, run `python -m families.rt_detr_v2.calibrate_fp8_scales`
+(see its help) and add the printed table to `fp8_activation_scales.json`.
 
 ### Method
 
@@ -95,7 +155,7 @@ same scale share one Quantize/Dequantize pair.
 
 ### Results
 
-Spot check, TensorRT 11.4 (one job per GPU, all variants built and timed in
+Study spot check, TensorRT 11.4 (one job per GPU, all variants built and timed in
 that job; x is fp16 time over variant time):
 
 | GPU | fp32 ms | fp16 ms | FP8 default ms (x) | FP8 all 44 ms (x) | plan MiB fp16 / default / 44 | AP fp16 / default / 44 |
@@ -197,7 +257,7 @@ convolution for the 42% of the time spent in convolutions.
 | FP8 convolutions (backbone, CCFM) | no FP8 convolution path in this family; the largest share of the time |
 | FP8 attention matmuls or softmax, percentile calibration, per-channel weights | not measured |
 | Larger checkpoints (r34vd, r50vd, r101vd), batch greater than 1 | not measured; the family builds batch 1 only |
-| Full 5000-image COCO validation with `pycocotools`, H100, native runtime with an FP8 bundle | not measured |
+| Full 5000-image COCO validation, H100 | not measured |
 | Isolating the TensorRT 11.4 non-finite output of the sampling pair | a tiny engine with two FP8 linears of 192 and 96 outputs on one activation does not reproduce it; separate Quantize/Dequantize pairs do not avoid it |
 
 ### When to revisit

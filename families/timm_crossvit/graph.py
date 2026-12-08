@@ -78,9 +78,14 @@ def matmul_constant(
     )
     if product is None:
         raise RuntimeError("TensorRT rejected a CrossViT matmul")
-    output = product.get_output(0)
+    return add_bias(network, product.get_output(0), bias, dtype=dtype)
+
+
+def add_bias(network, output, bias: np.ndarray | None, *, dtype: np.dtype):
+    """Add a per-channel bias to a matmul output."""
     if bias is None:
         return output
+    rank = len(tuple(output.shape))
     bias_shape = (1,) * (rank - 1) + (int(bias.shape[0]),)
     bias_layer = network.add_constant(
         bias_shape, trt.Weights(np.ascontiguousarray(bias.reshape(bias_shape), dtype=dtype))

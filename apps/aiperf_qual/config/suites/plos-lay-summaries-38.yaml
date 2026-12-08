@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: plos-lay-summaries-38
+version: 1
+source:
+  kind: hf_dataset
+  dataset: pszemraj/scientific_lay_summarisation-plos-norm
+  revision: edc682a0210828e0d6ae097ad692a8987ebbf6e7
+  split: test
+  data_files: {test: test.parquet}
+  prompt_column: article
+  label_column: summary
+  # Leave room for the model tokenizer's special tokens and normalization.
+  where_max: {article_length: 3800}
+selection: {method: seeded, count: 38}
+fields: {prompt: prompt}
+request: {max_new_tokens: 512}
