@@ -25,7 +25,7 @@ used this setup to build Nano 4B BF16 on A30. Its packaged C++ runtime ran the
 bundle without the source checkpoint or a separate Edge SDK.
 
 For the RedHatAI Lightning 30B FP8 checkpoint, Edge 0.12.0 and 0.12.1 use the
-checkpoint-direct builder and lowers the routed experts to FP16. This is a
+checkpoint-direct builder and lower the routed experts to FP16. This is a
 mixed-precision engine, not an all-FP8 engine. The native fallback uses the
 checkpoint’s original scales to construct its TensorRT Q/DQ graph.
 
@@ -38,8 +38,12 @@ For **0.12.1 ordinary decoding**, Nano 4B BF16 and FP8 and Nano 9B v2
 unquantized, FP8 and NVFP4 passed short-answer, greedy and sampled generation
 through both the Edge and native Model Connect backends at capacity 256.
 The matching Edge executable also passed both long-answer checks on each
-of those five bundles. These results do not cover other checkpoints or
-speculative decoding.
+of those five bundles. These five profiles used TensorRT 11.4.0.106:
+Edge ran on SM120, and native ran on SM120 except for the unquantized
+Nano 9B v2, which ran on SM86. On TensorRT 11.5.0.63 with CUDA 13.5,
+a fresh Nano 4B BF16 build on SM120 passed the same checks on both
+backends. The other four profiles were not requalified on that stack.
+These results do not cover other checkpoints or speculative decoding.
 
 On GB200, RedHatAI Lightning 30B FP8 also passed all three checks through
 Model Connect with Edge 0.12.1. Standalone Edge passed the greedy and
