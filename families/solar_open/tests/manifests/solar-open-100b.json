@@ -1,0 +1,44 @@
+{
+  "name": "solar-open-100b",
+  "hf_id": "upstage/Solar-Open-100B",
+  "hf_revision": "1f591439b14055004d1a5d1a975608953a022fea",
+  "bundle": "solar-open-100b.bundle",
+  "family": "solar_open",
+  "task": "text_generation",
+  "precision": "bf16",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 72,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "solar-open-100b",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompts": [
+        "Hello",
+        "Hi.",
+        "한국어",
+        "Hello"
+      ],
+      "use_chat_template": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "max_new_tokens": [
+        2,
+        2,
+        2,
+        2
+      ]
+    }
+  ]
+}
