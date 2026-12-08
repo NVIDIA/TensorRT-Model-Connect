@@ -4,6 +4,7 @@
  */
 
 #include "cli/sdk_dispatch.h"
+#include "trtmc/bundle.h"
 #include "trtmc/features.hpp"
 
 #include <algorithm>
@@ -18,6 +19,23 @@ using detail::has_option;
 using detail::require_option;
 using detail::text_source;
 using nlohmann::json;
+
+std::size_t image_pixel_limit(const std::string& bundle_path) {
+    constexpr std::string_view name = "image_input_limits.json";
+    const BundleReader bundle(bundle_path);
+    const auto* section = bundle.find_section(name);
+    if (section == nullptr)
+        return 0;
+    if (section->length > 256)
+        throw std::invalid_argument("image input limits section exceeds 256 bytes");
+    const auto bytes = bundle.read_section(name);
+    const auto limits = json::parse(bytes.begin(), bytes.end());
+    const auto& value = limits.at("max_decoded_pixels");
+    if (!value.is_number_unsigned() || value == 0 ||
+        value.get<std::uint64_t>() > std::numeric_limits<std::size_t>::max())
+        throw std::invalid_argument("max_decoded_pixels must be a positive pixel count");
+    return value.get<std::size_t>();
+}
 
 json floats(Span<const float> values) {
     auto output = json::array();
@@ -401,11 +419,8 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
             : task_id == ImageToClassScores::kTask ? CommandKind::kClassify
                                                    : CommandKind::kExtractFeatures;
         command_kind(command, expected, task_id);
-        constexpr std::size_t kMaxDecodedImagePixels = 16'000'000;
-        const auto max_pixels = task_id == ImageToClassScores::kTask || task_id == ImageToEmbedding::kTask
-                                    ? kMaxDecodedImagePixels
-                                    : 0;
-        const auto image = detail::read_image(require_option(command, "--image"), max_pixels);
+        const auto image = detail::read_image(require_option(command, "--image"),
+                                              image_pixel_limit(command.bundle));
         const auto view = image_view(image);
         if (task_id == ImageToTokenFeatures::kTask)
             return emit(invoke<ImageToTokenFeatures>(command, model, {view}, {"--image"}));
