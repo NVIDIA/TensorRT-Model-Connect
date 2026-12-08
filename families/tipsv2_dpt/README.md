@@ -29,7 +29,7 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 Set `TRTMC_TIPSV2_DPT_MODEL_DIR` to the pinned DPT checkpoint,
 `TRTMC_TIPSV2_DPT_REFERENCE_ROOT` to the pinned upstream source directory,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the native build directory.
-Without a reference directory the pinned source must be locally cached.
-
-CI stages the pinned reference source declared in the manifest before running
-the offline comparison.
+The offline comparison can also use the pinned source from the Hugging Face cache.
+Internal family CI stages the manifest's external reference file. For a public
+Community GPU run, prepare the reference directory or cache the pinned source
+before starting the offline comparison. Community GPU stages the checkpoint snapshot.
