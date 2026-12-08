@@ -54,27 +54,26 @@ void Tokenizer::append(std::string_view text, std::vector<std::int32_t>& ids) co
     // SentencePiece does not encode its own reserved control pieces from text.
     // The checkpoint tokenizer recognizes their literal spellings.
     const std::array<std::int32_t, 4> control{bos_, eos_, pad_, unk_};
-    while (!text.empty()) {
-        auto offset = text.size();
-        auto matched = unk_;
-        auto width = std::size_t{0};
-        for (const auto id : control) {
-            const auto& piece = processor_.IdToPiece(id);
-            const auto position = text.find(piece);
-            if (position < offset) {
-                offset = position;
-                matched = id;
-                width = piece.size();
-            }
-        }
+    auto ordinary_from = std::size_t{0};
+    const auto append_ordinary = [&](std::size_t end) {
         std::vector<int> ordinary;
-        if (!processor_.Encode(text.substr(0, offset), &ordinary).ok())
+        if (!processor_.Encode(text.substr(ordinary_from, end - ordinary_from), &ordinary).ok())
             throw std::invalid_argument("RecurrentGemma prompt tokenization failed");
         ids.insert(ids.end(), ordinary.begin(), ordinary.end());
-        if (width != 0)
-            ids.push_back(matched);
-        text.remove_prefix(offset + width);
+    };
+    for (auto offset = text.find('<'); offset != text.npos; offset = text.find('<', offset + 1)) {
+        for (const auto id : control) {
+            const auto& piece = processor_.IdToPiece(id);
+            if (text.compare(offset, piece.size(), piece) != 0)
+                continue;
+            append_ordinary(offset);
+            ids.push_back(id);
+            ordinary_from = offset + piece.size();
+            offset = ordinary_from - 1;
+            break;
+        }
     }
+    append_ordinary(text.size());
 }
 
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, bool chat) const {

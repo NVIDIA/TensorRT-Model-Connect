@@ -54,3 +54,18 @@ def test_checkpoint_geometry_uses_reference_defaults():
 def test_rejects_invalid_or_unsupported_checkpoint_options(overrides, message):
     with pytest.raises(ValueError, match=message):
         _parse(overrides)
+
+
+def test_rejects_corrupt_sentencepiece_before_reading_weights(tmp_path):
+    pytest.importorskip("sentencepiece")
+    from tensorrt_model_connect.build import BuildRequest
+
+    from families.recurrent_gemma.model import build
+
+    (tmp_path / "config.json").write_text('{"model_type": "recurrent_gemma"}', encoding="utf-8")
+    (tmp_path / "tokenizer.model").write_bytes(b"invalid sentencepiece protobuf")
+    request = BuildRequest(
+        tmp_path, tmp_path / "invalid.bundle", "recurrent_gemma", "text_continuation", "bf16"
+    )
+    with pytest.raises(ValueError, match="does not contain a SentencePiece model"):
+        build(request, None)

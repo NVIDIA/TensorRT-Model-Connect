@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -51,7 +52,8 @@ def _require_case(request, case_name):
         known = {
             item.callspec.params.get("case_name")
             for item in request.session.items
-            if hasattr(item, "callspec") and item.originalname == "test_e2e"
+            if hasattr(item, "callspec")
+            and re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
         }
         if model_selection or not tests & known:
             pytest.fail("explicit E2E selection matches no RecurrentGemma case")
@@ -139,6 +141,37 @@ def _reference(checkpoint, prompt, max_new_tokens, chat):
     return generated, tokenizer.decode(generated, skip_special_tokens=True)
 
 
+def _record_parity(tmp_path, native, reference):
+    paths = [tmp_path / "native.json", tmp_path / "reference.json"]
+    for path, output in zip(paths, (native, reference), strict=True):
+        path.write_text(json.dumps(output, ensure_ascii=False), encoding="utf-8")
+    checks = []
+    for name in ("token_ids", "text"):
+        equal = native[name] == reference[name]
+        checks.append(
+            {
+                "name": name,
+                "label": f"Exact {name.replace('_', ' ')} match",
+                "scope": "independent_reference",
+                "operator": "==",
+                "actual": int(equal),
+                "expected": 1,
+                "passed": equal,
+            }
+        )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Greedy continuation",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": paths[0],
+            "reference": paths[1],
+            "checks": checks,
+        },
+    )
+
+
 @pytest.mark.e2e
 @pytest.mark.parametrize("case_name", _CASES)
 def test_e2e(case_name, request, tmp_path):
@@ -177,6 +210,13 @@ def test_e2e(case_name, request, tmp_path):
     reference_ids, reference_text = _reference(checkpoint, prompt, case["max_new_tokens"], chat)
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    _record_parity(
+        tmp_path,
+        {"token_ids": native_ids, "text": native_text},
+        {"token_ids": reference_ids, "text": reference_text},
+    )
     assert native_ids == reference_ids
     assert native_text == reference_text
-    assert native_text.strip()
+    answer = case["expected_answer"].casefold()
+    assert native_text.partition(".")[0].strip().casefold() == answer
+    assert reference_text.partition(".")[0].strip().casefold() == answer

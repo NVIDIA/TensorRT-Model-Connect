@@ -142,14 +142,12 @@ Generation generation_options(api::ConfigView supplied, const Layout& layout) {
     return {limit, eos < 0 ? layout.eos : static_cast<std::int32_t>(eos), chat};
 }
 
-class Pipeline final : public api::IModel, public api::ITextContinuation {
+class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(const FamilyContext& context, Layout layout)
         : layout_(layout),
           tokenizer_(section_text(context.reader, "tokenizer.model", 16 * 1024 * 1024),
                      layout.vocab, layout.bos, layout.eos, layout.pad) {
-        if (context.kv_cache_size_bytes != 0)
-            throw std::invalid_argument("RecurrentGemma uses a fixed attention window");
         const auto plan = context.reader.read_section("engine.plan");
         if (plan.empty())
             throw std::invalid_argument("Missing RecurrentGemma engine.plan");
@@ -310,6 +308,8 @@ class Pipeline final : public api::IModel, public api::ITextContinuation {
 } // namespace trtmc::recurrent_gemma
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("recurrent_gemma does not support --kv-cache-size");
     return new trtmc::recurrent_gemma::Pipeline(
         context, trtmc::recurrent_gemma::read_layout(context.reader));
 }
