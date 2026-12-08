@@ -184,6 +184,13 @@ void image_pixel_limits(const Fixture& fixture) {
         check(oversized_result.status != 0 &&
                   oversized_result.error.find("decoded pixel limit") != std::string::npos,
               "classification and embedding enforce their bundle pixel limit");
+        bundle(path, std::string(task), R"({"max_decoded_pixels":1,"max_decode_bytes":1})");
+        const auto exhausted = invoke_image(bmp);
+        check(exhausted.status != 0 &&
+                  exhausted.error.find("decoder allocation budget") != std::string::npos,
+              "an in-budget image stops at the decoder allocation budget");
+        bundle(path, std::string(task));
+        check(invoke_image(bmp).status == 0, "the decoder budget does not affect later calls");
     }
 }
 
