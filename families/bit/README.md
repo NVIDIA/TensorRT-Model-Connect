@@ -14,9 +14,12 @@ on the host with float64 intermediate values and stores FP32 constants. The
 engine uses FP32 for normalization, residual arithmetic and spatial pooling.
 
 Run the offline reference case with the pinned checkpoint in the local Hub cache
-and the built native runtime:
+and the built native runtime. Set the runtime paths as described in the
+[testing guide](../../website/docs/reference/testing.md):
 
 ```bash
+export TRTMC_BINARY="$PWD/build/apps/cli/trtmc"
+export TRTMC_RUNTIME_ROOT="$PWD/build/install/lib"
 python -m pytest families/bit/tests/test_e2e.py --e2e-testcase bit-50 -q
 ```
 
