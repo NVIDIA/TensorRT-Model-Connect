@@ -189,3 +189,27 @@ in PCM samples. Each family owns supported audio formats and preprocessing.
 Use `--image FILE` instead to embed a document image. Supply exactly one input.
 The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
 each row represents one vector. Input limits and formatting belong to the family.
+
+### Conditioned time-series forecasting
+
+`forecast-conditioned BUNDLE --input REQUEST.json` passes time features and static
+features through `IConditionalTimeSeriesForecast`. The input contains univariate
+`past_values`, optional `observed_mask`, rectangular `past_time_features` and
+`future_time_features` matrices, and optional `static_categorical_features` and
+`static_real_features` arrays. The past matrix has one row per past value; both
+time matrices have the same number of columns. Category IDs are int32 integers.
+The family owns feature meanings, category ranges and the forecast horizon.
+
+```json
+{
+  "past_values": [1, 2, 3],
+  "observed_mask": [1, 1, 1],
+  "past_time_features": [[0, 1], [0.1, 1.1], [0.2, 1.2]],
+  "future_time_features": [[0.3, 1.3], [0.4, 1.4]],
+  "static_categorical_features": [7],
+  "static_real_features": []
+}
+```
+
+The response has `values` and `shape` fields. Consult the selected family's
+profile for its required history, feature dimensions and output interpretation.

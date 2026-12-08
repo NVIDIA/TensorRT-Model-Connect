@@ -301,3 +301,13 @@ The image span contains interleaved RGB floats in [0,1]. The result contains
 `num_vectors` rows of `dim` floats in row-major `data`. This preserves token-level
 representations for late-interaction retrieval. Family code owns input formatting,
 normalization, limits, and model execution.
+
+### Forecasting with time and static features
+
+`IConditionalTimeSeriesForecast::forecast(const ConditionalForecastRequest&)`
+returns a `ForecastResult`. Its request borrows past values, an optional observed
+mask, past and future `ForecastFeatureMatrix` values, static int32 category IDs
+and static float features. Each feature matrix contains a row-major float span
+and explicit row and column counts. An empty observed mask means every past
+value is observed. The family validates feature meanings, shapes and category
+ranges. Borrowed spans remain valid until the synchronous call returns.
