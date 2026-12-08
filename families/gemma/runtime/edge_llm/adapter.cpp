@@ -411,9 +411,8 @@ ITask* create(const BundleReader& bundle) {
     const bool compatible = marker.value("edge_release", "") == kRelease &&
                             (revision.is_null() || revision == kRevision);
 #else
-    const bool compatible =
-        revision == kRevision && !marker.contains("edge_release") &&
-        marker.value("builder_flow", "") != "checkpoint_direct";
+    const bool compatible = revision == kRevision && !marker.contains("edge_release") &&
+                            marker.value("builder_flow", "") != "checkpoint_direct";
 #endif
     if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 2 ||

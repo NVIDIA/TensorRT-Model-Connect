@@ -94,7 +94,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     if ((fp8_kv && require_value<std::string>(json, "kv_cache_dtype") != "fp8") ||
         (calibrated_experts && require_value<std::string>(json, "expert_activation_quantization") !=
                                    "calibrated_nvfp4_block16") ||
-        ((fp8_kv || calibrated_experts || calibrated_backbone) && !json.contains("kv_cache_dimensions")))
+        ((fp8_kv || calibrated_experts || calibrated_backbone) &&
+         !json.contains("kv_cache_dimensions")))
         throw std::runtime_error("gemma runtime.json has invalid prepared precision metadata");
     if (json.size() != static_cast<std::size_t>(14 + multi_eos + fp8_kv + calibrated_experts +
                                                 calibrated_backbone +
