@@ -44,6 +44,7 @@ provided by the project maintainer who took the photograph and authorized its
 inclusion and redistribution in this repository under the Apache License 2.0:
 
 - `families/blip2/tests/data/test_img.jpeg`
+- `families/superpoint/tests/data/photo.jpg`
 - `families/clipseg/tests/data/test_img.jpeg`
 - `families/chinese_clip/tests/data/test_img.jpeg`
 - `families/idefics3/tests/data/test_img.jpeg`
@@ -562,3 +563,11 @@ The frames were resized to 256 pixels wide and encoded as PNG.
 - `families/timesformer/tests/data/poi-06.png`
 - `families/timesformer/tests/data/poi-07.png`
 - `families/timesformer/tests/data/poi-08.png`
+
+## SuperPoint image fixture
+
+The family owns `families/superpoint/tests/data/brick.png`. The original
+brick wall photograph is from CC0Textures and is licensed under Creative
+Commons CC0. This copy is the perspective-corrected and cropped version
+distributed by [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/brick.png).
+See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.brick).
