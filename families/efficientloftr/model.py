@@ -3,13 +3,11 @@
 
 """Build the fixed-profile EfficientLoFTR image pair graph."""
 
-import io
 import json
 from pathlib import Path
 
+from .onnx_export import HEIGHT, WIDTH, export_graph
 from .support import TASK
-
-HEIGHT, WIDTH = 480, 640
 
 
 def load_checkpoint(root):
@@ -25,36 +23,6 @@ def load_checkpoint(root):
     if info["missing_keys"] or info["mismatched_keys"] or info["unexpected_keys"]:
         raise ValueError(f"EfficientLoFTR checkpoint does not match the reference graph: {info}")
     return model.eval()
-
-
-def export_graph(model):
-    import torch
-
-    class Pair(torch.nn.Module):
-        def __init__(self, matching_model):
-            super().__init__()
-            self.matching_model = matching_model
-
-        def forward(self, pixel_values):
-            output = self.matching_model(pixel_values)
-            return output.keypoints, output.matches.to(torch.int32), output.matching_scores
-
-    # Static image geometry keeps the two dense matching grids fixed. Neither
-    # the build input nor the reference fixture supplies matching indices.
-    inputs = torch.zeros((1, 2, 1, HEIGHT, WIDTH), dtype=torch.float32)
-    graph = io.BytesIO()
-    with torch.inference_mode():
-        torch.onnx.export(
-            Pair(model).eval(),
-            (inputs,),
-            graph,
-            input_names=["pixel_values"],
-            output_names=["keypoints", "matches", "scores"],
-            opset_version=18,
-            dynamo=True,
-            external_data=False,
-        )
-    return graph.getvalue()
 
 
 def build(request, writer):
