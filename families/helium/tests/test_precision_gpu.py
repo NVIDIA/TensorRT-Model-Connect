@@ -3,6 +3,8 @@
 
 """Exercise precision boundaries with values that distinguish lower-precision arithmetic."""
 
+import math
+
 import pytest
 
 
@@ -119,8 +121,12 @@ def test_rms_swiglu_and_projection_precision():
 
 @pytest.mark.gpu
 @pytest.mark.trt
-@pytest.mark.parametrize("magnitude", [2e18, 2e20])
-def test_large_attention_scales_before_accumulation_and_masks_negative_scores(magnitude):
+@pytest.mark.parametrize(
+    ("magnitude", "cancelling"), [(2e18, False), (2e20, False), (2.0**126, True)]
+)
+def test_large_attention_scales_before_accumulation_and_masks_negative_scores(
+    magnitude, cancelling
+):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -139,6 +145,11 @@ def test_large_attention_scales_before_accumulation_and_masks_negative_scores(ma
     query = torch.full((1, 2, 1, 128), magnitude, **device)
     query[:, 1].neg_()
     keys = torch.full((1, 2, 2, 128), magnitude, **device)
+    if cancelling:
+        query[..., 2:] = 0
+        query[..., 0] = magnitude
+        query[..., 1] = -magnitude
+        keys[..., 2:] = 0
     values = torch.ones((1, 2, 2, 128), **device)
     values[:, :, 1] = float("nan")
     inputs = {"q": query, "k": keys, "v": values}
@@ -150,10 +161,21 @@ def test_large_attention_scales_before_accumulation_and_masks_negative_scores(ma
     active = net.constant(np.array([True, False]).reshape(1, 1, 1, 2, 1))
     context = _attention(net, cfg, q, k, v, (causal, active))
     outputs = [("context", net.cast(context, trt.float32), tuple(query.shape))]
-    scores_without_scaling = query.float() @ keys.float().transpose(-1, -2)
-    assert torch.isinf(scores_without_scaling).all()
     old_scaled = (query.float() / cfg.head_dim**0.5) @ keys.float().transpose(-1, -2)
-    if magnitude == 2e18:
+    if cancelling:
+        assert torch.isnan(old_scaled).all()
+        float_max = torch.finfo(torch.float32).max
+        limit = 2.0 ** math.floor(math.log2(math.sqrt(float_max / cfg.head_dim) / 2))
+        factor = torch.tensor(magnitude / limit, dtype=torch.float32, device="cuda")
+        bounded_q = query.float() / factor / cfg.head_dim**0.5
+        bounded_k = keys.float() / factor
+        zero_scores = bounded_q @ bounded_k.transpose(-1, -2)
+        assert torch.count_nonzero(zero_scores).item() == 0
+        assert torch.isinf(factor * factor)
+        assert torch.isnan(zero_scores * (factor * factor)).all()
+    elif magnitude == 2e18:
+        scores_without_scaling = query.float() @ keys.float().transpose(-1, -2)
+        assert torch.isinf(scores_without_scaling).all()
         assert torch.isfinite(old_scaled).all() and (old_scaled[0, 1] < -1e30).all()
     else:
         assert torch.isinf(old_scaled[0, 0]).all()

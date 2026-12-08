@@ -147,7 +147,11 @@ def test_e2e(case_name, request, tmp_path):
     actual_input.write_bytes(prompt_path.read_bytes())
     fixture = json.loads(actual_input.read_text(encoding="utf-8"))
     prompt = fixture["prompt"]
-    record_evidence("inputs", {"prompt": prompt, "prompt_file": actual_input})
+    expected_first_line = fixture["expected_first_line"]
+    record_evidence(
+        "inputs",
+        {"prompt": prompt, "prompt_file": actual_input, "expected_first_line": expected_first_line},
+    )
 
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -203,10 +207,18 @@ def test_e2e(case_name, request, tmp_path):
             "reference_text": reference_text,
         },
     )
-    record_evidence("thresholds", {"token_ids": "exact", "text": "exact"})
+    record_evidence(
+        "thresholds",
+        {
+            "token_ids": "exact",
+            "text": "exact",
+            "native_answer": "exact (first line, stripped, casefolded)",
+            "reference_answer": "exact (first line, stripped, casefolded)",
+        },
+    )
     native_path, reference_path = tmp_path / "native.json", tmp_path / "reference.json"
     native_ids, native_text = native["token_ids"], native["text"]
-    expected_answer = fixture["expected_first_line"].strip().casefold()
+    expected_answer = expected_first_line.strip().casefold()
     native_answer = native_text.partition("\n")[0].strip().casefold()
     reference_answer = reference_text.partition("\n")[0].strip().casefold()
     native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")

@@ -192,20 +192,24 @@ def _attention(
     grouped = net.reshape(query, (1, kv_heads, groups, -1, head_dim))
     divisor = math.sqrt(head_dim)
     float_max = float(np.finfo(np.float32).max)
-    # Bound each factor in the dot product before accumulation. The factor of
-    # two leaves headroom for rounding and for an unfused query scale.
-    component_limit = math.sqrt(float_max / head_dim) / 2
+    # A power-of-two limit bounds each dot-product term and leaves headroom
+    # for accumulation even if the query scale is applied separately.
+    component_limit = 2.0 ** math.floor(math.log2(math.sqrt(float_max / head_dim) / 2))
     bounded_query, query_scale = _bounded_attention_operand(net, grouped, component_limit)
     bounded_key, key_scale = _bounded_attention_operand(net, keys, component_limit)
     scaled_query = net.mul(bounded_query, net.scalar(1.0 / divisor, 5))
     scores = net.network.add_matrix_multiply(
         scaled_query, trt.MatrixOperation.NONE, bounded_key, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
-    # Unscale in sequence so a zero dot product is never multiplied by an
-    # infinite product of scales. Saturate before imposing the causal mask.
-    scores = net.mul(net.mul(scores, query_scale), net.reshape(key_scale, (1, kv_heads, 1, 1, -1)))
-    scores = net.binary(scores, net.scalar(float_max, 5), trt.ElementWiseOperation.MIN)
-    scores = net.binary(scores, net.scalar(-float_max, 5), trt.ElementWiseOperation.MAX)
+
+    def saturate(value):
+        value = net.binary(value, net.scalar(float_max, 5), trt.ElementWiseOperation.MIN)
+        return net.binary(value, net.scalar(-float_max, 5), trt.ElementWiseOperation.MAX)
+
+    # Saturate between the factors to keep the graph from multiplying the
+    # scales together. Their product can overflow even for a zero score.
+    scores = saturate(net.mul(scores, query_scale))
+    scores = saturate(net.mul(scores, net.reshape(key_scale, (1, kv_heads, 1, 1, -1))))
     scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 5)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4
