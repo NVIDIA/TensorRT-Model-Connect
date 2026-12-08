@@ -145,7 +145,8 @@ def test_e2e(case_name, request, tmp_path):
     prompt_path = ROOT / "data" / case["input_fixture"]
     actual_input = tmp_path / prompt_path.name
     actual_input.write_bytes(prompt_path.read_bytes())
-    prompt = json.loads(actual_input.read_text(encoding="utf-8"))["prompt"]
+    fixture = json.loads(actual_input.read_text(encoding="utf-8"))
+    prompt = fixture["prompt"]
     record_evidence("inputs", {"prompt": prompt, "prompt_file": actual_input})
 
     bundle = tmp_path / MANIFEST["bundle"]
@@ -205,6 +206,9 @@ def test_e2e(case_name, request, tmp_path):
     record_evidence("thresholds", {"token_ids": "exact", "text": "exact"})
     native_path, reference_path = tmp_path / "native.json", tmp_path / "reference.json"
     native_ids, native_text = native["token_ids"], native["text"]
+    expected_answer = fixture["expected_first_line"].strip().casefold()
+    native_answer = native_text.partition("\n")[0].strip().casefold()
+    reference_answer = reference_text.partition("\n")[0].strip().casefold()
     native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
     reference_path.write_text(
         json.dumps({"token_ids": reference_ids, "text": reference_text}, ensure_ascii=False),
@@ -223,6 +227,8 @@ def test_e2e(case_name, request, tmp_path):
         for label, key, actual, expected in (
             ("Exact generated token IDs", "token_ids", native_ids, reference_ids),
             ("Exact decoded text", "text", native_text, reference_text),
+            ("Exact native first line", "native_answer", native_answer, expected_answer),
+            ("Exact reference first line", "reference_answer", reference_answer, expected_answer),
         )
     ]
     record_evidence(
@@ -237,6 +243,7 @@ def test_e2e(case_name, request, tmp_path):
         },
     )
     with evidence_stage("comparison"):
-        assert reference_text.strip(), "The reference completion must contain visible text"
+        assert reference_answer == expected_answer
+        assert native_answer == expected_answer
         assert native_ids == reference_ids
         assert native_text == reference_text

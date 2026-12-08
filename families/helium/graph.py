@@ -159,6 +159,15 @@ def _attention_masks(
     return mask, rows
 
 
+def _bounded_attention_operand(net: _Network, tensor: trt.ITensor, component_limit: float):
+    x = net.cast(tensor, trt.float32)
+    absolute = net.network.add_unary(x, trt.UnaryOperation.ABS).get_output(0)
+    peak = net.network.add_reduce(absolute, trt.ReduceOperation.MAX, 1 << 4, True).get_output(0)
+    scale = net.binary(peak, net.scalar(component_limit, 5), trt.ElementWiseOperation.DIV)
+    scale = net.binary(scale, net.scalar(1.0, 5), trt.ElementWiseOperation.MAX)
+    return net.binary(x, scale, trt.ElementWiseOperation.DIV), scale
+
+
 def _attention(
     net: _Network,
     config: Config,
@@ -182,19 +191,21 @@ def _attention(
     ).get_output(0)
     grouped = net.reshape(query, (1, kv_heads, groups, -1, head_dim))
     divisor = math.sqrt(head_dim)
-    scale = net.scalar(1.0 / divisor, 5)
-    scaled_query = net.mul(net.cast(grouped, trt.float32), scale)
-    # Keep the rescaling before the dot product even when GEMM fuses scalar multiplies.
-    # The bounds contain every finite BF16 query after scaling.
-    limit = np.finfo(np.float32).max / divisor
-    scaled_query = net.binary(scaled_query, net.scalar(limit, 5), trt.ElementWiseOperation.MIN)
-    scaled_query = net.binary(scaled_query, net.scalar(-limit, 5), trt.ElementWiseOperation.MAX)
+    float_max = float(np.finfo(np.float32).max)
+    # Bound each factor in the dot product before accumulation. The factor of
+    # two leaves headroom for rounding and for an unfused query scale.
+    component_limit = math.sqrt(float_max / head_dim) / 2
+    bounded_query, query_scale = _bounded_attention_operand(net, grouped, component_limit)
+    bounded_key, key_scale = _bounded_attention_operand(net, keys, component_limit)
+    scaled_query = net.mul(bounded_query, net.scalar(1.0 / divisor, 5))
     scores = net.network.add_matrix_multiply(
-        scaled_query,
-        trt.MatrixOperation.NONE,
-        net.cast(keys, trt.float32),
-        trt.MatrixOperation.TRANSPOSE,
+        scaled_query, trt.MatrixOperation.NONE, bounded_key, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
+    # Unscale in sequence so a zero dot product is never multiplied by an
+    # infinite product of scales. Saturate before imposing the causal mask.
+    scores = net.mul(net.mul(scores, query_scale), net.reshape(key_scale, (1, kv_heads, 1, 1, -1)))
+    scores = net.binary(scores, net.scalar(float_max, 5), trt.ElementWiseOperation.MIN)
+    scores = net.binary(scores, net.scalar(-float_max, 5), trt.ElementWiseOperation.MAX)
     scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 5)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4

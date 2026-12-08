@@ -119,7 +119,8 @@ def test_rms_swiglu_and_projection_precision():
 
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_large_attention_scales_before_accumulation_and_masks_negative_scores():
+@pytest.mark.parametrize("magnitude", [2e18, 2e20])
+def test_large_attention_scales_before_accumulation_and_masks_negative_scores(magnitude):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -135,24 +136,29 @@ def test_large_attention_scales_before_accumulation_and_masks_negative_scores():
     net = _Network(network)
     cfg = Config(256, 128, 2, 2, 128, 1, 256, 2, 1, 2, 1e-8, 100000.0)
     device = {"device": "cuda", "dtype": torch.bfloat16}
-    query = torch.full((1, 2, 1, 128), 2e18, **device)
+    query = torch.full((1, 2, 1, 128), magnitude, **device)
     query[:, 1].neg_()
-    keys = torch.full((1, 2, 2, 128), 2e18, **device)
+    keys = torch.full((1, 2, 2, 128), magnitude, **device)
     values = torch.ones((1, 2, 2, 128), **device)
-    values[:, :, 1] = 10
+    values[:, :, 1] = float("nan")
     inputs = {"q": query, "k": keys, "v": values}
     q, k, v = (
         network.add_input(name, trt.bfloat16, tuple(tensor.shape))
         for name, tensor in inputs.items()
     )
     causal = net.constant(np.array([True, False]).reshape(1, 1, 1, 1, 2))
-    active = net.constant(np.ones((1, 1, 1, 2, 1), dtype=np.bool_))
+    active = net.constant(np.array([True, False]).reshape(1, 1, 1, 2, 1))
     context = _attention(net, cfg, q, k, v, (causal, active))
     outputs = [("context", net.cast(context, trt.float32), tuple(query.shape))]
     scores_without_scaling = query.float() @ keys.float().transpose(-1, -2)
     assert torch.isinf(scores_without_scaling).all()
-    scaled_negative = ((query.float() / cfg.head_dim**0.5) @ keys.float().transpose(-1, -2))[0, 1]
-    assert torch.isfinite(scaled_negative).all() and (scaled_negative < -1e30).all()
+    old_scaled = (query.float() / cfg.head_dim**0.5) @ keys.float().transpose(-1, -2)
+    if magnitude == 2e18:
+        assert torch.isfinite(old_scaled).all() and (old_scaled[0, 1] < -1e30).all()
+    else:
+        assert torch.isinf(old_scaled[0, 0]).all()
+        old_scaled[..., 1] = float("-inf")
+        assert torch.isnan(old_scaled.softmax(dim=-1)).any()
     actual = _execute(trt, torch, logger, builder, network, settings, outputs, inputs)["context"]
     torch.testing.assert_close(actual, torch.ones_like(actual), atol=0, rtol=0)
 
