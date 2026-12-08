@@ -128,12 +128,20 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             token["input_index"] == 0 and token["byte_offsets"] is None
             for token in actual["tokens"]
         )
-    for arguments in (
-        ["--token-ids", "[]"],
-        ["--token-ids", "[-1]"],
-        ["--token-ids", "[49160]"],
-        ["--token-ids", json.dumps([2] * 193)],
-        ["--text", "pretokenized IDs are required"],
-    ):
+    bad_count = "ultrabert token count is outside the built sequence profile"
+    bad_id = "ultrabert token ID is outside the checkpoint vocabulary"
+    invalid_inputs = (
+        (["--token-ids", "[]"], bad_count),
+        (["--token-ids", "[-1]"], bad_id),
+        (["--token-ids", json.dumps([reference.config.vocab_size])], bad_id),
+        (["--token-ids", json.dumps([2] * (MANIFEST["max_sequence_length"] + 1))], bad_count),
+        (
+            ["--text", "pretokenized IDs are required"],
+            "ultrabert token-feature runtime requires pretokenized IDs",
+        ),
+    )
+    for arguments, diagnostic in invalid_inputs:
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
-        assert rejected.returncode != 0
+        # The SDK converts family argument exceptions to runtime errors at the CLI boundary.
+        assert rejected.returncode == 1, rejected.stderr
+        assert rejected.stderr.startswith(f"Error: {diagnostic}\n"), rejected.stderr
