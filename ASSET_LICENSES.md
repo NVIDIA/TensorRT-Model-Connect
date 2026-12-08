@@ -162,6 +162,7 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/idefics/tests/data/red_circle.png` — synthetic RGB circle drawn with Pillow
 - `families/idefics/tests/data/stop.png` — synthetic word drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/kandinsky6/tests/data/coastal_lighthouse.png` — synthetic coastal lighthouse sunset scene drawn with Pillow for initial-image-to-audio-video E2E parity testing
 - `families/lighton_ocr/tests/data/invoice.png` — synthetic invoice with
   invented data rendered by the family-owned `generate_fixture.py`
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
