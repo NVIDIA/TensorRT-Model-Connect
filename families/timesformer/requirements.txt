@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Match the runtime image. The builder uses its patched PyTorch.
+transformers==5.2.0
+huggingface_hub==1.21.0
+numpy>=1.24,<2.5
+Pillow==13.0.0

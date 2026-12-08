@@ -531,3 +531,19 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 
 `families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
 the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
+
+## TimeSformer video classification frames
+
+These eight frames were sampled at 4 fps from the 8-second point of
+[Juggling with swing poi](https://commons.wikimedia.org/wiki/File:Juggling_with_swing_poi.webm)
+by Visualfracto ([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)).
+The frames were resized to 256 pixels wide and encoded as PNG.
+
+- `families/timesformer/tests/data/poi-01.png`
+- `families/timesformer/tests/data/poi-02.png`
+- `families/timesformer/tests/data/poi-03.png`
+- `families/timesformer/tests/data/poi-04.png`
+- `families/timesformer/tests/data/poi-05.png`
+- `families/timesformer/tests/data/poi-06.png`
+- `families/timesformer/tests/data/poi-07.png`
+- `families/timesformer/tests/data/poi-08.png`
