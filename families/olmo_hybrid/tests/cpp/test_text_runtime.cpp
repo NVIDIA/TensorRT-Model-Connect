@@ -46,8 +46,16 @@ void test_sampling() {
     params.top_p = 0.99F;
     params.temperature = 1.0F;
     const float within_top_p[] = {0.0F, -0.5F};
+    require(create_sampler(params)->sample(within_top_p, 2, params).token_id == 1,
+            "active top-p must sample the full vocabulary with default top-k");
+    params.top_k = 2;
+    const float capped_top_p[] = {0.0F, -0.5F, -0.6F};
+    require(create_sampler(params)->sample(capped_top_p, 3, params).token_id == 1,
+            "active top-p must preserve a top-k cap above one");
+    params.top_k = 1;
+    params.top_p = 1.0;
     require(create_sampler(params)->sample(within_top_p, 2, params).token_id == 0,
-            "top-p must preserve the explicit top-k limit");
+            "default sampling must stay greedy");
 }
 
 void tokenize(const char* filename) {

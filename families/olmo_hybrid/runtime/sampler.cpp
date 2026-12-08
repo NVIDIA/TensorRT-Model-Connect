@@ -53,7 +53,9 @@ class RandomSampler final : public Sampler {
         if (temperature == 0.0 || top_p == 0.0)
             return argmax(logits, vocab_size, params);
 
-        const std::int32_t k = params.top_k == 0 ? vocab_size : std::min(params.top_k, vocab_size);
+        const bool full_vocabulary =
+            params.top_k == 0 || (params.top_k == 1 && top_p_enabled(top_p));
+        const std::int32_t k = full_vocabulary ? vocab_size : std::min(params.top_k, vocab_size);
         std::vector<std::int32_t> order(static_cast<std::size_t>(vocab_size));
         std::iota(order.begin(), order.end(), 0);
         std::partial_sort(order.begin(), order.begin() + k, order.end(),
@@ -118,7 +120,8 @@ bool is_eos_token(const SamplingParams& params, std::int32_t token_id) {
 }
 
 std::unique_ptr<Sampler> create_sampler(const SamplingParams& params) {
-    if (params.top_k == 1 || params.temperature == 0.0 || params.top_p == 0.0)
+    if (params.temperature == 0.0 || params.top_p == 0.0 ||
+        (params.top_k == 1 && !top_p_enabled(params.top_p)))
         return std::make_unique<GreedySampler>();
     return std::make_unique<RandomSampler>(
         params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL);

@@ -41,6 +41,9 @@ def execute():
         assert engine is not None
         context = engine.create_execution_context()
         assert context is not None
+        for name, value in expected.items():
+            assert tuple(context.get_tensor_shape(name)) == tuple(value.shape), f"{name} shape mismatch"
+            assert engine.get_tensor_dtype(name) == dtypes[value.dtype], f"{name} dtype mismatch"
         outputs = {name: torch.empty_like(value) for name, value in expected.items()}
         for name, value in (inputs | outputs).items():
             assert context.set_tensor_address(name, value.data_ptr())
@@ -49,6 +52,23 @@ def execute():
         return outputs
 
     return torch, run
+
+
+@pytest.mark.parametrize("mismatch", ["shape", "dtype"])
+def test_runner_rejects_wrong_output_layout(execute, mismatch):
+    torch, run = execute
+    import tensorrt as trt
+
+    source = torch.ones((1, 2), device="cuda", dtype=torch.float32)
+    shape = (2,) if mismatch == "shape" else (1, 2)
+
+    def define(g, x):
+        return {"y": g.cast(g.reshape(x, shape), trt.bfloat16)}
+
+    dtype = torch.bfloat16 if mismatch == "shape" else torch.float32
+    expected = torch.empty((1, 2), device="cuda", dtype=dtype)
+    with pytest.raises(AssertionError, match=f"y {mismatch} mismatch"):
+        run(define, {"x": source}, {"y": expected})
 
 
 @pytest.mark.parametrize("norm", ["l2", "rms"])
@@ -112,18 +132,21 @@ def test_delta_state_retains_sub_bf16_updates(execute):
     data = {
         "q": torch.tensor([[[1.0]]], device="cuda"),
         "k": torch.tensor([[[1.0]]], device="cuda"),
-        "v": torch.tensor([[[1.003, 2.005]]], device="cuda"),
-        "beta": torch.tensor([[1.0]], device="cuda"),
+        "v": torch.tensor([[[1.0, 2.0]]], device="cuda"),
+        "beta": torch.tensor([[0.5]], device="cuda"),
         "decay": torch.tensor([[1.0]], device="cuda"),
-        "state": torch.tensor([[[1.0, 2.0]]], device="cuda"),
+        "state": torch.tensor([[[1.0 + 2**-8, 2.0 + 2**-7]]], device="cuda"),
     }
 
     def define(g, **tensors):
         y, state = _delta_step(g, **tensors, cfg=cfg)
         return {"y": y, "final": state}
 
-    expected = {"y": data["v"], "final": data["v"]}
+    half_update = torch.tensor([[[1.0 + 2**-9, 2.0 + 2**-8]]], device="cuda")
+    expected = {"y": half_update, "final": half_update}
     actual = run(define, data, expected)
     for name, value in expected.items():
         torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
-    assert not torch.equal(data["v"].bfloat16().float(), data["v"])
+    rounded_state = data["state"].bfloat16().float()
+    rounded_result = rounded_state + 0.5 * (data["v"] - rounded_state)
+    assert not torch.equal(rounded_result, half_update)

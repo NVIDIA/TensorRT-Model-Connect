@@ -16,7 +16,7 @@ namespace trtmc::olmo_hybrid {
 
 struct SamplingParams {
     double temperature{1.0};
-    std::int32_t top_k{1}; // 0 = no top-k limit
+    std::int32_t top_k{1}; // 0, or 1 with active top-p, uses the full vocabulary.
     double top_p{1.0};     // 1.0 = disabled
     double min_p{0.0};     // 0.0 = disabled
     std::int32_t seed{-1}; // -1 with greedy settings selects the greedy sampler
