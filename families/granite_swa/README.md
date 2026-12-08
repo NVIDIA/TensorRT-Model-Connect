@@ -29,3 +29,6 @@ Set `TRTMC_GRANITE_SWA_MODEL_DIR` to the pinned checkpoint,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the directory containing
 the backend and `libtrtmc_model_granite_swa.so`. Without a model directory,
 the pinned checkpoint must be locally cached.
+
+Set `TRTMC_NATIVE_BUILD_DIR` to the CMake build with tests enabled. The E2E
+runner compares several requests on one loaded Task instance.

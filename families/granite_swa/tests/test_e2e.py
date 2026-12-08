@@ -88,20 +88,33 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
+    requests = []
     for length in (1, 5, 128, 129, 192, 5):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 100256  # All supplied IDs are valid; zero is not implicitly masked.
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
+        requests.append(ids)
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    runner = native_build / "test_granite_swa_runtime"
+    if not runner.is_file():
+        subprocess.run(
+            ["cmake", "--build", str(native_build), "--target", runner.name, "--parallel", "2"],
             check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
+            timeout=600,
         )
-        actual = json.loads(completed.stdout)
+    request_file = tmp_path / "requests.json"
+    request_file.write_text(json.dumps(requests))
+    completed = subprocess.run(
+        [str(runner), str(bundle), str(runtime), str(request_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    for ids, actual in zip(requests, json.loads(completed.stdout), strict=True):
+        length = len(ids)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
@@ -114,15 +127,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
-            token["input_index"] == 0 and token["byte_offsets"] is None
+            token["input_index"] == 0 and not token["has_byte_offsets"]
             for token in actual["tokens"]
         )
-    for arguments in (
-        ["--token-ids", "[]"],
-        ["--token-ids", "[-1]"],
-        ["--token-ids", "[100352]"],
-        ["--token-ids", json.dumps([2] * 193)],
-        ["--text", "pretokenized IDs are required"],
+    for arguments, diagnostic in (
+        (["--token-ids", "[]"], "token count is outside the built sequence profile"),
+        (["--token-ids", "[-1]"], "token ID is outside the checkpoint vocabulary"),
+        (["--token-ids", "[100352]"], "token ID is outside the checkpoint vocabulary"),
+        (["--token-ids", json.dumps([2] * 193)], "token count is outside the built sequence profile"),
+        (["--text", "pretokenized IDs are required"], "runtime requires pretokenized IDs"),
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
-        assert rejected.returncode != 0
+        assert rejected.returncode == 1
+        assert diagnostic in rejected.stderr
