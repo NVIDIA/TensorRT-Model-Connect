@@ -17,6 +17,8 @@ namespace trtmc {
 
 namespace {
 
+constexpr std::int64_t kMaxResizePixels = 16'000'000;
+
 // Pillow's bicubic resize, reproduced coefficient for coefficient: the
 // reference processor resamples with PIL (resample=3), and a float bilinear or
 // a Catmull-Rom cubic lands a few least-significant bits away on every pixel,
@@ -87,7 +89,7 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     std::int64_t sum = kPillowRounding;
     for (std::size_t index = 0; index < span.weights.size(); ++index) {
         sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
+                   source[(static_cast<std::size_t>(span.first) + index) * stride]) *
                span.weights[index];
     }
     if (sum <= 0)
@@ -162,8 +164,13 @@ HieraResizeShape compute_hiera_resize_shape(std::int32_t image_height, std::int3
     const std::int32_t target = config.shortest_edge;
     const std::int32_t shortest = std::min(image_height, image_width);
     const std::int32_t longest = std::max(image_height, image_width);
-    const auto scaled =
-        static_cast<std::int32_t>(static_cast<std::int64_t>(target) * longest / shortest);
+    const auto long_edge = static_cast<std::int64_t>(target) * longest / shortest;
+    const auto output_width = image_height <= image_width ? long_edge : target;
+    if (long_edge > kMaxResizePixels / target ||
+        static_cast<std::int64_t>(image_width) > kMaxResizePixels / image_height ||
+        output_width > kMaxResizePixels / image_height)
+        throw std::invalid_argument("hiera image resize exceeds 16 million pixels");
+    const auto scaled = static_cast<std::int32_t>(long_edge);
     if (image_height <= image_width)
         return {target, scaled};
     return {scaled, target};
@@ -202,7 +209,7 @@ std::vector<float> preprocess_hiera_image(const float* image_pixels, std::int32_
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
             const auto source =
-                static_cast<std::size_t>(((crop_y + y) * shape.width + crop_x + x) * 3);
+                (static_cast<std::size_t>(crop_y + y) * shape.width + crop_x + x) * 3U;
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +

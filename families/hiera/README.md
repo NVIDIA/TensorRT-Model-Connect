@@ -24,3 +24,6 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 
 The E2E oracle compares every pooled feature with the upstream Transformers
 backbone on nonsquare original and mirrored inputs.
+
+Preprocessing accepts up to 16 million pixels in the source image, resized
+image, and intermediate horizontal resize buffer.
