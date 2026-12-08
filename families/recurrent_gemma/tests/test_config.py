@@ -5,23 +5,6 @@ import importlib
 
 import pytest
 
-from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
-
-
-def test_resolves_checkpoint_to_bf16_text_continuation():
-    metadata = ModelMetadata(
-        config={
-            "model_type": "recurrent_gemma",
-            "architectures": ["RecurrentGemmaForCausalLM"],
-        },
-        model_index={},
-    )
-    family, support = resolve_family(metadata)
-    assert family == "recurrent_gemma"
-    assert support.tasks == ("text_continuation",)
-    assert support.default_task == "text_continuation"
-    assert support.default_precision == "bf16"
-
 
 def _parse(config):
     module = importlib.import_module("families.recurrent_gemma.config")

@@ -3,6 +3,22 @@
 
 import pytest
 
+from families.recurrent_gemma.tests.test_e2e import _matches_expected_answer
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens", "expected"),
+    [
+        (" Paris. ", [7, 1], True),
+        ("Paris", [7, 1], True),
+        ("Paris. Lyon", [7, 8, 1], False),
+        ("Paris", [7], False),
+    ],
+)
+def test_chat_answer_checks_all_text_before_eos(text, tokens, expected):
+    case = {"expected_answer": "Paris", "eos_token_id": 1}
+    assert _matches_expected_answer(case, {"text": text, "token_ids": tokens}) is expected
+
 
 def test_reference_loader_reinitializes_nonpersistent_rope_buffers():
     torch = pytest.importorskip("torch")

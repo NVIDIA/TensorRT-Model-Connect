@@ -20,6 +20,7 @@
       "premerge": true,
       "prompt": "\u00a0What is the capital of France? Answer with only the city name.\u2003",
       "expected_answer": "Paris",
+      "eos_token_id": 1,
       "max_new_tokens": 6,
       "use_chat_template": true
     }

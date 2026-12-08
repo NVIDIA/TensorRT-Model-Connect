@@ -141,7 +141,19 @@ def _reference(checkpoint, prompt, max_new_tokens, chat):
     return generated, tokenizer.decode(generated, skip_special_tokens=True)
 
 
-def _record_parity(tmp_path, native, reference):
+def _matches_expected_answer(case, output):
+    answer = case["expected_answer"].casefold()
+    text = output["text"].strip().casefold()
+    if "eos_token_id" not in case:
+        return text.partition(".")[0].strip() == answer
+    return (
+        bool(output["token_ids"])
+        and output["token_ids"][-1] == case["eos_token_id"]
+        and text.removesuffix(".").strip() == answer
+    )
+
+
+def _record_parity(tmp_path, case, native, reference):
     paths = [tmp_path / "native.json", tmp_path / "reference.json"]
     for path, output in zip(paths, (native, reference), strict=True):
         path.write_text(json.dumps(output, ensure_ascii=False), encoding="utf-8")
@@ -157,6 +169,19 @@ def _record_parity(tmp_path, native, reference):
                 "actual": int(equal),
                 "expected": 1,
                 "passed": equal,
+            }
+        )
+    for label, output in (("Native", native), ("Reference", reference)):
+        correct = _matches_expected_answer(case, output)
+        checks.append(
+            {
+                "name": f"{label.lower()}_expected_answer",
+                "label": f"{label} answer matches {case['expected_answer']}",
+                "scope": "contract",
+                "operator": "==",
+                "actual": correct,
+                "expected": True,
+                "passed": correct,
             }
         )
     record_evidence(
@@ -210,13 +235,10 @@ def test_e2e(case_name, request, tmp_path):
     reference_ids, reference_text = _reference(checkpoint, prompt, case["max_new_tokens"], chat)
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
-    _record_parity(
-        tmp_path,
-        {"token_ids": native_ids, "text": native_text},
-        {"token_ids": reference_ids, "text": reference_text},
-    )
+    native = {"token_ids": native_ids, "text": native_text}
+    reference = {"token_ids": reference_ids, "text": reference_text}
+    _record_parity(tmp_path, case, native, reference)
     assert native_ids == reference_ids
     assert native_text == reference_text
-    answer = case["expected_answer"].casefold()
-    assert native_text.partition(".")[0].strip().casefold() == answer
-    assert reference_text.partition(".")[0].strip().casefold() == answer
+    assert _matches_expected_answer(case, native)
+    assert _matches_expected_answer(case, reference)
