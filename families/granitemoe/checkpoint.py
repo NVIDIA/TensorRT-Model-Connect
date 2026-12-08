@@ -101,3 +101,9 @@ class GraniteMoeWeights:
 
     def release(self) -> None:
         self.tensors.clear()
+
+
+def quantized_tensors(model_dir: Path) -> list[str]:
+    """Tensor names that only a quantized checkpoint has."""
+    suffixes = ("weight_scale", "input_scale", "weight_scale_2", "_amax")
+    return sorted(name for name in _open_safetensors(model_dir) if name.endswith(suffixes))
