@@ -161,6 +161,47 @@ def test_workload_perf_compares_problems_answered_with_the_same_length():
     assert absolute.workload_perf({}, native) == {"pairs": 0}
 
 
+def test_prompted_mask_corpus_reports_cpu_reference_latencies_without_speedup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.judge import CPU_REFERENCE_TIMING
+
+    request = {"point_x": 0.5, "point_y": 0.5}
+    problems = [{"request": request, "request_sha": absolute.request_sha(request),
+                 "gold": {"polygon": [0, 0, 1, 0, 1, 1, 0, 1], "image_size": [2, 2]}}]
+    item = {"suite": "sam_point", "metric": "mask_iou", "gate": {"margin": 1.0}}
+    model = {"operation": "segment_prompted"}
+    service = {"url": "http://localhost"}
+
+    def record(timing):
+        return {"status": 200, "metadata": {"session_num": 0}, "payload": {"request": request},
+                "responses": [{"text": json.dumps({
+                    "trtmc_observation": {"masks": [1, 1, 1, 1], "height": 2, "width": 2},
+                    "trtmc_timing": timing,
+                })}]}
+
+    candidate_record = record({"model_call_ms": 10.0})
+    native_record = record({"model_call_ms": 50.0, "reference_device": "cpu"})
+    runs = iter([[candidate_record], [native_record]])
+
+    def run_aiperf(*args, **kwargs):
+        rows = next(runs)
+        return SimpleNamespace(raw_records=lambda: rows, exit_code=0)
+
+    monkeypatch.setattr(absolute, "run_aiperf", run_aiperf)
+    candidate = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "trtmc")
+    native = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "native")
+    entry = absolute.judge_corpus(item, problems, candidate, native)
+
+    assert entry["status"] == "pass"
+    perf = entry["workload_perf"]
+    assert perf["trtmc_p50_ms"] == 10.0 and perf["native_p50_ms"] == 50.0
+    assert perf["light"] == "white" and perf["note"] == CPU_REFERENCE_TIMING
+    assert "speedup" not in perf
+    assert absolute.timings([native_record])[0]["reference_device"] == "cpu"
+
+
 def test_lambada_grader_reads_the_first_word_of_the_continuation():
     import asyncio
 
