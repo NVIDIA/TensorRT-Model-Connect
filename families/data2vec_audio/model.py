@@ -52,12 +52,12 @@ def build_engine(weights, max_samples, verbose):
     network.mark_output(logits)
 
     profile = builder.create_optimization_profile()
-    if not profile.set_shape(
+    profile.set_shape(
         audio.name, (1, 1, 1, c.MIN_SAMPLES),
         (1, 1, 1, min(c.OPT_SAMPLES, max_samples)), (1, 1, 1, max_samples),
-    ):
+    )
+    if config.add_optimization_profile(profile) < 0:
         raise RuntimeError("Data2Vec Audio input optimization profile was rejected")
-    config.add_optimization_profile(profile)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("Data2Vec Audio TensorRT engine build failed")
