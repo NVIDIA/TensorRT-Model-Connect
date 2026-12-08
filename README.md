@@ -77,7 +77,7 @@ welcome through the [issue chooser](https://github.com/NVIDIA/TensorRT-Model-Con
 <a id="what-is-tensorrt-model-connect"></a>
 
 ## 🔎 What is TensorRT-Model-Connect?
-**TensorRT Model Connect is an extensive collection of AI Model reference implementations in C++, on top of NVIDIA TensorRT**. Model Connect is powered by an agentic workflow that continuously adds support for upcoming models, drastically reducing integration effort on user side and time until new models become compatible.
+**TensorRT Model Connect is an extensive collection of AI Model reference implementations in C++, on top of NVIDIA TensorRT**. Model Connect is powered by an agentic workflow that continuously adds support for upcoming models, drastically reducing integration effort for users and shortening the time until new models become compatible.
 <img width="1318" height="1088" alt="MC-what-it-is" src="website/static/img/readme/model-connect-overview.png" />
 
 <a id="choose-the-right-tensorrt-path"></a>
@@ -127,11 +127,12 @@ prompt:
 ```text
 /goal Use the current TensorRT-Model-Connect checkout, or clone
 https://github.com/NVIDIA/TensorRT-Model-Connect.git if none is provided. Read
-AGENTS.md, then follow website/docs/getting-started/source-build.md and
-website/docs/getting-started/quick-start.md exactly. Do not modify source,
-tests, Dockerfiles, git history, or remote state. Report the selected GPU,
-exact commands, bundle path, inference output, and any deviation from the
-documentation.
+AGENTS.md. Choose one installation path: follow
+website/docs/getting-started/source-build.md for a source build, or
+website/docs/getting-started/quick-start.md for a wheel installation. Do not
+combine their installation steps. Do not modify source, tests, Dockerfiles,
+git history, or remote state. Report the selected GPU, exact commands,
+bundle path, inference output, and any deviation from the documentation.
 ```
 
 Want to know more? See the
