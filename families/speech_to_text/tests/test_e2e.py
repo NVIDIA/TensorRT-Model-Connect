@@ -62,11 +62,20 @@ def _select(request, case_name):
 
 
 def _checkpoint():
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_download
 
-    return Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-    ))
+    needed = (
+        "config.json", "generation_config.json", "model.safetensors", "preprocessor_config.json",
+        "sentencepiece.bpe.model", "special_tokens_map.json", "tokenizer_config.json", "vocab.json",
+    )
+    files = [
+        Path(hf_hub_download(
+            repo_id=MANIFEST["hf_id"], filename=name, revision=MANIFEST["hf_revision"],
+            local_files_only=True,
+        ))
+        for name in needed
+    ]
+    return files[0].parent
 
 
 def _run_json(command):
