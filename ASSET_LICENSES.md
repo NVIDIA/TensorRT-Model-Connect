@@ -286,6 +286,7 @@ stored at:
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
+- `families/xcodec/tests/data/speech_16k_mono.wav`
 
 The PersonaPlex fixture contains the same maintainer-owned spoken recording,
 converted to mono 24 kHz float32 for official-reference regression tests:
