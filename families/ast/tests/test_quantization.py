@@ -225,6 +225,7 @@ def test_build_requires_fp16(tmp_path: Path) -> None:
         quantization="fp8",
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         precision="fp32",
         model_dir=str(tmp_path),
     )

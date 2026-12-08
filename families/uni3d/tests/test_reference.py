@@ -109,6 +109,6 @@ def test_build_refuses_a_precision_other_than_the_export(tmp_path: Path) -> None
         dynamic_kv_cache=False, task="points_to_embedding", max_sequence_length=None,
         image_height=None, image_width=None, video_num_frames=None, max_batch_size=1,
         tensor_parallel_size=1, context_parallel_size=1, quantization=None, fp32_layers=(),
-        mtp_seq_len=None, model_dir=str(tmp_path), precision="fp16", verbose=False)
+        mtp_seq_len=None, max_prefill_tokens=None, model_dir=str(tmp_path), precision="fp16", verbose=False)
     with pytest.raises(ValueError, match="exported for precision=fp32"):
         build(request, writer=None)

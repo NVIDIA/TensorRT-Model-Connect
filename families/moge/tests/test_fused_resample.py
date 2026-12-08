@@ -137,6 +137,7 @@ def test_abstract_build_entrypoint_preserves_both_supported_profiles(
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         precision=precision,
         image_height=None,
         image_width=None,

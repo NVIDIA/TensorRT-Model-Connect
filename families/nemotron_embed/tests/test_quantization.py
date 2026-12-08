@@ -135,6 +135,7 @@ def _request(**update):
         image_width=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     values.update(update)
     return SimpleNamespace(**values)

@@ -137,6 +137,7 @@ def test_invalid_scheduler_is_rejected_before_compilation(
         max_sequence_length=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         image_height=512,
         image_width=512,
         model_dir=tmp_path,

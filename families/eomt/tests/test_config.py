@@ -264,6 +264,7 @@ def _request(model_dir: Path, **overrides):
         "video_num_frames": None,
         "max_sequence_length": None,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "image_height": None,
         "image_width": None,
         "verbose": False,

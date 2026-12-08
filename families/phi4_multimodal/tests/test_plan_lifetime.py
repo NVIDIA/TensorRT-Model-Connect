@@ -75,7 +75,7 @@ def test_each_plan_is_staged_and_released_before_the_next_build(
             "quantization": {"quant_algo": algorithm, "group_size": group},
         }))
     request = SimpleNamespace(
-        mtp_seq_len=None, dynamic_kv_cache=False, image_height=None, image_width=None,
+        mtp_seq_len=None, max_prefill_tokens=None, dynamic_kv_cache=False, image_height=None, image_width=None,
         video_num_frames=None, max_batch_size=2 if algorithm else 1, context_parallel_size=1,
         task="vision_language_generation", tensor_parallel_size=1, quantization=request_quant,
         fp32_layers=(), model_dir=tmp_path, precision="fp16", max_sequence_length=768,

@@ -330,6 +330,7 @@ def _request(quantization_mode: str):
         quantization=quantization_mode,
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         backend="trt",
         verbose=False,
     )

@@ -63,6 +63,7 @@ def test_build_writes_only_the_thinker_text_bundle(monkeypatch, tmp_path) -> Non
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         task="text_generation",
         precision="bf16",
         max_sequence_length=256,

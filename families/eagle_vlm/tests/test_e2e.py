@@ -546,6 +546,7 @@ def test_reranking_bundle_uses_checkpoint_pooling(monkeypatch, tmp_path: Path) -
             backend="trt",
             dynamic_kv_cache=False,
             mtp_seq_len=None,
+            max_prefill_tokens=None,
             image_height=None,
             image_width=None,
             video_num_frames=None,

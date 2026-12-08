@@ -179,6 +179,7 @@ def test_build_rejects_non_boolean_tokenizer_config_flags(tmp_path):
         fp32_layers=(),
         graph_transform=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         image_height=None,
         image_width=None,
         video_num_frames=None,

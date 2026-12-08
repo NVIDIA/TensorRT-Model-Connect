@@ -239,6 +239,7 @@ def test_build_refuses_other_quantization_modes(tmp_path: Path) -> None:
     """Only fp8 is accepted besides none."""
     request = SimpleNamespace(
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         image_height=None,
         image_width=None,
@@ -277,6 +278,7 @@ def test_build_refuses_fp16_fp8(tmp_path: Path) -> None:
         )
     request = SimpleNamespace(
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         image_height=None,
         image_width=None,

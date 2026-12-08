@@ -291,6 +291,7 @@ def _request(model_dir: Path, **changes):
         "video_num_frames": None,
         "max_sequence_length": None,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "graph_transform": None,
         "image_height": None,
         "image_width": None,

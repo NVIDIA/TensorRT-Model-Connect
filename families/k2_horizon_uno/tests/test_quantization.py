@@ -359,6 +359,7 @@ def _request(adapter: Path, quantization_value) -> SimpleNamespace:
         quantization=quantization_value,
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         verbose=False,
     )
 

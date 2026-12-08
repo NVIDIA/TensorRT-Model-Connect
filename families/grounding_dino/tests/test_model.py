@@ -82,6 +82,7 @@ class _Request:
         self.quantization = None
         self.fp32_layers = ()
         self.mtp_seq_len = None
+        self.max_prefill_tokens = None
         self.image_height = 800
         self.image_width = 800
         self.verbose = False

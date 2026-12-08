@@ -365,7 +365,7 @@ def _request(**overrides):
         "task": "speech_transcription", "backend": "trt", "dynamic_kv_cache": False,
         "max_batch_size": 1, "tensor_parallel_size": 1, "context_parallel_size": 1,
         "video_num_frames": None, "image_height": None, "image_width": None,
-        "quantization": None, "fp32_layers": (), "mtp_seq_len": None, "precision": "fp32",
+        "quantization": None, "fp32_layers": (), "mtp_seq_len": None, "max_prefill_tokens": None, "precision": "fp32",
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

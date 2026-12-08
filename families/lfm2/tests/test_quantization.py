@@ -333,6 +333,7 @@ def test_build_requires_calibrated_scales_for_fp8(monkeypatch) -> None:
         quantization="fp8",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         backend="trt",
     )
     monkeypatch.setattr("families.lfm2.model._load_config", lambda model_dir: _config())
@@ -360,6 +361,7 @@ def test_build_rejects_other_quantization_modes(monkeypatch) -> None:
         quantization="nvfp4",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     monkeypatch.setattr("families.lfm2.model._load_config", lambda model_dir: _config())
     with pytest.raises(NotImplementedError, match="quantization='nvfp4'"):
@@ -696,6 +698,7 @@ def test_build_requires_committed_awq_scales(monkeypatch, tmp_path: Path) -> Non
         quantization="int4_awq",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         backend="trt",
     )
     monkeypatch.setattr("families.lfm2.model.load_lfm2_weights", lambda *a, **k: _weights())

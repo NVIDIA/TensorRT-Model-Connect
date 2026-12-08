@@ -281,6 +281,7 @@ def _request(**overrides) -> SimpleNamespace:
         max_batch_size=1,
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         precision="bf16",
         image_width=None,
         image_height=None,

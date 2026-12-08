@@ -272,6 +272,7 @@ def _request(tmp_path: Path, **overrides):
         video_num_frames=None,
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)

@@ -105,6 +105,7 @@ def request(model_dir, **overrides):
         dynamic_kv_cache=False,
         verbose=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
