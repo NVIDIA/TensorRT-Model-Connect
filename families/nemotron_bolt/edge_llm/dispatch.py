@@ -39,12 +39,12 @@ def build(request, writer, draft, input_limit, capacity, native):
                     request.model_dir,
                     draft,
                     target,
-                    pkg[2],
+                    pkg,
                     input_limit,
                     capacity,
                 )
             else:
-                # The released paired Edge engine is only supported on SM120.
+                # Edge documents checkpoint-direct LiLiCorr validation only on SM120.
                 prepared = None
         except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             logging.getLogger(__name__).warning(
