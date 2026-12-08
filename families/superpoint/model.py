@@ -106,6 +106,8 @@ def build(request, writer):
     height, width = (processor["size"][axis] for axis in ("height", "width"))
     if (height, width) != (480, 640):
         raise ValueError("SuperPoint currently expects 480 by 640 preprocessed images")
+    if request.image_height not in (None, height) or request.image_width not in (None, width):
+        raise ValueError("SuperPoint image size overrides must match the 480 by 640 checkpoint")
     writer.set_header(family=FAMILY, task=TASK, backend="trt")
     writer.add_bytes(
         "model.plan", build_engine(load_file(str(root / "model.safetensors")), height, width)
