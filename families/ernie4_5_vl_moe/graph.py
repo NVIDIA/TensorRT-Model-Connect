@@ -174,9 +174,10 @@ class Graph:
         rounded = self.round_or_keep(projected, query.dtype)
         factor = self.scalar(scale, len(query.shape))
         scaled = self.mul(rounded, factor)
-        prescaled = self.projection(
-            self.mul(self.cast(query, trt.float32), factor), key, transpose_rhs=True
-        )
+        # Keep the pre-scaling boundary explicit. An FP32-only scale can be
+        # fused into the projection's output scale, after the dot overflows.
+        fallback_query = self.cast(self.mul(self.cast(query, trt.float32), factor), query.dtype)
+        prescaled = self.projection(fallback_query, key, transpose_rhs=True)
         scores = self.select(self._overflowed(projected), prescaled, scaled)
         return self.round_or_keep(scores, query.dtype)
 

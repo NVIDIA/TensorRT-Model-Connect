@@ -67,8 +67,9 @@ def _weighted_experts(graph, result, scores, expert_ids, top, width):
     scores = graph.reshape(graph.cast(scores, trt.bfloat16), (top, 1, 1))
     products = graph.mul(graph.cast(result, trt.bfloat16), scores)
     # Transformers updates the output by ascending expert ID, narrowing after each addition.
-    indices = graph.cast(expert_ids, trt.float32)
-    order = graph.network.add_topk(indices, trt.TopKOperation.MIN, top, 1).get_output(1)
+    indices = graph.reshape(graph.cast(expert_ids, trt.float32), (1, top))
+    selected = graph.network.add_topk(indices, trt.TopKOperation.MIN, top, 2).get_output(1)
+    order = graph.reshape(selected, (top,))
     products = graph.gather(products, order, 0)
     total = graph.slice(products, (0, 0, 0), (1, 1, width), (1, 1, 1))
     for index in range(1, top):
