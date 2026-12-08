@@ -146,11 +146,10 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
     using namespace trtmc::data2vec_audio;
-    if (context.reader.info().task != internal::ISpeechTranscription::kTask ||
-        context.kv_cache_size_bytes != 0) {
-        throw std::invalid_argument(
-            "data2vec_audio requires speech_transcription without a KV cache");
-    }
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("data2vec_audio does not support --kv-cache-size");
+    if (context.reader.info().task != internal::ISpeechTranscription::kTask)
+        throw std::invalid_argument("data2vec_audio requires speech_transcription");
     auto config = parse_config(section(context.reader, "runtime.json"));
     const auto plan = section(context.reader, "model.plan");
     auto engine = context.backend.create_module(plan.data(), plan.size(), {});

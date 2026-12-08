@@ -17,6 +17,7 @@ normalization to each convolutional frame, encodes the five grouped
 positional convolutions, and computes CTC logits without padding or a KV
 cache. Use the existing C/C++ Speech Transcription Task for SDK calls.
 
-The premerge case compares the CLI and C++ SDK transcripts and token IDs
-against Transformers on the same LibriSpeech WAV. See
+The premerge cases compare the CLI and C++ SDK transcripts and token IDs
+against Transformers on the original LibriSpeech WAV and at both profile
+bounds. Boundary WAVs are generated from the same utterance. See
 [ASSET_LICENSES.md](../../ASSET_LICENSES.md) for fixture provenance.

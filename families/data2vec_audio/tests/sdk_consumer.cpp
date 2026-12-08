@@ -20,6 +20,7 @@
 #include <string>
 #include <trtmc/audio.hpp>
 #include <trtmc/trtmc.hpp>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -62,10 +63,11 @@ int main(int argc, char** argv) {
                                                             {}};
             const auto result = task.run(request);
             const auto ids = result.token_ids();
-            std::cout << nlohmann::json({{"input", argv[index]},
-                                         {"text", std::string(result.text())},
-                                         {"token_ids", std::vector<std::int32_t>(
-                                                           ids.data(), ids.data() + ids.size())}})
+            auto token_ids = nlohmann::json::array();
+            for (std::size_t position = 0; position < ids.size(); ++position)
+                token_ids.push_back(ids.data()[position]);
+            std::cout << nlohmann::json{{"text", std::string(result.text())},
+                                        {"token_ids", std::move(token_ids)}}
                              .dump()
                       << '\n';
         }

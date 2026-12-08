@@ -12,6 +12,18 @@
       "name": "data2vec-audio-base-960h-librispeech",
       "premerge": true,
       "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav"
+    },
+    {
+      "name": "data2vec-audio-base-960h-min",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "input_samples": 400
+    },
+    {
+      "name": "data2vec-audio-base-960h-max",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "input_samples": 480000
     }
   ]
 }

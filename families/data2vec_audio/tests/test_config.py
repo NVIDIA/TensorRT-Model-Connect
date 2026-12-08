@@ -34,3 +34,35 @@ def test_fractional_number_is_not_an_integer(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(ValueError, match="hidden_size"):
         load_config(tmp_path)
+
+
+def _write_config_files(root, config):
+    files = {
+        "config.json": config,
+        "preprocessor_config.json": {"sampling_rate": 16000},
+        "tokenizer_config.json": {},
+        "special_tokens_map.json": {},
+        "vocab.json": {token: index for index, token in enumerate(("<pad>", "<s>", "</s>", "<unk>", "|", *"ABCDEFGHIJKLMNOPQRSTUVWXYZ'"))},
+    }
+    for name, value in files.items():
+        (root / name).write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_omitted_inference_defaults(tmp_path):
+    from families.data2vec_audio.config import CONFIG, DEFAULTED, load_config
+
+    _write_config_files(tmp_path, {key: value for key, value in CONFIG.items() if key not in DEFAULTED})
+    assert load_config(tmp_path)[:5] == ["<pad>", "<s>", "</s>", "<unk>", "|"]
+
+
+@pytest.mark.parametrize("key", [
+    "add_adapter", "conv_bias", "conv_pos_kernel_size", "feat_extract_activation",
+    "hidden_act", "layer_norm_eps", "num_conv_pos_embedding_groups", "num_conv_pos_embeddings",
+    "pad_token_id",
+])
+def test_explicit_null_is_not_an_inference_default(tmp_path, key):
+    from families.data2vec_audio.config import CONFIG, load_config
+
+    _write_config_files(tmp_path, {**CONFIG, key: None})
+    with pytest.raises(ValueError, match=key):
+        load_config(tmp_path)

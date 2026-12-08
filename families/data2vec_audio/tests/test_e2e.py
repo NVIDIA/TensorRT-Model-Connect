@@ -3,6 +3,7 @@
 
 """Offline public Task parity against Transformers on the same waveform."""
 
+from fnmatch import fnmatchcase
 import itertools
 import json
 import os
@@ -13,7 +14,7 @@ import wave
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import mark_loaded, record_evidence
+from tools.e2e_evidence import evidence_enabled, mark_loaded, record_evidence
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = json.loads((ROOT / "manifests/data2vec-audio-base-960h.json").read_text(encoding="utf-8"))
@@ -46,7 +47,8 @@ def selected_case(request, case_name):
         if not eligible:
             collected = {
                 item.callspec.params.get("case_name") for item in request.session.items
-                if getattr(item, "callspec", None) and item.name.startswith("test_e2e")
+                if getattr(item, "callspec", None)
+                and fnmatchcase(getattr(item, "originalname", "") or "", "test_*e2e")
                 and item.path != Path(__file__)
             }
             if models or not (cases & collected):
@@ -67,14 +69,32 @@ def model_dir():
     return snapshot
 
 
-def read_audio(audio):
-    import numpy as np
-
+def _pcm16(audio):
     with wave.open(str(audio), "rb") as handle:
         assert (handle.getsampwidth(), handle.getnchannels(), handle.getframerate()) == (2, 1, 16000)
         pcm = handle.readframes(handle.getnframes())
         assert len(pcm) == handle.getnframes() * 2
-    return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    return pcm
+
+
+def audio_for_case(case, scratch):
+    audio = ROOT / case["test_input_audio"]
+    if "input_samples" not in case:
+        return audio
+    pcm = _pcm16(audio)
+    size = 2 * case["input_samples"]
+    # Keep the source samples bit-identical. The maximum case adds trailing silence.
+    resized = scratch / (case["name"] + ".wav")
+    with wave.open(str(resized), "wb") as handle:
+        handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        handle.writeframes(pcm[:size].ljust(size, b"\0"))
+    return resized
+
+
+def read_audio(audio):
+    import numpy as np
+
+    return np.frombuffer(_pcm16(audio), dtype="<i2").astype(np.float32) / 32768.0
 
 
 def reference(snapshot, waveform):
@@ -104,37 +124,74 @@ def _run(command, runtime_root):
     return json.loads(result.stdout)
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("case_name", CASES)
-def test_e2e(tmp_path, case_name, selected_case):
-    audio = ROOT / selected_case["test_input_audio"]
-    waveform = read_audio(audio)
+@pytest.fixture(scope="module")
+def prepared_bundle(tmp_path_factory):
     snapshot = model_dir()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path_factory.mktemp(FAMILY) / MANIFEST["bundle"]
     build(BuildRequest(
         model_dir=snapshot, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
         precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"],
     ))
+    return snapshot, bundle
+
+
+@pytest.fixture(scope="module")
+def sdk_consumer():
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    target = f"test_{FAMILY}_sdk_cpp"
+    subprocess.run(["cmake", "--build", native_build, "--target", target], check=True, timeout=600)
+    return native_build / target
+
+
+def _record_comparison(tmp_path, label, actual, expected, expected_path):
+    actual = {key: actual[key] for key in ("text", "token_ids")}
+    actual_path = tmp_path / f"{label.lower()}.json"
+    actual_path.write_text(json.dumps(actual), encoding="utf-8")
+    checks = []
+    for key, name in (("text", "Transcript"), ("token_ids", "Collapsed CTC token IDs")):
+        mismatches = sum(
+            value != target for value, target in itertools.zip_longest(actual[key], expected[key])
+        )
+        checks.append({
+            "name": key + "_mismatches", "label": name + " mismatches",
+            "scope": "independent_reference", "actual": mismatches,
+            "operator": "==", "expected": 0, "passed": mismatches == 0,
+        })
+    record_evidence("reference_comparison", {
+        "label": label, "scope": "independent_reference", "enforced": True,
+        "native": actual_path, "reference": expected_path, "checks": checks,
+    })
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("case_name", CASES)
+def test_e2e(tmp_path, case_name, selected_case, request):
+    audio = audio_for_case(selected_case, tmp_path)
+    waveform = read_audio(audio)
+    record_evidence("inputs", {"audio": audio, "sample_count": len(waveform)})
+    snapshot, bundle = request.getfixturevalue("prepared_bundle")
 
     runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     binary = Path(os.environ["TRTMC_BINARY"])
     native = _run([binary, "transcribe", bundle, "--runtime-root", runtime_root, "--input", audio], runtime_root)
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    target = f"test_{FAMILY}_sdk_cpp"
-    subprocess.run(["cmake", "--build", native_build, "--target", target], check=True, timeout=600)
     pcm = tmp_path / "input.f32"
     waveform.astype("<f4").tofile(pcm)
-    sdk = _run([native_build / target, bundle, runtime_root, "16000", "1", pcm], runtime_root)
+    consumer = request.getfixturevalue("sdk_consumer")
+    sdk = _run([consumer, bundle, runtime_root, "16000", "1", pcm], runtime_root)
     mark_loaded()
     reference_text, reference_ids = reference(snapshot, waveform)
-    native_text = native["text"]
-    native_ids = native["token_ids"]
-    record_evidence("inputs", {"audio": audio})
-    record_evidence("native", {"text": native_text, "token_ids": native_ids})
+    record_evidence("native", {"text": native["text"], "token_ids": native["token_ids"], "sdk": sdk})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    if evidence_enabled():
+        expected = {"text": reference_text, "token_ids": reference_ids}
+        expected_path = tmp_path / "reference.json"
+        expected_path.write_text(json.dumps(expected), encoding="utf-8")
+        _record_comparison(tmp_path, "CLI", native, expected, expected_path)
+        _record_comparison(tmp_path, "SDK", sdk, expected, expected_path)
 
-    assert reference_text and reference_ids
-    assert native_text == reference_text
-    assert native_ids == reference_ids
+    if selected_case.get("input_samples") != 400:
+        assert reference_text and reference_ids
+    assert native["text"] == reference_text
+    assert native["token_ids"] == reference_ids
     assert sdk["text"] == reference_text
     assert sdk["token_ids"] == reference_ids

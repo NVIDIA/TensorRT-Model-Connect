@@ -69,8 +69,10 @@ def build(request, writer):
         raise ValueError("Data2Vec Audio Base requires speech_transcription with TensorRT and FP32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Data2Vec Audio Base supports one waveform on one GPU")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("data2vec_audio does not support dynamic_kv_cache")
     if (
-        request.dynamic_kv_cache or request.fp32_layers or request.quantization not in (None, "none")
+        request.fp32_layers or request.quantization not in (None, "none")
         or request.mtp_seq_len is not None or request.video_num_frames is not None
         or request.image_width is not None or request.image_height is not None
     ):
