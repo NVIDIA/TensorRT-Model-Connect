@@ -123,6 +123,7 @@ Byte-identical copies of that PNG are stored at:
 - `families/mask2former/tests/data/test_img.png`
 - `families/maskformer/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
+- `families/mobilenet_v1/tests/data/test_img.png`
 - `families/shieldgemma2/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
 
