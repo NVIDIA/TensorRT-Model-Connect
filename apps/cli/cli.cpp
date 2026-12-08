@@ -103,6 +103,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
+        {"detect-keypoints", {CommandKind::kDetectKeypoints, {"--image", "--regions"}}},
         {"detect", {CommandKind::kDetect, {"--image", "--prompt"}}},
         {"layout", {CommandKind::kLayout, {"--image"}}},
         {"extract-audio-features", {CommandKind::kExtractAudioFeatures, {"--input"}}},
@@ -160,6 +161,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
            "--num-steps", "--seed", "--guidance-scale", "--cfg-scale", "--initial-latents-raw"}}},
         {"solve", {CommandKind::kSolve, {"--branch", "--trunk"}}},
         {"forecast", {CommandKind::kForecast, {"--input", "--mask", "--frequency"}}},
+        {"forecast-conditioned", {CommandKind::kForecastConditioned, {"--input"}}},
         {"control", {CommandKind::kControl, {"--image", "--state", "--output"}}},
         {"generate-world",
          {CommandKind::kGenerateWorld,
@@ -1021,6 +1023,58 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"hop_length", result.hop_length}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kDetectKeypoints: {
+        const auto image = read_image(require_option(command, "--image"));
+        KeypointDetectionRequest request;
+        request.pixels = {image.pixels.data(), image.pixels.size()};
+        request.height = image.height;
+        request.width = image.width;
+        if (has_option(command, "--regions")) {
+            std::ifstream file(command.options.at("--regions"), std::ios::binary | std::ios::ate);
+            const auto size = file.tellg();
+            if (!file || size < 0 || size > 16 * 1024)
+                throw std::invalid_argument(
+                    "keypoint regions JSON must be readable and at most 16 KiB");
+            std::string contents(static_cast<std::size_t>(size), '\0');
+            file.seekg(0);
+            if (!file.read(contents.data(), size))
+                throw std::invalid_argument("cannot read keypoint regions JSON");
+            const auto regions = nlohmann::json::parse(contents);
+            if (!regions.is_array())
+                throw std::invalid_argument("keypoint regions must be an array");
+            for (const auto& region : regions) {
+                if (!region.is_array() || region.size() != 4 ||
+                    !std::all_of(region.begin(), region.end(),
+                                 [](const auto& value) { return value.is_number(); }))
+                    throw std::invalid_argument(
+                        "each keypoint region requires four numeric coordinates");
+            }
+            request.regions = regions.get<std::vector<std::array<float, 4>>>();
+        }
+        const auto result = require_interface<IKeypointDetection>(task).detect_keypoints(request);
+        auto instances = nlohmann::json::array();
+        for (const auto& instance : result.instances) {
+            auto points = nlohmann::json::array();
+            for (const auto& point : instance.keypoints) {
+                if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+                    !std::isfinite(point.score))
+                    throw std::runtime_error(
+                        "keypoint detection returned nonfinite coordinates or scores");
+                points.push_back({{"x", point.x},
+                                  {"y", point.y},
+                                  {"score", point.score},
+                                  {"label", point.label}});
+            }
+            for (float coordinate : instance.box)
+                if (!std::isfinite(coordinate))
+                    throw std::runtime_error("keypoint detection returned a nonfinite region");
+            instances.push_back({{"keypoints", std::move(points)}, {"box", instance.box}});
+        }
+        write_json(output, {{"instances", std::move(instances)},
+                            {"height", result.height},
+                            {"width", result.width}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kDetect: {
         const io::LoadedImage image = read_image(require_option(command, "--image"));
         const auto result = require_interface<IObjectDetection>(task).detect(
@@ -1631,6 +1685,88 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(output, {{"values", result.values}, {"shape", result.shape}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kForecastConditioned: {
+        std::ifstream input(require_option(command, "--input"));
+        if (!input)
+            throw std::invalid_argument("cannot open conditioned forecast JSON");
+        const auto json = nlohmann::json::parse(input);
+        if (!json.is_object())
+            throw std::invalid_argument("conditioned forecast input must be an object");
+        const std::vector<std::string> fields{"past_values",
+                                              "observed_mask",
+                                              "past_time_features",
+                                              "future_time_features",
+                                              "static_categorical_features",
+                                              "static_real_features"};
+        for (const auto& item : json.items())
+            if (std::find(fields.begin(), fields.end(), item.key()) == fields.end())
+                throw std::invalid_argument("unknown conditioned forecast input: " + item.key());
+        const auto numeric_array = [](const nlohmann::json& array, const char* name) {
+            if (!array.is_array() || !std::all_of(array.begin(), array.end(), [](const auto& item) {
+                    return item.is_number();
+                }))
+                throw std::invalid_argument(std::string(name) + " must contain only numbers");
+            auto values = array.get<std::vector<float>>();
+            require_finite(values, name);
+            return values;
+        };
+        const auto values = numeric_array(json.at("past_values"), "past_values");
+        const auto mask =
+            numeric_array(json.value("observed_mask", nlohmann::json::array()), "observed_mask");
+        const auto real = numeric_array(json.value("static_real_features", nlohmann::json::array()),
+                                        "static_real_features");
+        if (values.empty() || (!mask.empty() && mask.size() != values.size()))
+            throw std::invalid_argument(
+                "conditioned forecast past values and mask have incompatible sizes");
+        std::vector<std::int32_t> categorical;
+        const auto categories = json.value("static_categorical_features", nlohmann::json::array());
+        if (!categories.is_array())
+            throw std::invalid_argument("static categorical features must be an array");
+        for (const auto& value : categories) {
+            constexpr auto low = std::numeric_limits<std::int32_t>::min();
+            constexpr auto high = std::numeric_limits<std::int32_t>::max();
+            if (value.is_number_unsigned()) {
+                if (value.get<std::uint64_t>() > static_cast<std::uint64_t>(high))
+                    throw std::invalid_argument("static categorical features must be int32 values");
+            } else if (!value.is_number_integer() || value.get<std::int64_t>() < low ||
+                       value.get<std::int64_t>() > high) {
+                throw std::invalid_argument("static categorical features must be int32 values");
+            }
+            categorical.push_back(value.get<std::int32_t>());
+        }
+        std::vector<float> past, future;
+        auto matrix = [&](const char* name, std::vector<float>& data) {
+            const auto& rows = json.at(name);
+            if (!rows.is_array() || rows.empty() || !rows.at(0).is_array() || rows.at(0).empty())
+                throw std::invalid_argument(std::string(name) + " must be a nonempty matrix");
+            const auto columns = rows.at(0).size();
+            for (const auto& row : rows) {
+                if (!row.is_array() || row.size() != columns)
+                    throw std::invalid_argument(std::string(name) + " must be rectangular");
+                const auto values = numeric_array(row, name);
+                data.insert(data.end(), values.begin(), values.end());
+            }
+            return ForecastFeatureMatrix{{data.data(), data.size()},
+                                         checked_count(rows.size(), name),
+                                         checked_count(columns, name)};
+        };
+        const auto past_matrix = matrix("past_time_features", past);
+        const auto future_matrix = matrix("future_time_features", future);
+        if (past_matrix.rows != checked_count(values.size(), "past values") ||
+            past_matrix.columns != future_matrix.columns)
+            throw std::invalid_argument("conditioned forecast time feature dimensions differ");
+        const ConditionalForecastRequest request{{values.data(), values.size()},
+                                                 {mask.data(), mask.size()},
+                                                 past_matrix,
+                                                 future_matrix,
+                                                 {categorical.data(), categorical.size()},
+                                                 {real.data(), real.size()}};
+        const auto result =
+            require_interface<IConditionalTimeSeriesForecast>(task).forecast(request);
+        require_finite(result.values, "forecast values");
+        write_json(output, {{"values", result.values}, {"shape", result.shape}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kControl: {
         const auto image = read_image(require_option(command, "--image"));
         const auto state = read_float32_file(require_option(command, "--state"));
@@ -1835,14 +1971,14 @@ void print_usage(std::ostream& output) {
               "Execution commands:\n"
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
-              "  classify-video, extract-audio-features, retrieve-embeddings,\n"
+              "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, video-segment, generate-audio, transcribe,\n"
               "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"
-              "  solve, forecast, control, generate-world\n\n"
+              "  solve, forecast, forecast-conditioned, control, generate-world\n\n"
               "Text diffusion replay options:\n"
               "  [--generation-mode MODE] [--block-length N] [--threshold S]\n"
               "  --initial-latents-raw PATH [--condition-latents-raw PATH\n"
@@ -1867,6 +2003,8 @@ void print_usage(std::ostream& output) {
               "  encode-document BUNDLE --input JSON encodes token IDs and page rectangles.\n"
               "  extract-audio-features BUNDLE --input WAV returns frame features and their sample "
               "stride.\n"
+              "  detect-keypoints BUNDLE --image FILE [--regions JSON] returns source-image points "
+              "and scores.\n"
               "  classify BUNDLE --audio WAV scores an audio model's own classes;\n"
               "  classify BUNDLE --image FILE stays the image path.\n\n"
               "Video classification input:\n"

@@ -23,6 +23,7 @@ import math
 import numpy as np
 
 from . import graph as g
+from .quantization import linear
 
 _LAYER_NORM_EPS = 1e-5
 _BN_EPS = 1e-5
@@ -68,7 +69,7 @@ def _csp_rep(network, x, weights, prefix, bottlenecks, dtype):
                       f"{prefix}.conv3", (1, 1), (0, 0), dtype)
 
 
-def _aifi(network, x, weights, prefix, cfg, dtype):
+def _aifi(network, x, weights, prefix, cfg, dtype, quant_ctx=None):
     """One post-norm transformer layer over the flattened smallest level."""
     shape = tuple(int(v) for v in x.shape)
     height, width = shape[2], shape[3]
@@ -86,26 +87,19 @@ def _aifi(network, x, weights, prefix, cfg, dtype):
     posed = g.add_sum(network, source, position)
 
     layer = f"{prefix}.layers.0"
-    query = g.add_linear(network, posed, weights[f"{layer}.self_attn.q_proj.weight"],
-                         weights[f"{layer}.self_attn.q_proj.bias"], dtype=dtype)
-    key = g.add_linear(network, posed, weights[f"{layer}.self_attn.k_proj.weight"],
-                       weights[f"{layer}.self_attn.k_proj.bias"], dtype=dtype)
-    value = g.add_linear(network, source, weights[f"{layer}.self_attn.v_proj.weight"],
-                         weights[f"{layer}.self_attn.v_proj.bias"], dtype=dtype)
+    query = linear(network, posed, weights, f"{layer}.self_attn.q_proj", dtype, quant_ctx)
+    key = linear(network, posed, weights, f"{layer}.self_attn.k_proj", dtype, quant_ctx)
+    value = linear(network, source, weights, f"{layer}.self_attn.v_proj", dtype, quant_ctx)
     context = _attention(network, query, key, value, tokens, heads, head_dim,
                          1.0 / math.sqrt(head_dim), dtype=dtype)
-    attended = g.add_linear(network, context, weights[f"{layer}.self_attn.out_proj.weight"],
-                            weights[f"{layer}.self_attn.out_proj.bias"], dtype=dtype)
+    attended = linear(network, context, weights, f"{layer}.self_attn.out_proj", dtype, quant_ctx)
     h = g.add_layer_norm(network, g.add_sum(network, source, attended),
                          weights[f"{layer}.self_attn_layer_norm.weight"],
                          weights[f"{layer}.self_attn_layer_norm.bias"],
                          _LAYER_NORM_EPS, dtype=dtype)
 
-    inner = g.add_gelu(network, g.add_linear(
-        network, h, weights[f"{layer}.fc1.weight"],
-        weights[f"{layer}.fc1.bias"], dtype=dtype))
-    out = g.add_linear(network, inner, weights[f"{layer}.fc2.weight"],
-                       weights[f"{layer}.fc2.bias"], dtype=dtype)
+    inner = g.add_gelu(network, linear(network, h, weights, f"{layer}.fc1", dtype, quant_ctx))
+    out = linear(network, inner, weights, f"{layer}.fc2", dtype, quant_ctx)
     h = g.add_layer_norm(network, g.add_sum(network, h, out),
                          weights[f"{layer}.final_layer_norm.weight"],
                          weights[f"{layer}.final_layer_norm.bias"],
@@ -139,7 +133,7 @@ def _attention(network, query, key, value, tokens, heads, head_dim, scale, dtype
     return merge.get_output(0)
 
 
-def build_encoder(network, levels, weights, cfg, dtype=np.float32):
+def build_encoder(network, levels, weights, cfg, dtype=np.float32, quant_ctx=None):
     """Project, run AIFI on one level, fuse top-down then bottom-up."""
     root = "model"
     count = len(levels)
@@ -156,7 +150,8 @@ def build_encoder(network, levels, weights, cfg, dtype=np.float32):
 
     for slot, level_index in enumerate(cfg["encode_proj_layers"]):
         projected[level_index] = _aifi(
-            network, projected[level_index], weights, f"{root}.encoder.encoder.{slot}", cfg, dtype)
+            network, projected[level_index], weights, f"{root}.encoder.encoder.{slot}", cfg, dtype,
+            quant_ctx)
 
     # FPN, high resolution gained by walking down the list.
     inner = [projected[-1]]

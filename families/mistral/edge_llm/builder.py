@@ -18,8 +18,10 @@ import tempfile
 from tensorrt_model_connect.build import cmake_prefixes, detect_local_platform
 
 
-_RELEASE = "0.12.0"
-_REVISION = "513dcd18291e587c80928911a480761352f3c2d8"
+_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -41,7 +43,7 @@ def _tools(prefix, receipt, target, requested):
     if (
         receipt.get("schema_version") != 2
         or "release_revision" not in receipt
-        or receipt["release_revision"] not in (None, _REVISION)
+        or receipt["release_revision"] not in (None, _REVISIONS[receipt["version"]])
         or receipt.get("arch") != target["arch"]
         or target["sm"] not in receipt.get("architectures", ())
         or ".".join(str(receipt.get("cuda_version", "")).split(".")[:2]) != target["cuda_version"]
@@ -73,9 +75,9 @@ def _tools(prefix, receipt, target, requested):
         check=True,
         timeout=60,
     )
-    if json.loads(probe.stdout) != [_RELEASE, target["tensorrt_version"], "5.17.0"]:
+    if json.loads(probe.stdout) != [receipt["version"], target["tensorrt_version"], "5.17.0"]:
         raise ValueError(
-            "Select an Edge 0.12.0 builder matching the local SDK with --edge-builder-python"
+            "Select an Edge builder matching the local SDK release with --edge-builder-python"
         )
     return python, plugin
 
@@ -140,7 +142,7 @@ def _prepare(request, source, prefix, receipt, engine, limit, log):
         files["edge_llm/checkpoint/" + name] = path
     marker = dict(
         version=1,
-        edge_release=_RELEASE,
+        edge_release=receipt["version"],
         edge_revision=receipt["release_revision"],
         target=target,
         precision="fp16",
@@ -167,7 +169,7 @@ def try_build(request, writer, source: Path, limit: int) -> bool:
         log_path = prefix / "share/trtmc/edge-llm.json"
         try:
             receipt = json.loads(log_path.read_text())
-            if receipt.get("version") != _RELEASE:
+            if receipt.get("version") not in _REVISIONS:
                 return False
             with tempfile.NamedTemporaryFile(
                 mode="w",

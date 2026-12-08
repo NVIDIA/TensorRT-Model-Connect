@@ -1,0 +1,11 @@
+{
+  "threshold_overrides": {
+    "waveform_rms_min": 0.001,
+    "prompt_waveform_relative_difference_min": 0.1,
+    "codec_waveform_cosine_min": 0.999,
+    "codec_waveform_relative_rmse_max": 0.01,
+    "teacher_forced_kl_mean_max": 0.005,
+    "teacher_forced_kl_max_max": 0.5,
+    "teacher_forced_top1_min": 0.95
+  }
+}

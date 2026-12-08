@@ -86,9 +86,18 @@ class _Graph:
         return self.network.add_matrix_multiply(a, trt.MatrixOperation.NONE, b, op_b).get_output(0)
 
     def linear(self, x, weight: np.ndarray, bias: np.ndarray | None = None) -> trt.ITensor:
-        """``x @ weight.T (+ bias)`` for a 2-D activation and an ``[out, in]`` weight."""
+        """``x @ weight.T (+ bias)`` for a 2-D activation and an ``[out, in]`` weight.
+
+        BF16 engines multiply in BF16 (FP32 accumulation), like the reference, and
+        add the bias in FP32; the result has the dtype of ``x``.
+        """
         dtype = x.dtype
-        # A bias can cancel an out-of-range dot product. Apply it before
+        if self.dtype == trt.bfloat16:
+            y = self.matmul(self.cast(x, trt.bfloat16), self.const(weight), transpose_b=True)
+            if bias is not None:
+                y = self.add(self.cast(y, trt.float32), self.const(bias.reshape(1, -1), float32=True))
+            return self.cast(y, dtype)
+        # A bias can cancel an out-of-range FP16 dot product. Apply it before
         # converting either partial result back to the activation precision.
         if bias is not None:
             x = self.cast(x, trt.float32)

@@ -241,11 +241,27 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return inter_area / union_area if union_area > 0.0 else 0.0
 
 
-def _assert_parity(actual: dict, expected: list[dict]) -> None:
+def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None) -> None:
+    """Match native detections to the reference.
+
+    The default bounds (same detection count, box IoU 0.5, score error 0.05)
+    are the fp16 contract. A case may set its own: `min_box_iou` and
+    `max_score_error`, and `near_tie_margin`, which lets a detection whose
+    score lies within that margin above `score_threshold` appear or vanish.
+    Such a near-tie detection, when present on both sides, is held to the
+    match (IoU 0.5) and to a score error within the margin, since a larger
+    move would only make it vanish. The FP8 case uses these bounds, so that
+    under-scaled FP8 activation scales, which move the clear detections'
+    boxes and scores, fail while the calibrated FP8 build passes.
+    """
+    case = case or {}
+    min_iou = float(case.get("min_box_iou", 0.5))
+    max_score_error = float(case.get("max_score_error", 0.05))
+    margin = float(case.get("near_tie_margin", 0.0))
+    clear = float(case.get("score_threshold", 0.5)) + margin
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     classes = actual.get("classes", [])
-    assert boxes and scores and classes, "native DETR returned no detections"
     assert len(boxes) == len(scores) * 4 == len(classes) * 4, (
         "native DETR returned inconsistent detection arrays"
     )
@@ -261,9 +277,11 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
     assert expected, "official DETR reference returned no detections"
     native = sorted(native, key=lambda item: -item["score"])
     reference = sorted(expected, key=lambda item: -item["score"])
-    assert len(native) == len(reference), (
-        f"detection count mismatch: native={len(native)} reference={len(reference)}"
-    )
+    if margin == 0.0:
+        assert native, "native DETR returned no detections"
+        assert len(native) == len(reference), (
+            f"detection count mismatch: native={len(native)} reference={len(reference)}"
+        )
     matched = set()
     for detection in native:
         best_match = None
@@ -277,15 +295,32 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
             if iou > best_iou:
                 best_iou = iou
                 best_match = index
+        if (best_match is None or best_iou < 0.5) and detection["score"] < clear:
+            continue  # near tie: a detection at the threshold may appear
         assert best_match is not None, (
             f"native detection label={detection['label']} has no reference match"
         )
-        assert best_iou >= 0.5, (
+        near_tie = float(reference[best_match]["score"]) < clear
+        iou_bound = 0.5 if near_tie else min_iou
+        score_bound = max(max_score_error, margin) if near_tie else max_score_error
+        assert best_iou >= iou_bound, (
             f"native detection label={detection['label']} box={detection['box']} "
-            f"does not overlap reference box={reference[best_match]['box']}"
+            f"IoU {best_iou:.4f} < {iou_bound} with reference box={reference[best_match]['box']}"
         )
-        assert abs(float(detection["score"]) - float(reference[best_match]["score"])) <= 0.05
+        score_error = abs(float(detection["score"]) - float(reference[best_match]["score"]))
+        assert score_error <= score_bound, (
+            f"native detection label={detection['label']} score error "
+            f"{score_error:.4f} > {score_bound}"
+        )
+        print(
+            f"DETR parity: label={detection['label']} IoU {best_iou:.4f} score error {score_error:.4f}"
+        )
         matched.add(best_match)
+    for index, ref_detection in enumerate(reference):
+        assert index in matched or ref_detection["score"] < clear, (
+            f"native output missed reference label={ref_detection['label']} "
+            f"score={ref_detection['score']:.3f}"
+        )
 
 
 def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Path) -> list[dict]:
@@ -341,9 +376,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
-    _assert_parity(actual, expected)
+    _assert_parity(actual, expected, case)
     for sdk in _sdk_detections(runtime_root, bundle, _asset(case["test_image"]), tmp_path):
-        _assert_parity(sdk, expected)
+        _assert_parity(sdk, expected, case)
 
     # The same bundle must accept images outside the original single fixture's
     # aspect ratio, with the official resize and unchanged parity criteria.
@@ -361,4 +396,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _assert_parity(
                 _native(binary, runtime_root, bundle, variant_case),
                 _official_reference(model_dir, variant_case),
+                case,
             )

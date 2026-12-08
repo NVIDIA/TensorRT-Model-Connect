@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "near_tie_logit_tolerance": 2.0,
+    "mean_logit_gap_tolerance": 0.1
+  }
+}

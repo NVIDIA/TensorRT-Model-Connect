@@ -1,0 +1,33 @@
+{
+  "name": "lfm2.5-2.6b",
+  "hf_id": "LiquidAI/LFM2.5-2.6B",
+  "hf_revision": "7141b56cd4650af95c7c7b86983443aed050c96a",
+  "bundle": "lfm2.5-2.6b-fp16.bundle",
+  "family": "lfm2",
+  "task": "text_generation",
+  "precision": "fp16",
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "lfm2.5-2.6b-greedy",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "The capital of France is",
+      "max_new_tokens": 8,
+      "do_sample": false,
+      "repetition_penalty": 1.1
+    },
+    {
+      "name": "lfm2.5-2.6b-chat",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "What is the capital of France? Answer in one word.",
+      "max_new_tokens": 16,
+      "do_sample": false,
+      "use_chat_template": true,
+      "repetition_penalty": 1.1
+    }
+  ],
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1
+}

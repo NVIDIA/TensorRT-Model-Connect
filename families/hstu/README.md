@@ -330,3 +330,15 @@ cache cap/ratio effects and statistics. CPU jobs test support discovery and
 source contracts; family CTests cover input validation and snapshot framing.
 The optional `tests/triton/` scripts additionally exercise the supplied amd64
 image's native endpoints, seven metrics, isolation and snapshot hydration.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The dense model has 16.7M parameters (63.68 MiB in fp32),
+which read in about 0.008 ms at about 8 TB/s, while one bf16 call takes 4.8 to
+9.3 ms (see Qualification results), so the engines are not bound by weight
+reads. Moving GEMMs from fp32 to bf16 already gives only 3.8% to 7.3% lower
+latency, the wider bf16 coverage gives no gain at batch 1, and moving the early
+blocks or more output projections to bf16 or fp16 failed the score checks. FP8
+and NVFP4 have less precision than bf16, so they would put the same score
+checks at risk for a gain smaller than the bf16 one.

@@ -49,11 +49,13 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
         IVideoClassification::kTask,
         IObjectDetection::kTask,
         IDocumentLayout::kTask,
+        IKeypointDetection::kTask,
         IPoseHypothesisRefinement::kTask,
         IImageFeatureExtractor::kTask,
         IVideoSegmentation::kTask,
         INeuralOperator::kTask,
         ITimeSeriesForecast::kTask,
+        IConditionalTimeSeriesForecast::kTask,
         IRobotControl::kTask,
         IStructurePrediction::kTask,
     };

@@ -384,7 +384,7 @@ def test_the_user_turn_matches_the_official_processor():
 def test_the_request_accepts_only_what_the_family_builds(tmp_path):
     for override in (
         dict(precision="fp16"),
-        dict(quantization="fp8"),
+        dict(quantization="nvfp4"),
         dict(fp32_layers=(1,)),
         dict(dynamic_kv_cache=True),
         dict(max_batch_size=2),

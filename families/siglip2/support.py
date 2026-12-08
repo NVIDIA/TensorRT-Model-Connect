@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("Siglip2Model",),
     tasks=("image_to_embedding", "text_to_embedding", "text_image_to_relevance"),
     default_task="text_image_to_relevance",
+    default_precision="fp16",
 )

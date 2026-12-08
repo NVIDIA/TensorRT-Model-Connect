@@ -114,6 +114,19 @@
           ],
           "type": "path",
           "help": "Absolute Python interpreter for the optional Edge builder"
+        },
+        {
+          "name": "edge_build_flow",
+          "flags": [
+            "--edge-build-flow"
+          ],
+          "type": "string",
+          "choices": [
+            "checkpoint-direct",
+            "onnx"
+          ],
+          "default": "checkpoint-direct",
+          "help": "Edge FP16 reasoning builder: checkpoint-direct (default) or 0.12.1 ONNX export and build"
         }
       ]
     }

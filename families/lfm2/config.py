@@ -295,10 +295,16 @@ def validate_dense_lfm2_config(config: object) -> DenseLfm2Config:
         and _positive_float(raw["block_norm_eps"], "block_norm_eps") != norm_eps
     ):
         raise ValueError("block_norm_eps must equal norm_eps")
+    # Newer provider configs store the same unscaled rotary parameters together.
+    rope = raw.get("rope_parameters") or {}
+    if not isinstance(rope, dict) or rope.get("rope_type", "default") != "default":
+        raise ValueError("dense LFM2 supports only default rotary embeddings")
     rope_theta = _positive_float(
-        _first(raw, config, "rope_theta", "theta", default=1_000_000.0),
+        rope.get("rope_theta", _first(raw, config, "rope_theta", "theta", default=1_000_000.0)),
         "rope_theta",
     )
+    if "rope_theta" in raw and _positive_float(raw["rope_theta"], "rope_theta") != rope_theta:
+        raise ValueError("rope_parameters.rope_theta must equal rope_theta")
     if "theta" in raw and _positive_float(raw["theta"], "theta") != rope_theta:
         raise ValueError("theta must equal rope_theta")
     if (

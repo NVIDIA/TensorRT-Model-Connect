@@ -227,7 +227,7 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     if (request.contains("token_ids"))
         throw std::invalid_argument("token_ids requires a semantic TextSource Task");
     const std::string prompt = request.at("prompt").get<std::string>();
-    const auto config = text_config(request);
+    auto config = text_config(request);
     if (!request.contains("image_path")) {
         auto& interface = require_interface<trtmc::ITextGeneration>(task, "ITextGeneration");
         return measure(
@@ -242,6 +242,8 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     }
     auto& interface =
         require_interface<trtmc::IVisionLanguageGeneration>(task, "IVisionLanguageGeneration");
+    if (!request.contains("max_new_tokens"))
+        config.max_new_tokens = interface.default_vision_max_new_tokens(config.max_new_tokens);
     const std::string path = request.at("image_path").get<std::string>();
     std::optional<Image> cached;
     if (!timing.asset_loading_included)

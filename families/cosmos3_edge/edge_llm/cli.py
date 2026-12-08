@@ -28,6 +28,8 @@ class Cosmos3EdgeBuildRequest:
     tensor_parallel_size: int
     edge_builder_python: Path | None
 
+    edge_build_flow: str = "checkpoint-direct"
+
     family: ClassVar[str] = "cosmos3_edge"
     mtp_seq_len: ClassVar[None] = None
     dynamic_kv_cache: ClassVar[bool] = False
@@ -44,16 +46,19 @@ def build(
     *, model: str, output: Path, revision: str | None = None, task: str = "vision_language_generation",
     precision: str = "fp32", backend: str = "trt", max_sequence_length: int | None = None,
     quantization: str | None = None, verbose: bool = False, tensor_parallel_size: int = 1,
-    edge_builder_python: Path | None = None,
+    edge_builder_python: Path | None = None, edge_build_flow: str = "checkpoint-direct",
 ) -> int:
     """Resolve the checkpoint normally and pass the interpreter only to this owner."""
     if max_sequence_length is not None and max_sequence_length < 1:
         raise ValueError("max_sequence_length must be positive")
+    if edge_build_flow not in ("checkpoint-direct", "onnx"):
+        raise ValueError(f"Unknown Cosmos3-Edge build flow: {edge_build_flow}")
     model_dir = resolve_model(model, revision)
     resolve_family(load_model_metadata(model_dir), "cosmos3_edge")
     publish_bundle(Cosmos3EdgeBuildRequest(
         model_dir=model_dir, output_path=output, task=task, backend=backend, precision=precision,
         max_sequence_length=max_sequence_length, quantization=quantization, verbose=verbose,
         tensor_parallel_size=tensor_parallel_size, edge_builder_python=edge_builder_python,
+        edge_build_flow=edge_build_flow,
     ))
     return 0

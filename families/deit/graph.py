@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Strongly typed FP32 network for distilled DeiT."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import tensorrt as trt
+
+
+def _weight(weights, name, shape):
+    value = weights.get(name)
+    if value is None:
+        raise ValueError(f"DeiT checkpoint is missing {name}")
+    if value.shape != shape or value.dtype != np.float32:
+        raise ValueError(f"DeiT weight {name} must be float32 with shape {shape}")
+    return value
+
+
+def _constant(network, shape, value):
+    array = np.ascontiguousarray(np.asarray(value, dtype=np.float32).reshape(shape))
+    return network.add_constant(shape, array).get_output(0)
+
+
+def _elementwise(network, left, right, operation):
+    return network.add_elementwise(left, right, operation).get_output(0)
+
+
+def _sum(network, left, right):
+    return _elementwise(network, left, right, trt.ElementWiseOperation.SUM)
+
+
+def _mul(network, left, right):
+    return _elementwise(network, left, right, trt.ElementWiseOperation.PROD)
+
+
+def _matmul(network, left, right, *, transpose_right=False):
+    op = trt.MatrixOperation
+    return network.add_matrix_multiply(
+        left, op.NONE, right, op.TRANSPOSE if transpose_right else op.NONE
+    ).get_output(0)
+
+
+def _linear(network, inp, weights, name, out_width):
+    shape = (out_width, int(inp.shape[-1]))
+    weight = _constant(network, shape, _weight(weights, f"{name}.weight", shape))
+    bias = _constant(network, (1, out_width), _weight(weights, f"{name}.bias", (out_width,)))
+    return _sum(network, _matmul(network, inp, weight, transpose_right=True), bias)
+
+
+def _layer_norm(network, inp, weights, name, epsilon):
+    width = int(inp.shape[-1])
+    mean = network.add_reduce(inp, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
+    centered = _elementwise(network, inp, mean, trt.ElementWiseOperation.SUB)
+    squared = _mul(network, centered, centered)
+    variance = network.add_reduce(squared, trt.ReduceOperation.AVG, 1 << 1, True)
+    shifted = _sum(network, variance.get_output(0), _constant(network, (1, 1), epsilon))
+    deviation = network.add_unary(shifted, trt.UnaryOperation.SQRT).get_output(0)
+    normed = _elementwise(network, centered, deviation, trt.ElementWiseOperation.DIV)
+    gamma = _constant(network, (1, width), _weight(weights, f"{name}.weight", (width,)))
+    beta = _constant(network, (1, width), _weight(weights, f"{name}.bias", (width,)))
+    return _sum(network, _mul(network, normed, gamma), beta)
+
+
+def _gelu(network, inp):
+    scaled = _mul(network, inp, _constant(network, (1, 1), math.sqrt(0.5)))
+    erf = network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
+    gate = _sum(network, erf, _constant(network, (1, 1), 1.0))
+    return _mul(network, _mul(network, inp, _constant(network, (1, 1), 0.5)), gate)
+
+
+def _to_heads(network, inp, cfg):
+    shuffle = network.add_shuffle(inp)
+    shuffle.reshape_dims = (int(inp.shape[0]), cfg.heads, cfg.head_dim)
+    shuffle.second_transpose = (1, 0, 2)
+    return shuffle.get_output(0)
+
+
+def _attention(network, hidden, weights, name, cfg):
+    query, key, value = (
+        _to_heads(
+            network, _linear(network, hidden, weights, f"{name}.attention.{kind}", cfg.width), cfg
+        )
+        for kind in ("query", "key", "value")
+    )
+    scores = _matmul(network, query, key, transpose_right=True)
+    scaled = _mul(network, scores, _constant(network, (1, 1, 1), cfg.head_dim**-0.5))
+    softmax = network.add_softmax(scaled)
+    softmax.axes = 1 << 2
+    context = _matmul(network, softmax.get_output(0), value)
+    shuffle = network.add_shuffle(context)
+    shuffle.first_transpose = (1, 0, 2)
+    shuffle.reshape_dims = (int(hidden.shape[0]), cfg.width)
+    return _linear(network, shuffle.get_output(0), weights, f"{name}.output.dense", cfg.width)
+
+
+def _block(network, hidden, weights, name, cfg):
+    normed = _layer_norm(network, hidden, weights, f"{name}.layernorm_before", cfg.epsilon)
+    hidden = _sum(network, hidden, _attention(network, normed, weights, f"{name}.attention", cfg))
+    normed = _layer_norm(network, hidden, weights, f"{name}.layernorm_after", cfg.epsilon)
+    inner = _linear(network, normed, weights, f"{name}.intermediate.dense", cfg.intermediate_size)
+    output = _linear(network, _gelu(network, inner), weights, f"{name}.output.dense", cfg.width)
+    return _sum(network, hidden, output)
+
+
+def _embeddings(network, pixels, weights, cfg):
+    name = "deit.embeddings"
+    projection = f"{name}.patch_embeddings.projection"
+    patch = cfg.patch_size
+    weight = _weight(weights, f"{projection}.weight", (cfg.width, 3, patch, patch))
+    bias = _weight(weights, f"{projection}.bias", (cfg.width,))
+    conv = network.add_convolution_nd(pixels, cfg.width, (patch, patch), weight, bias)
+    conv.stride_nd = (patch, patch)
+    patches = network.add_shuffle(conv.get_output(0))
+    patches.reshape_dims = (cfg.width, cfg.grid**2)
+    patches.second_transpose = (1, 0)
+
+    special_tokens = [
+        _constant(network, (1, cfg.width), _weight(weights, f"{name}.{token}", (1, 1, cfg.width)))
+        for token in ("cls_token", "distillation_token")
+    ]
+    sequence = network.add_concatenation([*special_tokens, patches.get_output(0)])
+    sequence.axis = 0
+    position_shape = (cfg.grid**2 + 2, cfg.width)
+    position = _weight(weights, f"{name}.position_embeddings", (1, *position_shape))
+    return _sum(network, sequence.get_output(0), _constant(network, position_shape, position))
+
+
+def _classify(network, hidden, weights, cfg):
+    logits = []
+    for index, name in enumerate(("cls_classifier", "distillation_classifier")):
+        row = network.add_slice(hidden, (index, 0), (1, cfg.width), (1, 1)).get_output(0)
+        logits.append(_linear(network, row, weights, name, len(cfg.labels)))
+    return _mul(network, _sum(network, *logits), _constant(network, (1, 1), 0.5))
+
+
+def serialize(weights, cfg, *, verbose: bool) -> bytes:
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    config = builder.create_builder_config()
+    config.builder_optimization_level = 3
+    config.clear_flag(trt.BuilderFlag.TF32)
+
+    pixels = network.add_input("pixel_values", trt.float32, (1, 3, cfg.image_size, cfg.image_size))
+    hidden = _embeddings(network, pixels, weights, cfg)
+    for index in range(cfg.layers):
+        hidden = _block(network, hidden, weights, f"deit.encoder.layer.{index}", cfg)
+    hidden = _layer_norm(network, hidden, weights, "deit.layernorm", cfg.epsilon)
+    logits = _classify(network, hidden, weights, cfg)
+    logits.name = "logits"
+    network.mark_output(logits)
+
+    plan = builder.build_serialized_network(network, config)
+    if plan is None:
+        raise RuntimeError("DeiT TensorRT engine build failed")
+    return bytes(plan)

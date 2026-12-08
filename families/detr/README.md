@@ -4,49 +4,42 @@ This family builds DETR object detectors (`facebook/detr-resnet-50`) for
 `image_to_boxes` as one TensorRT engine: ResNet-50 backbone, 1x1 input
 projection, sine position embeddings, a 6-layer encoder and a 6-layer decoder
 (d_model 256, 100 queries) and the class and box heads. The manifest builds
-batch 1, fp16, with image capacity 1333 x 1333. The family has no quantized
-build.
+batch 1, fp16, with image capacity 1333 x 1333. `--quantization fp8` builds an
+FP8 engine for `facebook/detr-resnet-50` (see below); the default stays
+unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the transformer linears was built and measured on
-TensorRT 11.4 (and 11.1) for `facebook/detr-resnet-50`. It is not shipped: the
-best recipe (the encoder and decoder MLPs) is only 1.01x to 1.03x faster than
-fp16 at batch 1, and detection agreement with PyTorch drops from 0.995 to 0.975
-(precision and recall), although COCO AP does not change. This section records
-the recipe, the method and the numbers, so that the study does not have to be
-repeated. The FP8 code was not merged; this family has no FP8 build.
+`--quantization fp8` (with the default fp16 precision) quantizes the encoder
+and decoder MLPs of `facebook/detr-resnet-50` to FP8. The default build is
+unchanged (`--quantization none`). FP8 makes the bundle 14.6% smaller and 1 to
+2 percent faster; COCO AP does not change, and 2 to 3 percent of the detections
+at score 0.5 differ from PyTorch (the fp16 engine: 0.5 percent at the same
+preprocessing).
 
-### Summary and decision
+### Summary
 
 Recipe: FP8 for fc1 and fc2 of the 6 encoder and 6 decoder layers (24 linears).
-TensorRT 11.4, batch 1, 800 x 1067 input (the range over 800 x 800, 800 x 1067
-and 800 x 1333 is in brackets).
+Re-measured on the shipped code, batch 1, 800 x 800 input (the engine profile's
+optimum):
 
-| Item | fp16 (manifest) | FP8 MLPs (fp16 engine) | FP8 vs fp16 |
+| Item | fp16 (default) | FP8 | FP8 vs fp16 |
 |---|---|---|---|
-| Latency, B200 | 1.223 ms | 1.192 ms | 1.03x (1.026x to 1.033x) |
-| Latency, B300 | 1.113 ms | 1.098 ms | 1.01x (1.013x to 1.014x) |
-| Plan size, B200 / B300 | 82.06 / 82.10 MB | 70.16 / 70.24 MB | -14.5% / -14.4% |
-| COCO AP, B200 / B300 (PyTorch fp32 0.4241) | 0.4243 / 0.4248 | 0.4250 / 0.4242 | unchanged |
-| Precision / recall vs PyTorch, B200 | 0.9951 / 0.9961 | 0.9764 / 0.9726 | -0.02 |
-| Precision / recall vs PyTorch, B300 | 0.9953 / 0.9965 | 0.9756 / 0.9743 | -0.02 |
+| Latency, B200, TensorRT 11.4 / 11.1 | 1.037 / 1.049 ms | 1.014 / 1.020 ms | 1.02x / 1.03x |
+| Latency, B300, TensorRT 11.4 / 11.1 | 0.985 / 1.001 ms | 0.970 / 0.983 ms | 1.02x / 1.02x |
+| Bundle size | 82.1 MiB | 70.1 MiB | -14.6% |
+| COCO AP, 200 held-out images, native runtime at score 0.5 (PyTorch fp32 0.4291) | 0.4297 | 0.4317 | unchanged |
+| Precision / recall vs PyTorch, same images | 0.958 / 0.968 | 0.954 / 0.956 | -0.01 |
 | Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for DETR.
+Why the gain is small: the model is launch bound (about 250 small plan
+layers), the GEMMs have at most 1050 rows, and the ResNet-50 convolutions (a
+third of the time) have no FP8 path in this family. Every other transformer
+part either loses quality (encoder attention, decoder cross-attention, box
+head), gives no speed (decoder self-attention, class head) or does not build on
+TensorRT 11.4 (attention output projection); see the part table below.
 
-- Speed: 1 to 3 percent on B200 and about 1 percent on B300. The model is
-  launch bound: about 250 small plan layers, the GEMMs have at most 1050 rows, and
-  the ResNet-50 convolutions (a third of the time) have no FP8 path in this
-  family.
-- Quality: AP is unchanged, but 2 to 3 percent of the detections at score 0.5
-  differ from PyTorch (the fp16 engine: 0.5 percent).
-- Every other part either loses quality (encoder attention, decoder
-  cross-attention, box head), gives no speed (decoder self-attention, class
-  head) or does not build on TensorRT 11.4 (attention output projection).
-- The plan is 14.5 percent smaller; that alone is not a reason to ship.
-
-### Recipe that was measured
+### Recipe
 
 No FP8 or NVFP4 checkpoint of DETR exists on the Hub, and no official
 quantization config exists for it. The start was the guideline for small
@@ -63,6 +56,13 @@ and every part that loses quality or gives no speed was put back to fp16.
 | Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the transformers PyTorch model, 300 COCO validation images at native size, batch 1 |
 | Outlier rule | a scale above 20x the median of its kind stays fp16; measured: none. The decoder layer-0 self-attention `v_proj` reads an all-zero input (the queries start at zero) and has no scale |
 | Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
+| Scale key | model config plus weight sums, so other DETR checkpoints raise instead of using wrong scales |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+To support another DETR checkpoint, run `python -m
+families.detr.calibrate_fp8_scales fetch --out <dir> --count 800`, then
+`calibrate --model-dir <checkpoint> --images <dir> --calib-images 300`, and add
+the printed table to `fp8_activation_scales.json`.
 
 TensorRT picks real FP8 GEMMs for the MLPs (on B300:
 `cutlass3x_sm100 ... gemm_e4m3_e4m3_f32_f16_f16 ... bias_f16_relu`, 36 FP8
@@ -83,11 +83,27 @@ layers in the plan).
   Box IoU is the mean IoU of the matched boxes.
 - Non-finite scan: the 500 images and noise, white and black inputs, every
   variant.
-- Speed: batch 1, random input of the given size, 30 warm-up runs, then 200
-  runs timed with CUDA events; 3 interleaved rounds over all variants, minimum
-  per variant.
+- Speed (study tables below): batch 1, random input of the given size, 30
+  warm-up runs, then 200 runs timed with CUDA events; 3 interleaved rounds over
+  all variants, minimum per variant. Summary table: the shipped build path,
+  CUDA graph replay at 800 x 800, median of 9 interleaved rounds of 200 runs;
+  quality from the native runtime (score 0.5) on COCO validation images 600 to
+  799, held out from the calibration images, against the transformers fp32
+  model on the same images. Precision and recall here also include the
+  runtime's own image decode and resize, so the fp16 engine is at 0.96 too.
+- E2E: the `detr-resnet-50-fp8` premerge case builds the FP8 bundle and runs
+  the native runtime, both SDK consumers and the portrait and square variants
+  of the test image against PyTorch. Each detection must match with box IoU at
+  least 0.985 and score error at most 0.02; a detection whose score is within
+  0.1 above the 0.5 threshold may appear or vanish (the portrait variant has a
+  detection at 0.558 (class 77) that FP8 puts just below 0.5). The calibrated
+  build has IoU 0.996 or better; builds with the activation scales multiplied
+  by 0.1 or 0.3 fail (IoU 0.981 and 0.961); x3 scales pass.
 
-### Results
+### Study results (all parts)
+
+From the study at `94fcf143` (500 held-out images, AP against the COCO
+boxes of those images, PyTorch fp32 0.4241):
 
 Speed and size, both MLPs (x is fp16 time over FP8 time):
 
@@ -144,7 +160,7 @@ reads. FP8 gives 1 to 3 percent, and NVFP4 would lose more quality than FP8.
 | FP8 for the backbone convolutions | no FP8 convolution path in this family |
 | Batch above 1 | the family builds batch 1 only |
 | Percentile or entropy calibration, per-channel weight scales | not measured |
-| Full 5000-image COCO validation, H100, native runtime with an FP8 bundle | not measured |
+| Full 5000-image COCO validation, H100 | not measured |
 
 ### When to revisit
 

@@ -7,8 +7,8 @@ from tensorrt_model_connect.model_support import Variant, family_support
 
 
 describe = family_support(
-    model_types=("eomt",),
-    architectures=("EomtForUniversalSegmentation",),
+    model_types=("eomt", "eomt_dinov3"),
+    architectures=("EomtForUniversalSegmentation", "EomtDinov3ForUniversalSegmentation"),
     tasks=("image_to_semantic_segmentation",),
     default_task="image_to_semantic_segmentation",
     default_precision="fp32",

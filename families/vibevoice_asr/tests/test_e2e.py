@@ -37,6 +37,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import wave
@@ -244,6 +245,7 @@ def _bundle(manifest: dict, model_dir: Path, root: Path) -> Path:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 max_sequence_length=manifest.get("max_sequence_length"),
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
@@ -251,6 +253,87 @@ def _bundle(manifest: dict, model_dir: Path, root: Path) -> Path:
         assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
         _BUNDLES[manifest["name"]] = bundle
     return _BUNDLES[manifest["name"]]
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _decoder_log_probs(bundle: Path, ids: list[int], prompt_rows):
+    """Log-probabilities of the bundle's decoder for every generated position, teacher-forced along
+    ``ids`` like the native runtime feeds it (prompt chunks on profile 0, one row per step on
+    profile 1, the FP32 caches updated in place). The prompt takes the reference's decoder input
+    rows ``prompt_rows`` (speech rows included); the generated tokens take their embeddings."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "decoder.plan")
+    )
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    caches = {}
+    for index in range(engine.num_io_tensors):
+        name = engine.get_tensor_name(index)
+        if name.startswith(("cache_k_", "cache_v_")):
+            shape = tuple(engine.get_tensor_shape(name))
+            caches[name] = torch.zeros(shape, dtype=torch.float32, device="cuda")
+    hidden = int(engine.get_tensor_shape("audio_embeds")[1])
+    logits = torch.empty(1, int(engine.get_tensor_shape("logits")[1]), device="cuda")
+    chunk = int(config["max_prefill_rows"])
+    rows = []
+
+    first = len(prompt_rows)
+    assert tuple(prompt_rows.shape) == (first, hidden), prompt_rows.shape
+
+    def run(start: int, count: int) -> None:
+        context = contexts[0 if count > 1 else 1]
+        prompt = start < first
+        rows_in = prompt_rows[start : start + count] if prompt else torch.zeros(count, hidden)
+        tensors = {
+            "input_ids": torch.tensor(ids[start : start + count], dtype=torch.int32, device="cuda"),
+            "audio_embeds": rows_in.to("cuda", torch.bfloat16).contiguous(),
+            "audio_mask": torch.full((count,), int(prompt), dtype=torch.int32, device="cuda"),
+            "cache_write_index": torch.tensor([start], dtype=torch.int32, device="cuda"),
+            **caches,
+        }
+        for name, tensor in tensors.items():
+            context.set_input_shape(name, tuple(tensor.shape))
+            context.set_tensor_address(name, tensor.data_ptr())
+        for name, tensor in caches.items():
+            context.set_tensor_address(name.replace("cache_", "present_"), tensor.data_ptr())
+        context.set_tensor_address("logits", logits.data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        rows.append(torch.log_softmax(logits[0].float(), -1))
+
+    for start in range(0, first, chunk):
+        rows = []
+        run(start, min(chunk, first - start))
+    for position in range(first, len(ids)):
+        run(position, 1)
+    result = torch.stack(rows[:-1])
+    assert torch.isfinite(result).all()
+    return result
+
+
+def _decoder_kl(bundle: Path, reference_bundle: Path, ids: list[int], prompt_rows) -> float:
+    """Mean KL(reference decoder || decoder) over the positions that predict the generated ids."""
+    expected = _decoder_log_probs(reference_bundle, ids, prompt_rows)
+    actual = _decoder_log_probs(bundle, ids, prompt_rows)
+    return float((expected.exp() * (expected - actual)).sum(-1).mean())
 
 
 def _read_pcm16(path: Path) -> tuple[np.ndarray, int]:
@@ -1414,3 +1497,25 @@ def test_e2e(tmp_path: Path, bundle_root: Path, case_name: str, request) -> None
             _assert_parity(default, raw, reference, case, decode)
         finally:
             _record_comparison(default, raw, reference, case, decode, tmp_path, expected_samples)
+        if manifest.get("quantization") not in (None, "none"):
+            _check_quantized_decoder(manifest, case, bundle, model_dir, bundle_root, reference)
+
+
+def _check_quantized_decoder(manifest, case, bundle, model_dir, bundle_root, reference) -> None:
+    """The quantized decoder stays within the case's KL bound of the BF16 bundle's decoder,
+    teacher-forced along the reference's decoder input rows and transcript ids."""
+    thresholds = json.loads((TEST_ROOT / "thresholds" / f"{case['name']}.json").read_text())
+    bound = thresholds["threshold_overrides"]["decoder_kl_to_bf16"]
+    unquantized = next(
+        other for _, other, _ in CASES.values() if other.get("quantization") in (None, "none")
+    )
+    reference_bundle = _bundle(unquantized, model_dir, bundle_root)
+    import torch
+
+    ids = list(reference["prompt_ids"]) + list(reference["generated_ids"])
+    prompt_rows = torch.from_numpy(np.load(reference["prompt_rows_file"]))
+    assert len(prompt_rows) == len(reference["prompt_ids"])
+    kl = _decoder_kl(bundle, reference_bundle, ids, prompt_rows)
+    print(f"{case['name']}: decoder KL to the BF16 decoder {kl:.6f} (bound {bound})")
+    record_evidence("decoder_kl_to_bf16", {"kl_mean": kl, "bound": bound})
+    assert kl <= bound, {"decoder_kl_to_bf16": kl, "bound": bound}

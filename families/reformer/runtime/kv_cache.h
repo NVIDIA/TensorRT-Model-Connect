@@ -1,0 +1,48 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "trtmc/runtime/device_tensor.h"
+#include "trtmc/runtime/tensor.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace trtmc {
+class ITrtModule;
+}
+
+namespace trtmc::reformer {
+
+class KvCache {
+  public:
+    KvCache(std::int32_t num_layers, std::int32_t num_heads, std::int32_t head_dim,
+            std::int32_t capacity, cudaStream_t stream);
+
+    bool ok() const;
+    std::int32_t capacity() const { return capacity_; }
+    std::int32_t length() const { return length_; }
+
+    void bind(ITrtModule& module) const;
+    void prepare(TensorMap& inputs, std::int32_t tokens);
+    void commit(std::int32_t tokens);
+    void reset() { length_ = 0; }
+    std::int32_t active_rows(std::int32_t valid_rows) const;
+
+  private:
+    std::vector<DeviceTensor> keys_;
+    std::vector<DeviceTensor> values_;
+    std::int32_t num_layers_;
+    std::int32_t num_heads_;
+    std::int32_t head_dim_;
+    std::int32_t capacity_;
+    std::int32_t length_{0};
+    std::int32_t write_index_{0};
+    std::int32_t valid_rows_{0};
+    std::vector<std::int32_t> positions_;
+    std::vector<std::int32_t> key_positions_;
+};
+
+} // namespace trtmc::reformer
