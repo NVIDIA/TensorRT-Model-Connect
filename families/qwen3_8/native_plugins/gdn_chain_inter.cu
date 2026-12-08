@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 // Qwen3.8 GDN prefill: state chain over the chunks (the sequential part of the delta rule).
 //
 // One CTA per (value head, 64-wide V tile). The state is kept transposed (S^T: 64 V rows x 128 K
