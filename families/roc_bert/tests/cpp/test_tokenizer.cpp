@@ -252,6 +252,36 @@ void test_validation_and_bounds() {
     check(processed == 4 && scanned_bytes <= 6,
           "'...aaaa...' scan stopped within 6 Trie bytes when trailing word raised lower bound");
 
+    // Protected `never_split` token `"≠≠≠a"` (whose accent-stripped counter form is `"===a"`, 3 `=`
+    // punctuation marks + `'a'`) is NOT rejected by the lower-bound guard and emits `[2, 20, 3]`.
+    auto prot_neq_json = valid_tokenizer_json();
+    prot_neq_json["vocab"][20] = "\xE2\x89\xA0\xE2\x89\xA0\xE2\x89\xA0"
+                                 "a";
+    prot_neq_json["never_split"] = nlohmann::json::array({"\xE2\x89\xA0\xE2\x89\xA0\xE2\x89\xA0"
+                                                          "a"});
+    prot_neq_json["word_shape"].erase("[KEEP]");
+    prot_neq_json["word_shape"]["\xE2\x89\xA0\xE2\x89\xA0\xE2\x89\xA0"
+                                "a"] = 9;
+    prot_neq_json["word_pronunciation"].erase("[KEEP]");
+    prot_neq_json["word_pronunciation"]["\xE2\x89\xA0\xE2\x89\xA0\xE2\x89\xA0"
+                                        "a"] = 9;
+    const auto prot_neq_tok = load_from_json(prot_neq_json);
+    const auto prot_neq_res = prot_neq_tok->encode("\xE2\x89\xA0\xE2\x89\xA0\xE2\x89\xA0"
+                                                   "a",
+                                                   5);
+    check(prot_neq_res.input_ids == std::vector<std::int32_t>{2, 20, 3},
+          "protected never_split '≠≠≠a' preserved across lower-bound guard at max_tokens=5");
+
+    // Zero-remaining-budget word without punctuation (`"ba "` + 10,000 `'a'`s at `max_tokens=3`,
+    // `max_body_tokens=1`) stops immediately on the first `'a'` unit after `"ba "` (`<= 6` bytes).
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode("ba " + std::string(10000, 'a'), 3, &processed, &scanned_bytes); },
+        "zero-remaining-budget trailing word without punctuation", "exceeds");
+    check(processed == 2 && scanned_bytes <= 6,
+          "post-budget trailing word stopped within 6 Trie bytes without punctuation");
+
     processed = 999999;
     scanned_bytes = 999999;
     expect_throws(

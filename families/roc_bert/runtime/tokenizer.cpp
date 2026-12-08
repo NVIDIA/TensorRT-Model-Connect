@@ -527,6 +527,7 @@ RoCBertTokenizer::load(const char* json_data, std::size_t json_size,
     }
     tok->all_never_split_ = tok->basic_never_split_;
     tok->all_never_split_.insert(tok->special_tokens_.begin(), tok->special_tokens_.end());
+    const auto& load_nfc = nfc_normalizer();
     for (const auto& raw_prot : tok->all_never_split_) {
         for (const auto& form : {raw_prot, nfc_utf8(raw_prot)}) {
             std::size_t pcur = 0;
@@ -538,6 +539,28 @@ RoCBertTokenizer::load(const char* json_data, std::size_t json_size,
             }
             tok->max_protected_punc_count_ = std::max(tok->max_protected_punc_count_, pcount);
         }
+        // Also count punctuation produced by `unit_nfc_piece_counts` (NFC + lowercasing + accent
+        // stripping per NFC unit) so protected tokens like `≠≠≠a` (where `≠` strips to `=`) raise
+        // `max_protected_punc_count_` to match the streaming lower-bound counter.
+        std::size_t ucur = 0;
+        std::size_t unit_pcount = 0;
+        std::string unit_buf;
+        while (ucur < raw_prot.size()) {
+            const char32_t ucp = next_codepoint(raw_prot, ucur);
+            if (ucp == 0 || ucp == 0xFFFD || is_bert_control(ucp))
+                continue;
+            if (!unit_buf.empty() && load_nfc.hasBoundaryBefore(static_cast<UChar32>(ucp)) != 0) {
+                unit_pcount +=
+                    unit_nfc_piece_counts(unit_buf, tok->do_lower_case_, tok->strip_accents_).first;
+                unit_buf.clear();
+            }
+            append_utf8(unit_buf, ucp);
+        }
+        if (!unit_buf.empty()) {
+            unit_pcount +=
+                unit_nfc_piece_counts(unit_buf, tok->do_lower_case_, tok->strip_accents_).first;
+        }
+        tok->max_protected_punc_count_ = std::max(tok->max_protected_punc_count_, unit_pcount);
     }
     return tok;
 }
@@ -706,12 +729,14 @@ void RoCBertTokenizer::encode_segment(std::string_view segment, std::size_t max_
             word_has_non_punc = true;
         if (p_inc > 0)
             word_punc_count += p_inc;
-        if ((p_inc > 0 || w_inc) && word_punc_count > max_protected_punc_count_) {
+        if (p_inc > 0 || w_inc) {
             const std::size_t emitted = out.input_ids.size() - 1;
             const std::size_t min_word_pieces = word_punc_count + (word_has_non_punc ? 1u : 0u);
-            if (emitted + min_word_pieces > max_body_tokens) {
+            if (emitted >= max_body_tokens || (word_punc_count > max_protected_punc_count_ &&
+                                               emitted + min_word_pieces > max_body_tokens)) {
                 if (processed_pieces != nullptr)
-                    *processed_pieces += (max_body_tokens - emitted) + 1;
+                    *processed_pieces +=
+                        (emitted >= max_body_tokens) ? 1u : ((max_body_tokens - emitted) + 1u);
                 throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
             }
         }
@@ -813,12 +838,14 @@ EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_t
             seg_has_non_punc = true;
         if (p_inc > 0)
             seg_punc_count += p_inc;
-        if ((p_inc > 0 || w_inc) && seg_punc_count > max_protected_punc_count_) {
+        if (p_inc > 0 || w_inc) {
             const std::size_t emitted = out.input_ids.size() - 1;
             const std::size_t min_pieces = seg_punc_count + (seg_has_non_punc ? 1u : 0u);
-            if (emitted + min_pieces > max_body_tokens) {
+            if (emitted >= max_body_tokens || (seg_punc_count > max_protected_punc_count_ &&
+                                               emitted + min_pieces > max_body_tokens)) {
                 if (processed_pieces != nullptr)
-                    *processed_pieces += (max_body_tokens - emitted) + 1;
+                    *processed_pieces +=
+                        (emitted >= max_body_tokens) ? 1u : ((max_body_tokens - emitted) + 1u);
                 throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
             }
         }

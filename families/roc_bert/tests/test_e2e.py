@@ -221,7 +221,7 @@ def reference(checkpoint):
         enable_pronunciation=bool(raw_cfg.get("enable_pronunciation", True)),
         enable_shape=bool(raw_cfg.get("enable_shape", True)),
         pronunciation_embed_dim=int(raw_cfg.get("pronunciation_embed_dim", 768)),
-        pronunciation_vocab_size=int(raw_cfg.get("pronunciation_vocab_size", 944)),
+        pronunciation_vocab_size=int(raw_cfg.get("pronunciation_vocab_size", 910)),
         shape_embed_dim=int(raw_cfg.get("shape_embed_dim", 512)),
         shape_vocab_size=int(raw_cfg.get("shape_vocab_size", 24858)),
         concat_input=bool(raw_cfg.get("concat_input", True)),

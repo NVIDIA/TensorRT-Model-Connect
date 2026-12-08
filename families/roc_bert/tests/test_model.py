@@ -497,6 +497,18 @@ def test_tokenizer_json_rejects_lone_surrogates_without_torch(tmp_path):
     )
     with pytest.raises(ValueError, match="special=true"):
         config.load_tokenizer(tmp_path, cfg)
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": {
+                    "4": {"content": "[MASK]", "special": True, "normalized": True}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="normalized"):
+        config.load_tokenizer(tmp_path, cfg)
 
     # Oversized vocab.txt with unique CRLF entries just above 32 MiB (whose LF-normalized length
     # falls below 32 MiB) is rejected by the streaming raw-byte counter even if `stat().st_size`
@@ -887,6 +899,17 @@ def _run_trt_plan(
     t_prons = torch.tensor(prons, dtype=torch.int32, device="cuda")
     t_mask = torch.tensor(attn_mask, dtype=torch.int32, device="cuda")
     t_aux = torch.tensor([has_aux], dtype=torch.int32, device="cuda")
+
+    for name in (
+        "input_ids",
+        "input_shape_ids",
+        "input_pronunciation_ids",
+        "attention_mask",
+        "has_aux_ids",
+    ):
+        assert engine.get_tensor_dtype(name) == trt.DataType.INT32
+    for name in ("prediction_logits", "last_hidden_state", "pooler_output"):
+        assert engine.get_tensor_dtype(name) == trt.DataType.FLOAT
 
     for name in ("input_ids", "input_shape_ids", "input_pronunciation_ids", "attention_mask"):
         context.set_input_shape(name, (n,))
