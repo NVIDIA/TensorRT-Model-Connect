@@ -401,7 +401,11 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
             : task_id == ImageToClassScores::kTask ? CommandKind::kClassify
                                                    : CommandKind::kExtractFeatures;
         command_kind(command, expected, task_id);
-        const auto image = detail::read_image(require_option(command, "--image"));
+        constexpr std::size_t kMaxDecodedImagePixels = 16'000'000;
+        const auto max_pixels = task_id == ImageToClassScores::kTask || task_id == ImageToEmbedding::kTask
+                                    ? kMaxDecodedImagePixels
+                                    : 0;
+        const auto image = detail::read_image(require_option(command, "--image"), max_pixels);
         const auto view = image_view(image);
         if (task_id == ImageToTokenFeatures::kTask)
             return emit(invoke<ImageToTokenFeatures>(command, model, {view}, {"--image"}));

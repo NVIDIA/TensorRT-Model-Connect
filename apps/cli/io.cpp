@@ -224,7 +224,8 @@ AudioResult read_wav(const std::string& path) {
     return result;
 }
 
-LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+LoadedImage read_image(const std::string& path, int expected_height, int expected_width,
+                       std::size_t max_pixels) {
     const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"),
                                                                   std::fclose);
     if (!file)
@@ -234,11 +235,15 @@ LoadedImage read_image(const std::string& path, int expected_height, int expecte
     int height = 0;
     int channels = 0;
     const auto validate_shape = [&] {
+        if (max_pixels &&
+            (width <= 0 || height <= 0 ||
+             static_cast<std::size_t>(width) > max_pixels / static_cast<std::size_t>(height)))
+            throw std::invalid_argument("image exceeds the decoded pixel limit: " + path);
         if ((expected_height > 0 && height != expected_height) ||
             (expected_width > 0 && width != expected_width))
             throw std::invalid_argument("image dimensions do not match the model profile: " + path);
     };
-    if (expected_height > 0 || expected_width > 0) {
+    if (max_pixels || expected_height > 0 || expected_width > 0) {
         if (!stbi_info_from_file(file.get(), &width, &height, &channels))
             return {};
         validate_shape();
