@@ -1,0 +1,490 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for Llama 4 config, checkpoint validation, and rotary math."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from families.llama4.config import (
+    Llama4Config,
+    PreprocessorConfig,
+    read_json,
+)
+
+
+def _sample_config_dict() -> dict:
+    return {
+        "model_type": "llama4",
+        "architectures": ["Llama4ForConditionalGeneration"],
+        "boi_token_index": 200080,
+        "eoi_token_index": 200081,
+        "image_token_index": 200092,
+        "text_config": {
+            "model_type": "llama4_text",
+            "vocab_size": 202048,
+            "hidden_size": 5120,
+            "intermediate_size": 8192,
+            "intermediate_size_mlp": 16384,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 40,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "max_position_embeddings": 10485760,
+            "rms_norm_eps": 1e-5,
+            "num_experts_per_tok": 1,
+            "num_local_experts": 16,
+            "interleave_moe_layer_step": 1,
+            "use_qk_norm": True,
+            "no_rope_layers": [],
+            "attention_chunk_size": 8192,
+            "bos_token_id": 200000,
+            "eos_token_id": [200001, 200007, 200008],
+            "rope_theta": 500000.0,
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 16.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 1.0,
+                "original_max_position_embeddings": 8192,
+            },
+        },
+        "vision_config": {
+            "model_type": "llama4_vision_model",
+            "hidden_size": 1408,
+            "intermediate_size": 5632,
+            "num_hidden_layers": 34,
+            "num_attention_heads": 16,
+            "num_channels": 3,
+            "image_size": 336,
+            "patch_size": 14,
+            "norm_eps": 1e-5,
+            "pixel_shuffle_ratio": 0.5,
+            "projector_input_dim": 4096,
+            "projector_output_dim": 4096,
+            "vision_output_dim": 4096,
+            "multi_modal_projector_bias": False,
+            "hidden_act": "gelu",
+            "vision_feature_select_strategy": "default",
+            "vision_feature_layer": -1,
+            "rope_theta": 10000,
+        },
+    }
+
+
+def test_scout_config_defaults_and_weight_inventory():
+    cfg = Llama4Config.from_dict(_sample_config_dict())
+    assert cfg.text.num_hidden_layers == 48
+    assert cfg.text.no_rope_layers == tuple(int((i + 1) % 4 != 0) for i in range(48))
+    assert cfg.text.layer_types[0] == "chunked_attention"
+    assert cfg.text.layer_types[3] == "full_attention"
+    assert cfg.text.attn_temperature_tuning is True
+    assert cfg.text.floor_scale == 8192
+    assert cfg.text.attn_scale == pytest.approx(0.1)
+    assert cfg.vision.output_tokens_per_tile == 144
+    assert len(cfg.stage_ranges()) == 24
+    shapes = cfg.weight_shapes()
+    assert len(shapes) == 1133
+    assert shapes["language_model.model.layers.0.feed_forward.experts.gate_up_proj"] == (
+        16,
+        5120,
+        16384,
+    )
+    assert shapes["vision_model.positional_embedding_vlm"] == (577, 1408)
+
+
+def test_config_rejects_duplicate_keys_nonfinite_and_bad_types(tmp_path: Path):
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"a": 1, "a": 2}', "utf-8")
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        read_json(dup)
+
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"a": NaN}', "utf-8")
+    with pytest.raises(ValueError, match="Non-finite"):
+        read_json(nan_file)
+
+    raw = _sample_config_dict()
+    raw["text_config"]["num_hidden_layers"] = True
+    with pytest.raises(ValueError, match="integer"):
+        Llama4Config.from_dict(raw)
+
+    raw2 = _sample_config_dict()
+    raw2["text_config"]["num_experts_per_tok"] = 2
+    with pytest.raises(ValueError, match="num_experts_per_tok=1"):
+        Llama4Config.from_dict(raw2)
+
+    raw3 = _sample_config_dict()
+    raw3["vision_config"]["vision_feature_select_strategy"] = "full"
+    with pytest.raises(ValueError, match="vision_feature_select_strategy"):
+        Llama4Config.from_dict(raw3)
+
+    # Mirror runtime hard limits and BF16 / FP32 edge cases.
+    raw_big = _sample_config_dict()
+    raw_big["text_config"]["hidden_size"] = 20480
+    with pytest.raises(ValueError, match="<= 16384"):
+        Llama4Config.from_dict(raw_big)
+
+    with pytest.raises(ValueError, match="BF16"):
+        PreprocessorConfig.from_dict(
+            {
+                "size": {"height": 336, "width": 336},
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [1e-42, 0.5, 0.5],
+            },
+            expected_image_size=336,
+        )
+
+    with pytest.raises(ValueError, match="FP32"):
+        PreprocessorConfig.from_dict(
+            {
+                "size": {"height": 336, "width": 336},
+                "rescale_factor": 1e-50,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+            },
+            expected_image_size=336,
+        )
+
+    raw_ratio = _sample_config_dict()
+    raw_ratio["vision_config"]["pixel_shuffle_ratio"] = 0.499999999
+    with pytest.raises(ValueError, match="pixel_shuffle_ratio"):
+        Llama4Config.from_dict(raw_ratio)
+
+    raw_deep = _sample_config_dict()
+    raw_deep["vision_config"]["num_hidden_layers"] = 200
+    with pytest.raises(ValueError, match="<= 128"):
+        Llama4Config.from_dict(raw_deep)
+
+    raw_veps = _sample_config_dict()
+    raw_veps["vision_config"]["norm_eps"] = 1e-6
+    with pytest.raises(ValueError, match="norm_eps=1e-5"):
+        Llama4Config.from_dict(raw_veps)
+
+    raw_teps = _sample_config_dict()
+    raw_teps["text_config"]["rms_norm_eps"] = 1e-100
+    with pytest.raises(ValueError, match="FP32 sqrt"):
+        Llama4Config.from_dict(raw_teps)
+
+    raw_chunk = _sample_config_dict()
+    raw_chunk["text_config"]["attention_chunk_size"] = 1 << 31
+    with pytest.raises(ValueError, match="attention_chunk_size"):
+        Llama4Config.from_dict(raw_chunk)
+
+
+def test_omitted_vs_explicit_fields_match_reference_defaults():
+    raw = _sample_config_dict()
+    del raw["text_config"]["no_rope_layers"]
+    del raw["text_config"]["attention_chunk_size"]
+    del raw["text_config"]["num_key_value_heads"]
+    del raw["text_config"]["head_dim"]
+    del raw["vision_config"]["vision_feature_select_strategy"]
+    cfg = Llama4Config.from_dict(raw)
+    assert cfg.text.attention_chunk_size == 8192
+    assert cfg.text.num_key_value_heads == 8
+    assert cfg.text.head_dim == 128
+    assert cfg.text.no_rope_layers == tuple(int((i + 1) % 4 != 0) for i in range(48))
+
+    pre = PreprocessorConfig.from_dict(
+        {
+            "size": {"height": 336, "width": 336},
+            "max_patches": 16,
+            "resize_to_max_canvas": False,
+            "resample": 2,
+            "rescale_factor": 1.0 / 255.0,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+        },
+        expected_image_size=336,
+    )
+    assert pre.tile_size == 336
+    assert pre.max_patches == 16
+
+    with pytest.raises(ValueError, match="BILINEAR"):
+        PreprocessorConfig.from_dict(
+            {"size": {"height": 336, "width": 336}, "resample": 3},
+            expected_image_size=336,
+        )
+
+
+def test_checkpoint_weights_header_validation(tmp_path: Path):
+    np = pytest.importorskip("numpy")
+    ml_dtypes = pytest.importorskip("ml_dtypes")
+    st = pytest.importorskip("safetensors.numpy")
+
+    from families.llama4.checkpoint import CheckpointWeights
+
+    raw = {
+        "model_type": "llama4",
+        "architectures": ["Llama4ForConditionalGeneration"],
+        "boi_token_index": 10,
+        "eoi_token_index": 11,
+        "image_token_index": 12,
+        "text_config": {
+            "model_type": "llama4_text",
+            "vocab_size": 32,
+            "hidden_size": 16,
+            "intermediate_size": 8,
+            "intermediate_size_mlp": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "num_experts_per_tok": 1,
+            "num_local_experts": 2,
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+        },
+        "vision_config": {
+            "model_type": "llama4_vision_model",
+            "hidden_size": 8,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_channels": 3,
+            "image_size": 28,
+            "patch_size": 14,
+            "pixel_shuffle_ratio": 0.5,
+            "projector_input_dim": 16,
+            "projector_output_dim": 16,
+            "vision_output_dim": 16,
+        },
+    }
+    cfg = Llama4Config.from_dict(raw)
+    bf16 = np.dtype(ml_dtypes.bfloat16)
+    tensors = {name: np.zeros(shape, dtype=bf16) for name, shape in cfg.weight_shapes().items()}
+    st.save_file(tensors, tmp_path / "model.safetensors")
+
+    loaded = CheckpointWeights(tmp_path, cfg)
+    assert loaded("language_model.model.norm.weight").shape == (16,)
+
+    # Wrong dtype must be rejected from header before use.
+    bad_dir = tmp_path / "bad_dtype"
+    bad_dir.mkdir()
+    bad_tensors = dict(tensors)
+    bad_tensors["language_model.model.norm.weight"] = np.zeros((16,), dtype=np.float32)
+    st.save_file(bad_tensors, bad_dir / "model.safetensors")
+    with pytest.raises(ValueError, match="expected BF16"):
+        CheckpointWeights(bad_dir, cfg)
+
+    # Wrong shape must be rejected.
+    bad_shape = tmp_path / "bad_shape"
+    bad_shape.mkdir()
+    bad_tensors2 = dict(tensors)
+    bad_tensors2["language_model.model.norm.weight"] = np.zeros((12,), dtype=bf16)
+    st.save_file(bad_tensors2, bad_shape / "model.safetensors")
+    with pytest.raises(ValueError, match="shape"):
+        CheckpointWeights(bad_shape, cfg)
+
+    # Unsafe shard path in index must be rejected.
+    bad_idx = tmp_path / "bad_idx"
+    bad_idx.mkdir()
+    (bad_idx / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"language_model.model.norm.weight": "../escape.safetensors"}}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsafe"):
+        CheckpointWeights(bad_idx, cfg)
+
+
+def test_rope_and_nope_tables_match_transformers():
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from families.llama4.rope import nope_scale_table, text_rope_tables, vision_rope_tables
+
+    raw = _sample_config_dict()
+    cfg = Llama4Config.from_dict(raw)
+
+    hf_cfg = transformers.Llama4Config(**raw)
+    hf_text_rope = transformers.models.llama4.modeling_llama4.Llama4TextRotaryEmbedding(
+        hf_cfg.text_config
+    )
+    pos = torch.arange(16, dtype=torch.long).unsqueeze(0)
+    freqs_cis = hf_text_rope(torch.zeros((1, 16, 16)), pos)[0]
+    cos, sin = text_rope_tables(cfg.text, 16)
+    np.testing.assert_allclose(cos, freqs_cis.real.numpy(), atol=1e-6, rtol=0)
+    np.testing.assert_allclose(sin, freqs_cis.imag.numpy(), atol=1e-6, rtol=0)
+
+    hf_vis_rope = transformers.models.llama4.modeling_llama4.Llama4VisionRotaryEmbedding(
+        hf_cfg.vision_config
+    )
+    v_cos, v_sin = vision_rope_tables(cfg.vision)
+    np.testing.assert_allclose(v_cos, hf_vis_rope.freqs_ci.real.numpy(), atol=1e-6, rtol=0)
+    np.testing.assert_allclose(v_sin, hf_vis_rope.freqs_ci.imag.numpy(), atol=1e-6, rtol=0)
+
+    # NoPE temperature tuning across floor_scale=8192 boundary.
+    scales = nope_scale_table(cfg.text, 8200).reshape(-1)
+    assert scales[0] == pytest.approx(1.0)
+    assert scales[8190] == pytest.approx(1.0)
+    assert scales[8191] == pytest.approx(1.0 + 0.1 * float(np.log1p(1.0)), abs=1e-6)
+
+    # Tiny positive rope_theta or extreme Llama-3 factor that underflows in FP32 must be rejected.
+    bad_theta = _sample_config_dict()
+    bad_theta["text_config"]["rope_theta"] = 1e-50
+    bad_cfg = Llama4Config.from_dict(bad_theta)
+    with pytest.raises(ValueError, match="FP32"):
+        text_rope_tables(bad_cfg.text, 16)
+
+    bad_scale = _sample_config_dict()
+    bad_scale["text_config"]["rope_theta"] = 1e8
+    bad_scale["text_config"]["rope_scaling"]["factor"] = 1e38
+    bad_scale_cfg = Llama4Config.from_dict(bad_scale)
+    with pytest.raises(ValueError, match="underflowed"):
+        text_rope_tables(bad_scale_cfg.text, 16)
+
+
+def test_processor_and_tokenizer_template_rejections(tmp_path: Path):
+    from families.llama4.model import O200K_SPLIT_PATTERN, _validate_processor, _validate_tokenizer
+
+    cfg = Llama4Config.from_dict(_sample_config_dict())
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "size": {"height": 336, "width": 336},
+                "max_patches": 16,
+                "resample": 2,
+                "rescale_factor": 1.0 / 255.0,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+            }
+        ),
+        "utf-8",
+    )
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps({"patch_size": 14.0, "image_token": "<|image|>"}), "utf-8"
+    )
+    with pytest.raises(ValueError, match="patch_size"):
+        _validate_processor(tmp_path, cfg)
+
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps({"patch_size": 14, "pixel_shuffle_ratio": 0.25, "image_token": "<|image|>"}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="pixel_shuffle_ratio"):
+        _validate_processor(tmp_path, cfg)
+
+    tok_mod = pytest.importorskip("tokenizers")
+    vocab = {sym: i for i, sym in enumerate(tok_mod.pre_tokenizers.ByteLevel.alphabet())}
+    tiny = _sample_config_dict()
+    tiny["boi_token_index"] = 260
+    tiny["eoi_token_index"] = 261
+    tiny["image_token_index"] = 262
+    tiny["text_config"]["vocab_size"] = 300
+    tiny["text_config"]["bos_token_id"] = 256
+    tiny["text_config"]["eos_token_id"] = [257]
+    tiny_cfg = Llama4Config.from_dict(tiny)
+    specials = [
+        "<|begin_of_text|>",
+        "<|eot|>",
+        "<|header_start|>",
+        "<|header_end|>",
+        "<|image_start|>",
+        "<|image_end|>",
+        "<|patch|>",
+        "<|image|>",
+        "<|tile_x_separator|>",
+        "<|tile_y_separator|>",
+    ]
+    added = [
+        {
+            "id": 256 + i,
+            "content": s,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for i, s in enumerate(specials)
+    ]
+    tok_json = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "normalizer": None,
+        "added_tokens": added,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": O200K_SPLIT_PATTERN},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        },
+        "post_processor": {
+            "type": "Sequence",
+            "processors": [
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": True,
+                    "trim_offsets": False,
+                    "use_regex": True,
+                },
+                {
+                    "type": "TemplateProcessing",
+                    "single": [
+                        {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                        {"Sequence": {"id": "A", "type_id": 0}},
+                    ],
+                    "pair": [
+                        {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                        {"Sequence": {"id": "A", "type_id": 0}},
+                        {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 1}},
+                        {"Sequence": {"id": "B", "type_id": 1}},
+                    ],
+                    "special_tokens": {
+                        "<|begin_of_text|>": {
+                            "id": "<|begin_of_text|>",
+                            "ids": [256],
+                            "tokens": ["<|begin_of_text|>"],
+                        },
+                        "<|eot|>": {
+                            "id": "<|eot|>",
+                            "ids": [257],
+                            "tokens": ["<|eot|>"],
+                        },
+                    },
+                },
+            ],
+        },
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": True,
+            "trim_offsets": True,
+            "use_regex": True,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": True,
+            "vocab": vocab,
+            "merges": [],
+        },
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tok_json), "utf-8")
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 256, "eos_token_id": [257]}), "utf-8"
+    )
+    with pytest.raises(ValueError, match="BOS"):
+        _validate_tokenizer(tmp_path, tiny_cfg)
