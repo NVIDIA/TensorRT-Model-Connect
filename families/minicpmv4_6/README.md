@@ -55,6 +55,28 @@ trtmc build openbmb/MiniCPM-V-4.6 -o minicpm-v-4.6.bundle
 trtmc run minicpm-v-4.6.bundle --image car.jpg --prompt "What color is the car? Answer in one word."
 ```
 
+## FP8 quantization study (not shipped)
+
+FP8 self-quantization of the Qwen3.5 hybrid decoder was built and measured
+against the fp16 default, but is not shipped: it makes requests slower. Recipe:
+per-tensor FP8 weights (amax / 448, floor 2^-24) and static activation scales
+from ModelOpt `FP8_DEFAULT_CFG` (max) on 64 COCO val2017 images, for the
+DeltaNet `in_proj_qkv`, `in_proj_z` and `out_proj`, the gated attention query,
+query gate, key, value and output projections and the gate, up and down
+projections of every decoder layer (no outlier); the vision tower, projector,
+`in_proj_a` / `in_proj_b`, recurrence, norms, embeddings and logits not
+quantized. One-sentence captions of the next 40 COCO val2017 images, B200,
+TensorRT 11.4, native CLI:
+
+| Build | Request time after load (two runs) | Bundle | Generated tokens that are the FP32 model's top token |
+|---|---|---|---|
+| fp16 (default) | 205 / 141 ms | 5260 MiB | 97.6 / 97.1 % |
+| fp16 + FP8 | 272 / 229 ms (0.75x / 0.62x) | 4815 MiB (-8%) | 94.2 / 94.9 % |
+
+The decoder engine is built at builder optimization level 1. At level 3 the
+fp16 build is not faster (237 ms) and the FP8 build fails at run time on every
+request. At level 1 neither build failed a request.
+
 ## Not supported
 
 - `video_text_to_text` and video inputs.
