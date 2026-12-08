@@ -23,10 +23,14 @@ using Id = std::int32_t;
 int byte_piece(std::string_view piece) {
     if (piece.size() != 6 || piece.compare(0, 3, "<0x") != 0 || piece.back() != '>')
         return -1;
-    int byte = -1;
-    const auto end = piece.data() + 5;
-    const auto result = std::from_chars(piece.data() + 3, end, byte, 16);
-    return result.ec == std::errc{} && result.ptr == end && byte >= 0 ? byte : -1;
+    // Tokenizers parses the two characters as an unsigned byte and accepts a plus sign.
+    const auto* first = piece.data() + 3;
+    if (*first == '+')
+        ++first;
+    const auto* end = piece.data() + 5;
+    unsigned int byte = 0;
+    const auto result = std::from_chars(first, end, byte, 16);
+    return result.ec == std::errc{} && result.ptr == end ? static_cast<int>(byte) : -1;
 }
 
 UChar32 next_utf8(std::string_view text, Id& index) {

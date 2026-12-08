@@ -31,6 +31,10 @@ void self_test() {
         byte_ids[byte] = static_cast<std::int32_t>(pieces.size());
         pieces.push_back({piece, -10.0});
     }
+    const auto alias = static_cast<std::int32_t>(pieces.size());
+    pieces.push_back({"<0x-0>", -10.0});
+    pieces.push_back({"<0x+1>", -10.0});
+    pieces.push_back({"<0xab>", -10.0});
     const auto payload = Json{{"pieces", pieces}, {"added_ids", {1, 2, 3, 4}}}.dump();
     const trtmc::helium::Tokenizer tokenizer(payload, static_cast<std::int32_t>(pieces.size()));
     const std::vector<std::int32_t> paths{1, 7, 4, 7};
@@ -39,6 +43,9 @@ void self_test() {
     if (tokenizer.decode({byte_ids[0x61], byte_ids[0xff]}) != "��" ||
         tokenizer.decode({byte_ids[0xc3], byte_ids[0xa9]}) != "é")
         throw std::runtime_error("Helium byte fallback mismatch");
+    if (tokenizer.decode({alias}) != "<0x-0>" || tokenizer.decode({alias + 1}) != "\x01" ||
+        tokenizer.decode({alias + 2}) != "�")
+        throw std::runtime_error("Helium byte fallback spelling disagrees with Tokenizers");
     try {
         tokenizer.encode("A\nA", 3);
     } catch (const std::invalid_argument&) {
