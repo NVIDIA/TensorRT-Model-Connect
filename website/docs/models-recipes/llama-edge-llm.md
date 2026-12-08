@@ -3,7 +3,8 @@ title: Llama with Edge-LLM
 ---
 
 Llama owns its optional Edge-LLM builder and C++ runtime adapter. Edge-enabled
-builds default to 0.12.0. Enable that SDK when [building Model Connect](../getting-started/source-build.md)
+builds default to 0.12.0 during the migration. To try 0.12.1, set
+`TRTMC_EDGELLM_RELEASE=0.12.1` and enable the SDK when [building Model Connect](../getting-started/source-build.md)
 and pass `--edge-builder-python /absolute/path/to/python` to the family build
 command. This selects the matching Python builder, installed from PyPI or from
 source.
@@ -27,9 +28,11 @@ These results cover the exact capacities and greedy cases in the
 [family-owned recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/llama/edge_llm/README.md),
 not every configuration or decoding policy.
 
-On 0.12, both the original Llama 3.2-1B and its RedHatAI static FP8
+On 0.12.0, both the original Llama 3.2-1B and its RedHatAI static FP8
 checkpoint remain executable but miss the arithmetic quality case.
-The access-blocked Llama 3.0 checkpoint has no new Edge profile.
+On 0.12.1, Llama 3.2 1B, 3.2 3B and 3.1 8B passed all three cases on both actual
+backends. RedHatAI 1B FP8 passed on Edge but still missed arithmetic on
+native. The 8B FP8/NVFP4 and EAGLE3 results are listed separately in the family recipe. The access-blocked Llama 3.0 checkpoint has no new Edge profile.
 A compatible pip installation can supply Python builder tools; the native SDK
 is still required for C++ inference. Ordinary preparation failures warn and
 attempt the native builder; an explicit companion failure never produces a
