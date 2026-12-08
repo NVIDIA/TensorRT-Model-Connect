@@ -208,6 +208,19 @@ def test_config_rejects_type_coercion_nulls_duplicates_and_bad_rotary(tmp_path: 
     assert win_override_cfg.sliding_windows == (16, 16, 8)
     assert win_override_cfg.rope_specs["full_attention"].rotary_dim == 16
 
+    # Explicit null sliding_window on a sliding_attention layer must also be accepted.
+    _write_minimal_snapshot(
+        tmp_path,
+        cfg_overrides={
+            "per_layer_config": {
+                "0": {"sliding_window": None},
+                "1": {"sliding_window": 16},
+                "2": {"sliding_window": None},
+            }
+        },
+    )
+    assert load_model_config(tmp_path).sliding_windows == (None, 16, None)
+
     # partial_rotary_factor just below 0.25 at head_dim=64 truncates to 15 and must fail.
     _write_minimal_snapshot(
         tmp_path,
@@ -233,6 +246,11 @@ def test_config_rejects_type_coercion_nulls_duplicates_and_bad_rotary(tmp_path: 
     # Extreme dimensions must be bounded before allocating layer lists or loops.
     _write_minimal_snapshot(tmp_path, cfg_overrides={"num_hidden_layers": 100_000})
     with pytest.raises(ValueError, match="num_hidden_layers"):
+        load_model_config(tmp_path)
+
+    # 400-digit integer in a float field must raise ValueError rather than OverflowError.
+    _write_minimal_snapshot(tmp_path, cfg_overrides={"norm_eps": int("9" * 400)})
+    with pytest.raises(ValueError, match="norm_eps"):
         load_model_config(tmp_path)
 
     # Preprocess validation rejects float32 overflow in image_mean or rescale_factor.
@@ -290,6 +308,34 @@ def test_config_rejects_type_coercion_nulls_duplicates_and_bad_rotary(tmp_path: 
     (tmp_path / "tokenizer.json").write_text(json.dumps(t_dup_merge), encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate merge"):
         validate_tokenizer_contract(tmp_path, cfg)
+
+    # Multibyte ByteLevel symbol ('Ġ' for 0x20, UTF-8 0xC4 0xA0) covered via byte_fallback=true
+    # requires BOTH <0xC4> and <0xA0> (not <0x20>) and must fail when incomplete or disabled.
+    space_sym = BYTE_LEVEL_ALPHABET[0x20]
+    t_fb = json.loads(json.dumps(base_tok))
+    sp_id = t_fb["model"]["vocab"].pop(space_sym)
+    t_fb["model"]["merges"] = []
+    t_fb["model"]["vocab"]["<0x20>"] = sp_id
+    t_fb["model"]["byte_fallback"] = True
+    (tmp_path / "tokenizer.json").write_text(json.dumps(t_fb), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing ByteLevel base token"):
+        validate_tokenizer_contract(tmp_path, cfg)
+
+    t_fb["model"]["vocab"].pop("<0x20>")
+    t_fb["model"]["vocab"]["<0xC4>"] = sp_id
+    (tmp_path / "tokenizer.json").write_text(json.dumps(t_fb), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing ByteLevel base token"):
+        validate_tokenizer_contract(tmp_path, cfg)
+
+    t_fb["model"]["vocab"]["<0xA0>"] = len(t_fb["model"]["vocab"])
+    t_fb["model"]["byte_fallback"] = False
+    (tmp_path / "tokenizer.json").write_text(json.dumps(t_fb), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing ByteLevel base token"):
+        validate_tokenizer_contract(tmp_path, cfg)
+
+    t_fb["model"]["byte_fallback"] = True
+    (tmp_path / "tokenizer.json").write_text(json.dumps(t_fb), encoding="utf-8")
+    assert validate_tokenizer_contract(tmp_path, cfg).vocab_entries > 0
 
     # Oversized tokenizer.json (> 64 MiB runtime section limit) must be rejected before reading/building.
     with (tmp_path / "tokenizer.json").open("wb") as big_tok:

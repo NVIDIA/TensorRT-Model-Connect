@@ -240,9 +240,15 @@ def _req_float(
         if allow_none:
             return None
         raise ValueError(f"field {key!r} must be a finite number, got null")
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"field {key!r} must be a finite number, got {val!r}")
-    return float(val)
+    try:
+        val_f = float(val)
+    except OverflowError as error:
+        raise ValueError(f"field {key!r} overflows float64") from error
+    if not math.isfinite(val_f):
+        raise ValueError(f"field {key!r} must be a finite number, got {val!r}")
+    return val_f
 
 
 def _to_f32(value: float) -> float:
@@ -478,16 +484,9 @@ def load_model_config(model_dir: Path) -> NeoMMEModelConfig:
         for idx in range(num_hidden_layers):
             sliding_windows_list[idx] = overrides.get(idx, base_window)
 
-    for idx, (ltype, win) in enumerate(zip(layer_types, sliding_windows_list, strict=True)):
-        if ltype == "full_attention":
-            if win is not None and win < 1:
-                raise ValueError(
-                    f"full_attention layer {idx} sliding_window must be null or >= 1, got {win}"
-                )
-        elif win is None or win < 1:
-            raise ValueError(
-                f"sliding_attention layer {idx} requires a positive integer sliding_window"
-            )
+    for idx, win in enumerate(sliding_windows_list):
+        if win is not None and win < 1:
+            raise ValueError(f"layer {idx} sliding_window must be null or >= 1, got {win}")
 
     legacy_theta = _req_float(raw, "rope_theta", default=None, allow_none=True)
     if legacy_theta is not None and legacy_theta <= 0.0:
@@ -597,9 +596,15 @@ def _req_channel_triple(
         raise ValueError(f"image_processor.{key} must be a 3-element numeric list")
     out: list[float] = []
     for item in val:
-        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
             raise ValueError(f"image_processor.{key} entries must be finite numbers")
-        f = _to_f32(float(item))
+        try:
+            item_f = float(item)
+        except OverflowError as error:
+            raise ValueError(f"image_processor.{key} entry overflows float64") from error
+        if not math.isfinite(item_f) or abs(item_f) > float.fromhex("0x1.fffffep+127"):
+            raise ValueError(f"image_processor.{key} entries must be finite in float32")
+        f = _to_f32(item_f)
         if not math.isfinite(f):
             raise ValueError(f"image_processor.{key} entries must be finite in float32")
         if positive and f <= 0.0:
@@ -860,10 +865,16 @@ def validate_tokenizer_contract(
         + list(range(0x80, 0xC0))
         + list(range(0xC2, 0xF5))
     )
+    byte_fallback = bool(model.get("byte_fallback", False))
     for byte_val in required_utf8_bytes:
         symbol = BYTE_LEVEL_ALPHABET[byte_val]
-        if symbol not in token_to_id:
-            raise ValueError(f"missing ByteLevel base token for byte {byte_val} ({symbol!r})")
+        if symbol in token_to_id:
+            continue
+        if byte_fallback and all(
+            f"<0x{ub:02X}>" in token_to_id for ub in symbol.encode("utf-8")
+        ):
+            continue
+        raise ValueError(f"missing ByteLevel base token for byte {byte_val} ({symbol!r})")
     if unk_token is not None and unk_token not in token_to_id:
         raise ValueError(f"unk_token {unk_token!r} missing from model.vocab")
 

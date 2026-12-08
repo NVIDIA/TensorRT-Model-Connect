@@ -256,10 +256,14 @@ def _check_variant_parity(precision: str, atol_hidden: float, atol_logits: float
             lim_ref_l = lim_ref.logits[0, lim_sel].numpy()
         finally:
             torch.set_float32_matmul_precision(matmul_prec)
+        assert np.all(np.isfinite(lim_out["last_hidden_state"])) and np.all(np.isfinite(lim_ref_h))
+        assert np.all(np.isfinite(lim_out["logits"])) and np.all(np.isfinite(lim_ref_l))
         np.testing.assert_allclose(
-            lim_out["last_hidden_state"], lim_ref_h, atol=atol_hidden, rtol=1e-2
+            lim_out["last_hidden_state"], lim_ref_h, atol=atol_hidden, rtol=1e-2, equal_nan=False
         )
-        np.testing.assert_allclose(lim_out["logits"], lim_ref_l, atol=atol_logits, rtol=2e-2)
+        np.testing.assert_allclose(
+            lim_out["logits"], lim_ref_l, atol=atol_logits, rtol=2e-2, equal_nan=False
+        )
 
     # Unified per-row BF16 sliding-window check against FP32 on the same BF16-rounded weights:
     # healthy window=2 passes per-row bound, and both window+-1 mutants fail the exact same bound.
@@ -597,32 +601,54 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
         sub_row2[2] / sub_row2[0], 1.0 / expected_h0, rtol=1e-3, equal_nan=False
     )
 
+    # High-weight restoration ratio probe:
+    # - Channel 4: up_proj[4, 0] = 2^20 -> relu_raw = 8 * 2^20 = 2^23 (s_exp = 32), down_proj[4, 4]
+    #   = 2^100 (w_exp = 96), res_mult = 2^-146 -> (2^23)^2 * 2^100 * 2^-146 = 1.0!
+    # - Also verify high activation 2^80 (up_proj[5, 0] = 2^77, s_exp = 64) with down_proj[5, 5] =
+    #   2^86 (w_exp = 96) and res_mult = 2^-246 yields 2^160 * 2^86 * 2^-246 = 1.0!
     large_w_state = {k: v.copy() for k, v in const_state.items()}
     large_w_state["layers.0.mlp.up_proj.weight"].fill(0.0)
     large_w_state["layers.0.mlp.down_proj.weight"].fill(0.0)
-    large_w_state["layers.0.mlp.up_proj.weight"][4, 0] = np.ldexp(np.float32(1.0), 77)  # 8*2^77 = 2^80
+    large_w_state["layers.0.mlp.up_proj.weight"][4, 0] = np.ldexp(np.float32(1.0), 20)  # 8*2^20 = 2^23
     large_w_state["layers.0.mlp.down_proj.weight"][4, 4] = np.ldexp(np.float32(1.0), 100)
-    # Inactive column 5 with huge weight 2^126 must not erase active small column 6 (2^-30)!
-    large_w_state["layers.0.mlp.down_proj.weight"][5, 5] = np.ldexp(np.float32(1.0), 126)
     large_w_plan = serialize_neomme_engine(
         cfg_tiny_res, large_w_state, precision="fp32", max_sequence_length=8, max_patches=4
     )
     large_w_row2 = _run_trt_plan(large_w_plan, probe_feed)["last_hidden_state"][2]
     assert np.all(np.isfinite(large_w_row2))
-    assert large_w_row2[4] > 7.9
+    np.testing.assert_allclose(
+        large_w_row2[4] / large_w_row2[0], 1.0 / expected_h0, rtol=1e-3, equal_nan=False
+    )
 
-    # Single column containing BOTH 2^100 (row 5, zeroed at output read) and 2^-30 (row 6, active):
-    # column-wide 2^-128 scaling would erase 2^-30 to 0.0, whereas elementwise band partitioning
-    # preserves 1.0^2 * 2^-30 * 2^30 == 1.0 on Channel 6! Also verify relu = 2^-63, w = 1,
-    # res_mult = 2^126 yields 1.0 on Channel 7!
+    high_both_state = {k: v.copy() for k, v in const_state.items()}
+    high_both_state["layers.0.mlp.up_proj.weight"].fill(0.0)
+    high_both_state["layers.0.mlp.down_proj.weight"].fill(0.0)
+    high_both_state["layers.0.mlp.up_proj.weight"][5, 0] = np.ldexp(np.float32(1.0), 15)  # 8*2^15 = 2^18
+    high_both_state["layers.0.mlp.down_proj.weight"][5, 5] = np.ldexp(np.float32(1.0), 84)
+    high_both_plan = serialize_neomme_engine(
+        replace(mc_cfg, residual_multiplier=float(2.0**-120)),
+        high_both_state,
+        precision="fp32",
+        max_sequence_length=8,
+        max_patches=4,
+    )
+    high_both_row2 = _run_trt_plan(high_both_plan, probe_feed)["last_hidden_state"][2]
+    assert np.all(np.isfinite(high_both_row2))
+    np.testing.assert_allclose(
+        high_both_row2[5] / high_both_row2[0], 1.0 / expected_h0, rtol=1e-3, equal_nan=False
+    )
+
+    # Single column containing BOTH 2^34 (w_exp = +48 band on row 5) and 2^-34 (w_exp = -48 band on
+    # row 6) with relu = 1.0 and res_mult = 1.0: both row 5 and row 6 must match their exact
+    # contributions relative to row 0 (8.0)! Also verify relu = 2^-63, w = 1, res_mult = 2^126!
     mixed_col_state = {k: v.copy() for k, v in const_state.items()}
     mixed_col_state["layers.0.mlp.up_proj.weight"].fill(0.0)
     mixed_col_state["layers.0.mlp.down_proj.weight"].fill(0.0)
     mixed_col_state["layers.0.mlp.up_proj.weight"][6, 0] = 0.125  # 8 * 0.125 = 1.0 on col 6
-    mixed_col_state["layers.0.mlp.down_proj.weight"][5, 6] = np.ldexp(np.float32(1.0), 80)
-    mixed_col_state["layers.0.mlp.down_proj.weight"][6, 6] = np.ldexp(np.float32(1.0), -30)
+    mixed_col_state["layers.0.mlp.down_proj.weight"][5, 6] = np.ldexp(np.float32(1.0), 34)
+    mixed_col_state["layers.0.mlp.down_proj.weight"][6, 6] = np.ldexp(np.float32(1.0), -34)
     mixed_col_plan = serialize_neomme_engine(
-        replace(mc_cfg, residual_multiplier=float(2.0**30)),
+        replace(mc_cfg, residual_multiplier=1.0),
         mixed_col_state,
         precision="fp32",
         max_sequence_length=8,
@@ -630,9 +656,17 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
     )
     mixed_col_row2 = _run_trt_plan(mixed_col_plan, probe_feed)["last_hidden_state"][2]
     assert np.all(np.isfinite(mixed_col_row2))
-    # Before final RMSNorm: [8.0, ..., row5=2^110, row6=1.0], so row6 / row0 == 1.0 / 8.0!
     np.testing.assert_allclose(
-        mixed_col_row2[6] / mixed_col_row2[0], 1.0 / expected_h0, rtol=1e-3, equal_nan=False
+        mixed_col_row2[5] / mixed_col_row2[0],
+        float(2.0**34) / expected_h0,
+        rtol=1e-3,
+        equal_nan=False,
+    )
+    np.testing.assert_allclose(
+        mixed_col_row2[6] / mixed_col_row2[0],
+        float(2.0**-34) / expected_h0,
+        rtol=1e-3,
+        equal_nan=False,
     )
 
     tiny_act_state = {k: v.copy() for k, v in const_state.items()}

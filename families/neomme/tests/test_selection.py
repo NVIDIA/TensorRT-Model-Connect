@@ -42,35 +42,55 @@ def test_disjoint_family_and_case_emits_unmatched_sentinel() -> None:
 
 
 def test_sibling_selection_detected_without_failing_neomme() -> None:
-    sibling_item = SimpleNamespace(
-        originalname="test_other_e2e",
-        name="test_other_e2e",
-        nodeid="families/other_family/tests/test_e2e.py::test_other_e2e",
+    sibling_runnable = SimpleNamespace(
+        originalname="test_e2e",
+        name="test_e2e[multilingual-e5-small-sts]",
+        nodeid="families/bert/tests/test_e2e.py::test_e2e[multilingual-e5-small-sts]",
+        callspec=SimpleNamespace(params={"case_name": "multilingual-e5-small-sts"}),
         get_closest_marker=lambda m: True if m == "e2e" else None,
-        path="/repo/families/other_family/tests/test_e2e.py",
+        path="/repo/families/bert/tests/test_e2e.py",
     )
-    assert _has_other_runnable_e2e([sibling_item], {"other_family"}, set()) is True
-    assert _has_other_runnable_e2e([sibling_item], {"families"}, set()) is False
-    assert _has_other_runnable_e2e([sibling_item], {"tests"}, set()) is False
-    assert _has_other_runnable_e2e([sibling_item], {"other_fam"}, set()) is False
-    assert _has_other_runnable_e2e([sibling_item], set(), {"other_fam"}) is False
-    assert _has_other_runnable_e2e([sibling_item], {"other_family"}, {"unmatched_case"}) is False
-    assert _has_other_runnable_e2e([sibling_item], {"neomme"}, set()) is False
-    assert _has_other_runnable_e2e([sibling_item], {"bogus_model"}, set()) is False
+    sibling_skipped = SimpleNamespace(
+        originalname="test_e2e",
+        name="test_e2e[multilingual-e5-small-sts]",
+        nodeid="families/bert/tests/test_e2e.py::test_e2e[multilingual-e5-small-sts]",
+        callspec=SimpleNamespace(params={"case_name": "multilingual-e5-small-sts"}),
+        get_closest_marker=lambda m: True if m in ("e2e", "skip") else None,
+        path="/repo/families/bert/tests/test_e2e.py",
+    )
+    sibling_unmatched = SimpleNamespace(
+        originalname="test_e2e",
+        name="test_e2e[unmatched-selector]",
+        nodeid="families/bert/tests/test_e2e.py::test_e2e[unmatched-selector]",
+        get_closest_marker=lambda m: True if m == "e2e" else None,
+        path="/repo/families/bert/tests/test_e2e.py",
+    )
+    assert _has_other_runnable_e2e([sibling_runnable]) is True
+    assert _has_other_runnable_e2e([sibling_runnable], {"multilingual-e5-small-sts"}) is True
+    assert _has_other_runnable_e2e([sibling_runnable], {"typo-case-name"}) is False
+    assert _has_other_runnable_e2e([sibling_skipped, sibling_unmatched]) is False
     assert len(CASES) == 5
+
+    # Sibling manifest-name selector (--e2e-model multilingual-e5-small) skips cleanly when Bert has a runnable item.
+    bert_req = SimpleNamespace(
+        config=_fake_config(models=["multilingual-e5-small"], cases=[]),
+        session=SimpleNamespace(items=[sibling_runnable]),
+    )
+    with pytest.raises(pytest.skip.Exception):
+        e2e_mod.test_e2e(_UNMATCHED, bert_req, None, SimpleNamespace())
 
     # Explicit --e2e-model neomme with a sibling --e2e-testcase must fail closed rather than skip.
     req = SimpleNamespace(
         config=_fake_config(models=["neomme"], cases=["other-family-case"]),
-        session=SimpleNamespace(items=[sibling_item]),
+        session=SimpleNamespace(items=[sibling_runnable]),
     )
     with pytest.raises(pytest.UsageError):
         e2e_mod.test_e2e(_UNMATCHED, req, None, SimpleNamespace())
 
-    # Unmatched --e2e-model bogus_model must also fail even when another module defines pytest_generate_tests.
+    # Unmatched --e2e-model bogus_model (no runnable sibling item) must fail closed.
     bogus_req = SimpleNamespace(
         config=_fake_config(models=["bogus_model"], cases=[]),
-        session=SimpleNamespace(items=[sibling_item]),
+        session=SimpleNamespace(items=[sibling_skipped, sibling_unmatched]),
     )
     with pytest.raises(pytest.UsageError):
         e2e_mod.test_e2e(_UNMATCHED, bogus_req, None, SimpleNamespace())

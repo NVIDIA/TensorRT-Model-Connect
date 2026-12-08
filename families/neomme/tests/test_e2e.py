@@ -73,8 +73,9 @@ def _select_case_names(config, env: dict[str, str] | None = None) -> tuple[bool,
     return enabled, names
 
 
-def _has_other_runnable_e2e(items, models: set[str], cases: set[str]) -> bool:
+def _has_other_runnable_e2e(items, cases: set[str] | None = None) -> bool:
     this_file = Path(__file__).resolve()
+    req_cases = cases or set()
     for item in items:
         item_path = getattr(item, "path", None)
         if item_path is not None and Path(str(item_path)).resolve() == this_file:
@@ -88,23 +89,13 @@ def _has_other_runnable_e2e(items, models: set[str], cases: set[str]) -> bool:
         nodeid = str(getattr(item, "nodeid", "") or getattr(item, "name", ""))
         if _UNMATCHED in nodeid or "unmatched" in nodeid:
             continue
-        path_part, _, _ = nodeid.partition("::")
-        parts = Path(path_part).parts
-        family_tokens: set[str] = set()
-        if "families" in parts:
-            f_idx = parts.index("families")
-            if f_idx + 1 < len(parts) and parts[f_idx + 1] != FAMILY:
-                family_tokens.add(parts[f_idx + 1])
-        case_tokens: set[str] = set()
-        callspec = getattr(item, "callspec", None)
-        if callspec is not None and isinstance(getattr(callspec, "params", None), dict):
-            cname = callspec.params.get("case_name")
-            if isinstance(cname, str) and cname:
-                case_tokens.add(cname)
-        model_ok = not models or bool(models & (family_tokens | case_tokens))
-        case_ok = not cases or bool(cases & case_tokens)
-        if model_ok and case_ok:
-            return True
+        if req_cases:
+            callspec = getattr(item, "callspec", None)
+            params = getattr(callspec, "params", None) if callspec is not None else None
+            cname = params.get("case_name") if isinstance(params, dict) else None
+            if not isinstance(cname, str) or cname not in req_cases:
+                continue
+        return True
     return False
 
 
@@ -236,20 +227,26 @@ def _fp32_reference_math():
 
 @pytest.fixture(scope="session")
 def bundle_cache(tmp_path_factory):
-    cache: dict[str, tuple[Path, Path]] = {}
+    cache: dict[tuple[str, str], tuple[Path, Path]] = {}
 
-    def get_or_build(manifest: dict) -> tuple[Path, Path]:
-        key = manifest["name"]
+    def get_or_build(manifest: dict, task_override: str | None = None) -> tuple[Path, Path]:
+        effective_task = task_override or manifest["task"]
+        key = (manifest["name"], effective_task)
         if key not in cache:
             model_dir = _resolve_checkpoint(manifest["hf_id"], manifest["hf_revision"])
-            out = tmp_path_factory.mktemp(f"{FAMILY}_{key}") / manifest["bundle"]
+            bundle_name = (
+                manifest["bundle"]
+                if task_override is None
+                else f"{manifest['name']}-{effective_task}.bundle"
+            )
+            out = tmp_path_factory.mktemp(f"{FAMILY}_{manifest['name']}_{effective_task}") / bundle_name
             with evidence_stage("build"):
                 build(
                     BuildRequest(
                         model_dir=model_dir,
                         output_path=out,
                         family=FAMILY,
-                        task=manifest["task"],
+                        task=effective_task,
                         precision=manifest["precision"],
                         max_sequence_length=manifest["max_sequence_length"],
                         tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -482,7 +479,7 @@ def test_e2e(
             name.startswith("neomme-") for name in (models | cases)
         )
         if not explicitly_names_neomme and _has_other_runnable_e2e(
-            request.session.items, models, cases
+            request.session.items, cases
         ):
             pytest.skip("Explicit E2E selector targets another collected family")
         raise pytest.UsageError(
@@ -505,7 +502,10 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
     sdk_c = _required_path(str(build_root / "test_neomme_sdk_c"), "test_neomme_sdk_c")
     sdk_cpp = _required_path(str(build_root / "test_neomme_sdk_cpp"), "test_neomme_sdk_cpp")
 
-    model_dir, bundle = bundle_cache(manifest)
+    mode = case["mode"]
+    task_override = "text_to_token_features" if mode == "text" else None
+    effective_task = task_override or manifest["task"]
+    model_dir, bundle = bundle_cache(manifest, task_override=task_override)
     proc = _reference_processor(model_dir)
     ref_mlm = _reference_mlm_model(model_dir)
 
@@ -515,11 +515,10 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
             "hf_id": manifest["hf_id"],
             "hf_revision": manifest["hf_revision"],
             "precision": manifest["precision"],
-            "task": manifest["task"],
+            "task": effective_task,
         },
     )
 
-    mode = case["mode"]
     cos_min = float(case["cosine_min"])
     max_rel_l2 = float(case["max_relative_l2"])
 
@@ -848,16 +847,25 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
 
     if mode == "text":
         prompt = case["prompt"]
-        record_evidence("inputs", {"prompt": prompt})
+        record_evidence(
+            "inputs",
+            {
+                "prompt": prompt,
+                "manifest": {
+                    "name": manifest["name"],
+                    "task": effective_task,
+                    "precision": manifest["precision"],
+                    "bundle": bundle.name,
+                },
+            },
+        )
         record_evidence(
             "reproduction",
             {
                 "command": [
                     "trtmc",
                     "encode",
-                    manifest["bundle"],
-                    "--task",
-                    "text_to_token_features",
+                    bundle.name,
                     "--text",
                     prompt,
                 ]
@@ -865,6 +873,8 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
         )
 
         with evidence_stage("native"):
+            # Omit --task on the primary text invocation so the bundle header's default task
+            # (text_to_token_features) is exercised directly.
             native_json = _run_json(
                 [
                     str(binary),
@@ -872,8 +882,6 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                     str(bundle),
                     "--runtime-root",
                     str(runtime_root),
-                    "--task",
-                    "text_to_token_features",
                     "--text",
                     prompt,
                 ]
