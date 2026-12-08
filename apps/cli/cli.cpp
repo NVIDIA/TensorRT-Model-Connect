@@ -381,15 +381,18 @@ std::vector<std::uint32_t> parse_seeds(const std::string& text) {
     return seeds;
 }
 
-io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
-    io::LoadedImage image = io::read_image(path, expected_height, expected_width);
+io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width,
+                           std::size_t max_pixels = 0, std::size_t max_decode_bytes = 0) {
+    io::LoadedImage image =
+        io::read_image(path, expected_height, expected_width, max_pixels, max_decode_bytes);
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
 }
 
-io::LoadedImage read_image(const std::string& path) {
-    return read_image(path, 0, 0);
+io::LoadedImage read_image(const std::string& path, std::size_t max_pixels,
+                           std::size_t max_decode_bytes) {
+    return read_image(path, 0, 0, max_pixels, max_decode_bytes);
 }
 
 constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
