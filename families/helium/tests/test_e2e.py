@@ -43,23 +43,20 @@ def _require_selected(case_name, request):
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Helium E2E has no explicit selection")
     current_models = {MANIFEST["family"], MANIFEST["name"], case_name}
-    if (not model_filters or model_filters & current_models) and (
-        not testcase_filters or case_name in testcase_filters
-    ):
+    if model_filters and not model_filters & current_models:
+        pytest.skip(f"{case_name} was not selected")
+    if not testcase_filters or case_name in testcase_filters:
         return
-    for item in request.session.items:
-        if not (getattr(item, "originalname", "") or "").endswith("e2e"):
-            continue
-        params = getattr(getattr(item, "callspec", None), "params", {})
-        models = {item.path.parent.parent.name}
-        manifest = getattr(getattr(item, "module", None), "MANIFEST", None)
-        if isinstance(manifest, dict) and isinstance(name := manifest.get("name"), str):
-            models.add(name)
-        models.update(value for value in params.values() if isinstance(value, str))
-        if (not model_filters or model_filters & models) and (
-            not testcase_filters or params.get("case_name") in testcase_filters
-        ):
-            pytest.skip(f"{case_name} was not selected")
+
+    # Other families own their model aliases. For a joint or testcase-only
+    # selection, the collected testcase parameters identify an alternative.
+    if not model_filters or model_filters - current_models:
+        for item in request.session.items:
+            if not (getattr(item, "originalname", "") or "").endswith("e2e"):
+                continue
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            if params.get("case_name") in testcase_filters:
+                pytest.skip(f"{case_name} was not selected")
     pytest.fail(
         f"Requested model/testcase filters do not match any collected E2E case: "
         f"{model_filters}, {testcase_filters}"
