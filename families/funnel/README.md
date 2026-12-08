@@ -1,5 +1,8 @@
 # Funnel
 
+Install this family's build dependencies with
+`python -m pip install -r families/funnel/requirements.txt`.
+
 Native FP32 token features for `funnel-transformer/small` at revision
 `81e9124473a26bd4ff7244e1c1c544ef8e22ed08`.
 
