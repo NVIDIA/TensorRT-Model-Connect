@@ -73,8 +73,11 @@ def _select_case_names(config, env: dict[str, str] | None = None) -> tuple[bool,
     return enabled, names
 
 
-def _has_other_runnable_e2e(items, cases: set[str] | None = None) -> bool:
+def _has_other_runnable_e2e(
+    items, models: set[str] | None = None, cases: set[str] | None = None
+) -> bool:
     this_file = Path(__file__).resolve()
+    req_models = models or set()
     req_cases = cases or set()
     for item in items:
         item_path = getattr(item, "path", None)
@@ -89,13 +92,37 @@ def _has_other_runnable_e2e(items, cases: set[str] | None = None) -> bool:
         nodeid = str(getattr(item, "nodeid", "") or getattr(item, "name", ""))
         if _UNMATCHED in nodeid or "unmatched" in nodeid:
             continue
-        if req_cases:
-            callspec = getattr(item, "callspec", None)
-            params = getattr(callspec, "params", None) if callspec is not None else None
-            cname = params.get("case_name") if isinstance(params, dict) else None
-            if not isinstance(cname, str) or cname not in req_cases:
-                continue
-        return True
+        path_part, _, rest = nodeid.partition("::")
+        parts = Path(path_part).parts
+        family_tokens: set[str] = set()
+        if "families" in parts:
+            f_idx = parts.index("families")
+            if f_idx + 1 < len(parts) and parts[f_idx + 1] != FAMILY:
+                family_tokens.add(parts[f_idx + 1])
+        case_tokens: set[str] = set()
+        callspec = getattr(item, "callspec", None)
+        params = getattr(callspec, "params", None) if callspec is not None else None
+        cname = params.get("case_name") if isinstance(params, dict) else None
+        if isinstance(cname, str) and cname:
+            case_tokens.add(cname)
+        elif "[" in rest and rest.endswith("]"):
+            case_tokens.add(rest[rest.index("[") + 1 : -1])
+        # Dynamic pytest_generate_tests siblings that parametrize `case_name` (and carry no static
+        # @pytest.mark.parametrize marker) already filtered models at collection time; static
+        # @pytest.mark.parametrize siblings (e.g. BEVFusion) or non-case_name items must match
+        # exact family or case_name tokens.
+        is_static_parametrized = item.get_closest_marker("parametrize") is not None
+        if not is_static_parametrized and isinstance(cname, str) and cname:
+            model_ok = (
+                not req_models
+                or bool(req_models & (family_tokens | case_tokens))
+                or any(cname.startswith(f"{m}-") for m in req_models)
+            )
+        else:
+            model_ok = not req_models or bool(req_models & (family_tokens | case_tokens))
+        case_ok = not req_cases or bool(req_cases & case_tokens)
+        if model_ok and case_ok:
+            return True
     return False
 
 
@@ -479,7 +506,7 @@ def test_e2e(
             name.startswith("neomme-") for name in (models | cases)
         )
         if not explicitly_names_neomme and _has_other_runnable_e2e(
-            request.session.items, cases
+            request.session.items, models, cases
         ):
             pytest.skip("Explicit E2E selector targets another collected family")
         raise pytest.UsageError(

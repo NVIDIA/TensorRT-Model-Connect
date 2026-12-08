@@ -462,10 +462,43 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
             "selected_positions": np.array([2], dtype=np.int32),
         },
     )
+    out_neg_unit = _run_trt_plan(
+        plan_ln,
+        {
+            "input_ids": np.array([5, 6, 6], dtype=np.int32),
+            "attention_mask": np.ones((3,), dtype=np.int32),
+            "position_ids": np.array([[0, 1, 2], [0, 1, 2]], dtype=np.int32),
+            "is_patch": np.array([0, 0, 1], dtype=np.int32),
+            "patch_index": np.array([0, 0, 0], dtype=np.int32),
+            "pixel_values": -unit_sign_patch,
+            "selected_positions": np.array([2], dtype=np.int32),
+        },
+    )
+    import copy
+
+    ref_ln = copy.deepcopy(ref)
+    ref_ln.load_state_dict(
+        {
+            f"model.{k}" if not k.startswith(("unembedding_projection.", "lm_head.")) else k: torch.from_numpy(v)
+            for k, v in state_ln.items()
+        },
+        strict=False,
+    )
+    with torch.no_grad():
+        ref_unit = ref_ln(
+            input_ids=torch.tensor([[5, 6, 6]], dtype=torch.long),
+            attention_mask=torch.ones((1, 3), dtype=torch.long),
+            position_ids=torch.tensor([[[0, 1, 2]], [[0, 1, 2]]], dtype=torch.long),
+            pixel_values=torch.from_numpy(unit_sign_patch),
+            output_hidden_states=True,
+        ).hidden_states[-1][0].numpy()
     assert out_high["last_hidden_state"].shape == (3, 64)
     assert out_unit["last_hidden_state"].shape == (3, 64)
+    assert out_neg_unit["last_hidden_state"].shape == (3, 64)
     assert np.all(np.isfinite(out_high["last_hidden_state"]))
     assert np.all(np.isfinite(out_unit["last_hidden_state"]))
+    assert np.all(np.isfinite(out_neg_unit["last_hidden_state"]))
+    assert np.all(np.isfinite(ref_unit))
     np.testing.assert_allclose(
         out_high["last_hidden_state"][2],
         out_unit["last_hidden_state"][2],
@@ -473,6 +506,14 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
         rtol=1e-4,
         equal_nan=False,
     )
+    np.testing.assert_allclose(
+        out_high["last_hidden_state"][2],
+        ref_unit[2],
+        atol=1e-4,
+        rtol=1e-4,
+        equal_nan=False,
+    )
+    assert float(np.linalg.norm(out_high["last_hidden_state"][2] - out_neg_unit["last_hidden_state"][2])) > 0.1
 
     # BF16 FP32-accumulated down_proj directional test:
     # Channel 0 sums [8.0 + 127 * 2**-5 = 11.96875], while Channel 1 reads only [8.0].
@@ -604,8 +645,9 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
     # High-weight restoration ratio probe:
     # - Channel 4: up_proj[4, 0] = 2^20 -> relu_raw = 8 * 2^20 = 2^23 (s_exp = 32), down_proj[4, 4]
     #   = 2^100 (w_exp = 96), res_mult = 2^-146 -> (2^23)^2 * 2^100 * 2^-146 = 1.0!
-    # - Also verify high activation 2^80 (up_proj[5, 0] = 2^77, s_exp = 64) with down_proj[5, 5] =
-    #   2^86 (w_exp = 96) and res_mult = 2^-246 yields 2^160 * 2^86 * 2^-246 = 1.0!
+    # - Also verify high activation 2^50 (up_proj[5, 0] = 2^47, s_exp = 64 band: 2^48 < 2^50 <= 2^80)
+    #   with down_proj[5, 5] = 2^82 (w_exp = 96 band) and res_mult = 2^-146 yields
+    #   2^100 * 2^82 * 2^-146 = 2^36 (ratio 2^36 / 8 = 2^33 against channel 0)!
     large_w_state = {k: v.copy() for k, v in const_state.items()}
     large_w_state["layers.0.mlp.up_proj.weight"].fill(0.0)
     large_w_state["layers.0.mlp.down_proj.weight"].fill(0.0)
@@ -623,10 +665,10 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
     high_both_state = {k: v.copy() for k, v in const_state.items()}
     high_both_state["layers.0.mlp.up_proj.weight"].fill(0.0)
     high_both_state["layers.0.mlp.down_proj.weight"].fill(0.0)
-    high_both_state["layers.0.mlp.up_proj.weight"][5, 0] = np.ldexp(np.float32(1.0), 15)  # 8*2^15 = 2^18
-    high_both_state["layers.0.mlp.down_proj.weight"][5, 5] = np.ldexp(np.float32(1.0), 84)
+    high_both_state["layers.0.mlp.up_proj.weight"][5, 0] = np.ldexp(np.float32(1.0), 47)  # 8*2^47 = 2^50
+    high_both_state["layers.0.mlp.down_proj.weight"][5, 5] = np.ldexp(np.float32(1.0), 82)
     high_both_plan = serialize_neomme_engine(
-        replace(mc_cfg, residual_multiplier=float(2.0**-120)),
+        cfg_tiny_res,
         high_both_state,
         precision="fp32",
         max_sequence_length=8,
@@ -635,7 +677,10 @@ def test_fp16_relu2_and_zero_value_precision_guards() -> None:
     high_both_row2 = _run_trt_plan(high_both_plan, probe_feed)["last_hidden_state"][2]
     assert np.all(np.isfinite(high_both_row2))
     np.testing.assert_allclose(
-        high_both_row2[5] / high_both_row2[0], 1.0 / expected_h0, rtol=1e-3, equal_nan=False
+        high_both_row2[5] / high_both_row2[0],
+        float(2.0**36) / expected_h0,
+        rtol=1e-3,
+        equal_nan=False,
     )
 
     # Single column containing BOTH 2^34 (w_exp = +48 band on row 5) and 2^-34 (w_exp = -48 band on
