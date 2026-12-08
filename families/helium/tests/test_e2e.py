@@ -52,6 +52,9 @@ def _require_selected(case_name, request):
             continue
         params = getattr(getattr(item, "callspec", None), "params", {})
         models = {item.path.parent.parent.name}
+        manifest = getattr(getattr(item, "module", None), "MANIFEST", None)
+        if isinstance(manifest, dict) and isinstance(name := manifest.get("name"), str):
+            models.add(name)
         models.update(value for value in params.values() if isinstance(value, str))
         if (not model_filters or model_filters & models) and (
             not testcase_filters or params.get("case_name") in testcase_filters

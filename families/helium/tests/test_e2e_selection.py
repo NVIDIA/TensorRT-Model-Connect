@@ -16,6 +16,9 @@ def _request(models, testcase):
             originalname="test_official_checkpoint_e2e",
             path=Path("families") / family / "tests/test_e2e.py",
             callspec=SimpleNamespace(params={"case_name": name}),
+            module=SimpleNamespace(
+                MANIFEST={"name": "vivit-b-16x2" if family == "vivit" else name}
+            ),
         )
         for family, name in (("helium", CASE["name"]), ("vivit", "vivit-b-16x2-fp32"))
     ]
@@ -32,3 +35,18 @@ def test_skip_when_another_selected_family_matches():
 def test_fail_when_the_matching_case_is_excluded_by_model_filter():
     with pytest.raises(pytest.fail.Exception, match="not match"):
         _require_selected(CASE["name"], _request("helium", "vivit-b-16x2-fp32"))
+
+
+def test_skip_when_another_family_is_selected_by_manifest_name():
+    with pytest.raises(pytest.skip.Exception, match="was not selected"):
+        _require_selected(CASE["name"], _request("vivit-b-16x2", ""))
+
+
+def test_skip_when_another_family_matches_testcase_only_filter():
+    with pytest.raises(pytest.skip.Exception, match="was not selected"):
+        _require_selected(CASE["name"], _request("", "vivit-b-16x2-fp32"))
+
+
+def test_fail_when_testcase_only_filter_matches_nothing():
+    with pytest.raises(pytest.fail.Exception, match="not match"):
+        _require_selected(CASE["name"], _request("", "missing-case"))
