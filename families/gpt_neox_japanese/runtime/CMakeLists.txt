@@ -30,3 +30,7 @@ set_target_properties(trtmc_model_gpt_neox_japanese PROPERTIES
 install(TARGETS trtmc_model_gpt_neox_japanese
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+
+if(TRTMC_BUILD_TESTS)
+  add_subdirectory(../tests/cpp "${CMAKE_CURRENT_BINARY_DIR}/tests")
+endif()

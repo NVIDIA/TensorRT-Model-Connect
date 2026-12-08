@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "gpt_neox_japanese"
 TASKS = frozenset({"text_to_token_features"})
@@ -88,20 +89,39 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
+    requests = []
     for length in (1, 5, 13, 32, 64, 5):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
+        requests.append(ids)
+
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    runner = native_build / "test_gpt_neox_japanese_runtime"
+    if not runner.is_file():
+        subprocess.run(
+            ["cmake", "--build", str(native_build), "--target", runner.name, "--parallel", "2"],
             check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
+            timeout=600,
         )
-        actual = json.loads(completed.stdout)
+    requests_path = tmp_path / "requests.json"
+    requests_path.write_text(json.dumps(requests), encoding="utf-8")
+    completed = subprocess.run(
+        [str(runner), str(bundle), str(runtime), str(requests_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    record_evidence("inputs", requests)
+    tolerances = {"atol": 0.001, "rtol": 0.0001}
+    record_evidence("thresholds", tolerances)
+    responses = json.loads(completed.stdout)
+    assert len(responses) == len(requests)
+    for index, (ids, actual) in enumerate(zip(requests, responses, strict=True)):
+        length = len(ids)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
@@ -109,12 +129,14 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ).last_hidden_state.numpy()[0]
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        record_evidence(f"native_{index}", native)
+        record_evidence(f"reference_{index}", expected)
+        assert np.isfinite(native).all() and np.isfinite(expected).all()
+        np.testing.assert_allclose(native, expected, **tolerances)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
-            token["input_index"] == 0 and token["byte_offsets"] is None
+            token["input_index"] == 0 and not token["has_byte_offsets"]
             for token in actual["tokens"]
         )
     for arguments in (
