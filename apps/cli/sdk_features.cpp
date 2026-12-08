@@ -433,8 +433,8 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
                                                    : CommandKind::kExtractFeatures;
         command_kind(command, expected, task_id);
         const auto limits = image_input_limits(command.bundle);
-        const auto image = detail::read_image(require_option(command, "--image"),
-                                              limits.max_pixels, limits.max_decode_bytes);
+        const auto image = detail::read_image(require_option(command, "--image"), limits.max_pixels,
+                                              limits.max_decode_bytes);
         const auto view = image_view(image);
         if (task_id == ImageToTokenFeatures::kTask)
             return emit(invoke<ImageToTokenFeatures>(command, model, {view}, {"--image"}));

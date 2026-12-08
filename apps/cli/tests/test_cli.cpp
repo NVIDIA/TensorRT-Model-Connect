@@ -1168,8 +1168,8 @@ int main() {
     try {
         (void)trtmc::cli::io::read_image(png_path.string(), 0, 0, 1);
     } catch (const std::invalid_argument& error) {
-        oversized_rejected = std::string_view(error.what()).find("decoded pixel limit") !=
-                             std::string_view::npos;
+        oversized_rejected =
+            std::string_view(error.what()).find("decoded pixel limit") != std::string_view::npos;
     }
     check(oversized_rejected, "image dimensions above the decoded pixel limit are rejected");
     std::filesystem::remove(png_path);

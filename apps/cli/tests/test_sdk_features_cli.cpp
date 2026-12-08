@@ -157,9 +157,9 @@ void image_pixel_limits(const Fixture& fixture) {
     const auto oversize = fixture.root / "features-large.ppm";
     // 1×1 RGB BMP with a signed height of -1 and a padded red pixel.
     const unsigned char top_down[] = {
-        'B', 'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0,
-        1, 0, 0, 0, 255, 255, 255, 255, 1, 0, 24, 0, 0, 0, 0, 0,
-        4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0,
+        'B', 'M', 58,  0,   0,   0,   0, 0, 0,  0, 54, 0, 0, 0, 40, 0, 0,   0, 1, 0,
+        0,   0,   255, 255, 255, 255, 1, 0, 24, 0, 0,  0, 0, 0, 4,  0, 0,   0, 0, 0,
+        0,   0,   0,   0,   0,   0,   0, 0, 0,  0, 0,  0, 0, 0, 0,  0, 255, 0,
     };
     std::ofstream(bmp, std::ios::binary)
         .write(reinterpret_cast<const char*>(top_down), sizeof(top_down));
@@ -174,7 +174,8 @@ void image_pixel_limits(const Fixture& fixture) {
                         "--image", image.string()});
         };
         bundle(path, std::string(task));
-        check(invoke_image(oversize).status == 0, "legacy feature bundles keep the decoder default");
+        check(invoke_image(oversize).status == 0,
+              "legacy feature bundles keep the decoder default");
         bundle(path, std::string(task), R"({"max_decoded_pixels":1})");
         const auto top_down_result = invoke_image(bmp);
         check(top_down_result.status == 0, "bounded image input accepts top-down BMP");
