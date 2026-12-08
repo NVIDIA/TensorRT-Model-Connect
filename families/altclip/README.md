@@ -28,4 +28,4 @@ branch for a nonsquare image and its mirror, and checks unit vector length.
 Preprocessing accepts up to 16 million pixels in the source image, resized
 image, and intermediate horizontal resize buffer.
 
-New bundles declare their 16,000,000-pixel input budget in the optional `image_input_limits.json` section. The native CLI checks image headers before decoding when that section is present. Use a seekable image file for this check. Rebuild an existing bundle to enable the CLI check.
+New bundles declare their 16,000,000-pixel input budget in the optional `image_input_limits.json` section. The native CLI checks image headers before decoding when that section is present. It caps cumulative decoder allocations at 512 MiB. Use a seekable image file for this check. Rebuild an existing bundle to enable the CLI check.
