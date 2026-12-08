@@ -65,12 +65,21 @@ def _reference(model_dir, prompts, max_new_tokens):
     results = []
     for prompt in prompts:
         inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+        prompt_length = inputs.input_ids.shape[1]
         with torch.inference_mode():
-            output = model.generate(**inputs, do_sample=False, num_beams=1, temperature=1.0, top_p=1.0, top_k=1,
+            # Native prefill uses the same one-token decoder as generation.
+            # Bulk prefill changes FP32 reductions before BitNet's activation rounding.
+            cache = None
+            for position in range(prompt_length - 1):
+                cache = model(input_ids=inputs.input_ids[:, position:position + 1],
+                              attention_mask=inputs.attention_mask[:, :position + 1],
+                              past_key_values=cache, use_cache=True, logits_to_keep=1).past_key_values
+            output = model.generate(**inputs, past_key_values=cache,
+                                    do_sample=False, num_beams=1, temperature=1.0, top_p=1.0, top_k=1,
                                     max_new_tokens=max_new_tokens,
                                     eos_token_id=model.generation_config.eos_token_id,
                                     pad_token_id=model.config.pad_token_id or model.config.eos_token_id)
-        ids = output[0, inputs.input_ids.shape[1]:].tolist()
+        ids = output[0, prompt_length:].tolist()
         results.append({"source_ids": inputs.input_ids[0].tolist(), "token_ids": ids,
                         "text": tokenizer.decode(ids, skip_special_tokens=True,
                                                  clean_up_tokenization_spaces=False)})
