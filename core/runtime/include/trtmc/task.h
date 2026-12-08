@@ -722,6 +722,14 @@ class IVisionLanguageGeneration : public virtual ITask {
     }
 };
 
+class IVideoLanguageGeneration : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "video_language_generation";
+    const char* task() const noexcept override { return kTask; }
+    virtual TextResult generate_video(const std::string& prompt, Span<const VideoFrameView> frames,
+                                      const TextGenerationConfig& config = {}) = 0;
+};
+
 class IImageGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "image_generation";

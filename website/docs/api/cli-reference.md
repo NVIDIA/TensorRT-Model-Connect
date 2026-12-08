@@ -222,3 +222,10 @@ optional JSON array of `[left, top, width, height]` regions in source-image pixe
 The output contains ordered `instances`, each with its `box` in corner form and
 `keypoints` carrying `x`, `y`, `score`, and `label`. Coordinates refer to the source
 image. The family defines default regions, supported geometry and point labels.
+
+### Video-language generation
+
+`trtmc describe-video BUNDLE --frame FIRST --frame NEXT --prompt TEXT`
+passes frames in command-line order and returns generated text and token IDs.
+Use `--max-new-tokens` to bound generation. The command accepts the common
+sampling and chat options. Each family declares its supported options and frame profile.

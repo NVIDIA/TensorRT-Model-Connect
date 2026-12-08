@@ -90,7 +90,7 @@ def build(request, writer, native) -> None:
             package = edge_llm.installed_package(target)
             # Only the legacy offload was qualified on the x86 SM120 stack.
             # For 0.12 the matched SDK declares its native GPU architectures.
-            eligible = package["version"] == "0.12.0" or (
+            eligible = package["version"] in edge_llm.RELEASE_REVISIONS or (
                 getattr(request, "execution_variant", "autoregressive") != "dflash_tree"
                 and request.task == "text_generation" and weight_format == "nvfp4" and (target["arch"], target["sm"]) == ("x86_64", 120)
             )
@@ -113,6 +113,16 @@ def build(request, writer, native) -> None:
         else:
             if eligible:
                 edge_llm.publish(request, writer, files, marker)
+                if (
+                    package["version"] == "0.12.1"
+                    and weight_format == "nvfp4"
+                    and marker.get("execution_variant") == "dflash_tree"
+                ):
+                    _LOG.warning(
+                        "This Muse-Glimmer NVFP4 DDTree bundle is runnable. On x86 SM120, "
+                        "thinking-enabled greedy decoding differed from the same target with "
+                        "speculation disabled on Edge 0.12.1."
+                    )
                 log_path.unlink()
                 return
             log_path.unlink()

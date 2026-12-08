@@ -1,0 +1,25 @@
+{
+  "name": "cogview4-6b",
+  "hf_id": "zai-org/CogView4-6B",
+  "hf_revision": "63a52b7f6dace7033380cd6da14d0915eab3e6b5",
+  "bundle": "cogview4-6b.bundle",
+  "family": "cogview4",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "image_height": 512,
+  "image_width": 512,
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "cogview4-6b-512",
+      "premerge": true,
+      "prompt": "A wooden sign reading 'OPEN' beside a cherry red sports car on a sunny coastal road, photorealistic",
+      "negative_prompt": "",
+      "num_inference_steps": 25,
+      "cfg_scale": 3.5,
+      "seed": 42,
+      "reference_precision": "bf16"
+    }
+  ]
+}

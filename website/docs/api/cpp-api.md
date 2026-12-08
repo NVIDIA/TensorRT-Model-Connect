@@ -320,3 +320,11 @@ regions. The caller retains image storage throughout `detect_keypoints()`.
 `KeypointDetectionResult` contains instances with source-space coordinates,
 scores, labels and corner-form regions. The family owns region defaults,
 preprocessing, point semantics and confidence calibration.
+
+### Video-language generation Task
+
+`IVideoLanguageGeneration::generate_video(prompt, frames, config)` takes an
+ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
+`TextResult`. Each frame carries RGB byte or float storage, an element count,
+height, width, and format. Frame limits, preprocessing, prompting, and model
+execution belong to the family.

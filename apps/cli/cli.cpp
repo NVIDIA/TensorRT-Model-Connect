@@ -118,6 +118,11 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
         {"segment-prompted",
          {CommandKind::kSegmentPrompted,
           {"--image", "--prompt", "--point-x", "--point-y", "--foreground"}}},
+        {"describe-video",
+         {CommandKind::kDescribeVideo,
+          {"--frame", "--prompt", "--max-new-tokens", "--temperature", "--top-k", "--top-p",
+           "--min-p", "--seed", "--repetition-penalty", "--use-chat-template", "--generation-mode",
+           "--system-prompt"}}},
         {"video-segment", {CommandKind::kVideoSegment, {"--frame", "--prompt"}}},
         {"encode-audio", {CommandKind::kEncodeAudio, {"--input", "--output", "--num-codebooks"}}},
         {"decode-audio", {CommandKind::kDecodeAudio, {"--input", "--output"}}},
@@ -376,15 +381,18 @@ std::vector<std::uint32_t> parse_seeds(const std::string& text) {
     return seeds;
 }
 
-io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
-    io::LoadedImage image = io::read_image(path, expected_height, expected_width);
+io::LoadedImage read_image(const std::string& path, int expected_height, int expected_width,
+                           std::size_t max_pixels = 0, std::size_t max_decode_bytes = 0) {
+    io::LoadedImage image =
+        io::read_image(path, expected_height, expected_width, max_pixels, max_decode_bytes);
     if (image.empty())
         throw std::runtime_error("unable to decode image: " + path);
     return image;
 }
 
-io::LoadedImage read_image(const std::string& path) {
-    return read_image(path, 0, 0);
+io::LoadedImage read_image(const std::string& path, std::size_t max_pixels,
+                           std::size_t max_decode_bytes) {
+    return read_image(path, 0, 0, max_pixels, max_decode_bytes);
 }
 
 constexpr std::streamoff kMaxCodecInputBytes = 8 * 1024 * 1024;
@@ -1304,6 +1312,42 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"width", result.width}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kDescribeVideo: {
+        if (command.frames.empty())
+            throw std::invalid_argument("describe-video requires at least one --frame");
+        const auto prompt = require_option(command, "--prompt");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        std::vector<VideoFrameView> frames;
+        frames.reserve(images.size());
+        for (const auto& image : images)
+            frames.push_back({image.pixels.data(), image.pixels.size(), image.height, image.width,
+                              VideoFrameFormat::kRgbFloat32});
+        TextGenerationConfig config;
+        config.max_new_tokens = int_option(command, "--max-new-tokens", 128, 1);
+        config.temperature = float_option(command, "--temperature", 1);
+        config.top_k = int_option(command, "--top-k", 1, 0);
+        config.top_p = float_option(command, "--top-p", 1);
+        config.min_p = float_option(command, "--min-p", 0);
+        config.seed = int_option(command, "--seed", -1);
+        config.repetition_penalty = float_option(command, "--repetition-penalty", 1);
+        if (config.temperature < 0 || config.top_p < 0 || config.top_p > 1 || config.min_p < 0 ||
+            config.min_p > 1 || config.repetition_penalty <= 0)
+            throw std::invalid_argument("describe-video invalid sampling configuration");
+        if (has_option(command, "--use-chat-template"))
+            config.use_chat_template =
+                parse_bool(command.options.at("--use-chat-template"), "--use-chat-template");
+        if (has_option(command, "--generation-mode"))
+            config.text_generation_mode = command.options.at("--generation-mode");
+        if (has_option(command, "--system-prompt"))
+            config.system_prompt = command.options.at("--system-prompt");
+        write_json(output,
+                   text_json(require_interface<IVideoLanguageGeneration>(task).generate_video(
+                       prompt, {frames.data(), frames.size()}, config)));
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kVideoSegment: {
         if (command.frames.empty())
             throw std::invalid_argument("video-segment requires at least one --frame");
@@ -1974,7 +2018,7 @@ void print_usage(std::ostream& output) {
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
-              "  segment-prompted, video-segment, generate-audio, transcribe,\n"
+              "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
               "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"
