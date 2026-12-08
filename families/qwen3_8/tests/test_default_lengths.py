@@ -52,3 +52,8 @@ def test_dynamic_prefill_chunk_above_the_context_is_an_error() -> None:
 def test_static_prefill_keeps_its_chunk_and_clamps_later() -> None:
     # The static engine's chunk is clamped to the cache in build(); this only passes it on.
     assert _resolve_lengths(CONTEXT, 64, None, False) == (64, 128)
+
+
+def test_a_checkpoint_without_context_capacity_is_an_error() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        _resolve_lengths(0, None, None, False)

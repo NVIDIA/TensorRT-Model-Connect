@@ -77,6 +77,8 @@ class TensorRTModelConnectConan(ConanFile):
     def generate(self) -> None:
         toolchain = CMakeToolchain(self)
         toolchain.cache_variables["TRTMC_BUILD_TESTS"] = False
+        # A wheel must not ship without the optional family plugin libraries that bundles need.
+        toolchain.cache_variables["TRTMC_REQUIRE_NATIVE_PLUGINS"] = True
         for name in (
             "TRT_ROOT",
             "CMAKE_CUDA_ARCHITECTURES",

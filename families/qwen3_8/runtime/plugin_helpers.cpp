@@ -48,16 +48,18 @@ std::string require_text_section(const BundleReader& bundle, std::string_view na
     return {data.begin(), data.end()};
 }
 
+std::string native_plugin_hint(bool library_loaded) {
+    return library_loaded ? ""
+                          : std::string(" (an engine built with the cuTile GDN plugins needs ") +
+                                kNativePluginLibrary + " next to the runtime library)";
+}
+
 std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<char>& plan,
                                         const char* label) {
     auto engine = backend.create_module(plan.data(), plan.size(), {});
     if (engine == nullptr || !engine->ok())
-        throw std::runtime_error(
-            std::string("qwen3_8 failed to load ") + label +
-            (load_native_plugin_library()
-                 ? ""
-                 : std::string(" (an engine built with the cuTile GDN plugins needs ") +
-                       kNativePluginLibrary + " next to the runtime library)"));
+        throw std::runtime_error(std::string("qwen3_8 failed to load ") + label +
+                                 native_plugin_hint(load_native_plugin_library()));
     engine->set_timing_label(label);
     return engine;
 }

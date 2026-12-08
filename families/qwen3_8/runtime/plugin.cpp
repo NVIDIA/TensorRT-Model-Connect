@@ -198,7 +198,7 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
                      const ModuleCreateOptions& options) {
     const bool parallel = config.tensor_parallel_size == 2;
     // Engines built with the cuTile GDN plugins refer to them by name; register them first.
-    load_native_plugin_library();
+    const bool plugin_loaded = load_native_plugin_library();
     const bool prefill_only = config.chunked || config.dual_profile;
     if (prefill_only && (context.reader.find_section("native_visual.json") ||
                          context.reader.find_section("native_dspark.json") ||
@@ -215,9 +215,17 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
     if (config.dual_profile) {
         // One read of the plan: a second copy next to it would double the host memory at load.
         const auto plan = require_section(context.reader, "prefill_engine.plan");
-        auto modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
+        // The engine always uses the GDN plugin, so a missing library is the likely cause.
+        const std::string load_error =
+            "qwen3_8 failed to load the two-profile engine" + native_plugin_hint(plugin_loaded);
+        BackendDualProfileModules modules;
+        try {
+            modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
+        } catch (const std::exception& error) {
+            throw std::runtime_error(load_error + ": " + error.what());
+        }
         if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
-            throw std::runtime_error("qwen3_8 failed to load the two-profile engine");
+            throw std::runtime_error(load_error);
         modules.prefill->set_timing_label("qwen3_8 prefill");
         modules.decode->set_timing_label("qwen3_8 decode profile");
         prefill_module = std::move(modules.prefill);

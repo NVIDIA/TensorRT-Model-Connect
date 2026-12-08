@@ -27,6 +27,8 @@ std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<cha
 // Returns false if it is not available; engines without the plugins do not need it.
 // Safe to call repeatedly; the library stays loaded for the life of the process.
 bool load_native_plugin_library();
+// Hint for an engine load error: names the plugin library when it could not be loaded.
+std::string native_plugin_hint(bool library_loaded);
 std::shared_ptr<ITokenizer> create_tokenizer(const BundleReader& bundle);
 
 } // namespace trtmc::qwen3_8

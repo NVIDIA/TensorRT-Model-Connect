@@ -14,9 +14,11 @@ validated (sm_120), else a cuTile kernel.
 from __future__ import annotations
 
 import ctypes
+import atexit
 import importlib.util
 import io
 import math
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -76,9 +78,17 @@ def prefill_plugin_unavailable_reason() -> str | None:
     try:
         ensure_plugin_loaded()
     except Exception as error:  # build tools, TensorRT or CUDA headers missing, ...
-        first = str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__
-        return f"the plugin library could not be built or loaded ({first})"
+        return f"the plugin library could not be built or loaded ({_error_summary(error)})"
     return None
+
+
+def _error_summary(error: Exception) -> str:
+    """First line of the message plus the first compiler error line, if there is one."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    if not lines:
+        return type(error).__name__
+    details = [line for line in lines[1:] if "error" in line.lower()]
+    return lines[0] + (f": {details[0]}" if details else "")
 
 
 def ensure_plugin_loaded(*, verbose: bool = False) -> Path:
@@ -87,25 +97,30 @@ def ensure_plugin_loaded(*, verbose: bool = False) -> Path:
     if _PLUGIN_PATH is not None:
         return _PLUGIN_PATH
     source_dir = Path(__file__).parent
-    build_dir = Path(tempfile.mkdtemp(prefix="qwen3-8-gdn-plugin-"))
-    configure = [
-        "cmake", "-S", str(source_dir), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
+    include_args = [
         f"-DQWEN3_8_TRT_INCLUDE_DIR={_tensorrt_include_dir()}",
         f"-DQWEN3_8_TRT_LIBRARY={_tensorrt_library()}",
         f"-DQWEN3_8_CUDA_INCLUDE_DIR={_cuda_include_dir()}",
     ]
+    build_dir = Path(tempfile.mkdtemp(prefix="qwen3-8-gdn-plugin-"))
+    configure = ["cmake", "-S", str(source_dir), "-B", str(build_dir),
+                 "-DCMAKE_BUILD_TYPE=Release", *include_args]
     build = ["cmake", "--build", str(build_dir), "-j4"]
     kwargs = {} if verbose else {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
                                  "text": True}
     try:
         subprocess.run(configure, check=True, **kwargs)
         subprocess.run(build, check=True, **kwargs)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"Qwen3.8 native plugin build failed\n{error.stdout or ''}") from error
-    path = (build_dir / "libtrtmc_qwen3_8_native_plugin.so").resolve()
-    if not path.is_file():
-        raise RuntimeError(f"Qwen3.8 native plugin build did not produce {path}")
-    _PLUGIN_HANDLE = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+        path = (build_dir / "libtrtmc_qwen3_8_native_plugin.so").resolve()
+        if not path.is_file():
+            raise RuntimeError(f"Qwen3.8 native plugin build did not produce {path}")
+        _PLUGIN_HANDLE = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+    except BaseException as error:
+        shutil.rmtree(build_dir, ignore_errors=True)
+        if isinstance(error, subprocess.CalledProcessError):
+            raise RuntimeError(f"Qwen3.8 native plugin build failed\n{error.stdout or ''}") from error
+        raise
+    atexit.register(shutil.rmtree, build_dir, True)  # the library stays loaded until exit
     _PLUGIN_PATH = path
     return path
 
@@ -329,8 +344,9 @@ def add_gdn_prefill_plugin(network, trt, *, inputs, num_heads: int, num_kv_heads
     inputs is a runtime extent, 1 <= T <= `seq_len` (the TensorRT optimization profile maximum).
 
     `inputs` must be the 12 tensors listed in gdn_prefill_plugin.cpp (the last one is the int32
-    `valid_len`, 1 <= valid_len <= seq_len). Returns the layer; outputs are
-    (gated out [seq_len, d_inner], present_conv, present_ssm). Rows of `out` at or after
+    `valid_len`, 1 <= valid_len <= T, where T is the row count of the inputs: `seq_len` for a static
+    plugin, the runtime row count for a dynamic one). Returns the layer; outputs are
+    (gated out [T, d_inner], present_conv, present_ssm). Rows of `out` at or after
     `valid_len` are zero.
     """
     ensure_plugin_loaded()

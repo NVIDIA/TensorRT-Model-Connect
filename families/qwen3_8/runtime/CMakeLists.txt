@@ -72,6 +72,11 @@ if(TRTMC_QWEN3_8_NATIVE_PLUGIN)
     add_dependencies(trtmc_model_qwen3_8 trtmc_qwen3_8_native_plugin)
     install(TARGETS trtmc_qwen3_8_native_plugin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
   else()
+    if(TRTMC_REQUIRE_NATIVE_PLUGINS)
+      message(FATAL_ERROR
+        "qwen3_8: the native GDN plugin library is required but cannot be built "
+        "(needs libcuda, TensorRT and CUDA headers)")
+    endif()
     message(STATUS "qwen3_8: native GDN plugin library not built (needs libcuda, TensorRT and CUDA headers)")
   endif()
 endif()

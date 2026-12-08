@@ -54,9 +54,10 @@ def _resolve_lengths(
     if max_sequence_length:
         cache_len = _positive_int(max_sequence_length, "max_sequence_length")
     else:
-        cache_len = min(
+        cache_len = _positive_int(min(
             max_position_embeddings,
-            max(default_cache_len, prefill_chunk_len if prefill_dynamic else 0))
+            max(default_cache_len, prefill_chunk_len if prefill_dynamic else 0)),
+            "max_sequence_length")
     if cache_len > max_position_embeddings:
         raise ValueError("qwen3_8 max_sequence_length exceeds checkpoint context capacity")
     if prefill_dynamic and prefill_chunk_len > cache_len:
@@ -487,6 +488,10 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     if prefill_chunk_len >= 2:
         prefill_opt_len = 0
         if prefill_dynamic:
+            if request.prefill_opt_len and int(request.prefill_opt_len) > prefill_chunk_len:
+                raise ValueError(
+                    f"--prefill-opt-len {request.prefill_opt_len} is above the prefill call size "
+                    f"{prefill_chunk_len}")
             prefill_opt_len = min(
                 int(request.prefill_opt_len or _DEFAULT_DYNAMIC_PREFILL_OPT_LEN), prefill_chunk_len)
         with writer.open_section("prefill_engine.plan") as section:

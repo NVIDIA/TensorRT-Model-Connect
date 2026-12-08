@@ -624,6 +624,34 @@ def test_a_dynamic_native_bundle_is_one_engine_with_two_profiles(monkeypatch, tm
     assert runtime["prefill_dynamic"] is True and runtime["kv_native"] is True
 
 
+def test_an_opt_len_above_the_prefill_call_size_is_rejected(monkeypatch, tmp_path) -> None:
+    import pytest
+    from families.qwen3_8 import model
+    from families.qwen3_8.build_request import BuildRequest
+    from families.qwen3_8.native_plugins import gdn_plugin_builder
+
+    config = _tiny_load_weights_config()
+    config.raw["text_config"]["output_gate_type"] = "swish"
+    config.raw["text_config"]["linear_conv_kernel_dim"] = 4
+    monkeypatch.setattr(model.ModelConfig, "from_dir", lambda _: config)
+    monkeypatch.setattr(model.Qwen38Model, "load_weights", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(gdn_plugin_builder, "prefill_plugin_unavailable_reason", lambda: None)
+    request = BuildRequest(
+        tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16", prefill_engine="dynamic",
+        prefill_chunk_len=64, prefill_opt_len=64)
+    object.__setattr__(request, "prefill_opt_len", 2048)  # past request validation
+    with pytest.raises(ValueError, match="prefill-opt-len"):
+        model._build_native(request, _section_writer())
+
+
+def test_the_plugin_build_error_keeps_the_compiler_line() -> None:
+    from families.qwen3_8.native_plugins.gdn_plugin_builder import _error_summary
+
+    message = "Qwen3.8 native plugin build failed\n[1/2] building\nfoo.cpp:3:1: error: bad thing\nmore"
+    assert _error_summary(RuntimeError(message)) == (
+        "Qwen3.8 native plugin build failed: foo.cpp:3:1: error: bad thing")
+
+
 def test_the_decode_profile_needs_a_dynamic_native_engine() -> None:
     import pytest
     from families.qwen3_8 import model
