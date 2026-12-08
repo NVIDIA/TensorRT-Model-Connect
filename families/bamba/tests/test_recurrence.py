@@ -11,12 +11,11 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from .test_e2e import _selected
 
 
-def test_hybrid_recurrence_semantics(pytestconfig, tmp_path):
-    if not _selected(pytestconfig):
-        pytest.skip("select bamba to run native recurrence validation")
+
+@pytest.mark.trt
+def test_hybrid_recurrence_semantics(tmp_path):
     import torch
     from safetensors.torch import save_file
     from transformers import BambaConfig, BambaModel

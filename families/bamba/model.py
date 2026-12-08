@@ -10,10 +10,14 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from tensorrt_model_connect.model_support import ModelMetadata
+
+from .support import describe
+
 
 def resolve(root, max_sequence_length=None):
     cfg = json.loads((Path(root) / "config.json").read_text())
-    if cfg.get("model_type") != "bamba" or cfg.get("architectures") != ["BambaForCausalLM"]:
+    if describe(ModelMetadata(cfg, {})) is None:
         raise ValueError("bamba requires BambaForCausalLM checkpoint metadata")
     if (
         cfg.get("hidden_act") != "silu"
@@ -43,6 +47,8 @@ def resolve(root, max_sequence_length=None):
     width, heads = cfg["hidden_size"], cfg["num_attention_heads"]
     head_dim = width // heads
     rotary_dim = cfg.get("attn_rotary_emb", head_dim // 2)
+    if type(rotary_dim) is not int:
+        raise ValueError("bamba rotary dimension must be an integer")
     if (
         head_dim * heads != width
         or heads % cfg["num_key_value_heads"]
@@ -382,14 +388,20 @@ def build(request, writer):
     index = json.loads((Path(request.model_dir) / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
+    shard_tensors = {}
+    for name, shard in index.items():
+        shard_tensors.setdefault(shard, []).append(name)
     weights = {}
-    for shard in sorted(set(index.values())):
+    for shard, names in sorted(shard_tensors.items()):
         if Path(shard).name != shard or not shard.endswith(".safetensors"):
             raise ValueError("bamba weight index has an invalid shard filename")
         with safe_open(
             str(Path(request.model_dir) / shard), framework="pt", device="cpu"
         ) as stream:
-            for name in stream.keys():
+            available = set(stream.keys())
+            for name in names:
+                if name not in available:
+                    raise ValueError(f"bamba shard {shard} is missing indexed tensor {name}")
                 if name.startswith("model."):
                     weights[name.removeprefix("model.")] = stream.get_tensor(name).float().numpy()
     writer.set_header(family="bamba", task=request.task, backend=request.backend)

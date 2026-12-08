@@ -44,6 +44,14 @@ def test_hybrid_order_state_dimensions_and_partial_rotary(tmp_path):
     assert cfg["head_dim"] == 128 and cfg["rotary_dim"] == 64
     assert cfg["mamba_n_heads"] * cfg["mamba_d_head"] == 8192
     assert cfg["max_sequence_length"] == 64
+    assert resolve(tmp_path, 4096)["max_sequence_length"] == 4096
+
+
+def test_normalized_architecture_matches_discovery(tmp_path):
+    cfg = _config(tmp_path)
+    cfg["architectures"] = "BambaForCausalLM"
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    assert resolve(tmp_path)["model_type"] == "bamba"
 
 
 @pytest.mark.parametrize(
@@ -54,6 +62,7 @@ def test_hybrid_order_state_dimensions_and_partial_rotary(tmp_path):
         {"hidden_act": "gelu"},
         {"mamba_n_heads": 64},
         {"attn_rotary_emb": 128},
+        {"attn_rotary_emb": 64.0},
         {"attn_layer_indices": [32]},
         {"rms_norm_eps": 0},
         {"attention_bias": True},
