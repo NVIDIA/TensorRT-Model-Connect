@@ -328,12 +328,27 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
 
 
+@pytest.mark.parametrize(
+    ("staged_families", "failure", "expected_families"),
+    [
+        pytest.param(None, "bert: E2E failed", ["bert", "gpt2"], id="e2e-failure"),
+        pytest.param(
+            ["gpt2"],
+            "bert: checkpoint staging did not complete",
+            ["gpt2"],
+            id="checkpoint-staging-failure",
+        ),
+    ],
+)
 def test_gpu_run_continues_after_one_family_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    staged_families: list[str] | None,
+    failure: str,
+    expected_families: list[str],
 ) -> None:
-    """One family failure is aggregated only after every selected family ran."""
-    for family in ("alpha", "beta"):
+    """Report each failure after all eligible families have run."""
+    for family in ("bert", "gpt2"):
         _family(
             tmp_path,
             family,
@@ -347,6 +362,7 @@ def test_gpu_run_continues_after_one_family_fails(
     build = Path("/tmp") / f"{tmp_path.name}-isolated-native-build"
     commands: list[list[str]] = []
     e2e_calls: list[str] = []
+    checkpoint_calls: list[str] = []
 
     class FakeContext:
         def __init__(self, repository: Path, env: dict[str, str]):
@@ -364,13 +380,18 @@ def test_gpu_run_continues_after_one_family_fails(
         def _run(self, families: tuple[str, ...], _testcases: tuple[str, ...]) -> None:
             family = families[0]
             e2e_calls.append(family)
-            if family == "alpha":
-                raise CiError("alpha exploded")
+            assert self.context.env["HF_HUB_OFFLINE"] == "1"
+            if family == "bert":
+                raise CiError("E2E failed")
 
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
-    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", lambda *_args: None)
+
+    def stage_checkpoints(plans, _cache):
+        checkpoint_calls.extend(plan.family for plan in plans)
+
+    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage_checkpoints)
     monkeypatch.setattr(
         community_gpu_ci,
         "_stage_external_files",
@@ -382,19 +403,21 @@ def test_gpu_run_continues_after_one_family_fails(
         lambda native_build, plan, _repository: native_build / plan.family / "runtime",
     )
 
-    with pytest.raises(CiError, match="alpha: alpha exploded"):
-        community_gpu_ci.run(
-            tmp_path,
-            {
-                "TRTMC_GPU_SCOPE": "families",
-                "TRTMC_GPU_FAMILIES": '["alpha","beta"]',
-                "TRTMC_GPU_DIRECT_FAMILIES": '["alpha","beta"]',
-                "TRTMC_GPU_ADDED_FAMILIES": "[]",
-                "TRTMC_NATIVE_BUILD_DIR": str(build),
-            },
-        )
+    env = {
+        "TRTMC_GPU_SCOPE": "families",
+        "TRTMC_GPU_FAMILIES": '["bert","gpt2"]',
+        "TRTMC_GPU_DIRECT_FAMILIES": '["bert","gpt2"]',
+        "TRTMC_GPU_ADDED_FAMILIES": "[]",
+        "TRTMC_NATIVE_BUILD_DIR": str(build),
+    }
+    if staged_families is not None:
+        env["TRTMC_GPU_STAGED_FAMILIES"] = json.dumps(staged_families)
 
-    assert e2e_calls == ["alpha", "beta"]
+    with pytest.raises(CiError, match=failure):
+        community_gpu_ci.run(tmp_path, env)
+
+    assert e2e_calls == expected_families
+    assert checkpoint_calls == (expected_families if staged_families is None else [])
     family_builds = [
         command
         for command in commands
@@ -402,8 +425,7 @@ def test_gpu_run_continues_after_one_family_fails(
         and any(argument.startswith("trtmc_model_") for argument in command)
     ]
     assert [command[-1] for command in family_builds] == [
-        "trtmc_model_alpha",
-        "trtmc_model_beta",
+        f"trtmc_model_{family}" for family in expected_families
     ]
 
 
