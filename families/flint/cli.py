@@ -43,13 +43,15 @@ def coerce_request(request):
         "video_num_frames": None,
         "mtp_seq_len": None,
     }
+    if getattr(request, "max_prefill_tokens", None) is not None:
+        raise NotImplementedError("flint does not support max_prefill_tokens")
     for field, expected in unsupported.items():
         value = getattr(request, field, expected)
         if field == "quantization" and value == "none":
             value = None
         if value != expected:
             raise ValueError(f"Flint does not support {field}={value!r}")
-    ignored = {"family", "output_path", "graph_transform", *unsupported}
+    ignored = {"family", "output_path", "graph_transform", "max_prefill_tokens", *unsupported}
     fields = BuildRequest.__dataclass_fields__
     if unknown := vars(request).keys() - fields.keys() - ignored:
         raise ValueError(f"unknown Flint build inputs: {sorted(unknown)}")

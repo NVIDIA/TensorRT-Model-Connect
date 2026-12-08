@@ -26,6 +26,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("Omni implements one non-speculative request on one TensorRT device")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron_omni does not support max_prefill_tokens")
     if any(
         value is not None
         for value in (request.image_height, request.image_width, request.video_num_frames)

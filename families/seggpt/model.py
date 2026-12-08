@@ -20,6 +20,8 @@ def build(request, writer):
         raise ValueError("SegGPT supports batch size one on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("seggpt does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("seggpt does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

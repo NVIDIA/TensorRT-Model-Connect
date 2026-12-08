@@ -152,6 +152,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("nomic_bert does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("nomic_bert does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("nomic_bert does not support max_prefill_tokens")
 
     # fp32 (the default) or fp16. Measured on nomic-embed-text-v1.5 against
     # the reference on held-out retrieval data (SciFact at 512 tokens,

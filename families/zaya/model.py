@@ -82,6 +82,8 @@ def build(request, writer):
         raise ValueError("Zaya supports a single GPU and batch size one")
     if request.dynamic_kv_cache:
         raise NotImplementedError("zaya does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("zaya does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

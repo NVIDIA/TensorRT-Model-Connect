@@ -689,6 +689,8 @@ def write_tokenizer(root, writer, text_vocab_size=32128):
 
 
 def build(request, writer):
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("musicgen_melody does not support max_prefill_tokens")
     length = validate_request(
         backend=request.backend,
         context_parallel_size=request.context_parallel_size,

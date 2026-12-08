@@ -45,6 +45,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("pointnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("pointnet does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("pointnet does not support max_prefill_tokens")
 
     config = ModelConfig.load(Path(request.model_dir))
     plan = build_pointnet_engine(

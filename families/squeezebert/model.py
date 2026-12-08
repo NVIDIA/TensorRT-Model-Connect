@@ -31,6 +31,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("SqueezeBERT does not support graph transforms")
     if request.dynamic_kv_cache:
         raise NotImplementedError("squeezebert does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("squeezebert does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise NotImplementedError("SqueezeBERT does not support precision overrides")
 

@@ -161,6 +161,8 @@ def build(request, writer):
         raise ValueError(
             "Autoformer does not accept custom sequence, media, cache or graph settings"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("autoformer does not support max_prefill_tokens")
 
     config = read_config(request.model_dir)
     weights = load_checkpoint(request.model_dir, config)

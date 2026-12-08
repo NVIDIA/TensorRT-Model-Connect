@@ -504,6 +504,8 @@ def build_variant(request, writer, prefix=""):
 
 
 def build(request, writer):
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("laya does not support max_prefill_tokens")
     from dataclasses import replace
     from .cli import BuildRequest, VARIANTS
 

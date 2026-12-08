@@ -94,6 +94,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("granitemoe does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("granitemoe does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("granitemoe does not support max_prefill_tokens")
     precision = str(request.precision).lower()
     if precision not in _STORAGE:
         raise ValueError("granitemoe precision must be bf16 (native) or fp32")

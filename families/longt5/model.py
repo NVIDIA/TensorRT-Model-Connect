@@ -48,6 +48,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.graph_transform is not None
     ):
         raise ValueError("LongT5 requires unquantized batch-one, single-GPU execution")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("longt5 does not support max_prefill_tokens")
     limit, slots, target = sequence_limits(request.max_sequence_length)
     cfg = LongT5Config.from_directory(request.model_dir)
     tokenizer = tokenizer_bytes(request.model_dir / "tokenizer.json")

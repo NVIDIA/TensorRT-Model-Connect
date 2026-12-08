@@ -87,6 +87,8 @@ def build(request, writer):
         raise ValueError("SuperPoint requires the FP32 TensorRT spatial-feature task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("superpoint does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("superpoint does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.max_batch_size != 1

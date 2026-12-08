@@ -1410,6 +1410,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one PersonaPlex speech-to-speech bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("PersonaPlex does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("personaplex does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("personaplex does not support dynamic_kv_cache")
 

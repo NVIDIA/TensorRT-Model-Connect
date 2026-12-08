@@ -68,6 +68,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("eurobert does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise NotImplementedError(f"{FAMILY} is an encoder without speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("eurobert does not support max_prefill_tokens")
     if (
         request.image_height is not None
         or request.image_width is not None

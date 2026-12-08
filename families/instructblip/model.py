@@ -439,6 +439,8 @@ def tokenizer_bytes(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("instructblip does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("instructblip does not support max_prefill_tokens")
     if request.task != "vision_language_generation" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("instructblip requires vision_language_generation, FP32, and backend=trt")
     for field, value, default in (

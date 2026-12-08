@@ -188,6 +188,8 @@ def load_weights(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("dia does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("dia does not support max_prefill_tokens")
     if (
         request.task != "audio_generation"
         or request.precision != "fp32"

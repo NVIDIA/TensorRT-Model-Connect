@@ -335,6 +335,8 @@ def build_vision(config, weights, precision, verbose=False):
 
 
 def build(request, writer):
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("molmo2 does not support max_prefill_tokens")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     validate_request(

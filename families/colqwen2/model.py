@@ -161,6 +161,8 @@ def load_weights(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("colqwen2 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("colqwen2 does not support max_prefill_tokens")
     if (
         request.task != "multi_vector_retrieval"
         or request.precision != "fp32"

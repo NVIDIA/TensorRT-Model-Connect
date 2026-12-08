@@ -149,6 +149,8 @@ def preprocessing(config):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("upernet does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("upernet does not support max_prefill_tokens")
     if request.precision != "fp32" or request.task != "segmentation" or request.backend != "trt":
         raise NotImplementedError("upernet requires static FP32 and tensor parallel size one")
     for field, value, default in (("tensor_parallel_size", request.tensor_parallel_size, 1),

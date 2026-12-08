@@ -251,6 +251,8 @@ def build(request, writer):
         raise NotImplementedError(
             "T5Gemma 2 currently supports one fp32 text request without dynamic KV caching"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("t5gemma2 does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     length = request.max_sequence_length or 64

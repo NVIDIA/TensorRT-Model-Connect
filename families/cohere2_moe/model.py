@@ -54,6 +54,8 @@ def build(request, writer):
         )
     ):
         raise ValueError("unsupported Cohere2 MoE build option")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("cohere2_moe does not support max_prefill_tokens")
     from .checkpoint import Checkpoint
     from .tokenizer_contract import load_tokenizer
 

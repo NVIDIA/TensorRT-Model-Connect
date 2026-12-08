@@ -78,6 +78,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("solar_open does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("solar_open does not support max_prefill_tokens")
     if request.task != "text_generation" or request.precision != "bf16" or request.backend != "trt":
         raise ValueError("solar_open requires BF16 text_generation with backend=trt")
     if (

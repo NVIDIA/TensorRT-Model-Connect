@@ -109,6 +109,8 @@ def build(request, writer):
         or request.graph_transform is not None
     ):
         raise ValueError("ALIGN does not support the requested optional build setting")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("align does not support max_prefill_tokens")
     if request.max_sequence_length not in {None, _TEXT_LENGTH}:
         raise ValueError("ALIGN requires a 64-token text window")
     if request.image_height not in {None, _IMAGE_SIZE} or request.image_width not in {

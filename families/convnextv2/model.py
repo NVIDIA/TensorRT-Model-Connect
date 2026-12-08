@@ -37,6 +37,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.image_width not in (None, IMAGE_SIZE)
     ):
         raise ValueError("Unsupported ConvNeXt V2 build option")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("convnextv2 does not support max_prefill_tokens")
 
     metadata = read_metadata(request.model_dir)
     weights = load_weights(request.model_dir)

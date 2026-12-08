@@ -443,6 +443,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one ELF Flow model and its text encoder."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("ELF-Flow does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("elf_flow does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("elf_flow does not support dynamic_kv_cache")
 

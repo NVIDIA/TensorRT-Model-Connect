@@ -131,6 +131,8 @@ def build(request, writer) -> None:
         raise ValueError("minicpmv4_7 supports only the trt backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("minicpmv4_7 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("minicpmv4_7 does not support max_prefill_tokens")
     for name, value, supported in (
         ("image_height", request.image_height, None), ("image_width", request.image_width, None),
         ("video_num_frames", request.video_num_frames, None), ("max_batch_size", request.max_batch_size, 1),

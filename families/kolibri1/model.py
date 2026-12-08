@@ -327,6 +327,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Kolibri1 supports one FP16 sequence dequantized from its FP8 source"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("kolibri1 does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     quant = cfg.get("quantization_config", {})

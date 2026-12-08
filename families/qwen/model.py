@@ -361,6 +361,8 @@ def _build_weightless_native_engines(
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Qwen bundle through family-owned code."""
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen does not support max_prefill_tokens")
     if request.task == "embedding":
         from .embedding import build_embedding
 

@@ -383,6 +383,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("esm does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("esm does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("esm does not support max_prefill_tokens")
 
     # fp32 (the default) or fp16. Measured on esm2_t33_650M_UR50D against the
     # reference on 1000 held-out UniRef50 sequences, fp16 moves the masked-token

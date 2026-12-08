@@ -185,6 +185,8 @@ def compile_engine(config, weights, verbose=False, debug=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("vivit does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("vivit does not support max_prefill_tokens")
     if (
         request.task != "video_classification"
         or request.precision != "fp32"

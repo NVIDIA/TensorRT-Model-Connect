@@ -293,6 +293,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Qwen2_5Omni supports one sequence with a fixed KV profile")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen2_5_omni does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     if quantized:
         _refuse_quantized_checkpoint(directory)

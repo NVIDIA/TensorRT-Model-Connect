@@ -61,6 +61,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     if any(value is not None for value in (request.image_height, request.image_width,
                                            request.video_num_frames, request.mtp_seq_len)):
         raise ValueError("qianfan_ocr derives image sizes from its processor and has no video or MTP input")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qianfan_ocr does not support max_prefill_tokens")
 
     directory = Path(request.model_dir)
     config = load_config(directory)

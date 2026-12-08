@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class BuildRequest:
     max_options: int = 512
     verbose: bool = False
     quantization: str | None = None
+    max_prefill_tokens: ClassVar[None] = None
 
     def __post_init__(self):
         if self.task != "structured_decision" or self.precision != "bf16" or self.backend != "trt":

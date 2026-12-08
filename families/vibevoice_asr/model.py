@@ -430,6 +430,8 @@ def build(request, writer) -> None:
         raise NotImplementedError(f"{FAMILY} does not support video_num_frames")
     if request.mtp_seq_len is not None:
         raise NotImplementedError(f"{FAMILY} does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("vibevoice_asr does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise NotImplementedError(f"{FAMILY} does not support graph transforms")
 

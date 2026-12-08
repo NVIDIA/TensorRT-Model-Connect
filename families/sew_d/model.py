@@ -55,6 +55,8 @@ def build(request, writer):
     )
     if request.dynamic_kv_cache:
         raise NotImplementedError("sew_d does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("sew_d does not support max_prefill_tokens")
     if request.fp32_layers or any(item is not None for item in unsupported):
         raise ValueError("SEW-D does not support the requested build options")
 

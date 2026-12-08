@@ -26,6 +26,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("LightGlue requires a single FP32 image pair at the processor profile")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("lightglue does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     config = read_config(directory)
     if request.image_height not in (None, config.height) or request.image_width not in (

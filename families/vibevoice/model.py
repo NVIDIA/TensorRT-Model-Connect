@@ -533,6 +533,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("vibevoice does not support per-layer precision overrides")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("vibevoice has no MTP head")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("vibevoice does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise NotImplementedError("vibevoice does not accept graph transforms")
     precision = str(request.precision).lower()

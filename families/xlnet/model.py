@@ -268,6 +268,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("XLNet does not expose mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("XLNet does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("xlnet does not support max_prefill_tokens")
     parallel = ParallelConfig(
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )

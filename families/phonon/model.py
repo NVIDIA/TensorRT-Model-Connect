@@ -64,6 +64,8 @@ def build(request, writer):
         raise NotImplementedError("phonon does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise ValueError("Phonon does not support speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("phonon does not support max_prefill_tokens")
     if any(
         v is not None for v in (request.image_height, request.image_width, request.video_num_frames)
     ):

@@ -224,6 +224,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Chinese-CLIP supports fp16 or fp32 single-example inference, quantization fp8 or none"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("chinese_clip does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = config_module.resolve(directory)
     size = cfg["vision"]["image_size"]

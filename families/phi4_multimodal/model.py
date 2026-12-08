@@ -346,6 +346,8 @@ def build(request: "Phi4BuildRequest", writer: "BundleWriter") -> None:
     """Own native request handling and optional complete-network dispatch."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Phi-4 Multimodal does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("phi4_multimodal does not support max_prefill_tokens")
 
     def native(request: "Phi4BuildRequest", writer: "BundleWriter") -> None:
         """Build one Phi-4 Multimodal vision-language bundle."""

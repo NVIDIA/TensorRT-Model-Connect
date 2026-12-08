@@ -194,6 +194,8 @@ def build(request, writer):
             "ViLT VQA supports one fp16 or fp32 image/question with checkpoint resizing, "
             "quantization fp8 or none"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("vilt does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     length = request.max_sequence_length or cfg["max_position_embeddings"]

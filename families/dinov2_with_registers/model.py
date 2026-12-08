@@ -118,6 +118,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("dinov2_with_registers requires a single-image build")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("dinov2_with_registers does not support max_prefill_tokens")
     from safetensors.numpy import load_file
 
     directory = Path(request.model_dir)

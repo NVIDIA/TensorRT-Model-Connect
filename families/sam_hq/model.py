@@ -263,6 +263,8 @@ def build(request, writer):
         raise NotImplementedError("sam_hq supports unquantized fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("sam_hq does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("sam_hq does not support max_prefill_tokens")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

@@ -54,6 +54,8 @@ def build(request, writer):
         raise ValueError("pp_ocrv6_medium_det supports image_to_boxes on the trt backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_ocrv6_medium_det does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("pp_ocrv6_medium_det does not support max_prefill_tokens")
     if request.precision != "fp32":
         raise ValueError("pp_ocrv6_medium_det supports only fp32")
     if (

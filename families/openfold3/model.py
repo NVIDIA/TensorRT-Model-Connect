@@ -133,6 +133,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("openfold3 owns its mixed-precision policy")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("openfold3 does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("openfold3 does not support max_prefill_tokens")
     root = resolve_package_root(request.model_dir)
     if root is None:
         raise ValueError(f"unsupported OpenFold3 package: {request.model_dir}")

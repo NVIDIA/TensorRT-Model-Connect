@@ -77,6 +77,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("eomt has no sequence length to configure")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("eomt does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("eomt does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = config_module.load(model_dir)

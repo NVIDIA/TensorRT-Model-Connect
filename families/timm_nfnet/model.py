@@ -508,6 +508,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_nfnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("timm_nfnet does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("timm_nfnet does not support max_prefill_tokens")
     if request.max_sequence_length not in {None, 1}:
         raise NotImplementedError("timm_nfnet supports only max_sequence_length=1")
     model_dir = Path(request.model_dir)

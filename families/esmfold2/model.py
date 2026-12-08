@@ -217,6 +217,8 @@ def build(request: Any, writer: Any) -> None:
         raise NotImplementedError("esmfold2 has no video input")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("esmfold2 does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("esmfold2 does not support max_prefill_tokens")
     model_dir = Path(request.model_dir)
     config, _ = load_config(model_dir)
     checkpoint = Checkpoint(model_dir, config)

@@ -199,6 +199,8 @@ def tokenizer_model(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("llava_next_video does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("llava_next_video does not support max_prefill_tokens")
     if (
         request.task != "video_language_generation"
         or request.precision != "fp32"

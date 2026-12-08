@@ -63,6 +63,8 @@ def build(request, writer):
         )
     ):
         raise ValueError("MPT requires a single request and GPU without build overrides")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("mpt does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     config = parse_config(read_json(directory / "config.json"))
     context = sequence_limit(config, request.max_sequence_length)

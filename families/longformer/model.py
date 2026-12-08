@@ -118,6 +118,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise NotImplementedError("Longformer supports single-sequence fp32 token features")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("longformer does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     if cfg.get("model_type") != "longformer" or cfg.get("hidden_act") != "gelu":

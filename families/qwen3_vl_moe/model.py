@@ -978,6 +978,8 @@ def build(request, writer):
         or request.graph_transform is not None
     ):
         raise NotImplementedError("qwen3_vl_moe supports one image on one GPU without quantization")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen3_vl_moe does not support max_prefill_tokens")
     precision = str(request.precision).lower()
     if precision not in ("bf16", "fp32"):
         raise ValueError("qwen3_vl_moe precision must be bf16 or fp32")

@@ -41,6 +41,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("Unsupported Conditional DETR build options")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("conditional_detr does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = read_config(model_dir)

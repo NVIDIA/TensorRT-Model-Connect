@@ -108,6 +108,8 @@ def build(request, writer):
         raise ValueError("Speech2Text requires speech_transcription, fp32, and the trt backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("speech_to_text does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("speech_to_text does not support max_prefill_tokens")
     for field, value, default in (
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),

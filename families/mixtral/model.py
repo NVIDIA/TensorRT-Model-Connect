@@ -901,6 +901,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Mixtral bundle through family-owned code."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Mixtral does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("mixtral does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("mixtral does not support dynamic_kv_cache")
 

@@ -113,6 +113,8 @@ def _validate_merges(merges: object, vocab: dict[str, int]) -> None:
 def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("jetmoe does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("jetmoe does not support max_prefill_tokens")
     if (
         request.task != "text_continuation"
         or request.backend != "trt"

@@ -301,6 +301,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("omdet_turbo does not support fp32_layers overrides")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("omdet_turbo does not support mtp_seq_len")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("omdet_turbo does not support max_prefill_tokens")
 
     precision = str(request.precision).lower()
     if precision != "fp32":

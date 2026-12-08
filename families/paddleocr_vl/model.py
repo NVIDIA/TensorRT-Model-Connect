@@ -27,6 +27,8 @@ def build(request, writer):
         raise NotImplementedError(
             "PaddleOCR supports one fp32 image/question with a fixed image profile"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("paddleocr_vl does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     raw_config = json.loads((directory / "config.json").read_text())
     if not isinstance(raw_config, dict) or raw_config.get("model_type") != "paddleocr_vl":

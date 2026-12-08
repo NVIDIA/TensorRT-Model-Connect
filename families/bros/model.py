@@ -232,6 +232,8 @@ def compile_engine(config, weights, verbose=False, cap=128, debug=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("bros does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("bros does not support max_prefill_tokens")
     if (
         request.task != "document_encoding"
         or request.precision != "fp32"

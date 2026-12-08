@@ -29,6 +29,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Mimi supports one fp32 codec token matrix")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("mimi does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     if (

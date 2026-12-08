@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 
 VARIANTS = {"english": "", "multilingual": "multilingual", "typed-decisions": "typed-decisions"}
@@ -19,6 +20,7 @@ class BuildRequest:
     precision: str = "bf16"
     task: str = "structured_decision"
     backend: str = "trt"
+    max_prefill_tokens: ClassVar[None] = None
 
     def __post_init__(self):
         if self.variant not in (*VARIANTS, "router"):

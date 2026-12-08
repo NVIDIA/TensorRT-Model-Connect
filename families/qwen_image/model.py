@@ -502,6 +502,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Qwen-Image does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Qwen-Image does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen_image does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     if request.task == "image_edit":

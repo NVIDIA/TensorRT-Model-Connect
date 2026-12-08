@@ -30,6 +30,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Pika H3 Flex supports one BF16 request with FP32 media decoders")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("pika_h3_flex does not support max_prefill_tokens")
     height, width = request.image_height or 480, request.image_width or 832
     frames = request.video_num_frames or 120
     if (height, width) != (480, 832) or frames not in (120, 124):

@@ -1052,6 +1052,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Bark does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Bark does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("bark does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)

@@ -297,6 +297,8 @@ def build(request, writer):
             or request.image_height is not None or request.image_width is not None
             or request.video_num_frames is not None):
         raise ValueError("Unsupported BigBird build option")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("big_bird does not support max_prefill_tokens")
 
     root = Path(request.model_dir)
     config = read_config(root)

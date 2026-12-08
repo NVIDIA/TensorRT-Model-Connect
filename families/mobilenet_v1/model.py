@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 def build(request: BuildRequest, writer: BundleWriter) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("mobilenet_v1 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("mobilenet_v1 does not support max_prefill_tokens")
     if request.task != "image_to_class_scores" or request.precision.lower() != "fp32":
         raise ValueError("MobileNetV1 requires image_to_class_scores at FP32 precision")
     if (

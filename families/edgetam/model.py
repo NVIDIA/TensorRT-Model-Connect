@@ -37,6 +37,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("edgetam does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("edgetam does not support max_prefill_tokens")
     if request.max_sequence_length not in {None, 1}:
         raise NotImplementedError("edgetam does not support max_sequence_length")
     if request.image_height is not None:

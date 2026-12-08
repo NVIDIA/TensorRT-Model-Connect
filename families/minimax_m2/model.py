@@ -91,6 +91,8 @@ def build(request, writer):
         or request.quantization not in (None, "none")
     ):
         raise ValueError("minimax_m2 supports one request, no KV cache, MTP or requantization")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("minimax_m2 does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("minimax_m2 does not support dynamic_kv_cache")
     if any(

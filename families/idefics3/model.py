@@ -72,6 +72,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Idefics3 supports one fp32, fp16 or bf16 image/question with default checkpoint tiling"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("idefics3 does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     text = cfg["text_config"]

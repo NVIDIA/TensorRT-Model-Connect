@@ -100,6 +100,8 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} does not support video input")
     if request.mtp_seq_len is not None:
         raise ValueError(f"{FAMILY} has no multi-token prediction head")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("minicpm_ocr does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError(f"{FAMILY} does not support graph transforms")
 
