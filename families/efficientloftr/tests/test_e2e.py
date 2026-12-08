@@ -54,12 +54,12 @@ def _fixtures(tmp_path):
     from PIL import Image
 
     files = []
-    for name in ("office.png", "office-nearby.png"):
+    for name in ("aloe-left.jpg", "aloe-right.jpg"):
         image_path = TESTS / "data" / name
         record_evidence("input_image", image_path)
         with Image.open(image_path) as source:
             gray = source.convert("L").resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
-        target = tmp_path / name
+        target = tmp_path / Path(name).with_suffix(".png")
         gray.convert("RGB").save(target)
         files.append(target)
     return files
