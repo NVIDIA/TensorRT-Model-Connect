@@ -1,11 +1,90 @@
 # Gemma4 Edge-LLM execution
 
 Gemma owns complete-network offload to the Edge-LLM SDK selected when building
-Model Connect: 0.12.0 by default, or an explicit 0.11.0 build. The family maps the upstream
+Model Connect. During migration, 0.12.0 is the default; 0.12.1 and 0.11.0 are explicit build choices. The family maps the upstream
 ONNX exporter, native component builders and persistent C++ runtime. The 0.12
 Bolt-E4B DFlash pair uses the release's checkpoint-direct builder instead. No shared
 model selection, cross-compilation or model-time installation is introduced.
 Earlier Gemma generations keep their existing native implementation.
+
+## Edge 0.12.1: MTP and measured media accuracy
+
+The Unified 12B NVFP4 recipe calibrates 280 decoder projections; its MLP
+down-projections, media components and KV cache are not quantized. On SM120,
+both Edge and native TensorRT ran the prepared model with FP16 compute.
+Against FP32 using the same prepared weights and activation scales, text and
+audio passed on both backends. The image NED missed the 0.15 limit on Edge
+(0.4606) and native (0.5394). The standalone Edge runner returned the same
+image description on that engine. Neither accuracy miss disables execution.
+
+The Unified 12B FP8 recipe also calibrates the 48 MLP down-projections:
+328 decoder projections in total. Neither the media towers nor the KV cache
+are FP8. Native TensorRT on SM120 passed text (NED 0) and audio (0.0612)
+against the independent FP32 reference for these prepared weights. The
+image description missed (0.4572). This is not an Edge result.
+
+The target and MTP assistant must agree on token IDs. When the published E2B
+target at `4adf1574` disagreed with its assistant on ID 249788, the Edge exporter
+rejected the pair. Model Connect warns and builds the native pair instead; it
+does not remap the tokenizer. The earlier compatible target at `3e22461f` and
+the same assistant (`2d874ef7`) produced the exact FP32 tokens on a greedy
+capital-of-France request with actual Edge verification. Read-only assistant
+files do not need to be made writable in the checkpoint.
+
+The same greedy request passed on Edge and native with the E4B and 12B MTP
+pairs. A separate E4B Edge request crossed the 512-token sliding window and
+performed seven verification steps. For 12B, Model Connect gives the physical
+KV cache room beyond the exported sliding window; this does **not** increase
+the caller's sequence limit. These checks do not establish throughput or
+accuracy at arbitrary context lengths.
+
+Both the 12B DFlash block-7 and DSpark pairs matched the greedy text
+reference on Edge and native TensorRT. Each run verified a draft step;
+native DSpark proposed seven tokens and accepted one. These results do
+not cover the separate DFlash block-16 checkpoint or imply a speedup.
+
+For ordinary E2B and E4B, text and audio matched FP32 on both backends. On the
+beach-image description, Edge returned successfully but missed the 0.15
+normalized edit-distance limit (0.4803 and 0.2164 respectively). The official
+0.12.1 runner reproduced each answer using the same engines and pixels. Native
+passed that image on both targets. These accuracy misses remain runnable.
+Results elsewhere on this page labeled 0.12 without a patch number describe
+0.12.0 validation, not blanket qualification on the patch release.
+
+The prepared `nvidia/Gemma-4-26B-A4B-NVFP4` target with the published
+`JetSpec/jetspec-gemma4-26B-A4B0-it` draft passed a greedy text request on
+SM120 with the 0.12.1 Edge backend. The FP8 KV engine used draft top-k 7 and
+a 128-entry verification tree. It performed one verification step and matched
+the calibrated-checkpoint FP32 reference token for token. This is not a
+native-backend, throughput, or long-context qualification.
+
+For `google/gemma-4-12B-it`, the ordinary FP16 Edge bundle on SM80 answered
+the text and audio cases exactly. Its image description scored **0.3560**
+normalized edit distance, above **0.15**; the standalone Edge runner returned
+the same description on the same engine and pixels. The native FP16 image
+case also missed (**0.2504** on SM86). Both remain runnable, not image-qualified.
+
+The ordinary FP16 31B Edge bundle on SM103 matched the text reference. Its
+image description scored 0.1979 against the 0.15 limit. The official 0.12.1
+standalone runner reproduced the Model Connect description using the same
+engine and image. Native TensorRT on SM103 matched the reference tokens on
+both requests. The Edge image case is runnable but not accuracy-qualified.
+
+On the Bolt-E4B DFlash pair, chain (top-k 1) and tree (top-k 4) verification
+both ran on Edge and native TensorRT on SM120. All four runs matched the
+reference on the measured greedy text request, with verification active.
+The ordinary Bolt-E4B Edge image response missed the gate (0.2852); the
+standalone runner returned the same text. Native passed that image, and
+both backends matched the ordinary text and audio references.
+
+For the E2B default FP8 backbone recipe, the official quantizer retained the
+shared per-layer projection in FP16. Native TensorRT used the calibrated
+weight and input scales for all 275 E4M3 decoder projections. Against an
+independent FP32 evaluation of those prepared weights, native matched text
+and audio exactly; image NED was 0.0266 (limit 0.15). Edge also matched text
+and audio, but its image response scored 0.5801. The standalone Edge runner
+reproduced that response on the same engine. These results cover the default
+backbone recipe on SM120, not FP8 KV, tower quantization, or arbitrary prompts.
 
 ## Installation and build
 
@@ -19,10 +98,10 @@ same Python environment does not override that choice. The 0.11 SDK prerequisite
 `tensorrt-edgellm[export]` Python dependencies. Pip tools do not replace the
 C++ headers, archives, plugin and native builders required by this adapter.
 
-For 0.12, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.0`. The SDK and its
+To select the patch release, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The SDK and its
 native plugin must match the installed Model Connect runner. Use a separate
-Python environment with the matching 0.12 source installation or
-`tensorrt-edgellm[onnx]==0.12.0` wheel and the same TensorRT version. Pass
+Python environment with the matching tagged source installation or
+`tensorrt-edgellm[onnx]==0.12.1` wheel and the same TensorRT version. Pass
 that interpreter to the family command, for example:
 
 ```sh

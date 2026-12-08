@@ -376,6 +376,11 @@ class EdgeTask final : public ITextGeneration,
             (response.finishReasons.front() != trt_edgellm::rt::FinishReason::kEndId &&
              response.finishReasons.front() != trt_edgellm::rt::FinishReason::kLength))
             throw std::runtime_error("Gemma4 Edge generation did not complete successfully");
+#ifdef TRTMC_GEMMA_EDGE_PATCH_1
+        if (headroom_ > 1 && response.specVerifyCounts.size() == 1)
+            std::clog << "Gemma4 Edge speculative verification steps: "
+                      << response.specVerifyCounts.front() << '\n';
+#endif
         // This API does not expose per-request stage times; zero means unavailable.
         return {std::move(response.outputTexts.front()), std::move(response.outputIds.front())};
     }
@@ -403,11 +408,12 @@ ITask* create(const BundleReader& bundle) {
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_GEMMA_EDGE_012
-    const bool compatible = marker.value("edge_release", "") == "0.12.0" &&
+    const bool compatible = marker.value("edge_release", "") == kRelease &&
                             (revision.is_null() || revision == kRevision);
 #else
     const bool compatible =
-        revision == kRevision && marker.value("builder_flow", "") != "checkpoint_direct";
+        revision == kRevision && !marker.contains("edge_release") &&
+        marker.value("builder_flow", "") != "checkpoint_direct";
 #endif
     if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 2 ||
@@ -418,7 +424,7 @@ ITask* create(const BundleReader& bundle) {
         throw std::runtime_error("Invalid Gemma4 Edge bundle contract");
     const bool direct =
         marker.value("builder_flow", "") == "checkpoint_direct" &&
-        marker.value("edge_release", "") == "0.12.0" &&
+        marker.value("edge_release", "") == kRelease &&
         marker.value("execution_variant", "") == "dflash" &&
         marker.value("draft_block_size", 0) == 8 &&
         ((marker.value("draft_top_k", 0) == 1 && marker.value("verify_size", 0) == 8) ||
@@ -433,7 +439,7 @@ ITask* create(const BundleReader& bundle) {
         throw std::runtime_error("Gemma4 requires an autoregressive, MTP, DSpark, EAGLE3, DFlash "
                                  "or JetSpec ONNX contract");
     if (marker.at("execution_variant") == "jetspec" &&
-        (marker.value("edge_release", "") != "0.12.0" || marker.value("draft_top_k", 0) != 7 ||
+        (marker.value("edge_release", "") != kRelease || marker.value("draft_top_k", 0) != 7 ||
          marker.value("verify_size", 0) != 128 || marker.value("proposal_tokens", 0) != 15))
         throw std::runtime_error("Invalid Gemma4 JetSpec release or verification tree");
     if (marker.at("execution_variant") == "dflash" && !direct &&

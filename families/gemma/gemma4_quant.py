@@ -51,6 +51,18 @@ def validate_source(source: Path, raw, readers, *, calibrated_experts=False):
             raise ValueError("Gemma4 prepared tensors require explicit quantization metadata")
         return
     exported = json.loads(sidecar.read_text()).get("quantization", {}) if sidecar.is_file() else {}
+    if raw.get("model_type") == "gemma4_unified_text":
+        from .gemma4_unified_quant import validate_backbone
+
+        validate_backbone(raw, quant, exported, readers.tensor_map)
+        return
+    if quant.get("quant_algo") == "FP8":
+        from .gemma4_fp8 import matches_e2b, validate_backbone
+
+        if not matches_e2b(raw, quant, exported):
+            raise NotImplementedError("Gemma4 FP8 requires the default E2B backbone calibration recipe")
+        validate_backbone(raw, readers)
+        return
     if (quant.get("quant_method") != "modelopt"
             or quant.get("quant_algo") != "NVFP4" or exported.get("quant_algo") != "NVFP4"
             or exported.get("group_size") != 16):
