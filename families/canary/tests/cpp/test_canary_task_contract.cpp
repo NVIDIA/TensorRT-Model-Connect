@@ -8,6 +8,7 @@
 #include "families/canary/runtime/canary_request.h"
 #include "families/canary/runtime/kv_cache.h"
 #include "families/canary/runtime/pipeline.h"
+#include "families/canary/runtime/plugin_helpers.h"
 #include "trtmc/internal/audio.h"
 
 #include <cstdint>
@@ -222,9 +223,9 @@ make_test_pipeline(RecordingEncoderModule** encoder_out = nullptr) {
     cfg.translation_requires_english = true;
 
     trtmc::MelFilterbank fb;
-    fb.n_mels = 8;
-    fb.n_freqs = 17;
-    fb.data.assign(static_cast<std::size_t>(fb.n_mels * fb.n_freqs), 0.1F);
+    fb.n_mel_bins = 8;
+    fb.n_freq_bins = 17;
+    fb.data.assign(static_cast<std::size_t>(fb.n_mel_bins * fb.n_freq_bins), 0.1F);
 
     auto encoder = std::make_unique<RecordingEncoderModule>();
     if (encoder_out)
@@ -282,9 +283,11 @@ void test_task_bindings_and_schema() {
         const auto* max_toks =
             trtmc::internal::find_config_field(binding.fields, "max_output_tokens");
         const auto* lp = trtmc::internal::find_config_field(binding.fields, "length_penalty");
-        check(max_toks != nullptr && std::get<std::int64_t>(max_toks->default_value) == 224,
+        check(max_toks != nullptr && max_toks->default_value.has_value() &&
+                  std::get<std::int64_t>(*max_toks->default_value) == 224,
               "max_output_tokens default is 224");
-        check(lp != nullptr && std::get<double>(lp->default_value) == 1.0,
+        check(lp != nullptr && lp->default_value.has_value() &&
+                  std::get<double>(*lp->default_value) == 1.0,
               "length_penalty default is 1.0");
     }
 }
