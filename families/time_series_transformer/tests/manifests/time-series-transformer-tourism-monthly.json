@@ -2,6 +2,7 @@
   "name": "time-series-transformer-tourism-monthly",
   "hf_id": "huggingface/time-series-transformer-tourism-monthly",
   "hf_revision": "2a40ad41f6ffe61e7bef6099b08c6c2fce36ac35",
+  "bundle": "forecast.bundle",
   "family": "time_series_transformer",
   "task": "conditional_time_series_forecast",
   "precision": "fp32",

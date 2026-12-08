@@ -108,7 +108,7 @@ def test_e2e(case_name, tmp_path, monkeypatch):
     )
     with evidence_stage("reference"):
         expected = forecast(root, forecast_request, trust_remote_code=MANIFEST["trust_remote_code"])
-    bundle = tmp_path / "forecast.bundle"
+    bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(

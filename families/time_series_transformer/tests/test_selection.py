@@ -91,3 +91,9 @@ def test_collection_preserves_other_families_and_explicit_model_filters():
     pytest_collection_modifyitems(config([], ["other-case"]), [own_placeholder, other])
     pytest_collection_modifyitems(config(["other_family"], ["unknown"]), [own_placeholder])
     pytest_collection_modifyitems(config([], ["unknown"]), [other])
+
+
+def test_collection_rejects_partial_match_for_explicit_family():
+    options = config([MANIFEST["family"]], [CASE, "mistyped"])
+    with pytest.raises(pytest.UsageError, match="mistyped"):
+        pytest_collection_modifyitems(options, [item(CASE)])
