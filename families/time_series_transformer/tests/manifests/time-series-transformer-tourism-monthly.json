@@ -1,0 +1,25 @@
+{
+  "name": "time-series-transformer-tourism-monthly",
+  "hf_id": "huggingface/time-series-transformer-tourism-monthly",
+  "hf_revision": "2a40ad41f6ffe61e7bef6099b08c6c2fce36ac35",
+  "family": "time_series_transformer",
+  "task": "conditional_time_series_forecast",
+  "precision": "fp32",
+  "max_sequence_length": 61,
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "time-series-transformer-tourism-monthly-seasonal",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_scaled_absolute_error": 0.0001
+    },
+    {
+      "name": "time-series-transformer-tourism-monthly-masked",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_scaled_absolute_error": 0.0001
+    }
+  ]
+}
