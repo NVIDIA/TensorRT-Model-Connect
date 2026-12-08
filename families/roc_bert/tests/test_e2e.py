@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import zlib
 
 import numpy as np
 import pytest
@@ -144,7 +144,8 @@ def bundle(request, tmp_path_factory) -> Path:
     return path
 
 
-PINNED_WEIGHTS_SHA256 = "f551ab7624f3bff6f023cc0263a3e93e82c044a1736ffd89845b50772c64e567"
+PINNED_WEIGHTS_BYTES = 471594271
+PINNED_WEIGHTS_CRC32 = 0xA9A2F362
 
 
 @pytest.fixture(scope="module")
@@ -176,12 +177,14 @@ def reference(checkpoint):
     )
 
     weights_path = checkpoint / "pytorch_model.bin"
-    digest = hashlib.sha256()
+    crc = 0
+    total_bytes = 0
     with weights_path.open("rb") as wf:
         while chunk := wf.read(4 * 1024 * 1024):
-            digest.update(chunk)
-    assert digest.hexdigest() == PINNED_WEIGHTS_SHA256, (
-        f"Unexpected pytorch_model.bin SHA-256 for {MANIFEST['hf_id']} @ {MANIFEST['hf_revision']}"
+            crc = zlib.crc32(chunk, crc)
+            total_bytes += len(chunk)
+    assert total_bytes == PINNED_WEIGHTS_BYTES and (crc & 0xFFFFFFFF) == PINNED_WEIGHTS_CRC32, (
+        f"Unexpected pytorch_model.bin size/CRC-32 for {MANIFEST['hf_id']} @ {MANIFEST['hf_revision']}"
     )
 
     def _ref_special(role: str, default: str) -> str:
