@@ -33,25 +33,28 @@ trtmc lerobot_groot build nvidia/GR00T-N1.7-LIBERO --precision fp16 -o isaac-lib
 The command above always builds the native FP16 Isaac policy, including when
 the matching Edge SDK is installed. To try the unqualified Edge route, add
 `--edge-builder-python /absolute/path/to/python`. That interpreter must have
-the Edge 0.12.0 builder, and Model Connect must have its matching GR00T C++
-archive and headers. The base Edge 0.12.0 SDK does not install these policy
-components. If Edge preparation fails, MC warns and retries the same native policy.
+the same Edge release as the Model Connect runtime (0.12.0 or 0.12.1). Both
+the GR00T C++ archive and headers are required; the base SDK does not install
+these optional policy components. If Edge preparation fails, MC warns and retries the same native policy.
 
-**Accuracy status:** Two independently built native FP16 engines passed the existing
+**Accuracy status:** The native FP16 engines below passed the existing
 Isaac FP32 action comparison for episode 1272, frame 0 with fixed noise:
 
 | GPU | Mean absolute error (limit 0.0026) | Maximum error (limit 0.03) | Cosine (minimum 0.999) |
 | --- | ---: | ---: | ---: |
 | A30 | 0.001810 | 0.016063 | 0.999952 |
 | GB300 | 0.000857 | 0.006586 | 0.999990 |
+| A100 | 0.001214 | 0.010820 | 0.999975 |
 
 Earlier native engines missed this gate. The conditioner preserves the visual patch
 projection's rounding before bias and accumulates biased visual attention and MLP output
 projections before rounding to FP16. The denoiser and the acceptance limits did not change.
 
 These are results for one recorded observation, not closed-loop success or a guarantee
-across all engine builds. The released Edge runner completed inference but missed the
-maximum error limit (0.2722 vs 0.03). Edge remains executable but unqualified. No other
+across all engine builds. The 0.12.0 Edge runner completed inference but missed the
+maximum error limit (0.2722 vs 0.03). On A100, Edge 0.12.1 also built and ran the policy.
+Its mean absolute error was 0.041501, maximum error 0.271054, and cosine 0.978575; all three
+missed the limits above. The official 0.12.1 runner returned the same 112 values on the same engines. Edge remains opt-in and unqualified for this observation. No other
 Isaac embodiment or LIBERO checkpoint is claimed here.
 
 ## LeRobot supported boundary
