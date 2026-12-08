@@ -3,6 +3,8 @@
 
 import copy
 import json
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -99,10 +101,12 @@ def test_omitted_fields_use_pinned_transformers_defaults(tmp_path):
     assert cfg.layer_norm_eps == 0.001
     assert cfg.do_resize is True
     assert cfg.resize_shortest_edge == 256
+    assert cfg.resample == 2
     assert cfg.do_center_crop is True
     assert cfg.crop_height == 224
     assert cfg.crop_width == 224
     assert cfg.do_rescale is True
+    assert cfg.rescale_factor == pytest.approx(1.0 / 255.0)
     assert cfg.do_normalize is True
     assert cfg.image_mean == (0.5, 0.5, 0.5)
     assert cfg.image_std == (0.5, 0.5, 0.5)
@@ -275,7 +279,7 @@ def test_bin_loader_rejects_unpatched_torch_versions():
             _require_safe_torch_version(old)
 
 
-def test_bin_loader_rejects_oversized_bin(metadata):
+def test_bin_loader_rejects_oversized_bin(metadata, monkeypatch):
     path, config, processor = metadata
     config["depth_multiplier"] = 0.25
     config["min_depth"] = 8
@@ -285,8 +289,63 @@ def test_bin_loader_rejects_oversized_bin(metadata):
     oversized = path / "pytorch_model.bin"
     with oversized.open("wb") as handle:
         handle.truncate(16 * 1024 * 1024)
+
+    # Direct preflight check independent of PyTorch installation.
     with pytest.raises(ValueError, match="exceeds expected bound"):
         _preflight_bin_size(oversized, expected_weight_shapes(cfg))
+
+    # Loader integration checks: version guard and size preflight both run before torch.load.
+    def _forbid_load(*_args, **_kwargs):
+        raise AssertionError("torch.load must not be reached when preflight checks fail")
+
+    fake_torch = SimpleNamespace(__version__="2.9.1", load=_forbid_load)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    with pytest.raises(RuntimeError, match="requires PyTorch >= 2.10.0"):
+        load_folded_weights(path, cfg)
+
+    fake_torch.__version__ = "2.10.0"
+    with pytest.raises(ValueError, match="exceeds expected bound"):
+        load_folded_weights(path, cfg)
+
+    # Positive .bin path: valid size and supported Torch version reach torch.load(weights_only=True).
+    valid_bin = path / "pytorch_model.bin"
+    valid_bin.write_bytes(b"ok")
+    called = []
+
+    class _FakeTensor:
+        def __init__(self, array):
+            self._array = array
+            self.shape = array.shape
+            self.dtype = fake_torch.float32
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._array
+
+    def _valid_load(file_path, *, map_location, weights_only):
+        called.append((file_path, map_location, weights_only))
+        return {
+            name: _FakeTensor(
+                np.ones(shape, dtype=np.float32)
+                if name.endswith(".running_var")
+                else np.zeros(shape, dtype=np.float32)
+            )
+            for name, shape in expected_weight_shapes(cfg).items()
+        }
+
+    fake_torch.Tensor = _FakeTensor
+    fake_torch.float32 = "f32"
+    fake_torch.int64 = "i64"
+    fake_torch.int32 = "i32"
+    fake_torch.load = _valid_load
+    folded = load_folded_weights(path, cfg)
+    assert len(folded) == 28
+    assert called == [(str(valid_bin), "cpu", True)]
 
 
 def test_unsupported_build_requests_rejected(metadata):
@@ -296,33 +355,31 @@ def test_unsupported_build_requests_rejected(metadata):
     class _DummyWriter:
         pass
 
-    with pytest.raises(NotImplementedError):
-        build(
-            BuildRequest(
-                model_dir=path,
-                output_path=path / "out.bundle",
-                family="mobilenet_v1",
-                task="image_to_class_scores",
-                precision="fp32",
-                dynamic_kv_cache=True,
-            ),
-            _DummyWriter(),
-        )
+    kv_request = BuildRequest(
+        model_dir=path,
+        output_path=path / "out.bundle",
+        family="mobilenet_v1",
+        task="image_to_class_scores",
+        precision="fp32",
+        dynamic_kv_cache=True,
+    )
+    with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):
+        build(kv_request, _DummyWriter())
 
-    for kwargs in (
-        {"precision": "fp16"},
-        {"task": "text_continuation"},
-        {"backend": "trt_rtx"},
-        {"max_batch_size": 2},
-        {"tensor_parallel_size": 2},
-        {"context_parallel_size": 2},
-        {"quantization": "fp8"},
-        {"fp32_layers": (0,)},
-        {"image_height": 224},
-        {"image_width": 224},
-        {"max_sequence_length": 16},
-        {"video_num_frames": 4},
-        {"mtp_seq_len": 2},
+    for kwargs, match in (
+        ({"precision": "fp16"}, "FP32 precision"),
+        ({"task": "text_continuation"}, "image_to_class_scores"),
+        ({"backend": "trt_rtx"}, "Unsupported MobileNetV1 build option"),
+        ({"max_batch_size": 2}, "Unsupported MobileNetV1 build option"),
+        ({"tensor_parallel_size": 2}, "Unsupported MobileNetV1 build option"),
+        ({"context_parallel_size": 2}, "Unsupported MobileNetV1 build option"),
+        ({"quantization": "fp8"}, "Unsupported MobileNetV1 build option"),
+        ({"fp32_layers": (0,)}, "Unsupported MobileNetV1 build option"),
+        ({"image_height": 224}, "192x192 inputs"),
+        ({"image_width": 224}, "192x192 inputs"),
+        ({"max_sequence_length": 16}, "Unsupported MobileNetV1 build option"),
+        ({"video_num_frames": 4}, "Unsupported MobileNetV1 build option"),
+        ({"mtp_seq_len": 2}, "Unsupported MobileNetV1 build option"),
     ):
         base = {
             "model_dir": path,
@@ -332,5 +389,6 @@ def test_unsupported_build_requests_rejected(metadata):
             "precision": "fp32",
         }
         base.update(kwargs)
-        with pytest.raises(ValueError):
-            build(BuildRequest(**base), _DummyWriter())
+        req = BuildRequest(**base)
+        with pytest.raises(ValueError, match=match):
+            build(req, _DummyWriter())
