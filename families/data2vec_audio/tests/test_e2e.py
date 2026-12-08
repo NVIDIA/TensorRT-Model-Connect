@@ -203,6 +203,8 @@ def _check_minimum_profile(tmp_path, bundle, values, expected_logits):
     actual_logits = _engine_logits(bundle, values)
     assert tuple(actual_logits.shape) == tuple(expected_logits.shape)
     max_abs_error = float((actual_logits - expected_logits).abs().max())
+    # Across all 32 FP32 logits, B300/TensorRT 11.4 differed by 2.9e-5.
+    # Omitting the final positional convolution in the reference changed them by 1.49.
     limit = 0.005
     if evidence_enabled():
         actual = tmp_path / "engine-logits.npy"
