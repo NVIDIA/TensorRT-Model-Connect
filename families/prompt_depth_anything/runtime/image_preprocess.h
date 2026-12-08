@@ -13,6 +13,8 @@ struct PromptDepthAnythingPreprocessConfig {
     std::vector<float> image_mean{0.485F, 0.456F, 0.406F};
     std::vector<float> image_std{0.229F, 0.224F, 0.225F};
 };
+void validate_preprocess_config(const PromptDepthAnythingPreprocessConfig&);
+
 // Contiguous float32 RGB HWC in [0,1], square source only, Pillow resize to CHW.
 std::vector<float>
 preprocess_prompt_depth_anything_image(const float*, std::int32_t, std::int32_t,

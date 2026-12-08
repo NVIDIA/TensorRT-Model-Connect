@@ -30,11 +30,7 @@ PromptDepthAnythingPreprocessConfig parse_config(const std::vector<char>& data) 
     config.input_image_w = json.at("input_image_w").get<std::int32_t>();
     config.image_mean = json.at("image_mean").get<std::vector<float>>();
     config.image_std = json.at("image_std").get<std::vector<float>>();
-    if (config.input_image_h <= 0 || config.input_image_w <= 0 || config.image_mean.size() != 3 ||
-        config.image_std.size() != 3) {
-        throw std::runtime_error(
-            "prompt_depth_anything runtime.json does not match its runtime contract");
-    }
+    validate_preprocess_config(config);
     return config;
 }
 
@@ -54,8 +50,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("prompt_depth_anything does not support --kv-cache-size");
     const auto config_data =
         trtmc::prompt_depth_anything::require_section(context.reader, "runtime.json");
-    const auto plan = trtmc::prompt_depth_anything::require_section(context.reader, "engine.plan");
     auto config = trtmc::prompt_depth_anything::parse_config(config_data);
+    const auto plan = trtmc::prompt_depth_anything::require_section(context.reader, "engine.plan");
     auto engine = trtmc::prompt_depth_anything::load_engine(context.backend, plan);
     return new trtmc::PromptDepthAnythingPipeline(std::move(engine), std::move(config));
 }

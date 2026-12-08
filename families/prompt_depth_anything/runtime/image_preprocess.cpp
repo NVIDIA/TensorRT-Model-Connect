@@ -155,16 +155,20 @@ std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std:
 
 } // namespace
 
+void validate_preprocess_config(const PromptDepthAnythingPreprocessConfig& config) {
+    if (config.input_image_h <= 0 || config.input_image_h != config.input_image_w ||
+        config.image_mean != std::vector<float>{0.485F, 0.456F, 0.406F} ||
+        config.image_std != std::vector<float>{0.229F, 0.224F, 0.225F})
+        throw std::invalid_argument("prompt_depth_anything requires its square ImageNet processor");
+}
+
 std::vector<float>
 preprocess_prompt_depth_anything_image(const float* pixels, std::int32_t height, std::int32_t width,
                                        const PromptDepthAnythingPreprocessConfig& config) {
     if (!pixels || height <= 0 || height != width ||
         width > std::numeric_limits<std::int32_t>::max() / 3)
         throw std::invalid_argument("prompt_depth_anything supports non-empty square RGB images");
-    if (config.input_image_h <= 0 || config.input_image_h != config.input_image_w ||
-        config.image_mean != std::vector<float>{0.485F, 0.456F, 0.406F} ||
-        config.image_std != std::vector<float>{0.229F, 0.224F, 0.225F})
-        throw std::invalid_argument("prompt_depth_anything requires its square ImageNet processor");
+    validate_preprocess_config(config);
     const auto resized = resize_pillow(pixels, height, width, config.input_image_h,
                                        config.input_image_w, PromptDepthAnythingResample::kBicubic);
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
