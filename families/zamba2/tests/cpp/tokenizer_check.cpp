@@ -30,15 +30,17 @@ void require(bool cond, const char* msg) {
 }
 
 template <typename Fn>
-void require_throws(Fn&& fn, const char* msg) {
-    bool threw = false;
+void require_throws(Fn&& fn, const char* expected_substr, const char* msg) {
     try {
         fn();
-    } catch (const std::exception&) {
-        threw = true;
+    } catch (const std::exception& exc) {
+        if (std::string_view(exc.what()).find(expected_substr) == std::string_view::npos) {
+            throw std::runtime_error(std::string(msg) + " (unexpected diagnostic: " + exc.what() +
+                                     ")");
+        }
+        return;
     }
-    if (!threw)
-        throw std::runtime_error(msg);
+    throw std::runtime_error(msg);
 }
 
 Json make_minimal_tokenizer_json() {
@@ -130,17 +132,26 @@ Json make_minimal_tokenizer_json() {
 }
 
 void run_unit_tests() {
-    // JSON duplicate key rejection
-    require_throws([] { (void)parse_no_duplicates(R"({"a":1,"a":2})"); },
+    // JSON duplicate key & raw NUL rejection (escaped \u0000 remains valid).
+    require_throws([] { (void)parse_no_duplicates(R"({"a":1,"a":2})"); }, "Repeated Zamba2 JSON",
                    "duplicate JSON key must throw");
+    {
+        const std::string with_nul = std::string("{\"a\":1}") + '\0' + "trailing";
+        require_throws([&] { (void)parse_no_duplicates(with_nul); }, "raw NUL byte",
+                       "raw NUL byte must throw");
+        const auto escaped = parse_no_duplicates(R"({"s":"\u0000"})");
+        require(escaped.at("s").get<std::string>() == std::string(1, '\0'),
+                "escaped \\u0000 must still parse");
+    }
 
     // Greedy argmax & non-finite check (including padded embedding vocab > tokenizer vocab)
     const float logits[] = {-1.0f, 2.5f, 2.5f, 9.0f};
     require(greedy_token(logits, 3) == 1, "greedy_token must restrict argmax to tokenizer vocab");
     const float bad[] = {1.0f, std::numeric_limits<float>::quiet_NaN()};
-    require_throws([&] { (void)greedy_token(bad, 2); }, "NaN logits must throw");
+    require_throws([&] { (void)greedy_token(bad, 2); }, "Non-finite", "NaN logits must throw");
     const float inf_logits[] = {1.0f, std::numeric_limits<float>::infinity()};
-    require_throws([&] { (void)greedy_token(inf_logits, 2); }, "Inf logits must throw");
+    require_throws([&] { (void)greedy_token(inf_logits, 2); }, "Non-finite",
+                   "Inf logits must throw");
 
     // Minimal SentencePiece BPE tokenizer
     const Json spec = make_minimal_tokenizer_json();
@@ -174,29 +185,64 @@ void run_unit_tests() {
             "invalid byte run replaces every byte in run");
 
     // Token budget enforcement (including pre-allocation bound).
-    require_throws([&] { (void)tok.encode("ab c", 2, true); }, "budget overflow must throw");
-    require_throws([&] { (void)tok.encode(std::string(10000, 'a'), 4, true); },
+    require_throws([&] { (void)tok.encode("ab c", 2, true); }, "token budget",
+                   "budget overflow must throw");
+    require_throws([&] { (void)tok.encode(std::string(10000, 'a'), 4, true); }, "token budget",
                    "huge prompt over budget must throw");
 
-    // Reject invalid tokenizer mutations.
+    // Reject invalid tokenizer mutations with expected diagnostic verification.
     {
         Json bad_ver = spec;
         bad_ver["version"] = "2.0";
-        require_throws([&] { Tokenizer(bad_ver.dump(), 512, 1); }, "bad version must throw");
+        require_throws([&] { Tokenizer(bad_ver.dump(), 512, 1); }, "version 1.0",
+                       "bad version must throw");
     }
     {
         Json mixed = spec;
         mixed["model"]["merges"] = Json::array({"a b", Json::array({"a", "b"})});
-        require_throws([&] { Tokenizer(mixed.dump(), 512, 1); }, "mixed merges must throw");
+        require_throws([&] { Tokenizer(mixed.dump(), 512, 1); }, "merge",
+                       "mixed merges must throw");
     }
     {
         Json bad_bos = spec;
-        require_throws([&] { Tokenizer(bad_bos.dump(), 512, 2); }, "BOS mismatch must throw");
+        require_throws([&] { Tokenizer(bad_bos.dump(), 512, 2); }, "BOS does not match",
+                       "BOS mismatch must throw");
     }
     {
         Json too_small = spec;
-        require_throws([&] { Tokenizer(too_small.dump(), 10, 1); },
+        require_throws([&] { Tokenizer(too_small.dump(), 10, 1); }, "vocab",
                        "vocab > model_vocab_size must throw");
+    }
+    {
+        Json bad_seq = spec;
+        bad_seq["post_processor"]["single"][1]["Sequence"]["id"] = "B";
+        require_throws([&] { Tokenizer(bad_seq.dump(), 512, 1); }, "single template",
+                       "TemplateProcessing Sequence id != A must throw");
+    }
+    {
+        Json missing_tid = spec;
+        missing_tid["post_processor"]["single"][0]["SpecialToken"].erase("type_id");
+        require_throws([&] { Tokenizer(missing_tid.dump(), 512, 1); }, "single template",
+                       "missing SpecialToken type_id must throw");
+    }
+    {
+        Json neg_tid = spec;
+        neg_tid["post_processor"]["single"][1]["Sequence"]["type_id"] = -1;
+        require_throws([&] { Tokenizer(neg_tid.dump(), 512, 1); }, "single template",
+                       "negative Sequence type_id must throw");
+    }
+    {
+        Json bad_tokens = spec;
+        bad_tokens["post_processor"]["special_tokens"]["<|im_start|>"]["tokens"] =
+            Json::array({"wrong"});
+        require_throws([&] { Tokenizer(bad_tokens.dump(), 512, 1); }, "special_tokens BOS entry",
+                       "mismatched special_tokens BOS tokens must throw");
+    }
+    {
+        Json float_strip = spec;
+        float_strip["decoder"]["decoders"][3]["start"] = 1.0;
+        require_throws([&] { Tokenizer(float_strip.dump(), 512, 1); }, "decoder layout",
+                       "float Strip start count must throw");
     }
     {
         Json bad_id = spec;
@@ -207,7 +253,7 @@ void run_unit_tests() {
                                           {"rstrip", false},
                                           {"normalized", false},
                                           {"special", true}});
-        require_throws([&] { Tokenizer(bad_id.dump(), 2000, 1); },
+        require_throws([&] { Tokenizer(bad_id.dump(), 2000, 1); }, "contiguous",
                        "noncontiguous added token ID must throw");
     }
 }

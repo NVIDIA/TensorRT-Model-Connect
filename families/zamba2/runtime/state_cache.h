@@ -48,6 +48,7 @@ class StateCache {
     std::int32_t length_ = 0;
     std::int32_t write_index_ = 0;
     std::int32_t valid_rows_ = 0;
+    bool valid_ = false;
     std::vector<std::int32_t> positions_;
     std::vector<std::int32_t> key_positions_;
 

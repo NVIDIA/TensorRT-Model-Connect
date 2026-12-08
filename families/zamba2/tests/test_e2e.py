@@ -50,7 +50,8 @@ def _require_selected(case_name: str, request) -> None:
             if (getattr(item, "originalname", "") or "").endswith("e2e")
             and "case_name" in (params := getattr(getattr(item, "callspec", None), "params", {}))
         }
-        if model_filters or not testcase_filters & collected:
+        own_names = {MANIFEST["family"], MANIFEST["name"], case_name}
+        if not (testcase_filters & collected) or (model_filters and model_filters <= own_names):
             pytest.fail(
                 f"Requested testcase does not match any selected E2E case: {testcase_filters}"
             )
@@ -180,8 +181,9 @@ def _check_real_tokenizer_parity(
     assert res["encode"][0]["with_special"] == prompt_ids
     for text, got in zip(cases["encode"], res["encode"], strict=True):
         assert got["with_special"] == raw_tok.encode(text, add_special_tokens=True).ids
-    for idx, got in enumerate(res["decode"]):
-        assert got["skip"] == raw_tok.decode([idx], skip_special_tokens=True)
+    for ids, got in zip(cases["decode"], res["decode"], strict=True):
+        assert got["skip"] == raw_tok.decode(ids, skip_special_tokens=True)
+        assert got["keep"] == raw_tok.decode(ids, skip_special_tokens=False)
 
 
 @pytest.mark.parametrize("case_name", [CASE["name"]])
@@ -307,7 +309,20 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    expected_answer = "the capital city of france is paris."
+    norm_ref = " ".join(reference_text.split()).casefold()
+    norm_native = " ".join(native_text.split()).casefold()
+    answer_matches = norm_ref == expected_answer and norm_native == expected_answer
     checks = [
+        {
+            "label": "Completion answers the capital of France",
+            "name": "exact_answer",
+            "scope": "independent_reference",
+            "actual": int(answer_matches),
+            "operator": "==",
+            "expected": 1,
+            "passed": answer_matches,
+        },
         {
             "label": "Exact generated token IDs (C++ SDK)",
             "name": "token_ids",
@@ -376,7 +391,8 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     )
 
     with evidence_stage("comparison"):
-        assert reference_text.strip(), "Reference completion must contain visible text"
+        assert norm_ref == expected_answer, f"Unexpected reference answer: {reference_text!r}"
+        assert norm_native == expected_answer, f"Unexpected native answer: {native_text!r}"
         assert native_ids == reference_ids
         assert native_text == reference_text
         assert native_c["token_ids"] == reference_ids

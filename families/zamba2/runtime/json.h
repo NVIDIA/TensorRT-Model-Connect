@@ -14,6 +14,8 @@
 namespace trtmc::zamba2 {
 
 inline nlohmann::json parse_no_duplicates(std::string_view serialized) {
+    if (serialized.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("Zamba2 JSON contains raw NUL byte");
     std::vector<std::unordered_set<std::string>> keys;
     return nlohmann::json::parse(
         serialized, [&](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed) {

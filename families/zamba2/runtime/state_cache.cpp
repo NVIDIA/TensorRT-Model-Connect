@@ -143,21 +143,26 @@ void StateCache::bind(ITrtModule& module) const {
 }
 
 void StateCache::reset() {
+    valid_ = false;
     length_ = 0;
     write_index_ = 0;
     valid_rows_ = 0;
+    auto checked_memset = [&](DeviceTensor& buf, const char* what) {
+        const cudaError_t err = cudaMemsetAsync(buf.data(), 0, buf.nbytes(), stream_);
+        if (err != cudaSuccess) {
+            (void)cudaStreamSynchronize(stream_);
+            check_cuda(err, what);
+        }
+    };
     for (std::int32_t l = 0; l < layers_; ++l) {
         const auto idx = static_cast<std::size_t>(l);
-        check_cuda(cudaMemsetAsync(conv_in_[idx].data(), 0, conv_in_[idx].nbytes(), stream_),
-                   "memset conv_in");
-        check_cuda(cudaMemsetAsync(conv_out_[idx].data(), 0, conv_out_[idx].nbytes(), stream_),
-                   "memset conv_out");
-        check_cuda(cudaMemsetAsync(ssm_in_[idx].data(), 0, ssm_in_[idx].nbytes(), stream_),
-                   "memset ssm_in");
-        check_cuda(cudaMemsetAsync(ssm_out_[idx].data(), 0, ssm_out_[idx].nbytes(), stream_),
-                   "memset ssm_out");
+        checked_memset(conv_in_[idx], "memset conv_in");
+        checked_memset(conv_out_[idx], "memset conv_out");
+        checked_memset(ssm_in_[idx], "memset ssm_in");
+        checked_memset(ssm_out_[idx], "memset ssm_out");
     }
     check_cuda(cudaStreamSynchronize(stream_), "sync reset");
+    valid_ = true;
 }
 
 std::int32_t StateCache::active_rows(std::int32_t valid_rows) const {
@@ -169,6 +174,8 @@ std::int32_t StateCache::active_rows(std::int32_t valid_rows) const {
 }
 
 void StateCache::prepare(TensorMap& inputs, std::int32_t tokens) {
+    if (!valid_)
+        throw std::logic_error("Zamba2 state cache must be reset before use");
     if (tokens <= 0 || tokens > capacity_ - length_)
         throw std::invalid_argument("Zamba2 sequence exceeds bundle sequence capacity");
     write_index_ = length_;
@@ -183,12 +190,18 @@ void StateCache::prepare(TensorMap& inputs, std::int32_t tokens) {
 }
 
 void StateCache::commit(std::int32_t tokens) {
+    if (!valid_)
+        throw std::logic_error("Zamba2 state cache must be reset before commit");
     if (tokens <= 0 || length_ + tokens != valid_rows_)
         throw std::logic_error("Zamba2 state commit does not match prepared step");
     for (std::int32_t l = 0; l < layers_; ++l) {
         const auto idx = static_cast<std::size_t>(l);
-        conv_in_[idx].copy_from(conv_out_[idx]);
-        ssm_in_[idx].copy_from(ssm_out_[idx]);
+        if (!conv_in_[idx].copy_from(conv_out_[idx]) || !ssm_in_[idx].copy_from(ssm_out_[idx])) {
+            valid_ = false;
+            (void)cudaStreamSynchronize(stream_);
+            throw std::runtime_error("Zamba2 recurrent state copy failed for layer " +
+                                     std::to_string(l));
+        }
     }
     length_ = valid_rows_;
 }

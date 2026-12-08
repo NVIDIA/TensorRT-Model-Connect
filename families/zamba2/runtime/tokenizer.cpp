@@ -139,7 +139,9 @@ void validate_layout(const Json& root) {
 
     const Json expected_decoder = Json::parse(
         R"({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"\u2581"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]})");
-    if (!root.contains("decoder") || root.at("decoder") != expected_decoder)
+    if (!root.contains("decoder") || root.at("decoder") != expected_decoder ||
+        !root.at("decoder").at("decoders")[3].at("start").is_number_unsigned() ||
+        !root.at("decoder").at("decoders")[3].at("stop").is_number_unsigned())
         throw std::invalid_argument("Unsupported Zamba2 tokenizer decoder layout");
 
     if (!root.contains("model") || !root.at("model").is_object())
@@ -309,14 +311,25 @@ Tokenizer::Tokenizer(std::string_view json_text, std::int32_t model_vocab_size,
     const auto& single = post.at("single");
     if (!single[0].is_object() || single[0].size() != 1 || !single[0].contains("SpecialToken") ||
         !single[0].at("SpecialToken").is_object() || !single[0].at("SpecialToken").contains("id") ||
-        !single[0].at("SpecialToken").at("id").is_string() || !single[1].is_object() ||
-        single[1].size() != 1 || !single[1].contains("Sequence"))
+        !single[0].at("SpecialToken").at("id").is_string() ||
+        !single[0].at("SpecialToken").contains("type_id") ||
+        !single[0].at("SpecialToken").at("type_id").is_number_unsigned() ||
+        !single[1].is_object() || single[1].size() != 1 || !single[1].contains("Sequence") ||
+        !single[1].at("Sequence").is_object() || !single[1].at("Sequence").contains("id") ||
+        !single[1].at("Sequence").at("id").is_string() ||
+        single[1].at("Sequence").at("id").get<std::string_view>() != "A" ||
+        !single[1].at("Sequence").contains("type_id") ||
+        !single[1].at("Sequence").at("type_id").is_number_unsigned())
         throw std::invalid_argument("Unsupported Zamba2 TemplateProcessing single template");
     const auto bos_key = single[0].at("SpecialToken").at("id").get<std::string>();
     const auto& specials = post.at("special_tokens");
     if (!specials.contains(bos_key) || !specials.at(bos_key).is_object() ||
         !specials.at(bos_key).contains("ids") || !specials.at(bos_key).at("ids").is_array() ||
-        specials.at(bos_key).at("ids").size() != 1)
+        specials.at(bos_key).at("ids").size() != 1 || !specials.at(bos_key).contains("tokens") ||
+        !specials.at(bos_key).at("tokens").is_array() ||
+        specials.at(bos_key).at("tokens").size() != 1 ||
+        !specials.at(bos_key).at("tokens")[0].is_string() ||
+        specials.at(bos_key).at("tokens")[0].get<std::string_view>() != bos_key)
         throw std::invalid_argument("Invalid Zamba2 post_processor special_tokens BOS entry");
     const auto post_bos =
         require_nonneg_id(specials.at(bos_key).at("ids")[0], vocab_size(), "post_processor BOS");
@@ -328,10 +341,29 @@ void Tokenizer::encode_bpe_segment(std::string_view segment, std::vector<std::in
                                    std::size_t max_tokens) const {
     if (segment.empty())
         return;
+    if (out.size() >= max_tokens)
+        throw std::invalid_argument("Zamba2 prompt exceeds the token budget");
+    const std::size_t remaining = max_tokens - out.size();
+    constexpr std::size_t kMaxSegmentBytes = 1ULL << 20;
+    const std::size_t max_seg_bytes = remaining > kMaxSegmentBytes / max_token_bytes_
+                                          ? kMaxSegmentBytes
+                                          : remaining * max_token_bytes_;
+    if (segment.size() > max_seg_bytes)
+        throw std::invalid_argument("Zamba2 prompt exceeds the token budget");
 
     // Normalizer: Prepend("▁"), then Replace(" " -> "▁").
+    std::size_t spaces = 0;
+    for (char ch : segment) {
+        if (ch == ' ')
+            ++spaces;
+    }
+    const std::size_t norm_size =
+        kMetaspace.size() + segment.size() + spaces * (kMetaspace.size() - 1);
+    if (norm_size > kMaxSegmentBytes * kMetaspace.size() ||
+        norm_size >= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        throw std::invalid_argument("Zamba2 prompt exceeds the segment size limit");
     std::string normalized;
-    normalized.reserve(kMetaspace.size() + segment.size() * 3);
+    normalized.reserve(norm_size);
     normalized.append(kMetaspace);
     for (char ch : segment) {
         if (ch == ' ')
@@ -454,12 +486,21 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     }
 
     // Split text around added_tokens (leftmost, longest-first at each position).
+    constexpr std::size_t kMaxSpanBytes = 1ULL << 20;
     std::size_t cursor = 0;
     std::size_t seg_start = 0;
     while (cursor < text.size()) {
+        const std::size_t remaining = max_tokens > ids.size() ? max_tokens - ids.size() : 0;
+        const std::size_t span_cap = remaining > kMaxSpanBytes / max_token_bytes_
+                                         ? kMaxSpanBytes
+                                         : remaining * max_token_bytes_;
+        if (cursor - seg_start > span_cap)
+            throw std::invalid_argument("Zamba2 prompt exceeds the token budget");
         const AddedToken* matched = nullptr;
+        const char lead = text[cursor];
         for (const auto& tok : added_tokens_) {
-            if (cursor + tok.content.size() <= text.size() &&
+            if (!tok.content.empty() && tok.content[0] == lead &&
+                cursor + tok.content.size() <= text.size() &&
                 text.substr(cursor, tok.content.size()) == tok.content) {
                 matched = &tok;
                 break;

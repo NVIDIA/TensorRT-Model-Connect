@@ -143,16 +143,27 @@ def _check_tokenizer_layout(tokenizer: dict, cfg: Config) -> None:
         or len(single) != 2
         or not isinstance(single[0], dict)
         or list(single[0].keys()) != ["SpecialToken"]
+        or not isinstance(single[0]["SpecialToken"], dict)
         or not isinstance(single[1], dict)
         or list(single[1].keys()) != ["Sequence"]
+        or not isinstance(single[1]["Sequence"], dict)
+        or single[1]["Sequence"].get("id") != "A"
         or not isinstance(specials, dict)
     ):
         raise ValueError("Unsupported Zamba2 TemplateProcessing single template")
+    for entry_key, entry in (
+        ("SpecialToken", single[0]["SpecialToken"]),
+        ("Sequence", single[1]["Sequence"]),
+    ):
+        type_id = entry.get("type_id")
+        if type(type_id) is not int or type_id < 0:
+            raise ValueError(f"Unsupported Zamba2 TemplateProcessing {entry_key} type_id")
     bos_key = single[0]["SpecialToken"].get("id")
     bos_spec = specials.get(bos_key) if isinstance(bos_key, str) else None
     if (
         not isinstance(bos_spec, dict)
         or bos_spec.get("ids") != [cfg.bos]
+        or bos_spec.get("tokens") != [bos_key]
         or all_tokens.get(bos_key) != cfg.bos
     ):
         raise ValueError("Zamba2 post_processor BOS token does not match config.bos_token_id")
@@ -183,14 +194,33 @@ def build(request, writer) -> None:
     ):
         raise ValueError("Zamba2 requires a single BF16 sequence with fixed KV and Mamba-2 states")
 
+    import json
+
     from tokenizers import Tokenizer
 
     directory = Path(request.model_dir)
     config = read_config(read_json(directory / "config.json"), request.max_sequence_length)
-    tokenizer_raw = read_json(directory / "tokenizer.json")
+    max_tok_bytes = 64 << 20
+    with (directory / "tokenizer.json").open("rb") as tok_file:
+        tokenizer_bytes = tok_file.read(max_tok_bytes + 1)
+    if len(tokenizer_bytes) == 0 or len(tokenizer_bytes) > max_tok_bytes:
+        raise ValueError("Zamba2 tokenizer.json exceeds the 64 MiB bundle section limit")
+    tokenizer_text = tokenizer_bytes.decode("utf-8")
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Repeated JSON key {key!r}")
+            result[key] = value
+        return result
+
+    tokenizer_raw = json.loads(tokenizer_text, object_pairs_hook=unique_object)
+    if not isinstance(tokenizer_raw, dict):
+        raise ValueError("Expected JSON object in tokenizer.json")
     _check_tokenizer_layout(tokenizer_raw, config)
 
-    tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+    tokenizer = Tokenizer.from_str(tokenizer_text)
     if max(tokenizer.get_vocab().values(), default=-1) >= config.vocab:
         raise ValueError("Zamba2 tokenizer IDs exceed the embedding vocabulary")
     if tokenizer.id_to_token(config.bos) is None or tokenizer.id_to_token(config.eos) is None:
@@ -200,9 +230,6 @@ def build(request, writer) -> None:
 
     weights = load_weights(directory, tensor_shapes(config))
     plan = build_engine(config, weights, request.verbose)
-    tokenizer_bytes = (directory / "tokenizer.json").read_bytes()
-    if len(tokenizer_bytes) == 0 or len(tokenizer_bytes) > (64 << 20):
-        raise ValueError("Zamba2 tokenizer.json exceeds the 64 MiB bundle section limit")
     if len(plan) == 0 or len(plan) > (64 << 30):
         raise ValueError("Zamba2 engine.plan exceeds the 64 GiB bundle section limit")
 

@@ -160,15 +160,25 @@ class _Network:
         return self.mul(self.mul(x, self.scalar(0.5, len(tuple(x.shape)))), one_plus)
 
     def stable_softplus_fp32(self, x: trt.ITensor) -> trt.ITensor:
-        """Overflow-free softplus(x) = max(x, 0) + log(1 + exp(-|x|)) in FP32."""
+        """Overflow-free FP32 softplus with cancellation-safe log1p across all x."""
         rank = len(tuple(x.shape))
         zero = self.scalar(0.0, rank)
         one = self.scalar(1.0, rank)
         pos = self.binary(x, zero, trt.ElementWiseOperation.MAX)
         abs_x = self.network.add_unary(x, trt.UnaryOperation.ABS).get_output(0)
         neg_abs = self.network.add_unary(abs_x, trt.UnaryOperation.NEG).get_output(0)
-        exp_neg = self.network.add_unary(neg_abs, trt.UnaryOperation.EXP).get_output(0)
-        log1p = self.network.add_unary(self.add(one, exp_neg), trt.UnaryOperation.LOG).get_output(0)
+        u = self.network.add_unary(neg_abs, trt.UnaryOperation.EXP).get_output(0)
+        # Higham's log1p(u): when 1 + u == 1 in FP32, log1p(u) == u; otherwise u * log(1+u) / ((1+u) - 1).
+        y = self.add(one, u)
+        dy = self.binary(y, one, trt.ElementWiseOperation.SUB)
+        exact_one = self.binary(y, one, trt.ElementWiseOperation.EQUAL)
+        safe_dy = self.network.add_select(exact_one, one, dy).get_output(0)
+        log_y = self.network.add_unary(y, trt.UnaryOperation.LOG).get_output(0)
+        log1p = self.network.add_select(
+            exact_one,
+            u,
+            self.binary(self.mul(u, log_y), safe_dy, trt.ElementWiseOperation.DIV),
+        ).get_output(0)
         return self.add(pos, log1p)
 
     def gated_group_rms_norm(
@@ -181,36 +191,81 @@ class _Network:
         epsilon: float,
     ) -> trt.ITensor:
         """Zamba2RMSNormGated: weight * group_rms_norm(y * silu(gate))."""
-        # Rescale y and silu(gate) separately per group before multiplying so large finite
-        # operands (e.g. y ~ 1e30, gate ~ 1e30) cannot overflow y * silu(gate) to inf.
+        # Signed log-magnitudes shifted by per-group M = max(max_{nz}(log|y| + log|silu(g)|), 0)
+        # using log|silu(g)| = log|g| - softplus(-g) so neither huge products, disjoint zeros,
+        # subnormal inputs, nor large negative gates (-120) can overflow, underflow, or divide 0/0.
         y_grp = self.reshape(y_fp32, (-1, n_groups, group_size))
-        g_grp = self.reshape(self.silu_fp32(gate), (-1, n_groups, group_size))
+        g_raw = self.reshape(self.cast(gate, trt.float32), (-1, n_groups, group_size))
+        zero = self.scalar(0.0, 3)
         one = self.scalar(1.0, 3)
-        y_max = self.network.add_reduce(
-            self.network.add_unary(y_grp, trt.UnaryOperation.ABS).get_output(0),
-            trt.ReduceOperation.MAX,
-            1 << 2,
-            True,
-        ).get_output(0)
-        g_max = self.network.add_reduce(
-            self.network.add_unary(g_grp, trt.UnaryOperation.ABS).get_output(0),
-            trt.ReduceOperation.MAX,
-            1 << 2,
-            True,
-        ).get_output(0)
-        y_scale = self.binary(y_max, one, trt.ElementWiseOperation.MAX)
-        g_scale = self.binary(g_max, one, trt.ElementWiseOperation.MAX)
-        normed = self.mul(
-            self.binary(y_grp, y_scale, trt.ElementWiseOperation.DIV),
-            self.binary(g_grp, g_scale, trt.ElementWiseOperation.DIV),
+        neg_one = self.scalar(-1.0, 3)
+        tiny = self.scalar(1.0e-38, 3)
+        sub_thresh = self.scalar(1.0e-30, 3)
+        sub_boost = self.scalar(1.0e30, 3)
+        log_boost = self.scalar(math.log(1.0e30), 3)
+        y_abs = self.network.add_unary(y_grp, trt.UnaryOperation.ABS).get_output(0)
+        g_abs = self.network.add_unary(g_raw, trt.UnaryOperation.ABS).get_output(0)
+        nz_y = self.binary(y_abs, zero, trt.ElementWiseOperation.GREATER)
+        nz_g = self.binary(g_abs, zero, trt.ElementWiseOperation.GREATER)
+        nz = self.binary(nz_y, nz_g, trt.ElementWiseOperation.AND)
+
+        # Boost subnormal inputs (<1e-30) by 1e30 before log, then subtract log(1e30).
+        sub_y = self.binary(y_abs, sub_thresh, trt.ElementWiseOperation.LESS)
+        y_shifted = self.network.add_select(sub_y, self.mul(y_abs, sub_boost), y_abs).get_output(0)
+        log_y = self.binary(
+            self.network.add_unary(
+                self.binary(y_shifted, tiny, trt.ElementWiseOperation.MAX), trt.UnaryOperation.LOG
+            ).get_output(0),
+            self.network.add_select(sub_y, log_boost, zero).get_output(0),
+            trt.ElementWiseOperation.SUB,
         )
+        sub_g = self.binary(g_abs, sub_thresh, trt.ElementWiseOperation.LESS)
+        g_shifted = self.network.add_select(sub_g, self.mul(g_abs, sub_boost), g_abs).get_output(0)
+        log_g_abs = self.binary(
+            self.network.add_unary(
+                self.binary(g_shifted, tiny, trt.ElementWiseOperation.MAX), trt.UnaryOperation.LOG
+            ).get_output(0),
+            self.network.add_select(sub_g, log_boost, zero).get_output(0),
+            trt.ElementWiseOperation.SUB,
+        )
+        neg_g = self.network.add_unary(g_raw, trt.UnaryOperation.NEG).get_output(0)
+        log_g = self.binary(log_g_abs, self.stable_softplus_fp32(neg_g), trt.ElementWiseOperation.SUB)
+        log_sum = self.add(log_y, log_g)
+        log_prod_for_max = self.network.add_select(
+            nz, log_sum, self.scalar(-200.0, 3)
+        ).get_output(0)
+        max_log = self.network.add_reduce(
+            log_prod_for_max, trt.ReduceOperation.MAX, 1 << 2, True
+        ).get_output(0)
+        clamped_log = self.binary(max_log, zero, trt.ElementWiseOperation.MAX)
+
+        shifted = self.binary(
+            self.binary(log_sum, clamped_log, trt.ElementWiseOperation.SUB),
+            self.scalar(-88.0, 3),
+            trt.ElementWiseOperation.MAX,
+        )
+        mag = self.network.add_unary(shifted, trt.UnaryOperation.EXP).get_output(0)
+        y_sign = self.network.add_select(
+            self.binary(y_grp, zero, trt.ElementWiseOperation.LESS), neg_one, one
+        ).get_output(0)
+        g_sign = self.network.add_select(
+            self.binary(g_raw, zero, trt.ElementWiseOperation.LESS), neg_one, one
+        ).get_output(0)
+        sign = self.mul(y_sign, g_sign)
+        normed = self.network.add_select(nz, self.mul(sign, mag), zero).get_output(0)
+
         mean = self.network.add_reduce(
             self.mul(normed, normed), trt.ReduceOperation.AVG, 1 << 2, True
         ).get_output(0)
-        scaled_eps = self.binary(self.scalar(epsilon, 3), y_scale, trt.ElementWiseOperation.DIV)
-        scaled_eps = self.binary(scaled_eps, y_scale, trt.ElementWiseOperation.DIV)
-        scaled_eps = self.binary(scaled_eps, g_scale, trt.ElementWiseOperation.DIV)
-        scaled_eps = self.binary(scaled_eps, g_scale, trt.ElementWiseOperation.DIV)
+        eps_exp = self.binary(
+            self.mul(clamped_log, self.scalar(-2.0, 3)),
+            self.scalar(-88.0, 3),
+            trt.ElementWiseOperation.MAX,
+        )
+        scaled_eps = self.mul(
+            self.scalar(epsilon, 3),
+            self.network.add_unary(eps_exp, trt.UnaryOperation.EXP).get_output(0),
+        )
         root = self.network.add_unary(
             self.add(mean, scaled_eps), trt.UnaryOperation.SQRT
         ).get_output(0)
@@ -323,40 +378,57 @@ def _attention(
         1 << 4,
         True,
     ).get_output(0)
-    k_max = net.network.add_reduce(
+    # Normalize each key position independently, then scale each query row only by the max
+    # key scale over keys visible to that query so causally masked future keys cannot affect
+    # earlier queries' scaling or scores.
+    k_max_pos = net.network.add_reduce(
         net.network.add_unary(k_fp32, trt.UnaryOperation.ABS).get_output(0),
         trt.ReduceOperation.MAX,
         1 << 4,
         True,
     ).get_output(0)
-    q_scale = net.binary(q_max, net.scalar(1.0, 5), trt.ElementWiseOperation.MAX)
-    k_scale = net.binary(k_max, net.scalar(1.0, 5), trt.ElementWiseOperation.MAX)
+    one5 = net.scalar(1.0, 5)
+    q_scale = net.binary(q_max, one5, trt.ElementWiseOperation.MAX)
+    k_scale_pos = net.binary(k_max_pos, one5, trt.ElementWiseOperation.MAX)
     q_norm = net.binary(q_fp32, q_scale, trt.ElementWiseOperation.DIV)
-    k_norm = net.binary(k_fp32, k_scale, trt.ElementWiseOperation.DIV)
+    k_norm = net.binary(k_fp32, k_scale_pos, trt.ElementWiseOperation.DIV)
+
+    k_scale_t = net.shuffle(k_scale_pos, transpose=(0, 1, 2, 4, 3))
+    visible_k_scales = net.network.add_select(mask, k_scale_t, one5).get_output(0)
+    visible_k_scale = net.network.add_reduce(
+        visible_k_scales, trt.ReduceOperation.MAX, 1 << 4, True
+    ).get_output(0)
+    rel_k_scale = net.binary(k_scale_t, visible_k_scale, trt.ElementWiseOperation.DIV)
 
     # Zamba2 scales attention by (attention_head_dim / 2) ** -0.5 because input width is 2 * hidden_size.
     divisor = math.sqrt(head_dim / 2.0)
-    scores = net.mul(net.matmul(q_norm, k_norm, transpose_b=True), net.scalar(1.0 / divisor, 5))
-    score_cap = net.scalar(1.0e30, 5)
+    unit_scores = net.mul(net.matmul(q_norm, k_norm, transpose_b=True), net.scalar(1.0 / divisor, 5))
+    scaled_scores = net.mul(unit_scores, rel_k_scale)
+    masked_scaled = net.network.add_select(
+        mask, scaled_scores, net.scalar(_MASKED_SCORE, 5)
+    ).get_output(0)
+    row_max = net.network.add_reduce(
+        masked_scaled, trt.ReduceOperation.MAX, 1 << 4, True
+    ).get_output(0)
+    # Non-positive differences preserve every distinct positive winner without capping ties.
+    diff = net.binary(masked_scaled, row_max, trt.ElementWiseOperation.SUB)
     score_floor = net.scalar(-1.0e30, 5)
-    scores = net.mul(scores, q_scale)
-    scores = net.binary(
-        net.binary(scores, score_cap, trt.ElementWiseOperation.MIN),
-        score_floor,
-        trt.ElementWiseOperation.MAX,
-    )
-    k_scale_t = net.shuffle(k_scale, transpose=(0, 1, 2, 4, 3))
-    scores = net.mul(scores, k_scale_t)
-    scores = net.binary(
-        net.binary(scores, score_cap, trt.ElementWiseOperation.MIN),
-        score_floor,
-        trt.ElementWiseOperation.MAX,
-    )
-    scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 5)).get_output(0)
+    diff = net.binary(net.mul(diff, q_scale), score_floor, trt.ElementWiseOperation.MAX)
+    diff = net.binary(net.mul(diff, visible_k_scale), score_floor, trt.ElementWiseOperation.MAX)
+    scores = net.network.add_select(mask, diff, net.scalar(_MASKED_SCORE, 5)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4
     probabilities = softmax.get_output(0)
-    context = net.matmul(probabilities, net.cast(values, trt.float32))
+    # Clamp V to finite BF16 range so an overflowing future token cannot create 0 * inf = NaN
+    # when multiplied by zero probability on causally earlier query rows.
+    bf16_max = net.scalar(3.38953138e38, 5)
+    bf16_min = net.scalar(-3.38953138e38, 5)
+    v_fp32 = net.binary(
+        net.binary(net.cast(values, trt.float32), bf16_max, trt.ElementWiseOperation.MIN),
+        bf16_min,
+        trt.ElementWiseOperation.MAX,
+    )
+    context = net.matmul(probabilities, v_fp32)
     return net.reshape(net.cast(context, net.dtype), (1, cfg.heads, -1, head_dim))
 
 
@@ -504,23 +576,33 @@ def _chunked_ssd(
 
     cb = _rescaled_matmul_3d(net, c, b, transpose_b=True)
     cb_masked = net.network.add_select(causal_bool, cb, net.scalar(0.0, 3)).get_output(0)
-    dt_safe = net.binary(dt, net.scalar(1.0e15, 2), trt.ElementWiseOperation.MIN)
     cap_hi = net.scalar(1.0e30, 3)
     cap_lo = net.scalar(-1.0e30, 3)
-    scores = net.mul(net.mul(decay, cb_masked), net.reshape(dt_safe, (num_heads, 1, -1)))
-    scores = net.binary(
-        net.binary(scores, cap_hi, trt.ElementWiseOperation.MIN),
-        cap_lo,
-        trt.ElementWiseOperation.MAX,
+    # Form dt * x without clipping dt so finite products like dt=1e16, x=1e-16 stay exact,
+    # while bounding only truly overflowing dt * x products to [-1e30, 1e30].
+    dt_3d = net.reshape(dt, (num_heads, -1, 1))
+    dt_scale = net.binary(dt_3d, net.scalar(1.0, 3), trt.ElementWiseOperation.MAX)
+    dt_unit = net.binary(dt_3d, dt_scale, trt.ElementWiseOperation.DIV)
+    x_dt_unit = net.mul(x, dt_unit)
+    limit = net.binary(cap_hi, dt_scale, trt.ElementWiseOperation.DIV)
+    neg_limit = net.network.add_unary(limit, trt.UnaryOperation.NEG).get_output(0)
+    dt_x = net.mul(
+        net.binary(
+            net.binary(x_dt_unit, limit, trt.ElementWiseOperation.MIN),
+            neg_limit,
+            trt.ElementWiseOperation.MAX,
+        ),
+        dt_scale,
     )
 
+    scores = net.mul(decay, cb_masked)
     skip = net.constant(np.asarray(d_values, dtype=np.float32).reshape(num_heads, 1, 1))
     c_state = _rescaled_matmul_3d(net, c, state, transpose_b=True)
     state_out = net.mul(
         net.network.add_unary(gamma_rows, trt.UnaryOperation.EXP).get_output(0),
         c_state,
     )
-    scores_x = _rescaled_matmul_3d(net, scores, x)
+    scores_x = _rescaled_matmul_3d(net, scores, dt_x)
     skip_x = net.binary(
         net.binary(net.mul(skip, x), cap_hi, trt.ElementWiseOperation.MIN),
         cap_lo,
@@ -533,10 +615,9 @@ def _chunked_ssd(
     tail = net.reshape(
         net.dynamic_slice(segsum, (0, last, 0), (num_heads, 1, rows)), (num_heads, -1)
     )
-    weights = net.binary(
-        net.mul(net.network.add_unary(tail, trt.UnaryOperation.EXP).get_output(0), dt_safe),
-        net.scalar(1.0e15, 2),
-        trt.ElementWiseOperation.MIN,
+    tail_decay = net.reshape(
+        net.network.add_unary(tail, trt.UnaryOperation.EXP).get_output(0),
+        (num_heads, -1, 1),
     )
     carried = net.mul(
         net.network.add_unary(net.reshape(total, (num_heads, 1, 1)), trt.UnaryOperation.EXP).get_output(0),
@@ -547,15 +628,11 @@ def _chunked_ssd(
         ),
     )
     weighted_b = net.binary(
-        net.binary(
-            net.mul(b, net.reshape(weights, (num_heads, -1, 1))),
-            cap_hi,
-            trt.ElementWiseOperation.MIN,
-        ),
+        net.binary(net.mul(b, tail_decay), cap_hi, trt.ElementWiseOperation.MIN),
         cap_lo,
         trt.ElementWiseOperation.MAX,
     )
-    delta_state = _rescaled_matmul_3d(net, x, weighted_b, transpose_a=True)
+    delta_state = _rescaled_matmul_3d(net, dt_x, weighted_b, transpose_a=True)
     final_state = net.binary(
         net.binary(net.add(carried, delta_state), cap_hi, trt.ElementWiseOperation.MIN),
         cap_lo,
@@ -574,6 +651,7 @@ def _mamba_mixer(
     ssm_state: trt.ITensor,
     causal_tril: trt.ITensor,
     strict_tril: trt.ITensor,
+    apply_dt_floor: trt.ITensor,
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     rows = net.row_count(normed)
     projected = net.linear(normed, weights[prefix + "mamba.in_proj.weight"])
@@ -623,7 +701,8 @@ def _mamba_mixer(
     dt_in = net.add(net.cast(dt_raw, trt.float32), dt_bias)
     dt = net.stable_softplus_fp32(dt_in)
     if cfg.time_step_min > 0.0:
-        dt = net.binary(dt, net.scalar(cfg.time_step_min, 2), trt.ElementWiseOperation.MAX)
+        dt_floored = net.binary(dt, net.scalar(cfg.time_step_min, 2), trt.ElementWiseOperation.MAX)
+        dt = net.network.add_select(apply_dt_floor, dt_floored, dt).get_output(0)
 
     a_log_f64 = _bf16_bits_to_f32(weights[prefix + "mamba.A_log"]).astype(np.float64)
     a_values = (-np.exp(a_log_f64)).astype(np.float32)
@@ -741,6 +820,16 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
     write_index = network.add_input("cache_write_indices", trt.int32, (1,))
     valid_length = network.add_input("key_value_lengths", trt.int32, (1,))
     key_positions = network.add_input("key_positions", trt.int32, (-1,))
+    is_cached_decode = network.add_input("is_cached_decode", trt.int32, (1,))
+    # Apply time_step_min floor on chunk-scan prefill (is_cached_decode == 0), not cached decode (1).
+    apply_dt_floor = net.reshape(
+        net.binary(
+            is_cached_decode,
+            net.constant(np.array([0], dtype=np.int32)),
+            trt.ElementWiseOperation.EQUAL,
+        ),
+        (1, 1),
+    )
 
     chunk = min(PREFILL_CHUNK, cfg.capacity)
     for maximum in (chunk, 1):
@@ -841,7 +930,16 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
         conv_in = network.add_input(f"conv_state_{layer_idx}", net.dtype, conv_shape)
         ssm_in = network.add_input(f"ssm_state_{layer_idx}", trt.float32, ssm_shape)
         mamba_out, present_conv, present_ssm = _mamba_mixer(
-            net, cfg, weights, mamba_prefix, normed, conv_in, ssm_in, causal_tril, strict_tril
+            net,
+            cfg,
+            weights,
+            mamba_prefix,
+            normed,
+            conv_in,
+            ssm_in,
+            causal_tril,
+            strict_tril,
+            apply_dt_floor,
         )
         present_conv.name = f"present_conv_{layer_idx}"
         network.mark_output(present_conv)

@@ -53,12 +53,28 @@ def test_zamba2_precision_boundaries():
     x_gpu = torch.tensor([[1.0e21, 1.0e21]], dtype=torch.bfloat16, device="cuda")
     x_in = network.add_input("x", trt.bfloat16, tuple(x_gpu.shape))
 
-    y_gpu = torch.tensor([[1.0e30, 1.0e30, 1.0e30, 1.0e30]], dtype=torch.float32, device="cuda")
+    y_gpu = torch.tensor(
+        [
+            [1.0e30, 1.0e30, 1.0e30, 1.0e30],
+            [1.0e30, 0.0, 1.0e30, 1.0e-10],
+            [1.0e-40, 1.0e13, 1.0e-40, -1.0e13],
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
     y_in = network.add_input("y", trt.float32, tuple(y_gpu.shape))
-    g_gpu = torch.tensor([[1.0e30, 1.0e30, 1.0e30, 1.0e30]], dtype=torch.bfloat16, device="cuda")
+    g_gpu = torch.tensor(
+        [
+            [1.0e30, 1.0e30, 1.0e30, 1.0e30],
+            [0.0, 1.0e30, 0.0, 1.0e10],
+            [1.0e38, 1.0e-13, 1.0e38, 1.0e-13],
+        ],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
     g_in = network.add_input("g", trt.bfloat16, tuple(g_gpu.shape))
 
-    dt_gpu = torch.tensor([[100.0, -50.0]], dtype=torch.float32, device="cuda")
+    dt_gpu = torch.tensor([[100.0, -50.0, -15.6, -10.0]], dtype=torch.float32, device="cuda")
     dt_in = network.add_input("dt", trt.float32, tuple(dt_gpu.shape))
 
     gelu_gpu = torch.tensor([[1.5, -0.75]], dtype=torch.bfloat16, device="cuda")
@@ -77,9 +93,9 @@ def test_zamba2_precision_boundaries():
                 net.gated_group_rms_norm(y_in, g_in, bf16_bits([1.0, 1.0, 1.0, 1.0]), 2, 2, 1e-5),
                 trt.float32,
             ),
-            (1, 4),
+            (3, 4),
         ),
-        ("softplus", net.stable_softplus_fp32(dt_in), (1, 2)),
+        ("softplus", net.stable_softplus_fp32(dt_in), (1, 4)),
         ("geglu", net.mul(net.gelu_erf_fp32(gelu_in), net.cast(up_in, trt.float32)), (1, 2)),
         ("linear", net.linear(dot_in, bf16_bits([[1.0, 0.5, 1.0]]), output_dtype=trt.float32), (2, 1)),
     )
@@ -98,13 +114,37 @@ def test_zamba2_precision_boundaries():
     assert not torch.equal(naive_rms, torch.ones((1, 2), device="cuda"))
     torch.testing.assert_close(tensors["rms"], torch.ones((1, 2), device="cuda"), atol=0, rtol=0)
 
-    naive_gated = y_gpu * torch.nn.functional.silu(g_gpu.float())
+    naive_gated = y_gpu[0] * torch.nn.functional.silu(g_gpu[0].float())
     assert torch.isinf(naive_gated.square()).all()
-    torch.testing.assert_close(tensors["gated_rms"], torch.ones((1, 4), device="cuda"), atol=0, rtol=0)
+    assert torch.isfinite(tensors["gated_rms"]).all()
+    # Row 0: aligned huge products -> [1, 1, 1, 1].
+    torch.testing.assert_close(tensors["gated_rms"][0], torch.ones(4, device="cuda"), atol=0, rtol=0)
+    # Row 1: group 0 disjoint zero products ([1e30, 0] * [0, 1e30]) -> [0, 0] (no 0/0 NaN);
+    # group 1 disjoint huge + normal ([1e30, 1e-10] * [0, 1e10]) -> [0, 1 / sqrt(0.5 + 1e-5)].
+    expected_row1 = torch.tensor(
+        [0.0, 0.0, 0.0, 1.0 / (0.5 + 1e-5) ** 0.5], dtype=torch.bfloat16, device="cuda"
+    ).float()
+    torch.testing.assert_close(tensors["gated_rms"][1], expected_row1, atol=1e-2, rtol=1e-2)
+    # Row 2: subnormal * huge (1e-40 * 1e38 = 0.01) alongside +/-1.0 vs FP64 (strict relative check
+    # ensures the subnormal channel stays ~0.014 rather than being clamped up to ~1.0 or zeroed).
+    y2_f64 = y_gpu[2].double().reshape(2, 2)
+    g2_f64 = torch.nn.functional.silu(g_gpu[2].double()).reshape(2, 2)
+    p2_f64 = y2_f64 * g2_f64
+    expected_row2 = (
+        (p2_f64 * torch.rsqrt(p2_f64.square().mean(-1, keepdim=True) + 1e-5))
+        .reshape(4)
+        .to(dtype=torch.bfloat16)
+        .float()
+    )
+    assert tensors["gated_rms"][2, 0].item() > 0.005 and tensors["gated_rms"][2, 0].item() < 0.05
+    torch.testing.assert_close(tensors["gated_rms"][2], expected_row2, atol=0.0, rtol=2e-2)
 
     assert torch.isinf(torch.log(torch.exp(dt_gpu[0, 0]) + 1.0))
-    expected_sp = torch.nn.functional.softplus(dt_gpu)
-    torch.testing.assert_close(tensors["softplus"], expected_sp, atol=1e-6, rtol=1e-6)
+    # Naive log(1 + exp(-50)) rounds to 0 in FP32; negative-tail softplus stays accurate across -50, -15.6, -10.
+    assert torch.log(1.0 + torch.exp(dt_gpu[0, 1])).item() == 0.0
+    assert (tensors["softplus"] > 0.0).all()
+    expected_sp = torch.nn.functional.softplus(dt_gpu.double()).float()
+    torch.testing.assert_close(tensors["softplus"], expected_sp, atol=0.0, rtol=1e-5)
 
     expected_geglu = torch.nn.functional.gelu(gelu_gpu.float()) * up_gpu.float()
     bf16_geglu = (torch.nn.functional.gelu(gelu_gpu) * up_gpu).float()
@@ -155,12 +195,15 @@ def test_zamba2_attention_rescaling_and_ssd_segment_sum_vs_fp64():
         requested_capacity=4,
     )
 
-    # Mixed-sign 2e20 Q/K overflows naive FP32 matmul to inf - inf = NaN.
+    # Two unequal huge positive scores well above 1e30 (key 0: 1e20, key 1: 2e20, both aligned
+    # with query 2e20). Restoring scale and clamping at 1e30 would collapse them into a tie (5.5);
+    # subtracting row_max before rescaling preserves key 1 as the sole winner (10.0).
     query = torch.full((1, 2, 1, 128), 2e20, dtype=torch.bfloat16, device="cuda")
     query[..., 64:] = -2e20
-    keys = torch.full((1, 2, 2, 128), 2e20, dtype=torch.bfloat16, device="cuda")
-    keys[:, :, 0, 64:] = -2e20  # aligns with query -> positive dot product
-    keys[:, :, 1, :64] = -2e20  # anti-aligns with query -> negative dot product
+    keys = torch.full((1, 2, 2, 128), 1e20, dtype=torch.bfloat16, device="cuda")
+    keys[:, :, 0, 64:] = -1e20  # positive dot product (~1.6e41)
+    keys[:, :, 1, :64] = 2e20
+    keys[:, :, 1, 64:] = -2e20  # larger positive dot product (~3.2e41) -> sole winner
     values = torch.ones((1, 2, 2, 128), dtype=torch.bfloat16, device="cuda")
     values[:, :, 1] = 10.0
 
@@ -246,7 +289,9 @@ def test_zamba2_attention_rescaling_and_ssd_segment_sum_vs_fp64():
             "st_ssd": torch.tensor(st_np, device="cuda"),
         },
     )
-    torch.testing.assert_close(tensors["context"], torch.ones_like(tensors["context"]), atol=0, rtol=0)
+    torch.testing.assert_close(
+        tensors["context"], torch.full_like(tensors["context"], 10.0), atol=0, rtol=0
+    )
     torch.testing.assert_close(
         tensors["ssd_y"].cpu(), torch.tensor(ref_y, dtype=torch.float32), atol=1e-4, rtol=1e-4
     )
@@ -298,6 +343,48 @@ def test_zamba2_attention_rescaling_and_ssd_segment_sum_vs_fp64():
     )
     assert torch.isfinite(out_ov["y_ov"]).all()
     assert torch.isfinite(out_ov["s_ov"]).all()
+
+    # Unclipped dt test: 1-row SSD with dt=1e16, x=1e-16, B=C=1 must yield y ~= 1.0 and
+    # final_state ~= 1.0 (capping dt at 1e15 would produce ~0.1 instead of 1.0).
+    network3 = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    net3 = _Network(network3)
+    x_dt = torch.full((2, 1, 4), 1.0e-16, dtype=torch.float32, device="cuda")
+    b_dt = torch.ones((2, 1, 4), dtype=torch.float32, device="cuda")
+    c_dt = torch.ones((2, 1, 4), dtype=torch.float32, device="cuda")
+    dt_big = torch.full((2, 1), 1.0e16, dtype=torch.float32, device="cuda")
+    st_dt = torch.zeros((2, 4, 4), dtype=torch.float32, device="cuda")
+    tril1 = net3.constant(np.ones((1, 1, 1), dtype=np.float32))
+    strict1 = net3.constant(np.zeros((1, 1, 1), dtype=np.float32))
+    y_dt_out, s_dt_out = _chunked_ssd(
+        net3,
+        x=network3.add_input("x_dt", trt.float32, tuple(x_dt.shape)),
+        b=network3.add_input("b_dt", trt.float32, tuple(b_dt.shape)),
+        c=network3.add_input("c_dt", trt.float32, tuple(c_dt.shape)),
+        dt=network3.add_input("dt_big", trt.float32, tuple(dt_big.shape)),
+        a_values=np.array([-1.0e-18, -1.0e-18], dtype=np.float32),
+        d_values=np.array([0.0, 0.0], dtype=np.float32),
+        state=network3.add_input("st_dt", trt.float32, tuple(st_dt.shape)),
+        causal_tril=tril1,
+        strict_tril=strict1,
+        num_heads=2,
+    )
+    out_dt = _execute(
+        trt,
+        torch,
+        logger,
+        builder,
+        network3,
+        settings,
+        [("y_dt", y_dt_out, tuple(x_dt.shape)), ("s_dt", s_dt_out, tuple(st_dt.shape))],
+        {"x_dt": x_dt, "b_dt": b_dt, "c_dt": c_dt, "dt_big": dt_big, "st_dt": st_dt},
+    )
+    # Exact FP64: c @ b^T = 4.0, dt * x = 1.0 -> y = 4.0, state = 1.0.
+    torch.testing.assert_close(
+        out_dt["y_dt"], torch.full_like(out_dt["y_dt"], 4.0), atol=1e-4, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        out_dt["s_dt"], torch.ones_like(out_dt["s_dt"]), atol=1e-4, rtol=1e-4
+    )
 
 
 @pytest.mark.gpu
@@ -393,7 +480,7 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
         ssm_out = [torch.empty_like(t) for t in ssm_in]
         logits_out = torch.empty((1, cfg.vocab), dtype=torch.float32, device="cuda")
 
-        def run_trt_step(ctx, token_ids, write_idx):
+        def run_trt_step(ctx, token_ids, write_idx, cached_decode: bool):
             n = len(token_ids)
             valid = write_idx + n
             active = min(cfg.capacity, ((valid + 31) // 32) * 32)
@@ -402,6 +489,7 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
             t_wi = torch.tensor([write_idx], dtype=torch.int32, device="cuda")
             t_vl = torch.tensor([valid], dtype=torch.int32, device="cuda")
             t_kp = torch.arange(active, dtype=torch.int32, device="cuda")
+            t_dec = torch.tensor([1 if cached_decode else 0], dtype=torch.int32, device="cuda")
             assert ctx.set_input_shape("token_id", (n,))
             assert ctx.set_input_shape("position_id", (n,))
             assert ctx.set_input_shape("key_positions", (active,))
@@ -411,6 +499,7 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
                 "cache_write_indices": t_wi,
                 "key_value_lengths": t_vl,
                 "key_positions": t_kp,
+                "is_cached_decode": t_dec,
                 "logits": logits_out,
             }
             for h in range(cfg.num_hybrid_layers):
@@ -439,7 +528,7 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
         offset = 0
         while offset < len(prompt):
             chunk = prompt[offset : offset + PREFILL_CHUNK]
-            trt_logits = run_trt_step(ctx_prefill, chunk, offset)
+            trt_logits = run_trt_step(ctx_prefill, chunk, offset, cached_decode=False)
             offset += len(chunk)
 
         # Compare against HF FP32 on the exact same BF16 weights.
@@ -459,7 +548,7 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
 
         next_tok = int(trt_logits.argmax().item())
         for step in range(5):
-            trt_step = run_trt_step(ctx_decode, [next_tok], offset + step)
+            trt_step = run_trt_step(ctx_decode, [next_tok], offset + step, cached_decode=True)
             with torch.inference_mode():
                 hf_step_out = hf_fp32(
                     input_ids=torch.tensor([[next_tok]], dtype=torch.long, device="cuda"),
@@ -474,12 +563,10 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
             assert trt_step.argmax().item() == hf_step.argmax().item()
             next_tok = int(trt_step.argmax().item())
 
-        # Calibrated multi-chunk prefill (70 tokens > PREFILL_CHUNK=64) + 5 decode steps (6 total steps):
-        # all 6 healthy steps achieve cosine > 0.99999 vs HF FP32 on the same BF16 weights.
-        # Direct causal-window negative control on _attention_masks + _attention at pos=3:
-        # healthy (write_index=3, key_value_lengths=4) matches exact FP32 reference (max_abs < 1e-3),
-        # while window-1 (key_value_lengths=3) and window+1 (write_index=4, key_value_lengths=5)
-        # both fail the same bound by > 1.0.
+        # Direct causal-window + causal-mask test on _attention_masks + _attention with 2 queries
+        # starting at index 3 and valid length 5 (so key 4 is active for both queries, yet the
+        # causal mask must forbid query 0 at pos=3 from attending to key 4 while allowing query 1
+        # at pos=4 to attend to key 4).
         from families.zamba2.graph import _Network, _attention, _attention_masks
 
         w_builder = trt.Builder(logger)
@@ -489,11 +576,11 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
         net_w = w_builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
         w_net = _Network(net_w)
 
-        w_tok = net_w.add_input("w_tok", trt.int32, (1,))
+        w_tok = net_w.add_input("w_tok", trt.int32, (2,))
         w_wi = net_w.add_input("w_wi", trt.int32, (1,))
         w_vl = net_w.add_input("w_vl", trt.int32, (1,))
         w_kp = net_w.add_input("w_kp", trt.int32, (6,))
-        w_q = net_w.add_input("w_q", trt.bfloat16, (1, cfg.heads, 1, cfg.head_dim))
+        w_q = net_w.add_input("w_q", trt.bfloat16, (1, cfg.heads, 2, cfg.head_dim))
         w_k = net_w.add_input("w_k", trt.bfloat16, (1, cfg.kv_heads, 6, cfg.head_dim))
         w_v = net_w.add_input("w_v", trt.bfloat16, (1, cfg.kv_heads, 6, cfg.head_dim))
         w_masks = _attention_masks(w_net, w_tok, w_wi, w_vl, w_kp)
@@ -506,21 +593,24 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
         w_eng = trt.Runtime(logger).deserialize_cuda_engine(w_plan)
         w_ctx_exec = w_eng.create_execution_context()
 
-        q_val = torch.ones((1, cfg.heads, 1, cfg.head_dim), dtype=torch.bfloat16, device="cuda")
+        q_val = torch.ones((1, cfg.heads, 2, cfg.head_dim), dtype=torch.bfloat16, device="cuda")
         k_val = torch.zeros((1, cfg.kv_heads, 6, cfg.head_dim), dtype=torch.bfloat16, device="cuda")
         v_val = torch.zeros((1, cfg.kv_heads, 6, cfg.head_dim), dtype=torch.bfloat16, device="cuda")
-        # Row 3 (current token) and Row 4 (future token) carry strong distinct keys/values.
+        # Row 3 (query 0's current token) and Row 4 (query 1's token, future for query 0) carry
+        # strong distinct keys/values; Row 5 is past valid_length=5.
         k_val[:, :, :3, :] = 0.0
         k_val[:, :, 3, :] = 4.0
         k_val[:, :, 4, :] = 8.0
+        k_val[:, :, 5, :] = 12.0
         v_val[:, :, :3, :] = 0.0
         v_val[:, :, 3, :] = 5.0
         v_val[:, :, 4, :] = -5.0
+        v_val[:, :, 5, :] = 10.0
 
         def run_window(wi_v: int, vl_v: int) -> torch.Tensor:
-            out_buf = torch.empty((1, cfg.heads, 1, cfg.head_dim), dtype=torch.float32, device="cuda")
+            out_buf = torch.empty((1, cfg.heads, 2, cfg.head_dim), dtype=torch.float32, device="cuda")
             bufs = {
-                "w_tok": torch.tensor([0], dtype=torch.int32, device="cuda"),
+                "w_tok": torch.tensor([0, 0], dtype=torch.int32, device="cuda"),
                 "w_wi": torch.tensor([wi_v], dtype=torch.int32, device="cuda"),
                 "w_vl": torch.tensor([vl_v], dtype=torch.int32, device="cuda"),
                 "w_kp": torch.arange(6, dtype=torch.int32, device="cuda"),
@@ -535,19 +625,199 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
             stream.synchronize()
             return out_buf.cpu()
 
-        # Reference at pos=3 attends to rows 0..3 -> row 3 dominates (value +5.0).
-        ref_scores = (q_val.float() @ k_val[:, :, :4, :].float().transpose(-1, -2)) / (
-            cfg.head_dim / 2.0
-        ) ** 0.5
-        ref_w = (torch.softmax(ref_scores, dim=-1) @ v_val[:, :, :4, :].float()).cpu()
-        healthy_w = run_window(3, 4)
+        scale = (cfg.head_dim / 2.0) ** 0.5
+        # Query 0 (pos=3) attends only to keys 0..3 -> key 3 dominates (value +5.0), NOT key 4 (-5.0).
+        ref_q0 = (
+            torch.softmax(
+                (q_val[:, :, :1, :].float() @ k_val[:, :, :4, :].float().transpose(-1, -2)) / scale,
+                dim=-1,
+            )
+            @ v_val[:, :, :4, :].float()
+        ).cpu()
+        # Query 1 (pos=4) attends to keys 0..4 -> key 4 dominates (value -5.0), NOT key 5 (+10.0).
+        ref_q1 = (
+            torch.softmax(
+                (q_val[:, :, 1:2, :].float() @ k_val[:, :, :5, :].float().transpose(-1, -2)) / scale,
+                dim=-1,
+            )
+            @ v_val[:, :, :5, :].float()
+        ).cpu()
+        ref_w = torch.cat([ref_q0, ref_q1], dim=2)
+        healthy_w = run_window(3, 5)
         healthy_w_err = (healthy_w - ref_w).abs().max().item()
-        assert healthy_w_err < 1e-3, f"Healthy window max_abs={healthy_w_err}"
+        assert healthy_w_err < 1e-3, f"Healthy 2-query causal window max_abs={healthy_w_err}"
+        # Verify query 0 sees +5 (excluded active key 4) while query 1 sees -5 (included key 4).
+        assert healthy_w[0, 0, 0, 0].item() > 4.0
+        assert healthy_w[0, 0, 1, 0].item() < -4.0
 
-        for label, wi_v, vl_v in (("window-1", 3, 3), ("window+1", 4, 5)):
+        for label, wi_v, vl_v in (("window-1", 3, 4), ("window+1", 4, 6)):
             bad_w = run_window(wi_v, vl_v)
             bad_w_err = (bad_w - ref_w).abs().max().item()
             assert bad_w_err > 1.0, f"{label} did not fail bound: bad_err={bad_w_err}, healthy={healthy_w_err}"
+
+        # Future overflowing V (+inf at key 4) and huge future K (1e20 at key 4), both causally
+        # masked for query 0, must not contaminate query 0 via 0 * inf or shared K scaling.
+        v_inf = v_val.clone()
+        v_inf[:, :, 4, :] = float("inf")
+        k_huge = k_val.clone()
+        k_huge[:, :, 4, :] = 1.0e20
+        out_inf = torch.empty((1, cfg.heads, 2, cfg.head_dim), dtype=torch.float32, device="cuda")
+        bufs_inf = {
+            "w_tok": torch.tensor([0, 0], dtype=torch.int32, device="cuda"),
+            "w_wi": torch.tensor([3], dtype=torch.int32, device="cuda"),
+            "w_vl": torch.tensor([5], dtype=torch.int32, device="cuda"),
+            "w_kp": torch.arange(6, dtype=torch.int32, device="cuda"),
+            "w_q": q_val,
+            "w_k": k_huge,
+            "w_v": v_inf,
+            "w_out": out_inf,
+        }
+        for nm, bf in bufs_inf.items():
+            assert w_ctx_exec.set_tensor_address(nm, bf.data_ptr())
+        assert w_ctx_exec.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        q0_inf = out_inf[:, :, :1, :].cpu()
+        assert torch.isfinite(q0_inf).all(), "Causally masked +inf future V produced NaN/Inf in query 0"
+        assert (q0_inf - ref_q0).abs().max().item() < 1e-3
+
+        # Below-floor time_step_min reference test: with dt_bias=-10 and time_step_min=0.5,
+        # initial 1-token prefill (chunk-scan) applies the 0.5 floor while cached single-token
+        # decode uses unfloored softplus(-10) ~= 4.54e-5.
+        raw_dt = dict(raw)
+        raw_dt["num_hidden_layers"] = 2
+        raw_dt["layers_block_type"] = ["mamba", "hybrid"]
+        raw_dt["num_mem_blocks"] = 1
+        raw_dt["max_position_embeddings"] = 32
+        raw_dt["time_step_min"] = 0.5
+        cfg_dt = read_config(raw_dt, requested_capacity=32)
+        hf_dt = Zamba2ForCausalLM(Zamba2Config(**raw_dt)).to(dtype=torch.bfloat16)
+        with torch.no_grad():
+            for name_p, param in hf_dt.named_parameters():
+                if name_p.endswith("mamba.dt_bias"):
+                    param.fill_(-10.0)
+                elif name_p.endswith("mamba.A_log"):
+                    param.fill_(0.0)
+                elif name_p.endswith("mamba.D"):
+                    param.fill_(0.0)
+                elif name_p.endswith("weight") and param.ndim >= 2:
+                    torch.nn.init.normal_(param, mean=0.0, std=0.18)
+        hf_dt.tie_weights()
+        hf_dt = hf_dt.eval()
+        sd_dt = hf_dt.state_dict()
+        weights_dt = {
+            nm: sd_dt[nm].contiguous().view(torch.uint16).cpu().numpy()
+            for nm in tensor_shapes(cfg_dt)
+        }
+        plan_dt = build_engine(cfg_dt, weights_dt, verbose=False)
+        eng_dt = trt.Runtime(logger).deserialize_cuda_engine(plan_dt)
+        ctx_dt_pre = eng_dt.create_execution_context()
+        ctx_dt_dec = eng_dt.create_execution_context()
+        assert ctx_dt_pre.set_optimization_profile_async(0, stream.cuda_stream)
+        assert ctx_dt_dec.set_optimization_profile_async(1, stream.cuda_stream)
+        stream.synchronize()
+
+        def alloc_dt_states():
+            return (
+                [
+                    torch.zeros((1, cfg_dt.kv_heads, cfg_dt.capacity, cfg_dt.head_dim), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(cfg_dt.num_hybrid_layers)
+                ],
+                [
+                    torch.zeros((1, cfg_dt.kv_heads, cfg_dt.capacity, cfg_dt.head_dim), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(cfg_dt.num_hybrid_layers)
+                ],
+                [
+                    torch.zeros((cfg_dt.conv_dim, cfg_dt.mamba_d_conv), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(cfg_dt.layers)
+                ],
+                [
+                    torch.empty((cfg_dt.conv_dim, cfg_dt.mamba_d_conv), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(cfg_dt.layers)
+                ],
+                [
+                    torch.zeros((cfg_dt.n_mamba_heads, cfg_dt.mamba_headdim, cfg_dt.mamba_d_state), dtype=torch.float32, device="cuda")
+                    for _ in range(cfg_dt.layers)
+                ],
+                [
+                    torch.empty((cfg_dt.n_mamba_heads, cfg_dt.mamba_headdim, cfg_dt.mamba_d_state), dtype=torch.float32, device="cuda")
+                    for _ in range(cfg_dt.layers)
+                ],
+            )
+
+        def step_dt(ctx, st, token_id: int, wi: int, cached_decode: bool) -> torch.Tensor:
+            kk, kv, ci, co, si, so = st
+            out = torch.empty((1, cfg_dt.vocab), dtype=torch.float32, device="cuda")
+            assert ctx.set_input_shape("token_id", (1,))
+            assert ctx.set_input_shape("position_id", (1,))
+            assert ctx.set_input_shape("key_positions", (32,))
+            b = {
+                "token_id": torch.tensor([token_id], dtype=torch.int32, device="cuda"),
+                "position_id": torch.tensor([wi], dtype=torch.int32, device="cuda"),
+                "cache_write_indices": torch.tensor([wi], dtype=torch.int32, device="cuda"),
+                "key_value_lengths": torch.tensor([wi + 1], dtype=torch.int32, device="cuda"),
+                "key_positions": torch.arange(32, dtype=torch.int32, device="cuda"),
+                "is_cached_decode": torch.tensor([1 if cached_decode else 0], dtype=torch.int32, device="cuda"),
+                "logits": out,
+            }
+            for h in range(cfg_dt.num_hybrid_layers):
+                b[f"cache_k_{h}"] = kk[h]
+                b[f"present_k_{h}"] = kk[h]
+                b[f"cache_v_{h}"] = kv[h]
+                b[f"present_v_{h}"] = kv[h]
+            for li in range(cfg_dt.layers):
+                b[f"conv_state_{li}"] = ci[li]
+                b[f"present_conv_{li}"] = co[li]
+                b[f"ssm_state_{li}"] = si[li]
+                b[f"present_ssm_{li}"] = so[li]
+            for nm, bf in b.items():
+                assert ctx.set_tensor_address(nm, bf.data_ptr())
+            assert ctx.execute_async_v3(stream.cuda_stream)
+            stream.synchronize()
+            for li in range(cfg_dt.layers):
+                ci[li].copy_(co[li])
+                si[li].copy_(so[li])
+            return out.clone().cpu()
+
+        hf_dt_fp32 = hf_dt.to(device="cuda", dtype=torch.float32).eval()
+        st_trt = alloc_dt_states()
+        st_pre_wrong = alloc_dt_states()
+        # Step 0: 1-token initial prefill (chunk-scan -> applies time_step_min=0.5 floor).
+        trt_pre1 = step_dt(ctx_dt_pre, st_trt, 1, 0, cached_decode=False)
+        trt_pre1_unfloored = step_dt(ctx_dt_pre, st_pre_wrong, 1, 0, cached_decode=True)
+        with torch.inference_mode():
+            hf_pre1_out = hf_dt_fp32(
+                input_ids=torch.tensor([[1]], dtype=torch.long, device="cuda"),
+                use_cache=True,
+            )
+            hf_pre1 = hf_pre1_out.logits[0, -1:].cpu()
+            past_dt = hf_pre1_out.past_key_values
+        pre1_scale = max(1.0, hf_pre1.abs().max().item())
+        pre1_err = (trt_pre1 - hf_pre1).abs().max().item() / pre1_scale
+        wrong_pre1_err = (trt_pre1_unfloored - hf_pre1).abs().max().item() / pre1_scale
+        assert pre1_err < 4e-2, f"1-token initial prefill dt floor mismatch: {pre1_err}"
+        assert wrong_pre1_err > 4e-2, (
+            f"Unfloored 1-token prefill must fail the 4e-2 bound: "
+            f"floored_err={pre1_err}, unfloored_err={wrong_pre1_err}"
+        )
+
+        # Step 1: cached single-token decode (unfloored softplus(-10) ~= 4.54e-5).
+        st_wrong = tuple([t.clone() for t in grp] for grp in st_trt)
+        trt_dec1 = step_dt(ctx_dt_dec, st_trt, 7, 1, cached_decode=True)
+        trt_dec1_floored = step_dt(ctx_dt_dec, st_wrong, 7, 1, cached_decode=False)
+        with torch.inference_mode():
+            hf_dec1 = hf_dt_fp32(
+                input_ids=torch.tensor([[7]], dtype=torch.long, device="cuda"),
+                past_key_values=past_dt,
+                use_cache=True,
+            ).logits[0, -1:].cpu()
+        dec1_scale = max(1.0, hf_dec1.abs().max().item())
+        dec1_err = (trt_dec1 - hf_dec1).abs().max().item() / dec1_scale
+        wrong_dec1_err = (trt_dec1_floored - hf_dec1).abs().max().item() / dec1_scale
+        assert dec1_err < 4e-2, f"Cached decode unfloored dt mismatch: {dec1_err}"
+        assert wrong_dec1_err > 4e-2, (
+            f"Floored decode must fail the 4e-2 healthy bound: "
+            f"unfloored_err={dec1_err}, floored_err={wrong_dec1_err}"
+        )
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
         torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32

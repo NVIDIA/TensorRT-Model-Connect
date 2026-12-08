@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,7 +48,8 @@ struct RuntimeConfig {
 };
 
 const internal::ConfigField kFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{32}, "Maximum generated tokens"},
+    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+     "Maximum generated tokens (default: min(32, capacity - 1))"},
 };
 
 std::vector<char> section(const BundleReader& reader, const char* name, std::uint64_t bound) {
@@ -101,11 +103,11 @@ void require_tensor(const ITrtModule& module, const std::string& name, bool inpu
 void validate_engine(const RuntimeConfig& cfg, const ITrtModule& module, Id tokens) {
     const auto state_tensors =
         static_cast<std::size_t>(cfg.hybrid_layers) * 2 + static_cast<std::size_t>(cfg.layers) * 2;
-    if (module.input_info().size() != state_tensors + 5 ||
+    if (module.input_info().size() != state_tensors + 6 ||
         module.output_info().size() != state_tensors + 1 ||
         module.optimization_profile_count() != 2)
         throw std::runtime_error("Zamba2 engine tensor inventory or profile count is invalid");
-    for (const auto* name : {"cache_write_indices", "key_value_lengths"})
+    for (const auto* name : {"cache_write_indices", "key_value_lengths", "is_cached_decode"})
         require_tensor(module, name, true, DType::kInt32, {1});
     for (const auto* name : {"token_id", "position_id", "key_positions"}) {
         if (!module.has_input(name) || module.tensor_dtype(name) != DType::kInt32 ||
@@ -161,10 +163,12 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         using Clock = std::chrono::steady_clock;
         const auto t_setup_start = Clock::now();
         internal::validate_config(kFields, supplied);
-        const auto count = *internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
-        if (count < 1 || count >= config_.capacity)
+        const auto supplied_count =
+            internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
+        if (supplied_count && (*supplied_count < 1 || *supplied_count >= config_.capacity))
             throw std::invalid_argument("Zamba2 max_new_tokens is outside the profile");
-        const auto budget = static_cast<std::size_t>(config_.capacity - count);
+        const auto budget = static_cast<std::size_t>(
+            supplied_count ? config_.capacity - *supplied_count : config_.capacity - 1);
 
         std::vector<Id> input;
         if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
@@ -178,6 +182,9 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         if (input.empty() || std::any_of(input.begin(), input.end(),
                                          [&](Id id) { return id < 0 || id >= config_.vocab; }))
             throw std::invalid_argument("Zamba2 requires a nonempty, in-range prefix");
+        const auto count = supplied_count.value_or(
+            std::min<std::int64_t>(32, static_cast<std::int64_t>(config_.capacity) -
+                                           static_cast<std::int64_t>(input.size())));
 
         const std::lock_guard<std::mutex> lock(mutex_);
         cache_->reset();
@@ -186,7 +193,7 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         Id next = 0;
         for (Id offset = 0, length = static_cast<Id>(input.size()); offset < length;) {
             const Id chunk = std::min(config_.chunk, length - offset);
-            next = step(*modules_.prefill, input.data() + offset, chunk);
+            next = step(*modules_.prefill, input.data() + offset, chunk, false);
             offset += chunk;
         }
         const auto t_decode_start = Clock::now();
@@ -197,7 +204,7 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
             generated.push_back(next);
             if (next == config_.eos || i + 1 == count)
                 break;
-            next = step(*modules_.decode, &next, 1);
+            next = step(*modules_.decode, &next, 1, true);
         }
         const auto t_done = Clock::now();
 
@@ -213,8 +220,12 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
     }
 
   private:
-    Id step(ITrtModule& module, Id* tokens, Id count) {
-        TensorMap inputs{{"token_id", Tensor{tokens, {count}, DType::kInt32}}};
+    Id step(ITrtModule& module, Id* tokens, Id count, bool cached_decode) {
+        Id is_cached_decode = cached_decode ? 1 : 0;
+        TensorMap inputs{
+            {"token_id", Tensor{tokens, {count}, DType::kInt32}},
+            {"is_cached_decode", Tensor{&is_cached_decode, {1}, DType::kInt32}},
+        };
         cache_->prepare(inputs, count);
         const auto outputs = module.forward(inputs);
         const auto found = outputs.find("logits");
