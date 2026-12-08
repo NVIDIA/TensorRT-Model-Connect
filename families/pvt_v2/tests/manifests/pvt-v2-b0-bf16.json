@@ -1,0 +1,21 @@
+{
+  "name": "pvt-v2-b0-bf16",
+  "hf_id": "OpenGVLab/pvt_v2_b0",
+  "hf_revision": "bafa29fe7664535848bf1b64b72ade2ab27b9360",
+  "bundle": "pvt-v2-b0-bf16.bundle",
+  "family": "pvt_v2",
+  "task": "image_to_class_scores",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "pvt-v2-b0-bf16-vehicle",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "expected_class": 656,
+      "test_image": "data/test_img.jpeg",
+      "max_logits_abs_error": 0.1,
+      "max_probability_abs_error": 0.009
+    }
+  ]
+}
