@@ -60,6 +60,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/dinov3/tests/data/test_img.jpeg`
 - `families/dpt/tests/data/test_img.jpeg`
 - `families/gemma3n/tests/data/test_img.jpeg`
+- `families/glpn/tests/data/vehicle.jpg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
