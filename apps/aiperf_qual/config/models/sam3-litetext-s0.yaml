@@ -18,3 +18,5 @@ benchmarks:
         kind: family_inputs
         module: families/sam3_lite_text/reference/inputs.py
       selection: {method: first, count: 2}
+performance:
+  suite: {from_benchmark: sam3-litetext-fixed-image-parity}

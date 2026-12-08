@@ -19,7 +19,7 @@ class Adapter:
         self.host = host
         path = Path(spec.model)
         if not path.is_dir():
-            path = Path(snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True))
+            path = Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
         self.processor = Sam2ImageProcessorFast.from_pretrained(path, local_files_only=True)
         self.encoder = onnxruntime.InferenceSession(
             str(path / "onnx/vision_encoder.onnx"), providers=["CPUExecutionProvider"],

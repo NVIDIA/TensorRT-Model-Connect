@@ -588,6 +588,9 @@ def test_prompted_mask_parity_preserves_empty_cases_and_checks_foreground():
     right = {**left, "masks": [0, 1]}
     gate = {"min_mask_iou": 0.995}
     assert gold_metrics.prompted_mask_parity(empty, empty, gate)[0] is True
+    assert gold_metrics.prompted_mask_parity(empty, {**empty, "width": 3}, gate) == (
+        False, "image shapes differ: (1, 2) vs (1, 3)",
+    )
     assert gold_metrics.prompted_mask_parity(left, empty, gate)[0] is False
     assert gold_metrics.prompted_mask_parity(left, right, gate)[0] is False
     assert gold_metrics.prompted_mask_parity(left, left, gate)[0] is True

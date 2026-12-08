@@ -22,9 +22,12 @@ class Adapter:
         import torch
         from torch.nn.attention import sdpa_kernel, SDPBackend
 
+        guidance = float(self.host.required(request, "guidance_scale"))
+        if guidance != self.pipe.guider.config.guidance_scale:
+            raise self.host.Error("Anima request guidance_scale must match the checkpoint guider")
         path = str(self.host.required(request, "initial_latents_path"))
         noise = np.frombuffer(self.host.load_bytes(path), dtype="<f4").copy().reshape(1, 16, 1, 8, 8)
-        latents = torch.from_numpy(noise).to(self.spec.device)
+        latents = torch.from_numpy(noise).to(device=self.spec.device, dtype=self.spec.dtype)
         with sdpa_kernel(SDPBackend.MATH):
             result, model_ms = self.host.timed(
                 lambda: self.pipe(

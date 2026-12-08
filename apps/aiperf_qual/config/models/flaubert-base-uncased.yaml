@@ -18,3 +18,5 @@ benchmarks:
         module: families/flaubert/reference/inputs.py
       selection: {method: first, count: 2}
       smoke_samples: 2
+performance:
+  suite: {from_benchmark: flaubert-base-uncased-masked-token-parity}

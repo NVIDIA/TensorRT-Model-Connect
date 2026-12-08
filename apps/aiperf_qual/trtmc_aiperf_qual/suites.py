@@ -349,18 +349,24 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
         accepted = {name: value if isinstance(value, list) else [value] for name, value in source["where"].items()}
         candidates = [index for index in candidates
                       if all(columns[name][index] in values for name, values in accepted.items())]
-    for name, maximum in (source.get("where_max") or {}).items():
-        values = [row[name] for row in table] if meta.streaming else table[name]
-        candidates = [index for index in candidates if values[index] <= maximum]
-    if max_audio_seconds is not None:
+    for column, maximum in (source.get("where_max") or {}).items():
+        values = [row[column] for row in table] if meta.streaming else table[column]
+        candidates = [index for index in candidates if values[index] is not None and values[index] <= maximum]
+    if max_audio_seconds is not None or pad_samples is not None:
         import soundfile
 
         # Choose whole utterances before sampling, so every selected clip retains its original transcript.
         audio_column = roles["audio"]
-        candidates = [
-            index for index in candidates
-            if soundfile.info(io.BytesIO(table[index][audio_column]["bytes"])).duration <= max_audio_seconds
-        ]
+        allowed = []
+        for index in candidates:
+            info = soundfile.info(io.BytesIO(table[index][audio_column]["bytes"]))
+            if max_audio_seconds is not None and info.duration > max_audio_seconds:
+                continue
+            # The resampler rounds up to a whole output sample. Compare lengths before that rounding.
+            if pad_samples is not None and info.frames * (sample_rate or info.samplerate) > pad_samples * info.samplerate:
+                continue
+            allowed.append(index)
+        candidates = allowed
     # A stratified selection reads its field (the label column) before any media are decoded.
     field = selection.get("field") if selection.get("method") in ("stratified", "seeded") else None
     column = (label_column if field == "label" else field) if field else None
@@ -826,11 +832,12 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
 
         dataset = DATASETS[require(source, "dataset", "source")]
         pair = require(source, "language_pair", "source")
-        prompts = Path(dataset.get_source_file(pair)).read_text(encoding="utf-8").splitlines()
         reference, = dataset.get_reference_files(pair)
-        labels = Path(reference).read_text(encoding="utf-8").splitlines()
-        records = [{"id": str(index), "prompt": prompt, "label": label}
-                   for index, (prompt, label) in enumerate(zip(prompts, labels, strict=True))]
+        with Path(dataset.get_source_file(pair)).open(encoding="utf-8") as prompts, Path(reference).open(
+            encoding="utf-8"
+        ) as labels:
+            records = [{"id": str(index), "prompt": prompt.removesuffix("\n"), "label": label.removesuffix("\n")}
+                       for index, (prompt, label) in enumerate(zip(prompts, labels, strict=True))]
     elif kind == "hf_dataset":
         records = _hf_dataset_records(source, selection)
         selection = {"method": "first", "count": len(records)}  # already selected before decoding

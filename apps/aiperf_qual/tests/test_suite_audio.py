@@ -70,3 +70,22 @@ def test_short_audio_selection_keeps_complete_labels_and_pads_only_the_tail(monk
     assert rate == 16_000 and audio.shape == (66_560,)
     np.testing.assert_array_equal(audio[:len(sample)], sample)
     np.testing.assert_array_equal(audio[len(sample):], 0)
+
+
+def test_audio_selection_checks_padding_capacity_at_the_output_rate(monkeypatch):
+    from types import SimpleNamespace
+
+    import datasets
+
+    table = datasets.Dataset.from_list([
+        {"audio": {"path": None, "bytes": _encoded(np.zeros(7), 24_000)}, "text": "too long after resampling"},
+        {"audio": {"path": None, "bytes": _encoded(np.zeros(6), 24_000)}, "text": "exact fit"},
+    ])
+    monkeypatch.setattr(datasets, "load_dataset", lambda *args, **kwargs: table)
+    meta = SimpleNamespace(hf_dataset_name="libri", hf_subset="clean", hf_split="test",
+                           streaming=False, audio_column="audio")
+    rows = _hf_rows("libri", meta, "pinned", {"label_column": "text", "audio_sample_rate": 16_000,
+                                            "pad_audio_samples": 4}, {"method": "first", "count": 1})
+    assert [row["label"] for row in rows] == ["exact fit"]
+    audio, rate = _decoded(rows[0]["audio"])
+    assert rate == 16_000 and audio.shape == (4,)

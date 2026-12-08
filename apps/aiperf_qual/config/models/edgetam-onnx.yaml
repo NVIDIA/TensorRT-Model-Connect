@@ -6,6 +6,6 @@ reference:
   requirements: families/edgetam/requirements.txt
   precision: fp32
   mode: eager
-coverage: RefCOCO point-mask quality versus FP32 ONNX Runtime on CPU
+coverage: RefCOCO point-mask quality versus FP32 ONNX Runtime on CPU. CPU and GPU latency are reported independently.
 performance:
   suite: {from_benchmark: refcoco-point-masks}

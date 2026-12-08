@@ -419,7 +419,8 @@ def prompted_mask_parity(candidate: Mapping[str, Any] | None, native: Mapping[st
         if height <= 0 or width <= 0 or len(side["masks"]) != count * height * width:
             return None, "mask shape differs from the response metadata"
     if counts[0] == 0:
-        return (candidate["height"], candidate["width"]) == (native["height"], native["width"]), "both returned no masks"
+        mine, theirs = (candidate["height"], candidate["width"]), (native["height"], native["width"])
+        return (True, "both returned no masks") if mine == theirs else (False, f"image shapes differ: {mine} vs {theirs}")
     match, reason, _, _ = compare_mask(dict(candidate), dict(native), **dict(gate))
     return match, reason
 

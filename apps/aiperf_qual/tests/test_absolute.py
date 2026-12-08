@@ -336,6 +336,43 @@ def test_translations_are_scored_with_corpus_chrf():
     assert result["regression_points"] > 20 and result["higher_is_better"]
 
 
+def test_sacrebleu_preserves_unicode_separators_within_a_record(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    sacrebleu = pytest.importorskip("sacrebleu")
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.suites import build_suite
+
+    prompt, label = tmp_path / "source", tmp_path / "reference"
+    prompt.write_bytes("one\u2028two\r\nthree".encode("utf-8"))
+    label.write_bytes("un deux\nun autre\n".encode("utf-8"))
+    monkeypatch.setitem(sacrebleu.DATASETS, "fixture", SimpleNamespace(
+        get_source_file=lambda pair: prompt, get_reference_files=lambda pair: [label],
+    ))
+    suite = build_suite({
+        "suite": "fixture", "version": 1, "fields": {"prompt": "prompt"},
+        "source": {"kind": "sacrebleu", "dataset": "fixture", "language_pair": "en-fr"},
+        "selection": {"method": "first", "count": 2},
+    }, Environment({}))
+    assert [(sample["request"]["prompt"], sample["label"]) for sample in suite.samples] == [
+        ("one\u2028two", "un deux"), ("three", "un autre"),
+    ]
+
+
+def test_numeric_dataset_filter_keeps_dataset_ids_and_ignores_missing_values(monkeypatch):
+    from types import SimpleNamespace
+
+    import datasets
+    from trtmc_aiperf_qual.suites import _hf_rows
+
+    table = datasets.Dataset.from_dict({"article": ["short", "unknown", "long"], "length": [1, None, 5]})
+    monkeypatch.setattr(datasets, "load_dataset", lambda *args, **kwargs: table)
+    meta = SimpleNamespace(hf_dataset_name="fixture", hf_subset=None, hf_split="test",
+                           streaming=False, prompt_column="article")
+    rows = _hf_rows("test/fixture", meta, "revision", {"where_max": {"length": 2}}, {"method": "first", "count": 3})
+    assert rows == [{"id": "test/fixture/0", "prompt": "short"}]
+
+
 def test_sentence_grader_ignores_spacing_around_punctuation():
     import asyncio
 

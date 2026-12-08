@@ -219,8 +219,8 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
                                           '{"$file": {"suffix": ..., "b64": ...}}, not as a server path')
             inputs = {**config.base_request, **overrides}
             # Token-score requests select one text source. An explicit source replaces the catalog default.
-            if name == "token_scores" and ("prompt" in overrides) != ("token_ids" in overrides):
-                inputs.pop("token_ids" if "prompt" in overrides else "prompt", None)
+            if name == "token_scores" and (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
+                inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
             result = await execute(request_id, f"/v1/tasks/{name}", inputs)
             # Generic clients (aiperf `raw` endpoint) need a text field to count a response as valid.
             text = str(result["observation"].get("text", operation))

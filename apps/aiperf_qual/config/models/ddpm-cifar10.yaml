@@ -23,3 +23,5 @@ benchmarks:
         module: families/ddpm/reference/inputs.py
       selection: {method: first, count: 2}
       request: {height: 32, width: 32, guidance_scale: 1.0}
+performance:
+  suite: {from_benchmark: ddpm-cifar10-fixed-latent}

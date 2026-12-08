@@ -31,10 +31,11 @@ class Adapter:
         )
         inputs.pop("num_audio_tokens", None)
         inputs = inputs.to(self.spec.device)
+        inputs["input_features"] = inputs["input_features"].to(dtype=self.spec.dtype)
         prompt_tokens = inputs["input_ids"].shape[1]
         generated, model_ms = self.host.timed(
             lambda: self.model.generate(
-                **inputs, do_sample=False, use_cache=False, max_new_tokens=int(request["max_new_tokens"])
+                **inputs, do_sample=False, use_cache=True, max_new_tokens=int(request["max_new_tokens"])
             )
         )
         ids = generated[0, prompt_tokens:].tolist()

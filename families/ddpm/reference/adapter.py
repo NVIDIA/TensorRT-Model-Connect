@@ -17,9 +17,9 @@ class Adapter:
         from diffusers import DDPMScheduler, UNet2DModel
 
         self.spec, self.host = spec, host
-        self.scheduler = DDPMScheduler.from_pretrained(spec.model, revision=spec.revision)
+        self.scheduler = DDPMScheduler.from_pretrained(spec.model, **spec.pretrained_kwargs())
         self.model = UNet2DModel.from_pretrained(
-            spec.model, revision=spec.revision, use_safetensors=True, torch_dtype=spec.dtype,
+            spec.model, use_safetensors=True, torch_dtype=spec.dtype, **spec.pretrained_kwargs(),
         ).to(spec.device).eval()
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
@@ -27,7 +27,7 @@ class Adapter:
 
         path = str(self.host.required(request, "initial_latents_path"))
         noise = np.frombuffer(self.host.load_bytes(path), dtype="<f4").copy().reshape(1, 3, 32, 32)
-        latents = torch.from_numpy(noise).to(self.spec.device)
+        latents = torch.from_numpy(noise).to(device=self.spec.device, dtype=self.spec.dtype)
         self.scheduler.set_timesteps(int(request["num_steps"]))
 
         def denoise():

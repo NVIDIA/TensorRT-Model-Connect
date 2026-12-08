@@ -18,7 +18,7 @@ if __name__ == "__main__":
     path = Path(__file__).resolve().parents[1] / "tests/manifests/flaubert-base-uncased.json"
     manifest = json.loads(path.read_text())
     tokenizer = AutoTokenizer.from_pretrained(
-        manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True,
+        manifest["hf_id"], revision=manifest["hf_revision"],
     )
     records = [
         {"id": case["name"], "request": {"token_ids": tokenizer(case["prompt"])["input_ids"]}}

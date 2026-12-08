@@ -23,3 +23,5 @@ benchmarks:
         module: families/anima/reference/inputs.py
       selection: {method: first, count: 3}
       request: {height: 64, width: 64, guidance_scale: 4.0}
+performance:
+  suite: {from_benchmark: anima-base-v1.0-fixed-latent}

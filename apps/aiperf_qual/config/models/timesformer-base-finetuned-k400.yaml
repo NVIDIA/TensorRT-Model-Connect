@@ -18,3 +18,5 @@ benchmarks:
         kind: family_inputs
         module: families/timesformer/reference/inputs.py
       selection: {method: first, count: 2}
+performance:
+  suite: {from_benchmark: timesformer-ordered-clip-parity}

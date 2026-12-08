@@ -4,6 +4,7 @@
 reference:
   adapter: families/longt5/reference/adapter.py
   precision: fp32
+  timing_precision: fp32
   mode: eager
 absolute: [plos_lay_summaries]
 benchmarks:

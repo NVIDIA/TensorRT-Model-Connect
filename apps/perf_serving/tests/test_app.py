@@ -322,6 +322,8 @@ def test_latent_seed_becomes_a_noise_file_or_is_dropped_and_reported(tmp_path):
 @pytest.mark.parametrize("base,override", [
     ({"prompt": "default"}, {"token_ids": [12, 45]}),
     ({"token_ids": [12, 45]}, {"prompt": "override"}),
+    ({"prompt": "default"}, {"prompt": None, "token_ids": [12, 45]}),
+    ({"token_ids": [12, 45]}, {"prompt": "override", "token_ids": None}),
 ])
 def test_token_scores_replaces_the_catalog_text_source(tmp_path, base, override):
     backend = FakeBackend("token_scores")
@@ -331,4 +333,4 @@ def test_token_scores_replaces_the_catalog_text_source(tmp_path, base, override)
     response = client.post("/v1/tasks/token_scores", json={"request": override})
 
     assert response.status_code == 200
-    assert backend.requests[0]["request"] == override
+    assert backend.requests[0]["request"] == {key: value for key, value in override.items() if value is not None}
