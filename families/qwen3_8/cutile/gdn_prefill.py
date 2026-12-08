@@ -3,7 +3,7 @@
 
 """Static-shape Gated DeltaNet prefill chunk (T tokens, batch 1) as cuTile kernels.
 
-Adapted from NVIDIA/TileGym (MIT): the recurrent gated delta rule kernel
+Adapted from NVIDIA/TileGym (MIT, see TILEGYM_LICENSE.txt in this directory): the recurrent gated delta rule kernel
 (`tilegym/ops/cutile/recurrent_gated_delta_rule.py`) and the gate and gated-norm kernels
 (`tilegym/transformers/qwen3_5/kernels`).
 
