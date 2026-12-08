@@ -7,16 +7,19 @@
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 namespace trtmc::kosmos2 {
-struct Config { int capacity{256}, latent_queries{64}, hidden_size{2048}, vocab_size{65037}; };
+struct Config {
+    int capacity{256}, latent_queries{64}, hidden_size{2048}, vocab_size{65037};
+};
 class Pipeline final : public IVisionLanguageGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
              Tokenizer tokenizer, Config config);
     TextResult generate(const std::string&, const float*, std::int32_t, std::int32_t,
                         const TextGenerationConfig& = {}) override;
+
   private:
     std::unique_ptr<ITrtModule> vision_, text_;
     Tokenizer tokenizer_;
     Config config_;
 };
-}
+} // namespace trtmc::kosmos2

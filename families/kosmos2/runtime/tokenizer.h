@@ -17,8 +17,13 @@ class Tokenizer {
               const nlohmann::json& description, int capacity, int latent_queries);
     std::vector<std::int32_t> encode_prompt(const std::string&) const;
     std::string decode(const std::vector<std::int32_t>&) const;
+
   private:
-    struct Added { std::string text; int id; bool normalized, special, lstrip, rstrip; };
+    struct Added {
+        std::string text;
+        int id;
+        bool normalized, special, lstrip, rstrip;
+    };
     std::vector<std::int32_t> encode(const std::string&) const;
     void normalized(const std::string&, std::vector<std::int32_t>&) const;
     void pieces(const std::string&, std::vector<std::int32_t>&) const;
