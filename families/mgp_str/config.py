@@ -100,10 +100,24 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def read_json_object(path: Path) -> dict[str, Any]:
+MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024
+MAX_VOCAB_FILE_BYTES = 32 * 1024 * 1024
+MAX_TOKEN_BYTES = 4096
+MAX_FP32_WEIGHT_BYTES = 4 << 30
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int, label: str) -> bytes:
     if not path.is_file():
         raise FileNotFoundError(f"mgp_str required file is missing: {path}")
-    raw = path.read_bytes()
+    with path.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"mgp_str {label} exceeds {max_bytes} bytes: {path}")
+    return raw
+
+
+def read_json_object(path: Path, *, max_bytes: int = MAX_CONFIG_FILE_BYTES) -> dict[str, Any]:
+    raw = _read_bounded_bytes(path, max_bytes, "JSON file")
     if b"\x00" in raw:
         raise ValueError(f"mgp_str JSON contains raw NUL byte: {path}")
     try:
@@ -154,7 +168,10 @@ def _require_number(obj: dict[str, Any], key: str, default: Any = _MISSING) -> f
     value = _get(obj, key, default)
     if type(value) not in (int, float):
         raise ValueError(f"mgp_str config field {key}={value!r} must be a finite number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError(f"mgp_str config field {key} overflows float") from error
     if not math.isfinite(number):
         raise ValueError(f"mgp_str config field {key}={value!r} must be finite")
     return number
@@ -175,12 +192,17 @@ def _parse_hw(value: Any, key: str, *, maximum: int) -> tuple[int, int]:
 
 def _parse_triple(obj: dict[str, Any], key: str, default: float) -> tuple[float, float, float]:
     raw = _get(obj, key, [default, default, default])
-    if type(raw) in (int, float):
-        values = [float(raw)] * 3
-    elif isinstance(raw, list) and len(raw) == 3 and all(type(x) in (int, float) for x in raw):
-        values = [float(x) for x in raw]
-    else:
-        raise ValueError(f"mgp_str preprocessor {key}={raw!r} must be a number or 3-element list")
+    try:
+        if type(raw) in (int, float):
+            values = [float(raw)] * 3
+        elif isinstance(raw, list) and len(raw) == 3 and all(type(x) in (int, float) for x in raw):
+            values = [float(x) for x in raw]
+        else:
+            raise ValueError(
+                f"mgp_str preprocessor {key}={raw!r} must be a number or 3-element list"
+            )
+    except OverflowError as error:
+        raise ValueError(f"mgp_str preprocessor {key} overflows float32") from error
     result: list[float] = []
     f32_max = float(np.finfo(np.float32).max)
     for item in values:
@@ -197,11 +219,12 @@ def _parse_triple(obj: dict[str, Any], key: str, default: float) -> tuple[float,
 
 def _resolve_preprocess(path: Path, image_height: int, image_width: int) -> PreprocessConfig:
     cfg = read_json_object(path)
-    proc_types = [
-        cfg[k]
-        for k in ("image_processor_type", "feature_extractor_type")
-        if k in cfg and cfg[k] is not None
-    ]
+    proc_types: list[Any] = []
+    for k in ("image_processor_type", "feature_extractor_type"):
+        if k in cfg:
+            if cfg[k] is None:
+                raise ValueError(f"mgp_str preprocessor {k} must not be null")
+            proc_types.append(cfg[k])
     if not proc_types or any(
         not isinstance(kind, str) or kind not in SUPPORTED_PROCESSORS for kind in proc_types
     ):
@@ -216,9 +239,8 @@ def _resolve_preprocess(path: Path, image_height: int, image_width: int) -> Prep
         raise ValueError("mgp_str requires preprocessor do_resize=true")
     if not _require_bool(cfg, "do_rescale", True):
         raise ValueError("mgp_str requires preprocessor do_rescale=true")
-    if "do_convert_rgb" in cfg and cfg["do_convert_rgb"] is not None:
-        if cfg["do_convert_rgb"] is not True:
-            raise ValueError("mgp_str preprocessor do_convert_rgb must be true or null when set")
+    if not _require_bool(cfg, "do_convert_rgb", True):
+        raise ValueError("mgp_str requires preprocessor do_convert_rgb=true")
 
     size = _get(cfg, "size", {"height": 224, "width": 224})
     if type(size) is int:
@@ -262,12 +284,15 @@ def _resolve_preprocess(path: Path, image_height: int, image_width: int) -> Prep
         for ch in range(3):
             if std[ch] <= 0.0:
                 raise ValueError(f"mgp_str preprocessor image_std[{ch}]={std[ch]} must be positive")
-            step = float(np.float32(rescale_f32) / np.float32(std[ch]))
-            low = float((np.float32(0.0) - np.float32(mean[ch])) / np.float32(std[ch]))
-            high = float(
-                (np.float32(max_rescaled_f32) - np.float32(mean[ch])) / np.float32(std[ch])
-            )
-            if not (math.isfinite(low) and math.isfinite(high) and step >= tiny_f32 and low < high):
+            m32 = np.float32(mean[ch])
+            s32 = np.float32(std[ch])
+            levels = [
+                float(np.float32((np.float32(lvl * rescale_factor) - m32) / s32))
+                for lvl in range(256)
+            ]
+            if not all(math.isfinite(v) for v in levels) or any(
+                not (levels[i + 1] - levels[i] >= tiny_f32) for i in range(255)
+            ):
                 raise ValueError(f"mgp_str preprocessor normalization channel {ch} is degenerate")
     else:
         mean = (0.0, 0.0, 0.0)
@@ -288,15 +313,19 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
     root = Path(model_dir)
     cfg = read_json_object(root / "config.json")
 
-    has_model_type = "model_type" in cfg and cfg["model_type"] is not None
+    has_model_type = "model_type" in cfg
     if has_model_type:
         model_type = cfg["model_type"]
+        if model_type is None:
+            raise ValueError("mgp_str config field 'model_type' must not be null")
         if not isinstance(model_type, str) or model_type not in SUPPORTED_MODEL_TYPES:
             raise ValueError(f"mgp_str expects model_type='mgp-str', got {model_type!r}")
 
-    has_archs = "architectures" in cfg and cfg["architectures"] is not None
+    has_archs = "architectures" in cfg
     if has_archs:
         archs = cfg["architectures"]
+        if archs is None:
+            raise ValueError("mgp_str config field 'architectures' must not be null")
         if (
             not isinstance(archs, list)
             or not archs
@@ -381,12 +410,15 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
         raise ValueError("mgp_str does not support output_a3_attentions=true")
 
     layer_norm_eps = _require_number(cfg, "layer_norm_eps", 1e-5)
+    f32_max = float(np.finfo(np.float32).max)
+    if not (0.0 < layer_norm_eps <= f32_max):
+        raise ValueError(f"mgp_str layer_norm_eps={layer_norm_eps!r} must be positive in float32")
     eps_f32 = float(np.float32(layer_norm_eps))
-    if not (layer_norm_eps > 0.0 and math.isfinite(eps_f32) and eps_f32 > 0.0):
+    if not (math.isfinite(eps_f32) and eps_f32 > 0.0):
         raise ValueError(f"mgp_str layer_norm_eps={layer_norm_eps!r} must be positive in float32")
 
     preprocess = _resolve_preprocess(root / "preprocessor_config.json", image_height, image_width)
-    return MgpstrBundleConfig(
+    resolved = MgpstrBundleConfig(
         image_height=image_height,
         image_width=image_width,
         patch_height=patch_height,
@@ -404,6 +436,12 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
         layer_norm_eps=eps_f32,
         preprocess=preprocess,
     )
+    total_fp32_bytes = sum(math.prod(s) * 4 for s in expected_weight_shapes(resolved).values())
+    if total_fp32_bytes > MAX_FP32_WEIGHT_BYTES:
+        raise ValueError(
+            f"mgp_str FP32 parameter bytes ({total_fp32_bytes}) exceed {MAX_FP32_WEIGHT_BYTES}"
+        )
+    return resolved
 
 
 def _gpt2_byte_unicode_chars() -> set[str]:
@@ -418,7 +456,7 @@ def _gpt2_byte_unicode_chars() -> set[str]:
 
 
 def _parse_id_map(path: Path, expected_size: int, label: str) -> tuple[str, ...]:
-    raw = read_json_object(path)
+    raw = read_json_object(path, max_bytes=MAX_VOCAB_FILE_BYTES)
     if len(raw) != expected_size:
         raise ValueError(f"mgp_str {label} size {len(raw)} does not match expected {expected_size}")
     tokens: list[str | None] = [None] * expected_size
@@ -427,6 +465,12 @@ def _parse_id_map(path: Path, expected_size: int, label: str) -> tuple[str, ...]
             raise ValueError(f"mgp_str {label} contains an empty token")
         if type(idx) is not int or not 0 <= idx < expected_size:
             raise ValueError(f"mgp_str {label} maps {token!r} to out-of-range id {idx!r}")
+        try:
+            encoded = token.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(f"mgp_str {label} token at id {idx} is not valid UTF-8") from error
+        if len(encoded) > MAX_TOKEN_BYTES:
+            raise ValueError(f"mgp_str {label} token at id {idx} exceeds {MAX_TOKEN_BYTES} bytes")
         if tokens[idx] is not None:
             raise ValueError(f"mgp_str {label} maps multiple tokens to id {idx}")
         tokens[idx] = token
@@ -457,9 +501,7 @@ def resolve_vocabularies(
                 f"mgp_str BPE vocab token at id {idx} contains non-GPT-2 byte-unicode characters"
             )
 
-    if not bert_vocab_path.is_file():
-        raise FileNotFoundError(f"mgp_str required BERT vocab file is missing: {bert_vocab_path}")
-    raw_wp = bert_vocab_path.read_bytes()
+    raw_wp = _read_bounded_bytes(bert_vocab_path, MAX_VOCAB_FILE_BYTES, "BERT vocab.txt")
     if b"\x00" in raw_wp:
         raise ValueError(f"mgp_str BERT vocab contains raw NUL byte: {bert_vocab_path}")
     try:
@@ -471,6 +513,7 @@ def resolve_vocabularies(
         or len(set(wp_lines)) != len(wp_lines)
         or "" in wp_lines
         or wp_lines[WP_EOS_ID] != WP_EOS_TOKEN
+        or any(len(line.encode("utf-8")) > MAX_TOKEN_BYTES for line in wp_lines)
     ):
         raise ValueError("mgp_str WordPiece vocab does not match BERT uncased layout")
 

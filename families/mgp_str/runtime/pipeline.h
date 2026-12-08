@@ -7,6 +7,7 @@
 
 #include "families/mgp_str/runtime/decoder.h"
 #include "families/mgp_str/runtime/image_preprocess.h"
+#include "trtmc/bundle.h"
 #include "trtmc/internal/language.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_backend.h"
@@ -32,6 +33,7 @@ inline constexpr std::size_t kMaxVocabJsonBytes = 8 * 1024 * 1024;
 
 RuntimeConfig parse_runtime_config(std::string_view raw_json);
 MultiGranularityDecoder parse_vocabularies(std::string_view raw_json, const RuntimeConfig& config);
+void validate_bundle_envelope(const BundleInfo& info);
 void verify_engine_io(const ITrtModule& module, const RuntimeConfig& config);
 
 const internal::ImageView& single_image(const internal::ImagesTextToTextRequest& request);

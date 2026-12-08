@@ -205,14 +205,15 @@ std::string utf8_replace_invalid(std::string_view bytes) {
 MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_tokens,
                                                  std::vector<std::string> bpe_tokens,
                                                  std::vector<std::string> wp_tokens) {
+    constexpr std::size_t kMaxTokenBytes = 4096;
     if (char_tokens.size() < 2 || char_tokens[static_cast<std::size_t>(kCharEosId)] != kCharEosStr)
         throw std::invalid_argument("mgp_str character vocabulary is invalid");
     std::unordered_set<std::string> seen_char;
     seen_char.reserve(char_tokens.size());
     for (auto& token : char_tokens) {
-        if (token.empty() || !seen_char.insert(token).second)
+        if (token.empty() || token.size() > kMaxTokenBytes || !seen_char.insert(token).second)
             throw std::invalid_argument(
-                "mgp_str character vocabulary contains an empty or duplicate token");
+                "mgp_str character vocabulary contains an empty, oversized, or duplicate token");
         token = strip_ascii_spaces(token);
     }
     char_tokens_ = std::move(char_tokens);
@@ -228,9 +229,10 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
     std::array<bool, 256> seen_single_byte{};
     seen_single_byte.fill(false);
     for (std::size_t i = 0; i < bpe_tokens.size(); ++i) {
-        if (bpe_tokens[i].empty() || !seen_bpe.insert(bpe_tokens[i]).second)
+        if (bpe_tokens[i].empty() || bpe_tokens[i].size() > kMaxTokenBytes ||
+            !seen_bpe.insert(bpe_tokens[i]).second)
             throw std::invalid_argument(
-                "mgp_str BPE vocabulary contains an empty or duplicate token");
+                "mgp_str BPE vocabulary contains an empty, oversized, or duplicate token");
         if (i == kBpeEotId) {
             bpe_bytes_[i] = bpe_tokens[i];
             bpe_literal_[i] = true;
@@ -255,9 +257,10 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
     std::unordered_set<std::string> seen_wp;
     seen_wp.reserve(wp_tokens.size());
     for (const auto& token : wp_tokens) {
-        if (token.empty() || !decode_utf8_points(token) || !seen_wp.insert(token).second)
+        if (token.empty() || token.size() > kMaxTokenBytes || !decode_utf8_points(token) ||
+            !seen_wp.insert(token).second)
             throw std::invalid_argument(
-                "mgp_str WordPiece vocabulary contains an invalid or duplicate token");
+                "mgp_str WordPiece vocabulary contains an invalid, oversized, or duplicate token");
     }
     wp_tokens_ = std::move(wp_tokens);
 }

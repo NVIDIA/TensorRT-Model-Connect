@@ -3,9 +3,25 @@
 This family builds MGP-STR (`alibaba-damo/mgp-str-base`, `MgpstrForSceneTextRecognition`): a Vision Transformer patch-4 scene-text encoder paired with three parallel $A^3$ token-selection modules and character, GPT-2 BPE, and BERT WordPiece classification heads. It serves the `images_text_to_text` Task for single-image scene-text recognition without an instruction prompt.
 
 ```bash
-python families/mgp_str/reference/prepare.py
-python -m tensorrt_model_connect build alibaba-damo/mgp-str-base \
-  --revision 5d06493b6b2a8c4c023d2c030175c03be30f4202 -o mgp-str.bundle
+python -m families.mgp_str.reference.prepare
+CKPT_DIR="$(python - <<'PY'
+from huggingface_hub import snapshot_download
+
+print(
+    snapshot_download(
+        "alibaba-damo/mgp-str-base",
+        revision="5d06493b6b2a8c4c023d2c030175c03be30f4202",
+        allow_patterns=[
+            "config.json",
+            "preprocessor_config.json",
+            "vocab.json",
+            "model.safetensors",
+        ],
+    )
+)
+PY
+)"
+python -m tensorrt_model_connect build "$CKPT_DIR" -o mgp-str.bundle
 trtmc run mgp-str.bundle --image word.png --prompt ""
 ```
 

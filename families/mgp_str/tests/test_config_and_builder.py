@@ -201,7 +201,15 @@ def test_omitted_fields_use_mgpstr_reference_defaults(tmp_path: Path) -> None:
     "overrides,match",
     [
         ({"model_type": "vit"}, "model_type"),
+        ({"model_type": None}, "null"),
         ({"architectures": ["MgpstrModel"]}, "architectures"),
+        ({"architectures": None}, "null"),
+        ({"mlp_ratio": 10**400}, "overflows"),
+        ({"layer_norm_eps": 1e100}, "float32"),
+        (
+            {"hidden_size": 8192, "num_hidden_layers": 32, "num_attention_heads": 64},
+            "parameter bytes",
+        ),
         ({"hidden_size": 16.0}, "integer"),
         ({"hidden_size": True}, "integer"),
         ({"hidden_size": None}, "null"),
@@ -231,6 +239,8 @@ def test_config_rejects_invalid_values(tmp_path: Path, overrides: dict, match: s
     "pre_overrides,match",
     [
         ({"feature_extractor_type": "CLIPImageProcessor"}, "ViTImageProcessor"),
+        ({"image_processor_type": "ViTImageProcessor", "feature_extractor_type": None}, "null"),
+        ({"do_normalize": True, "image_mean": [10**400, 0.0, 0.0]}, "overflows"),
         ({"do_resize": False}, "do_resize=true"),
         ({"do_rescale": False}, "do_rescale=true"),
         ({"resample": 1}, "resample"),
@@ -238,9 +248,18 @@ def test_config_rejects_invalid_values(tmp_path: Path, overrides: dict, match: s
         ({"size": {"height": 32, "width": 128}}, "match config image_size"),
         ({"do_normalize": True, "image_std": [0.5, 0.0, 0.5]}, "positive"),
         ({"do_normalize": True, "image_std": [1e38, 1e38, 1e38]}, "degenerate"),
+        (
+            {
+                "do_normalize": True,
+                "image_mean": [float(2**24), 0.5, 0.5],
+                "image_std": [1.0, 1.0, 1.0],
+            },
+            "degenerate",
+        ),
         ({"do_normalize": True, "image_mean": [1e300, 0.0, 0.0]}, "float32"),
         ({"rescale_factor": 1e300}, "invalid"),
         ({"do_convert_rgb": False}, "do_convert_rgb"),
+        ({"do_convert_rgb": None}, "null"),
     ],
 )
 def test_preprocessor_rejects_invalid_values(
@@ -288,8 +307,122 @@ def test_vocabularies_and_safetensors_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="non-GPT-2 byte-unicode"):
         cfg_mod.resolve_vocabularies(ckpt, bad_gpt2_path, bert_path, cfg)
 
+    # Lone surrogate in vocab.json must be rejected with the invalid token ID before engine build.
+    surrogate_ckpt = _write_checkpoint(tmp_path / "surrogate_ckpt", with_weights=False)
+    (surrogate_ckpt / "vocab.json").write_text(
+        '{"[GO]": 0, "[s]": 1, "\\ud800": 2, "a": 3, "b": 4, "c": 5}', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="id 2 is not valid UTF-8"):
+        cfg_mod.resolve_vocabularies(surrogate_ckpt, gpt2_path, bert_path, cfg)
+
+    # Oversized > 8 MiB vocabulary (with valid <= 4 KiB tokens) must be rejected in build() before loading weights.
+    num_big_chars = 2200
+    huge_vocab_ckpt = _write_checkpoint(
+        tmp_path / "huge_vocab_ckpt",
+        config_overrides={"num_character_labels": num_big_chars},
+        with_weights=False,
+    )
+    big_vocab = {"[GO]": 0, "[s]": 1}
+    for idx in range(2, num_big_chars):
+        big_vocab[f"t{idx:05d}_" + ("x" * 3900)] = idx
+    (huge_vocab_ckpt / "vocab.json").write_text(json.dumps(big_vocab), encoding="utf-8")
+    orig_resolve_aux = model_mod._resolve_aux_vocab_file
+    model_mod._resolve_aux_vocab_file = lambda repo_id, _rev, _fn: (
+        gpt2_path if "gpt2" in repo_id else bert_path
+    )
+    try:
+        req = BuildRequest(
+            model_dir=huge_vocab_ckpt,
+            output_path=tmp_path / "huge.bundle",
+            family="mgp_str",
+            task="images_text_to_text",
+            precision="fp32",
+        )
+        # Note huge_vocab_ckpt has NO model.safetensors: if _load_weights ran first, FileNotFoundError would raise!
+        with pytest.raises(ValueError, match="vocabularies.json exceeds"):
+            model_mod.build(req, writer=SimpleNamespace())
+    finally:
+        model_mod._resolve_aux_vocab_file = orig_resolve_aux
+
     loaded = model_mod._load_weights(ckpt, cfg)
     assert len(loaded) == len(cfg_mod.expected_weight_shapes(cfg))
+
+    # Public build() emits trtmc.provenance.json alongside all family sections.
+    import struct
+    import sys
+
+    import families.mgp_str as mgp_pkg
+    from tensorrt_model_connect import build as public_build
+
+    orig_aux = model_mod._resolve_aux_vocab_file
+    orig_graph_mod = sys.modules.get("families.mgp_str.graph")
+    had_pkg_attr = hasattr(mgp_pkg, "graph")
+    orig_pkg_attr = getattr(mgp_pkg, "graph", None)
+    stub_calls: list[str] = []
+    stub = SimpleNamespace(build_engine=lambda *_a, **_kw: stub_calls.append("called") or b"PLAN")
+    model_mod._resolve_aux_vocab_file = lambda repo_id, _rev, _fn: (
+        gpt2_path if "gpt2" in repo_id else bert_path
+    )
+    sys.modules["families.mgp_str.graph"] = stub
+    setattr(mgp_pkg, "graph", stub)
+    try:
+        out_bundle = tmp_path / "public.bundle"
+        public_build(
+            BuildRequest(
+                model_dir=ckpt,
+                output_path=out_bundle,
+                family="mgp_str",
+                task="images_text_to_text",
+                precision="fp32",
+            )
+        )
+        assert stub_calls == ["called"]
+        with out_bundle.open("rb") as fh:
+            assert fh.read(8) == b"BUNDLE\x01\x00"
+            (hlen,) = struct.unpack("<Q", fh.read(8))
+            header = json.loads(fh.read(hlen).decode("utf-8"))
+        assert set(header["sections"]) == {
+            "model.plan",
+            "runtime.json",
+            "vocabularies.json",
+            "vocabulary_provenance.json",
+            "NOTICE",
+            "APACHE_LICENSE_2_0.txt",
+            "trtmc.provenance.json",
+        }
+        # Verify the native C++ envelope allowlist matches every section emitted by public_build().
+        import os
+        import re
+        import subprocess
+
+        pipeline_cpp = (
+            Path(model_mod.__file__).resolve().parent / "runtime" / "pipeline.cpp"
+        ).read_text(encoding="utf-8")
+        m = re.search(r"allowed\s*\{([^}]*)\}", pipeline_cpp, re.S)
+        assert m is not None
+        cpp_allowed = set(re.findall(r'"([^"]+)"', m.group(1)))
+        assert set(header["sections"]).issubset(cpp_allowed)
+        native_dir = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
+        if native_dir:
+            contract_bin = (
+                Path(native_dir) / "families" / "mgp_str" / "test_mgp_str_runtime_contract"
+            )
+            if contract_bin.is_file():
+                subprocess.run(
+                    [str(contract_bin), "--validate-bundle-envelope", str(out_bundle)],
+                    check=True,
+                    timeout=30,
+                )
+    finally:
+        model_mod._resolve_aux_vocab_file = orig_aux
+        if orig_graph_mod is None:
+            sys.modules.pop("families.mgp_str.graph", None)
+        else:
+            sys.modules["families.mgp_str.graph"] = orig_graph_mod
+        if had_pkg_attr:
+            setattr(mgp_pkg, "graph", orig_pkg_attr)
+        else:
+            delattr(mgp_pkg, "graph")
 
     # Wrong shape rejected
     bad_tensors = dict(loaded)

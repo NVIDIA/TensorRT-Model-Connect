@@ -26,6 +26,7 @@ WP_FILES = ("vocab.txt",)
 
 MAX_RUNTIME_JSON_BYTES = 64 * 1024
 MAX_VOCAB_JSON_BYTES = 8 * 1024 * 1024
+MAX_PLAN_BYTES = 4 << 30
 
 
 def _read_apache_license_bytes(family_dir: Path) -> bytes:
@@ -92,6 +93,7 @@ def _load_weights(model_dir: Path, cfg: config_module.MgpstrBundleConfig) -> dic
             raise ValueError(
                 f"mgp_str checkpoint tensor mismatch: missing={missing[:8]}, extra={extra[:8]}"
             )
+        total_fp32_bytes = 0
         for name, want_shape in expected.items():
             sliced = archive.get_slice(name)
             got_shape = tuple(int(dim) for dim in sliced.get_shape())
@@ -102,6 +104,14 @@ def _load_weights(model_dir: Path, cfg: config_module.MgpstrBundleConfig) -> dic
                 )
             if got_dtype not in {"F32", "F16", "BF16"}:
                 raise ValueError(f"mgp_str tensor {name} has unsupported dtype {got_dtype!r}")
+            elem_count = 1
+            for dim in got_shape:
+                elem_count *= dim
+            total_fp32_bytes += elem_count * 4
+            if total_fp32_bytes > config_module.MAX_FP32_WEIGHT_BYTES:
+                raise ValueError(
+                    f"mgp_str checkpoint FP32 weight bytes exceed {config_module.MAX_FP32_WEIGHT_BYTES}"
+                )
         for name in expected:
             sliced = archive.get_slice(name)
             if sliced.get_dtype() == "BF16":
@@ -187,11 +197,6 @@ def build(request, writer) -> None:
     gpt2_vocab = _resolve_aux_vocab_file(BPE_REPOSITORY, BPE_REVISION, BPE_FILES[0])
     bert_vocab = _resolve_aux_vocab_file(WP_REPOSITORY, WP_REVISION, WP_FILES[0])
     vocabs = config_module.resolve_vocabularies(model_dir, gpt2_vocab, bert_vocab, cfg)
-    weights = _load_weights(model_dir, cfg)
-
-    from .graph import build_engine
-
-    plan = build_engine(weights, cfg, precision=precision, verbose=bool(request.verbose))
 
     family_dir = Path(__file__).resolve().parent
     notice_bytes = (family_dir / "NOTICE").read_bytes()
@@ -212,8 +217,27 @@ def build(request, writer) -> None:
     if len(vocab_bytes) > MAX_VOCAB_JSON_BYTES:
         raise ValueError(f"mgp_str vocabularies.json exceeds {MAX_VOCAB_JSON_BYTES} bytes")
 
+    weights = _load_weights(model_dir, cfg)
+
+    from . import graph as graph_module
+
+    plan_buf = (
+        graph_module.build_engine_buffer(
+            weights, cfg, precision=precision, verbose=bool(request.verbose)
+        )
+        if hasattr(graph_module, "build_engine_buffer")
+        else graph_module.build_engine(
+            weights, cfg, precision=precision, verbose=bool(request.verbose)
+        )
+    )
+    plan_view = memoryview(plan_buf)
+    if plan_view.nbytes == 0 or plan_view.nbytes > MAX_PLAN_BYTES:
+        raise ValueError(
+            f"mgp_str serialized TensorRT plan size {plan_view.nbytes} is out of bounds"
+        )
+
     writer.set_header(family="mgp_str", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", plan)
+    writer.add_bytes("model.plan", plan_view)
     writer.add_bytes("runtime.json", runtime_bytes)
     writer.add_bytes("vocabularies.json", vocab_bytes)
     writer.add_json(

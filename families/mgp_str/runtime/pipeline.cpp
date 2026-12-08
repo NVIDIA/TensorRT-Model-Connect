@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -209,6 +210,30 @@ MultiGranularityDecoder parse_vocabularies(std::string_view raw_json, const Runt
                              "vocabularies.json"),
         require_string_array(json, "wp", static_cast<std::size_t>(config.num_wordpiece_labels),
                              "vocabularies.json"));
+}
+
+void validate_bundle_envelope(const BundleInfo& info) {
+    if (info.family != "mgp_str")
+        throw std::runtime_error("mgp_str plugin received bundle for family: " + info.family);
+    if (info.backend != "trt")
+        throw std::runtime_error("mgp_str plugin requires backend 'trt', got: " + info.backend);
+    if (info.task != internal::IImagesTextToText::kTask)
+        throw std::runtime_error("mgp_str bundle declares unsupported task: " + info.task);
+
+    const std::unordered_set<std::string> allowed{
+        "model.plan",
+        "runtime.json",
+        "vocabularies.json",
+        "vocabulary_provenance.json",
+        "NOTICE",
+        "APACHE_LICENSE_2_0.txt",
+        "trtmc.provenance.json",
+    };
+    std::unordered_set<std::string> seen;
+    for (const auto& sec : info.sections) {
+        if (sec.length == 0 || allowed.count(sec.name) == 0 || !seen.insert(sec.name).second)
+            throw std::runtime_error("mgp_str bundle has unexpected or empty section: " + sec.name);
+    }
 }
 
 void verify_engine_io(const ITrtModule& module, const RuntimeConfig& config) {

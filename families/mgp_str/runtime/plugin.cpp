@@ -21,25 +21,6 @@ namespace {
 
 constexpr std::size_t kMaxPlanBytes = std::size_t{4} << 30;
 
-void validate_bundle_envelope(const BundleInfo& info) {
-    if (info.family != "mgp_str")
-        throw std::runtime_error("mgp_str plugin received bundle for family: " + info.family);
-    if (info.backend != "trt")
-        throw std::runtime_error("mgp_str plugin requires backend 'trt', got: " + info.backend);
-    if (info.task != trtmc::internal::IImagesTextToText::kTask)
-        throw std::runtime_error("mgp_str bundle declares unsupported task: " + info.task);
-
-    const std::unordered_set<std::string> allowed{
-        "model.plan", "runtime.json",           "vocabularies.json", "vocabulary_provenance.json",
-        "NOTICE",     "APACHE_LICENSE_2_0.txt", "_trtmc.provenance",
-    };
-    std::unordered_set<std::string> seen;
-    for (const auto& sec : info.sections) {
-        if (sec.length == 0 || allowed.count(sec.name) == 0 || !seen.insert(sec.name).second)
-            throw std::runtime_error("mgp_str bundle has unexpected or empty section: " + sec.name);
-    }
-}
-
 std::vector<char> require_section(const BundleReader& bundle, const char* name,
                                   std::size_t max_bytes) {
     const auto* section = bundle.find_section(name);

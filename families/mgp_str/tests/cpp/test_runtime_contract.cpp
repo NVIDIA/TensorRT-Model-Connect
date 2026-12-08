@@ -465,10 +465,16 @@ void test_strict_json_config() {
         }
     }
 
-    // Oversized JSON section and out-of-range double (> FLT_MAX) must fail cleanly.
-    const std::string huge_json(trtmc::mgp_str::kMaxRuntimeJsonBytes + 1, ' ');
-    check_throws<std::runtime_error>([&] { trtmc::mgp_str::parse_runtime_config(huge_json); },
-                                     "oversized runtime.json");
+    // Oversized valid JSON section and out-of-range double (> FLT_MAX) must fail cleanly.
+    const std::string huge_json = valid_json.substr(0, valid_json.size() - 1) +
+                                  std::string(trtmc::mgp_str::kMaxRuntimeJsonBytes, ' ') + "}";
+    try {
+        (void)trtmc::mgp_str::parse_runtime_config(huge_json);
+        check(false, "oversized runtime.json must throw");
+    } catch (const std::runtime_error& err) {
+        check(std::string(err.what()).find("exceeds maximum section size") != std::string::npos,
+              "oversized runtime.json size diagnostic");
+    }
     std::string overflow_mean = valid_json;
     const auto mean_pos = overflow_mean.find("[0.0, 0.0, 0.0]");
     overflow_mean.replace(mean_pos, 15, "[1e300, 0.0, 0.0]");
@@ -479,9 +485,15 @@ void test_strict_json_config() {
     overflow_rescale.replace(resc_pos, 19, "1e300");
     check_throws<std::invalid_argument>(
         [&] { trtmc::mgp_str::parse_runtime_config(overflow_rescale); }, "1e300 rescale_factor");
-    const std::string huge_vocab(trtmc::mgp_str::kMaxVocabJsonBytes + 1, ' ');
-    check_throws<std::runtime_error>([&] { trtmc::mgp_str::parse_vocabularies(huge_vocab, cfg); },
-                                     "oversized vocabularies.json");
+    const std::string huge_vocab = std::string("{\"char\":[],\"bpe\":[],\"wp\":[]") +
+                                   std::string(trtmc::mgp_str::kMaxVocabJsonBytes, ' ') + "}";
+    try {
+        (void)trtmc::mgp_str::parse_vocabularies(huge_vocab, cfg);
+        check(false, "oversized vocabularies.json must throw");
+    } catch (const std::runtime_error& err) {
+        check(std::string(err.what()).find("exceeds maximum section size") != std::string::npos,
+              "oversized vocabularies.json size diagnostic");
+    }
 }
 
 class FakeTrtModule final : public trtmc::ITrtModule {
@@ -555,6 +567,30 @@ class FakeTrtModule final : public trtmc::ITrtModule {
 };
 
 void test_verify_engine_io_contract() {
+    // Public BundleWriter emits trtmc.provenance.json — verify envelope accepts it and rejects
+    // _trtmc.provenance.
+    trtmc::BundleInfo env_ok;
+    env_ok.format = 1;
+    env_ok.family = "mgp_str";
+    env_ok.task = "images_text_to_text";
+    env_ok.backend = "trt";
+    env_ok.sections = {
+        {"model.plan", 0, 16},
+        {"runtime.json", 16, 16},
+        {"vocabularies.json", 32, 16},
+        {"vocabulary_provenance.json", 48, 16},
+        {"NOTICE", 64, 16},
+        {"APACHE_LICENSE_2_0.txt", 80, 16},
+        {"trtmc.provenance.json", 96, 16},
+    };
+    trtmc::mgp_str::validate_bundle_envelope(env_ok);
+
+    trtmc::BundleInfo env_legacy_bad = env_ok;
+    env_legacy_bad.sections.back().name = "_trtmc.provenance";
+    check_throws<std::runtime_error>(
+        [&] { trtmc::mgp_str::validate_bundle_envelope(env_legacy_bad); },
+        "legacy _trtmc.provenance rejected");
+
     trtmc::mgp_str::RuntimeConfig cfg;
     FakeTrtModule good;
     good.tensors = {
@@ -636,7 +672,16 @@ void test_request_and_run_config_contracts() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        if (argc == 3 && std::string(argv[1]) == "--validate-bundle-envelope") {
+            trtmc::BundleReader reader(argv[2]);
+            trtmc::mgp_str::validate_bundle_envelope(reader.info());
+            return 0;
+        }
+        std::cerr << "Usage: " << argv[0] << " [--validate-bundle-envelope BUNDLE]\n";
+        return 2;
+    }
     test_pillow_resize_parity();
     test_rescale_and_normalize_parity();
     test_image_formats_and_bounds();

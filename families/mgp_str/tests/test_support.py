@@ -14,6 +14,7 @@ def test_support_claims_mgp_str_model_types_and_architectures() -> None:
         {"model_type": "mgp-str", "architectures": ["MgpstrForSceneTextRecognition"]},
         {"model_type": "mgp_str"},
         {"architectures": ["MgpstrForSceneTextRecognition"]},
+        {"architectures": ["MGPSTRModel"]},
     ):
         meta = ModelMetadata(config=cfg, model_index={}, files=("config.json",))
         support = describe(meta)
@@ -26,9 +27,20 @@ def test_support_claims_mgp_str_model_types_and_architectures() -> None:
             Variant(precision="fp16"),
             Variant(precision="bf16"),
         )
-        owner, resolved = resolve_family(meta)
+        owner, resolved = resolve_family(meta, requested_family="mgp_str")
         assert owner == "mgp_str"
         assert resolved == support
+
+
+def test_support_auto_discovery_selects_mgp_str_without_requested_family() -> None:
+    for cfg in (
+        {"model_type": "mgp-str", "architectures": ["MGPSTRModel"]},
+        {"architectures": ["MgpstrForSceneTextRecognition"]},
+        {"architectures": ["MGPSTRModel"]},
+    ):
+        meta = ModelMetadata(config=cfg, model_index={}, files=("config.json",))
+        owner, _ = resolve_family(meta)
+        assert owner == "mgp_str"
 
 
 def test_support_ignores_unrelated_models() -> None:

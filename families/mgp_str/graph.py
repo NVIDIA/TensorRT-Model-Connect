@@ -71,7 +71,9 @@ class _Graph:
     ) -> trt.ITensor:
         array = self._to_work_array(values, name)
         dims = tuple(array.shape if shape is None else shape)
-        return self.network.add_constant(dims, self.trt_weights(array)).get_output(0)
+        layer = self.network.add_constant(dims, self.trt_weights(array))
+        layer.name = name
+        return layer.get_output(0)
 
     def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
         if tensor.dtype == dtype:
@@ -295,28 +297,16 @@ def _a3_and_head(
     )
 
 
-def build_engine(
+def populate_network(
+    network: trt.INetworkDefinition,
     weights: dict[str, np.ndarray],
     cfg: MgpstrBundleConfig,
     *,
     precision: str = "fp32",
-    verbose: bool = False,
-) -> bytes:
-    """Build the strongly typed MGP-STR TensorRT engine."""
+) -> _Graph:
+    """Populate a strongly typed INetworkDefinition and return the owning _Graph."""
     if precision not in SUPPORTED_PRECISIONS:
         raise ValueError(f"mgp_str unsupported precision {precision!r}")
-
-    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
-    builder = trt.Builder(logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    options = builder.create_builder_config()
-    if options is None:
-        raise RuntimeError("mgp_str failed to create TensorRT BuilderConfig")
-    options.builder_optimization_level = 3
-    # Clear TF32 across all precisions: fp16/bf16 builds also run FP32 projections and attention.
-    options.clear_flag(trt.BuilderFlag.TF32)
-    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-
     g = _Graph(network, precision)
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, cfg.num_channels, cfg.image_height, cfg.image_width)
@@ -353,7 +343,129 @@ def build_engine(
         logits.name = output_name
         network.mark_output(logits)
 
+    want_inputs = [
+        ("pixel_values", trt.float32, (1, cfg.num_channels, cfg.image_height, cfg.image_width))
+    ]
+    got_inputs = [
+        (network.get_input(i).name, network.get_input(i).dtype, tuple(network.get_input(i).shape))
+        for i in range(network.num_inputs)
+    ]
+    if got_inputs != want_inputs:
+        raise RuntimeError(f"mgp_str populated network inputs {got_inputs} != {want_inputs}")
+    want_outputs = [
+        ("char_logits", trt.float32, (1, cfg.max_token_length, cfg.num_character_labels)),
+        ("bpe_logits", trt.float32, (1, cfg.max_token_length, cfg.num_bpe_labels)),
+        ("wp_logits", trt.float32, (1, cfg.max_token_length, cfg.num_wordpiece_labels)),
+    ]
+    got_outputs = [
+        (
+            network.get_output(i).name,
+            network.get_output(i).dtype,
+            tuple(network.get_output(i).shape),
+        )
+        for i in range(network.num_outputs)
+    ]
+    if got_outputs != want_outputs:
+        raise RuntimeError(f"mgp_str populated network outputs {got_outputs} != {want_outputs}")
+    return g
+
+
+def configure_builder_options(builder: trt.Builder, *, precision: str) -> trt.IBuilderConfig:
+    if precision not in SUPPORTED_PRECISIONS:
+        raise ValueError(f"mgp_str unsupported precision {precision!r}")
+    options = builder.create_builder_config()
+    if options is None:
+        raise RuntimeError("mgp_str failed to create TensorRT BuilderConfig")
+    options.builder_optimization_level = 3
+    # Clear TF32 across all precisions: fp16/bf16 builds also run FP32 projections and attention.
+    options.clear_flag(trt.BuilderFlag.TF32)
+    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    return options
+
+
+def _validate_serialized_engine(
+    plan_view: memoryview, logger: trt.ILogger, cfg: MgpstrBundleConfig
+) -> None:
+    runtime = trt.Runtime(logger)
+    if runtime is None:
+        raise RuntimeError("mgp_str failed to create TensorRT Runtime for plan validation")
+    engine = runtime.deserialize_cuda_engine(plan_view)
+    if engine is None:
+        raise RuntimeError("mgp_str failed to deserialize compiled TensorRT plan")
+    want = {
+        "pixel_values": (
+            trt.TensorIOMode.INPUT,
+            trt.float32,
+            (1, cfg.num_channels, cfg.image_height, cfg.image_width),
+        ),
+        "char_logits": (
+            trt.TensorIOMode.OUTPUT,
+            trt.float32,
+            (1, cfg.max_token_length, cfg.num_character_labels),
+        ),
+        "bpe_logits": (
+            trt.TensorIOMode.OUTPUT,
+            trt.float32,
+            (1, cfg.max_token_length, cfg.num_bpe_labels),
+        ),
+        "wp_logits": (
+            trt.TensorIOMode.OUTPUT,
+            trt.float32,
+            (1, cfg.max_token_length, cfg.num_wordpiece_labels),
+        ),
+    }
+    names = [engine.get_tensor_name(i) for i in range(engine.num_io_tensors)]
+    if set(names) != set(want) or len(names) != len(want):
+        raise RuntimeError(f"mgp_str compiled engine tensors {names} != {list(want)}")
+    for name, (want_mode, want_dtype, want_shape) in want.items():
+        got_mode = engine.get_tensor_mode(name)
+        got_dtype = engine.get_tensor_dtype(name)
+        got_shape = tuple(int(d) for d in engine.get_tensor_shape(name))
+        if (got_mode, got_dtype, got_shape) != (want_mode, want_dtype, want_shape):
+            raise RuntimeError(
+                f"mgp_str compiled engine binding {name}={(got_mode, got_dtype, got_shape)} "
+                f"!= {(want_mode, want_dtype, want_shape)}"
+            )
+
+
+def build_engine_buffer(
+    weights: dict[str, np.ndarray],
+    cfg: MgpstrBundleConfig,
+    *,
+    precision: str = "fp32",
+    verbose: bool = False,
+) -> trt.IHostMemory:
+    """Build and validate the MGP-STR TensorRT engine without copying the host buffer."""
+    if precision not in SUPPORTED_PRECISIONS:
+        raise ValueError(f"mgp_str unsupported precision {precision!r}")
+
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    options = configure_builder_options(builder, precision=precision)
+
+    _keep_alive = populate_network(network, weights, cfg, precision=precision)
     plan = builder.build_serialized_network(network, options)
+    del _keep_alive
     if plan is None:
         raise RuntimeError(f"mgp_str TensorRT engine build failed (precision={precision})")
-    return bytes(plan)
+    plan_view = memoryview(plan)
+    max_plan_bytes = 4 << 30
+    if plan_view.nbytes == 0 or plan_view.nbytes > max_plan_bytes:
+        raise ValueError(
+            f"mgp_str serialized TensorRT plan size {plan_view.nbytes} is out of bounds"
+        )
+    _validate_serialized_engine(plan_view, logger, cfg)
+    return plan
+
+
+def build_engine(
+    weights: dict[str, np.ndarray],
+    cfg: MgpstrBundleConfig,
+    *,
+    precision: str = "fp32",
+    verbose: bool = False,
+) -> bytes:
+    """Build the strongly typed MGP-STR TensorRT engine."""
+    plan = build_engine_buffer(weights, cfg, precision=precision, verbose=verbose)
+    return bytes(memoryview(plan))

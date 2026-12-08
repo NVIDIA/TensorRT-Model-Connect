@@ -162,12 +162,15 @@ void validate_preprocess_config(const PreprocessConfig& config) {
         if (config.do_normalize) {
             if (config.image_std[c] <= 0.0F)
                 throw std::invalid_argument("mgp_str preprocess image_std must be positive");
-            const float step = rescale_f32 / config.image_std[c];
-            const float low = (0.0F - config.image_mean[c]) / config.image_std[c];
-            const float high = (max_rescaled - config.image_mean[c]) / config.image_std[c];
-            if (!std::isfinite(low) || !std::isfinite(high) ||
-                step < std::numeric_limits<float>::min() || !(low < high))
-                throw std::invalid_argument("mgp_str preprocess normalization is degenerate");
+            float prev = 0.0F;
+            for (int lvl = 0; lvl < 256; ++lvl) {
+                const float rescaled = static_cast<float>(lvl * config.rescale_factor);
+                const float norm = (rescaled - config.image_mean[c]) / config.image_std[c];
+                if (!std::isfinite(norm) ||
+                    (lvl > 0 && !((norm - prev) >= std::numeric_limits<float>::min())))
+                    throw std::invalid_argument("mgp_str preprocess normalization is degenerate");
+                prev = norm;
+            }
         }
     }
 }
