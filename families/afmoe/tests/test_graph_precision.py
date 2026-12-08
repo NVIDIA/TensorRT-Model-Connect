@@ -304,3 +304,29 @@ def test_norm_and_mlp_fixtures_match_transformers():
         mlp.up_proj.weight.fill_(1.75)
         mlp.down_proj.weight.fill_(1)
         assert float(mlp(torch.ones((1, 1), dtype=dtype)).item()) == -0.47265625
+
+
+def test_routed_products_round_before_fp32_reduction():
+    import torch
+
+    from families.afmoe.graph import _weighted_expert_sum
+
+    weight = np.float32(2.826 / 8)
+    outputs = torch.tensor([1.0078125, -1, 0, 0, 0, 0, 0, 0], dtype=torch.bfloat16)
+    products = outputs.float() * float(weight)
+    expected = float(products.to(torch.bfloat16).float().sum())
+    assert expected == 0.001953125
+    assert float(products.sum()) != expected
+
+    def build(graph, operand):
+        weights = graph.const(np.full((8, 1, 1), weight, dtype=np.float32))
+        return _weighted_expert_sum(graph, operand, weights)
+
+    actual = _evaluate(
+        "experts",
+        (8, 1, 1),
+        lambda trt: trt.bfloat16,
+        lambda torch: outputs.reshape(8, 1, 1).to("cuda"),
+        build,
+    )
+    np.testing.assert_array_equal(actual, [[expected]])

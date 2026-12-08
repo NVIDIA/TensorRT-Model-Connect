@@ -304,8 +304,10 @@ def _weighted_expert_sum(g: _Graph, outputs: trt.ITensor, weights: trt.ITensor) 
     zero = g.scalar(0, 3, trt.float32)
     active = g.ew(weights, zero, _EW.GREATER)
     selected = g.net.add_select(active, expert_out, zero).get_output(0)
+    # Match the reference's storage boundary without narrowing the reduction.
+    products = g.cast(g.ew(selected, weights, _EW.PROD), outputs.dtype)
     return g.net.add_reduce(
-        g.ew(selected, weights, _EW.PROD), trt.ReduceOperation.SUM, 1, keep_dims=False
+        g.cast(products, trt.float32), trt.ReduceOperation.SUM, 1, keep_dims=False
     ).get_output(0)
 
 
