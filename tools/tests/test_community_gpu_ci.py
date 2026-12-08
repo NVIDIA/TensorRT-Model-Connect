@@ -542,3 +542,46 @@ def test_external_redirect_preserves_https_mirrors():
         request, None, 302, "Found", {}, "https://mirror.example/file"
     )
     assert redirected.full_url == "https://mirror.example/file"
+
+
+def test_credentialed_staging_replaces_the_process_before_e2e(tmp_path, monkeypatch):
+    _family(
+        tmp_path,
+        "alpha",
+        [{"family": "alpha", "testcases": [{"name": "alpha", "premerge": True}]}],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRTMC_GPU_SCOPE", "families")
+    monkeypatch.setenv("TRTMC_GPU_FAMILIES", '["alpha"]')
+    monkeypatch.setenv("TRTMC_GPU_DIRECT_FAMILIES", '["alpha"]')
+    monkeypatch.setenv("TRTMC_GPU_ADDED_FAMILIES", "[]")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HF_TOKEN", "test-credential")
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "test-legacy-credential")
+    monkeypatch.setenv("HF_TOKEN_PATH", str(tmp_path / "token"))
+    events = []
+
+    def stage(plans, cache):
+        assert plans[0].family == "alpha"
+        assert cache == tmp_path / "hf/hub"
+        events.append("stage")
+
+    def reexec(executable, argv, env):
+        assert executable == sys.executable
+        assert argv == [sys.executable, "-m", "tools.community_gpu_ci"]
+        for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"):
+            assert name not in env
+        assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+        assert json.loads(env["TRTMC_GPU_STAGED_FAMILIES"]) == ["alpha"]
+        assert env["HF_HOME"] == str(tmp_path / "hf")
+        events.append("exec")
+
+    def unexpected_run(*_args):
+        pytest.fail("credentialed process entered the family runner")
+
+    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage)
+    monkeypatch.setattr(community_gpu_ci.os, "execve", reexec)
+    monkeypatch.setattr(community_gpu_ci, "run", unexpected_run)
+
+    assert community_gpu_ci.main() == 0
+    assert events == ["stage", "exec"]
