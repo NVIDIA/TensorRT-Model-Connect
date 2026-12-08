@@ -9,11 +9,11 @@ and a native C++ SMILES Pair Encoding (`SMILES_SPE_Tokenizer`) runtime.
 
 `aaronfeller/PeptideCLM-23M-all` publishes `config.json` and `pytorch_model.bin` on Hugging Face
 and keeps its SMILES Pair Encoding files (`tokenizer/new_vocab.txt` and `tokenizer/new_splits.txt`)
-in [`AaronFeller/PeptideCLM`](https://github.com/AaronFeller/PeptideCLM). Ensure a patched release
-PyTorch (`torch>=2.10.0`, excluding `2.14.*` and prerelease builds) is installed in the build
-environment (alongside `pip install -r families/roformer/requirements.txt` for reference
-tokenization) and place `new_vocab.txt` and `new_splits.txt` in `<model_dir>/tokenizer/` (or
-directly in `<model_dir>/`) before building:
+in [`AaronFeller/PeptideCLM`](https://github.com/AaronFeller/PeptideCLM). Install
+`families/roformer/requirements.txt` (`pip install -r families/roformer/requirements.txt` for
+reference tokenization) and place `new_vocab.txt` and `new_splits.txt` in `<model_dir>/tokenizer/`
+(or directly in `<model_dir>/`; `<model_dir>/tokenizer/` takes precedence, so remove any partial
+files from `tokenizer/` before using the flat `<model_dir>/` layout):
 
 ```bash
 trtmc build /path/to/PeptideCLM-23M-all \

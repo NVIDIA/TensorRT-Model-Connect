@@ -22,6 +22,9 @@ _describe_head = family_support(
 
 
 def describe(metadata):
+    raw_arch = metadata.config.get("architectures")
+    if not isinstance(raw_arch, list) or raw_arch != [_ARCHITECTURE]:
+        return None
     if metadata.model_type != "roformer" or metadata.architectures != (_ARCHITECTURE,):
         return None
     if metadata.config.get("is_decoder", False) is not False:

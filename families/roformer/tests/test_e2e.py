@@ -18,8 +18,7 @@ from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
 from families.roformer import checkpoint as ckpt_mod
-
-from .reference_tokenizer import SMILES_SPE_Tokenizer
+from families.roformer.model import vocabulary_id_for_bytes
 
 FAMILY = "roformer"
 TASK = "masked_text_to_token_scores"
@@ -172,23 +171,26 @@ def _resolve_checkpoint_snapshot(manifest: dict) -> Path:
 
 
 def _find_external_tokenizer_files(manifest: dict, checkpoint: Path) -> dict[str, Path]:
-    found: dict[str, Path] = {}
+    rels = [item["path"] for item in manifest["external_files"]]
     roots = [
         checkpoint,
         Path(os.environ[EXTERNAL_FILES_ENV]) if os.environ.get(EXTERNAL_FILES_ENV) else None,
     ]
-    for item in manifest["external_files"]:
-        rel = item["path"]
-        for root in roots:
-            if root is not None and (root / rel).is_file():
-                found[rel] = (root / rel).resolve()
-                break
-        if rel not in found:
-            raise FileNotFoundError(
-                f"staged RoFormer external file {rel!r} was not found in checkpoint or "
-                f"{EXTERNAL_FILES_ENV}"
-            )
-    return found
+    for root in roots:
+        if root is None:
+            continue
+        nested = [root / rel for rel in rels]
+        if all(p.is_file() for p in nested):
+            return {rel: p.resolve() for rel, p in zip(rels, nested, strict=True)}
+        if any(p.exists() for p in nested):
+            continue
+        flat = [root / Path(rel).name for rel in rels]
+        if all(p.is_file() for p in flat):
+            return {rel: p.resolve() for rel, p in zip(rels, flat, strict=True)}
+    raise FileNotFoundError(
+        f"staged RoFormer external tokenizer pair {rels!r} was not found as a complete pair in "
+        f"checkpoint or {EXTERNAL_FILES_ENV}"
+    )
 
 
 def _stage_model_dir(manifest: dict, tmp_dir: Path) -> tuple[Path, Path, Path]:
@@ -263,12 +265,13 @@ def built_manifests(tmp_path_factory):
     import torch
     from transformers import RoFormerConfig, RoFormerForMaskedLM
 
+    from .reference_tokenizer import SMILES_SPE_Tokenizer
+
     assert torch.cuda.is_available() and torch.cuda.device_count() >= 1, (
         f"selected {FAMILY} E2E requires a CUDA GPU"
     )
-    ckpt_mod._require_safe_torch_version(torch)
-    cache: dict[str, tuple[Path, object, object]] = {}
-    ref_holder: dict[Path, tuple[object, object]] = {}
+    cache: dict[str, tuple[Path, object, object, str]] = {}
+    ref_holder: dict[Path, tuple[object, object, str]] = {}
 
     def get(manifest: dict):
         name = manifest["name"]
@@ -276,8 +279,8 @@ def built_manifests(tmp_path_factory):
             work = tmp_path_factory.mktemp(f"roformer-{name}")
             staged, vocab_file, splits_file = _stage_model_dir(manifest, work)
             bundle = work / manifest["bundle"]
-            # Run family build first so config, tokenizer, PyTorch version, and archive metadata
-            # are validated before constructing the reference model from validated weights.
+            # Run family build first so config, tokenizer, and archive metadata are validated
+            # before constructing the reference model from the validated weights.
             build(
                 BuildRequest(
                     model_dir=staged,
@@ -293,14 +296,16 @@ def built_manifests(tmp_path_factory):
             if ckpt_key not in ref_holder:
                 ref_tok = SMILES_SPE_Tokenizer(vocab_file, splits_file)
                 validated_cfg = ckpt_mod.load_config(staged)
+                tok_assets = ckpt_mod.load_tokenizer_assets(staged, validated_cfg)
+                expected_vocab_id = vocabulary_id_for_bytes(tok_assets.vocab_bytes)
                 validated_state = ckpt_mod._open_torch_checkpoint(staged, validated_cfg)
                 hf_cfg = RoFormerConfig.from_pretrained(staged, local_files_only=True)
-                ref_model = RoFormerForMaskedLM(hf_cfg)
-                ref_model.load_state_dict(validated_state, strict=False)
-                ref_model.eval()
-                ref_holder[ckpt_key] = (ref_tok, ref_model)
-            ref_tok, ref_model = ref_holder[ckpt_key]
-            cache[name] = (bundle, ref_tok, ref_model)
+                ref_model = RoFormerForMaskedLM.from_pretrained(
+                    None, config=hf_cfg, state_dict=validated_state, dtype=torch.float32
+                ).eval()
+                ref_holder[ckpt_key] = (ref_tok, ref_model, expected_vocab_id)
+            ref_tok, ref_model, expected_vocab_id = ref_holder[ckpt_key]
+            cache[name] = (bundle, ref_tok, ref_model, expected_vocab_id)
         return cache[name]
 
     return get
@@ -318,7 +323,9 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     manifest, case = CASES[case_name]
     precision = manifest["precision"]
     binary, runtime_root, sdk_c, sdk_cpp = _runtime_binaries()
-    bundle, ref_tok, ref_model = request.getfixturevalue("built_manifests")(manifest)
+    bundle, ref_tok, ref_model, expected_vocab_id = request.getfixturevalue("built_manifests")(
+        manifest
+    )
 
     # Write the exact prompt file and read it back so every consumer and recorded evidence share the same file.
     prompt_file = tmp_path / "prompt.smiles.txt"
@@ -389,7 +396,7 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
         ("sdk_cpp", cpp_payload),
     ):
         assert payload["shape"] == expected_shape, f"{label} shape mismatch"
-        assert payload["vocabulary_id"] == FAMILY, f"{label} vocabulary_id mismatch"
+        assert payload["vocabulary_id"] == expected_vocab_id, f"{label} vocabulary_id mismatch"
         slim_positions = [
             {
                 "token_id": row["token_id"],
@@ -414,7 +421,7 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
 
     with torch.inference_mode():
         ref_input_ids = torch.tensor([encoded["input_ids"]], dtype=torch.long)
-        ref_attention = torch.tensor([encoded["attention_mask"]], dtype=torch.long)
+        ref_attention = (ref_input_ids != int(ref_tok.pad_token_id)).long()
         reference_logits = (
             ref_model(input_ids=ref_input_ids, attention_mask=ref_attention)
             .logits[0, mask_positions]

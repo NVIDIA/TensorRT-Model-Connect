@@ -41,7 +41,7 @@ std::vector<internal::TaskInstance> RoFormerPipeline::task_bindings() {
     return {internal::bind<internal::IMaskedTextToTokenScores>(*this)};
 }
 
-std::vector<std::int32_t>
+std::pair<std::vector<std::int32_t>, std::size_t>
 RoFormerPipeline::prepare_inputs(const internal::TextSource& source) const {
     const auto limit = static_cast<std::size_t>(config_.sequence_length);
     if (const auto* span = std::get_if<Span<const std::int32_t>>(&source)) {
@@ -54,13 +54,14 @@ RoFormerPipeline::prepare_inputs(const internal::TextSource& source) const {
                 throw std::invalid_argument("RoFormer token ID is outside vocabulary range");
             padded[i] = id;
         }
-        return padded;
+        return {std::move(padded), 0U};
     }
 
     const auto text = std::get<std::string_view>(source);
     auto encoded = tokenizer_->encode_framed(text, limit);
+    const std::size_t framed_len = encoded.size();
     encoded.resize(limit, config_.pad_token_id);
-    return encoded;
+    return {std::move(encoded), framed_len};
 }
 
 internal::VocabularyScoresResult
@@ -69,7 +70,7 @@ RoFormerPipeline::run(const internal::MaskedTextToTokenScoresRequest& request,
     if (!options.empty())
         throw internal::ConfigError("RoFormer has no runtime configuration fields");
 
-    auto input = prepare_inputs(request.text);
+    auto [input, framed_len] = prepare_inputs(request.text);
     const auto limit = static_cast<std::size_t>(config_.sequence_length);
     std::vector<std::int32_t> attention(limit, 0);
     std::vector<std::size_t> selected;
@@ -135,7 +136,8 @@ RoFormerPipeline::run(const internal::MaskedTextToTokenScoresRequest& request,
             result.logits.values.insert(result.logits.values.end(), begin, end);
             internal::FeatureToken token{};
             token.token_id = input[index];
-            token.input_index = 0;
+            token.input_index =
+                (framed_len >= 2U && (index == 0U || index + 1U == framed_len)) ? -1 : 0;
             token.token_index = static_cast<std::uint64_t>(index);
             token.has_byte_offsets = false;
             result.positions.push_back(token);

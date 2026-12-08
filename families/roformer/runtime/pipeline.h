@@ -33,7 +33,8 @@ class RoFormerPipeline final : public internal::IModel, public internal::IMasked
                                          internal::ConfigView options) override;
 
   private:
-    std::vector<std::int32_t> prepare_inputs(const internal::TextSource& source) const;
+    std::pair<std::vector<std::int32_t>, std::size_t>
+    prepare_inputs(const internal::TextSource& source) const;
     std::vector<std::int64_t> output_shape() const {
         return {config_.sequence_length, config_.vocab_size};
     }

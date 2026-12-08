@@ -184,6 +184,26 @@ void test_bounds_and_invalid_inputs() {
     require(rev_tok->encode_framed("CCCCC", 3) == std::vector<std::int32_t>{2, 1, 3},
             "order-independent merge span rejected valid 1-token merge");
 
+    // Merge span > 65,536 atoms (16 doubling steps + 1 extra 'C' = 65,537 'C's -> 1 body token
+    // alongside 2,045 [MASK] tokens under sequence_length=2048)
+    std::string deep_splits;
+    std::string cur = "C";
+    for (int p = 0; p < 16; ++p) {
+        deep_splits += cur + " " + cur + "\n";
+        cur += cur;
+    }
+    deep_splits += cur + " C\n";
+    auto deep_tok = SmilesSpeTokenizer::create(sample_vocab(), deep_splits, cfg);
+    std::string masks_plus_run;
+    masks_plus_run.reserve(2045U * 6U + 65537U);
+    for (int m = 0; m < 2045; ++m)
+        masks_plus_run += "[MASK]";
+    masks_plus_run.append(65537U, 'C');
+    const auto deep_ids = deep_tok->encode_framed(masks_plus_run, 2048);
+    require(deep_ids.size() == 2048U && deep_ids.front() == 2 && deep_ids[2046] == 1 &&
+                deep_ids.back() == 3,
+            "merge span above 65,536 atoms must merge into 1 body token");
+
     // Unicode whitespace and control bytes rejected in vocab.txt / splits.txt
     std::string bad_vocab = sample_vocab();
     bad_vocab.replace(bad_vocab.find("X\n"), 2, "C\xC2\xA0N\n");

@@ -19,7 +19,7 @@ from transformers import PreTrainedTokenizer
 
 def _load_vocab(vocab_file: str | Path) -> OrderedDict[str, int]:
     vocab: OrderedDict[str, int] = OrderedDict()
-    with Path(vocab_file).open("r", encoding="utf-8") as reader:
+    with Path(vocab_file).open("r", encoding="utf-8", newline="\n") as reader:
         for index, raw_token in enumerate(reader.readlines()):
             vocab[raw_token.rstrip("\n")] = index
     return vocab
@@ -48,7 +48,7 @@ class SMILES_SPE_Tokenizer(PreTrainedTokenizer):
 
         self.vocab = _load_vocab(vocab_path)
         self.ids_to_tokens = OrderedDict((idx, tok) for tok, idx in self.vocab.items())
-        with spe_path.open("r", encoding="utf-8") as spe_handle:
+        with spe_path.open("r", encoding="utf-8", newline="\n") as spe_handle:
             self.spe_tokenizer = SPE_Tokenizer(spe_handle)
 
         super().__init__(

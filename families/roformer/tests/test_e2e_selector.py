@@ -76,12 +76,12 @@ def test_stage_model_dir_does_not_mutate_readonly_partial_tokenizer_dir(
     (ckpt / "config.json").write_text('{"model_type": "roformer"}', encoding="utf-8")
     ro_tok = ckpt / "tokenizer"
     ro_tok.mkdir()
-    (ro_tok / "new_vocab.txt").write_text("[PAD]\n", encoding="utf-8")
+    (ro_tok / "new_vocab.txt").write_text("[PARTIAL_CKPT_VOCAB]\n", encoding="utf-8")
     ro_tok.chmod(0o555)
 
     ext = tmp_path / "external" / "tokenizer"
     ext.mkdir(parents=True)
-    (ext / "new_vocab.txt").write_text("[PAD]\n", encoding="utf-8")
+    (ext / "new_vocab.txt").write_text("[EXTERNAL_COMPLETE_VOCAB]\n", encoding="utf-8")
     (ext / "new_splits.txt").write_text("C N\n", encoding="utf-8")
 
     monkeypatch.setenv(e2e.CHECKPOINT_OVERRIDE_ENV, str(ckpt))
@@ -92,6 +92,8 @@ def test_stage_model_dir_does_not_mutate_readonly_partial_tokenizer_dir(
         assert staged != ckpt
         assert not (staged / "tokenizer").is_symlink()
         assert vocab_file.is_file() and splits_file.is_file()
+        assert vocab_file.read_text(encoding="utf-8") == "[EXTERNAL_COMPLETE_VOCAB]\n"
+        assert splits_file.read_text(encoding="utf-8") == "C N\n"
         assert not (ro_tok / "new_splits.txt").exists()
     finally:
         ro_tok.chmod(0o755)
@@ -138,3 +140,33 @@ def test_collection_hook_rejects_unknown_testcase_even_under_host_only_markers()
             _FakeConfig({"--e2e-model": [","], "--e2e-testcase": ["unknown-case"]}),
             [roformer_item, e2e_sentinel],
         )
+
+
+def test_e2e_module_imports_without_smilespe_installed(monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import sys
+
+    monkeypatch.setitem(sys.modules, "SmilesPE", None)
+    monkeypatch.setitem(sys.modules, "SmilesPE.tokenizer", None)
+    monkeypatch.delitem(sys.modules, "families.roformer.tests.reference_tokenizer", raising=False)
+    spec = importlib.util.spec_from_file_location(
+        "families.roformer.tests._isolated_e2e", e2e.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    isolated = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, isolated)
+    spec.loader.exec_module(isolated)
+    assert "peptideclm-23m-all-single-mask" in isolated.CASES
+
+
+def test_reference_tokenizer_crlf_merge_rules(tmp_path: Path):
+    pytest.importorskip("SmilesPE")
+    pytest.importorskip("transformers")
+    from families.roformer.tests.reference_tokenizer import SMILES_SPE_Tokenizer
+
+    vocab_p = tmp_path / "vocab.txt"
+    splits_p = tmp_path / "splits.txt"
+    vocab_p.write_bytes(b"[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nC\nN\nCN\n")
+    splits_p.write_bytes(b"C N\r\r\n")
+    tok = SMILES_SPE_Tokenizer(vocab_p, splits_p)
+    assert tok.encode("CN") == [2, 7, 3]

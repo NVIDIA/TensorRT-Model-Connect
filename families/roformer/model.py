@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from pathlib import Path
 
@@ -19,6 +20,11 @@ _MAX_PLAN_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_LOGITS_ELEMENTS = 67108864
 _MAX_ACTIVATION_ELEMENTS = 67108864
 _MAX_ATTENTION_SCORE_ELEMENTS = 134217728
+
+
+def vocabulary_id_for_bytes(vocab_bytes: bytes) -> str:
+    digest = hashlib.sha256(vocab_bytes).hexdigest()[:16]
+    return f"roformer-spe-{digest}"
 
 
 def _validate_tensor_budgets(config: RoFormerConfigSpec, length: int) -> None:
@@ -491,6 +497,6 @@ def build(request, writer) -> None:
             "cls_token_id": tokenizer.cls_token_id,
             "sep_token_id": tokenizer.sep_token_id,
             "mask_token_id": tokenizer.mask_token_id,
-            "vocabulary_id": "roformer",
+            "vocabulary_id": vocabulary_id_for_bytes(tokenizer.vocab_bytes),
         },
     )

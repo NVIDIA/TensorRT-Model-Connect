@@ -297,10 +297,16 @@ void test_pipeline_execution_and_boundaries() {
                 masked_res.positions[0].token_id == 4,
             "selected mask position mismatch");
 
-    // 2. Unmasked UTF-8 text returns all active positions (0..3 for "CO" -> [CLS, C, O, SEP])
+    // 2. Unmasked UTF-8 text returns all active positions (0..3 for "CO" -> [CLS, C, O, SEP]);
+    // inserted [CLS] and [SEP] positions carry input_index == -1 while body tokens carry 0.
     auto full_res = pipeline.run({internal::TextSource{std::string_view("CO")}}, {});
     require(full_res.logits.rows == 4 && full_res.positions.size() == 4,
             "unmasked row count mismatch");
+    require(full_res.positions[0].input_index == -1 && full_res.positions[1].input_index == 0 &&
+                full_res.positions[2].input_index == 0 && full_res.positions[3].input_index == -1,
+            "UTF-8 unmasked positions must mark inserted CLS and SEP with input_index == -1");
+    require(masked_res.positions[0].input_index == 0,
+            "literal [MASK] position must keep input_index == 0");
 
     // 3. Exact max profile length (6 tokens) via Span<const int32_t>; interior PAD (index 2)
     // is masked out (attention_mask[2] == 0) and excluded from unmasked fallback.
@@ -308,7 +314,8 @@ void test_pipeline_execution_and_boundaries() {
     auto span_res = pipeline.run({Span<const std::int32_t>(span_max)}, {});
     require(raw_mod->last_mask() == std::vector<std::int32_t>{1, 1, 0, 1, 1, 1},
             "max-length span mask must exclude interior PAD");
-    require(span_res.positions.size() == 1 && span_res.positions[0].token_index == 3,
+    require(span_res.positions.size() == 1 && span_res.positions[0].token_index == 3 &&
+                span_res.positions[0].input_index == 0,
             "max-length span selected position mismatch");
 
     const std::int32_t unmasked_interior_pad[]{2, 5, 0, 7, 3, 0};
@@ -316,10 +323,12 @@ void test_pipeline_execution_and_boundaries() {
     require(raw_mod->last_mask() == std::vector<std::int32_t>{1, 1, 0, 1, 1, 0},
             "unmasked interior PAD attention_mask mismatch");
     require(unmasked_pad_res.logits.rows == 4 && unmasked_pad_res.logits.columns == 8 &&
-                unmasked_pad_res.logits.values.size() == 32,
+                unmasked_pad_res.logits.values.size() == 32 &&
+                unmasked_pad_res.positions.size() == 4 &&
+                unmasked_pad_res.positions[0].input_index == 0 &&
+                unmasked_pad_res.positions[3].input_index == 0,
             "unmasked interior PAD logits shape mismatch");
-    require(unmasked_pad_res.positions.size() == 4 &&
-                unmasked_pad_res.positions[0].token_index == 0 &&
+    require(unmasked_pad_res.positions[0].token_index == 0 &&
                 unmasked_pad_res.positions[1].token_index == 1 &&
                 unmasked_pad_res.positions[2].token_index == 3 &&
                 unmasked_pad_res.positions[3].token_index == 4,

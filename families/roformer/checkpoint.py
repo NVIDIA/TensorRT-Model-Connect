@@ -8,12 +8,13 @@ from __future__ import annotations
 import io
 import json
 import math
-import re
+import pickletools
 import struct
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
 
 
@@ -344,9 +345,215 @@ _MAX_META_ENTRY_BYTES = 4 * 1024 * 1024
 _MAX_ZIP_CENTRAL_DIR_BYTES = 4 * 1024 * 1024
 _MAX_ZIP_ENTRIES = 4096
 _MAX_TOTAL_STORAGE_BYTES = 2 * 1024 * 1024 * 1024
+_DTYPE_SPECS: dict[str, tuple[np.dtype, int]] = {
+    "FloatStorage": (np.dtype("<f4"), 4),
+    "HalfStorage": (np.dtype("<f2"), 2),
+    "BFloat16Storage": (np.dtype(ml_dtypes.bfloat16), 2),
+}
+
+
+@dataclass(frozen=True)
+class _ParsedTensorSpec:
+    dtype: str
+    key: str
+    storage_numel: int
+    offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+
+
+def _parse_data_pkl_opcodes(pkl_bytes: bytes) -> dict[str, object]:
+    """Lexically scan PyTorch's data.pkl via pickletools.genops without executing pickle."""
+    memo: dict[object, object] = {}
+    stack: list[object] = []
+    marks: list[int] = []
+    max_stack = 8192
+    max_ops = 131072
+    total_entries = 0
+    for op_idx, (op, arg, _) in enumerate(pickletools.genops(pkl_bytes)):
+        if op_idx > max_ops or len(stack) > max_stack or len(memo) > max_stack or total_entries > max_ops:
+            raise ValueError("RoFormer data.pkl exceeds parser resource bounds")
+        name = op.name
+        if name in ("PROTO", "FRAME"):
+            continue
+        if name == "STOP":
+            if marks or len(stack) != 1 or not isinstance(stack[0], dict):
+                raise ValueError("RoFormer data.pkl root must be a state dictionary")
+            return stack[0]
+        if name == "EMPTY_DICT":
+            stack.append({})
+        elif name == "EMPTY_LIST":
+            stack.append([])
+        elif name == "EMPTY_TUPLE":
+            stack.append(())
+        elif name == "MARK":
+            marks.append(len(stack))
+        elif name == "TUPLE":
+            if not marks:
+                raise ValueError("unmatched TUPLE in data.pkl")
+            m = marks.pop()
+            val = tuple(stack[m:])
+            del stack[m:]
+            stack.append(val)
+        elif name == "TUPLE1":
+            stack.append((stack.pop(),))
+        elif name == "TUPLE2":
+            b, a = stack.pop(), stack.pop()
+            stack.append((a, b))
+        elif name == "TUPLE3":
+            c, b, a = stack.pop(), stack.pop(), stack.pop()
+            stack.append((a, b, c))
+        elif name in ("BININT", "BININT1", "BININT2", "LONG1", "INT"):
+            stack.append(int(arg))
+        elif name == "NEWTRUE":
+            stack.append(True)
+        elif name == "NEWFALSE":
+            stack.append(False)
+        elif name == "NONE":
+            stack.append(None)
+        elif name in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE"):
+            stack.append(str(arg))
+        elif name in ("SHORT_BINBYTES", "BINBYTES"):
+            stack.append(bytes(arg))
+        elif name in ("GLOBAL", "STACK_GLOBAL"):
+            if name == "GLOBAL":
+                if not isinstance(arg, str) or " " not in arg or len(arg) > 256:
+                    raise ValueError("invalid GLOBAL operand in RoFormer data.pkl")
+                mod, sym = arg.split(" ", 1)
+            else:
+                if len(stack) < 2:
+                    raise ValueError("underflow on STACK_GLOBAL in RoFormer data.pkl")
+                sym, mod = stack.pop(), stack.pop()
+                if (
+                    not isinstance(mod, str)
+                    or not isinstance(sym, str)
+                    or len(mod) > 128
+                    or len(sym) > 128
+                ):
+                    raise ValueError("invalid STACK_GLOBAL operand in RoFormer data.pkl")
+            if (mod, sym) == ("collections", "OrderedDict"):
+                stack.append(("GLOBAL", "OrderedDict"))
+            elif (mod, sym) == ("torch._utils", "_rebuild_tensor_v2"):
+                stack.append(("GLOBAL", "_rebuild_tensor_v2"))
+            elif mod == "torch" and sym in _DTYPE_SPECS:
+                stack.append(("STORAGE_TYPE", sym))
+            else:
+                raise ValueError("unsupported symbol in RoFormer data.pkl")
+        elif name == "BINPERSID":
+            pid = stack.pop()
+            if (
+                not isinstance(pid, tuple)
+                or len(pid) < 5
+                or pid[0] != "storage"
+                or not isinstance(pid[1], tuple)
+                or pid[1][0] != "STORAGE_TYPE"
+                or not isinstance(pid[2], str)
+                or "/" in pid[2]
+                or "\\" in pid[2]
+                or pid[2] in ("", ".", "..")
+                or type(pid[4]) is not int
+                or pid[4] < 0
+            ):
+                raise ValueError("invalid persistent storage descriptor in RoFormer data.pkl")
+            stack.append(("STORAGE", pid[1][1], pid[2], pid[4]))
+        elif name == "REDUCE":
+            args = stack.pop()
+            fn = stack.pop()
+            if fn == ("GLOBAL", "OrderedDict"):
+                if args != ():
+                    raise ValueError("invalid OrderedDict arguments in RoFormer data.pkl")
+                stack.append({})
+            elif fn == ("GLOBAL", "_rebuild_tensor_v2"):
+                if not isinstance(args, tuple) or len(args) < 4:
+                    raise ValueError("invalid tensor rebuild arguments in RoFormer data.pkl")
+                st, offset, shape, stride = args[0], args[1], args[2], args[3]
+                if (
+                    not isinstance(st, tuple)
+                    or st[0] != "STORAGE"
+                    or type(offset) is not int
+                    or offset < 0
+                    or not isinstance(shape, tuple)
+                    or not isinstance(stride, tuple)
+                    or len(shape) != len(stride)
+                    or any(type(d) is not int or d < 0 for d in shape)
+                    or any(type(s) is not int or s < 0 for s in stride)
+                ):
+                    raise ValueError("invalid tensor descriptor in RoFormer data.pkl")
+                stack.append(
+                    _ParsedTensorSpec(
+                        dtype=st[1],
+                        key=st[2],
+                        storage_numel=st[3],
+                        offset=offset,
+                        shape=shape,
+                        stride=stride,
+                    )
+                )
+            else:
+                raise ValueError("unsupported callable in RoFormer data.pkl")
+        elif name == "SETITEM":
+            v, k = stack.pop(), stack.pop()
+            if not stack or not isinstance(stack[-1], dict) or not isinstance(k, str):
+                raise ValueError("invalid SETITEM in RoFormer data.pkl")
+            total_entries += 1
+            stack[-1][k] = v
+        elif name == "SETITEMS":
+            if not marks:
+                raise ValueError("unmatched SETITEMS in RoFormer data.pkl")
+            m = marks.pop()
+            items = stack[m:]
+            del stack[m:]
+            if len(items) % 2 != 0 or not stack or not isinstance(stack[-1], dict):
+                raise ValueError("invalid SETITEMS target in RoFormer data.pkl")
+            total_entries += len(items) // 2
+            for i in range(0, len(items), 2):
+                if not isinstance(items[i], str):
+                    raise ValueError("non-string key in RoFormer data.pkl")
+                stack[-1][items[i]] = items[i + 1]
+        elif name == "APPEND":
+            v = stack.pop()
+            if not stack or not isinstance(stack[-1], list):
+                raise ValueError("invalid APPEND target in RoFormer data.pkl")
+            total_entries += 1
+            stack[-1].append(v)
+        elif name == "APPENDS":
+            if not marks:
+                raise ValueError("unmatched APPENDS in RoFormer data.pkl")
+            m = marks.pop()
+            items = stack[m:]
+            del stack[m:]
+            if not stack or not isinstance(stack[-1], list):
+                raise ValueError("invalid APPENDS target in RoFormer data.pkl")
+            total_entries += len(items)
+            stack[-1].extend(items)
+        elif name == "BUILD":
+            state_arg = stack.pop()
+            if (
+                not stack
+                or not isinstance(stack[-1], dict)
+                or not isinstance(state_arg, dict)
+                or not set(state_arg).issubset({"_metadata"})
+            ):
+                raise ValueError("unsupported BUILD target in RoFormer data.pkl")
+        elif name in ("BINPUT", "LONG_BINPUT", "PUT"):
+            memo[arg] = stack[-1]
+        elif name == "MEMOIZE":
+            memo[len(memo)] = stack[-1]
+        elif name in ("BINGET", "LONG_BINGET", "GET"):
+            if arg not in memo:
+                raise ValueError("unknown memo reference in RoFormer data.pkl")
+            stack.append(memo[arg])
+        else:
+            raise ValueError(f"unsupported pickle opcode in RoFormer data.pkl: {name}")
+    raise ValueError("truncated RoFormer data.pkl without STOP opcode")
 
 
 def _check_zip_eocd_bounds(handle) -> None:
+    handle.seek(0)
+    if handle.read(4) != b"PK\x03\x04":
+        raise ValueError(
+            "RoFormer pytorch_model.bin must start with a ZIP local file header at byte 0"
+        )
     handle.seek(0, io.SEEK_END)
     file_size = handle.tell()
     if file_size < 22 or file_size > _MAX_TOTAL_STORAGE_BYTES + 64 * 1024 * 1024:
@@ -382,7 +589,7 @@ def _check_zip_eocd_bounds(handle) -> None:
             raise ValueError("RoFormer pytorch_model.bin ZIP64 EOCD record is malformed")
         (
             _,
-            _,
+            z64_body_size,
             _,
             _,
             z64_disk,
@@ -394,6 +601,8 @@ def _check_zip_eocd_bounds(handle) -> None:
         ) = struct.unpack("<4sQHHIIQQQQ", z64_hdr)
         if z64_disk != 0 or z64_cd_disk != 0 or z64_disk_entries != z64_total_entries:
             raise ValueError("RoFormer pytorch_model.bin multi-disk ZIP64 is unsupported")
+        if z64_body_size != 44 or int(z64_eocd_offset) + 56 != eocd_abs - 20:
+            raise ValueError("RoFormer pytorch_model.bin ZIP64 EOCD layout is non-contiguous")
         eff_entries = int(z64_total_entries)
         eff_cd_size = int(z64_cd_size)
         eff_cd_offset = int(z64_cd_offset)
@@ -412,7 +621,7 @@ def _check_zip_eocd_bounds(handle) -> None:
         or eff_cd_size <= 0
         or eff_cd_size > _MAX_ZIP_CENTRAL_DIR_BYTES
         or eff_cd_offset < 0
-        or eff_cd_offset + eff_cd_size > eff_cd_end
+        or eff_cd_offset + eff_cd_size != eff_cd_end
     ):
         raise ValueError("RoFormer pytorch_model.bin ZIP central directory exceeds bounds")
 
@@ -439,192 +648,183 @@ def _check_zip_eocd_bounds(handle) -> None:
     handle.seek(0)
 
 
-def _validate_archive_and_meta_tensors(handle, config: RoFormerConfigSpec) -> None:
-    import torch
+def _read_validated_archive_numpy(
+    model_dir: Path, config: RoFormerConfigSpec, *, as_float32: bool
+) -> dict[str, np.ndarray]:
+    """Read pytorch_model.bin via pure-Python ZIP + opcode inspection without pickle/torch.load."""
+    path = Path(model_dir) / "pytorch_model.bin"
+    if not path.is_file():
+        raise FileNotFoundError(f"RoFormer checkpoint requires pytorch_model.bin in {model_dir}")
 
-    _check_zip_eocd_bounds(handle)
-    if not zipfile.is_zipfile(handle):
-        raise ValueError("RoFormer pytorch_model.bin must be a PyTorch ZIP archive")
-    handle.seek(0)
     required = expected_weight_shapes(config)
     optional = {
         "cls.predictions.bias": (config.vocab_size,),
         "cls.predictions.decoder.weight": (config.vocab_size, config.embedding_size),
         "cls.predictions.decoder.bias": (config.vocab_size,),
     }
-    allowed_keys = set(required) | set(optional)
-
-    with zipfile.ZipFile(handle, "r") as zf:
-        info_list = zf.infolist()
-        infos: dict[str, zipfile.ZipInfo] = {}
-        for info in info_list:
-            if info.filename in infos:
-                raise ValueError(
-                    f"RoFormer pytorch_model.bin contains duplicate archive entry: {info.filename}"
-                )
-            infos[info.filename] = info
-        pkl_names = [name for name in infos if name.endswith("/data.pkl") or name == "data.pkl"]
-        if len(pkl_names) != 1:
-            raise ValueError("RoFormer pytorch_model.bin must contain exactly one data.pkl header")
-        pkl_name = pkl_names[0]
-        prefix = pkl_name[: -len("data.pkl")]
-        meta_bytes = 0
-        total_data_bytes = 0
-        for fname, info in infos.items():
-            if fname.startswith(f"{prefix}data/"):
-                if info.file_size < 0 or info.file_size > _MAX_TOTAL_STORAGE_BYTES:
-                    raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
-                total_data_bytes += info.file_size
-            else:
-                if info.file_size < 0 or info.file_size > _MAX_META_ENTRY_BYTES:
-                    raise ValueError(
-                        f"RoFormer pytorch_model.bin metadata entry {fname} exceeds size bounds"
-                    )
-                meta_bytes += info.file_size
-        if meta_bytes > 2 * _MAX_META_ENTRY_BYTES:
-            raise ValueError("RoFormer pytorch_model.bin total metadata exceeds size bounds")
-        if total_data_bytes > _MAX_TOTAL_STORAGE_BYTES:
-            raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
-
-    # Inspect tensor metadata on PyTorch's zero-allocation 'meta' device with weights_only=True
-    handle.seek(0)
-    meta_state = torch.load(handle, map_location="meta", weights_only=True)
-    if not isinstance(meta_state, dict):
-        raise ValueError("RoFormer pytorch_model.bin header must map tensor names to tensors")
-    unexpected = sorted(set(meta_state) - allowed_keys)
-    if unexpected:
-        raise ValueError(f"unexpected RoFormer checkpoint tensors: {unexpected[:5]}")
-    missing = sorted(set(required) - set(meta_state))
-    if missing:
-        raise ValueError(f"missing RoFormer checkpoint tensors: {missing[:5]}")
-    if "cls.predictions.decoder.weight" not in meta_state and not config.tie_word_embeddings:
-        raise ValueError(
-            "RoFormer cls.predictions.decoder.weight is missing with tie_word_embeddings=False"
-        )
-    if "cls.predictions.decoder.bias" not in meta_state and (
-        not config.tie_word_embeddings or "cls.predictions.bias" not in meta_state
-    ):
-        raise ValueError("RoFormer checkpoint is missing cls.predictions.decoder.bias")
-
     expected_all = {**required, **optional}
-    seen_storages: dict[int, int] = {}
-    expected_storage_cap: dict[int, int] = {}
-    dense_fp32_bytes = 0
-    for name, tensor in meta_state.items():
-        expected_shape = expected_all[name]
-        if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != expected_shape:
-            raise ValueError(f"RoFormer tensor {name} must have shape {expected_shape}")
-        if tensor.layout != torch.strided or tensor.dtype not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
-            raise ValueError(f"RoFormer tensor {name} has unsupported dtype {tensor.dtype}")
-        elem_bytes = tensor.element_size()
-        numel = math.prod(expected_shape)
-        dense_fp32_bytes += numel * 4
-        strides = tensor.stride()
-        offset = int(tensor.storage_offset())
-        if offset < 0 or any(s < 0 for s in strides):
-            raise ValueError(f"RoFormer tensor {name} has negative offset or stride")
-        required_elems = (
-            offset
-            if numel == 0
-            else offset + sum((d - 1) * s for d, s in zip(expected_shape, strides, strict=True)) + 1
-        )
-        ustorage = tensor.untyped_storage()
-        storage_bytes = int(ustorage.nbytes())
-        if required_elems * elem_bytes > storage_bytes:
-            raise ValueError(f"RoFormer tensor {name} exceeds declared storage extent")
-        sid = int(ustorage._cdata)
-        seen_storages[sid] = storage_bytes
-        expected_storage_cap[sid] = expected_storage_cap.get(sid, 0) + max(
-            numel * elem_bytes, elem_bytes
-        )
+    allowed_keys = set(expected_all)
 
-    for sid, byte_len in seen_storages.items():
-        if byte_len > expected_storage_cap[sid]:
-            raise ValueError("RoFormer storage exceeds expected tensor capacity")
-    if dense_fp32_bytes > _MAX_TOTAL_STORAGE_BYTES or sum(seen_storages.values()) > _MAX_TOTAL_STORAGE_BYTES:
-        raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
+    with path.open("rb") as handle:
+        _check_zip_eocd_bounds(handle)
+        with zipfile.ZipFile(handle, "r") as zf:
+            info_list = zf.infolist()
+            if not info_list or min(info.header_offset for info in info_list) != 0:
+                raise ValueError("RoFormer pytorch_model.bin has leading bytes before first ZIP entry")
+            infos: dict[str, zipfile.ZipInfo] = {}
+            for info in info_list:
+                if info.filename in infos:
+                    raise ValueError(
+                        f"RoFormer pytorch_model.bin contains duplicate archive entry: {info.filename}"
+                    )
+                if (
+                    info.compress_type != zipfile.ZIP_STORED
+                    or info.compress_size != info.file_size
+                ):
+                    raise ValueError(
+                        f"RoFormer pytorch_model.bin entry {info.filename} must use uncompressed ZIP_STORED"
+                    )
+                infos[info.filename] = info
+            pkl_names = [name for name in infos if name.endswith("/data.pkl") or name == "data.pkl"]
+            if len(pkl_names) != 1:
+                raise ValueError("RoFormer pytorch_model.bin must contain exactly one data.pkl header")
+            pkl_name = pkl_names[0]
+            prefix = pkl_name[: -len("data.pkl")]
+            meta_bytes = 0
+            total_data_bytes = 0
+            for fname, info in infos.items():
+                if fname.startswith(f"{prefix}data/"):
+                    if info.file_size < 0 or info.file_size > _MAX_TOTAL_STORAGE_BYTES:
+                        raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
+                    total_data_bytes += info.file_size
+                else:
+                    if info.file_size < 0 or info.file_size > _MAX_META_ENTRY_BYTES:
+                        raise ValueError(
+                            f"RoFormer pytorch_model.bin metadata entry {fname} exceeds size bounds"
+                        )
+                    meta_bytes += info.file_size
+            if meta_bytes > 2 * _MAX_META_ENTRY_BYTES:
+                raise ValueError("RoFormer pytorch_model.bin total metadata exceeds size bounds")
+            if total_data_bytes > _MAX_TOTAL_STORAGE_BYTES:
+                raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
+            if infos[pkl_name].file_size <= 0 or infos[pkl_name].file_size > _MAX_META_ENTRY_BYTES:
+                raise ValueError("RoFormer pytorch_model.bin data.pkl header exceeds size bounds")
 
+            byteorder_name = f"{prefix}byteorder"
+            if byteorder_name in infos and zf.read(byteorder_name).strip() != b"little":
+                raise ValueError("RoFormer pytorch_model.bin must use little-endian storage")
 
-def _require_safe_torch_version(torch_mod) -> None:
-    raw_ver = str(getattr(torch_mod, "__version__", ""))
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?", raw_ver)
-    if match is None:
-        raise RuntimeError(
-            f"RoFormer pytorch_model.bin loading requires a release PyTorch build; got {raw_ver!r}"
-        )
-    ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    if ver < (2, 10, 0) or ver[:2] == (2, 14):
-        raise RuntimeError(
-            f"RoFormer pytorch_model.bin loading requires a patched release PyTorch (>=2.10.0, excluding 2.14.x); got {raw_ver}"
-        )
+            try:
+                specs = _parse_data_pkl_opcodes(zf.read(pkl_name))
+            except ValueError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                raise ValueError(f"invalid RoFormer pytorch_model.bin header: {error}") from error
+
+            unexpected = sorted(set(specs) - allowed_keys)
+            if unexpected:
+                raise ValueError(f"unexpected RoFormer checkpoint tensors: {unexpected[:5]}")
+            missing = sorted(set(required) - set(specs))
+            if missing:
+                raise ValueError(f"missing RoFormer checkpoint tensors: {missing[:5]}")
+            if "cls.predictions.decoder.weight" not in specs and not config.tie_word_embeddings:
+                raise ValueError(
+                    "RoFormer cls.predictions.decoder.weight is missing with tie_word_embeddings=False"
+                )
+            if "cls.predictions.decoder.bias" not in specs and (
+                not config.tie_word_embeddings or "cls.predictions.bias" not in specs
+            ):
+                raise ValueError("RoFormer checkpoint is missing cls.predictions.decoder.bias")
+
+            seen_storages: dict[str, tuple[np.dtype, int, int]] = {}
+            expected_storage_cap: dict[str, int] = {}
+            dense_fp32_bytes = 0
+            validated_specs: dict[str, _ParsedTensorSpec] = {}
+            for name, meta in specs.items():
+                expected_shape = expected_all[name]
+                if not isinstance(meta, _ParsedTensorSpec) or meta.shape != expected_shape:
+                    raise ValueError(f"RoFormer tensor {name} must have shape {expected_shape}")
+                dtype_spec = _DTYPE_SPECS.get(meta.dtype)
+                if dtype_spec is None:
+                    raise ValueError(f"RoFormer tensor {name} has unsupported dtype {meta.dtype}")
+                np_dtype, elem_bytes = dtype_spec
+                numel = math.prod(expected_shape)
+                dense_fp32_bytes += numel * 4
+                required_elems = (
+                    meta.offset
+                    if numel == 0
+                    else meta.offset
+                    + sum((d - 1) * s for d, s in zip(expected_shape, meta.stride, strict=True))
+                    + 1
+                )
+                if required_elems > meta.storage_numel:
+                    raise ValueError(f"RoFormer tensor {name} exceeds declared storage extent")
+                blob_name = f"{prefix}data/{meta.key}"
+                blob_info = infos.get(blob_name)
+                byte_len = meta.storage_numel * elem_bytes
+                if blob_info is None or blob_info.file_size != byte_len:
+                    raise ValueError(f"RoFormer tensor {name} storage blob size mismatch")
+                prev = seen_storages.get(meta.key)
+                if prev is not None and prev != (np_dtype, elem_bytes, byte_len):
+                    raise ValueError(f"RoFormer storage {meta.key} has conflicting dtype or size")
+                seen_storages[meta.key] = (np_dtype, elem_bytes, byte_len)
+                expected_storage_cap[meta.key] = expected_storage_cap.get(meta.key, 0) + max(
+                    numel * elem_bytes, elem_bytes
+                )
+                validated_specs[name] = meta
+
+            for key, (_, _, byte_len) in seen_storages.items():
+                if byte_len > expected_storage_cap[key]:
+                    raise ValueError("RoFormer storage exceeds expected tensor capacity")
+            if (
+                dense_fp32_bytes > _MAX_TOTAL_STORAGE_BYTES
+                or sum(v[2] for v in seen_storages.values()) > _MAX_TOTAL_STORAGE_BYTES
+            ):
+                raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
+
+            # Materialize validated storage blobs directly from the ZIP archive into NumPy
+            blob_cache: dict[str, bytes] = {}
+            arrays: dict[str, np.ndarray] = {}
+            for name, spec in validated_specs.items():
+                np_dtype, elem_bytes, expected_bytes = seen_storages[spec.key]
+                if spec.key not in blob_cache:
+                    raw_blob = zf.read(f"{prefix}data/{spec.key}")
+                    if len(raw_blob) != expected_bytes:
+                        raise ValueError(f"RoFormer storage {spec.key} byte length mismatch")
+                    blob_cache[spec.key] = raw_blob
+                view = np.ndarray(
+                    shape=spec.shape,
+                    dtype=np_dtype,
+                    buffer=blob_cache[spec.key],
+                    offset=spec.offset * elem_bytes,
+                    strides=tuple(s * elem_bytes for s in spec.stride),
+                )
+                arr = view.astype(np.float32, copy=True) if as_float32 else np.array(view, copy=True)
+                if not np.isfinite(arr.astype(np.float32, copy=False)).all():
+                    raise ValueError(f"RoFormer tensor {name} contains non-finite values")
+                arrays[name] = arr
+    return arrays
 
 
 def _open_torch_checkpoint(model_dir: Path, config: RoFormerConfigSpec) -> dict[str, object]:
-    """Open the family's required pytorch_model.bin checkpoint once and validate its metadata."""
+    """Return validated checkpoint tensors as CPU torch.Tensors without calling torch.load."""
     try:
         import torch
     except ModuleNotFoundError as error:
         raise RuntimeError("RoFormer pytorch_model.bin loading requires torch") from error
 
-    _require_safe_torch_version(torch)
-
-    path = Path(model_dir) / "pytorch_model.bin"
-    if not path.is_file():
-        raise FileNotFoundError(f"RoFormer checkpoint requires pytorch_model.bin in {model_dir}")
-    with path.open("rb") as handle:
-        _validate_archive_and_meta_tensors(handle, config)
-        handle.seek(0)
-        state = torch.load(handle, map_location="cpu", weights_only=True)
-    if not isinstance(state, dict):
-        raise ValueError("RoFormer pytorch_model.bin must contain a state dictionary")
-    return state
+    raw_arrays = _read_validated_archive_numpy(Path(model_dir), config, as_float32=True)
+    return {name: torch.from_numpy(arr) for name, arr in raw_arrays.items()}
 
 
 def load_weights(model_dir: str | Path, config: RoFormerConfigSpec) -> dict[str, np.ndarray]:
-    import torch
-
-    state = _open_torch_checkpoint(Path(model_dir), config)
+    state = _read_validated_archive_numpy(Path(model_dir), config, as_float32=True)
     required = expected_weight_shapes(config)
-    optional = {
-        "cls.predictions.bias": (config.vocab_size,),
-        "cls.predictions.decoder.weight": (config.vocab_size, config.embedding_size),
-        "cls.predictions.decoder.bias": (config.vocab_size,),
-    }
-    allowed_keys = set(required) | set(optional)
-    unexpected = sorted(set(state) - allowed_keys)
-    if unexpected:
-        raise ValueError(f"unexpected RoFormer checkpoint tensors: {unexpected[:5]}")
+    weights = {name: state[name] for name in required}
 
-    def read_tensor(name: str, shape: tuple[int, ...]) -> np.ndarray:
-        raw = state.get(name)
-        if not isinstance(raw, torch.Tensor) or tuple(raw.shape) != shape:
-            raise ValueError(f"RoFormer tensor {name} must have shape {shape}")
-        if raw.layout != torch.strided or raw.dtype not in (
-            torch.float32,
-            torch.float16,
-            torch.bfloat16,
-        ):
-            raise ValueError(f"RoFormer tensor {name} has unsupported layout or dtype {raw.dtype}")
-        array = raw.detach().to(dtype=torch.float32).contiguous().numpy()
-        if not np.isfinite(array).all():
-            raise ValueError(f"RoFormer tensor {name} contains non-finite values")
-        return array
-
-    weights = {name: read_tensor(name, shape) for name, shape in required.items()}
-
-    if "cls.predictions.bias" in state:
-        cls_bias = read_tensor("cls.predictions.bias", (config.vocab_size,))
-    else:
-        cls_bias = None
-
+    cls_bias = state.get("cls.predictions.bias")
     if "cls.predictions.decoder.weight" in state:
-        weights["cls.predictions.decoder.weight"] = read_tensor(
-            "cls.predictions.decoder.weight", (config.vocab_size, config.embedding_size)
-        )
+        weights["cls.predictions.decoder.weight"] = state["cls.predictions.decoder.weight"]
     elif config.tie_word_embeddings:
         weights["cls.predictions.decoder.weight"] = weights[
             "roformer.embeddings.word_embeddings.weight"
@@ -635,9 +835,7 @@ def load_weights(model_dir: str | Path, config: RoFormerConfigSpec) -> dict[str,
         )
 
     if "cls.predictions.decoder.bias" in state:
-        weights["cls.predictions.decoder.bias"] = read_tensor(
-            "cls.predictions.decoder.bias", (config.vocab_size,)
-        )
+        weights["cls.predictions.decoder.bias"] = state["cls.predictions.decoder.bias"]
     elif config.tie_word_embeddings and cls_bias is not None:
         weights["cls.predictions.decoder.bias"] = cls_bias
     else:

@@ -380,7 +380,7 @@ std::unique_ptr<SmilesSpeTokenizer> SmilesSpeTokenizer::create(std::string_view 
     for (const auto& [left, right] : unique_rules) {
         const std::size_t lspan = span_of.count(left) ? span_of[left] : 1U;
         const std::size_t rspan = span_of.count(right) ? span_of[right] : 1U;
-        const std::size_t combined = std::min<std::size_t>(65536U, lspan + rspan);
+        const std::size_t combined = lspan + rspan;
         const std::string merged = left + right;
         span_of[merged] = std::max(span_of[merged], combined);
         max_merge_span = std::max(max_merge_span, combined);
@@ -410,7 +410,9 @@ void SmilesSpeTokenizer::append_spe_segment_ids(std::string_view segment,
     if (ids.size() + 1 >= max_sequence_length)
         throw std::invalid_argument("RoFormer tokenized input exceeds sequence_length");
     const std::size_t remaining_tokens = (max_sequence_length - 1) - ids.size();
-    const std::size_t max_atoms = remaining_tokens * max_merge_span_;
+    const std::size_t max_atoms = (remaining_tokens > (std::size_t(-1) / max_merge_span_))
+                                      ? std::size_t(-1)
+                                      : remaining_tokens * max_merge_span_;
     auto word = atomwise_tokenize(segment, max_atoms);
     const std::size_t n = word.size();
     if (n == 0) {
@@ -481,6 +483,7 @@ void SmilesSpeTokenizer::append_spe_segment_ids(std::string_view segment,
             if (l == last_merged_right || !alive[ul] || !alive[ur] || next[ul] != r)
                 continue;
             word[ul] += word[ur];
+            std::string{}.swap(word[ur]);
             ++ver[ul];
             alive[ur] = false;
             const int nr = next[ur];

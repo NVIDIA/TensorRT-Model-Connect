@@ -30,6 +30,7 @@ def test_support_claims_bidirectional_roformer_masked_lm():
     "config",
     [
         {"model_type": "roformer", "architectures": ["RoFormerModel"]},
+        {"model_type": "roformer", "architectures": "RoFormerForMaskedLM"},
         {"model_type": "roformer", "architectures": ["RoFormerForCausalLM"]},
         {"model_type": "roformer", "architectures": ["RoFormerForSequenceClassification"]},
         {"model_type": "bert", "architectures": ["RoFormerForMaskedLM"]},
