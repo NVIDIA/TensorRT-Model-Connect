@@ -17,6 +17,7 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 _TEST_ROOT = Path(__file__).parent
+_CASE_PREFIX = "pvt-v2-b0-"
 _CASES = {}
 for path in sorted((_TEST_ROOT / "manifests").glob("*.json")):
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -32,6 +33,8 @@ def pytest_generate_tests(metafunc):
     if models_file := config.getoption("--e2e-models-file"):
         models.update(Path(models_file).read_text(encoding="utf-8").splitlines())
     cases = {name for option in config.getoption("--e2e-testcase") for name in option.split(",")}
+    if missing := {name for name in cases if name.startswith(_CASE_PREFIX)} - _CASES.keys():
+        raise pytest.UsageError(f"Unrecognized PVTv2 E2E testcases: {', '.join(sorted(missing))}")
     parameters = []
     for name, (manifest, _) in _CASES.items():
         if models and not models.intersection({manifest["family"], manifest["name"], name}):
@@ -42,10 +45,12 @@ def pytest_generate_tests(metafunc):
         parameters.append(pytest.param(name, marks=marks))
     own_models = {value for name, (manifest, _) in _CASES.items()
                   for value in (name, manifest["family"], manifest["name"])}
-    if not parameters and (models.intersection(own_models) or any(name.startswith("pvt-v2-b0-") for name in cases)):
+    if not parameters and (models.intersection(own_models) or cases.intersection(_CASES)):
         raise pytest.UsageError("The PVTv2-B0 selectors matched no E2E case")
     if not parameters and cases and not models:
-        parameters.append(pytest.param(None, id="other-family-selection"))
+        parameters.append(pytest.param(
+            None, id="other-family-selection", marks=pytest.mark.skip(reason="selection belongs to another family"),
+        ))
     metafunc.parametrize("case_name", parameters)
 
 
@@ -74,20 +79,9 @@ def _official_reference(root, image_path):
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
 @covers_variant(precision="bf16")
-def test_e2e(case_name, request, tmp_path):
+def test_e2e(case_name, tmp_path):
     from huggingface_hub import snapshot_download
 
-    requested = {name for option in request.config.getoption("--e2e-testcase") for name in option.split(",")}
-    if requested:
-        collected = {
-            item.callspec.params.get("case_name")
-            for item in request.session.items
-            if getattr(item, "originalname", None) and item.originalname.endswith("e2e") and hasattr(item, "callspec")
-        }
-        if missing := requested - collected:
-            pytest.fail(f"Unrecognized E2E testcases: {', '.join(sorted(missing))}")
-    if case_name is None:
-        pytest.skip("selection belongs to another family")
     manifest, case = _CASES[case_name]
     assert case["reference_precision"] == "fp32"
     root = Path(snapshot_download(
