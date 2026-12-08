@@ -47,6 +47,16 @@ def parse_config(raw: dict) -> Config:
             raise ValueError(f"cohere2 does not implement {name}={raw[name]!r}")
     if raw.get("rope_scaling") is not None:
         raise ValueError("cohere2 does not implement scaled RoPE")
+    rope = raw.get("rope_parameters")
+    if rope is None:
+        rope = {}
+    if (
+        not isinstance(rope, dict)
+        or rope.keys() - {"rope_type", "type", "rope_theta", "partial_rotary_factor"}
+        or rope.get("rope_type", rope.get("type", "default")) != "default"
+        or rope.get("partial_rotary_factor", raw.get("partial_rotary_factor", 1.0)) != 1.0
+    ):
+        raise ValueError("cohere2 requires unscaled full-dimension RoPE")
     values = {}
     for name in (
         "hidden_size",
@@ -81,6 +91,8 @@ def parse_config(raw: dict) -> Config:
         ("logit_scale", 0.0625),
     ):
         value = raw.get(name, default)
+        if name == "rope_theta":
+            value = rope.get(name, value)
         if (
             isinstance(value, bool)
             or not isinstance(value, (float, int))

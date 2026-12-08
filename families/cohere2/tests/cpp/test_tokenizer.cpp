@@ -163,6 +163,16 @@ int main(int argc, char** argv) {
     const auto space = byte_units()[' '];
 
     expect(tokenizer.encode("hello") == ids(fixture, {"hello"}), "merges build one word");
+    expect(tokenizer.encode("lllll") == ids(fixture, {"ll", "ll", "l"}),
+           "equal-ranked overlapping pairs merge leftmost first");
+    constexpr std::size_t repeats = 20000;
+    std::string long_piece;
+    long_piece.reserve(5 * repeats);
+    for (std::size_t i = 0; i < repeats; ++i)
+        long_piece += "hello";
+    const auto hello = fixture.vocab.at("hello").get<std::int32_t>();
+    expect(tokenizer.encode(long_piece) == std::vector<std::int32_t>(repeats, hello),
+           "merges preserve repeated words in a long unsplit piece");
     expect(tokenizer.encode("World") == ids(fixture, {"World"}),
            "ignore_merges keeps a vocab word");
     expect(tokenizer.encode("helloWorld") == ids(fixture, {"hello", "World"}),

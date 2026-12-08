@@ -3,6 +3,7 @@
 
 """Topology and checkpoint contracts, without a GPU or downloaded assets."""
 
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -50,6 +51,8 @@ def small_config():
         ("layer_types", ["full_attention"]),
         ("sliding_window", 0),
         ("rope_scaling", {"factor": 2}),
+        ("rope_parameters", {"rope_type": "linear", "rope_theta": 50000}),
+        ("rope_parameters", {"rope_type": "default", "partial_rotary_factor": 0.5}),
         ("logit_scale", float("nan")),
         ("eos_token_id", -1),
         ("hidden_size", True),
@@ -60,8 +63,19 @@ def test_unsupported_topologies_are_rejected(field, value):
         parse_config({**small_config(), field: value})
 
 
-def test_bos_template_is_not_silently_changed():
-    template = {
+def valid_tokenizer():
+    return {
+        "model": {"type": "BPE", "ignore_merges": True},
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "[0-9]"}, "behavior": "Isolated"},
+                {"type": "ByteLevel", "use_regex": False},
+            ],
+        },
+        "decoder": {"type": "ByteLevel"},
+        "added_tokens": [{"id": 2, "content": "<BOS_TOKEN>", "special": True}],
         "post_processor": {
             "type": "TemplateProcessing",
             "single": [
@@ -71,12 +85,39 @@ def test_bos_template_is_not_silently_changed():
             "special_tokens": {"<BOS_TOKEN>": {"ids": [2]}},
         }
     }
+
+
+def test_bos_template_is_not_silently_changed():
+    template = valid_tokenizer()
     tokenizer_contract(template, 2)
     with pytest.raises(ValueError):
         tokenizer_contract(template, 1)
     template["post_processor"]["single"].reverse()
     with pytest.raises(ValueError):
         tokenizer_contract(template, 2)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("normalizer", {"type": "NFC"}),
+        ("model", {"type": "BPE", "dropout": 0.1}),
+        ("pre_tokenizer", {"type": "ByteLevel"}),
+        ("decoder", {"type": "Metaspace"}),
+        ("added_tokens", [{"id": 2, "content": "<BOS_TOKEN>", "lstrip": True}]),
+    ],
+)
+def test_rejects_native_incompatible_tokenizer_options(field, value):
+    with pytest.raises(ValueError, match="Cohere2"):
+        tokenizer_contract({**valid_tokenizer(), field: value}, 2)
+
+
+def test_nested_rope_takes_precedence_over_legacy_theta():
+    raw = small_config()
+    raw["rope_parameters"] = {"rope_type": "default", "rope_theta": 60000}
+    assert parse_config(raw).rope_theta == 60000
+    del raw["rope_theta"]
+    assert parse_config(raw).rope_theta == 60000
 
 
 def test_original_checkpoint_weights_and_tying(tmp_path):
@@ -87,7 +128,10 @@ def test_original_checkpoint_weights_and_tying(tmp_path):
     config = Cohere2Config(**raw)
     model = Cohere2ForCausalLM(config).to(torch.bfloat16)
     model.save_pretrained(tmp_path, safe_serialization=True)
-    parsed = parse_config(raw)
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert saved["rope_parameters"]["rope_theta"] == 50000
+    parsed = parse_config(saved)
+    assert parsed.rope_theta == 50000
     loaded = load_weights(tmp_path, parsed)
     assert loaded["lm_head.weight"] is loaded["model.embed_tokens.weight"]
     for name, tensor in model.state_dict().items():

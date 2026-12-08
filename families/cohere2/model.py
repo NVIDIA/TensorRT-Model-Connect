@@ -23,6 +23,68 @@ def tokenizer_contract(raw: dict, bos: int) -> None:
         raise ValueError("cohere2 requires the checkpoint's single BOS tokenizer template")
 
 
+    # Mirror the serialization options supported by the native tokenizer.
+    model = raw.get("model")
+    if (
+        not isinstance(model, dict)
+        or model.get("type") != "BPE"
+        or raw.get("normalizer") is not None
+        or model.get("byte_fallback", False) is not False
+        or any(
+            model.get(option) is not None
+            for option in ("dropout", "continuing_subword_prefix", "end_of_word_suffix")
+        )
+        or type(model.get("ignore_merges", False)) is not bool
+    ):
+        raise ValueError("unsupported Cohere2 tokenizer model")
+
+    pre = raw.get("pre_tokenizer")
+    parts = pre.get("pretokenizers") if isinstance(pre, dict) else None
+    if (
+        not isinstance(parts, list)
+        or len(parts) < 2
+        or pre.get("type") != "Sequence"
+        or any(not isinstance(part, dict) for part in parts)
+        or parts[-1].get("type") != "ByteLevel"
+        or parts[-1].get("add_prefix_space", False) is not False
+        or parts[-1].get("use_regex", True) is not False
+    ):
+        raise ValueError("unsupported Cohere2 pre-tokenizer")
+    for split in parts[:-1]:
+        pattern = split.get("pattern")
+        if (
+            split.get("type") != "Split"
+            or split.get("behavior") != "Isolated"
+            or split.get("invert", False) is not False
+            or not isinstance(pattern, dict)
+            or not isinstance(pattern.get("Regex"), str)
+        ):
+            raise ValueError("unsupported Cohere2 split pre-tokenizer")
+
+    decoder = raw.get("decoder")
+    if not isinstance(decoder, dict) or decoder.get("type") != "ByteLevel":
+        raise ValueError("unsupported Cohere2 tokenizer decoder")
+
+    added = raw.get("added_tokens")
+    if not isinstance(added, list):
+        raise ValueError("cohere2 tokenizer requires an added_tokens array")
+    for item in added:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("id")) is not int
+            or not 0 <= item["id"] < 2**31 - 1
+            or not isinstance(item.get("content"), str)
+            or not item["content"]
+            or type(item.get("special", False)) is not bool
+        ):
+            raise ValueError("invalid Cohere2 added token")
+        if any(
+            item.get(flag, False) is not False
+            for flag in ("single_word", "lstrip", "rstrip", "normalized")
+        ):
+            raise ValueError("unsupported Cohere2 added-token matching flags")
+
+
 def build(request, writer) -> None:
     if (
         request.task != "text_continuation"

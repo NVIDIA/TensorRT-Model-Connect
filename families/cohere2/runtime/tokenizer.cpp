@@ -5,8 +5,9 @@
 #include "families/cohere2/runtime/tokenizer.h"
 
 #include <array>
-#include <limits>
+#include <functional>
 #include <nlohmann/json.hpp>
+#include <queue>
 #include <stdexcept>
 #include <unicode/regex.h>
 #include <unicode/unistr.h>
@@ -133,37 +134,66 @@ struct Tokenizer::Impl {
     }
 
     void piece(const std::string& bytes, std::vector<std::int32_t>& result) const {
-        std::vector<std::string> units;
-        std::string encoded;
-        for (const unsigned char value : bytes) {
-            units.push_back(byte_encoder[value]);
-            encoded += byte_encoder[value];
-        }
         if (ignore_merges) {
+            std::string encoded;
+            for (const unsigned char value : bytes)
+                encoded += byte_encoder[value];
             const auto found = vocab.find(encoded);
             if (found != vocab.end()) {
                 result.push_back(found->second);
                 return;
             }
         }
-        // Merge the lowest-ranked adjacent pair, leftmost first, until none applies.
-        while (units.size() > 1) {
-            std::size_t best = units.size();
-            std::int32_t best_rank = std::numeric_limits<std::int32_t>::max();
-            for (std::size_t index = 0; index + 1 < units.size(); ++index) {
-                const auto found = ranks.find(pair_key(units[index], units[index + 1]));
-                if (found != ranks.end() && found->second < best_rank) {
-                    best_rank = found->second;
-                    best = index;
-                }
-            }
-            if (best == units.size())
-                break;
-            units[best] += units[best + 1];
-            units.erase(units.begin() + static_cast<std::ptrdiff_t>(best) + 1);
+
+        struct Unit {
+            std::string text;
+            std::size_t previous;
+            std::size_t next;
+        };
+        const auto end = bytes.size();
+        std::vector<Unit> units;
+        units.reserve(end);
+        for (std::size_t i = 0; i < end; ++i)
+            units.push_back(
+                {byte_encoder[static_cast<unsigned char>(bytes[i])], i == 0 ? end : i - 1, i + 1});
+
+        using Candidate = std::pair<std::int32_t, std::size_t>;
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<>> pending;
+        auto rank_at = [&](std::size_t left) {
+            const auto right = units[left].next;
+            if (right == end)
+                return ranks.end();
+            return ranks.find(pair_key(units[left].text, units[right].text));
+        };
+        auto add_candidate = [&](std::size_t left) {
+            if (left == end)
+                return;
+            if (const auto rank = rank_at(left); rank != ranks.end())
+                pending.emplace(rank->second, left);
+        };
+        for (std::size_t i = 0; i < end; ++i)
+            add_candidate(i);
+
+        // Original byte positions retain the leftmost tie-break. A changed or
+        // removed pair can still have a queued entry, so check its rank at pop.
+        while (!pending.empty()) {
+            const auto [rank, left] = pending.top();
+            pending.pop();
+            const auto current = rank_at(left);
+            if (current == ranks.end() || current->second != rank)
+                continue;
+            auto& unit = units[left];
+            auto& right = units[unit.next];
+            unit.text += right.text;
+            unit.next = right.next;
+            right.next = end;
+            if (unit.next != end)
+                units[unit.next].previous = left;
+            add_candidate(unit.previous);
+            add_candidate(left);
         }
-        for (const auto& unit : units) {
-            const auto found = vocab.find(unit);
+        for (std::size_t i = 0; i != end; i = units[i].next) {
+            const auto found = vocab.find(units[i].text);
             if (found == vocab.end())
                 throw std::invalid_argument("Cohere2 vocabulary is missing a byte-level unit");
             result.push_back(found->second);
