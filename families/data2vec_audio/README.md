@@ -8,7 +8,8 @@ and collapsed token IDs. The default engine profile accepts 400 to 480,000
 samples. `--max-sequence-length` sets the upper bound in samples.
 
 ```bash
-trtmc build facebook/data2vec-audio-base-960h -o data2vec.bundle --precision fp32
+trtmc build facebook/data2vec-audio-base-960h -o data2vec.bundle --precision fp32 \
+  --revision 32331f3123e703528918aa688a9a38232d58c872
 trtmc transcribe data2vec.bundle --input speech.wav
 ```
 
