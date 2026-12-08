@@ -19,6 +19,30 @@ MANIFESTS = {
     path.stem: json.loads(path.read_text())
     for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
 }
+_SNAPSHOT_FILES = (
+    "config.json",
+    "model.safetensors.index.json",
+    "tokenizer.model",
+    "added_tokens.json",
+    "tokenizer_config.json",
+    "preprocessor_config.json",
+)
+
+
+def _collected_cases(items, models):
+    cases = set()
+    for item in items:
+        name = getattr(item, "originalname", None)
+        if not name or not name.startswith("test_") or not name.endswith("e2e"):
+            continue
+        if not hasattr(item, "callspec"):
+            continue
+        case = item.callspec.params.get("case_name")
+        parts = Path(item.nodeid.split("::", 1)[0]).parts
+        family = parts[1] if len(parts) > 1 and parts[0] == "families" else None
+        if case and (not models or case in models or family in models):
+            cases.add(case)
+    return cases
 
 
 def _selected(request, name):
@@ -39,24 +63,25 @@ def _selected(request, name):
     if models and not eligible:
         pytest.skip("Another model family was selected")
     if cases:
-        if models and not (eligible & cases):
-            pytest.fail("No ERNIE VL testcase matches the selected model and testcase")
-        if not models:
-            collected = {
-                item.callspec.params.get("case_name")
-                for item in request.session.items
-                if (test_name := getattr(item, "originalname", None))
-                and test_name.startswith("test_")
-                and test_name.endswith("e2e")
-                and hasattr(item, "callspec")
-            }
-            if cases - collected:
-                pytest.fail(f"Requested testcases were not collected: {sorted(cases - collected)}")
+        missing = cases - _collected_cases(request.session.items, models)
+        if missing:
+            pytest.fail(f"Requested testcases were not collected: {sorted(missing)}")
         eligible &= cases
     if name not in eligible:
         pytest.skip("Another testcase was selected")
     if not models and not cases and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Select a real checkpoint testcase explicitly")
+
+
+def _snapshot_complete(snapshot):
+    if any(not (snapshot / name).is_file() for name in _SNAPSHOT_FILES):
+        return False
+    index = json.loads((snapshot / "model.safetensors.index.json").read_text())
+    shards = set(index["weight_map"].values())
+    return bool(shards) and all(
+        Path(name).name == name and name.endswith(".safetensors") and (snapshot / name).is_file()
+        for name in shards
+    )
 
 
 def _checkpoint(manifest):
@@ -65,18 +90,25 @@ def _checkpoint(manifest):
 
     model = manifest["hf_id"]
     revision = manifest["hf_revision"]
+    offline = os.environ.get("HF_HUB_OFFLINE") == "1"
     try:
-        return Path(snapshot_download(model, revision=revision, local_files_only=True))
+        cached = Path(snapshot_download(model, revision=revision, local_files_only=True))
     except LocalEntryNotFoundError:
-        if os.environ.get("HF_HUB_OFFLINE") == "1":
+        if offline:
             raise
-        return Path(
-            snapshot_download(
-                model,
-                revision=revision,
-                allow_patterns=["*.safetensors", "*.json", "tokenizer.model"],
-            )
+    else:
+        if _snapshot_complete(cached):
+            return cached
+        if offline:
+            raise FileNotFoundError(f"Incomplete offline snapshot for {model} at {revision}")
+    snapshot = Path(
+        snapshot_download(
+            model, revision=revision, allow_patterns=["*.safetensors", "*.json", "tokenizer.model"]
         )
+    )
+    if not _snapshot_complete(snapshot):
+        raise FileNotFoundError(f"Incomplete downloaded snapshot for {model} at {revision}")
+    return snapshot
 
 
 def _media_file(directory, *, video):
