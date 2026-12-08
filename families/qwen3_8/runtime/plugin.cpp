@@ -57,6 +57,9 @@ struct RuntimeConfig {
     int32_t tensor_parallel_size;
     // "chunked": the bundle ships only prefill_engine.plan, which also decodes one row per call.
     bool chunked;
+    // "dual_profile": one prefill_engine.plan with two optimization profiles (prefill with a
+    // dynamic token count, decode with one token) that share the weights.
+    bool dual_profile;
     bool prefill_dynamic;           // engine takes any token count in [1, prefill_chunk_len]
     bool kv_native;                 // engines update the KV cache in place (see Qwen38KvCacheLayout)
 };
@@ -94,8 +97,9 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
                            (has_native_field ? 1U : 0U))
         throw std::runtime_error("qwen3_8 runtime.json has an unexpected field set");
     const auto layout = require_value<std::string>(json, "decoder_engine_layout");
-    if (layout != "single" && layout != "chunked")
-        throw std::runtime_error("qwen3_8 requires decoder_engine_layout 'single' or 'chunked'");
+    if (layout != "single" && layout != "chunked" && layout != "dual_profile")
+        throw std::runtime_error(
+            "qwen3_8 requires decoder_engine_layout 'single', 'chunked' or 'dual_profile'");
 
     RuntimeConfig config{
         require_value<std::int32_t>(json, "hidden_size"),
@@ -125,6 +129,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         json.contains("tensor_parallel_size") ? require_value<int32_t>(json, "tensor_parallel_size")
                                               : 1,
         layout == "chunked",
+        layout == "dual_profile",
         has_dynamic_field ? require_value<bool>(json, "prefill_dynamic") : false,
         has_native_field ? require_value<bool>(json, "kv_native") : false,
     };
@@ -160,10 +165,14 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
           config.mamba_nheads % tp || config.d_inner % tp || config.conv_dim % tp)))
         throw std::runtime_error("Invalid Qwen native TP2 metadata");
     // Speculative decoding and FP8 KV storage need the single-token decode engine.
-    if (config.chunked && (config.prefill_chunk_len < 2 || config.has_mtp || tp != 1 ||
-                           config.kv_cache_quantization != "none"))
-        throw std::runtime_error("qwen3_8 chunked layout requires a prefill engine, no MTP, TP1 "
-                                 "and an unquantized KV cache");
+    if ((config.chunked || config.dual_profile) &&
+        (config.prefill_chunk_len < 2 || config.has_mtp || tp != 1 ||
+         config.kv_cache_quantization != "none"))
+        throw std::runtime_error("qwen3_8 chunked and dual_profile layouts require a prefill "
+                                 "engine, no MTP, TP1 and an unquantized KV cache");
+    if (config.dual_profile && (!config.prefill_dynamic || !config.kv_native))
+        throw std::runtime_error(
+            "qwen3_8 dual_profile layout requires a dynamic prefill engine with a native KV cache");
     return config;
 }
 
@@ -188,17 +197,30 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
     const bool parallel = config.tensor_parallel_size == 2;
     // Engines built with the cuTile GDN plugins refer to them by name; register them first.
     load_native_plugin_library();
-    if (config.chunked && (context.reader.find_section("native_visual.json") ||
+    const bool prefill_only = config.chunked || config.dual_profile;
+    if (prefill_only && (context.reader.find_section("native_visual.json") ||
                            context.reader.find_section("native_dspark.json") ||
                            context.reader.find_section("native_dflash2.json") ||
                            context.reader.find_section("native_domino.json")))
-        throw std::runtime_error("qwen3_8 chunked bundles cannot carry media or draft companions");
+        throw std::runtime_error(
+            "qwen3_8 prefill-only bundles cannot carry media or draft companions");
     // Free the decoder plan's host copy once it is deserialized: the prefill and MTP plans are
     // read below, and an FP8 27B bundle's prefill plan is as large as the decoder plan (27 GiB
     // each), which does not fit twice next to the engines on 128 GB of unified memory.
     std::unique_ptr<ITrtModule> decoder;
     std::unique_ptr<ITrtModule> prefill_module;
-    if (config.chunked) {
+    std::unique_ptr<ITrtModule> decode_profile_module;
+    if (config.dual_profile) {
+        auto modules = context.backend.create_dual_profile_modules(
+            require_section(context.reader, "prefill_engine.plan").data(),
+            require_section(context.reader, "prefill_engine.plan").size(), {});
+        if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
+            throw std::runtime_error("qwen3_8 failed to load the two-profile engine");
+        modules.prefill->set_timing_label("qwen3_8 prefill");
+        modules.decode->set_timing_label("qwen3_8 decode profile");
+        prefill_module = std::move(modules.prefill);
+        decode_profile_module = std::move(modules.decode);
+    } else if (config.chunked) {
         prefill_module =
             load_engine(context.backend, require_section(context.reader, "prefill_engine.plan"),
                         "qwen3_8 prefill");
@@ -303,7 +325,7 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
                             "qwen3_8 prefill");
         prefill_runner = std::make_unique<Qwen38PrefillRunner>(
             std::move(prefill_module), *state, config.prefill_chunk_len, config.hidden_size,
-            config.vocab_size, stream, config.prefill_dynamic);
+            config.vocab_size, stream, config.prefill_dynamic, std::move(decode_profile_module));
     }
 
     std::unique_ptr<Qwen38ExternalDraft> external_draft;

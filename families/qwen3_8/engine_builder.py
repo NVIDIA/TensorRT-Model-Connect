@@ -1899,9 +1899,15 @@ class Qwen38Model:
         max_cache_length: int, chunk_len: int, *, precision: str = "fp32",
         quant_ctx=None, verbose: bool = False, dynamic: bool = False,
         opt_len: int = 0, past_opt_len: int = 0, dynamic_cache: bool = False,
-        native_kv: bool = False, plan_stream: BinaryIO | None = None,
+        native_kv: bool = False, decode_profile: bool = False,
+        plan_stream: BinaryIO | None = None,
     ) -> memoryview | None:
         """Build the multi-token prefill engine: `chunk_len` prompt tokens per call.
+
+        ``decode_profile=True`` (needs ``dynamic`` and ``native_kv``) adds a second optimization
+        profile with the token count fixed to 1. The engine then prefills with profile 0 and
+        decodes one token per call with profile 1, which TensorRT tunes for one row; both share
+        the weights, so one engine replaces the prefill and decode engines.
 
         With ``plan_stream`` the plan is written into it (see ``_serialize``) and None is returned.
 
@@ -1946,6 +1952,8 @@ class Qwen38Model:
         """
         if chunk_len < 2:
             raise ValueError(f"prefill chunk_len must be >= 2, got {chunk_len}")
+        if decode_profile and not (dynamic and native_kv):
+            raise ValueError("decode_profile needs a dynamic engine with a native KV cache")
         block_len = min(chunk_len, 64)
         if block_len & (block_len - 1) or chunk_len % block_len:
             raise ValueError(
@@ -2066,6 +2074,12 @@ class Qwen38Model:
                                       (max_cache_length, kv_attention_size))
         if dynamic or cache_dynamic:
             trt_config.add_optimization_profile(profile)
+        if decode_profile:
+            # Profile 1: one token per call (decode). The other inputs have fixed shapes.
+            decode = builder.create_optimization_profile()
+            decode.set_shape("token_ids", (1,), (1,), (1,))
+            decode.set_shape("position_id", (1,), (1,), (1,))
+            trt_config.add_optimization_profile(decode)
 
         raw_caches = (cache_k_inputs, cache_v_inputs)
         (

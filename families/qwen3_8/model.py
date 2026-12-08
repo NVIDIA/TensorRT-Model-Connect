@@ -268,6 +268,9 @@ def _decoder_engine_layout(chunk: int, weight_bytes: int, gpu_bytes: int | None,
     ``"chunked"``: it ships only ``prefill_engine.plan``, which also decodes, one row per call, so a prompt
     still reads the weights once per chunk instead of once per token. MTP verification reads the decode
     engine's hidden states, so an MTP bundle keeps both engines.
+
+    A dynamic prefill engine with the native KV cache does not come through here: it is built with a second
+    optimization profile for one token (``"dual_profile"``), which decodes with the same weights.
     """
     if chunk < 2 or has_mtp or gpu_bytes is None:
         return "single"
@@ -425,17 +428,22 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
         prepared_mtp=has_mtp and _owned(quant_ctx, "mtp_layer.fc"), dynamic=prefill_dynamic,
     )
     prefill_dynamic = prefill_dynamic and prefill_chunk_len >= 2
-    layout = "single"
-    if request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
-        layout = _decoder_engine_layout(
-            prefill_chunk_len, host_weight_bytes(weights), _gpu_memory_bytes(), has_mtp=has_mtp)
     # Native KV cache: the engines write the cache in place and attention reads only the filled
     # rows. The MTP engines share the cache buffers with the old layout, and media, drafts, FP8 KV
-    # storage, TP2 and the prefill-only (chunked) layout keep the old one.
-    native_kv = (layout == "single" and not has_mtp and not visual and draft_dir is None
+    # storage and TP2 keep the old one.
+    native_ok = (not has_mtp and not visual and draft_dir is None
                  and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1
                  and native_kv_available())
-    if layout != "single":
+    layout = "single"
+    if prefill_dynamic and native_ok:
+        # One engine, two optimization profiles (prefill with a dynamic token count, decode with
+        # one token) that share the weights: no second copy of them next to the prefill engine.
+        layout = "dual_profile"
+    elif request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
+        layout = _decoder_engine_layout(
+            prefill_chunk_len, host_weight_bytes(weights), _gpu_memory_bytes(), has_mtp=has_mtp)
+    native_kv = native_ok and layout in ("single", "dual_profile")
+    if layout == "chunked":
         prefill_dynamic = False
     if request.tensor_parallel_size == 2:
         _build_tensor_parallel(request, writer, model_dir, config, model, weights,
@@ -471,7 +479,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
                 config, weights, max_sequence_length, prefill_chunk_len,
                 precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
                 dynamic=prefill_dynamic, opt_len=prefill_opt_len, dynamic_cache=True,
-                native_kv=native_kv, plan_stream=section,
+                native_kv=native_kv, decode_profile=layout == "dual_profile", plan_stream=section,
             )
     else:
         prefill_chunk_len = 0

@@ -31,6 +31,11 @@
 // attention mask is (rows, position + rows), so attention covers the filled positions plus the
 // new rows, not the whole cache capacity.
 //
+// `decode_module` is a second context of the same engine, set to its one-token optimization profile
+// (decoder_engine_layout "dual_profile"): a call of one row runs on it, every other call on
+// `module`.
+// Both bind the same state buffers.
+//
 // A dynamic engine (`dynamic` constructor flag) takes any row count
 // 1 <= n <= chunk_len() directly: token_ids/position_id/attention_mask are
 // shaped for n rows, there are no padding rows, and chunk_len() is only the
@@ -50,7 +55,8 @@ class Qwen38PrefillRunner {
   public:
     Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module, Qwen38HybridState& state,
                         int32_t chunk_len, int32_t hidden_size, int32_t vocab_size,
-                        cudaStream_t stream, bool dynamic = false);
+                        cudaStream_t stream, bool dynamic = false,
+                        std::unique_ptr<ITrtModule> decode_module = nullptr);
 
     // Bind the shared state's buffers and this runner's scratch to the engine.
     // Call once per generation, after the state is reset. Does not touch the
@@ -72,6 +78,7 @@ class Qwen38PrefillRunner {
 
   private:
     std::unique_ptr<ITrtModule> module_;
+    std::unique_ptr<ITrtModule> decode_module_; // one-token profile; null without one
     Qwen38HybridState& state_;
     cudaStream_t stream_;
     int32_t chunk_len_;
@@ -88,8 +95,11 @@ class Qwen38PrefillRunner {
     std::vector<int32_t> positions_buf_;
     std::vector<float> mask_buf_;
     void* logits_ptr_{nullptr};
+    void* decode_logits_ptr_{nullptr};
     void* hidden_ptr_{nullptr};
     bool bound_{false};
+
+    void bind_module_state(ITrtModule& module);
 };
 
 } // namespace trtmc

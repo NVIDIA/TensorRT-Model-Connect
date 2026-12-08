@@ -24,13 +24,18 @@ void check_cuda(cudaError_t status, const char* what) {
 Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
                                          Qwen38HybridState& state, int32_t chunk_len,
                                          int32_t hidden_size, int32_t vocab_size,
-                                         cudaStream_t stream, bool dynamic)
-    : module_(std::move(module)), state_(state), stream_(stream), chunk_len_(chunk_len),
-      hidden_size_(hidden_size), vocab_size_(vocab_size), dynamic_(dynamic) {
+                                         cudaStream_t stream, bool dynamic,
+                                         std::unique_ptr<ITrtModule> decode_module)
+    : module_(std::move(module)), decode_module_(std::move(decode_module)), state_(state),
+      stream_(stream), chunk_len_(chunk_len), hidden_size_(hidden_size), vocab_size_(vocab_size),
+      dynamic_(dynamic) {
     if (!module_ || !module_->ok())
         throw std::runtime_error("Qwen38PrefillRunner: invalid prefill module");
     if (chunk_len_ < 2)
         throw std::runtime_error("Qwen38PrefillRunner: chunk_len must be >= 2");
+    if (decode_module_ && (!decode_module_->ok() || !dynamic_))
+        throw std::runtime_error(
+            "Qwen38PrefillRunner: the decode profile needs a dynamic prefill engine");
 
     const Qwen38KvCache& kv = *state_.kv_cache();
     native_ = kv.native();
@@ -49,27 +54,33 @@ Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
 }
 
 void Qwen38PrefillRunner::bind_state() {
+    bind_module_state(*module_);
+    if (decode_module_)
+        bind_module_state(*decode_module_);
+    bound_ = true;
+}
+
+void Qwen38PrefillRunner::bind_module_state(ITrtModule& module) {
     Qwen38KvCache& kv = *state_.kv_cache();
     Qwen38RecurrentState& ssm = *state_.recurrent_state();
 
     for (int32_t i = 0; i < kv.num_layers(); ++i) {
         const auto suffix = "_" + std::to_string(i);
         const auto li = static_cast<std::size_t>(i);
-        module_->bind_external("cache_k" + suffix, kv.cache_k(i).data());
-        module_->bind_external("cache_v" + suffix, kv.cache_v(i).data());
+        module.bind_external("cache_k" + suffix, kv.cache_k(i).data());
+        module.bind_external("cache_v" + suffix, kv.cache_v(i).data());
         if (native_)  // the updated-cache outputs alias the cache inputs, bound with them
             continue;
-        module_->bind_external("present_k" + suffix, present_k_[li].data());
-        module_->bind_external("present_v" + suffix, present_v_[li].data());
+        module.bind_external("present_k" + suffix, present_k_[li].data());
+        module.bind_external("present_v" + suffix, present_v_[li].data());
     }
     for (int32_t i = 0; i < ssm.num_layers(); ++i) {
         const auto suffix = "_" + std::to_string(i);
-        module_->bind_external("conv_state" + suffix, ssm.state_ptr(0, i));
-        module_->bind_external("ssm_state" + suffix, ssm.state_ptr(1, i));
-        module_->bind_external("present_conv" + suffix, ssm.present_ptr(0, i));
-        module_->bind_external("present_ssm" + suffix, ssm.present_ptr(1, i));
+        module.bind_external("conv_state" + suffix, ssm.state_ptr(0, i));
+        module.bind_external("ssm_state" + suffix, ssm.state_ptr(1, i));
+        module.bind_external("present_conv" + suffix, ssm.present_ptr(0, i));
+        module.bind_external("present_ssm" + suffix, ssm.present_ptr(1, i));
     }
-    bound_ = true;
 }
 
 bool Qwen38PrefillRunner::fits(int32_t n) const {
@@ -157,22 +168,26 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
             module_->bind_external("cache_v" + suffix, kv.cache_v(i).data(), cache_shape);
         }
     }
-    module_->forward_async(inputs);
-    module_->sync();
+    // One row runs on the one-token profile when the engine has one.
+    const bool on_decode_profile = decode_module_ != nullptr && n == 1 && hidden_rows == nullptr;
+    ITrtModule& module = on_decode_profile ? *decode_module_ : *module_;
+    void*& logits_ptr = on_decode_profile ? decode_logits_ptr_ : logits_ptr_;
+    module.forward_async(inputs);
+    module.sync();
 
-    if (logits_ptr_ == nullptr) {
-        logits_ptr_ = module_->device_ptr("logits");
-        if (logits_ptr_ == nullptr)
+    if (logits_ptr == nullptr) {
+        logits_ptr = module.device_ptr("logits");
+        if (logits_ptr == nullptr)
             throw std::runtime_error("Qwen38PrefillRunner: prefill module has no 'logits' output");
     }
     logits.resize(static_cast<std::size_t>(vocab_size_));
-    check_cuda(cudaMemcpy(logits.data(), logits_ptr_, logits.size() * sizeof(float),
+    check_cuda(cudaMemcpy(logits.data(), logits_ptr, logits.size() * sizeof(float),
                           cudaMemcpyDeviceToHost),
                "failed to copy logits");
 
     if (hidden_rows != nullptr) {
         if (hidden_ptr_ == nullptr) {
-            hidden_ptr_ = module_->device_ptr("hidden_states");
+            hidden_ptr_ = module.device_ptr("hidden_states");
             if (hidden_ptr_ == nullptr)
                 throw std::runtime_error(
                     "Qwen38PrefillRunner: prefill module has no 'hidden_states' output");
