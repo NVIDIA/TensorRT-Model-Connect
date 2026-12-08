@@ -65,7 +65,7 @@ def test_rms_norm_rescales_bf16_rows_whose_square_overflows_fp32():
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
 
 
-def test_layer_norm_rescales_bf16_rows_whose_variance_overflows_fp32():
+def test_layer_norm_rescales_bf16_rows_before_centering_and_handles_constant_rows():
     import numpy as np
     import tensorrt as trt
     import torch
@@ -74,15 +74,24 @@ def test_layer_norm_rescales_bf16_rows_whose_variance_overflows_fp32():
 
     gamma = np.array([1.0, 0.5, 1.25, 0.75], dtype=BF16)
     beta = np.array([0.125, -0.25, 0.5, 0.0], dtype=BF16)
-    row = [[1e30, -3e30, 2e30, 0.0], [2.0, 4.0, 6.0, 8.0]]
+    a = float(np.float32(1.75 * (2.0**127)))
+    rows = [
+        [a, a, -a, a],
+        [a, a, a, a],
+        [1e30, -3e30, 2e30, 0.0],
+        [2.0, 4.0, 6.0, 8.0],
+    ]
     result = _execute(
-        [row],
-        (2, 4),
+        [rows],
+        (4, 4),
         lambda g, x: g.layer_norm(x, gamma, beta, 1e-5, trt.float32),
         dtype="bf16",
     )
-    x_bf16 = torch.tensor(row, dtype=torch.bfloat16)
-    assert not torch.isfinite((x_bf16[0].float() - x_bf16[0].float().mean()).square()).all()
+    x_bf16 = torch.tensor(rows, dtype=torch.bfloat16)
+    # Row 0 overflows FP32 during centering (-a - a/2 = -1.5*a > FLT_MAX).
+    assert not torch.isfinite(x_bf16[0].float() - x_bf16[0].float().mean()).all()
+    # Row 2 overflows FP32 during squaring.
+    assert not torch.isfinite((x_bf16[2].float() - x_bf16[2].float().mean()).square()).all()
     xd = x_bf16.double()
     centered = xd - xd.mean(dim=1, keepdim=True)
     var = centered.square().mean(dim=1, keepdim=True)
@@ -91,6 +100,8 @@ def test_layer_norm_rescales_bf16_rows_whose_variance_overflows_fp32():
         + torch.tensor(beta.astype(np.float32)).double()
     ).numpy()
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
+    # Constant huge row returns exact beta.
+    np.testing.assert_allclose(result[1], beta.astype(np.float32), rtol=0, atol=1e-6)
 
 
 def test_attention_retains_small_probability_in_fp32():

@@ -115,10 +115,16 @@ void require(bool cond, const char* msg) {
 }
 
 template <typename Fn>
-void require_throws(Fn&& fn, const char* msg) {
+void require_throws(Fn&& fn, const char* msg, const char* expected_substr = nullptr) {
     try {
         fn();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument& err) {
+        if (expected_substr &&
+            std::string_view(err.what()).find(expected_substr) == std::string_view::npos) {
+            std::cerr << "FAIL (unexpected error '" << err.what() << "', expected '"
+                      << expected_substr << "'): " << msg << '\n';
+            std::exit(1);
+        }
         return;
     }
     std::cerr << "FAIL (expected invalid_argument): " << msg << '\n';
@@ -167,8 +173,9 @@ int main() {
     }
     {
         auto bad = base;
-        bad["model"]["merges"] = {Json::array({"h", "i"})};
-        require_throws([&] { Tokenizer t(bad.dump(), 512); }, "non-string merge rejected");
+        bad["model"]["merges"] = Json::array({Json::array({"h", "i"})});
+        require_throws([&] { Tokenizer t(bad.dump(), 512); }, "non-string merge rejected",
+                       "uniform string pairs");
     }
     {
         auto bad = base;
@@ -182,8 +189,11 @@ int main() {
     }
     {
         auto bad = base;
+        const auto ff_id = bad["model"]["vocab"].at("<0xFF>");
         bad["model"]["vocab"].erase("<0xFF>");
-        require_throws([&] { Tokenizer t(bad.dump(), 512); }, "missing byte fallback rejected");
+        bad["model"]["vocab"]["<unused_ff>"] = ff_id;
+        require_throws([&] { Tokenizer t(bad.dump(), 512); }, "missing byte fallback rejected",
+                       "byte-fallback");
     }
     return 0;
 }

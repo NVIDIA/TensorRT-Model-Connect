@@ -76,6 +76,24 @@ int main() {
     const float expected_r = ((1.0F - 128.0F / 255.0F) - kMean[0]) / kStd[0];
     require(std::abs(comp[0] - expected_r) < 1e-5F, "white background compositing");
 
+    // Extreme aspect ratio (1x8192 -> 224x1,835,008) must be rejected before allocating buffers.
+    require_throws([&] { static_cast<void>(shortest_edge_resize_size({1, 8192}, 224)); },
+                   "pathological resized area rejected");
+
+    // Opaque Float32 video frames must preserve sub-8-bit precision (0.5F != 128/255).
+    std::vector<float> half_f32(4 * 4 * 3, 0.5F);
+    trtmc::internal::ImageView half_view{half_f32.data(),
+                                         half_f32.size() * sizeof(float),
+                                         4,
+                                         4,
+                                         3,
+                                         trtmc::internal::ImageFormat::Float32};
+    require(video_uses_float_resize({&half_view, 1}), "opaque Float32 frame uses float resize");
+    const auto half_out = video_frame_pixels(half_view, 4, kMean, kStd, true);
+    const float expected_half_r = (0.5F - kMean[0]) / kStd[0];
+    require(std::abs(half_out[0] - expected_half_r) < 1e-6F,
+            "opaque Float32 video frame avoids 8-bit quantization");
+
     // NaN / out-of-range float inputs rejected.
     std::vector<float> bad_f32(4 * 4 * 3, 0.5F);
     bad_f32[0] = std::numeric_limits<float>::quiet_NaN();

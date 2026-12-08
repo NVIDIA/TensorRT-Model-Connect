@@ -19,6 +19,16 @@ DEFAULT_CONTEXT = 4096
 PREFILL_CHUNK = 128
 
 
+def min_context_for_task(model: ModelConfig, task: str) -> int:
+    # Minimum prompt rows for one media item plus BOS and mandatory USER:/ASSISTANT: framing.
+    media_rows = {
+        "images_text_to_text": model.vision.num_patches,
+        "video_text_to_text": model.vision.num_positions,
+        "image_video_text_to_text": model.vision.num_patches + model.vision.num_positions,
+    }[task]
+    return media_rows + 4
+
+
 def build(request, writer):
     """Compile the dual CLIP vision/video towers and Llama-7B decoder into one bundle."""
     if request.backend != "trt" or request.task not in TASKS:
@@ -45,11 +55,14 @@ def build(request, writer):
     model = ModelConfig.from_dir(root)
     preproc = parse_preprocessor(read_json(root / "preprocessor_config.json"), model)
     text = model.text
+    min_capacity = min_context_for_task(model, request.task)
     capacity = request.max_sequence_length
     if capacity is None:
         capacity = min(text.max_position_embeddings, DEFAULT_CONTEXT)
-    if type(capacity) is not int or not 1 <= capacity <= text.max_position_embeddings:
-        raise ValueError("Video-LLaVA max_sequence_length exceeds checkpoint limits")
+    if type(capacity) is not int or not min_capacity <= capacity <= text.max_position_embeddings:
+        raise ValueError(
+            f"Video-LLaVA max_sequence_length must be in [{min_capacity}, {text.max_position_embeddings}] for {request.task}"
+        )
     chunk = min(capacity, PREFILL_CHUNK)
 
     tokenizer = (root / "tokenizer.json").read_bytes()

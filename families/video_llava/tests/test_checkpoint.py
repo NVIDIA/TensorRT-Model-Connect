@@ -189,6 +189,12 @@ def test_rejects_bad_preprocessor_std(document, generation, preprocessor):
     with pytest.raises(ValueError, match="image_std"):
         parse_preprocessor(preprocessor, config)
 
+    # Exact float64 endpoint (1000000.0) exceeds 1e6 in native float32 (1000000.0625).
+    preprocessor["image_mean"] = [-18.0, -18.0, -18.0]
+    preprocessor["image_std"] = [0.000019, 0.000019, 0.000019]
+    with pytest.raises(ValueError, match="non-finite pixels"):
+        parse_preprocessor(preprocessor, config)
+
 
 def test_validates_and_rejects_tokenizer_config(document, generation):
     document["image_token_index"] = 263
@@ -196,6 +202,11 @@ def test_validates_and_rejects_tokenizer_config(document, generation):
     config = ModelConfig.parse(document, generation)
     doc = _minimal_tokenizer_doc(image_id=263, video_id=264)
     assert validate_tokenizer(json.dumps(doc).encode("utf-8"), config) == 265
+
+    missing_norm = json.loads(json.dumps(doc))
+    del missing_norm["normalizer"]
+    with pytest.raises(ValueError, match="normalizer"):
+        validate_tokenizer(json.dumps(missing_norm).encode("utf-8"), config)
 
     bad = json.loads(json.dumps(doc))
     bad["pre_tokenizer"]["prepend_scheme"] = "always"
@@ -206,6 +217,38 @@ def test_validates_and_rejects_tokenizer_config(document, generation):
     bad2["model"]["merges"] = [["a", "b"]]
     with pytest.raises(ValueError, match="uniform string pairs"):
         validate_tokenizer(json.dumps(bad2).encode("utf-8"), config)
+
+
+def test_build_rejects_max_sequence_length_below_task_media_minimum(
+    tmp_path, document, generation, preprocessor
+):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.video_llava.model import build, min_context_for_task
+
+    config = ModelConfig.parse(document, generation)
+    assert min_context_for_task(config, "images_text_to_text") == 260
+    assert min_context_for_task(config, "video_text_to_text") == 261
+    assert min_context_for_task(config, "image_video_text_to_text") == 517
+
+    (tmp_path / "config.json").write_text(json.dumps(document), encoding="utf-8")
+    (tmp_path / "generation_config.json").write_text(json.dumps(generation), encoding="utf-8")
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(preprocessor), encoding="utf-8")
+    for task, too_small in (
+        ("images_text_to_text", 128),
+        ("video_text_to_text", 260),
+        ("image_video_text_to_text", 516),
+    ):
+        req = BuildRequest(
+            model_dir=tmp_path,
+            output_path=tmp_path / "out.bundle",
+            family="video_llava",
+            task=task,
+            precision="bf16",
+            max_sequence_length=too_small,
+        )
+        with pytest.raises(ValueError, match="max_sequence_length"):
+            build(req, None)
 
 
 def test_checkpoint_weights_checks_bf16_headers_and_sharded_index(tmp_path):

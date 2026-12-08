@@ -105,7 +105,7 @@ class CheckpointWeights:
 
         with ExitStack() as stack:
             readers = {
-                shard: stack.enter_context(safe_open(self.root / shard, framework="pt"))
+                shard: stack.enter_context(safe_open(self.root / shard, framework="numpy"))
                 for shard in sorted(set(index.values()))
             }
             for shard, reader in readers.items():
@@ -127,12 +127,10 @@ class CheckpointWeights:
         return self
 
     def __getitem__(self, key: str) -> np.ndarray:
-        import torch
-
         if not self._readers:
             raise RuntimeError("Video-LLaVA checkpoint weight reader is closed")
         tensor = self._readers[self._index[key]].get_tensor(key)
-        return np.ascontiguousarray(tensor.contiguous().view(torch.uint16).numpy()).view(BF16)
+        return np.ascontiguousarray(tensor, dtype=BF16)
 
     def __exit__(self, *exc) -> None:
         self._readers = {}

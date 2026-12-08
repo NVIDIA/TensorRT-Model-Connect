@@ -43,8 +43,8 @@ def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
         raise ValueError("Video-LLaVA tokenizer version must be '1.0'")
     if doc.get("truncation") is not None:
         raise ValueError("Video-LLaVA tokenizer does not support truncation")
-    if doc.get("normalizer") is not None:
-        raise ValueError("Video-LLaVA tokenizer requires a null normalizer")
+    if "normalizer" not in doc or doc["normalizer"] is not None:
+        raise ValueError("Video-LLaVA tokenizer requires an explicit null normalizer")
     if doc.get("pre_tokenizer") != EXPECTED_PRE_TOKENIZER:
         raise ValueError("Video-LLaVA tokenizer requires Metaspace(prepend_scheme='first', split=False)")
     if doc.get("decoder") != EXPECTED_DECODER:

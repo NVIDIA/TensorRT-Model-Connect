@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -258,6 +259,10 @@ class ModelConfig:
         )
 
 
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def parse_preprocessor(document: dict, model: ModelConfig) -> PreprocessorConfig:
     _object(document, "preprocessor_config.json")
     _require(document, "do_resize", True, default=True)
@@ -289,9 +294,12 @@ def parse_preprocessor(document: dict, model: ModelConfig) -> PreprocessorConfig
     mean = _rgb_floats(document.get("image_mean", list(OPENAI_CLIP_MEAN)), "image_mean", positive=False)
     std = _rgb_floats(document.get("image_std", list(OPENAI_CLIP_STD)), "image_std", positive=True)
     for m, s in zip(mean, std):
-        # Verify the normalized pixel range over [0, 1] stays finite in float32.
+        # Mirror native float32 arithmetic in runtime/plugin.cpp exactly.
+        m32, s32 = _f32(m), _f32(s)
+        if not math.isfinite(m32) or not math.isfinite(s32) or not 1e-6 <= s32 <= 1e6 or abs(m32) > 1e6:
+            raise ValueError("preprocessor image_mean / image_std exceeds float32 bounds")
         for endpoint in (0.0, 1.0):
-            normalized = (endpoint - m) / s
+            normalized = _f32(_f32(endpoint - m32) / s32)
             if not math.isfinite(normalized) or abs(normalized) > 1e6:
                 raise ValueError("preprocessor image_mean / image_std produces non-finite pixels")
     return PreprocessorConfig(image_size=model.vision.image_size, image_mean=mean, image_std=std)

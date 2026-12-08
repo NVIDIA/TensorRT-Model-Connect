@@ -303,29 +303,36 @@ std::vector<float> resize_video_float_and_crop(const internal::ImageView& frame,
 } // namespace
 
 Size shortest_edge_resize_size(Size original, int shortest_edge) {
+    constexpr int64_t kMaxResizedPixels = 16777216; // 16M pixels caps pathological aspect ratios
     if (original.height < 1 || original.width < 1 || original.height > 8192 ||
         original.width > 8192 || shortest_edge < 1 || shortest_edge > 512)
         throw std::invalid_argument("Invalid Video-LLaVA resize geometry");
+    Size target;
     if (original.width <= original.height) {
         const int new_long = static_cast<int>(
             (static_cast<double>(shortest_edge) * original.height) / original.width);
-        return {new_long, shortest_edge};
+        target = {new_long, shortest_edge};
+    } else {
+        const int new_long = static_cast<int>(
+            (static_cast<double>(shortest_edge) * original.width) / original.height);
+        target = {shortest_edge, new_long};
     }
-    const int new_long =
-        static_cast<int>((static_cast<double>(shortest_edge) * original.width) / original.height);
-    return {shortest_edge, new_long};
+    if (static_cast<int64_t>(target.height) * target.width > kMaxResizedPixels)
+        throw std::invalid_argument("Video-LLaVA resized image area exceeds safety limit");
+    return target;
 }
 
 bool video_uses_float_resize(Span<const internal::ImageView> frames) {
-    bool transparent = false;
+    bool float_input = false;
     for (const auto& frame : frames) {
         const auto pixels = validate_image(frame);
+        float_input |= frame.format == internal::ImageFormat::Float32;
         if (frame.channels == 4) {
             for (std::size_t i = 0; i < pixels; ++i)
-                transparent |= checked_component(frame, 4 * i + 3) < 1.0F;
+                float_input |= checked_component(frame, 4 * i + 3) < 1.0F;
         }
     }
-    return transparent;
+    return float_input;
 }
 
 std::vector<float> image_pixels(const internal::ImageView& view, int image_size,

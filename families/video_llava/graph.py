@@ -139,25 +139,32 @@ class _Graph:
         eps: float,
         output_dtype: trt.DataType,
     ) -> trt.ITensor:
-        """Overflow-safe FP32 LayerNorm (rescales by max(|x - mean|) before squaring)."""
+        """Overflow-safe FP32 LayerNorm (scales by max(|x|) before centering and squaring)."""
         rank = len(value.shape)
         axis_mask = 1 << (rank - 1)
         x = self.cast(value, trt.float32)
-        mean = self.network.add_reduce(x, trt.ReduceOperation.AVG, axis_mask, True).get_output(0)
-        centered = self.ew(x, mean, _EW.SUB)
         maximum = self.network.add_reduce(
-            self.unary(centered, trt.UnaryOperation.ABS), trt.ReduceOperation.MAX, axis_mask, True
+            self.unary(x, trt.UnaryOperation.ABS), trt.ReduceOperation.MAX, axis_mask, True
         ).get_output(0)
         scale = self.ew(maximum, self.scalar(1.0, rank, trt.float32), _EW.MAX)
-        scaled = self.ew(centered, scale, _EW.DIV)
+        scaled = self.ew(x, scale, _EW.DIV)
+        mean = self.network.add_reduce(scaled, trt.ReduceOperation.AVG, axis_mask, True).get_output(0)
+        centered = self.ew(scaled, mean, _EW.SUB)
         variance = self.network.add_reduce(
-            self.mul(scaled, scaled), trt.ReduceOperation.AVG, axis_mask, True
+            self.mul(centered, centered), trt.ReduceOperation.AVG, axis_mask, True
         ).get_output(0)
         root_eps = self.ew(self.scalar(math.sqrt(eps), rank, trt.float32), scale, _EW.DIV)
         denom = self.unary(
             self.add(variance, self.mul(root_eps, root_eps)), trt.UnaryOperation.SQRT
         )
-        normed = self.ew(scaled, denom, _EW.DIV)
+        zero = self.scalar(0.0, rank, trt.float32)
+        is_zero = self.ew(centered, zero, _EW.EQUAL)
+        safe_denom = self.network.add_select(
+            self.ew(denom, zero, _EW.EQUAL), self.scalar(1.0, rank, trt.float32), denom
+        ).get_output(0)
+        normed = self.network.add_select(
+            is_zero, zero, self.ew(centered, safe_denom, _EW.DIV)
+        ).get_output(0)
         shape = (1,) * (rank - 1) + (weight.size,)
         gamma = self.cast(self.constant(weight, trt.bfloat16, shape), trt.float32)
         beta = self.cast(self.constant(bias, trt.bfloat16, shape), trt.float32)

@@ -399,7 +399,12 @@ class Pipeline final : public IModel,
             throw std::invalid_argument("Video-LLaVA prompt exceeds the decoder context");
 
         std::lock_guard<std::mutex> lock(mutex_);
+        const std::size_t media_slots = images.size() + videos.size();
+        const std::size_t text_rows = ids.size() > media_slots ? ids.size() - media_slots : 0;
+        if (text_rows > budget - media_tokens_total)
+            throw std::invalid_argument("Video-LLaVA input exceeds the built decoder context");
         std::vector<float> rows;
+        rows.reserve((text_rows + media_tokens_total) * static_cast<std::size_t>(hidden_));
         std::size_t image_idx = 0;
         std::size_t video_idx = 0;
         for (int32_t id : ids) {
@@ -461,7 +466,6 @@ class Pipeline final : public IModel,
         if (id < 0 || id >= vocab_)
             throw std::invalid_argument("Video-LLaVA token ID is outside the vocabulary");
         const std::size_t offset = static_cast<std::size_t>(id) * static_cast<std::size_t>(hidden_);
-        rows.reserve(rows.size() + static_cast<std::size_t>(hidden_));
         for (int j = 0; j < hidden_; ++j)
             rows.push_back(bf16_to_f32(embeddings_[offset + static_cast<std::size_t>(j)]));
     }
