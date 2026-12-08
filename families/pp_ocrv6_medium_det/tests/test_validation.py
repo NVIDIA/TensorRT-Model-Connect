@@ -1,7 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from families.pp_ocrv6_medium_det.tests.test_e2e import _comparison
+from types import SimpleNamespace
+
+import pytest
+
+from families.pp_ocrv6_medium_det.tests.test_e2e import (
+    FAMILY,
+    _comparison,
+    _draw_input,
+    _reference,
+    test_explicit_testcase_matches_a_collected_case as validate_selection,
+)
 
 
 def test_reference_checks_detect_geometry_score_and_count_errors():
@@ -15,8 +25,97 @@ def test_reference_checks_detect_geometry_score_and_count_errors():
     }
     assert errors == {"box_0_iou", "box_0_score_error"}
     assert not _comparison(boxes[:-1], boxes)[0]["passed"]
+    assert {
+        check["name"] for check in _comparison(boxes[:-1], boxes[:-1]) if not check["passed"]
+    } == {"detected_text_regions"}
 
     extra = {**boxes[0], "box": [110, 10, 140, 30]}
     assert {
         check["name"] for check in _comparison([*boxes, extra], boxes) if not check["passed"]
     } == {"detection_count"}
+
+
+def test_ambiguous_boxes_match_in_either_detection_order():
+    def box(start, score=0.9):
+        return {"box": [start, 10, start + 100, 30], "label": 0, "score": score}
+
+    reference = [box(20), box(23), box(180)]
+    native = [box(21), box(19), box(180)]
+    for order in (native, native[::-1]):
+        assert all(check["passed"] for check in _comparison(order, reference))
+
+
+def test_matching_uses_confidence_as_well_as_geometry():
+    def box(start, score):
+        return {"box": [start, 10, start + 100, 30], "label": 0, "score": score}
+
+    reference = [box(20, 0.8), box(21, 0.9), box(180, 0.85)]
+    native = [box(20, 0.9), box(21, 0.8), box(180, 0.85)]
+    assert all(check["passed"] for check in _comparison(native, reference))
+
+
+def test_model_filter_cannot_hide_a_misspelled_case():
+    found = "pp-ocrv6-medium-det-landscape"
+    other = "another-family-case"
+    missing = "pp-ocrv6-medium-det-portait"
+    options = {
+        "--e2e-model": [FAMILY, "another_family"],
+        "--e2e-testcase": [found, other, missing],
+        "--e2e-models-file": None,
+    }
+    request = SimpleNamespace(
+        config=SimpleNamespace(getoption=options.get),
+        session=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    originalname="test_e2e",
+                    callspec=SimpleNamespace(params={"case_name": name}),
+                )
+                for name in (found, other)
+            ]
+        ),
+    )
+    with pytest.raises(AssertionError, match=missing):
+        validate_selection(request)
+    options["--e2e-testcase"].remove(missing)
+    validate_selection(request)
+    options["--e2e-model"] = ["another_family"]
+    options["--e2e-testcase"] = ["another-family-case"]
+    request.session.items.pop()
+    validate_selection(request)
+
+
+@pytest.mark.parametrize("accepts_size", [False, True])
+def test_input_generator_scales_bitmap_fonts(monkeypatch, tmp_path, accepts_size):
+    from PIL import Image, ImageFont, ImageOps
+
+    bitmap = getattr(ImageFont, "load_default_imagefont", ImageFont.load_default)()
+    assert not isinstance(bitmap, ImageFont.FreeTypeFont)
+    if accepts_size:
+        monkeypatch.setattr(ImageFont, "load_default", lambda *, size: bitmap)
+    else:
+        monkeypatch.setattr(ImageFont, "load_default", lambda: bitmap)
+    image = tmp_path / "input.png"
+    size, _ = _draw_input(image, "strip")
+    with Image.open(image) as rendered:
+        assert rendered.size == size
+        ink = ImageOps.invert(rendered.convert("L")).getbbox()
+        assert ink is not None
+        left, top, _, bottom = ink
+        assert 54 <= left < 62
+        assert bottom - top >= 24
+
+
+def test_reference_runner_lives_in_wheel_excluded_directory(monkeypatch, tmp_path):
+    from families.pp_ocrv6_medium_det.tests import test_e2e as e2e
+
+    def run(command, **kwargs):
+        path = command[1]
+        assert path.parent.name == "reference"
+        assert path.is_file()
+        tmp_path.joinpath("boxes.json").write_text("[]", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(e2e, "prepared_python", lambda *args: "python")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    assert _reference(tmp_path, tmp_path / "input.png", tmp_path / "boxes.json") == []

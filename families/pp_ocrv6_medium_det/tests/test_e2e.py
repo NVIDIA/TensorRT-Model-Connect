@@ -7,6 +7,7 @@ import json
 import math
 import os
 import subprocess
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -102,10 +103,25 @@ def _draw_input(path, case):
     }[case]
     page = Image.new("RGB", size, "white")
     draw = ImageDraw.Draw(page)
-    font = ImageFont.load_default(size=46 if case == "strip" else 55)
+    font_size = 46 if case == "strip" else 55
+    try:
+        font = ImageFont.load_default(size=font_size)
+    except TypeError:
+        # Pillow 10.0 supplies an unscaled bitmap font.
+        font = ImageFont.load_default()
+    scale = 1 if isinstance(font, ImageFont.FreeTypeFont) else font_size // 11
     for index, text in enumerate(lines):
         point = (54 + index * 390, 6) if case == "strip" else (54, 52 + index * 104)
-        draw.text(point, text, font=font, fill=(10, 28, 57))
+        if scale == 1:
+            draw.text(point, text, font=font, fill=(10, 28, 57))
+        else:
+            left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+            stamp = Image.new("RGB", (right - left, bottom - top), "white")
+            ImageDraw.Draw(stamp).text((-left, -top), text, font=font, fill=(10, 28, 57))
+            page.paste(
+                stamp.resize((stamp.width * scale, stamp.height * scale), Image.Resampling.NEAREST),
+                point,
+            )
     page.save(path)
     return size, lines
 
@@ -144,7 +160,7 @@ def _reference(checkpoint_path, image, output):
     env = os.environ.copy()
     env.pop("PYTHONHOME", None)
     env.pop("PYTHONPATH", None)
-    command = [python, TESTS / "reference.py", checkpoint_path, image, output]
+    command = [python, TESTS / "reference" / "run.py", checkpoint_path, image, output]
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stderr
     return json.loads(output.read_text(encoding="utf-8"))
@@ -183,26 +199,78 @@ def _check(name, actual, operator, expected, passed):
     }
 
 
+# Three FP32 GB300 cases produced nine exact boxes with score deltas below 3e-7.
+# The regression tests include shifted boxes and a 0.02 confidence error.
+MIN_IOU = 0.95
+MAX_SCORE_ERROR = 0.015
+
+
+def _match_boxes(native, reference):
+    candidates = [
+        [
+            j
+            for j, expected in enumerate(reference)
+            if actual["label"] == expected["label"]
+            and abs(actual["score"] - expected["score"]) <= MAX_SCORE_ERROR
+            and _iou(actual["box"], expected["box"]) >= MIN_IOU
+        ]
+        for actual in native
+    ]
+    assigned, owners = {}, {}
+    for index in range(len(native)):
+        queue = deque([index])
+        visited = {index}
+        parent = {}
+        free = None
+        # Find an augmenting path, allowing earlier detections to change partners.
+        while queue and free is None:
+            current = queue.popleft()
+            for candidate in candidates[current]:
+                if candidate in parent:
+                    continue
+                parent[candidate] = current
+                owner = owners.get(candidate)
+                if owner is None:
+                    free = candidate
+                    break
+                if owner not in visited:
+                    visited.add(owner)
+                    queue.append(owner)
+        while free is not None:
+            current = parent[free]
+            old = assigned.get(current)
+            assigned[current] = free
+            owners[free] = current
+            free = old
+    return assigned
+
+
 def _comparison(native, reference):
     checks = [
         _check("detection_count", len(native), "==", len(reference), len(native) == len(reference)),
         _check("detected_text_regions", len(native), ">=", 3, len(native) >= 3),
     ]
-    available = list(reference)
-    for index, detection in enumerate(native):
-        if not available:
-            break
-        match = max(available, key=lambda item: _iou(detection["box"], item["box"]))
-        available.remove(match)
+    assignments = _match_boxes(native, reference)
+    unmatched_native = (i for i in range(len(native)) if i not in assignments)
+    unmatched_reference = sorted(set(range(len(reference))) - set(assignments.values()))
+    # Pair the remaining boxes only to show the failing metrics in the report.
+    assignments.update(zip(unmatched_native, unmatched_reference))
+    for index, reference_index in sorted(assignments.items()):
+        detection = native[index]
+        match = reference[reference_index]
         iou = _iou(detection["box"], match["box"])
         delta = abs(detection["score"] - match["score"])
         label = detection["label"]
-        # The CPU decode of three official probability maps gave nine exact boxes
-        # and confidence deltas below 1e-7. Leave room for FP32 engine rounding.
         checks.extend(
             (
-                _check(f"box_{index}_iou", iou, ">=", 0.95, iou >= 0.95),
-                _check(f"box_{index}_score_error", delta, "<=", 0.015, delta <= 0.015),
+                _check(f"box_{index}_iou", iou, ">=", MIN_IOU, iou >= MIN_IOU),
+                _check(
+                    f"box_{index}_score_error",
+                    delta,
+                    "<=",
+                    MAX_SCORE_ERROR,
+                    delta <= MAX_SCORE_ERROR,
+                ),
                 _check(
                     f"box_{index}_class_id", label, "==", match["label"], label == match["label"]
                 ),
@@ -265,7 +333,8 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
 
 def test_explicit_testcase_matches_a_collected_case(request):
     models, requested = _selection(request.config)
-    if models or not requested:
+    own_names = {FAMILY, MANIFEST["name"], *CASES}
+    if not requested or (models and not models.intersection(own_names)):
         return
     collected = {
         item.callspec.params["case_name"]
