@@ -1,0 +1,20 @@
+{
+  "name": "hyperclovax-seed-think-14b",
+  "hf_id": "naver-hyperclovax/HyperCLOVAX-SEED-Think-14B",
+  "hf_revision": "9b74e35d4c7e4ffec489f4171273caca8948a2b9",
+  "bundle": "hyperclovax-14b.bundle",
+  "family": "hyperclovax",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "hyperclovax-think-14b-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": ["The capital of France is", "2 더하기 3은", "Café and café refer to", ""]
+    }
+  ]
+}
