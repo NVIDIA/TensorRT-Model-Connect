@@ -15,4 +15,12 @@ def test_primary_task_matches_the_semantic_runtime():
 
 
 def test_cosmos3_edge_is_not_claimed():
-    assert describe(ModelMetadata(config={"model_type": "cosmos3_edge"}, model_index={})) is None
+    assert (
+        describe(
+            ModelMetadata(
+                config={"model_type": "cosmos3_edge"},
+                model_index={"_class_name": "Cosmos3OmniDiffusersPipeline"},
+            )
+        )
+        is None
+    )

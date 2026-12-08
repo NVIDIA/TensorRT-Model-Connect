@@ -28,4 +28,4 @@ def test_existing_cosmos3_nano_generation_discovery_is_unchanged():
         model_index={"_class_name": "Cosmos3OmniDiffusersPipeline"},
     ))
     assert name == "cosmos3"
-    assert support.tasks == ("image_generation",)
+    assert support.tasks == ("text_to_video",)

@@ -166,7 +166,7 @@ def _native(
     output = tmp_path / "native-frames"
     command = [
         str(binary),
-        "text-to-video",
+        "generate-video",
         str(bundle),
         "--runtime-root",
         str(runtime_root),
