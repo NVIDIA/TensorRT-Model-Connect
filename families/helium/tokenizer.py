@@ -12,6 +12,13 @@ def tokenizer_asset(payload: bytes, vocab_size: int) -> dict:
     data = parse_json(payload, "tokenizer.json")
     if data.get("version") != "1.0" or "truncation" not in data or data["truncation"] is not None:
         raise ValueError("Helium requires tokenizer.json version 1.0 without truncation")
+    padding = data.get("padding")
+    if padding is not None and (
+        not isinstance(padding, dict)
+        or padding.get("strategy") != "BatchLongest"
+        or padding.get("pad_to_multiple_of") is not None
+    ):
+        raise ValueError("Unsupported Helium tokenizer padding for a single prompt")
     if data.get("normalizer") != {
         "type": "Sequence",
         "normalizers": [

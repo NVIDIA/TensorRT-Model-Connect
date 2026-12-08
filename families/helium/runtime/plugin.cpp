@@ -141,6 +141,8 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
             throw std::invalid_argument("Helium requires a nonempty, in-range prefix");
 
         const std::lock_guard<std::mutex> lock(mutex_);
+        if (!modules_.prefill->ok() || !modules_.decode->ok())
+            throw std::runtime_error("Helium execution profiles are unavailable");
         cache_->reset();
         Id next = 0;
         for (Id offset = 0, length = static_cast<Id>(input.size()); offset < length;) {

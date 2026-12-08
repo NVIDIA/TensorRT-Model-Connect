@@ -42,32 +42,25 @@ def _require_selected(case_name, request):
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Helium E2E has no explicit selection")
-    if not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name} and model_filters:
-        collected = set()
-        for item in request.session.items:
-            if not (getattr(item, "originalname", "") or "").endswith("e2e"):
-                continue
-            collected.add(item.path.parent.parent.name)
-            collected.update(
-                value
-                for value in getattr(getattr(item, "callspec", None), "params", {}).values()
-                if isinstance(value, str)
-            )
-        if not model_filters & collected:
-            pytest.fail(f"Requested model does not match any collected E2E case: {model_filters}")
-        pytest.skip(f"{case_name} was not selected")
-    if testcase_filters and case_name not in testcase_filters:
-        collected_cases = {
-            str(params["case_name"])
-            for item in request.session.items
-            if (getattr(item, "originalname", "") or "").endswith("e2e")
-            and "case_name" in (params := getattr(getattr(item, "callspec", None), "params", {}))
-        }
-        if model_filters or not testcase_filters & collected_cases:
-            pytest.fail(
-                f"Requested testcase does not match any selected E2E case: {testcase_filters}"
-            )
-        pytest.skip(f"{case_name} was not selected")
+    current_models = {MANIFEST["family"], MANIFEST["name"], case_name}
+    if (not model_filters or model_filters & current_models) and (
+        not testcase_filters or case_name in testcase_filters
+    ):
+        return
+    for item in request.session.items:
+        if not (getattr(item, "originalname", "") or "").endswith("e2e"):
+            continue
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        models = {item.path.parent.parent.name}
+        models.update(value for value in params.values() if isinstance(value, str))
+        if (not model_filters or model_filters & models) and (
+            not testcase_filters or params.get("case_name") in testcase_filters
+        ):
+            pytest.skip(f"{case_name} was not selected")
+    pytest.fail(
+        f"Requested model/testcase filters do not match any collected E2E case: "
+        f"{model_filters}, {testcase_filters}"
+    )
 
 
 def _checkpoint_directory():
@@ -90,12 +83,15 @@ def _native_dir():
 
 def _reference(directory, prompt, count):
     import torch
+    from tokenizers import Tokenizer
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         directory, local_files_only=True, trust_remote_code=False
     )
     inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+    checkpoint_tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+    assert inputs.input_ids[0].tolist() == checkpoint_tokenizer.encode(prompt).ids
     assert inputs.input_ids.shape[1] > 64, "The fixture must exercise chunked prefill"
     model = (
         AutoModelForCausalLM.from_pretrained(
@@ -111,7 +107,9 @@ def _reference(directory, prompt, count):
     with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH), torch.inference_mode():
         output = model.generate(**inputs, do_sample=False, use_cache=True, max_new_tokens=count)
     ids = output[0, inputs.input_ids.shape[1] :].tolist()
-    return ids, tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    assert text == checkpoint_tokenizer.decode(ids, skip_special_tokens=True)
+    return ids, text
 
 
 def _native(command):
@@ -194,11 +192,10 @@ def test_e2e(case_name, request, tmp_path):
                 str(case["max_new_tokens"]),
             ]
         )
-    assert cli_output["token_ids"] == native["token_ids"]
-    assert cli_output["text"] == native["text"]
+    record_evidence("native", native)
+    record_evidence("cli_output", cli_output)
     with evidence_stage("reference"):
         reference_ids, reference_text = _reference(directory, prompt, case["max_new_tokens"])
-    record_evidence("native", native)
     record_evidence(
         "reference",
         {
@@ -239,6 +236,8 @@ def test_e2e(case_name, request, tmp_path):
         for label, key, actual, expected in (
             ("Exact generated token IDs", "token_ids", native_ids, reference_ids),
             ("Exact decoded text", "text", native_text, reference_text),
+            ("Exact CLI token IDs", "cli_token_ids", cli_output["token_ids"], reference_ids),
+            ("Exact CLI decoded text", "cli_text", cli_output["text"], reference_text),
             ("Exact native first line", "native_answer", native_answer, expected_answer),
             ("Exact reference first line", "reference_answer", reference_answer, expected_answer),
         )
@@ -257,5 +256,7 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("comparison"):
         assert reference_answer == expected_answer
         assert native_answer == expected_answer
+        assert cli_output["token_ids"] == reference_ids
+        assert cli_output["text"] == reference_text
         assert native_ids == reference_ids
         assert native_text == reference_text

@@ -180,14 +180,21 @@ void Tokenizer::encode_segment(std::string_view text, std::vector<Id>& ids,
     }
     std::vector<Id> reversed;
     for (Id end = static_cast<Id>(normalized.size()); end > 0;) {
-        const auto start = best[end].previous;
+        auto start = best[end].previous;
         const auto id = best[end].id;
-        if (id >= 0) {
+        if (id > 0) {
             push(reversed, budget - ids.size(), id);
         } else {
-            for (Id i = end; i > start; --i) {
-                const auto byte_id = bytes_[static_cast<std::uint8_t>(normalized[i - 1])];
-                push(reversed, budget - ids.size(), byte_id < 0 ? 0 : byte_id);
+            while (start > 0 && best[start].id <= 0)
+                start = best[start].previous;
+            const std::string_view span(normalized.data() + start, end - start);
+            if (const auto found = vocab_.find(span); found != vocab_.end()) {
+                push(reversed, budget - ids.size(), found->second);
+            } else {
+                for (Id i = end; i > start; --i) {
+                    const auto byte_id = bytes_[static_cast<std::uint8_t>(normalized[i - 1])];
+                    push(reversed, budget - ids.size(), byte_id < 0 ? 0 : byte_id);
+                }
             }
         }
         end = start;
