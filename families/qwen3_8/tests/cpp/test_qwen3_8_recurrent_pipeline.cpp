@@ -1168,27 +1168,15 @@ static void test_native_kv_cache() {
     }
     check(kv.position() == kMaxLength, "native kv: position reaches max_length");
 
-    // Full: the oldest row is dropped (rows 1..3 move to 0..2 in every head); the new row goes last.
-    trtmc::TensorMap inputs;
-    kv.prepare_step(inputs);
-    check(index(inputs, "cache_write_idx") == kMaxLength - 1, "native kv: full cache writes the last row");
-    check(index(inputs, "kv_len") == kMaxLength, "native kv: full cache reads max_length rows");
-    std::vector<float> after(host.size());
-    cudaStreamSynchronize(stream);
-    cudaMemcpy(after.data(), kv.cache_k(0).data(), after.size() * sizeof(float),
-               cudaMemcpyDeviceToHost);
-    bool shifted = true;
-    for (int h = 0; h < kHeads; ++h)
-        for (int r = 0; r < kRows; ++r)
-            for (int c = 0; c < kHeadDim; ++c) {
-                const std::size_t at = static_cast<std::size_t>((h * kRows + r) * kHeadDim + c);
-                const std::size_t from = r < kMaxLength - 1
-                                             ? static_cast<std::size_t>((h * kRows + r + 1) * kHeadDim + c)
-                                             : at;  // row max_length - 1 and the pad rows stay
-                shifted = shifted && after[at] == host[from];
-            }
-    check(shifted, "native kv: full cache shifts every head by one row");
-    kv.advance();
+    // Full: main stops at a full cache, so a native step and advance() reject it.
+    bool full_rejected = false;
+    try {
+        trtmc::TensorMap inputs;
+        kv.prepare_step(inputs);
+    } catch (const std::runtime_error&) {
+        full_rejected = true;
+    }
+    check(full_rejected, "native kv: a full cache rejects another step");
     check(kv.position() == kMaxLength, "native kv: position stays at max_length");
 
     bool threw = false;
@@ -1217,18 +1205,18 @@ int main(int argc, char** argv) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
         return 77;
-    test_native_media_positions();
-    test_native_media_bindings();
-    test_dflash2_selector_distribution();
-    test_dspark_rejection_sampling();
-    test_mtp_draft_cache_isolation();
-    test_mtp_sampling_lifecycle();
-    test_argmax_recurrent();
-    test_mamba_pipeline();
-    test_rwkv_pipeline();
-    test_hybrid_pipeline();
-    test_native_kv_cache();
-    test_generate_applies_chat_template();
+    std::cerr << "RUN test_native_media_positions()\n"; test_native_media_positions();
+    std::cerr << "RUN test_native_media_bindings()\n"; test_native_media_bindings();
+    std::cerr << "RUN test_dflash2_selector_distribution()\n"; test_dflash2_selector_distribution();
+    std::cerr << "RUN test_dspark_rejection_sampling()\n"; test_dspark_rejection_sampling();
+    std::cerr << "RUN test_mtp_draft_cache_isolation()\n"; test_mtp_draft_cache_isolation();
+    std::cerr << "RUN test_mtp_sampling_lifecycle()\n"; test_mtp_sampling_lifecycle();
+    std::cerr << "RUN test_argmax_recurrent()\n"; test_argmax_recurrent();
+    std::cerr << "RUN test_mamba_pipeline()\n"; test_mamba_pipeline();
+    std::cerr << "RUN test_rwkv_pipeline()\n"; test_rwkv_pipeline();
+    std::cerr << "RUN test_hybrid_pipeline()\n"; test_hybrid_pipeline();
+    std::cerr << "RUN test_native_kv_cache()\n"; test_native_kv_cache();
+    std::cerr << "RUN test_generate_applies_chat_template()\n"; test_generate_applies_chat_template();
     if (failures > 0) {
         std::cerr << failures << " FAILED\n";
         return failures;
