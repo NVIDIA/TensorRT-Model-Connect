@@ -18,7 +18,7 @@ TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/kolors.json").read_text())
 
 
-def _selected(config):
+def _selected(config, case_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -34,13 +34,14 @@ def _selected(config):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"]}))
-        and (not cases or MANIFEST["name"] in cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
     )
 
 
-def test_official_checkpoint_e2e(pytestconfig, tmp_path):
-    if not _selected(pytestconfig):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
         pytest.skip("select kolors with an explicit E2E selector")
     import torch
     from diffusers.pipelines.kolors.text_encoder import ChatGLMConfig, ChatGLMModel
