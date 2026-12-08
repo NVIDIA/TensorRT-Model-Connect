@@ -42,8 +42,10 @@ accuracy at arbitrary context lengths.
 The 12B DFlash block-7, DFlash block-16 and DSpark pairs all matched the
 greedy text reference on Edge and native TensorRT. Each run verified a
 draft step. Native DFlash block-16 proposed 15 tokens and accepted one;
-native DSpark proposed seven and accepted one. The 12B EAGLE3 Edge pair
-also matched the reference with verification active. These single-request
+native DSpark proposed seven and accepted one. The 12B EAGLE3 pair
+matched the reference with verification active on both backends; native
+proposed 59 tokens and accepted one. The original 31B DFlash block-16 pair
+also matched on both backends with verification active. These single-request
 checks do not establish a speedup.
 
 For ordinary E2B and E4B, text and audio matched FP32 on both backends. On the
@@ -61,7 +63,13 @@ a 128-entry verification tree. It performed one verification step and matched
 the calibrated-checkpoint FP32 reference token for token. This is not a
 native-backend, throughput, or long-context qualification.
 
-For ordinary decoding of the same prepared 26B checkpoint, an SDK-free
+The separately published 26B QAT **unquantized** checkpoint was declined by
+the 0.12.1 Edge adapter because it stores fused floating-point experts. The
+warned native FP16 fallback on SM103 matched the FP32 text tokens and passed
+the image request (NED 0.0420, limit 0.15). This is neither a packed Q4_0
+result nor an Edge pass.
+
+For ordinary decoding of the prepared 26B NVFP4 checkpoint, an SDK-free
 native build on SM86 completed but did not preserve the calibrated expert
 activations or FP8 KV cache. That run is not a same-precision fallback
 result. Check `expert_activation_quantization` and `kv_cache_dtype` in
