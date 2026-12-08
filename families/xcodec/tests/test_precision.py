@@ -47,3 +47,29 @@ def test_fp32_normalization_and_elu_match_reference():
     np.testing.assert_allclose(result_device.cpu().numpy(), expected, atol=2e-7, rtol=0)
     expected_elu = np.where(expected < 0, np.expm1(expected), expected)
     np.testing.assert_allclose(activated_device.cpu().numpy(), expected_elu, atol=2e-7, rtol=0)
+
+
+@pytest.mark.trt
+def test_decoder_weight_errors_precede_both_serializations(monkeypatch):
+    from families.xcodec import graph
+
+    validated = []
+
+    class Builder:
+        def __init__(self, logger):
+            pass
+
+        def build_serialized_network(self, network, config):
+            pytest.fail("serialization started before both networks were validated")
+
+    def prepare(builder, weights, mode):
+        validated.append(mode)
+        if mode == "decode":
+            raise ValueError("checkpoint is missing fc2.weight")
+        return object(), None
+
+    monkeypatch.setattr(graph.trt, "Builder", Builder)
+    monkeypatch.setattr(graph, "_prepare_network", prepare)
+    with pytest.raises(ValueError, match="fc2.weight"):
+        next(graph.compile_engines({}, verbose=False))
+    assert validated == ["encode", "decode"]

@@ -40,15 +40,15 @@ def build(request, writer):
 
     from safetensors.numpy import load_file
 
-    from .graph import compile_engine
+    from .graph import compile_engines
 
     root = Path(request.model_dir)
     validate_config(read_json(root / "config.json"), read_json(root / "preprocessor_config.json"))
     weights = load_file(root / "model.safetensors")
 
     writer.set_header(family="xcodec", task=request.task, backend=request.backend)
-    for mode in ("encode", "decode"):
-        writer.add_bytes(f"{mode}.plan", compile_engine(weights, mode, request.verbose))
+    for mode, serialized in compile_engines(weights, request.verbose):
+        writer.add_bytes(f"{mode}.plan", serialized)
     writer.add_json(
         "runtime.json",
         {

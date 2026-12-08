@@ -47,7 +47,10 @@ def _selected(request):
         collected = {
             item.callspec.params["case_name"]
             for item in request.session.items
-            if hasattr(item, "callspec") and "case_name" in item.callspec.params
+            if (getattr(item, "originalname", None) or "").startswith("test_")
+            and (item.originalname or "").endswith("e2e")
+            and hasattr(item, "callspec")
+            and "case_name" in item.callspec.params
         }
         if not case.intersection(collected):
             pytest.fail(f"No E2E testcase matches {sorted(case)}")
@@ -323,6 +326,15 @@ def test_checkpoint_e2e(request, tmp_path, case_name, monkeypatch):
     record_evidence("views", views)
     # A wrong codebook index must fail before entering TensorRT.
     payload["codes"][0] = 1024
-    encoded.write_text(json.dumps(payload), encoding="utf-8")
-    rejected = run_cli(binary, runtime, "decode-audio", bundle, encoded, decoded, check=False)
+    invalid_codes = tmp_path / "invalid-codes.json"
+    invalid_codes.write_text(json.dumps(payload), encoding="utf-8")
+    rejected = run_cli(
+        binary,
+        runtime,
+        "decode-audio",
+        bundle,
+        invalid_codes,
+        tmp_path / "rejected.wav",
+        check=False,
+    )
     assert rejected.returncode != 0 and "outside [0,1024)" in rejected.stderr

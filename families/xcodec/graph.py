@@ -357,9 +357,7 @@ class Graph:
         return self.reshape(self.acoustic(x, decode=True), (1, -1))
 
 
-def compile_engine(weights, mode, verbose):
-    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
-    builder = trt.Builder(logger)
+def _prepare_network(builder, weights, mode):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
@@ -389,7 +387,16 @@ def compile_engine(weights, mode, verbose):
         raise RuntimeError(f"X-Codec {mode} optimization profile has unexpected shapes")
     if config.add_optimization_profile(profile) < 0:
         raise RuntimeError(f"X-Codec {mode} optimization profile was rejected")
-    plan = builder.build_serialized_network(network, config)
-    if plan is None:
-        raise RuntimeError(f"X-Codec {mode} TensorRT build failed")
-    return bytes(plan)
+    return graph, config
+
+
+def compile_engines(weights, verbose):
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    # Validate every required tensor in both networks before the first tactic build.
+    prepared = {mode: _prepare_network(builder, weights, mode) for mode in ("encode", "decode")}
+    for mode, (graph, config) in prepared.items():
+        plan = builder.build_serialized_network(graph.network, config)
+        if plan is None:
+            raise RuntimeError(f"X-Codec {mode} TensorRT build failed")
+        yield mode, bytes(plan)
