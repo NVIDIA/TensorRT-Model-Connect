@@ -1,0 +1,418 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU unit tests for MGP-STR configuration, safetensors validation, builder options, and E2E selectors."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import huggingface_hub
+import numpy as np
+import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
+from safetensors.numpy import save_file
+
+from families.mgp_str import config as cfg_mod, model as model_mod
+from families.mgp_str.tests import common as e2e_common
+from tensorrt_model_connect import BuildRequest
+
+
+def _gpt2_full_vocab() -> dict[str, int]:
+    vocab: dict[str, int] = {}
+    vocab["!"] = 0
+    vocab['"'] = 1
+    vocab["#"] = 2
+    next_id = 3
+    extra = 256
+    for byte in range(256):
+        printable = (33 <= byte <= 126) or (161 <= byte <= 172) or (174 <= byte <= 255)
+        ch = chr(byte if printable else extra)
+        if not printable:
+            extra += 1
+        if ch not in vocab:
+            vocab[ch] = next_id
+            next_id += 1
+    while next_id < 50256:
+        vocab[f"tok_{next_id}"] = next_id
+        next_id += 1
+    vocab["<|endoftext|>"] = 50256
+    return vocab
+
+
+def _bert_full_vocab() -> str:
+    lines = [f"wp_{i}" for i in range(30522)]
+    lines[0] = "[PAD]"
+    lines[100] = "[UNK]"
+    lines[101] = "[CLS]"
+    lines[102] = "[SEP]"
+    lines[103] = "[MASK]"
+    return "\n".join(lines) + "\n"
+
+
+def _write_checkpoint(
+    root: Path,
+    *,
+    config_overrides: dict | None = None,
+    preproc_overrides: dict | None = None,
+    with_weights: bool = False,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "mgp-str",
+        "architectures": ["MGPSTRModel"],
+        "image_size": [8, 16],
+        "patch_size": 4,
+        "num_channels": 3,
+        "max_token_length": 4,
+        "num_character_labels": 6,
+        "num_bpe_labels": 50257,
+        "num_wordpiece_labels": 30522,
+        "hidden_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "mlp_ratio": 2,
+        "qkv_bias": True,
+        "distilled": False,
+        "layer_norm_eps": 1e-5,
+    }
+    if config_overrides:
+        for k, v in config_overrides.items():
+            if v is cfg_mod._MISSING:
+                cfg.pop(k, None)
+            else:
+                cfg[k] = v
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    preproc = {
+        "feature_extractor_type": "ViTFeatureExtractor",
+        "do_resize": True,
+        "do_rescale": True,
+        "do_normalize": False,
+        "resample": 3,
+        "size": {"height": 8, "width": 16},
+    }
+    if preproc_overrides:
+        for k, v in preproc_overrides.items():
+            if v is cfg_mod._MISSING:
+                preproc.pop(k, None)
+            else:
+                preproc[k] = v
+    (root / "preprocessor_config.json").write_text(json.dumps(preproc), encoding="utf-8")
+
+    char_vocab = {"[GO]": 0, "[s]": 1, "a": 2, "b": 3, "c": 4, "d": 5}
+    (root / "vocab.json").write_text(json.dumps(char_vocab), encoding="utf-8")
+
+    if with_weights:
+        resolved = cfg_mod.resolve_config(root)
+        tensors = {
+            name: np.zeros(shape, dtype=np.float32)
+            for name, shape in cfg_mod.expected_weight_shapes(resolved).items()
+        }
+        save_file(tensors, str(root / "model.safetensors"))
+    return root
+
+
+def test_omitted_fields_use_mgpstr_reference_defaults(tmp_path: Path) -> None:
+    root = tmp_path / "defaults"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({"model_type": "mgp-str"}), encoding="utf-8")
+    (root / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor_type": "ViTImageProcessor",
+                "size": {"height": 32, "width": 128},
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolved = cfg_mod.resolve_config(root)
+    assert (resolved.image_height, resolved.image_width) == (32, 128)
+    assert (resolved.patch_height, resolved.patch_width) == (4, 4)
+    assert resolved.max_token_length == 27
+    assert resolved.num_character_labels == 38
+    assert resolved.hidden_size == 768
+    assert resolved.num_hidden_layers == 12
+    assert resolved.num_attention_heads == 12
+    assert resolved.mlp_hidden_dim == 3072
+    assert resolved.qkv_bias is True
+    assert resolved.preprocess.resample == 2
+    assert resolved.preprocess.do_normalize is True
+    assert resolved.preprocess.image_mean == (0.5, 0.5, 0.5)
+    assert resolved.preprocess.image_std == (0.5, 0.5, 0.5)
+
+    # Architecture-only config.json (no model_type) must be accepted by both support and config.
+    arch_only = tmp_path / "arch_only"
+    arch_only.mkdir()
+    (arch_only / "config.json").write_text(
+        json.dumps({"architectures": ["MgpstrForSceneTextRecognition"]}), encoding="utf-8"
+    )
+    (arch_only / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor_type": "ViTImageProcessor",
+                "size": {"height": 32, "width": 128},
+                "resample": 3,
+                "do_normalize": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
+
+    arch_meta = ModelMetadata(
+        config=json.loads((arch_only / "config.json").read_text(encoding="utf-8")),
+        model_index={},
+        files=("config.json",),
+    )
+    owner, _ = resolve_family(arch_meta)
+    assert owner == "mgp_str"
+    arch_cfg = cfg_mod.resolve_config(arch_only)
+    assert arch_cfg.image_height == 32 and arch_cfg.image_width == 128
+
+    # Wheel-metadata LICENSE lookup works when checkout root LICENSE is absent.
+    fake_license = tmp_path / "dist_info_licenses" / "LICENSE"
+    fake_license.parent.mkdir()
+    fake_license.write_bytes(b"Apache License\nVersion 2.0\n")
+
+    class FakeDistFile:
+        def __str__(self) -> str:
+            return "tensorrt_model_connect-0.1.0.dist-info/licenses/LICENSE"
+
+        def locate(self) -> Path:
+            return fake_license
+
+    class FakeDist:
+        files = [FakeDistFile()]
+
+    orig_dist = model_mod.importlib_metadata.distribution
+    model_mod.importlib_metadata.distribution = lambda _: FakeDist()
+    try:
+        isolated_family_dir = tmp_path / "site_packages" / "families" / "mgp_str"
+        isolated_family_dir.mkdir(parents=True)
+        assert b"Apache License" in model_mod._read_apache_license_bytes(isolated_family_dir)
+    finally:
+        model_mod.importlib_metadata.distribution = orig_dist
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"model_type": "vit"}, "model_type"),
+        ({"architectures": ["MgpstrModel"]}, "architectures"),
+        ({"hidden_size": 16.0}, "integer"),
+        ({"hidden_size": True}, "integer"),
+        ({"hidden_size": None}, "null"),
+        ({"hidden_size": 20, "num_attention_heads": 2}, "A3 conv groups"),
+        ({"hidden_size": 24, "num_attention_heads": 5}, "divisible by num_attention_heads"),
+        ({"image_size": [10, 16]}, "divisible by patch_size"),
+        ({"image_size": [4096, 4096], "patch_size": 4}, "exceeds supported attention volume"),
+        ({"distilled": True}, "distilled=true"),
+        ({"output_a3_attentions": True}, "output_a3_attentions=true"),
+        ({"output_a3_attentions": 1}, "boolean"),
+        ({"qkv_bias": 1}, "boolean"),
+        ({"max_token_length": 1}, "max_token_length"),
+        ({"num_bpe_labels": 100}, "50257"),
+        ({"num_wordpiece_labels": 100}, "30522"),
+        ({"layer_norm_eps": 1e-46}, "layer_norm_eps"),
+        ({"layer_norm_eps": 0.0}, "layer_norm_eps"),
+        ({"drop_rate": 1.0}, "drop_rate"),
+    ],
+)
+def test_config_rejects_invalid_values(tmp_path: Path, overrides: dict, match: str) -> None:
+    ckpt = _write_checkpoint(tmp_path / "bad_cfg", config_overrides=overrides)
+    with pytest.raises(ValueError, match=match):
+        cfg_mod.resolve_config(ckpt)
+
+
+@pytest.mark.parametrize(
+    "pre_overrides,match",
+    [
+        ({"feature_extractor_type": "CLIPImageProcessor"}, "ViTImageProcessor"),
+        ({"do_resize": False}, "do_resize=true"),
+        ({"do_rescale": False}, "do_rescale=true"),
+        ({"resample": 1}, "resample"),
+        ({"resample": 3.0}, "integer"),
+        ({"size": {"height": 32, "width": 128}}, "match config image_size"),
+        ({"do_normalize": True, "image_std": [0.5, 0.0, 0.5]}, "positive"),
+        ({"do_normalize": True, "image_std": [1e38, 1e38, 1e38]}, "degenerate"),
+        ({"do_normalize": True, "image_mean": [1e300, 0.0, 0.0]}, "float32"),
+        ({"rescale_factor": 1e300}, "invalid"),
+        ({"do_convert_rgb": False}, "do_convert_rgb"),
+    ],
+)
+def test_preprocessor_rejects_invalid_values(
+    tmp_path: Path, pre_overrides: dict, match: str
+) -> None:
+    ckpt = _write_checkpoint(tmp_path / "bad_pre", preproc_overrides=pre_overrides)
+    with pytest.raises(ValueError, match=match):
+        cfg_mod.resolve_config(ckpt)
+
+
+def test_json_rejects_duplicate_keys_and_raw_nul(tmp_path: Path) -> None:
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate key"):
+        cfg_mod.read_json_object(dup)
+
+    nul = tmp_path / "nul.json"
+    nul.write_bytes(b'{"a": 1}\x00')
+    with pytest.raises(ValueError, match="NUL"):
+        cfg_mod.read_json_object(nul)
+
+
+def test_vocabularies_and_safetensors_validation(tmp_path: Path) -> None:
+    ckpt = _write_checkpoint(tmp_path / "ckpt", with_weights=True)
+    cfg = cfg_mod.resolve_config(ckpt)
+
+    gpt2_path = tmp_path / "gpt2_vocab.json"
+    gpt2_path.write_text(json.dumps(_gpt2_full_vocab()), encoding="utf-8")
+    bert_path = tmp_path / "bert_vocab.txt"
+    bert_path.write_text(_bert_full_vocab(), encoding="utf-8")
+
+    vocabs = cfg_mod.resolve_vocabularies(ckpt, gpt2_path, bert_path, cfg)
+    assert len(vocabs.char_tokens) == 6
+    assert len(vocabs.bpe_tokens) == 50257
+    assert len(vocabs.wp_tokens) == 30522
+
+    bad_gpt2 = _gpt2_full_vocab()
+    for tok, idx in list(bad_gpt2.items()):
+        if idx == 300:
+            del bad_gpt2[tok]
+            bad_gpt2["€"] = 300
+            break
+    bad_gpt2_path = tmp_path / "bad_gpt2_vocab.json"
+    bad_gpt2_path.write_text(json.dumps(bad_gpt2, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-GPT-2 byte-unicode"):
+        cfg_mod.resolve_vocabularies(ckpt, bad_gpt2_path, bert_path, cfg)
+
+    loaded = model_mod._load_weights(ckpt, cfg)
+    assert len(loaded) == len(cfg_mod.expected_weight_shapes(cfg))
+
+    # Wrong shape rejected
+    bad_tensors = dict(loaded)
+    bad_tensors["char_head.bias"] = np.zeros((7,), dtype=np.float32)
+    save_file(bad_tensors, str(ckpt / "model.safetensors"))
+    with pytest.raises(ValueError, match="char_head.bias shape"):
+        model_mod._load_weights(ckpt, cfg)
+
+    # Non-finite weight rejected
+    nan_tensors = dict(loaded)
+    nan_tensors["char_head.bias"] = np.array([0.0, np.nan, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    save_file(nan_tensors, str(ckpt / "model.safetensors"))
+    with pytest.raises(ValueError, match="non-finite"):
+        model_mod._load_weights(ckpt, cfg)
+
+    # Missing recognition heads rejected
+    headless = {k: v for k, v in loaded.items() if k.startswith("mgp_str.")}
+    save_file(headless, str(ckpt / "model.safetensors"))
+    with pytest.raises(ValueError, match="checkpoint tensor mismatch"):
+        model_mod._load_weights(ckpt, cfg)
+
+
+def test_offline_auxiliary_vocab_lookup_never_hits_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict] = []
+    cached_dir = tmp_path / "gpt2_cache"
+    cached_dir.mkdir()
+    (cached_dir / "vocab.json").write_text("{}", encoding="utf-8")
+
+    def fake_snapshot_download(repo_id, revision=None, allow_patterns=None, local_files_only=False):
+        calls.append({"repo_id": repo_id, "revision": revision, "local": local_files_only})
+        if local_files_only and revision == "deadbeef":
+            return str(cached_dir)
+        raise LocalEntryNotFoundError("unpinned main or wrong revision must not be used")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    found = model_mod._resolve_aux_vocab_file("openai-community/gpt2", "deadbeef", "vocab.json")
+    assert found == cached_dir / "vocab.json"
+    assert calls == [{"repo_id": "openai-community/gpt2", "revision": "deadbeef", "local": True}]
+
+    def always_missing(*args, **kwargs):
+        raise LocalEntryNotFoundError("missing")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", always_missing)
+    with pytest.raises(FileNotFoundError, match="requires cached openai-community/gpt2/vocab.json"):
+        model_mod._resolve_aux_vocab_file("openai-community/gpt2", "deadbeef", "vocab.json")
+
+
+def test_builder_rejects_unsupported_build_requests(tmp_path: Path) -> None:
+    ckpt = _write_checkpoint(tmp_path / "ckpt", with_weights=False)
+    base_kwargs = {
+        "model_dir": ckpt,
+        "output_path": tmp_path / "out.bundle",
+        "family": "mgp_str",
+        "task": "images_text_to_text",
+        "precision": "fp32",
+    }
+
+    bad_requests = [
+        ({"task": "image_to_token_features"}, ValueError),
+        ({"backend": "trt_rtx"}, ValueError),
+        ({"precision": "int8"}, ValueError),
+        ({"quantization": "int4"}, NotImplementedError),
+        ({"fp32_layers": (0,)}, NotImplementedError),
+        ({"max_batch_size": 2}, NotImplementedError),
+        ({"tensor_parallel_size": 2}, NotImplementedError),
+        ({"context_parallel_size": 2}, NotImplementedError),
+        ({"dynamic_kv_cache": True}, NotImplementedError),
+        ({"video_num_frames": 4}, NotImplementedError),
+        ({"mtp_seq_len": 2}, NotImplementedError),
+        ({"image_height": 64}, ValueError),
+        ({"image_width": 64}, ValueError),
+        ({"max_sequence_length": 10}, ValueError),
+    ]
+    for override, exc_type in bad_requests:
+        req = BuildRequest(**{**base_kwargs, **override})
+        with pytest.raises(exc_type):
+            model_mod.build(req, writer=SimpleNamespace())
+
+
+def test_e2e_selector_rejects_empty_explicit_match() -> None:
+    class FakeConfig:
+        def __init__(self, models=None, testcases=None):
+            self._opts = {
+                "--e2e-model": models or [],
+                "--e2e-models-file": None,
+                "--e2e-testcase": testcases or [],
+            }
+
+        def getoption(self, name):
+            return self._opts.get(name)
+
+    with pytest.raises(pytest.UsageError, match="mgp_str E2E is selected, but no case matches"):
+        e2e_common.selected_cases(FakeConfig(models=["mgp_str"], testcases=["nonexistent-case"]))
+
+    selected, enabled = e2e_common.selected_cases(FakeConfig(models=["other_family"]))
+    assert enabled is True and selected == []
+
+    # A non-E2E parametrized test in another family must not satisfy --e2e-testcase.
+    non_e2e_item = SimpleNamespace(
+        originalname="test_helper",
+        name="test_helper[foreign-case]",
+        fspath="/repo/families/other/tests/test_unit.py",
+        callspec=SimpleNamespace(params={"case_name": "foreign-case"}),
+    )
+    fake_req_unknown = SimpleNamespace(
+        config=FakeConfig(testcases=["foreign-case"]),
+        session=SimpleNamespace(items=[non_e2e_item]),
+    )
+    with pytest.raises(pytest.fail.Exception, match="matches no E2E case"):
+        e2e_common.require_case_or_other_owner("mgp-str-base", fake_req_unknown)
+
+    # A real test_*e2e item in another family skips cleanly.
+    foreign_e2e_item = SimpleNamespace(
+        originalname="test_official_checkpoint_e2e",
+        name="test_official_checkpoint_e2e[foreign-case]",
+        fspath="/repo/families/other/tests/test_e2e.py",
+        callspec=SimpleNamespace(params={"case_name": "foreign-case"}),
+    )
+    fake_req_owned = SimpleNamespace(
+        config=FakeConfig(testcases=["foreign-case"]),
+        session=SimpleNamespace(items=[foreign_e2e_item]),
+    )
+    with pytest.raises(pytest.skip.Exception, match="belongs to another family"):
+        e2e_common.require_case_or_other_owner("mgp-str-base", fake_req_owned)
