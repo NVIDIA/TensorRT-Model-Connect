@@ -354,7 +354,7 @@ def build_engine(weights, cfg, *, verbose=False):
     plan = builder.build_serialized_network(network, settings)
     if plan is None:
         raise RuntimeError("bamba engine build failed")
-    return bytes(plan)
+    return memoryview(plan)
 
 
 def build(request, writer):
