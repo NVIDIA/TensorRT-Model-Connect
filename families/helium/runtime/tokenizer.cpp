@@ -21,7 +21,7 @@ constexpr std::string_view kReplacement = "�";
 using Id = std::int32_t;
 
 int byte_piece(std::string_view piece) {
-    if (piece.size() != 6 || !piece.starts_with("<0x") || piece.back() != '>')
+    if (piece.size() != 6 || piece.compare(0, 3, "<0x") != 0 || piece.back() != '>')
         return -1;
     int byte = -1;
     const auto end = piece.data() + 5;
@@ -120,7 +120,7 @@ Tokenizer::Tokenizer(std::string_view serialized, Id expected_vocab) {
         const auto id = value.get<Id>();
         auto& piece = pieces_[id];
         const bool single_word = piece.text != "\n";
-        if ((single_word && (!piece.text.starts_with('<') || !piece.text.ends_with('>'))) ||
+        if ((single_word && (piece.text.front() != '<' || piece.text.back() != '>')) ||
             !seen.insert(id).second)
             throw std::invalid_argument("Invalid Helium added token");
         piece.special = id >= 1 && id <= 3;
@@ -203,7 +203,7 @@ std::vector<Id> Tokenizer::encode(std::string_view text, std::size_t budget) con
         std::size_t length = 0;
         for (const auto& added : added_) {
             const auto& piece = pieces_[added.id].text;
-            if (piece.size() > length && text.substr(start).starts_with(piece)) {
+            if (piece.size() > length && text.compare(start, piece.size(), piece) == 0) {
                 longest = &added;
                 length = piece.size();
             }
@@ -257,7 +257,7 @@ std::string Tokenizer::decode(const std::vector<Id>& ids) const {
         result.append(text);
     }
     flush();
-    if (result.starts_with(' '))
+    if (!result.empty() && result.front() == ' ')
         result.erase(0, 1);
     return result;
 }
