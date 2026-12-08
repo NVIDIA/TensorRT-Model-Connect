@@ -84,7 +84,7 @@ def pytest_collection_modifyitems(config, items) -> None:
         raise pytest.UsageError(
             "The explicit RoCBert model selection left deselected or missing E2E testcases"
         )
-    if selected and (not models or targets_family):
+    if selected:
         unknown = sorted(selected - known)
         if unknown:
             raise pytest.UsageError(f"Unknown E2E testcase(s): {unknown}")

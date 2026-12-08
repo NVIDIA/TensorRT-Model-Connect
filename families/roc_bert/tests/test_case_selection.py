@@ -119,22 +119,21 @@ def test_foreign_synthetic_e2e_item_runs_while_roc_bert_skips(capsys, monkeypatc
     assert rc == 0, captured.out + captured.err
     assert "1 passed" in captured.out and "1 skipped" in captured.out
 
-    # Foreign explicit `--e2e-model` + `--e2e-testcase` on a RoCBert-only collection also skips
-    # cleanly instead of failing as an unknown RoCBert testcase.
+    # Legitimate multi-family `--e2e-model` + `--e2e-testcase` where the foreign testcase IS
+    # collected runs the foreign case while RoCBert skips cleanly.
     rc_foreign_model = pytest.main(
         [
             "families/roc_bert/tests/test_e2e.py",
             "--e2e-model",
             "foreign_family",
             "--e2e-testcase",
-            "foreign-only-case",
-        ]
+            "synthetic-foreign-case",
+        ],
+        plugins=[_ForeignE2EPlugin()],
     )
     captured_foreign = capsys.readouterr()
-    assert rc_foreign_model in (0, int(pytest.ExitCode.NO_TESTS_COLLECTED)), (
-        captured_foreign.out + captured_foreign.err
-    )
-    assert "1 skipped" in captured_foreign.out
+    assert rc_foreign_model == 0, captured_foreign.out + captured_foreign.err
+    assert "1 passed" in captured_foreign.out and "1 skipped" in captured_foreign.out
 
 
 def test_disjoint_or_deselected_model_fails_even_when_host_tests_exist():
@@ -150,6 +149,15 @@ def test_disjoint_or_deselected_model_fails_even_when_host_tests_exist():
                 "roc_bert",
                 "--e2e-testcase",
                 "roc-bert-base-zh-two-masks-capital,nonexistent-roc-bert-case",
+            ],
+            "Unknown E2E testcase(s)",
+        ),
+        (
+            [
+                "--e2e-model",
+                "other_family",
+                "--e2e-testcase",
+                "nonexistent-cross-family-case",
             ],
             "Unknown E2E testcase(s)",
         ),

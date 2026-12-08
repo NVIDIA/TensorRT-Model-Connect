@@ -361,6 +361,10 @@ def _extract_special_token(
             raise ValueError(
                 f"RoCBert tokenizer_config.json {name} dict requires '__type': 'AddedToken'"
             )
+        if not require_added_token_type and "special" in entry:
+            raise ValueError(
+                f"RoCBert special_tokens_map.json {name} dict must not specify 'special'"
+            )
         content = entry.get("content")
         if not isinstance(content, str) or not content:
             raise ValueError(f"RoCBert {name} AddedToken requires non-empty string content")
@@ -383,9 +387,9 @@ def _load_vocab_txt(path: Path, expected_size: int) -> tuple[list[str], dict[str
     idx = 0
     total_bytes = 0
     try:
-        with open(path, encoding="utf-8") as reader:
+        with open(path, encoding="utf-8", newline="") as reader:
             while True:
-                line = reader.readline(4097)
+                line = reader.readline(4098)
                 if not line:
                     break
                 total_bytes += len(line.encode("utf-8"))
@@ -395,11 +399,19 @@ def _load_vocab_txt(path: Path, expected_size: int) -> tuple[list[str], dict[str
                     )
                 if "\x00" in line:
                     raise ValueError("RoCBert vocab.txt contains raw NUL byte")
-                if len(line) > 4096:
+                # Match universal-newline translation (`\r\n` and `\r` -> `\n`) after raw-byte
+                # accounting so LF and CRLF vocabularies produce identical line lengths & token IDs.
+                if line.endswith("\r\n"):
+                    norm_line = line[:-2] + "\n"
+                elif line.endswith("\r"):
+                    norm_line = line[:-1] + "\n"
+                else:
+                    norm_line = line
+                if len(norm_line) > 4096:
                     raise ValueError(f"RoCBert vocab.txt line {idx} exceeds 4096 characters")
                 if len(tokens) >= expected_size:
                     raise ValueError(f"RoCBert vocab.txt exceeds vocab_size={expected_size}")
-                token = line.rstrip("\n")
+                token = norm_line.rstrip("\n")
                 if not token:
                     raise ValueError(f"RoCBert vocab.txt has empty token at line {idx}")
                 if token in vocab_map:
@@ -548,9 +560,11 @@ def load_tokenizer(model_dir: Path, cfg: RoCBertConfig) -> RoCBertTokenizerBundl
         content = spec.get("content")
         if not isinstance(content, str) or not content:
             raise ValueError(f"RoCBert {label} requires non-empty string 'content'")
-        for flag in ("lstrip", "rstrip", "single_word"):
+        for flag in ("lstrip", "rstrip", "single_word", "normalized"):
             if flag in spec and spec[flag] is not False:
                 raise ValueError(f"RoCBert {label} does not support {flag}={spec[flag]!r}")
+        if "special" in spec and spec["special"] is not True:
+            raise ValueError(f"RoCBert {label} requires special=true, got {spec['special']!r}")
         if content not in known_special or vocab_map.get(content) != idx:
             raise ValueError(f"RoCBert {label}={content!r} outside standard special tokens")
 

@@ -288,6 +288,12 @@ std::string lowercase_utf8(std::string_view input) {
     return out;
 }
 
+// Query ICU runtime general category while preserving Unicode 15.0 `Mn` classification for
+// U+1171E (Ahom Consonant Sign Medial Ra, reclassified from `Mn` to `Mc` in Unicode 16.0 / ICU 76).
+bool is_unicode_15_mn(UChar32 cp) noexcept {
+    return u_charType(cp) == U_NON_SPACING_MARK || cp == 0x1171E;
+}
+
 std::string strip_accents_utf8(std::string_view input) {
     const auto src = icu::UnicodeString::fromUTF8(icu::StringPiece(input.data(), input.size()));
     UErrorCode status = U_ZERO_ERROR;
@@ -300,7 +306,7 @@ std::string strip_accents_utf8(std::string_view input) {
     for (std::int32_t i = 0; i < len;) {
         const UChar32 cp = decomposed.char32At(i);
         i += U16_LENGTH(cp);
-        if (u_charType(cp) != U_NON_SPACING_MARK)
+        if (!is_unicode_15_mn(cp))
             append_utf8(out, static_cast<char32_t>(cp));
     }
     return out;
@@ -698,12 +704,12 @@ void RoCBertTokenizer::encode_segment(std::string_view segment, std::size_t max_
         nfc_unit.clear();
         if (w_inc)
             word_has_non_punc = true;
-        if (p_inc > 0) {
+        if (p_inc > 0)
             word_punc_count += p_inc;
+        if ((p_inc > 0 || w_inc) && word_punc_count > max_protected_punc_count_) {
             const std::size_t emitted = out.input_ids.size() - 1;
             const std::size_t min_word_pieces = word_punc_count + (word_has_non_punc ? 1u : 0u);
-            if (word_punc_count > max_protected_punc_count_ &&
-                emitted + min_word_pieces > max_body_tokens) {
+            if (emitted + min_word_pieces > max_body_tokens) {
                 if (processed_pieces != nullptr)
                     *processed_pieces += (max_body_tokens - emitted) + 1;
                 throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
@@ -805,12 +811,12 @@ EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_t
         trie_nfc_unit.clear();
         if (w_inc)
             seg_has_non_punc = true;
-        if (p_inc > 0) {
+        if (p_inc > 0)
             seg_punc_count += p_inc;
+        if ((p_inc > 0 || w_inc) && seg_punc_count > max_protected_punc_count_) {
             const std::size_t emitted = out.input_ids.size() - 1;
             const std::size_t min_pieces = seg_punc_count + (seg_has_non_punc ? 1u : 0u);
-            if (seg_punc_count > max_protected_punc_count_ &&
-                emitted + min_pieces > max_body_tokens) {
+            if (emitted + min_pieces > max_body_tokens) {
                 if (processed_pieces != nullptr)
                     *processed_pieces += (max_body_tokens - emitted) + 1;
                 throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");

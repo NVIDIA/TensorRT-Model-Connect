@@ -159,7 +159,7 @@ def _check_tuple_items(items: list[object]) -> tuple[object, ...]:
     return tuple(items)
 
 
-def _validate_ordered_dict_build_state(target: object, state: object) -> None:
+def _validate_ordered_dict_build_state(target: object, state: object, remaining_budget: int) -> int:
     """Accept only standard PyTorch state_dict({'_metadata': ...}) BUILD payloads and discard them."""
     if not isinstance(target, OrderedDict) or type(state) is not dict:
         raise ValueError("Disallowed BUILD target or state type in RoCBert pytorch_model.bin")
@@ -167,11 +167,13 @@ def _validate_ordered_dict_build_state(target: object, state: object) -> None:
         raise ValueError("Disallowed BUILD attribute keys in RoCBert pytorch_model.bin")
     if "_metadata" in state:
         meta = state["_metadata"]
-        if not isinstance(meta, (dict, OrderedDict)) or len(meta) > _MAX_ZIP_ENTRIES:
+        if not isinstance(meta, (dict, OrderedDict)) or len(meta) > remaining_budget:
             raise ValueError("Invalid state_dict _metadata mapping in RoCBert pytorch_model.bin")
         for mkey, mval in meta.items():
+            remaining_budget -= 1
             if (
-                type(mkey) is not str
+                remaining_budget < 0
+                or type(mkey) is not str
                 or len(mkey) > 256
                 or type(mval) is not dict
                 or len(mval) > 16
@@ -181,6 +183,7 @@ def _validate_ordered_dict_build_state(target: object, state: object) -> None:
                 )
             ):
                 raise ValueError("Invalid state_dict _metadata entry in RoCBert pytorch_model.bin")
+    return remaining_budget
 
 
 def _insert_state_entry(target: object, key: object, val: object) -> None:
@@ -199,8 +202,9 @@ def _parse_state_metadata_pickle(raw_pkl: bytes) -> dict[str, _TensorMeta]:
     """Evaluate PyTorch state_dict metadata without invoking CPython's pickle.Unpickler."""
     stack: list[object] = []
     memo: dict[int, object] = {}
-    next_memo = 0
     op_count = 0
+    build_calls = 0
+    build_budget = _MAX_ZIP_ENTRIES
 
     def pop_mark() -> list[object]:
         for pos in range(len(stack) - 1, -1, -1):
@@ -288,10 +292,17 @@ def _parse_state_metadata_pickle(raw_pkl: bytes) -> dict[str, _TensorMeta]:
                 for i in range(0, len(items), 2):
                     _insert_state_entry(target, items[i], items[i + 1])
             elif name == "BUILD":
+                build_calls += 1
+                if build_calls > 1:
+                    raise ValueError(
+                        "Repeated BUILD opcodes are not permitted in RoCBert pytorch_model.bin"
+                    )
                 state = stack.pop()
-                if not stack:
-                    raise ValueError("BUILD on empty stack in RoCBert pytorch_model.bin")
-                _validate_ordered_dict_build_state(stack[-1], state)
+                if not stack or stack[-1] is not stack[0]:
+                    raise ValueError(
+                        "BUILD must target only top-level state_dict in pytorch_model.bin"
+                    )
+                build_budget = _validate_ordered_dict_build_state(stack[-1], state, build_budget)
             elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
                 idx = int(arg)
                 if not (0 <= idx <= _MAX_MEMO_INDEX) or not stack:
@@ -300,10 +311,10 @@ def _parse_state_metadata_pickle(raw_pkl: bytes) -> dict[str, _TensorMeta]:
                     )
                 memo[idx] = stack[-1]
             elif name == "MEMOIZE":
-                if next_memo > _MAX_MEMO_INDEX or not stack:
+                idx = len(memo)
+                if idx > _MAX_MEMO_INDEX or not stack:
                     raise ValueError("Pickle MEMOIZE count exceeds bound")
-                memo[next_memo] = stack[-1]
-                next_memo += 1
+                memo[idx] = stack[-1]
             elif name in ("GET", "BINGET", "LONG_BINGET"):
                 idx = int(arg)
                 if idx not in memo:

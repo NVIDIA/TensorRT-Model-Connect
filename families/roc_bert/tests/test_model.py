@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -462,6 +463,11 @@ def test_tokenizer_json_rejects_lone_surrogates_without_torch(tmp_path):
     with pytest.raises(ValueError, match="non-role keys"):
         config.load_tokenizer(tmp_path, cfg)
     (tmp_path / "special_tokens_map.json").write_text(
+        json.dumps({"mask_token": {"content": "<m>", "special": True}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="special"):
+        config.load_tokenizer(tmp_path, cfg)
+    (tmp_path / "special_tokens_map.json").write_text(
         json.dumps({"mask_token": "<m>"}), encoding="utf-8"
     )
 
@@ -478,15 +484,57 @@ def test_tokenizer_json_rejects_lone_surrogates_without_torch(tmp_path):
     )
     assert config.load_tokenizer(tmp_path, cfg).mask_token_id == 5
 
-    # Oversized vocab.txt (with individual lines <= 4096 chars) is rejected by the byte cap.
+    # Malformed `special` or `normalized` in `added_tokens_decoder` is rejected.
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": {
+                    "4": {"content": "[MASK]", "special": "yes", "normalized": False}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="special=true"):
+        config.load_tokenizer(tmp_path, cfg)
+
+    # Oversized vocab.txt with unique CRLF entries just above 32 MiB (whose LF-normalized length
+    # falls below 32 MiB) is rejected by the streaming raw-byte counter even if `stat().st_size`
+    # reported a smaller size at open time.
     big_vocab_path = tmp_path / "huge_vocab.txt"
-    with big_vocab_path.open("w", encoding="utf-8") as vf:
-        chunk_line = "x" * 2048 + "\n"
-        for _ in range((config._MAX_VOCAB_BYTES // len(chunk_line)) + 2):
-            vf.write(chunk_line)
-    with pytest.raises(ValueError, match="byte limit"):
-        config._load_vocab_txt(big_vocab_path, 100000)
-    big_vocab_path.unlink()
+    n_lines = (config._MAX_VOCAB_BYTES // 102) + 1
+    assert n_lines * 101 < config._MAX_VOCAB_BYTES < n_lines * 102
+    with big_vocab_path.open("wb") as vf:
+        vf.writelines((f"t{i:07d}_" + "x" * 91 + "\r\n").encode("ascii") for i in range(n_lines))
+    orig_stat = Path.stat
+
+    def _small_stat(self, *args, **kwargs):
+        st = orig_stat(self, *args, **kwargs)
+        if self == big_vocab_path:
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    1024,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    orig_method = Path.stat
+    Path.stat = _small_stat  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ValueError, match="byte limit"):
+            config._load_vocab_txt(big_vocab_path, n_lines)
+    finally:
+        Path.stat = orig_method  # type: ignore[method-assign]
+        big_vocab_path.unlink()
 
     # Non-null vocab_file / word_shape_file / word_pronunciation_file overrides are rejected.
     for file_key, bad_val in (
@@ -662,6 +710,19 @@ def test_checkpoint_validates_meta_without_reading_storage_payloads_and_rejects_
         )
     with pytest.raises(ValueError, match="Duplicate state-dict key"):
         checkpoint.load_weights(dup_key_dir, cfg)
+
+    # Repeated BUILD opcodes on a memoized OrderedDict state are rejected.
+    rep_build_pkl = b"\x80\x02ccollections\nOrderedDict\n)R}X\t\x00\x00\x00_metadata}sq\x00bh\x00b."
+    with pytest.raises(ValueError, match="Repeated BUILD"):
+        checkpoint._parse_state_metadata_pickle(rep_build_pkl)
+
+    # Mixed explicit BINPUT(0) + implicit MEMOIZE assigns index len(memo)==1 without clobbering 0.
+    mixed_memo_pkl = (
+        b"\x80\x04}(X\x01\x00\x00\x00aq\x00K\x01X\x01\x00\x00\x00b\x94K\x02"
+        b"X\x02\x00\x00\x00a2h\x00X\x02\x00\x00\x00b2h\x01u."
+    )
+    parsed_mixed = checkpoint._parse_state_metadata_pickle(mixed_memo_pkl)
+    assert parsed_mixed == {"a": 1, "b": 2, "a2": "a", "b2": "b"}
 
     # Root-level data.pkl + big-endian byteorder is rejected.
     root_be_dir = tmp_path / "root_big_endian"
@@ -920,17 +981,27 @@ def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_p
         ref_logits = mlm_out.logits[0].numpy()
         ref_hidden = base_out.last_hidden_state[0].numpy()
         ref_pool = base_out.pooler_output.numpy()
-        assert trt_logits.shape == (length, cfg.vocab_size) and ref_logits.shape == trt_logits.shape
         assert (
-            trt_hidden.shape == (length, cfg.hidden_size) and ref_hidden.shape == trt_hidden.shape
+            trt_logits.shape == (length, cfg.vocab_size)
+            and ref_logits.shape == trt_logits.shape
+            and trt_logits.dtype == ref_logits.dtype
         )
-        assert trt_pool.shape == (1, cfg.hidden_size) and ref_pool.shape == trt_pool.shape
+        assert (
+            trt_hidden.shape == (length, cfg.hidden_size)
+            and ref_hidden.shape == trt_hidden.shape
+            and trt_hidden.dtype == ref_hidden.dtype
+        )
+        assert (
+            trt_pool.shape == (1, cfg.hidden_size)
+            and ref_pool.shape == trt_pool.shape
+            and trt_pool.dtype == ref_pool.dtype
+        )
         assert np.isfinite(trt_logits).all() and np.isfinite(ref_logits).all()
         assert np.isfinite(trt_hidden).all() and np.isfinite(ref_hidden).all()
         assert np.isfinite(trt_pool).all() and np.isfinite(ref_pool).all()
-        np.testing.assert_allclose(trt_logits, ref_logits, rtol=1e-5, atol=1e-5, strict=True)
-        np.testing.assert_allclose(trt_hidden, ref_hidden, rtol=1e-5, atol=1e-5, strict=True)
-        np.testing.assert_allclose(trt_pool, ref_pool, rtol=1e-5, atol=1e-5, strict=True)
+        np.testing.assert_allclose(trt_logits, ref_logits, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(trt_hidden, ref_hidden, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(trt_pool, ref_pool, rtol=1e-5, atol=1e-5)
 
     # Verify raw-ID mode (has_aux=0, zeros for shape/pron) AND padded attention_mask parity
     # for both concat_input=True and concat_input=False!
@@ -949,17 +1020,32 @@ def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_p
     ref_raw_l = ref_raw_mlm.logits[0].numpy()
     ref_raw_h = ref_raw_base.last_hidden_state[0].numpy()
     ref_raw_p = ref_raw_base.pooler_output.numpy()
-    assert trt_raw_logits.shape == (6, cfg.vocab_size) and np.isfinite(trt_raw_logits).all()
-    assert trt_raw_hidden.shape == (6, cfg.hidden_size) and np.isfinite(trt_raw_hidden).all()
-    assert trt_raw_pool.shape == (1, cfg.hidden_size) and np.isfinite(trt_raw_pool).all()
+    assert (
+        trt_raw_logits.shape == (6, cfg.vocab_size)
+        and ref_raw_l.shape == trt_raw_logits.shape
+        and trt_raw_logits.dtype == ref_raw_l.dtype
+        and np.isfinite(trt_raw_logits).all()
+    )
+    assert (
+        trt_raw_hidden.shape == (6, cfg.hidden_size)
+        and ref_raw_h.shape == trt_raw_hidden.shape
+        and trt_raw_hidden.dtype == ref_raw_h.dtype
+        and np.isfinite(trt_raw_hidden).all()
+    )
+    assert (
+        trt_raw_pool.shape == (1, cfg.hidden_size)
+        and ref_raw_p.shape == trt_raw_pool.shape
+        and trt_raw_pool.dtype == ref_raw_p.dtype
+        and np.isfinite(trt_raw_pool).all()
+    )
     assert (
         np.isfinite(ref_raw_l).all()
         and np.isfinite(ref_raw_h).all()
         and np.isfinite(ref_raw_p).all()
     )
-    np.testing.assert_allclose(trt_raw_logits, ref_raw_l, rtol=1e-5, atol=1e-5, strict=True)
-    np.testing.assert_allclose(trt_raw_hidden, ref_raw_h, rtol=1e-5, atol=1e-5, strict=True)
-    np.testing.assert_allclose(trt_raw_pool, ref_raw_p, rtol=1e-5, atol=1e-5, strict=True)
+    np.testing.assert_allclose(trt_raw_logits, ref_raw_l, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(trt_raw_hidden, ref_raw_h, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(trt_raw_pool, ref_raw_p, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.gpu

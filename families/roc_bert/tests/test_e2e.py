@@ -166,6 +166,15 @@ def reference(checkpoint):
     validated_tok = load_validated_tokenizer(checkpoint, validated_cfg)
     validated_arrays = load_validated_weights(checkpoint, validated_cfg)
 
+    raw_cfg = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+    raw_tok_cfg = json.loads((checkpoint / "tokenizer_config.json").read_text(encoding="utf-8"))
+    raw_special_map = (
+        json.loads((checkpoint / "special_tokens_map.json").read_text(encoding="utf-8"))
+        if "added_tokens_decoder" not in raw_tok_cfg
+        and (checkpoint / "special_tokens_map.json").is_file()
+        else {}
+    )
+
     weights_path = checkpoint / "pytorch_model.bin"
     digest = hashlib.sha256()
     with weights_path.open("rb") as wf:
@@ -175,42 +184,48 @@ def reference(checkpoint):
         f"Unexpected pytorch_model.bin SHA-256 for {MANIFEST['hf_id']} @ {MANIFEST['hf_revision']}"
     )
 
-    vocab_list = validated_tok.vocab
+    def _ref_special(role: str, default: str) -> str:
+        raw_val = raw_special_map.get(role, raw_tok_cfg.get(role, default))
+        return raw_val["content"] if isinstance(raw_val, dict) else str(raw_val)
+
     tokenizer = RoCBertTokenizer(
         vocab_file=str(checkpoint / "vocab.txt"),
         word_shape_file=str(checkpoint / "word_shape.json"),
         word_pronunciation_file=str(checkpoint / "word_pronunciation.json"),
-        do_lower_case=validated_tok.do_lower_case,
-        do_basic_tokenize=validated_tok.do_basic_tokenize,
-        never_split=list(validated_tok.never_split),
-        unk_token=vocab_list[validated_tok.unk_token_id],
-        sep_token=vocab_list[validated_tok.sep_token_id],
-        pad_token=vocab_list[validated_tok.pad_token_id],
-        cls_token=vocab_list[validated_tok.cls_token_id],
-        mask_token=vocab_list[validated_tok.mask_token_id],
-        tokenize_chinese_chars=validated_tok.tokenize_chinese_chars,
-        strip_accents=validated_tok.strip_accents,
+        do_lower_case=bool(raw_tok_cfg.get("do_lower_case", True)),
+        do_basic_tokenize=bool(raw_tok_cfg.get("do_basic_tokenize", True)),
+        never_split=raw_tok_cfg.get("never_split"),
+        unk_token=_ref_special("unk_token", "[UNK]"),
+        sep_token=_ref_special("sep_token", "[SEP]"),
+        pad_token=_ref_special("pad_token", "[PAD]"),
+        cls_token=_ref_special("cls_token", "[CLS]"),
+        mask_token=_ref_special("mask_token", "[MASK]"),
+        tokenize_chinese_chars=bool(raw_tok_cfg.get("tokenize_chinese_chars", True)),
+        strip_accents=raw_tok_cfg.get("strip_accents"),
     )
+    assert tokenizer.mask_token_id == validated_tok.mask_token_id
+    assert tokenizer.cls_token_id == validated_tok.cls_token_id
+    assert tokenizer.sep_token_id == validated_tok.sep_token_id
 
     hf_cfg = HfRoCBertConfig(
-        vocab_size=validated_cfg.vocab_size,
-        hidden_size=validated_cfg.hidden_size,
-        num_hidden_layers=validated_cfg.num_hidden_layers,
-        num_attention_heads=validated_cfg.num_attention_heads,
-        intermediate_size=validated_cfg.intermediate_size,
-        hidden_act="gelu",
-        max_position_embeddings=validated_cfg.max_position_embeddings,
-        type_vocab_size=validated_cfg.type_vocab_size,
-        layer_norm_eps=validated_cfg.layer_norm_eps,
-        pad_token_id=validated_cfg.pad_token_id,
-        enable_pronunciation=validated_cfg.enable_pronunciation,
-        enable_shape=validated_cfg.enable_shape,
-        pronunciation_embed_dim=validated_cfg.pronunciation_embed_dim,
-        pronunciation_vocab_size=validated_cfg.pronunciation_vocab_size,
-        shape_embed_dim=validated_cfg.shape_embed_dim,
-        shape_vocab_size=validated_cfg.shape_vocab_size,
-        concat_input=validated_cfg.concat_input,
-        tie_word_embeddings=validated_cfg.tie_word_embeddings,
+        vocab_size=int(raw_cfg.get("vocab_size", 30522)),
+        hidden_size=int(raw_cfg.get("hidden_size", 768)),
+        num_hidden_layers=int(raw_cfg.get("num_hidden_layers", 12)),
+        num_attention_heads=int(raw_cfg.get("num_attention_heads", 12)),
+        intermediate_size=int(raw_cfg.get("intermediate_size", 3072)),
+        hidden_act=str(raw_cfg.get("hidden_act", "gelu")),
+        max_position_embeddings=int(raw_cfg.get("max_position_embeddings", 512)),
+        type_vocab_size=int(raw_cfg.get("type_vocab_size", 2)),
+        layer_norm_eps=float(raw_cfg.get("layer_norm_eps", 1e-12)),
+        pad_token_id=int(raw_cfg.get("pad_token_id", 0)),
+        enable_pronunciation=bool(raw_cfg.get("enable_pronunciation", True)),
+        enable_shape=bool(raw_cfg.get("enable_shape", True)),
+        pronunciation_embed_dim=int(raw_cfg.get("pronunciation_embed_dim", 768)),
+        pronunciation_vocab_size=int(raw_cfg.get("pronunciation_vocab_size", 944)),
+        shape_embed_dim=int(raw_cfg.get("shape_embed_dim", 512)),
+        shape_vocab_size=int(raw_cfg.get("shape_vocab_size", 24858)),
+        concat_input=bool(raw_cfg.get("concat_input", True)),
+        tie_word_embeddings=bool(raw_cfg.get("tie_word_embeddings", True)),
     )
     hf_cfg._attn_implementation = "eager"
     model = RoCBertForPreTraining(hf_cfg).to(dtype=torch.float32)
@@ -844,15 +859,6 @@ def test_reference_e2e(case_name, request, tmp_path):
     comparisons.append(("raw_token_ids_hidden", rel, cos, None, diff))
 
     for lang, sdk_arr in sdk_mlm_by_lang.items():
-        rel, cos, diff = _compare_arrays(
-            tmp_path,
-            f"sdk_{lang}_logits",
-            f"Public {lang.upper()} SDK vocabulary logits vs Transformers reference",
-            sdk_arr,
-            ref_mlm,
-            max_abs_limit=MAX_LOGIT_ABS_DIFF,
-        )
-        comparisons.append((f"sdk_{lang}_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
         mlm_cli_diff = _compare_contract_arrays(
             tmp_path,
             f"sdk_{lang}_logits_vs_cli",
@@ -861,15 +867,27 @@ def test_reference_e2e(case_name, request, tmp_path):
             native_mlm,
         )
         sdk_cli_diffs.append((f"sdk_{lang}_logits_vs_cli", mlm_cli_diff))
-
         rel, cos, diff = _compare_arrays(
             tmp_path,
-            f"sdk_{lang}_pooler",
-            f"Public {lang.upper()} SDK pooler output vs Transformers reference",
-            sdk_pool_by_lang[lang],
-            ref_pool,
+            f"sdk_{lang}_logits",
+            f"Public {lang.upper()} SDK vocabulary logits vs Transformers reference",
+            sdk_arr,
+            ref_mlm,
+            max_abs_limit=MAX_LOGIT_ABS_DIFF,
+            extra_checks=[
+                {
+                    "name": "max_sdk_vs_cli_abs_diff",
+                    "label": "Maximum absolute difference vs CLI output",
+                    "scope": "contract",
+                    "actual": mlm_cli_diff,
+                    "operator": "<=",
+                    "expected": 1e-6,
+                    "passed": mlm_cli_diff <= 1e-6,
+                }
+            ],
         )
-        comparisons.append((f"sdk_{lang}_pooler", rel, cos, None, diff))
+        comparisons.append((f"sdk_{lang}_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
+
         pool_cli_diff = _compare_contract_arrays(
             tmp_path,
             f"sdk_{lang}_pooler_vs_cli",
@@ -878,15 +896,26 @@ def test_reference_e2e(case_name, request, tmp_path):
             native_pool,
         )
         sdk_cli_diffs.append((f"sdk_{lang}_pooler_vs_cli", pool_cli_diff))
-
         rel, cos, diff = _compare_arrays(
             tmp_path,
-            f"sdk_{lang}_hidden",
-            f"Public {lang.upper()} SDK token hidden states vs Transformers reference",
-            sdk_hidden_by_lang[lang],
-            ref_hidden,
+            f"sdk_{lang}_pooler",
+            f"Public {lang.upper()} SDK pooler output vs Transformers reference",
+            sdk_pool_by_lang[lang],
+            ref_pool,
+            extra_checks=[
+                {
+                    "name": "max_sdk_vs_cli_abs_diff",
+                    "label": "Maximum absolute difference vs CLI output",
+                    "scope": "contract",
+                    "actual": pool_cli_diff,
+                    "operator": "<=",
+                    "expected": 1e-6,
+                    "passed": pool_cli_diff <= 1e-6,
+                }
+            ],
         )
-        comparisons.append((f"sdk_{lang}_hidden", rel, cos, None, diff))
+        comparisons.append((f"sdk_{lang}_pooler", rel, cos, None, diff))
+
         hid_cli_diff = _compare_contract_arrays(
             tmp_path,
             f"sdk_{lang}_hidden_vs_cli",
@@ -895,6 +924,25 @@ def test_reference_e2e(case_name, request, tmp_path):
             native_hidden,
         )
         sdk_cli_diffs.append((f"sdk_{lang}_hidden_vs_cli", hid_cli_diff))
+        rel, cos, diff = _compare_arrays(
+            tmp_path,
+            f"sdk_{lang}_hidden",
+            f"Public {lang.upper()} SDK token hidden states vs Transformers reference",
+            sdk_hidden_by_lang[lang],
+            ref_hidden,
+            extra_checks=[
+                {
+                    "name": "max_sdk_vs_cli_abs_diff",
+                    "label": "Maximum absolute difference vs CLI output",
+                    "scope": "contract",
+                    "actual": hid_cli_diff,
+                    "operator": "<=",
+                    "expected": 1e-6,
+                    "passed": hid_cli_diff <= 1e-6,
+                }
+            ],
+        )
+        comparisons.append((f"sdk_{lang}_hidden", rel, cos, None, diff))
 
     rel, cos, diff = _compare_arrays(
         tmp_path,

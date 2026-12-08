@@ -190,6 +190,18 @@ void test_unicode_edge_cases() {
               unassigned_cjk.input_shape_ids == std::vector<std::int32_t>{2, 3, 2} &&
               unassigned_cjk.input_pronunciation_ids == std::vector<std::int32_t>{2, 4, 2},
           "b+U+FA6E+a cleans U+FA6E before CJK splitting into single 'ba'");
+
+    // U+1171E (`\xF0\x91\x9C\x9E`, Unicode 15.0 `Mn`, Unicode 16.0 `Mc`): stripped when accent
+    // stripping is enabled -> framing tokens only `[2, 3]`, retained when disabled -> `[2, 1, 3]`.
+    const auto u1171e_stripped = tok->encode("\xF0\x91\x9C\x9E", 32);
+    check(u1171e_stripped.input_ids == std::vector<std::int32_t>{2, 3},
+          "U+1171E stripped as Mn under Unicode 15.0 contract when strip_accents is enabled");
+    auto u1171e_keep_json = valid_tokenizer_json();
+    u1171e_keep_json["strip_accents"] = false;
+    const auto u1171e_keep_tok = load_from_json(u1171e_keep_json);
+    const auto u1171e_kept = u1171e_keep_tok->encode("\xF0\x91\x9C\x9E", 32);
+    check(u1171e_kept.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "U+1171E retained as [UNK] body token when strip_accents=false");
 }
 
 void test_validation_and_bounds() {
@@ -225,6 +237,20 @@ void test_validation_and_bounds() {
         "leading-word + punctuation budget", "exceeds");
     check(processed == 3 && scanned_bytes <= 6,
           "leading-word + punctuation scan stopped within 6 Trie bytes / 3 piece attempts");
+
+    // Three dots fit in `max_tokens=5` (3 body slots -> `[2, 11, 11, 11, 3]`), while `"..."`
+    // followed by a long word (`10,000` `'a'`s) rechecks the budget as soon as the first `'a'`
+    // unit raises `min_pieces` to 4 (`scanned_bytes <= 6`).
+    const auto three_dots_fit = tok->encode("...", 5);
+    check(three_dots_fit.input_ids == std::vector<std::int32_t>{2, 11, 11, 11, 3},
+          "three dots fit within max_tokens=5 (three body slots)");
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode("..." + std::string(10000, 'a'), 5, &processed, &scanned_bytes); },
+        "trailing-word after punctuation raises lower bound", "exceeds");
+    check(processed == 4 && scanned_bytes <= 6,
+          "'...aaaa...' scan stopped within 6 Trie bytes when trailing word raised lower bound");
 
     processed = 999999;
     scanned_bytes = 999999;
