@@ -69,16 +69,12 @@ missed the 0.15 normalized edit-distance limit on Edge (0.4606) and native
 both backends; the image missed on Edge (0.2155) and native (0.4572). The reference for each
 recipe uses that recipe's prepared weights and activation scales.
 
-See the [Gemma 0.12.1 results](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#edge-0121-mtp-and-measured-media-accuracy)
-for the tested MTP pairs, the E2B tokenizer revision mismatch, and the ordinary
-image requests that ran but missed the quality gate. A successful build after
-an Edge fallback warning is not proof that Edge ran the request. The same family notes
-record the measured prepared-26B JetSpec text pass and the 12B image accuracy
-miss on both backends. They also distinguish the verified Bolt-E4B DFlash
-text cases from the ordinary Bolt-E4B and 31B Edge image cases that missed
-the gate. For E2B prepared with the default FP8 recipe, native passed the
-measured text, audio and image cases; Edge passed text and audio, but not
-the image case.
+The [family results table](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#edge-0121-mtp-and-measured-media-accuracy)
+reports the image score per checkpoint and backend, including the NVFP4/FP8-KV
+26B and 31B runs. It also identifies the E2B MTP tokenizer mismatch, the
+fused-expert configurations that fall back before export, and the speculative
+pairs verified on both backends. An Edge warning followed by a successful
+native build is not an Edge result.
 
 ### Native fallback
 

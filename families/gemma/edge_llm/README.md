@@ -9,100 +9,80 @@ Earlier Gemma generations keep their existing native implementation.
 
 ## Edge 0.12.1: MTP and measured media accuracy
 
-The Unified 12B NVFP4 recipe calibrates 280 decoder projections; its MLP
-down-projections, media components and KV cache are not quantized. On SM120,
-both Edge and native TensorRT ran the prepared model with FP16 compute.
-Against FP32 using the same prepared weights and activation scales, text and
-audio passed on both backends. The image NED missed the 0.15 limit on Edge
-(0.4606) and native (0.5394). The standalone Edge runner returned the same
-image description on that engine. Neither accuracy miss disables execution.
+### Standalone text and media
 
-The Unified 12B FP8 recipe also calibrates the 48 MLP down-projections:
-328 decoder projections in total. Neither the media towers nor the KV cache
-are FP8. Both backends on SM120 passed text (NED 0) and audio (Edge 0.0408,
-native 0.0612) against the independent FP32 reference for these prepared
-weights. The image description missed on both (Edge 0.2155, native 0.4572).
-The standalone Edge runner reproduced the Model Connect image response.
+The table reports normalized edit distance (NED) on one image-description
+request, compared with an independent FP32 reference for the **same weights**.
+**Bold** values missed the 0.15 gate. Those builds and inference commands
+succeeded and remain runnable. Each completed route matched the reference
+tokens on the separate greedy text request. These are not cross-platform or
+catalog-wide accuracy claims.
 
-The target and MTP assistant must agree on token IDs. When the published E2B
-target at `4adf1574` disagreed with its assistant on ID 249788, the Edge exporter
-rejected the pair. Model Connect warns and builds the native pair instead; it
-does not remap the tokenizer. The earlier compatible target at `3e22461f` and
-the same assistant (`2d874ef7`) produced the exact FP32 tokens on a greedy
-capital-of-France request with actual Edge verification. Read-only assistant
-files do not need to be made writable in the checkpoint.
+| Checkpoint and weight format (FP16 compute) | Edge image NED | Native image NED |
+| --- | ---: | ---: |
+| E2B, original | **0.4803** | 0.0000 |
+| E4B, original | **0.2164** | 0.0971 |
+| Unified 12B, original | **0.3560** | **0.2504** |
+| 26B-A4B, original | Blocked: fused experts | 0.1115 |
+| 26B-A4B, QAT unquantized | Blocked: fused experts | 0.0420 |
+| 26B-A4B, NVFP4 + FP8 KV | **0.3350** | **0.1886** |
+| 31B, original | **0.1979** | 0.0000 |
+| 31B, NVFP4 + FP8 KV | **0.4211** | **0.3741** |
+| Bolt-E4B, original | **0.2852** | 0.0000 |
+| Unified 12B, calibrated FP8 | **0.2155** | **0.4572** |
+| Unified 12B, calibrated NVFP4 | **0.4606** | **0.5394** |
+| E2B, calibrated FP8 | **0.5801** | 0.0266 |
 
-The same greedy request passed on Edge and native with the E4B, 12B and
-31B MTP pairs. A separate E4B Edge request crossed the 512-token sliding window and
-performed seven verification steps. For 12B, Model Connect gives the physical
-KV cache room beyond the exported sliding window; this does **not** increase
-the caller's sequence limit. These checks do not establish throughput or
-accuracy at arbitrary context lengths.
+- On E2B, E4B, Unified 12B and Bolt-E4B, the separate audio request passed on
+  both backends. For prepared Unified 12B, audio NED was 0.0408/0.0612
+  (Edge/native) with FP8 and 0/0.1176 with NVFP4.
+- In the SM120 runs, the Unified 12B FP8 engines used 328 calibrated decoder
+  projections, including the 48 MLP down-projections. The NVFP4 engines used
+  280 calibrated projections and left those 48 unquantized.
+  Neither format quantized the media towers or KV cache. E2B FP8 calibrated
+  275 decoder projections and kept the shared per-layer projection in FP16.
+- The direct Edge runner reproduced the Model Connect image answer on the
+  ordinary original E2B, E4B, 12B, 31B and Bolt-E4B engines, both prepared
+  Unified 12B engines, prepared E2B and prepared dense 31B. For prepared
+  26B-A4B both answers missed the gate but differed; do not attribute that
+  discrepancy to a specific layer from these results.
+- Original-weight 12B ran on SM80 (Edge) and SM86 (native). Both dense 31B
+  variants ran on SM103. The published 26B QAT checkpoint contains
+  **unquantized** fused floating-point experts, not packed Q4_0 weights. The
+  Edge adapter declines this layout rather than export unmapped weights.
+  Model Connect warns and builds the native model.
 
-The 12B DFlash block-7, DFlash block-16 and DSpark pairs all matched the
-greedy text reference on Edge and native TensorRT. Each run verified a
-draft step. Native DFlash block-16 proposed 15 tokens and accepted one;
-native DSpark proposed seven and accepted one. The 12B EAGLE3 pair
-matched the reference with verification active on both backends; native
-proposed 59 tokens and accepted one. The original 31B DFlash block-16 pair
-also matched on both backends with verification active. These single-request
-checks do not establish a speedup.
+### Speculative text decoding
 
-For ordinary E2B and E4B, text and audio matched FP32 on both backends. On the
-beach-image description, Edge returned successfully but missed the 0.15
-normalized edit-distance limit (0.4803 and 0.2164 respectively). The official
-0.12.1 runner reproduced each answer using the same engines and pixels. Native
-passed that image on both targets. These accuracy misses remain runnable.
-Results elsewhere on this page labeled 0.12 without a patch number describe
-0.12.0 validation, not blanket qualification on the patch release.
+- For MTP, the published E2B target at `4adf1574` and its assistant at
+  `2d874ef7` disagree on token ID 249788. Edge export rejects the pair; MC
+  warns and runs native instead of remapping tokens. The earlier target at
+  `3e22461f` passed on both backends with the same assistant. Read-only
+  assistant inputs are supported.
+- E4B, Unified 12B and 31B MTP matched the greedy FP32 reference on both
+  backends with verification active. A separate E4B Edge request crossed the
+  512-token sliding window and verified seven steps. The 12B adapter reserves
+  physical KV beyond the exported window without changing the caller's limit.
+- The 12B EAGLE3, DSpark and DFlash block-7/block-16 pairs and original 31B
+  DFlash block-16 pair passed the measured request with active verification on
+  both backends. Native 12B EAGLE3 proposed 59 tokens, DSpark seven, and DFlash
+  block-16 fifteen; each accepted one. Bolt-E4B DFlash chain (top-k 1) and tree
+  (top-k 4) passed with verification active on Edge and native on SM120. These
+  are correctness checks, not speedup measurements.
+- Original floating-point 26B-A4B MTP, DFlash and JetSpec use native fallback;
+  no Edge engine was produced for those pairs.
+- Prepared 26B-A4B NVFP4 JetSpec matched the greedy FP32 reference on Edge
+  (SM120) and native (SM100), with an FP8 target cache, draft top-k 7 and a
+  128-entry verification tree. Native proposed 127 nodes and accepted 1.
 
-The prepared `nvidia/Gemma-4-26B-A4B-NVFP4` target with the published
-`JetSpec/jetspec-gemma4-26B-A4B0-it` draft passed a greedy text request on
-SM120 with the 0.12.1 Edge backend. The FP8 KV engine used draft top-k 7 and
-a 128-entry verification tree. It performed one verification step and matched
-the calibrated-checkpoint FP32 reference token for token. This is not a
-native-backend, throughput, or long-context qualification.
-
-The separately published 26B QAT **unquantized** checkpoint was declined by
-the 0.12.1 Edge adapter because it stores fused floating-point experts. The
-warned native FP16 fallback on SM103 matched the FP32 text tokens and passed
-the image request (NED 0.0420, limit 0.15). This is neither a packed Q4_0
-result nor an Edge pass.
-
-For ordinary decoding of the prepared 26B NVFP4 checkpoint, an SDK-free
-native build on SM86 completed but did not preserve the calibrated expert
-activations or FP8 KV cache. That run is not a same-precision fallback
-result. Check `expert_activation_quantization` and `kv_cache_dtype` in
-`runtime.json`; the input checkpoint and `--precision fp16` alone do
-not establish which precision the native runtime used.
-
-For `google/gemma-4-12B-it`, the ordinary FP16 Edge bundle on SM80 answered
-the text and audio cases exactly. Its image description scored **0.3560**
-normalized edit distance, above **0.15**; the standalone Edge runner returned
-the same description on the same engine and pixels. The native FP16 image
-case also missed (**0.2504** on SM86). Both remain runnable, not image-qualified.
-
-The ordinary FP16 31B Edge bundle on SM103 matched the text reference. Its
-image description scored 0.1979 against the 0.15 limit. The official 0.12.1
-standalone runner reproduced the Model Connect description using the same
-engine and image. Native TensorRT on SM103 matched the reference tokens on
-both requests. The Edge image case is runnable but not accuracy-qualified.
-
-On the Bolt-E4B DFlash pair, chain (top-k 1) and tree (top-k 4) verification
-both ran on Edge and native TensorRT on SM120. All four runs matched the
-reference on the measured greedy text request, with verification active.
-The ordinary Bolt-E4B Edge image response missed the gate (0.2852); the
-standalone runner returned the same text. Native passed that image, and
-both backends matched the ordinary text and audio references.
-
-For the E2B default FP8 backbone recipe, the official quantizer retained the
-shared per-layer projection in FP16. Native TensorRT used the calibrated
-weight and input scales for all 275 E4M3 decoder projections. Against an
-independent FP32 evaluation of those prepared weights, native matched text
-and audio exactly; image NED was 0.0266 (limit 0.15). Edge also matched text
-and audio, but its image response scored 0.5801. The standalone Edge runner
-reproduced that response on the same engine. These results cover the default
-backbone recipe on SM120, not FP8 KV, tower quantization, or arbitrary prompts.
+For standalone prepared 26B-A4B NVFP4, the native FP8 KV configuration did
+not fit on a 32 GiB SM120; the native image score above is from the same
+precision on SM100. An SDK-free ordinary SM86 build ran but did not
+preserve calibrated expert activations or FP8 KV; its scores are **not**
+same-precision evidence. Inspect `expert_activation_quantization` and
+`kv_cache_dtype` in `runtime.json` instead of inferring precision from the
+input checkpoint name. Other sections labeled 0.12 without a patch number
+describe 0.12.0 results.
 
 ## Installation and build
 
