@@ -49,6 +49,6 @@ def test_fail_when_testcase_only_filter_matches_nothing():
         _require_selected(CASE["name"], _request("", "missing-case"))
 
 
-def test_joint_selection_accepts_a_foreign_manifest_alias():
-    with pytest.raises(pytest.skip.Exception, match="was not selected"):
-        _require_selected(CASE["name"], _request("helium,vivit-b-16x2", "vivit-b-16x2-fp32"))
+def test_fail_when_the_matching_case_belongs_to_an_unselected_family():
+    with pytest.raises(pytest.fail.Exception, match="not match"):
+        _require_selected(CASE["name"], _request("helium,qwen", "vivit-b-16x2-fp32"))

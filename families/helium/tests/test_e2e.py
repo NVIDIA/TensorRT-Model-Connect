@@ -55,11 +55,15 @@ def _require_selected(case_name, request):
             if not (getattr(item, "originalname", "") or "").endswith("e2e"):
                 continue
             params = getattr(getattr(item, "callspec", None), "params", {})
-            if params.get("case_name") in testcase_filters:
+            collected_case = params.get("case_name")
+            collected_models = {item.path.parent.parent.name, collected_case}
+            if collected_case in testcase_filters and (
+                not model_filters or model_filters & collected_models
+            ):
                 pytest.skip(f"{case_name} was not selected")
     pytest.fail(
         f"Requested model/testcase filters do not match any collected E2E case: "
-        f"{model_filters}, {testcase_filters}"
+        f"{model_filters}, {testcase_filters}. Use family or exact testcase IDs in combined filters."
     )
 
 
