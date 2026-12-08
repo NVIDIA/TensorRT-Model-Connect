@@ -24,3 +24,6 @@ Set `TRTMC_ALTCLIP_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT` to the
 pinned checkpoint, native CLI, and DSO directory. The E2E compares every
 embedding component with the projected and normalized Transformers vision
 branch for a nonsquare image and its mirror, and checks unit vector length.
+
+Preprocessing accepts up to 16 million pixels in the source image, resized
+image, and intermediate horizontal resize buffer.
