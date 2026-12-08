@@ -79,6 +79,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/qwen3_vl_moe/tests/data/test_img.jpeg`
 - `families/qwen4_moe/tests/data/test_img.jpeg`
 - `families/rt_detr/tests/data/test_img.jpeg`
+- `families/pvt_v2/tests/data/test_img.jpeg`
 - `families/sam/tests/data/test_img.jpeg`
 - `families/sam3/tests/data/test_img.jpeg`
 - `families/segformer/tests/data/test_img.jpeg`
