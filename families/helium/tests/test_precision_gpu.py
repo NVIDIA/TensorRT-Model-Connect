@@ -150,29 +150,33 @@ def test_large_attention_scales_before_accumulation_and_masks_negative_scores(
         query[..., 0] = magnitude
         query[..., 1] = -magnitude
         keys[..., 2:] = 0
+        keys[:, :, 1, :2] = 1
     values = torch.ones((1, 2, 2, 128), **device)
-    values[:, :, 1] = float("nan")
+    values[:, :, 1] = 3 if cancelling else float("nan")
     inputs = {"q": query, "k": keys, "v": values}
     q, k, v = (
         network.add_input(name, trt.bfloat16, tuple(tensor.shape))
         for name, tensor in inputs.items()
     )
-    causal = net.constant(np.array([True, False]).reshape(1, 1, 1, 1, 2))
-    active = net.constant(np.array([True, False]).reshape(1, 1, 1, 2, 1))
+    valid_rows = np.array([True, cancelling])
+    causal = net.constant(valid_rows.reshape(1, 1, 1, 1, 2))
+    active = net.constant(valid_rows.reshape(1, 1, 1, 2, 1))
     context = _attention(net, cfg, q, k, v, (causal, active))
     outputs = [("context", net.cast(context, trt.float32), tuple(query.shape))]
     old_scaled = (query.float() / cfg.head_dim**0.5) @ keys.float().transpose(-1, -2)
     if cancelling:
-        assert torch.isnan(old_scaled).all()
+        assert not torch.isfinite(old_scaled[..., 0]).any()
         float_max = torch.finfo(torch.float32).max
         limit = 2.0 ** math.floor(math.log2(math.sqrt(float_max / cfg.head_dim) / 2))
         factor = torch.tensor(magnitude / limit, dtype=torch.float32, device="cuda")
         bounded_q = query.float() / factor / cfg.head_dim**0.5
-        bounded_k = keys.float() / factor
+        key_factors = (keys.float().abs().amax(-1, keepdim=True) / limit).clamp_min(1)
+        bounded_k = keys.float() / key_factors
         zero_scores = bounded_q @ bounded_k.transpose(-1, -2)
         assert torch.count_nonzero(zero_scores).item() == 0
-        assert torch.isinf(factor * factor)
-        assert torch.isnan(zero_scores * (factor * factor)).all()
+        combined = zero_scores * (factor * key_factors.transpose(-1, -2))
+        assert torch.isnan(combined[..., 0]).all()
+        assert (combined[..., 1] == 0).all()
     elif magnitude == 2e18:
         scores_without_scaling = query.float() @ keys.float().transpose(-1, -2)
         assert torch.isinf(scores_without_scaling).all()
@@ -182,7 +186,9 @@ def test_large_attention_scales_before_accumulation_and_masks_negative_scores(
         old_scaled[..., 1] = float("-inf")
         assert torch.isnan(old_scaled.softmax(dim=-1)).any()
     actual = _execute(trt, torch, logger, builder, network, settings, outputs, inputs)["context"]
-    torch.testing.assert_close(actual, torch.ones_like(actual), atol=0, rtol=0)
+    # Unequal values require equal score weights in the cancellation case.
+    expected_value = 2.0 if cancelling else 1.0
+    torch.testing.assert_close(actual, torch.full_like(actual, expected_value), atol=0, rtol=0)
 
 
 @pytest.mark.gpu
