@@ -549,3 +549,115 @@ def test_e2e_selector_rejects_empty_explicit_match() -> None:
     )
     with pytest.raises(pytest.skip.Exception, match="belongs to another family"):
         e2e_common.require_case_or_other_owner("mgp-str-base", fake_req_owned)
+
+
+def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    repo_root = Path(model_mod.__file__).resolve().parents[2]
+    from families.mgp_str.reference import prepare as prep_mod
+    from families.mgp_str.tests import common as e2e_common
+    from tools.community_gpu_ci import family_plan
+
+    plan = family_plan(repo_root, "mgp_str")
+    assert set(plan.testcases) == {"mgp-str-base", "mgp-str-base-fp16", "mgp-str-base-bf16"}
+    assert dict(plan.external_files) == {
+        entry["path"]: entry["url"] for entry in prep_mod.EXPECTED_EXTERNAL_FILES
+    }
+
+    # Simulate Community GPU CI: empty HF_HOME (no GPT-2/BERT cache) + staged external_files in TRTMC_MGP_STR_MODEL_DIR.
+    import sys
+
+    import families.mgp_str as mgp_pkg
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE, WordPiece
+    from tensorrt_model_connect import build as public_build
+
+    ckpt = _write_checkpoint(tmp_path / "hub_ckpt", with_weights=True)
+    ext_dir = tmp_path / "ext_staged"
+    (ext_dir / "gpt2").mkdir(parents=True)
+    (ext_dir / "bert").mkdir(parents=True)
+    (ext_dir / "gpt2" / "added_tokens.json").write_text('{"<injected>": 99999}', encoding="utf-8")
+
+    gpt2_vocab_dict = _gpt2_full_vocab()
+    gpt2_bytes = json.dumps(gpt2_vocab_dict).encode("utf-8")
+    gpt2_tok_json = Tokenizer(BPE(vocab=gpt2_vocab_dict, merges=[])).to_str().encode("utf-8")
+
+    bert_bytes = _bert_full_vocab().encode("utf-8")
+    wp_lines = bert_bytes.decode("utf-8").removesuffix("\n").split("\n")
+    wp_vocab_dict = {tok: idx for idx, tok in enumerate(wp_lines)}
+    bert_tok_json = (
+        Tokenizer(WordPiece(vocab=wp_vocab_dict, unk_token="[UNK]")).to_str().encode("utf-8")
+    )
+
+    bpe_payloads = {
+        "config.json": b'{"model_type": "gpt2"}',
+        "vocab.json": gpt2_bytes,
+        "merges.txt": b"#version: 0.2\n",
+        "tokenizer.json": gpt2_tok_json,
+        "tokenizer_config.json": b'{"tokenizer_class": "GPT2Tokenizer"}',
+    }
+    wp_payloads = {
+        "config.json": b'{"model_type": "bert"}',
+        "vocab.txt": bert_bytes,
+        "tokenizer.json": bert_tok_json,
+        "tokenizer_config.json": b'{"tokenizer_class": "BertTokenizer", "do_lower_case": true}',
+    }
+    fake_hashes = {}
+    for fn, payload in bpe_payloads.items():
+        (ext_dir / "gpt2" / fn).write_bytes(payload)
+        fake_hashes[f"gpt2/{fn}"] = hashlib.sha256(payload).hexdigest()
+    for fn, payload in wp_payloads.items():
+        (ext_dir / "bert" / fn).write_bytes(payload)
+        fake_hashes[f"bert/{fn}"] = hashlib.sha256(payload).hexdigest()
+
+    monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_SHA256", fake_hashes)
+    monkeypatch.setattr(model_mod, "BPE_VOCAB_SHA256", fake_hashes["gpt2/vocab.json"])
+    monkeypatch.setattr(model_mod, "WP_VOCAB_SHA256", fake_hashes["bert/vocab.txt"])
+    monkeypatch.setenv("TRTMC_MGP_STR_MODEL_DIR", str(ext_dir))
+
+    def snapshot_only_main_ckpt(
+        repo_id, revision=None, allow_patterns=None, local_files_only=False
+    ):
+        assert local_files_only is True
+        if repo_id == "alibaba-damo/mgp-str-base":
+            return str(ckpt)
+        raise LocalEntryNotFoundError(f"empty HF cache has no {repo_id}")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_only_main_ckpt)
+    manifest = {"hf_id": "alibaba-damo/mgp-str-base", "hf_revision": "5d06493b"}
+    resolved_dir = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work")
+    assert not (resolved_dir / "gpt2" / "added_tokens.json").exists()
+
+    stub = SimpleNamespace(build_engine=lambda *_a, **_kw: b"PLAN")
+    monkeypatch.setitem(sys.modules, "families.mgp_str.graph", stub)
+    monkeypatch.setattr(mgp_pkg, "graph", stub, raising=False)
+    built_bundle = tmp_path / "empty_cache.bundle"
+    public_build(
+        BuildRequest(
+            model_dir=resolved_dir,
+            output_path=built_bundle,
+            family="mgp_str",
+            task="images_text_to_text",
+            precision="fp32",
+        )
+    )
+    assert built_bundle.is_file()
+
+    proc = e2e_common.load_pinned_processor(
+        resolved_dir,
+        [
+            {"repo_id": "openai-community/gpt2", "revision": model_mod.BPE_REVISION},
+            {"repo_id": "google-bert/bert-base-uncased", "revision": model_mod.WP_REVISION},
+        ],
+    )
+    assert "<injected>" not in proc.bpe_tokenizer.get_vocab()
+
+    broken_dir = tmp_path / "broken_override"
+    broken_dir.mkdir()
+    (broken_dir / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("TRTMC_MGP_STR_MODEL_DIR", str(broken_dir))
+    with pytest.raises(AssertionError, match="missing"):
+        e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work2")

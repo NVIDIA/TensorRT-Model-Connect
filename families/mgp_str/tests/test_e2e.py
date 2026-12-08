@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from families.mgp_str.model import BPE_REPOSITORY, BPE_REVISION, WP_REPOSITORY, WP_REVISION
+from families.mgp_str.reference.prepare import EXPECTED_EXTERNAL_FILES
 from families.mgp_str.tests.common import (
     CASES,
     FAMILY,
@@ -295,12 +296,13 @@ def test_official_checkpoint_e2e(
     logit_tol = _LOGIT_MAX_ABS_TOL[precision]
 
     with evidence_stage("checkpoint"):
-        checkpoint = resolve_checkpoint(manifest)
+        checkpoint = resolve_checkpoint(manifest, work_dir=tmp_path)
         expected_deps = [
             {"repo_id": BPE_REPOSITORY, "revision": BPE_REVISION},
             {"repo_id": WP_REPOSITORY, "revision": WP_REVISION},
         ]
         assert manifest["hf_dependencies"] == expected_deps
+        assert manifest["external_files"] == EXPECTED_EXTERNAL_FILES
     record_evidence(
         "checkpoint",
         {

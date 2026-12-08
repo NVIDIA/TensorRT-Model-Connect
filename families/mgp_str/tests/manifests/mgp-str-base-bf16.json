@@ -12,6 +12,44 @@
       "revision": "86b5e0934494bd15c9632b12f734a8a67f723594"
     }
   ],
+  "external_files": [
+    {
+      "path": "gpt2/config.json",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/config.json"
+    },
+    {
+      "path": "gpt2/vocab.json",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/vocab.json"
+    },
+    {
+      "path": "gpt2/merges.txt",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/merges.txt"
+    },
+    {
+      "path": "gpt2/tokenizer.json",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer.json"
+    },
+    {
+      "path": "gpt2/tokenizer_config.json",
+      "url": "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/tokenizer_config.json"
+    },
+    {
+      "path": "bert/config.json",
+      "url": "https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/config.json"
+    },
+    {
+      "path": "bert/vocab.txt",
+      "url": "https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/vocab.txt"
+    },
+    {
+      "path": "bert/tokenizer.json",
+      "url": "https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/tokenizer.json"
+    },
+    {
+      "path": "bert/tokenizer_config.json",
+      "url": "https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/tokenizer_config.json"
+    }
+  ],
   "bundle": "mgp-str-base-bf16.bundle",
   "family": "mgp_str",
   "task": "images_text_to_text",

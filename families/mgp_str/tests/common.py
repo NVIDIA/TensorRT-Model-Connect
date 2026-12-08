@@ -140,24 +140,95 @@ def required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def resolve_checkpoint(manifest: dict) -> Path:
-    explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    if explicit:
-        return required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    from huggingface_hub import snapshot_download
+def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
+    """Return bounded, SHA-256-verified bytes of the 9 allowlisted external_files if staged."""
+    import hashlib
 
-    try:
-        snapshot = snapshot_download(
-            repo_id=manifest["hf_id"],
-            revision=manifest.get("hf_revision"),
-            allow_patterns=list(CHECKPOINT_FILES),
-            local_files_only=True,
+    from families.mgp_str import config as cfg_mod
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_SHA256
+
+    for raw in (os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"), "/opt/trtmc-ci"):
+        if not raw:
+            continue
+        root = Path(raw)
+        if not root.is_dir():
+            continue
+        if not all((root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_SHA256):
+            continue
+        payloads: dict[str, bytes] = {}
+        for rel, want_sha in PINNED_EXTERNAL_FILE_SHA256.items():
+            data = cfg_mod._read_bounded_bytes(root / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel)
+            got_sha = hashlib.sha256(data).hexdigest()
+            assert got_sha == want_sha, f"staged {rel} SHA-256 {got_sha} != {want_sha}"
+            payloads[rel] = data
+        return payloads
+    return None
+
+
+def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_SHA256
+
+    explicit_ckpt = os.environ.get(f"TRTMC_{FAMILY.upper()}_CHECKPOINT_DIR")
+    if explicit_ckpt:
+        checkpoint = required_path(explicit_ckpt, f"TRTMC_{FAMILY.upper()}_CHECKPOINT_DIR")
+        for fn in CHECKPOINT_FILES:
+            assert (checkpoint / fn).is_file(), f"missing checkpoint file {checkpoint / fn}"
+    else:
+        model_dir_env = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+        if model_dir_env:
+            env_root = required_path(model_dir_env, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+            is_ext_only = all(
+                (env_root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_SHA256
+            ) and not any((env_root / fn).exists() for fn in CHECKPOINT_FILES)
+            if not is_ext_only:
+                for fn in CHECKPOINT_FILES:
+                    assert (env_root / fn).is_file(), (
+                        f"TRTMC_{FAMILY.upper()}_MODEL_DIR={env_root} is missing {fn}"
+                    )
+                checkpoint = env_root
+            else:
+                checkpoint = None
+        else:
+            checkpoint = None
+
+        if checkpoint is None:
+            from huggingface_hub import snapshot_download
+
+            try:
+                snapshot = snapshot_download(
+                    repo_id=manifest["hf_id"],
+                    revision=manifest.get("hf_revision"),
+                    allow_patterns=list(CHECKPOINT_FILES),
+                    local_files_only=True,
+                )
+            except Exception as error:
+                raise AssertionError(
+                    f"selected {FAMILY} E2E requires cached checkpoint {manifest['hf_id']}@{manifest.get('hf_revision')}"
+                ) from error
+            checkpoint = Path(snapshot)
+
+    ext_payloads = _verified_external_tokenizer_bytes()
+    if (
+        ext_payloads is not None
+        and work_dir is not None
+        and not (
+            (checkpoint / "gpt2" / "vocab.json").is_file()
+            and (checkpoint / "bert" / "vocab.txt").is_file()
         )
-    except Exception as error:
-        raise AssertionError(
-            f"selected {FAMILY} E2E requires cached checkpoint {manifest['hf_id']}@{manifest.get('hf_revision')}"
-        ) from error
-    return Path(snapshot)
+    ):
+        overlay = work_dir / "checkpoint_with_tokenizers"
+        overlay.mkdir(parents=True, exist_ok=True)
+        for fn in CHECKPOINT_FILES:
+            src = checkpoint / fn
+            dst = overlay / fn
+            if src.is_file() and not dst.exists():
+                dst.symlink_to(src.resolve())
+        for rel, data in ext_payloads.items():
+            dst_file = overlay / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            dst_file.write_bytes(data)
+        return overlay
+    return checkpoint
 
 
 def asset_path(raw: str) -> Path:
@@ -169,7 +240,15 @@ def asset_path(raw: str) -> Path:
 
 
 def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
-    """Load MgpstrProcessor strictly from the checkpoint and pinned dependency snapshots."""
+    """Load MgpstrProcessor strictly from the checkpoint and pinned dependency snapshots or staged external_files."""
+    import hashlib
+    import shutil
+    import tempfile
+
+    os.environ.setdefault(
+        "TORCHINDUCTOR_CACHE_DIR", str(Path(tempfile.gettempdir()) / f"torchinductor_{os.getuid()}")
+    )
+
     from huggingface_hub import snapshot_download
     from transformers import (
         AutoTokenizer,
@@ -179,37 +258,70 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
         ViTImageProcessor,
     )
 
-    from families.mgp_str.reference.prepare import BPE_TOKENIZER_FILES, WP_TOKENIZER_FILES
+    from families.mgp_str import config as cfg_mod
+    from families.mgp_str.reference.prepare import (
+        BPE_TOKENIZER_FILES,
+        PINNED_EXTERNAL_FILE_SHA256,
+        WP_TOKENIZER_FILES,
+    )
 
     patterns_by_repo = {
-        "openai-community/gpt2": list(BPE_TOKENIZER_FILES),
-        "google-bert/bert-base-uncased": list(WP_TOKENIZER_FILES),
+        "openai-community/gpt2": ("gpt2", list(BPE_TOKENIZER_FILES)),
+        "google-bert/bert-base-uncased": ("bert", list(WP_TOKENIZER_FILES)),
     }
-    dep_dirs: dict[str, str] = {}
-    for entry in dependencies:
-        repo_id = entry["repo_id"]
-        revision = entry["revision"]
-        allow = patterns_by_repo[repo_id]
-        root = Path(
-            snapshot_download(
-                repo_id=repo_id,
-                revision=revision,
-                allow_patterns=allow,
-                local_files_only=True,
-            )
-        )
-        for req_file in allow:
-            assert (root / req_file).is_file(), f"missing {repo_id}/{req_file} at {revision}"
-        dep_dirs[repo_id] = str(root)
+    ext_payloads = _verified_external_tokenizer_bytes()
+    clean_tok_root = Path(tempfile.mkdtemp(prefix="mgp_str_tok_"))
+    try:
+        dep_dirs: dict[str, str] = {}
+        for entry in dependencies:
+            repo_id = entry["repo_id"]
+            revision = entry["revision"]
+            subdir, allow = patterns_by_repo[repo_id]
+            staged_payloads: dict[str, bytes] | None = None
+            if all((checkpoint / subdir / req_file).is_file() for req_file in allow):
+                staged_payloads = {}
+                for req_file in allow:
+                    rel = f"{subdir}/{req_file}"
+                    data = cfg_mod._read_bounded_bytes(
+                        checkpoint / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel
+                    )
+                    assert hashlib.sha256(data).hexdigest() == PINNED_EXTERNAL_FILE_SHA256[rel]
+                    staged_payloads[req_file] = data
+            elif ext_payloads is not None:
+                staged_payloads = {
+                    req_file: ext_payloads[f"{subdir}/{req_file}"] for req_file in allow
+                }
 
-    image_processor = ViTImageProcessor.from_pretrained(str(checkpoint), local_files_only=True)
-    char_tokenizer = MgpstrTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
-    bpe_tokenizer = AutoTokenizer.from_pretrained(
-        dep_dirs["openai-community/gpt2"], local_files_only=True
-    )
-    wp_tokenizer = AutoTokenizer.from_pretrained(
-        dep_dirs["google-bert/bert-base-uncased"], local_files_only=True
-    )
+            if staged_payloads is not None:
+                isolated = clean_tok_root / subdir
+                isolated.mkdir(parents=True, exist_ok=True)
+                for req_file, data in staged_payloads.items():
+                    (isolated / req_file).write_bytes(data)
+                dep_dirs[repo_id] = str(isolated)
+                continue
+
+            root = Path(
+                snapshot_download(
+                    repo_id=repo_id,
+                    revision=revision,
+                    allow_patterns=allow,
+                    local_files_only=True,
+                )
+            )
+            for req_file in allow:
+                assert (root / req_file).is_file(), f"missing {repo_id}/{req_file} at {revision}"
+            dep_dirs[repo_id] = str(root)
+
+        image_processor = ViTImageProcessor.from_pretrained(str(checkpoint), local_files_only=True)
+        char_tokenizer = MgpstrTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
+        bpe_tokenizer = AutoTokenizer.from_pretrained(
+            dep_dirs["openai-community/gpt2"], local_files_only=True
+        )
+        wp_tokenizer = AutoTokenizer.from_pretrained(
+            dep_dirs["google-bert/bert-base-uncased"], local_files_only=True
+        )
+    finally:
+        shutil.rmtree(clean_tok_root, ignore_errors=True)
 
     processor = MgpstrProcessor.__new__(MgpstrProcessor)
     processor.char_tokenizer = char_tokenizer

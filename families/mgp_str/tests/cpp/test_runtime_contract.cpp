@@ -10,13 +10,17 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -192,7 +196,7 @@ void test_image_formats_and_bounds() {
                                       3,
                                       trtmc::internal::ImageFormat::Float32};
         const auto rounded = trtmc::mgp_str::to_rgb8(hv);
-        if (rounded[0] != static_cast<std::uint8_t>(k - 1) ||
+        if (rounded.size() != 3 || rounded[0] != static_cast<std::uint8_t>(k - 1) ||
             rounded[1] != static_cast<std::uint8_t>(k)) {
             check(false, "half-step boundary at k=" + std::to_string(k));
             break;
@@ -590,6 +594,39 @@ void test_verify_engine_io_contract() {
     check_throws<std::runtime_error>(
         [&] { trtmc::mgp_str::validate_bundle_envelope(env_legacy_bad); },
         "legacy _trtmc.provenance rejected");
+
+    // Also verify a serialized BUNDLE v1 file with trtmc.provenance.json opens via BundleReader.
+    const std::string header_json =
+        R"({"format":1,"family":"mgp_str","task":"images_text_to_text","backend":"trt","sections":{"model.plan":{"offset":0,"length":4},"runtime.json":{"offset":4,"length":2},"vocabularies.json":{"offset":6,"length":2},"vocabulary_provenance.json":{"offset":8,"length":2},"NOTICE":{"offset":10,"length":2},"APACHE_LICENSE_2_0.txt":{"offset":12,"length":2},"trtmc.provenance.json":{"offset":14,"length":2}}})";
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard() {
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        }
+    };
+    const std::string tmpl =
+        (std::filesystem::temp_directory_path() / "mgp_str_env_XXXXXX").string();
+    std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+    tmpl_buf.push_back('\0');
+    const char* created_dir = ::mkdtemp(tmpl_buf.data());
+    check(created_dir != nullptr, "mkdtemp for bundle envelope test");
+    TempDirGuard guard{created_dir ? std::filesystem::path(created_dir) : std::filesystem::path{}};
+    const auto tmp_bundle = guard.dir / "test.bundle";
+    {
+        std::ofstream out(tmp_bundle, std::ios::binary | std::ios::trunc);
+        out.write("BUNDLE\x01\x00", 8);
+        const std::uint64_t hlen = header_json.size();
+        out.write(reinterpret_cast<const char*>(&hlen), 8);
+        out.write(header_json.data(), static_cast<std::streamsize>(header_json.size()));
+        out.write("PLAN{}{}{}NAAP{}", 16);
+    }
+    {
+        trtmc::BundleReader reader(tmp_bundle.string());
+        trtmc::mgp_str::validate_bundle_envelope(reader.info());
+    }
 
     trtmc::mgp_str::RuntimeConfig cfg;
     FakeTrtModule good;

@@ -116,18 +116,22 @@ def _read_bounded_bytes(path: Path, max_bytes: int, label: str) -> bytes:
     return raw
 
 
-def read_json_object(path: Path, *, max_bytes: int = MAX_CONFIG_FILE_BYTES) -> dict[str, Any]:
-    raw = _read_bounded_bytes(path, max_bytes, "JSON file")
+def parse_json_object_bytes(raw: bytes, source: str) -> dict[str, Any]:
     if b"\x00" in raw:
-        raise ValueError(f"mgp_str JSON contains raw NUL byte: {path}")
+        raise ValueError(f"mgp_str JSON contains raw NUL byte: {source}")
     try:
         text = raw.decode("utf-8")
         parsed = json.loads(text, object_pairs_hook=_unique_pairs)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"mgp_str invalid JSON in {path}: {error}") from error
+        raise ValueError(f"mgp_str invalid JSON in {source}: {error}") from error
     if not isinstance(parsed, dict):
-        raise ValueError(f"mgp_str expects a JSON object in {path}")
+        raise ValueError(f"mgp_str expects a JSON object in {source}")
     return parsed
+
+
+def read_json_object(path: Path, *, max_bytes: int = MAX_CONFIG_FILE_BYTES) -> dict[str, Any]:
+    raw = _read_bounded_bytes(path, max_bytes, "JSON file")
+    return parse_json_object_bytes(raw, str(path))
 
 
 def _get(obj: dict[str, Any], key: str, default: Any = _MISSING) -> Any:
@@ -455,8 +459,13 @@ def _gpt2_byte_unicode_chars() -> set[str]:
     return chars
 
 
-def _parse_id_map(path: Path, expected_size: int, label: str) -> tuple[str, ...]:
-    raw = read_json_object(path, max_bytes=MAX_VOCAB_FILE_BYTES)
+def _parse_id_map(source: Path | bytes, expected_size: int, label: str) -> tuple[str, ...]:
+    if isinstance(source, bytes):
+        if len(source) > MAX_VOCAB_FILE_BYTES:
+            raise ValueError(f"mgp_str {label} exceeds {MAX_VOCAB_FILE_BYTES} bytes")
+        raw = parse_json_object_bytes(source, label)
+    else:
+        raw = read_json_object(source, max_bytes=MAX_VOCAB_FILE_BYTES)
     if len(raw) != expected_size:
         raise ValueError(f"mgp_str {label} size {len(raw)} does not match expected {expected_size}")
     tokens: list[str | None] = [None] * expected_size
@@ -479,8 +488,8 @@ def _parse_id_map(path: Path, expected_size: int, label: str) -> tuple[str, ...]
 
 def resolve_vocabularies(
     model_dir: Path,
-    gpt2_vocab_path: Path,
-    bert_vocab_path: Path,
+    gpt2_vocab: Path | bytes,
+    bert_vocab: Path | bytes,
     cfg: MgpstrBundleConfig,
 ) -> Vocabularies:
     char_tokens = _parse_id_map(
@@ -489,7 +498,7 @@ def resolve_vocabularies(
     if CHAR_EOS_ID >= len(char_tokens) or char_tokens[CHAR_EOS_ID] != CHAR_EOS_TOKEN:
         raise ValueError(f"mgp_str character vocab must map id {CHAR_EOS_ID} to {CHAR_EOS_TOKEN!r}")
 
-    bpe_tokens = _parse_id_map(gpt2_vocab_path, cfg.num_bpe_labels, "GPT-2 vocab.json")
+    bpe_tokens = _parse_id_map(gpt2_vocab, cfg.num_bpe_labels, "GPT-2 vocab.json")
     if bpe_tokens[BPE_EOS_ID] != BPE_EOS_TOKEN or bpe_tokens[BPE_EOT_ID] != BPE_EOT_TOKEN:
         raise ValueError("mgp_str BPE vocab does not match GPT-2 EOS / EOT token IDs")
     allowed_bpe_chars = _gpt2_byte_unicode_chars()
@@ -501,13 +510,20 @@ def resolve_vocabularies(
                 f"mgp_str BPE vocab token at id {idx} contains non-GPT-2 byte-unicode characters"
             )
 
-    raw_wp = _read_bounded_bytes(bert_vocab_path, MAX_VOCAB_FILE_BYTES, "BERT vocab.txt")
+    if isinstance(bert_vocab, bytes):
+        if len(bert_vocab) > MAX_VOCAB_FILE_BYTES:
+            raise ValueError(f"mgp_str BERT vocab.txt exceeds {MAX_VOCAB_FILE_BYTES} bytes")
+        raw_wp = bert_vocab
+        wp_source = "BERT vocab.txt"
+    else:
+        raw_wp = _read_bounded_bytes(bert_vocab, MAX_VOCAB_FILE_BYTES, "BERT vocab.txt")
+        wp_source = str(bert_vocab)
     if b"\x00" in raw_wp:
-        raise ValueError(f"mgp_str BERT vocab contains raw NUL byte: {bert_vocab_path}")
+        raise ValueError(f"mgp_str BERT vocab contains raw NUL byte: {wp_source}")
     try:
         wp_lines = raw_wp.decode("utf-8").removesuffix("\n").split("\n")
     except UnicodeDecodeError as error:
-        raise ValueError(f"mgp_str invalid UTF-8 in {bert_vocab_path}: {error}") from error
+        raise ValueError(f"mgp_str invalid UTF-8 in {wp_source}: {error}") from error
     if (
         len(wp_lines) != cfg.num_wordpiece_labels
         or len(set(wp_lines)) != len(wp_lines)

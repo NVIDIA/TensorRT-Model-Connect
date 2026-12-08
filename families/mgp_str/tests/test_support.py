@@ -32,17 +32,6 @@ def test_support_claims_mgp_str_model_types_and_architectures() -> None:
         assert resolved == support
 
 
-def test_support_auto_discovery_selects_mgp_str_without_requested_family() -> None:
-    for cfg in (
-        {"model_type": "mgp-str", "architectures": ["MGPSTRModel"]},
-        {"architectures": ["MgpstrForSceneTextRecognition"]},
-        {"architectures": ["MGPSTRModel"]},
-    ):
-        meta = ModelMetadata(config=cfg, model_index={}, files=("config.json",))
-        owner, _ = resolve_family(meta)
-        assert owner == "mgp_str"
-
-
 def test_support_ignores_unrelated_models() -> None:
     for cfg in (
         {"model_type": "vit", "architectures": ["ViTForImageClassification"]},

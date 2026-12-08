@@ -525,6 +525,18 @@ def test_fp16_precision_boundaries_are_individually_necessary() -> None:
             for k, v in weights.items()
         }
         ref = _run_pytorch_reference(cfg, fp16_matched, pixels)
+        assert ref["char_logits"].shape == (1, cfg.max_token_length, cfg.num_character_labels)
+        assert np.isfinite(ref["char_logits"]).all()
+        ref_scale = max(1.0, float(np.max(np.abs(ref["char_logits"]))))
+        control_out = _run_trt_plan(
+            _build_single_mutation_fp16_engine(fp16_matched, cfg, disable_only=None), pixels, cfg
+        )
+        control_err = (
+            float(np.max(np.abs(control_out["char_logits"] - ref["char_logits"]))) / ref_scale
+        )
+        assert np.isfinite(control_out["char_logits"]).all() and control_err <= 2e-2, (
+            f"{label} replica diverges without any mutation (err={control_err:.3e})"
+        )
         mutated_out = _run_trt_plan(
             _build_single_mutation_fp16_engine(fp16_matched, cfg, disable_only=label), pixels, cfg
         )
@@ -532,7 +544,6 @@ def test_fp16_precision_boundaries_are_individually_necessary() -> None:
             graph_mod.build_engine(fp16_matched, cfg, precision="fp16"), pixels, cfg
         )
 
-        ref_scale = max(1e-3, float(np.max(np.abs(ref["char_logits"]))))
         mutated_bad = not np.isfinite(mutated_out["char_logits"]).all() or (
             float(np.max(np.abs(mutated_out["char_logits"] - ref["char_logits"]))) / ref_scale > 0.1
         )
@@ -661,6 +672,16 @@ def test_257_key_production_attention_qkt_overflows_in_fp16_but_passes_in_guarde
     )
 
     ref = _run_pytorch_reference(cfg257, fp16_matched, pixels)
+    ref_scale = max(1e-3, float(np.max(np.abs(ref["char_logits"]))))
+    control_out = _run_trt_plan(
+        _build_single_mutation_fp16_engine(fp16_matched, cfg257, disable_only=None),
+        pixels,
+        cfg257,
+    )
+    assert np.isfinite(control_out["char_logits"]).all()
+    assert (
+        float(np.max(np.abs(control_out["char_logits"] - ref["char_logits"]))) / ref_scale <= 2e-3
+    )
     mutated_out = _run_trt_plan(
         _build_single_mutation_fp16_engine(fp16_matched, cfg257, disable_only="attention_qkt"),
         pixels,
@@ -669,7 +690,6 @@ def test_257_key_production_attention_qkt_overflows_in_fp16_but_passes_in_guarde
     guarded_out = _run_trt_plan(
         graph_mod.build_engine(fp16_matched, cfg257, precision="fp16"), pixels, cfg257
     )
-    ref_scale = max(1e-3, float(np.max(np.abs(ref["char_logits"]))))
     assert not np.isfinite(mutated_out["char_logits"]).all() or (
         float(np.max(np.abs(mutated_out["char_logits"] - ref["char_logits"]))) / ref_scale > 0.1
     )
