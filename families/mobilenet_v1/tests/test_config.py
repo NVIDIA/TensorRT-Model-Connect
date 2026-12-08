@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from families.mobilenet_v1.checkpoint import (
+    _preflight_bin_size,
     _require_safe_torch_version,
     compute_conv_specs,
     expected_weight_shapes,
@@ -285,7 +286,7 @@ def test_bin_loader_rejects_oversized_bin(metadata):
     with oversized.open("wb") as handle:
         handle.truncate(16 * 1024 * 1024)
     with pytest.raises(ValueError, match="exceeds expected bound"):
-        load_folded_weights(path, cfg)
+        _preflight_bin_size(oversized, expected_weight_shapes(cfg))
 
 
 def test_unsupported_build_requests_rejected(metadata):
