@@ -71,13 +71,18 @@ class _ReaderCollection(list):
         self.tensor_map = tensor_map
 
 
-def _open_safetensors(model_dir: Path, *, framework: str = "numpy") -> _ReaderCollection:
-    """Open the checkpoint's indexed safetensors readers on the CPU."""
+def _open_safetensors(model_dir: Path) -> _ReaderCollection:
+    """Open ordinary weights with the family's NumPy reader."""
+    return _indexed_readers(model_dir, lambda path: safe_open(str(path), framework="numpy"))
+
+
+def _indexed_readers(model_dir: Path, open_shard) -> _ReaderCollection:
+    """Resolve one single-file or sharded index using its caller's explicit reader."""
     import json
 
     single = model_dir / "model.safetensors"
     if single.is_file():
-        return _ReaderCollection([safe_open(str(single), framework=framework)])
+        return _ReaderCollection([open_shard(single)])
 
     index_path = model_dir / "model.safetensors.index.json"
     if index_path.is_file():
@@ -87,7 +92,7 @@ def _open_safetensors(model_dir: Path, *, framework: str = "numpy") -> _ReaderCo
             raise ValueError("model.safetensors.index.json has no weight_map")
         shard_files = sorted(set(str(value) for value in weight_map.values()))
         readers_by_file = {
-            shard: safe_open(str(model_dir / shard), framework=framework) for shard in shard_files
+            shard: open_shard(model_dir / shard) for shard in shard_files
         }
         return _ReaderCollection(
             [readers_by_file[shard] for shard in shard_files],
@@ -98,7 +103,7 @@ def _open_safetensors(model_dir: Path, *, framework: str = "numpy") -> _ReaderCo
 
     diff_single = model_dir / "diffusion_pytorch_model.safetensors"
     if diff_single.is_file():
-        return _ReaderCollection([safe_open(str(diff_single), framework=framework)])
+        return _ReaderCollection([open_shard(diff_single)])
 
     diff_index = model_dir / "diffusion_pytorch_model.safetensors.index.json"
     if diff_index.is_file():
@@ -108,7 +113,7 @@ def _open_safetensors(model_dir: Path, *, framework: str = "numpy") -> _ReaderCo
             raise ValueError("diffusion safetensors index has no weight_map")
         shard_files = sorted(set(str(value) for value in weight_map.values()))
         readers_by_file = {
-            shard: safe_open(str(model_dir / shard), framework=framework) for shard in shard_files
+            shard: open_shard(model_dir / shard) for shard in shard_files
         }
         return _ReaderCollection(
             [readers_by_file[shard] for shard in shard_files],

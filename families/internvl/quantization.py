@@ -284,9 +284,13 @@ def load_prepared_fp8(model_dir: Path, graph_ops, config) -> InternVLQuantContex
     all projection computation is in the native TensorRT Q/DQ graph.
     """
     import torch
+    from safetensors import safe_open
+    from .checkpoint_mapper import _indexed_readers
 
     validate_prepared_fp8_format(model_dir, config.raw)
-    readers = _open_safetensors(model_dir, framework="pt")
+    # NumPy cannot expose safetensors' F8_E4M3 storage. Use a CPU tensor
+    # view for this layout only, without probing or changing the dense reader.
+    readers = _indexed_readers(model_dir, lambda path: safe_open(str(path), framework="pt", device="cpu"))
     prefix = decoder_layer_prefix(readers)
     names = {
         f"layer.{i}.{key}": f"{prefix}.{i}.{stem}"
