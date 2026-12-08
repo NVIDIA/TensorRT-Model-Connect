@@ -58,7 +58,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    sdk = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_ultrabert_sdk_cpp"
     assert (runtime / "libtrtmc_model_ultrabert.so").is_file()
+    assert sdk.is_file(), f"selected E2E requires {sdk}"
     bundle = tmp_path / MANIFEST["bundle"]
     build(
         BuildRequest(
@@ -99,20 +101,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
-    for length in (1, 5, 128, 129, 192, 5):
+    def token_ids(length):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
-            ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        actual = json.loads(completed.stdout)
+            ids[2] = 0  # Zero participates in attention like every supplied ID.
+        return ids
+
+    def compare_features(actual, ids):
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
@@ -122,12 +119,39 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+
+    max_length = MANIFEST["max_sequence_length"]
+    for length in (1, 5, 128, 129, max_length):
+        ids = token_ids(length)
+        completed = subprocess.run(
+            invocation(["--token-ids", json.dumps(ids)]),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        actual = json.loads(completed.stdout)
+        compare_features(actual, ids)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
             token["input_index"] == 0 and token["byte_offsets"] is None
             for token in actual["tokens"]
         )
+    short = token_ids(5)
+    # Run one model instance through shape changes and different final token IDs.
+    requests = (short, token_ids(max_length), short[::-1])
+    completed = subprocess.run(
+        [str(sdk), str(bundle), str(runtime)],
+        input=json.dumps(requests),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    for output, ids in zip(json.loads(completed.stdout), requests, strict=True):
+        compare_features(output, ids)
+
     bad_count = "ultrabert token count is outside the built sequence profile"
     bad_id = "ultrabert token ID is outside the checkpoint vocabulary"
     invalid_inputs = (

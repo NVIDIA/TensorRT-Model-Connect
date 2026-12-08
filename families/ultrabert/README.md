@@ -20,8 +20,9 @@ reads the checkpoint configuration and SafeTensors weights as data. Both
 the builder and the validation path avoid executing Python from the model
 cache. See [NOTICE](NOTICE) for the encoder source, license, and local changes.
 
-The E2E manifest qualifies lengths 1, 5, 128, 129, and 192, repeated requests,
-ID 0, and invalid inputs against the independent FP32 eager reference at
+The E2E manifest qualifies CLI lengths 1, 5, 128, 129, and 192, ID 0, and
+invalid inputs. A C++ SDK consumer compares 5-, 192-, and 5-token requests
+on one loaded model against the independent FP32 eager reference at
 `atol=0.001`, `rtol=0.0001`. Vela's decision heads, adapters, document schema,
 and raw text tokenization are outside this backbone Task slice.
 
@@ -34,5 +35,7 @@ Install `families/ultrabert/requirements.txt` in the family environment. Set
 `TRTMC_ULTRABERT_MODEL_DIR` to the pinned checkpoint directory,
 `TRTMC_BINARY` to `trtmc`, and
 `TRTMC_RUNTIME_ROOT` to the directory containing the native backend and
-`libtrtmc_model_ultrabert.so`. Without a model directory, the pinned snapshot
+`libtrtmc_model_ultrabert.so`. Enable `TRTMC_BUILD_TESTS` and set
+`TRTMC_NATIVE_BUILD_DIR` to the CMake build root containing
+`test_ultrabert_sdk_cpp`. Without a model directory, the pinned snapshot
 must be locally cached.
