@@ -8,8 +8,10 @@
 #include "families/blenderbot_small/runtime/bundle_json.h"
 
 #include <algorithm>
-#include <limits>
+#include <functional>
+#include <queue>
 #include <stdexcept>
+#include <tuple>
 #include <unicode/locid.h>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
@@ -189,40 +191,71 @@ void Tokenizer::append_word(std::string_view word, std::vector<std::int32_t>& id
     }
     if (symbols.empty())
         return;
-    if (symbols.size() > 1) {
+    const auto size = symbols.size();
+    if (size > 1)
         symbols.back().append("</w>");
-        while (symbols.size() > 1) {
-            auto best = std::numeric_limits<std::size_t>::max();
-            std::size_t selected = 0;
-            for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
-                const auto rank = ranks_.find(pair_key(symbols[i], symbols[i + 1]));
-                if (rank != ranks_.end() && rank->second < best) {
-                    best = rank->second;
-                    selected = i;
-                }
-            }
-            if (best == std::numeric_limits<std::size_t>::max())
-                break;
-            const auto first = symbols[selected];
-            const auto second = symbols[selected + 1];
-            std::vector<std::string> merged;
-            merged.reserve(symbols.size() - 1);
-            for (std::size_t i = 0; i < symbols.size(); ++i) {
-                if (i + 1 < symbols.size() && symbols[i] == first && symbols[i + 1] == second) {
-                    merged.push_back(first + second);
-                    ++i;
-                } else {
-                    merged.push_back(std::move(symbols[i]));
-                }
-            }
-            symbols = std::move(merged);
-        }
-        symbols.back().resize(symbols.back().size() - 4);
+    std::vector<std::size_t> previous(size), next(size), revision(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        previous[i] = i == 0 ? size : i - 1;
+        next[i] = i + 1;
     }
 
-    for (std::size_t i = 0; i < symbols.size(); ++i) {
-        if (i + 1 < symbols.size())
+    struct Pair {
+        std::size_t rank;
+        std::size_t left;
+        std::size_t right;
+        std::size_t left_revision;
+        std::size_t right_revision;
+        bool operator>(const Pair& other) const {
+            return std::tie(rank, left) > std::tie(other.rank, other.left);
+        }
+    };
+    std::priority_queue<Pair, std::vector<Pair>, std::greater<>> candidates;
+    const auto add_pair = [&](std::size_t left) {
+        if (left == size || next[left] == size)
+            return;
+        const auto right = next[left];
+        const auto rank = ranks_.find(pair_key(symbols[left], symbols[right]));
+        if (rank != ranks_.end())
+            candidates.push({rank->second, left, right, revision[left], revision[right]});
+    };
+    for (std::size_t i = 0; i + 1 < size; ++i)
+        add_pair(i);
+
+    std::vector<std::size_t> affected;
+    while (!candidates.empty()) {
+        // Merge every non-overlapping occurrence of the selected pair from left to right.
+        // A newly adjacent pair is eligible only after this rank's batch finishes.
+        const auto rank = candidates.top().rank;
+        affected.clear();
+        while (!candidates.empty() && candidates.top().rank == rank) {
+            const auto match = candidates.top();
+            candidates.pop();
+            const auto left = match.left;
+            const auto right = match.right;
+            if (next[left] != right || revision[left] != match.left_revision ||
+                revision[right] != match.right_revision)
+                continue;
+            symbols[left] += symbols[right];
+            symbols[right].clear();
+            ++revision[left];
+            ++revision[right];
+            next[left] = next[right];
+            next[right] = size;
+            if (next[left] != size)
+                previous[next[left]] = left;
+            affected.push_back(previous[left]);
+            affected.push_back(left);
+        }
+        for (const auto index : affected)
+            add_pair(index);
+    }
+
+    for (std::size_t i = 0; i != size; i = next[i]) {
+        if (next[i] != size)
             symbols[i].append("@@");
+        else if (size > 1)
+            symbols[i].resize(symbols[i].size() - 4);
         const auto match = vocab_.find(symbols[i]);
         append_id(ids, match == vocab_.end() ? unk_id_ : match->second, capacity);
     }

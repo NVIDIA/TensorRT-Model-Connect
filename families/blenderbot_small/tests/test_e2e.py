@@ -121,6 +121,8 @@ def _compare_tokenizer(directory, tokenizer, executable, runtime, temp_dir):
         "A__start__B __unk__ __end__",
         " hello ; x-y. Let's go.",
         "Apostrophe'\nnext; and a double line break.\n\nDone.",
+        "supercalifragilisticexpialidocious" * 50,
+        "aaaaaaaababababab" * 30,
     ]
     ids = [tokenizer(prompt)["input_ids"] for prompt in prompts]
     vocab = range(config.vocab_size)

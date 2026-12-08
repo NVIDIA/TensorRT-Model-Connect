@@ -115,6 +115,8 @@ class Config:
         tied = model.get("tie_word_embeddings", True)
         if type(scale) is not bool or tied is not True:
             raise ValueError("BlenderBot Small requires boolean embedding scale and tied weights")
+        if generation is not None and "eos_token_id" not in generation:
+            raise ValueError("BlenderBot Small generation config must define eos_token_id")
         if generation is not None and not (
             "decoder_start_token_id" in policy or "bos_token_id" in policy
         ):

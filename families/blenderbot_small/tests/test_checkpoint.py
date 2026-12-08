@@ -33,7 +33,13 @@ def test_position_table_starts_at_zero_and_has_no_extra_rows():
 def test_generation_config_and_decoder_start_are_resolved():
     config = Config.parse(
         {**_config(), "max_length": 4, "no_repeat_ngram_size": 2},
-        {"bos_token_id": 1, "max_length": 6, "min_length": 3, "forced_eos_token_id": None},
+        {
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "max_length": 6,
+            "min_length": 3,
+            "forced_eos_token_id": None,
+        },
         8,
     )
     assert config.decoder_start_token_id == 1
@@ -95,4 +101,19 @@ def test_model_generation_options_used_when_no_generation_file():
 )
 def test_unsupported_greedy_processors_fail_before_build(name, value):
     with pytest.raises(ValueError, match=f"Unsupported BlenderBot Small generation option {name}"):
-        Config.parse(_config(), {"bos_token_id": 1, name: value}, None)
+        Config.parse(_config(), {"bos_token_id": 1, "eos_token_id": 2, name: value}, None)
+
+
+def test_separate_generation_file_requires_eos():
+    with pytest.raises(ValueError, match="must define eos_token_id"):
+        Config.parse(_config(), {"bos_token_id": 1}, 8)
+
+
+@pytest.mark.parametrize("value", [{}, {"forced_eos_token_id": None}])
+def test_raw_model_generation_config_does_not_invent_forced_eos(value):
+    from transformers import GenerationConfig
+
+    model = {**_config(), "eos_token_id": 2, **value}
+    config = Config.parse(model, None, 8)
+    reference = GenerationConfig.from_model_config(model)
+    assert config.forced_eos_token_id == reference.forced_eos_token_id is None
