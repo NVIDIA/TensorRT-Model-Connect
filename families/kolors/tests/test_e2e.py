@@ -110,12 +110,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         actual = json.loads(completed.stdout)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
-            expected = reference(
+            hidden = reference(
                 input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
-            ).last_hidden_state.numpy()[:, 0, :]
-        assert actual["shape"] == list(expected.shape)
-        native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        assert np.isfinite(native).all()
+            ).last_hidden_state.numpy()
+        # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
+        assert hidden.shape == (length, 1, 4096)
+        expected = hidden[:, 0, :]
+        assert actual["shape"] == [length, 4096]
+        assert actual["axes"] == ["token", "feature"]
+        native = np.asarray(actual["values"], dtype=np.float32).reshape(length, 4096)
+        assert np.isfinite(native).all() and np.isfinite(expected).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))

@@ -196,7 +196,9 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
 def test_checkpoint_staging_verifies_the_resolved_revision(
+    metadata_name: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -204,7 +206,8 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     revision = "a" * 40
     snapshot = tmp_path / revision
     snapshot.mkdir()
-    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
+    metadata = snapshot / metadata_name
+    metadata.write_text("{}\n", encoding="utf-8")
     calls: list[tuple[str, str | None, Path]] = []
 
     class FakeApi:
@@ -233,6 +236,10 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
 
     assert calls == [("example/alpha", None, tmp_path / "cache")]
+
+    metadata.unlink()
+    with pytest.raises(CiError, match="no config.json or model_index.json"):
+        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
 
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):

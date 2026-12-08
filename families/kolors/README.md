@@ -15,8 +15,9 @@ are outside this prompt-feature slice.
 
 The direct native Task test strictly loads the pinned weights into independent
 Diffusers 0.43 `ChatGLMModel`, without changing its computation, and compares
-lengths 1, 5, 13, 32 and 64 plus a repeated short request using
-`atol=0.001`, `rtol=0.0001`. The reference uses PyTorch's standard CPU SDPA.
+every token row at lengths 1, 5, 13, 32 and 64, plus a repeated short request,
+using `atol=0.001` and `rtol=0.0001`. The CLI emits a `[token, feature]` matrix
+of shape `[length, 4096]`. The reference uses PyTorch's standard CPU SDPA.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
