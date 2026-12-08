@@ -8,12 +8,16 @@ import itertools
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import wave
 
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+from families.data2vec_audio.config import MIN_SAMPLES, VOCAB_SIZE
 from tools.e2e_evidence import evidence_enabled, mark_loaded, record_evidence
 
 ROOT = Path(__file__).resolve().parent
@@ -111,7 +115,7 @@ def reference(snapshot, waveform):
     assert torch.isfinite(logits).all()
     predicted = logits.argmax(dim=-1).tolist()
     reference_ids = [token for token, _ in itertools.groupby(predicted) if token != model.config.pad_token_id]
-    return processor.decode(predicted), reference_ids
+    return processor.decode(predicted), reference_ids, features.input_values, logits
 
 
 def _run(command, runtime_root):
@@ -163,6 +167,61 @@ def _record_comparison(tmp_path, label, actual, expected, expected_path):
     })
 
 
+def _engine_logits(bundle, values):
+    import tensorrt as trt
+    import torch
+
+    with bundle.open("rb") as stream:
+        assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        header_size = struct.unpack("<Q", stream.read(8))[0]
+        header = json.loads(stream.read(header_size))
+        section = header["sections"]["model.plan"]
+        stream.seek(len(BUNDLE_MAGIC) + 8 + header_size + section["offset"])
+        plan = stream.read(section["length"])
+    assert len(plan) == section["length"]
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    engine = runtime.deserialize_cuda_engine(plan)
+    assert engine is not None
+    context = engine.create_execution_context()
+    assert context is not None
+    audio = values.reshape(1, 1, 1, MIN_SAMPLES).cuda().contiguous()
+    assert context.set_input_shape("audio", tuple(audio.shape))
+    assert tuple(context.get_tensor_shape("logits")) == (1, VOCAB_SIZE)
+    logits = torch.empty((1, VOCAB_SIZE), dtype=torch.float32, device=audio.device)
+    assert context.set_tensor_address("audio", audio.data_ptr())
+    assert context.set_tensor_address("logits", logits.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    return logits.cpu()
+
+
+def _check_minimum_profile(tmp_path, bundle, values, expected_logits):
+    import numpy as np
+
+    actual_logits = _engine_logits(bundle, values)
+    assert tuple(actual_logits.shape) == tuple(expected_logits.shape)
+    max_abs_error = float((actual_logits - expected_logits).abs().max())
+    limit = 0.005
+    if evidence_enabled():
+        actual = tmp_path / "engine-logits.npy"
+        expected = tmp_path / "reference-logits.npy"
+        np.save(actual, actual_logits.numpy())
+        np.save(expected, expected_logits.numpy())
+        record_evidence("reference_comparison", {
+            "label": "Minimum-profile engine logits",
+            "scope": "independent_reference", "enforced": True,
+            "native": actual, "reference": expected,
+            "checks": [{
+                "name": "max_abs_error", "label": "Maximum absolute logit error",
+                "scope": "independent_reference", "actual": max_abs_error,
+                "operator": "<=", "expected": limit, "passed": max_abs_error <= limit,
+            }],
+        })
+    assert max_abs_error <= limit
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("case_name", CASES)
 def test_e2e(tmp_path, case_name, selected_case, request):
@@ -179,7 +238,7 @@ def test_e2e(tmp_path, case_name, selected_case, request):
     consumer = request.getfixturevalue("sdk_consumer")
     sdk = _run([consumer, bundle, runtime_root, "16000", "1", pcm], runtime_root)
     mark_loaded()
-    reference_text, reference_ids = reference(snapshot, waveform)
+    reference_text, reference_ids, values, reference_logits = reference(snapshot, waveform)
     record_evidence("native", {"text": native["text"], "token_ids": native["token_ids"], "sdk": sdk})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
     if evidence_enabled():
@@ -189,7 +248,10 @@ def test_e2e(tmp_path, case_name, selected_case, request):
         _record_comparison(tmp_path, "CLI", native, expected, expected_path)
         _record_comparison(tmp_path, "SDK", sdk, expected, expected_path)
 
-    if selected_case.get("input_samples") != 400:
+    if len(waveform) == MIN_SAMPLES:
+        # One CTC frame can decode to blank on both sides despite a bad graph.
+        _check_minimum_profile(tmp_path, bundle, values, reference_logits)
+    else:
         assert reference_text and reference_ids
     assert native["text"] == reference_text
     assert native["token_ids"] == reference_ids
