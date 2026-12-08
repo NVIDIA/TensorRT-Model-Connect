@@ -403,19 +403,50 @@ def _attention(
     # Zamba2 scales attention by (attention_head_dim / 2) ** -0.5 because input width is 2 * hidden_size.
     divisor = math.sqrt(head_dim / 2.0)
     unit_scores = net.mul(net.matmul(q_norm, k_norm, transpose_b=True), net.scalar(1.0 / divisor, 5))
+
+    # Path 1: restore each key's own scale (unit_scores * q_scale) * k_scale_t directly so large
+    # scale ratios between keys (e.g. Q=[1e25,2,0,0], K0=[0,2,0,0], K1=[0,0,1e25,0]) never
+    # underflow finite scores before restoration.
+    score_cap = net.scalar(1.0e30, 5)
+    score_floor = net.scalar(-1.0e30, 5)
+    s_q = net.binary(
+        net.binary(net.mul(unit_scores, q_scale), score_cap, trt.ElementWiseOperation.MIN),
+        score_floor,
+        trt.ElementWiseOperation.MAX,
+    )
+    finite_raw = net.binary(
+        net.binary(net.mul(s_q, k_scale_t), score_cap, trt.ElementWiseOperation.MIN),
+        score_floor,
+        trt.ElementWiseOperation.MAX,
+    )
+    finite_masked = net.network.add_select(
+        mask, finite_raw, net.scalar(_MASKED_SCORE, 5)
+    ).get_output(0)
+    row_max_finite = net.network.add_reduce(
+        finite_masked, trt.ReduceOperation.MAX, 1 << 4, True
+    ).get_output(0)
+
+    # Path 2: when the winning visible score itself saturates (|row_max_finite| >= 1e28),
+    # compare scores in the query-visible common scale before restoring scale so unequal
+    # overflowing scores (e.g. 1.6e41 vs 3.2e41) never collapse into a saturation tie.
     scaled_scores = net.mul(unit_scores, rel_k_scale)
     masked_scaled = net.network.add_select(
         mask, scaled_scores, net.scalar(_MASKED_SCORE, 5)
     ).get_output(0)
-    row_max = net.network.add_reduce(
+    row_max_scaled = net.network.add_reduce(
         masked_scaled, trt.ReduceOperation.MAX, 1 << 4, True
     ).get_output(0)
-    # Non-positive differences preserve every distinct positive winner without capping ties.
-    diff = net.binary(masked_scaled, row_max, trt.ElementWiseOperation.SUB)
-    score_floor = net.scalar(-1.0e30, 5)
+    diff = net.binary(masked_scaled, row_max_scaled, trt.ElementWiseOperation.SUB)
     diff = net.binary(net.mul(diff, q_scale), score_floor, trt.ElementWiseOperation.MAX)
     diff = net.binary(net.mul(diff, visible_k_scale), score_floor, trt.ElementWiseOperation.MAX)
-    scores = net.network.add_select(mask, diff, net.scalar(_MASKED_SCORE, 5)).get_output(0)
+
+    use_huge = net.binary(
+        net.network.add_unary(row_max_finite, trt.UnaryOperation.ABS).get_output(0),
+        net.scalar(1.0e28, 5),
+        trt.ElementWiseOperation.GREATER,
+    )
+    chosen = net.network.add_select(use_huge, diff, finite_raw).get_output(0)
+    scores = net.network.add_select(mask, chosen, net.scalar(_MASKED_SCORE, 5)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4
     probabilities = softmax.get_output(0)

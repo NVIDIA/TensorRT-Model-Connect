@@ -655,30 +655,62 @@ def test_tiny_zamba2_multichunk_prefill_and_decode_matches_hf():
             bad_w_err = (bad_w - ref_w).abs().max().item()
             assert bad_w_err > 1.0, f"{label} did not fail bound: bad_err={bad_w_err}, healthy={healthy_w_err}"
 
-        # Future overflowing V (+inf at key 4) and huge future K (1e20 at key 4), both causally
-        # masked for query 0, must not contaminate query 0 via 0 * inf or shared K scaling.
-        v_inf = v_val.clone()
-        v_inf[:, :, 4, :] = float("inf")
-        k_huge = k_val.clone()
-        k_huge[:, :, 4, :] = 1.0e20
-        out_inf = torch.empty((1, cfg.heads, 2, cfg.head_dim), dtype=torch.float32, device="cuda")
-        bufs_inf = {
-            "w_tok": torch.tensor([0, 0], dtype=torch.int32, device="cuda"),
-            "w_wi": torch.tensor([3], dtype=torch.int32, device="cuda"),
-            "w_vl": torch.tensor([5], dtype=torch.int32, device="cuda"),
-            "w_kp": torch.arange(6, dtype=torch.int32, device="cuda"),
-            "w_q": q_val,
-            "w_k": k_huge,
-            "w_v": v_inf,
-            "w_out": out_inf,
-        }
-        for nm, bf in bufs_inf.items():
-            assert w_ctx_exec.set_tensor_address(nm, bf.data_ptr())
-        assert w_ctx_exec.execute_async_v3(stream.cuda_stream)
-        stream.synchronize()
-        q0_inf = out_inf[:, :, :1, :].cpu()
-        assert torch.isfinite(q0_inf).all(), "Causally masked +inf future V produced NaN/Inf in query 0"
-        assert (q0_inf - ref_q0).abs().max().item() < 1e-3
+        # Future overflowing V (+inf at key 4) and orthogonal huge future K (1e25 at key 4):
+        # query 0 = [1e25, 2, 0, ...], key 3 = [0, 8, 0, ...] (moderate score 16 / sqrt(head_dim/2)),
+        # masked future key 4 = [0, 0, 1e25, ...] (would underflow key 3's score by 8/1e25 if included
+        # in query 0's scaling). Compare query 0 with and without the huge future key + +inf V.
+        q_orth = torch.zeros_like(q_val)
+        q_orth[:, :, 0, 0] = 1.0e25
+        q_orth[:, :, 0, 1] = 2.0
+        q_orth[:, :, 1, 2] = 1.0
+        k_base = torch.zeros_like(k_val)
+        k_base[:, :, 3, 1] = 8.0
+        v_orth = torch.zeros_like(v_val)
+        v_orth[:, :, 3, :] = 5.0
+        v_orth[:, :, 4, :] = -5.0
+
+        k_with_future = k_base.clone()
+        k_with_future[:, :, 4, 2] = 1.0e25
+        v_with_inf = v_orth.clone()
+        v_with_inf[:, :, 4, :] = float("inf")
+
+        def run_q0(k_in_buf: torch.Tensor, v_in_buf: torch.Tensor) -> torch.Tensor:
+            out_b = torch.empty((1, cfg.heads, 2, cfg.head_dim), dtype=torch.float32, device="cuda")
+            bufs_o = {
+                "w_tok": torch.tensor([0, 0], dtype=torch.int32, device="cuda"),
+                "w_wi": torch.tensor([3], dtype=torch.int32, device="cuda"),
+                "w_vl": torch.tensor([5], dtype=torch.int32, device="cuda"),
+                "w_kp": torch.arange(6, dtype=torch.int32, device="cuda"),
+                "w_q": q_orth,
+                "w_k": k_in_buf,
+                "w_v": v_in_buf,
+                "w_out": out_b,
+            }
+            for nm, bf in bufs_o.items():
+                assert w_ctx_exec.set_tensor_address(nm, bf.data_ptr())
+            assert w_ctx_exec.execute_async_v3(stream.cuda_stream)
+            stream.synchronize()
+            return out_b[:, :, :1, :].cpu()
+
+        q0_base = run_q0(k_base, v_orth)
+        q0_future = run_q0(k_with_future, v_with_inf)
+        # Exact FP64 reference for query 0 across all heads and channels: scores on keys 0..3 are [0, 0, 0, 16 / scale].
+        ref_orth_scores = torch.tensor([0.0, 0.0, 0.0, 16.0 / scale], dtype=torch.float64)
+        ref_orth_val = (torch.softmax(ref_orth_scores, dim=-1)[-1] * 5.0).item()
+        ref_orth_row = torch.full_like(q0_base, ref_orth_val)
+        assert torch.isfinite(q0_future).all(), "Causally masked +inf future V produced NaN/Inf in query 0"
+        assert (q0_base - ref_orth_row).abs().max().item() < 5e-2
+        assert (q0_future - q0_base).abs().max().item() < 1e-4
+
+        # Visible large-scale-ratio case: key 2 is visible to query 0 with orthogonal magnitude
+        # 1e25 (Q0=[1e25, 2, 0, ...], K2=[0, 0, 1e25, ...], K3=[0, 8, 0, ...]).
+        # Multiplying unit_score (~1e-25) by rel_k_scale (8/1e25) would underflow K3's score to 0
+        # and yield 5/4 = 1.25 instead of ref_orth_val (~4.74).
+        k_vis_huge = k_base.clone()
+        k_vis_huge[:, :, 2, 2] = 1.0e25
+        q0_vis_huge = run_q0(k_vis_huge, v_orth)
+        assert (q0_vis_huge - ref_orth_row).abs().max().item() < 5e-2
+        assert (q0_vis_huge - 1.25).abs().min().item() > 1.0
 
         # Below-floor time_step_min reference test: with dt_bias=-10 and time_step_min=0.5,
         # initial 1-token prefill (chunk-scan) applies the 0.5 floor while cached single-token
