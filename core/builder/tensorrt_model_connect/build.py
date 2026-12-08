@@ -37,11 +37,6 @@ class BuildRequest:
     precision: str
     backend: str = "trt"
     max_sequence_length: int | None = None
-    # Most prompt tokens one engine launch processes; None selects the family default.
-    # Not a prompt-length limit: max_sequence_length still bounds the prompt, and a family
-    # that chunks prompts runs a longer one as several launches. Only families that declare
-    # ACCEPTS_MAX_PREFILL_TOKENS receive a non-None value (see build()).
-    max_prefill_tokens: int | None = None
     image_height: int | None = None
     image_width: int | None = None
     video_num_frames: int | None = None
@@ -59,6 +54,11 @@ class BuildRequest:
     # family-specific-knob-on-the-shared-request precedent as fp32_layers;
     # not yet wired to any CLI flag, same as fp32_layers.
     mtp_seq_len: int | None = None
+    # Most prompt tokens one engine launch processes; None selects the family default.
+    # Not a prompt-length limit: max_sequence_length still bounds the prompt, and a family
+    # that chunks prompts runs a longer one as several launches. Each family uses or rejects it.
+    # Last, so positional arguments of the earlier fields keep their meaning.
+    max_prefill_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if not self.precision:
@@ -247,31 +247,12 @@ def select_backend(backend: str) -> None:
 _select_backend = select_backend  # Compatibility for existing Python callers.
 
 
-def _reject_unadopted_options(
-    family: str, family_module: ModuleType, request: BuildRequest
-) -> None:
-    """Fail before building when a family has not adopted an opt-in shared option.
-
-    A family adopts ``max_prefill_tokens`` by setting ``ACCEPTS_MAX_PREFILL_TOKENS = True``
-    in its ``model.py``; it then owns the default, range checks and profile construction.
-    """
-
-    if request.max_prefill_tokens is not None and (
-        getattr(family_module, "ACCEPTS_MAX_PREFILL_TOKENS", False) is not True
-    ):
-        raise NotImplementedError(
-            f"family {family!r} does not support max_prefill_tokens; omit it to build "
-            "with the family's own prefill limit"
-        )
-
-
 def build(request: BuildRequest) -> None:
     """Run one family builder and publish its bundle on success."""
 
     family = _resolve_family(request)
     _select_backend(request.backend)
     family_module = _load_family(family)
-    _reject_unadopted_options(family, family_module, request)
     writer = BundleWriter(request.output_path)
     writer.record_build(request)
     try:

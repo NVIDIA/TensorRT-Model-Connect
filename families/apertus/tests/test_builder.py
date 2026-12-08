@@ -461,10 +461,3 @@ def test_build_rejects_a_prefill_chunk_outside_the_cache_before_loading_weights(
             ),
             _RecordingWriter(),
         )
-
-
-def test_apertus_declares_that_it_accepts_the_prefill_token_limit():
-    pytest.importorskip("tensorrt")
-    import families.apertus.model as model
-
-    assert model.ACCEPTS_MAX_PREFILL_TOKENS is True

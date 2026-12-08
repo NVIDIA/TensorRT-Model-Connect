@@ -20,8 +20,6 @@ if TYPE_CHECKING:
 FAMILY = "apertus"
 TASK = "text_continuation"
 PRECISIONS = ("bf16", "fp32")
-# This family reads BuildRequest.max_prefill_tokens as its prefill chunk.
-ACCEPTS_MAX_PREFILL_TOKENS = True
 
 
 def prefill_chunk_tokens(requested: int | None, max_cache_length: int) -> int:

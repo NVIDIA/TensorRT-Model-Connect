@@ -40,11 +40,10 @@ a fixed chunk (for example 64 tokens), others take the whole prompt in one launc
 (the cache capacity). Each adopting family states its default in its README.
 
 The shared builder only checks that the value is a positive 32-bit integer and
-forwards it. A family adopts the option by setting
-`ACCEPTS_MAX_PREFILL_TOKENS = True` in its `model.py`. It then owns the default,
-the supported range, the optimization profile (including the tuning optimum),
-and how the bundle records the built limit. `build()` rejects a non-`None`
-value for any other family before it creates the bundle.
+forwards it to the selected family's `build()`. A family that adopts the option
+owns the default, the supported range, the optimization profile (including the
+tuning optimum), and how the bundle records the built limit. Every other family
+raises `NotImplementedError` for a non-`None` value.
 
 ## Optional graph transform
 
