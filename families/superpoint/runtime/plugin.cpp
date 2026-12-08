@@ -30,8 +30,8 @@ class Pipeline final : public internal::IModel, public internal::IImageToSpatial
         return {internal::bind<internal::IImageToSpatialFeatures>(*this)};
     }
 
-    internal::SpatialFeaturesResult run(
-        const internal::ImageToSpatialFeaturesRequest& request, internal::ConfigView config) override {
+    internal::SpatialFeaturesResult run(const internal::ImageToSpatialFeaturesRequest& request,
+                                        internal::ConfigView config) override {
         constexpr std::int32_t height = 480;
         constexpr std::int32_t width = 640;
         constexpr std::size_t count = height * width;
@@ -44,7 +44,8 @@ class Pipeline final : public internal::IModel, public internal::IImageToSpatial
         if ((!is_float && !is_u8) || image.channels != 3 || image.height != height ||
             image.width != width || image.data == nullptr ||
             image.byte_size != count * 3 * channel_bytes)
-            throw std::invalid_argument("SuperPoint expects a contiguous 480 by 640 grayscale RGB image");
+            throw std::invalid_argument(
+                "SuperPoint expects a contiguous 480 by 640 grayscale RGB image");
 
         const auto read_channel = [&](std::size_t index) {
             if (is_float)
@@ -55,8 +56,8 @@ class Pipeline final : public internal::IModel, public internal::IImageToSpatial
         for (std::size_t i = 0; i < count; ++i) {
             const auto first = i * 3;
             const float v = read_channel(first);
-            if (!std::isfinite(v) || v < 0.0F || v > 1.0F ||
-                v != read_channel(first + 1) || v != read_channel(first + 2))
+            if (!std::isfinite(v) || v < 0.0F || v > 1.0F || v != read_channel(first + 1) ||
+                v != read_channel(first + 2))
                 throw std::invalid_argument("SuperPoint expects equal grayscale RGB channels");
             grayscale[i] = v;
         }
@@ -96,12 +97,14 @@ class Pipeline final : public internal::IModel, public internal::IImageToSpatial
 } // namespace trtmc::superpoint
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.kv_cache_size_bytes != 0 ||
-        context.reader.info().task != trtmc::internal::IImageToSpatialFeatures::kTask)
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("superpoint does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IImageToSpatialFeatures::kTask)
         throw std::invalid_argument("unsupported SuperPoint runtime request");
     const auto bytes = context.reader.read_section("model.plan");
     if (bytes.empty())
         throw std::runtime_error("SuperPoint plan is missing from the bundle");
-    auto engine = context.backend.create_module(bytes.data(), bytes.size(), trtmc::ModuleCreateOptions{});
+    auto engine =
+        context.backend.create_module(bytes.data(), bytes.size(), trtmc::ModuleCreateOptions{});
     return new trtmc::superpoint::Pipeline(std::move(engine));
 }

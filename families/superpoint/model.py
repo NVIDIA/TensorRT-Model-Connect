@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
-FAMILY = "superpoint"
 TASK = "image_to_spatial_features"
 NAMES = ("score_map", "descriptors")
 
@@ -18,6 +17,7 @@ def build_engine(weights, height, width):
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
+    options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     retained = []
 
@@ -85,12 +85,13 @@ def build(request, writer):
 
     if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
         raise ValueError("SuperPoint requires the FP32 TensorRT spatial-feature task")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("superpoint does not support dynamic_kv_cache")
     if (
         request.quantization not in (None, "none")
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.dynamic_kv_cache
     ):
         raise ValueError("SuperPoint expects one image on one GPU without quantization")
     if (
@@ -116,7 +117,7 @@ def build(request, writer):
         raise ValueError("SuperPoint currently expects 480 by 640 preprocessed images")
     if request.image_height not in (None, height) or request.image_width not in (None, width):
         raise ValueError("SuperPoint image size overrides must match the 480 by 640 checkpoint")
-    writer.set_header(family=FAMILY, task=TASK, backend="trt")
+    writer.set_header(family="superpoint", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan", build_engine(load_file(str(root / "model.safetensors")), height, width)
     )

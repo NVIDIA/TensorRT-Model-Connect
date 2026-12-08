@@ -78,8 +78,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             output_path=bundle,
             family=FAMILY,
             task=MANIFEST["task"],
-            precision="fp32",
-            tensor_parallel_size=1,
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             image_height=480,
             image_width=640,
         )
