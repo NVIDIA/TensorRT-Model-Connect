@@ -30,6 +30,7 @@ constexpr std::string_view kSystem =
     "content that the user provides, and assist the user with a variety of tasks using natural "
     "language.";
 constexpr std::size_t kMergeCount = 99757;
+constexpr std::size_t kTrailingWhitespaceSplit = 3;
 constexpr std::array<std::string_view, 5> kSplits{
     R"regex([\r\n])regex",
     R"regex(\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+)regex",
@@ -226,11 +227,11 @@ std::string rstrip_question(std::string_view text) {
 std::array<std::unique_ptr<icu::RegexPattern>, 6> make_patterns() {
     std::array<std::unique_ptr<icu::RegexPattern>, 6> result;
     for (std::size_t index = 0; index < result.size(); ++index) {
+        if (index == kTrailingWhitespaceSplit)
+            continue;
         auto pattern = std::string(index == kSplits.size() ? R"(\p{N})" : kSplits[index]);
         if (const auto pos = pattern.find(R"(\s)"); pos != std::string::npos)
             pattern.replace(pos, 2, R"(\p{White_Space})");
-        // Oniguruma's end anchor also matches before a final newline; the preceding
-        // Split already isolates every CR and LF.
         UErrorCode status = U_ZERO_ERROR;
         result[index].reset(
             icu::RegexPattern::compile(icu::UnicodeString::fromUTF8(pattern), 0, status));
@@ -243,18 +244,33 @@ std::array<std::unique_ptr<icu::RegexPattern>, 6> make_patterns() {
 std::vector<std::string> pre_tokenize(std::string_view text) {
     static const auto patterns = make_patterns();
     std::vector<std::string> pieces{std::string(text)};
-    for (const auto& pattern : patterns) {
+    for (std::size_t stage = 0; stage < patterns.size(); ++stage) {
+        const auto& pattern = patterns[stage];
         std::vector<std::string> next;
         for (const auto& piece : pieces) {
             const auto unicode = icu::UnicodeString::fromUTF8(piece);
-            UErrorCode status = U_ZERO_ERROR;
-            std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(unicode, status));
-            if (!matcher || U_FAILURE(status))
-                throw std::runtime_error("DeepSeek-VL could not initialize a tokenizer match");
             const auto append = [&](std::int32_t start, std::int32_t end) {
                 if (end > start)
                     unicode.tempSubStringBetween(start, end).toUTF8String(next.emplace_back());
             };
+            if (stage == kTrailingWhitespaceSplit) {
+                // Isolate the Unicode White_Space suffix without restarting a regex
+                // search at each position in a run of interior whitespace.
+                auto start = unicode.length();
+                while (start > 0) {
+                    const auto previous = unicode.moveIndex32(start, -1);
+                    if (!u_isUWhiteSpace(unicode.char32At(previous)))
+                        break;
+                    start = previous;
+                }
+                append(0, start);
+                append(start, unicode.length());
+                continue;
+            }
+            UErrorCode status = U_ZERO_ERROR;
+            std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(unicode, status));
+            if (!matcher || U_FAILURE(status))
+                throw std::runtime_error("DeepSeek-VL could not initialize a tokenizer match");
             std::int32_t previous = 0;
             while (U_SUCCESS(status) && matcher->find(status)) {
                 const auto begin = matcher->start(status);

@@ -27,12 +27,23 @@ def compare_inputs(probe, checkpoint, processor, image, question, tmp_path):
     native_tokens = tmp_path / "native-input-tokens.json"
     reference_tokens = tmp_path / "reference-input-tokens.json"
     rgb.write_bytes(image.tobytes())
-    questions = [question, " ö Straße 123\t１２３\r\n", "\u0085ABC\u2003Δ ¿sí? 你好🙂\u0085", ""]
+    questions = [question, "x\u2003\u0085\n1\t\n猫", " ö Straße 123\t１２３\r\n", "\u0085ABC\u2003Δ ¿sí? 你好🙂\u0085", ""]
     decode_sequences = [[i] for i in range(102400)]
     decode_sequences.extend([[100000, 100002, 100001], [2, 33, 254, 200]])
     request.write_text(json.dumps({
         "questions": questions, "decode": decode_sequences, "height": image.height, "width": image.width,
     }))
+    long_request = tmp_path / "long-prompt.json"
+    long_request.write_text(json.dumps({
+        "questions": [" " * (1 << 19) + "1"], "decode": [], "height": image.height, "width": image.width,
+    }))
+    # This input exceeds the token budget but stays below the byte limit.
+    # A quadratic suffix search times out before it reaches the budget check.
+    rejected = subprocess.run(
+        [probe, checkpoint / "tokenizer.json", long_request, rgb, native_pixels],
+        capture_output=True, timeout=12,
+    )
+    assert rejected.returncode == 1 and b"exceeds its token budget" in rejected.stderr, rejected.stderr
     native_tokens.write_bytes(subprocess.check_output(
         [probe, checkpoint / "tokenizer.json", request, rgb, native_pixels],
     ))
