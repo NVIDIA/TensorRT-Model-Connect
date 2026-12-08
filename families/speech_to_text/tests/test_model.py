@@ -111,14 +111,14 @@ def test_omitted_tokenizer_options_default(tmp_path, monkeypatch):
 
 
 def test_late_position_uses_fp32_frequency_arithmetic():
-    width = 256
-    position = 1025
-    half = width // 2
-    log_step = np.float32(-np.log(10000.0) / (half - 1))
-    frequencies = np.exp(np.arange(half, dtype=np.float32) * log_step)
-    phase = np.float32(position) * frequencies
-    expected = np.concatenate((np.sin(phase), np.cos(phase)))
-    np.testing.assert_allclose(positions(position, width, 1)[position], expected, atol=1e-6, rtol=0)
+    # Transformers 5.2.0 Speech2TextSinusoidalPositionalEmbedding at row 1025.
+    columns = [2, 7, 12, 14, 17, 130, 135, 142]
+    expected = [
+        0.62808287, 0.93201274, 0.88573450, 0.59577298,
+        -0.28299770, 0.77814645, 0.36242551, 0.80315286,
+    ]
+    actual = positions(1025, 256, 1)[1025, columns]
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
 
 
 def test_generation_requires_explicit_beam_policy(tmp_path):
@@ -144,3 +144,21 @@ def test_generation_requires_explicit_beam_policy(tmp_path):
         path.write_text(json.dumps({key: value for key, value in config.items() if key != field}), encoding="utf-8")
         with pytest.raises(ValueError, match=field):
             _generation(tmp_path)
+
+
+def test_vocab_rejects_embedded_nul(tmp_path, monkeypatch):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from families.speech_to_text.model import _token_pieces
+
+    processor = SimpleNamespace(piece_to_id=lambda _: 4, is_control=lambda _: False,
+                                is_byte=lambda _: False, decode=lambda pieces: pieces[0])
+    monkeypatch.setitem(sys.modules, "sentencepiece",
+                        SimpleNamespace(SentencePieceProcessor=lambda **_: processor))
+    (tmp_path / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    vocab = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "hidden\0suffix": 4}
+    (tmp_path / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+    with pytest.raises(ValueError, match="NUL"):
+        _token_pieces(tmp_path, 5)

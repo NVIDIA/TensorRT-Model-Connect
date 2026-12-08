@@ -84,7 +84,10 @@ def checkpoint_config(data):
 def positions(count, width, pad):
     half = width // 2
     log_step = np.float32(-np.log(10000.0) / (half - 1))
-    frequencies = np.exp(np.arange(half, dtype=np.float32) * log_step)
+    exponents = np.arange(half, dtype=np.float32) * log_step
+    # Round the exponent inputs and results to FP32, while avoiding the
+    # platform-dependent approximations in NumPy's float32 exp kernel.
+    frequencies = np.exp(exponents.astype(np.float64)).astype(np.float32)
     phase = np.arange(count + pad + 1, dtype=np.float32)[:, None] * frequencies
     table = np.concatenate((np.sin(phase), np.cos(phase)), axis=1)
     table[pad] = 0

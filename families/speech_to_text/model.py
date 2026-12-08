@@ -84,6 +84,8 @@ def _token_pieces(root, vocab_size):
         raise ValueError("Speech2Text vocabulary geometry does not match the checkpoint")
     pieces = [None] * vocab_size
     for piece, index in vocab.items():
+        if "\0" in piece:
+            raise ValueError("Speech2Text tokenizer piece contains a NUL character")
         if not piece or not 0 <= index < vocab_size or pieces[index] is not None:
             raise ValueError("Speech2Text requires a contiguous vocabulary with unique token IDs")
         pieces[index] = piece
