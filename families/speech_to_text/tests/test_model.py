@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pytest
+
+from families.speech_to_text.config import checkpoint_config, positions, required_weights
+
+
+@pytest.fixture
+def config():
+    return {
+        "model_type": "speech_to_text",
+        "d_model": 256,
+        "conv_channels": 1024,
+        "conv_kernel_sizes": [5, 5],
+        "num_conv_layers": 2,
+        "input_feat_per_channel": 80,
+        "input_channels": 1,
+        "encoder_layers": 12,
+        "decoder_layers": 6,
+        "encoder_ffn_dim": 2048,
+        "decoder_ffn_dim": 2048,
+        "encoder_attention_heads": 4,
+        "decoder_attention_heads": 4,
+        "max_source_positions": 6000,
+        "max_target_positions": 1024,
+        "activation_function": "relu",
+        "scale_embedding": True,
+        "vocab_size": 10000,
+        "bos_token_id": 0,
+        "pad_token_id": 1,
+        "eos_token_id": 2,
+        "decoder_start_token_id": 2,
+        "is_encoder_decoder": True,
+    }
+
+
+def test_weight_axes(config):
+    shape = required_weights(checkpoint_config(config))
+    assert shape["model.encoder.conv.conv_layers.0.weight"] == (1024, 80, 5)
+    assert shape["model.encoder.conv.conv_layers.1.weight"] == (512, 512, 5)
+    assert shape["model.decoder.layers.5.encoder_attn.out_proj.weight"] == (256, 256)
+    assert shape["model.encoder.layers.11.fc1.weight"] == (2048, 256)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("d_model", 256.0), ("encoder_attention_heads", 3), ("conv_channels", 63),
+     ("conv_kernel_sizes", [4, 5]), ("eos_token_id", 10000), ("pad_token_id", 2),
+     ("scale_embedding", 1), ("decoder_layers", 1000000), ("tie_word_embeddings", None)],
+)
+def test_reject_bad_config(config, field, value):
+    config[field] = value
+    with pytest.raises(ValueError, match=field):
+        checkpoint_config(config)
+
+
+def test_sinusoidal_row_and_padding():
+    table = positions(4, 8, 1)
+    assert table.shape == (6, 8)
+    np.testing.assert_array_equal(table[1], 0.0)
+    np.testing.assert_allclose(table[2, :4], np.sin(2 * np.exp(
+        -np.log(10000) * np.arange(4) / 3)), atol=2e-7)
+    np.testing.assert_allclose(table[2, 4:], np.cos(2 * np.exp(
+        -np.log(10000) * np.arange(4) / 3)), atol=2e-7)
