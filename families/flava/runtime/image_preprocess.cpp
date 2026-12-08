@@ -138,8 +138,8 @@ void validate(const FlavaPreprocessConfig& config) {
         throw std::invalid_argument("flava input dimensions must be positive");
     if (config.input_image_h != config.input_image_w)
         throw std::invalid_argument("flava crops to a square, so both sides must match");
-    if (config.shortest_edge < config.input_image_h)
-        throw std::invalid_argument("flava resize must be at least the crop size");
+    if (config.shortest_edge != config.input_image_h)
+        throw std::invalid_argument("flava resize size must equal the input dimensions");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("flava image mean/std must contain three channels");
     for (float value : config.image_std) {
@@ -159,40 +159,20 @@ FlavaResizeShape compute_flava_resize_shape(std::int32_t image_height, std::int3
     return {config.input_image_h, config.input_image_w};
 }
 
-FlavaSourceTransform compute_flava_source_transform(std::int32_t image_height,
-                                                    std::int32_t image_width,
-                                                    const FlavaPreprocessConfig& config) {
-    const auto shape = compute_flava_resize_shape(image_height, image_width, config);
-    // The crop offset floors, matching the reference's centre crop.
-    const double crop_y = (shape.height - config.input_image_h) / 2;
-    const double crop_x = (shape.width - config.input_image_w) / 2;
-    FlavaSourceTransform transform;
-    transform.scale_x = static_cast<double>(shape.width) / image_width;
-    transform.scale_y = static_cast<double>(shape.height) / image_height;
-    transform.offset_x = -crop_x;
-    transform.offset_y = -crop_y;
-    return transform;
-}
-
 std::vector<float> preprocess_flava_image(const float* image_pixels, std::int32_t image_height,
                                           std::int32_t image_width,
                                           const FlavaPreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("flava source image must be non-empty");
-    validate(config);
-
     const auto shape = compute_flava_resize_shape(image_height, image_width, config);
     const auto resized =
         resize_pillow_bicubic(image_pixels, image_height, image_width, shape.height, shape.width);
 
-    const std::int32_t crop_y = (shape.height - config.input_image_h) / 2;
-    const std::int32_t crop_x = (shape.width - config.input_image_w) / 2;
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> pixel_values(3U * plane);
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source =
-                static_cast<std::size_t>(((crop_y + y) * shape.width + crop_x + x) * 3);
+            const auto source = (static_cast<std::size_t>(y) * shape.width + x) * 3U;
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +
