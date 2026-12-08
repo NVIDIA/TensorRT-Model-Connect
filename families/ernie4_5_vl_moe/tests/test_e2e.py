@@ -79,7 +79,31 @@ def _media_file(directory, *, video):
     return path
 
 
-def _native(bundle, frames, prompt, directory, *, video, tokens):
+def _video_cli(bundle, frame_paths, prompt, tokens):
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    binary = Path(os.environ.get("TRTMC_BINARY", str(runtime / "trtmc")))
+    args = [
+        binary,
+        FAMILY,
+        "video-to-text",
+        bundle,
+        "--runtime-root",
+        runtime,
+        "--prompt",
+        prompt,
+        "--thinking",
+        "false",
+        "--max-new-tokens",
+        str(tokens),
+    ]
+    for path in frame_paths:
+        args.extend(("--frame", path))
+    result = subprocess.run(args, text=True, capture_output=True, timeout=1800, check=False)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _native(bundle, frames, prompt, directory, *, tokens):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     runner = build_dir / "families" / FAMILY / "ernie_vl_inference_test"
@@ -93,7 +117,7 @@ def _native(bundle, frames, prompt, directory, *, video, tokens):
     payload = {
         "frames": frame_records,
         "prompt": prompt,
-        "video": video,
+        "video": False,
         "thinking": False,
         "max_new_tokens": tokens,
     }
@@ -129,7 +153,19 @@ def test_e2e(case_name, request, tmp_path):
     with Image.open(path) as source:
         frames = [frame.convert("RGB") for frame in ImageSequence.Iterator(source)]
     prompt = case["prompt"]
-    record_evidence("inputs", {"prompt": prompt, "video" if video else "image": path})
+    frame_paths = []
+    if video:
+        for index, frame in enumerate(frames):
+            frame_path = tmp_path / f"frame-{index}.png"
+            frame.save(frame_path)
+            frame_paths.append(frame_path)
+        frames = []
+        for frame_path in frame_paths:
+            with Image.open(frame_path) as frame:
+                frames.append(frame.convert("RGB"))
+        record_evidence("inputs", {"prompt": prompt, "frames": frame_paths})
+    else:
+        record_evidence("inputs", {"prompt": prompt, "image": path})
     checkpoint = _checkpoint(manifest)
     record_evidence(
         "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
@@ -149,7 +185,11 @@ def test_e2e(case_name, request, tmp_path):
         )
     tokens = case["max_new_tokens"]
     with evidence_stage("native"):
-        native = _native(bundle, frames, prompt, tmp_path, video=video, tokens=tokens)
+        native = (
+            _video_cli(bundle, frame_paths, prompt, tokens)
+            if video
+            else _native(bundle, frames, prompt, tmp_path, tokens=tokens)
+        )
         record_evidence("native", native)
     with evidence_stage("reference"):
         import torch

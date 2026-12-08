@@ -13,6 +13,15 @@ set_target_properties(trtmc_model_ernie4_5_vl_moe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_ernie4_5_vl_moe LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
+add_library(trtmc_cli_ernie4_5_vl_moe SHARED cli.cpp)
+target_include_directories(trtmc_cli_ernie4_5_vl_moe PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+target_include_directories(trtmc_cli_ernie4_5_vl_moe SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+target_link_libraries(trtmc_cli_ernie4_5_vl_moe PRIVATE trtmc_c trtmc_core nlohmann_json::nlohmann_json)
+target_compile_options(trtmc_cli_ernie4_5_vl_moe PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(trtmc_cli_ernie4_5_vl_moe PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+install(TARGETS trtmc_cli_ernie4_5_vl_moe LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
 if(TRTMC_BUILD_TESTS)
   set(ernie_vl_tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests/cpp")
   add_executable(test_ernie_vl_positions ${ernie_vl_tests}/test_positions.cpp)

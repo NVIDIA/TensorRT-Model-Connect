@@ -16,6 +16,12 @@ The temporal resampler pairs adjacent frames and repeats the final frame for an
 odd count. Generation is greedy. `max_new_tokens` defaults to 128 and
 `thinking_mode` defaults to true.
 
+The native CLI accepts repeatable PNG or JPEG frames in presentation order.
+
+```sh
+trtmc ernie4_5_vl_moe video-to-text model.bundle --frame frame-0.png --frame frame-1.png --prompt "What moves?"
+```
+
 The family tests use the pinned checkpoint manifests and compare generated
-token IDs with the Transformers reference. The OCR and video cases keep the
-original image and animation in the evidence report.
+token IDs with the Transformers reference. The evidence report keeps the OCR
+image and the ordered frame files passed to the video CLI.
