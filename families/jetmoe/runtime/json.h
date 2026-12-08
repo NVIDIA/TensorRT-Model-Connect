@@ -14,6 +14,8 @@
 namespace trtmc::jetmoe {
 
 inline nlohmann::json parse_no_duplicates(std::string_view serialized) {
+    if (serialized.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("Raw NUL byte in JetMoE JSON");
     std::vector<std::unordered_set<std::string>> keys;
     return nlohmann::json::parse(
         serialized, [&](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed) {

@@ -215,6 +215,10 @@ def _attention(
         net.cast(keys, trt.float32),
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
+    # An overflowing FP32 dot product must not feed infinities to softmax.
+    score_limit = float(np.finfo(np.float32).max)
+    scores = net.binary(scores, net.scalar(score_limit, 5), trt.ElementWiseOperation.MIN)
+    scores = net.binary(scores, net.scalar(-score_limit, 5), trt.ElementWiseOperation.MAX)
     scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 5)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4

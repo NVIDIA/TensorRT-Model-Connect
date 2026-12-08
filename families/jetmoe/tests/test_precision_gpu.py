@@ -86,9 +86,10 @@ def test_fp32_normalization_swiglu_accumulation_and_expert_reduction():
     assert actual["summed"].item() == 0.5
 
 
+@pytest.mark.parametrize("mode", ["masked", "overflow", "distinct_heads"])
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_attention_is_slot_major_and_ignores_inactive_cache_rows():
+def test_attention_is_slot_major_and_ignores_inactive_cache_rows(mode):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -127,12 +128,30 @@ def test_attention_is_slot_major_and_ignores_inactive_cache_rows():
     values = keys.clone()
     values[:, 0, 0] = 1.0
     values[:, 1, 0] = 2.0
+    visibility = [True, False]
+    expected = torch.tensor([1, 2, 1, 2], device="cuda", dtype=torch.float32)
+    if mode == "overflow":
+        query.mul_(8)
+        assert torch.isinf((query / 8.0) @ repeated.transpose(-1, -2)).all()
+    if mode == "distinct_heads":
+        query.fill_(1)
+        keys.zero_()
+        keys[:, 0, 0] = 4
+        keys[:, 1, 1] = 4
+        values[:, 0, 1] = 3
+        values[:, 1, 1] = 7
+        visibility = [True, True]
+        scores = query @ keys.repeat(1, 2, 1, 1).transpose(-1, -2) / 8
+        repeated_values = values.repeat(1, 2, 1, 1)
+        expected = (scores.softmax(-1) @ repeated_values)[0, :, 0, 0]
+        swapped = query @ keys.flip([1]).repeat(1, 2, 1, 1).transpose(-1, -2) / 8
+        assert not torch.allclose(expected, (swapped.softmax(-1) @ repeated_values)[0, :, 0, 0])
     inputs = {"q": query, "k": keys, "v": values}
     q, k, v = (
         network.add_input(name, trt.float32, tuple(tensor.shape)) for name, tensor in inputs.items()
     )
-    causal = net.constant(np.array([True, False]).reshape(1, 1, 1, 1, 2))
-    active = net.constant(np.array([True, False]).reshape(1, 1, 1, 2, 1))
+    causal = net.constant(np.array(visibility).reshape(1, 1, 1, 1, 2))
+    active = net.constant(np.array(visibility).reshape(1, 1, 1, 2, 1))
     context = _attention(net, cfg, q, k, v, (causal, active))
     actual = _execute(
         trt,
@@ -144,8 +163,7 @@ def test_attention_is_slot_major_and_ignores_inactive_cache_rows():
         [("context", context, tuple(query.shape))],
         inputs,
     )["context"]
-    expected = torch.tensor([1, 2, 1, 2], device="cuda", dtype=torch.float32)
-    torch.testing.assert_close(actual[0, :, 0, 0], expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual[0, :, 0, 0], expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize(("write_index", "query_count"), [(64, 2), (66, 1)])

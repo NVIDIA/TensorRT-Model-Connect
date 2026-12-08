@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -24,6 +25,18 @@ using Json = nlohmann::json;
 constexpr std::string_view kSpace = "▁";
 constexpr std::array<std::string_view, 3> kSpecial{"<unk>", "<s>", "</s>"};
 constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
+
+std::optional<char> fallback_byte(std::string_view piece) {
+    if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece.back() != '>')
+        return std::nullopt;
+    const char* end = piece.data() + 5;
+    const char* start = piece.data() + (piece[3] == '+' ? 4 : 3);
+    unsigned value = 0;
+    const auto parsed = std::from_chars(start, end, value, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        return std::nullopt;
+    return static_cast<char>(value);
+}
 
 std::uint64_t pair_key(Id left, Id right) {
     return (static_cast<std::uint64_t>(left) << 32) | static_cast<std::uint32_t>(right);
@@ -170,6 +183,8 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_limit)
             throw std::invalid_argument("Repeated JetMoE vocabulary ID");
         token = piece;
         state_->vocab.emplace(piece, id);
+        if (const auto byte = fallback_byte(piece))
+            state_->byte_decoder.emplace(id, *byte);
         state_->max_piece_bytes = std::max(state_->max_piece_bytes, piece.size());
     }
     for (std::size_t i = 0; i < kSpecial.size(); ++i) {
@@ -183,7 +198,6 @@ Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_limit)
         const std::string key{'<', '0', 'x', hex[i / 16], hex[i % 16], '>'};
         const auto id = state_->vocab.at(key);
         state_->byte_encoder[i] = id;
-        state_->byte_decoder.emplace(id, static_cast<char>(i));
     }
     const bool string_form = !merges.empty() && merges.front().is_string();
     for (std::size_t rank = 0; rank < merges.size(); ++rank) {
