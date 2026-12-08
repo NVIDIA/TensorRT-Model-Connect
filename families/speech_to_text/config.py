@@ -51,37 +51,34 @@ def check_values(data, expected, defaults=()):
 def checkpoint_config(data):
     # The supported LibriSpeech topology is the two-layer GLU subsampler
     # followed by the small pre-normalized Speech2Text encoder and decoder.
-    check_values(
-        data,
-        {
-            "model_type": "speech_to_text",
-            "d_model": 256,
-            "conv_channels": 1024,
-            "conv_kernel_sizes": [5, 5],
-            "num_conv_layers": 2,
-            "input_feat_per_channel": MEL_BINS,
-            "input_channels": 1,
-            "encoder_layers": 12,
-            "decoder_layers": 6,
-            "encoder_ffn_dim": 2048,
-            "decoder_ffn_dim": 2048,
-            "encoder_attention_heads": 4,
-            "decoder_attention_heads": 4,
-            "max_source_positions": 6000,
-            "max_target_positions": 1024,
-            "activation_function": "relu",
-            "scale_embedding": True,
-            "vocab_size": 10000,
-            "bos_token_id": 0,
-            "pad_token_id": 1,
-            "eos_token_id": 2,
-            "decoder_start_token_id": 2,
-            "is_encoder_decoder": True,
-            "tie_word_embeddings": True,
-        },
-        defaults=("tie_word_embeddings",),
-    )
-    return data
+    expected = {
+        "model_type": "speech_to_text",
+        "d_model": 256,
+        "conv_channels": 1024,
+        "conv_kernel_sizes": [5, 5],
+        "num_conv_layers": 2,
+        "input_feat_per_channel": MEL_BINS,
+        "input_channels": 1,
+        "encoder_layers": 12,
+        "decoder_layers": 6,
+        "encoder_ffn_dim": 2048,
+        "decoder_ffn_dim": 2048,
+        "encoder_attention_heads": 4,
+        "decoder_attention_heads": 4,
+        "max_source_positions": 6000,
+        "max_target_positions": 1024,
+        "activation_function": "relu",
+        "scale_embedding": True,
+        "vocab_size": 10000,
+        "bos_token_id": 0,
+        "pad_token_id": 1,
+        "eos_token_id": 2,
+        "decoder_start_token_id": 2,
+        "is_encoder_decoder": True,
+        "tie_word_embeddings": True,
+    }
+    check_values(data, expected, defaults=expected.keys() - {"model_type"})
+    return {**expected, **data}
 
 
 def positions(count, width, pad):

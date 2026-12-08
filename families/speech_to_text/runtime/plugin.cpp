@@ -248,9 +248,10 @@ class Pipeline final : public internal::IModel, public internal::ISpeechTranscri
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc::speech_to_text;
-    if (context.kv_cache_size_bytes != 0 ||
-        context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask)
-        throw std::invalid_argument("Speech2Text unsupported task or external KV cache");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("speech_to_text does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask)
+        throw std::invalid_argument("Speech2Text unsupported task");
     auto config = parse_config(read_section(context.reader, "runtime.json", 1 << 20));
     const auto make_module = [&](const char* name) {
         const auto data = read_section(context.reader, name, 1 << 30);

@@ -55,11 +55,12 @@ def _generation(root):
 
 def _preprocessor(root):
     config = read_json(root / "preprocessor_config.json")
-    check_values(config, {
+    expected = {
         "sampling_rate": SAMPLE_RATE, "feature_size": MEL_BINS, "num_mel_bins": MEL_BINS,
         "do_ceptral_normalize": True, "normalize_means": True, "normalize_vars": True,
         "padding_side": "right", "return_attention_mask": True,
-    })
+    }
+    check_values(config, expected, defaults=expected)
     for field in ("padding_value", "dither"):
         value = config.get(field, 0.0)
         if type(value) not in (int, float) or value != 0.0:
@@ -70,10 +71,11 @@ def _token_pieces(root, vocab_size):
     import sentencepiece as spm
 
     settings = read_json(root / "tokenizer_config.json")
-    check_values(settings, {
+    expected = {
         "do_upper_case": False, "bos_token": "<s>", "pad_token": "<pad>",
         "eos_token": "</s>", "unk_token": "<unk>",
-    })
+    }
+    check_values(settings, expected, defaults=expected)
     if settings.get("tgt_lang") is not None or settings.get("lang_codes") is not None:
         raise ValueError("Speech2Text supports the English ASR tokenizer")
     vocab = read_json(root / "vocab.json")
@@ -101,12 +103,20 @@ def _token_pieces(root, vocab_size):
 def build(request, writer):
     if (request.task, request.precision, request.backend) != ("speech_transcription", "fp32", "trt"):
         raise ValueError("Speech2Text requires speech_transcription, fp32, and the trt backend")
-    for field, default in (
-        ("tensor_parallel_size", 1), ("context_parallel_size", 1), ("max_batch_size", 1),
-        ("dynamic_kv_cache", False), ("fp32_layers", ()), ("graph_transform", None),
-        ("image_width", None), ("image_height", None), ("video_num_frames", None), ("mtp_seq_len", None),
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("speech_to_text does not support dynamic_kv_cache")
+    for field, value, default in (
+        ("tensor_parallel_size", request.tensor_parallel_size, 1),
+        ("context_parallel_size", request.context_parallel_size, 1),
+        ("max_batch_size", request.max_batch_size, 1),
+        ("fp32_layers", request.fp32_layers, ()),
+        ("graph_transform", request.graph_transform, None),
+        ("image_width", request.image_width, None),
+        ("image_height", request.image_height, None),
+        ("video_num_frames", request.video_num_frames, None),
+        ("mtp_seq_len", request.mtp_seq_len, None),
     ):
-        if getattr(request, field) != default:
+        if value != default:
             raise ValueError(f"Speech2Text does not support {field}")
     if request.quantization not in (None, "none"):
         raise ValueError("Speech2Text does not support quantization")

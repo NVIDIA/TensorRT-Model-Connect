@@ -64,3 +64,40 @@ def test_sinusoidal_row_and_padding():
         -np.log(10000) * np.arange(4) / 3)), atol=2e-7)
     np.testing.assert_allclose(table[2, 4:], np.cos(2 * np.exp(
         -np.log(10000) * np.arange(4) / 3)), atol=2e-7)
+
+
+def test_omitted_model_geometry_defaults(config):
+    actual = checkpoint_config({"model_type": "speech_to_text"})
+    assert all(actual[key] == value for key, value in config.items())
+    assert actual["tie_word_embeddings"] is True
+
+
+def test_omitted_preprocessor_options_default(tmp_path):
+    from families.speech_to_text.model import _preprocessor
+
+    path = tmp_path / "preprocessor_config.json"
+    path.write_text("{}", encoding="utf-8")
+    _preprocessor(tmp_path)
+    path.write_text('{"normalize_vars": null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="normalize_vars"):
+        _preprocessor(tmp_path)
+
+
+def test_omitted_tokenizer_options_default(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from families.speech_to_text.model import _token_pieces
+
+    class Processor:
+        def __init__(self, *, model_file):
+            assert model_file.endswith("/sentencepiece.bpe.model")
+
+    monkeypatch.setitem(sys.modules, "sentencepiece", SimpleNamespace(SentencePieceProcessor=Processor))
+    path = tmp_path / "tokenizer_config.json"
+    path.write_text("{}", encoding="utf-8")
+    (tmp_path / "vocab.json").write_text('{"<s>":0,"<pad>":1,"</s>":2,"<unk>":3}', encoding="utf-8")
+    assert _token_pieces(tmp_path, 4) == ["<s>", "<pad>", "</s>", "<unk>"]
+    path.write_text('{"do_upper_case": null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="do_upper_case"):
+        _token_pieces(tmp_path, 4)
