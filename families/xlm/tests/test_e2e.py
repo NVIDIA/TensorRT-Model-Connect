@@ -121,10 +121,19 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             token["input_index"] == 0 and token["byte_offsets"] is None
             for token in actual["positions"]
         )
+    for invalid_id in (-1, reference.config.vocab_size):
+        ids = [reference.config.mask_index, invalid_id]
+        rejected = subprocess.run(
+            invocation(["--token-ids", json.dumps(ids)]),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rejected.returncode != 0
+        assert "xlm token ID is outside the checkpoint vocabulary" in rejected.stderr
+
     for arguments in (
         ["--token-ids", "[]"],
-        ["--token-ids", "[-1]"],
-        ["--token-ids", "[30145]"],
         ["--token-ids", "[0,1,2]"],
         ["--token-ids", json.dumps([2] * 65)],
         ["--text", "pretokenized IDs are required"],
