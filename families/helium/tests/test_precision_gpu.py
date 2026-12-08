@@ -56,14 +56,14 @@ def test_rms_swiglu_and_projection_precision():
     x, x_gpu = add_input("x", [[1.0e21, 1.0e21]])
     gate, gate_gpu = add_input("gate", [[512.0, -2.0, 1.0]])
     up, up_gpu = add_input("up", [[512.0, 3.0, 2.0]])
-    rms_rounding, rms_rounding_gpu = add_input("rms_rounding", [[1.0, 3.0]])
+    rms_rounding, rms_rounding_gpu = add_input("rms_rounding", [[1.0, 2.0]])
     dot, dot_gpu = add_input("dot", [[256.0, 1.0, -256.0], [256.0, 1.0, 0.0]])
 
     outputs = (
         ("norm", net.cast(net.rms_norm(x, bf16_bits([1.0, 1.0]), 1e-6), trt.float32), (1, 2)),
         (
             "weighted_norm",
-            net.cast(net.rms_norm(rms_rounding, bf16_bits([48.0, 1.0]), 1e-8), trt.float32),
+            net.cast(net.rms_norm(rms_rounding, bf16_bits([99.0, 1.0]), 1e-8), trt.float32),
             (1, 2),
         ),
         ("product", net.swiglu(gate, up), (1, 3)),
@@ -98,7 +98,7 @@ def test_rms_swiglu_and_projection_precision():
 
     source = rms_rounding_gpu.float()
     reciprocal_rms = torch.rsqrt(source.square().mean(-1, keepdim=True) + 1e-8)
-    weight = torch.tensor([48.0, 1.0], device="cuda")
+    weight = torch.tensor([99.0, 1.0], device="cuda")
     expected_weighted = (source * reciprocal_rms * weight).bfloat16().float()
     rounded_early = ((source * reciprocal_rms).bfloat16().float() * weight).bfloat16().float()
     assert not torch.equal(rounded_early, expected_weighted)

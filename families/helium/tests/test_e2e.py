@@ -108,7 +108,7 @@ def _reference(directory, prompt, count):
         .to("cuda")
         .eval()
     )
-    with torch.inference_mode():
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH), torch.inference_mode():
         output = model.generate(**inputs, do_sample=False, use_cache=True, max_new_tokens=count)
     ids = output[0, inputs.input_ids.shape[1] :].tolist()
     return ids, tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
@@ -171,6 +171,26 @@ def test_e2e(case_name, request, tmp_path):
                 str(case["max_new_tokens"]),
             ]
         )
+    cli = Path(os.environ["TRTMC_BINARY"])
+    assert cli.is_file(), cli
+    with evidence_stage("cli"):
+        cli_output = _native(
+            [
+                str(cli),
+                "run",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--task",
+                MANIFEST["task"],
+                "--prompt",
+                prompt,
+                "--max-new-tokens",
+                str(case["max_new_tokens"]),
+            ]
+        )
+    assert cli_output["token_ids"] == native["token_ids"]
+    assert cli_output["text"] == native["text"]
     with evidence_stage("reference"):
         reference_ids, reference_text = _reference(directory, prompt, case["max_new_tokens"])
     record_evidence("native", native)
