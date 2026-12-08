@@ -19,9 +19,10 @@ image description on that engine. Neither accuracy miss disables execution.
 
 The Unified 12B FP8 recipe also calibrates the 48 MLP down-projections:
 328 decoder projections in total. Neither the media towers nor the KV cache
-are FP8. Native TensorRT on SM120 passed text (NED 0) and audio (0.0612)
-against the independent FP32 reference for these prepared weights. The
-image description missed (0.4572). This is not an Edge result.
+are FP8. Both backends on SM120 passed text (NED 0) and audio (Edge 0.0408,
+native 0.0612) against the independent FP32 reference for these prepared
+weights. The image description missed on both (Edge 0.2155, native 0.4572).
+The standalone Edge runner reproduced the Model Connect image response.
 
 The target and MTP assistant must agree on token IDs. When the published E2B
 target at `4adf1574` disagreed with its assistant on ID 249788, the Edge exporter
@@ -31,17 +32,19 @@ the same assistant (`2d874ef7`) produced the exact FP32 tokens on a greedy
 capital-of-France request with actual Edge verification. Read-only assistant
 files do not need to be made writable in the checkpoint.
 
-The same greedy request passed on Edge and native with the E4B and 12B MTP
-pairs. A separate E4B Edge request crossed the 512-token sliding window and
+The same greedy request passed on Edge and native with the E4B, 12B and
+31B MTP pairs. A separate E4B Edge request crossed the 512-token sliding window and
 performed seven verification steps. For 12B, Model Connect gives the physical
 KV cache room beyond the exported sliding window; this does **not** increase
 the caller's sequence limit. These checks do not establish throughput or
 accuracy at arbitrary context lengths.
 
-Both the 12B DFlash block-7 and DSpark pairs matched the greedy text
-reference on Edge and native TensorRT. Each run verified a draft step;
-native DSpark proposed seven tokens and accepted one. These results do
-not cover the separate DFlash block-16 checkpoint or imply a speedup.
+The 12B DFlash block-7, DFlash block-16 and DSpark pairs all matched the
+greedy text reference on Edge and native TensorRT. Each run verified a
+draft step. Native DFlash block-16 proposed 15 tokens and accepted one;
+native DSpark proposed seven and accepted one. The 12B EAGLE3 Edge pair
+also matched the reference with verification active. These single-request
+checks do not establish a speedup.
 
 For ordinary E2B and E4B, text and audio matched FP32 on both backends. On the
 beach-image description, Edge returned successfully but missed the 0.15
@@ -57,6 +60,13 @@ SM120 with the 0.12.1 Edge backend. The FP8 KV engine used draft top-k 7 and
 a 128-entry verification tree. It performed one verification step and matched
 the calibrated-checkpoint FP32 reference token for token. This is not a
 native-backend, throughput, or long-context qualification.
+
+For ordinary decoding of the same prepared 26B checkpoint, an SDK-free
+native build on SM86 completed but did not preserve the calibrated expert
+activations or FP8 KV cache. That run is not a same-precision fallback
+result. Check `expert_activation_quantization` and `kv_cache_dtype` in
+`runtime.json`; the input checkpoint and `--precision fp16` alone do
+not establish which precision the native runtime used.
 
 For `google/gemma-4-12B-it`, the ordinary FP16 Edge bundle on SM80 answered
 the text and audio cases exactly. Its image description scored **0.3560**
