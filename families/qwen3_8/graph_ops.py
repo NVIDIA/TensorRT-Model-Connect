@@ -536,8 +536,6 @@ def add_native_kv_attention(
 
     Returns ``(context rows [S, H * D], updated cache_k, updated cache_v)``.
     """
-    if not hasattr(network, "add_kv_cache_update"):
-        raise RuntimeError("the native KV cache needs TensorRT add_kv_cache_update")
     k_4d = reshape_rows_to_heads_4d(network, k, num_kv_heads, head_dim, q_seq, None if tag is None else tag + ".k")
     v_4d = reshape_rows_to_heads_4d(network, v, num_kv_heads, head_dim, q_seq, None if tag is None else tag + ".v")
     update_k = network.add_kv_cache_update(cache_k, k_4d, cache_write_idx, trt.KVCacheMode.LINEAR)

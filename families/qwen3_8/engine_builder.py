@@ -119,11 +119,6 @@ def _parse_layer_types(raw_types: list[str]) -> list[str]:
     return [mapping.get(t.lower(), t.lower()) for t in raw_types]
 
 
-def native_kv_available() -> bool:
-    """True if this TensorRT can build the native KV cache (in-place cache update layer)."""
-    return hasattr(trt.INetworkDefinition, "add_kv_cache_update") and hasattr(trt.IAttention, "key_value_lengths")
-
-
 def _prepare_runtime_inputs(
     network,
     work_trt_dtype,

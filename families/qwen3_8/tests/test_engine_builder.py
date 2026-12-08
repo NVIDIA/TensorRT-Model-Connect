@@ -610,7 +610,6 @@ def test_a_dynamic_native_bundle_is_one_engine_with_two_profiles(monkeypatch, tm
     monkeypatch.setattr(model.Qwen38Model, "build_engine", decode)
     monkeypatch.setattr(model.Qwen38Model, "build_engine_prefill", prefill)
     monkeypatch.setattr(model, "_runtime_config", lambda *_args, **kwargs: kwargs)
-    monkeypatch.setattr(model, "native_kv_available", lambda: True)
     monkeypatch.setattr(gdn_plugin_builder, "prefill_plugin_unavailable_reason", lambda: None)
     writer = _section_writer()
     model._build_native(

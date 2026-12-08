@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .config import ModelConfig
-from .engine_builder import Qwen38Model, _owned, native_kv_available
+from .engine_builder import Qwen38Model, _owned
 from .weight_spill import host_weight_bytes, spill_if_large
 
 
@@ -432,8 +432,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     # rows. The MTP engines share the cache buffers with the old layout, and media, drafts, FP8 KV
     # storage and TP2 keep the old one.
     native_ok = (not has_mtp and not visual and draft_dir is None
-                 and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1
-                 and native_kv_available())
+                 and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1)
     layout = "single"
     if prefill_dynamic and native_ok:
         # One engine, two optimization profiles (prefill with a dynamic token count, decode with
