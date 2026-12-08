@@ -18,9 +18,6 @@ from .config import SLIDING_ATTENTION, AfmoeConfig
 # Prefill chunk bounds of the multi-row profile.
 PREFILL_OPT_ROWS = 16
 PREFILL_MAX_ROWS = 32
-# Additive penalty for keys outside the sliding window; the same order of
-# magnitude as the runtime's masked score, representable in bf16.
-_WINDOW_PENALTY = -1.0e4
 
 _NONE = trt.MatrixOperation.NONE
 _TRANSPOSE = trt.MatrixOperation.TRANSPOSE
@@ -82,7 +79,7 @@ class _Graph:
         return self.cast(gemm.get_output(0), dtype)
 
     def rms_norm(self, x: trt.ITensor, gamma: np.ndarray, eps: float, axis: int) -> trt.ITensor:
-        """``gamma * (x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
+        """``(gamma * x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
         rank = len(x.shape)
         xf = self.cast(x, trt.float32)
         magnitude = self.unary(xf, trt.UnaryOperation.ABS)
@@ -98,10 +95,11 @@ class _Graph:
         ).get_output(0)
         variance = self.ew(mean, self.ew(scaled_eps, scaled_eps, _EW.PROD), _EW.SUM)
         denom = self.unary(variance, trt.UnaryOperation.SQRT)
-        normalized = self.cast(self.ew(scaled, denom, _EW.DIV), x.dtype)
+        normalized = self.ew(scaled, denom, _EW.DIV)
         shape = [1] * rank
         shape[axis] = gamma.shape[0]
-        return self.ew(normalized, self.const(gamma, tuple(shape)), _EW.PROD)
+        weight = self.cast(self.const(gamma, tuple(shape)), trt.float32)
+        return self.cast(self.ew(normalized, weight, _EW.PROD), x.dtype)
 
 
 def _rows_to_heads(g: _Graph, x: trt.ITensor, heads: int, head_dim: int) -> trt.ITensor:
@@ -170,9 +168,30 @@ def _sliding_window_mask(
     oldest = g.ew(query_column, g.scalar(window - 1, 2, trt.int32), _EW.SUB)
     outside = g.ew(key_row, oldest, _EW.LESS)
     penalty = g.net.add_select(
-        outside, g.scalar(_WINDOW_PENALTY, 2, trt.float32), g.scalar(0.0, 2, trt.float32)
+        outside, g.scalar(-math.inf, 2, trt.float32), g.scalar(0, 2, trt.float32)
     ).get_output(0)
     return g.ew(mask, g.cast(penalty, mask.dtype), _EW.SUM)
+
+
+def _hard_mask(g: _Graph, mask: trt.ITensor) -> trt.ITensor:
+    allowed = g.ew(mask, g.scalar(0, 2, trt.float32), _EW.EQUAL)
+    additive = g.net.add_select(
+        allowed, g.scalar(0, 2, trt.float32), g.scalar(-math.inf, 2, trt.float32)
+    ).get_output(0)
+    return g.cast(additive, g.work)
+
+
+def _attention_context(g: _Graph, q, k, v, mask, heads, kv_heads, head_dim):
+    attention = g.net.add_attention(
+        q,
+        _rows_to_heads(g, k, kv_heads, head_dim),
+        _rows_to_heads(g, v, kv_heads, head_dim),
+        trt.AttentionNormalizationOp.SOFTMAX,
+        False,
+    )
+    attention.decomposable = True
+    attention.mask = _mask_4d(g, mask)
+    return _heads_to_rows(g, attention.get_output(0), heads * head_dim)
 
 
 def _attention(
@@ -226,20 +245,11 @@ def _attention(
         ),
         g.work,
     )
-    attention = g.net.add_attention(
-        q_scaled,
-        _rows_to_heads(g, keys.get_output(0), kv_heads, head_dim),
-        _rows_to_heads(g, values.get_output(0), kv_heads, head_dim),
-        trt.AttentionNormalizationOp.SOFTMAX,
-        False,
+    context = _attention_context(
+        g, q_scaled, keys.get_output(0), values.get_output(0), mask, heads, kv_heads, head_dim
     )
-    attention.decomposable = True
-    attention.mask = _mask_4d(g, mask)
-    context = _heads_to_rows(g, attention.get_output(0), width)
-
     gate = g.linear(normed, w[f"{p}.gate_proj.weight"])
-    gated = g.ew(g.cast(context, trt.float32), _sigmoid_f32(g, gate), _EW.PROD)
-    return g.linear(g.cast(gated, g.work), w[f"{p}.o_proj.weight"]), k, v
+    return g.linear(_attention_gate(g, context, gate), w[f"{p}.o_proj.weight"]), k, v
 
 
 def _sigmoid_f32(g: _Graph, value: trt.ITensor) -> trt.ITensor:
@@ -248,11 +258,15 @@ def _sigmoid_f32(g: _Graph, value: trt.ITensor) -> trt.ITensor:
     )
 
 
+def _attention_gate(g: _Graph, context: trt.ITensor, gate: trt.ITensor) -> trt.ITensor:
+    return g.ew(context, g.cast(_sigmoid_f32(g, gate), context.dtype), _EW.PROD)
+
+
 def _swiglu(g: _Graph, x: trt.ITensor, w: dict[str, np.ndarray], prefix: str) -> trt.ITensor:
     gate = g.cast(g.linear(x, w[f"{prefix}.gate_proj.weight"]), trt.float32)
-    up = g.cast(g.linear(x, w[f"{prefix}.up_proj.weight"]), trt.float32)
-    activated = g.ew(g.ew(gate, _sigmoid_f32(g, gate), _EW.PROD), up, _EW.PROD)
-    return g.linear(g.cast(activated, g.work), w[f"{prefix}.down_proj.weight"])
+    up = g.linear(x, w[f"{prefix}.up_proj.weight"])
+    activated = g.cast(g.ew(gate, _sigmoid_f32(g, gate), _EW.PROD), g.work)
+    return g.linear(g.ew(activated, up, _EW.PROD), w[f"{prefix}.down_proj.weight"])
 
 
 def _routing_weights(
@@ -308,7 +322,11 @@ def _moe(
     outputs = _swiglu(g, g.reshape(x, (1, -1, cfg.hidden_size)), w, f"{p}.experts")
     routed = _weighted_expert_sum(g, outputs, weights)
     shared = _swiglu(g, x, w, f"{p}.shared_experts")
-    return g.cast(g.ew(routed, g.cast(shared, trt.float32), _EW.SUM), g.work)
+    return _combine_experts(g, routed, shared)
+
+
+def _combine_experts(g: _Graph, routed: trt.ITensor, shared: trt.ITensor) -> trt.ITensor:
+    return g.ew(g.cast(routed, shared.dtype), shared, _EW.SUM)
 
 
 def _last_row(g: _Graph, rows: trt.ITensor, width: int) -> trt.ITensor:
@@ -318,6 +336,13 @@ def _last_row(g: _Graph, rows: trt.ITensor, width: int) -> trt.ITensor:
     layer = g.net.add_slice(rows, start=(0, 0), shape=(1, width), stride=(1, 1))
     layer.set_input(1, start)
     return layer.get_output(0)
+
+
+def _rotary_tables(theta: float, head_dim: int, max_cache: int) -> tuple[np.ndarray, np.ndarray]:
+    exponents = np.arange(0, head_dim, 2, dtype=np.float32) / np.float32(head_dim)
+    inverse = np.float32(1) / np.power(np.float32(theta), exponents)
+    phase = np.arange(max_cache, dtype=np.float32)[:, None] * inverse
+    return np.cos(phase).astype(ml_dtypes.bfloat16), np.sin(phase).astype(ml_dtypes.bfloat16)
 
 
 def define_network(
@@ -333,7 +358,7 @@ def define_network(
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
-    mask = g.cast(network.add_input("attention_mask", trt.float32, (-1, -1)), work)
+    mask = _hard_mask(g, network.add_input("attention_mask", trt.float32, (-1, -1)))
     position_rows = g.reshape(position_id, (1, -1))
     caches = [
         (
@@ -343,12 +368,7 @@ def define_network(
         for i in range(cfg.num_hidden_layers)
     ]
 
-    phase = np.arange(max_cache, dtype=np.float32)[:, None] * (
-        np.float32(cfg.rope_theta)
-        ** (-np.arange(0, cfg.head_dim, 2, dtype=np.float32) / cfg.head_dim)
-    )
-    cos = np.cos(phase).astype(ml_dtypes.bfloat16)
-    sin = np.sin(phase).astype(ml_dtypes.bfloat16)
+    cos, sin = _rotary_tables(cfg.rope_theta, cfg.head_dim, max_cache)
     tables = (g.const(cos), g.const(sin))
     window_mask = _sliding_window_mask(g, mask, position_id, max_cache, cfg.sliding_window)
     hidden = network.add_gather(g.const(w["model.embed_tokens.weight"]), token_id, 0).get_output(0)

@@ -9,6 +9,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from .support import matches_identity
+
 FULL_ATTENTION = "full_attention"
 SLIDING_ATTENTION = "sliding_attention"
 MAX_CONTEXT_LENGTH = 131072
@@ -50,6 +52,22 @@ def read_json(path: Path) -> dict:
     return result
 
 
+def _rope_theta(config: dict) -> float:
+    parameters = config.get("rope_parameters")
+    if parameters is not None:
+        if (
+            not isinstance(parameters, dict)
+            or parameters.get("rope_type", "default") != "default"
+            or parameters.keys() - {"rope_type", "rope_theta"}
+        ):
+            raise ValueError("rope_parameters must specify unscaled default RoPE")
+        config = {"rope_theta": parameters.get("rope_theta", config.get("rope_theta", 10000.0))}
+    theta = _positive_f32(config, "rope_theta", 10000.0)
+    if theta < 1.0:
+        raise ValueError("rope_theta must be at least one")
+    return theta
+
+
 @dataclass(frozen=True)
 class AfmoeConfig:
     vocab_size: int
@@ -86,10 +104,8 @@ class AfmoeConfig:
 
     @classmethod
     def from_mapping(cls, config: dict) -> AfmoeConfig:
-        if config.get("model_type") != "afmoe":
-            raise ValueError("model_type must be afmoe")
-        if config.get("architectures", ["AfmoeForCausalLM"]) != ["AfmoeForCausalLM"]:
-            raise ValueError("architectures must declare AfmoeForCausalLM")
+        if not matches_identity(config):
+            raise ValueError("model_type and architectures must identify AfmoeForCausalLM")
         for name, expected in (
             ("hidden_act", "silu"),
             ("score_func", "sigmoid"),
@@ -126,9 +142,6 @@ class AfmoeConfig:
                 "layer_types must list the local or global attention type of every layer"
             )
 
-        theta = _positive_f32(config, "rope_theta", 10000.0)
-        if theta < 1.0:
-            raise ValueError("rope_theta must be at least one")
         experts = _integer(config, "num_experts", 64, 1, 256)
         return cls(
             vocab_size=_integer(config, "vocab_size", 200192, 1, 1 << 20),
@@ -149,7 +162,7 @@ class AfmoeConfig:
             sliding_window=_integer(config, "sliding_window", 1024, 1, MAX_CONTEXT_LENGTH),
             layer_types=tuple(layer_types),
             rms_norm_eps=_positive_f32(config, "rms_norm_eps", 1e-5),
-            rope_theta=theta,
+            rope_theta=_rope_theta(config),
             route_scale=_positive_f32(config, "route_scale", 1.0),
             mup_enabled=_boolean(config, "mup_enabled", False),
         )

@@ -27,7 +27,9 @@ def _evaluate(name, shape, dtype, inputs, build_output):
     output = build_output(graph, operand)
     output.name = "result"
     network.mark_output(output)
-    plan = builder.build_serialized_network(network, builder.create_builder_config())
+    config = builder.create_builder_config()
+    config.clear_flag(trt.BuilderFlag.TF32)
+    plan = builder.build_serialized_network(network, config)
     assert plan is not None
     runtime = trt.Runtime(logger)
     engine = runtime.deserialize_cuda_engine(plan)
@@ -121,7 +123,7 @@ def test_attention_window_excludes_exactly_the_outside_keys(rows, start):
     import ml_dtypes
     import tensorrt as trt
 
-    from families.afmoe.graph import _sliding_window_mask
+    from families.afmoe.graph import _hard_mask, _attention_context, _sliding_window_mask
 
     cache_length = 8
     positions = np.arange(start, start + rows, dtype=np.int32)
@@ -135,22 +137,18 @@ def test_attention_window_excludes_exactly_the_outside_keys(rows, start):
             for query in positions
         ]
     )
-    additive = np.where(causal, 0.0, -1e4).astype(ml_dtypes.bfloat16)
-    values = key_positions.astype(ml_dtypes.bfloat16).reshape(-1, 1)
+    additive = np.where(causal, 0.0, -1e4).astype(np.float32)
+    values = np.repeat(key_positions[:, None], 32, axis=1).astype(ml_dtypes.bfloat16)
 
     def attend(window):
         def build(graph, operand):
             masked = _sliding_window_mask(
-                graph, graph.const(additive), operand, cache_length, window
+                graph, _hard_mask(graph, graph.const(additive)), operand, cache_length, window
             )
-            probabilities = graph.net.add_softmax(graph.cast(masked, trt.float32))
-            probabilities.axes = 1 << 1
-            return graph.net.add_matrix_multiply(
-                probabilities.get_output(0),
-                trt.MatrixOperation.NONE,
-                graph.cast(graph.const(values), trt.float32),
-                trt.MatrixOperation.NONE,
-            ).get_output(0)
+            q = graph.const(np.zeros((1, 1, rows, 32), dtype=ml_dtypes.bfloat16))
+            k = graph.const(np.zeros_like(values))
+            context = _attention_context(graph, q, k, graph.const(values), masked, 1, 1, 32)
+            return graph.cast(context, trt.float32)
 
         return _evaluate(
             "position_id",
@@ -160,7 +158,149 @@ def test_attention_window_excludes_exactly_the_outside_keys(rows, start):
             build,
         )
 
-    expected = (positions.astype(np.float32) - 1).reshape(-1, 1)
+    expected = np.repeat((positions.astype(np.float32) - 1)[:, None], 32, axis=1)
     np.testing.assert_allclose(attend(3), expected, atol=1e-6, rtol=0)
     assert np.all(np.abs(attend(2) - expected) > 0.4)
     assert np.all(np.abs(attend(4) - expected) > 0.4)
+
+
+def test_rms_norm_multiplies_gamma_before_rounding():
+    import ml_dtypes
+    import tensorrt as trt
+
+    actual = _evaluate(
+        "activations",
+        (1, 2),
+        lambda trt: trt.bfloat16,
+        lambda torch: torch.tensor([[1, 2]], dtype=torch.bfloat16, device="cuda"),
+        lambda g, x: g.cast(
+            g.rms_norm(x, np.array([1, 1.015625], dtype=ml_dtypes.bfloat16), 1e-5, 1), trt.float32
+        ),
+    )
+    assert actual[0, 1] == 1.28125
+
+
+def test_attention_gate_rounds_sigmoid():
+    import ml_dtypes
+    import tensorrt as trt
+
+    from families.afmoe.graph import _attention_gate
+
+    actual = _evaluate(
+        "context",
+        (1, 1),
+        lambda trt: trt.bfloat16,
+        lambda torch: torch.tensor([[1.75]], dtype=torch.bfloat16, device="cuda"),
+        lambda g, x: g.cast(
+            _attention_gate(g, x, g.const(np.array([[3]], dtype=ml_dtypes.bfloat16))), trt.float32
+        ),
+    )
+    np.testing.assert_array_equal(actual, [[1.671875]])
+
+
+def test_swiglu_rounds_silu_before_multiplication():
+    import ml_dtypes
+    import tensorrt as trt
+
+    from families.afmoe.graph import _swiglu
+
+    weights = {
+        f"mlp.{projection}_proj.weight": np.array([[weight]], dtype=ml_dtypes.bfloat16)
+        for projection, weight in (("gate", -1), ("up", 1.75), ("down", 1))
+    }
+    actual = _evaluate(
+        "activation",
+        (1, 1),
+        lambda trt: trt.bfloat16,
+        lambda torch: torch.ones((1, 1), dtype=torch.bfloat16, device="cuda"),
+        lambda g, x: g.cast(_swiglu(g, x, weights, "mlp"), trt.float32),
+    )
+    np.testing.assert_array_equal(actual, [[-0.47265625]])
+
+
+def test_routed_experts_round_before_shared_addition():
+    import ml_dtypes
+    import tensorrt as trt
+
+    from families.afmoe.graph import _combine_experts, _weighted_expert_sum
+
+    def build(g, x):
+        weights = g.const(np.ones((2, 1, 1), dtype=np.float32))
+        routed = _weighted_expert_sum(g, x, weights)
+        shared = g.const(np.ones((1, 1), dtype=ml_dtypes.bfloat16))
+        return g.cast(_combine_experts(g, routed, shared), trt.float32)
+
+    actual = _evaluate(
+        "experts",
+        (2, 1, 1),
+        lambda trt: trt.bfloat16,
+        lambda torch: torch.tensor([[[256]], [[0.5]]], dtype=torch.bfloat16, device="cuda"),
+        build,
+    )
+    np.testing.assert_array_equal(actual, [[256]])
+
+
+@pytest.mark.parametrize("key_count,width", [(2, 32), (4128, 128)])
+def test_attention_excludes_a_future_key_with_large_score(key_count, width):
+    import ml_dtypes
+    import tensorrt as trt
+
+    from families.afmoe.graph import _hard_mask, _attention_context
+
+    def build(g, query):
+        keys = np.zeros((key_count, width), dtype=ml_dtypes.bfloat16)
+        keys[1, 0] = 256
+        values = np.ones((key_count, width), dtype=ml_dtypes.bfloat16)
+        values[1] = 42
+        sentinels = np.full((1, key_count), -1e4, dtype=np.float32)
+        sentinels[0, 0] = 0
+        mask = _hard_mask(g, g.const(sentinels))
+        context = _attention_context(g, query, g.const(keys), g.const(values), mask, 1, 1, width)
+        return g.cast(context, trt.float32)
+
+    actual = _evaluate(
+        "query",
+        (1, 1, 1, width),
+        lambda trt: trt.bfloat16,
+        lambda torch: torch.full((1, 1, 1, width), 256, dtype=torch.bfloat16, device="cuda"),
+        build,
+    )
+    np.testing.assert_array_equal(actual, np.ones((1, width)))
+
+
+def test_rope_reciprocal_rounding_matches_transformers():
+    from types import SimpleNamespace
+
+    import torch
+    from transformers.models.afmoe.modeling_afmoe import AfmoeRotaryEmbedding
+
+    from families.afmoe.graph import _rotary_tables
+
+    config = SimpleNamespace(head_dim=128, rope_parameters={"rope_theta": 10000})
+    inverse, scale = AfmoeRotaryEmbedding.compute_default_rope_parameters(
+        config, device=torch.device("cpu")
+    )
+    phase = inverse[7] * 4095
+    expected = float((phase.sin() * scale).to(torch.bfloat16))
+    assert expected == -0.01007080078125
+    _, sine = _rotary_tables(10000, 128, 4096)
+    assert float(sine[-1, 7]) == expected
+
+
+def test_norm_and_mlp_fixtures_match_transformers():
+    from types import SimpleNamespace
+
+    import torch
+    from transformers.models.afmoe.modeling_afmoe import AfmoeMLP, AfmoeRMSNorm
+
+    dtype = torch.bfloat16
+    norm = AfmoeRMSNorm(2, eps=1e-5).to(dtype)
+    config = SimpleNamespace(hidden_size=1, intermediate_size=1, hidden_act="silu")
+    mlp = AfmoeMLP(config).to(dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor([1, 1.015625], dtype=dtype))
+        assert float(norm(torch.tensor([[1, 2]], dtype=dtype))[0, 1]) == 1.28125
+        mlp.gate_proj.weight.fill_(-1)
+        mlp.up_proj.weight.fill_(1.75)
+        mlp.down_proj.weight.fill_(1)
+        assert float(mlp(torch.ones((1, 1), dtype=dtype)).item()) == -0.47265625

@@ -43,10 +43,43 @@ int main() {
         std::cerr << "seed zero was not reproducible and distinct from seed one\n";
         return 1;
     }
-    const auto restricted = sample(1, 0, 0.98F);
-    if (std::any_of(restricted.begin(), restricted.end(), [](int id) { return id != 0; })) {
-        std::cerr << "nucleus sampling ignored top_k=1\n";
+    const auto nucleus = sample(1, 0, 0.98F);
+    if (nucleus != sample(0, 0, 0.98F) ||
+        std::none_of(nucleus.begin(), nucleus.end(), [](int id) { return id != 0; })) {
+        std::cerr << "nucleus sampling did not expand the default candidate set\n";
         return 1;
+    }
+    const auto restricted = sample(2, 0, 0.98F);
+    if (std::any_of(restricted.begin(), restricted.end(), [](int id) { return id >= 2; })) {
+        std::cerr << "nucleus sampling ignored top_k=2\n";
+        return 1;
+    }
+    try {
+        sample(-1, 0);
+        std::cerr << "sampler accepted a negative top_k\n";
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
+    try {
+        sample(0, -7);
+        std::cerr << "sampler accepted a seed below its sentinel\n";
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
+    using trtmc::afmoe::SamplingParams;
+    for (auto field :
+         {&SamplingParams::temperature, &SamplingParams::top_p, &SamplingParams::min_p}) {
+        for (const float invalid : {-1.0F, std::numeric_limits<float>::quiet_NaN(),
+                                    std::numeric_limits<float>::infinity()}) {
+            SamplingParams params;
+            params.*field = invalid;
+            try {
+                trtmc::afmoe::create_sampler(params);
+                std::cerr << "sampler accepted an invalid floating-point parameter\n";
+                return 1;
+            } catch (const std::invalid_argument&) {
+            }
+        }
     }
     for (const int top_k : {0, 1}) {
         trtmc::afmoe::SamplingParams config;

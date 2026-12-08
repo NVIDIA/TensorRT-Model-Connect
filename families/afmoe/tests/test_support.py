@@ -20,3 +20,13 @@ def test_architecture_only_and_unrelated_identity():
 
     unrelated = ModelMetadata(config={"model_type": "unrelated"}, model_index={})
     assert describe(unrelated) is None
+
+
+def test_discovery_and_builder_agree_on_architecture_only_and_conflicting_identity():
+    from families.afmoe.config import AfmoeConfig
+
+    config = {"architectures": ["AfmoeForCausalLM"]}
+    assert describe(ModelMetadata(config=config, model_index={})) is not None
+    assert AfmoeConfig.from_mapping(config).vocab_size == 200192
+    config["model_type"] = "unrelated"
+    assert describe(ModelMetadata(config=config, model_index={})) is None

@@ -29,6 +29,9 @@ _TOKENIZER_PATTERNS = (
 
 
 def _validate_tokenizer_layout(raw: dict, vocab: dict[str, int], alphabet: list[str]) -> None:
+    for name in ("truncation", "padding"):
+        if raw.get(name) is not None:
+            raise ValueError(f"AFMoE tokenizer.json does not support serialized {name}")
     steps = [
         {"type": "Digits", "individual_digits": False},
         *[

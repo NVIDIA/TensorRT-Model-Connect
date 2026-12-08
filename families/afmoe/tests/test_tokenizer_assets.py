@@ -93,7 +93,7 @@ def test_builder_requires_one_sequence_a(tmp_path, sequence):
     }
     source = json.dumps(raw, ensure_ascii=False)
     Tokenizer.from_str(source)
-    (tmp_path / "tokenizer.json").write_text(source)
+    (tmp_path / "tokenizer.json").write_text(source, encoding="utf-8")
     (tmp_path / "tokenizer_config.json").write_text(
         json.dumps(
             {
@@ -123,3 +123,11 @@ def test_checkpoint_requires_license_file(tmp_path):
 
     with pytest.raises(FileNotFoundError, match="LICENSE"):
         _checkpoint_notices(tmp_path)
+
+
+@pytest.mark.parametrize("option", ["padding", "truncation"])
+def test_rejects_serialized_sequence_processing(option):
+    from families.afmoe.model import _validate_tokenizer_layout
+
+    with pytest.raises(ValueError, match=rf"serialized {option}"):
+        _validate_tokenizer_layout({option: {}}, {}, [])

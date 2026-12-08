@@ -13,6 +13,7 @@
 #include <queue>
 #include <stdexcept>
 #include <unicode/regex.h>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23,7 +24,7 @@ namespace {
 
 // Split patterns from the public Trinity-Mini tokenizer.json.
 constexpr std::string_view kPatterns[] = {
-    "\\p{Nd}+",
+    "\\p{N}+",
     "\\p{Nd}{1,510}(?=(?>\\p{Nd}{510})*(?:\\P{Nd}|$))|\\G\\p{Nd}{510}",
     "\\A\\p{Nd}{1,2}(?=\\p{Nd}{3}+\\z)",
     "\\A\\p{Nd}{3}|\\G\\p{Nd}{3}",
@@ -273,6 +274,10 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
     require_equal(model, "byte_fallback", false);
     require_equal(model, "ignore_merges", false);
     require_equal(json, "version", "1.0");
+    for (const char* name : {"truncation", "padding"}) {
+        if (json.contains(name))
+            require_equal(json, name, nullptr);
+    }
     for (const char* option :
          {"continuing_subword_prefix", "end_of_word_suffix", "dropout", "unk_token"})
         require_equal(model, option, nullptr);
@@ -496,6 +501,8 @@ Tokenizer::Tokenizer(std::unique_ptr<State> state) : state_(std::move(state)) {}
 Tokenizer::~Tokenizer() = default;
 
 std::unique_ptr<Tokenizer> Tokenizer::create(std::string_view tokenizer_json) {
+    if (tokenizer_json.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("AFMoE tokenizer.json contains a NUL byte");
     nlohmann::json json;
     // The parser keeps the last of repeated keys; a repeated key (for example a vocab entry) is
     // rejected.
@@ -535,8 +542,16 @@ std::size_t Tokenizer::max_text_bytes(std::size_t max_tokens) const {
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, bool add_special_tokens,
                                             std::size_t max_tokens) const {
     // A text longer than max_text_bytes(max_tokens) has more tokens than the budget.
-    if (text.size() > max_text_bytes(max_tokens))
+    if (text.size() > INT32_MAX || text.size() > max_text_bytes(max_tokens))
         throw too_many_tokens(max_tokens);
+    const auto length = static_cast<std::int32_t>(text.size());
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(text.data());
+    for (std::int32_t offset = 0; offset < length;) {
+        UChar32 value = 0;
+        U8_NEXT(bytes, offset, length, value);
+        if (value < 0)
+            throw std::invalid_argument("AFMoE prompt must be valid UTF-8");
+    }
     std::vector<std::int32_t> ids;
     if (add_special_tokens) {
         if (state_->prefix_ids.size() > max_tokens)

@@ -16,7 +16,7 @@ namespace trtmc::afmoe {
 
 struct SamplingParams {
     float temperature{1.0F};
-    std::int32_t top_k{1}; // 0 = no top-k limit; 1 = keep the highest logit
+    std::int32_t top_k{1}; // 0 = unlimited; 1 = greedy unless top-p is active
     float top_p{1.0F};     // 1.0 = disabled
     float min_p{0.0F};     // 0.0 = disabled
     std::int32_t seed{-1}; // -1 with greedy settings selects the greedy sampler

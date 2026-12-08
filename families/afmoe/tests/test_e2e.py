@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import re
 import struct
 import subprocess
 from functools import cache
@@ -54,6 +55,7 @@ def _require_selected(case_name: str, request) -> None:
         collected = {
             getattr(getattr(item, "callspec", None), "params", {}).get("case_name")
             for item in request.session.items
+            if re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
         }
         if (models and not model_cases & testcases) or (not models and not testcases & collected):
             pytest.fail(f"--e2e-testcase {sorted(testcases)} matches no selected case")
@@ -121,6 +123,9 @@ def _reference(checkpoint: Path, prompt: str, max_tokens: int) -> tuple[list[int
     eos = tokenizer.token_to_id(config["eos_token"])
     pad = tokenizer.token_to_id(config["pad_token"])
     assert eos is not None and pad is not None
+    generation = json.loads((checkpoint / "generation_config.json").read_text(encoding="utf-8"))
+    stop_ids = generation.get("eos_token_id", eos)
+    record_evidence("stop_token_ids", stop_ids if isinstance(stop_ids, list) else [stop_ids])
     model = (
         AutoModelForCausalLM.from_pretrained(
             checkpoint,
@@ -141,7 +146,7 @@ def _reference(checkpoint: Path, prompt: str, max_tokens: int) -> tuple[list[int
                 generation_config=GenerationConfig(
                     do_sample=False,
                     max_new_tokens=max_tokens,
-                    eos_token_id=eos,
+                    eos_token_id=stop_ids,
                     pad_token_id=pad,
                     suppress_tokens=list(
                         range(tokenizer.get_vocab_size(), model.config.vocab_size)
@@ -240,7 +245,7 @@ def test_afmoe_e2e(case_name, request, bundles, tmp_path):
                 "--max-new-tokens",
                 str(max_tokens),
             ],
-            text=True,
+            encoding="utf-8",
             capture_output=True,
             check=False,
             timeout=1800,
@@ -274,10 +279,9 @@ def verify_pinned_tokenizer(probe: Path, checkpoint: Path) -> None:
 @cache
 def _verify_tokenizer(checkpoint: Path, build_dir: Path) -> None:
     probe = build_dir / "test_afmoe_tokenizer"
-    if not probe.is_file():
-        subprocess.run(
-            ["cmake", "--build", build_dir, "--target", "test_afmoe_tokenizer"],
-            check=True,
-            timeout=300,
-        )
+    subprocess.run(
+        ["cmake", "--build", build_dir, "--target", "test_afmoe_tokenizer"],
+        check=True,
+        timeout=300,
+    )
     verify_pinned_tokenizer(probe, checkpoint)

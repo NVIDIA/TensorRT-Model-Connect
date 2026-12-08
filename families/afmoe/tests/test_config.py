@@ -65,3 +65,15 @@ class TestConfig(unittest.TestCase):
         layer_types = ["full_attention"] * 30 + ["sliding_attention"] * 2
         config = AfmoeConfig.from_mapping(trinity_config() | {"layer_types": layer_types})
         self.assertEqual(config.layer_types, tuple(layer_types))
+
+    def test_nested_rope_base_takes_precedence(self):
+        from families.afmoe.config import AfmoeConfig
+
+        config = trinity_config() | {
+            "rope_theta": 10000,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 100000},
+        }
+        self.assertEqual(AfmoeConfig.from_mapping(config).rope_theta, 100000)
+        config["rope_parameters"]["rope_type"] = "linear"
+        with self.assertRaisesRegex(ValueError, "rope_parameters"):
+            AfmoeConfig.from_mapping(config)

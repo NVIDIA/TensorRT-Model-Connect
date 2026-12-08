@@ -16,8 +16,11 @@ namespace {
 
 constexpr float kEpsilon = 1e-6F;
 
-float clamp_unit(float value, float fallback) {
-    return std::isfinite(value) ? std::min(std::max(value, 0.0F), 1.0F) : fallback;
+void require_sampling_params(const SamplingParams& params) {
+    const auto unit_interval = [](float value) { return value >= 0.0F && value <= 1.0F; };
+    if (params.top_k < 0 || params.seed < -1 || !std::isfinite(params.temperature) ||
+        params.temperature < 0.0F || !unit_interval(params.top_p) || !unit_interval(params.min_p))
+        throw std::invalid_argument("Invalid AFMoE sampling parameters");
 }
 
 bool top_p_enabled(float top_p) {
@@ -40,6 +43,7 @@ class GreedySampler final : public Sampler {
   public:
     SampleResult sample(const float* logits, std::int32_t vocab_size,
                         const SamplingParams& params) override {
+        require_sampling_params(params);
         require_finite_logits(logits, vocab_size);
         return argmax(logits, vocab_size, params);
     }
@@ -61,15 +65,16 @@ class RandomSampler final : public Sampler {
 
     SampleResult sample(const float* logits, std::int32_t vocab_size,
                         const SamplingParams& params) override {
+        require_sampling_params(params);
         require_finite_logits(logits, vocab_size);
-        const float temperature =
-            std::isfinite(params.temperature) ? std::max(params.temperature, 0.0F) : 1.0F;
-        const float top_p = clamp_unit(params.top_p, 1.0F);
-        const float min_p = clamp_unit(params.min_p, 0.0F);
+        const float temperature = params.temperature;
+        const float top_p = params.top_p;
+        const float min_p = params.min_p;
         if (temperature < kEpsilon || top_p <= 0.0F)
             return argmax(logits, vocab_size, params);
 
-        const std::int32_t k = params.top_k == 0 ? vocab_size : std::min(params.top_k, vocab_size);
+        const bool full_vocab = params.top_k == 0 || (params.top_k == 1 && top_p_enabled(top_p));
+        const std::int32_t k = full_vocab ? vocab_size : std::min(params.top_k, vocab_size);
         std::vector<std::int32_t> order(static_cast<std::size_t>(vocab_size));
         std::iota(order.begin(), order.end(), 0);
         std::partial_sort(order.begin(), order.begin() + k, order.end(),
@@ -132,9 +137,9 @@ bool is_eos_token(const SamplingParams& params, std::int32_t token_id) {
 }
 
 std::unique_ptr<Sampler> create_sampler(const SamplingParams& params) {
-    const float top_p = clamp_unit(params.top_p, 1.0F);
-    const float min_p = clamp_unit(params.min_p, 0.0F);
-    if (params.top_k == 1 && !top_p_enabled(top_p) && min_p <= 0.0F && params.seed < 0)
+    require_sampling_params(params);
+    if (params.top_k == 1 && !top_p_enabled(params.top_p) && params.min_p == 0.0F &&
+        params.seed < 0)
         return std::make_unique<GreedySampler>();
     return std::make_unique<RandomSampler>(
         params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL);
