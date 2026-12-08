@@ -87,10 +87,16 @@ def test_model_filter_cannot_hide_a_misspelled_case():
 
 @pytest.mark.parametrize("accepts_size", [False, True])
 def test_input_generator_scales_bitmap_fonts(monkeypatch, tmp_path, accepts_size):
-    from PIL import Image, ImageFont, ImageOps
+    from PIL import FontFile, Image, ImageFont, ImageOps
 
-    bitmap = getattr(ImageFont, "load_default_imagefont", ImageFont.load_default)()
-    assert not isinstance(bitmap, ImageFont.FreeTypeFont)
+    font_file = FontFile.FontFile()
+    glyph = Image.new("1", (6, 8), 1)
+    cell = (0, 0, 6, 8)
+    for char in "A E H N O R S T W".split():
+        font_file.glyph[ord(char)] = ((6, 0), cell, cell, glyph)
+    bitmap_path = tmp_path / "bitmap.pil"
+    font_file.save(str(bitmap_path))
+    bitmap = ImageFont.load(bitmap_path)
     if accepts_size:
         monkeypatch.setattr(ImageFont, "load_default", lambda *, size: bitmap)
     else:
