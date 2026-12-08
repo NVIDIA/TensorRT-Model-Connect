@@ -16,6 +16,7 @@ namespace trtmc::ernie4_5_vl_moe {
 class Tokenizer {
   public:
     explicit Tokenizer(std::string_view json);
+    std::size_t vocabulary_size() const noexcept { return pieces_.size(); }
     std::vector<int32_t> encode(std::string_view text) const;
     std::string decode(const std::vector<int32_t>& tokens) const;
 

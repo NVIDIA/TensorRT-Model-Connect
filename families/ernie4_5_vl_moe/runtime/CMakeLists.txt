@@ -21,6 +21,8 @@ target_compile_options(trtmc_cli_ernie4_5_vl_moe PRIVATE -Wall -Wextra -Wpedanti
 set_target_properties(trtmc_cli_ernie4_5_vl_moe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_cli_ernie4_5_vl_moe LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/ernie4_5_vl_moe)
 
 if(TRTMC_BUILD_TESTS)
   set(ernie_vl_tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests/cpp")

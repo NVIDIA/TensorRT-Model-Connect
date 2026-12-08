@@ -71,6 +71,8 @@ void test_rotary_phases() {
 
 int main() {
     try {
+        require(greedy_token({1.0F, 2.0F, 2.0F, 9.0F}, 3) == 1,
+                "Greedy selection ignores padded vocabulary and keeps the first tie");
         require(!generation_fits(0, 10, 1), "All generated tokens count against context");
         require(generation_fits(1, kPositionLimit, 1), "The last output is not evaluated");
         require(!generation_fits(2, kPositionLimit, 2), "Evaluated tokens need rotary positions");

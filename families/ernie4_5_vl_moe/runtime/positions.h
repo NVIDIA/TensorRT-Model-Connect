@@ -21,6 +21,15 @@ inline bool generation_fits(int64_t remaining_slots, int32_t next_position, int6
     return count <= remaining_slots && count - 1 <= kPositionLimit - next_position;
 }
 
+inline int32_t greedy_token(const std::vector<float>& logits, std::size_t vocabulary) {
+    if (vocabulary == 0 || vocabulary > logits.size())
+        throw std::invalid_argument("Invalid ERNIE VL vocabulary size");
+    const auto end = logits.begin() + vocabulary;
+    if (!std::all_of(logits.begin(), end, [](float value) { return std::isfinite(value); }))
+        throw std::runtime_error("ERNIE VL decoder produced non-finite logits");
+    return static_cast<int32_t>(std::max_element(logits.begin(), end) - logits.begin());
+}
+
 struct MediaPositions {
     std::vector<Position> tokens;
     int32_t next;

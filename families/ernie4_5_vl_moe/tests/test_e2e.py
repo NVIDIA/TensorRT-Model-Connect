@@ -35,9 +35,22 @@ def _selected(request, name):
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = values("--e2e-testcase")
-    if models and not {name, FAMILY}.intersection(models):
+    eligible = set(MANIFESTS) if not models or FAMILY in models else MANIFESTS.keys() & models
+    if models and not eligible:
         pytest.skip("Another model family was selected")
-    if cases and name not in cases:
+    if cases:
+        if models and not (eligible & cases):
+            pytest.fail("No ERNIE VL testcase matches the selected model and testcase")
+        if not models:
+            collected = {
+                item.callspec.params.get("case_name")
+                for item in request.session.items
+                if hasattr(item, "callspec")
+            }
+            if cases - collected:
+                pytest.fail(f"Requested testcases were not collected: {sorted(cases - collected)}")
+        eligible &= cases
+    if name not in eligible:
         pytest.skip("Another testcase was selected")
     if not models and not cases and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Select a real checkpoint testcase explicitly")
@@ -45,15 +58,22 @@ def _selected(request, name):
 
 def _checkpoint(manifest):
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return Path(
-        snapshot_download(
-            manifest["hf_id"],
-            revision=manifest["hf_revision"],
-            local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1",
-            allow_patterns=["*.safetensors", "*.json", "tokenizer.model"],
+    model = manifest["hf_id"]
+    revision = manifest["hf_revision"]
+    try:
+        return Path(snapshot_download(model, revision=revision, local_files_only=True))
+    except LocalEntryNotFoundError:
+        if os.environ.get("HF_HUB_OFFLINE") == "1":
+            raise
+        return Path(
+            snapshot_download(
+                model,
+                revision=revision,
+                allow_patterns=["*.safetensors", "*.json", "tokenizer.model"],
+            )
         )
-    )
 
 
 def _media_file(directory, *, video):

@@ -101,6 +101,14 @@ void bind(ITrtModule& module, const char* name, DeviceTensor& storage, bool inpu
     module.bind_external(name, storage.data());
 }
 
+void require_matrix(const ITrtModule& module, const char* name, DType dtype, int64_t width,
+                    bool input) {
+    const auto shape = module.tensor_shape(name);
+    if (!(input ? module.has_input(name) : module.has_output(name)) ||
+        module.tensor_dtype(name) != dtype || shape.size() != 2 || shape[1] != width)
+        throw std::invalid_argument(std::string("Invalid ERNIE VL engine matrix ") + name);
+}
+
 Span<const ConfigField> config_fields() {
     static const std::array<ConfigField, 2> fields{{
         {"max_new_tokens", ConfigKind::I64, int64_t{128}, "Maximum number of generated tokens."},
@@ -148,6 +156,14 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
 
         vision_ = load(context, "vision.plan", stream_.get());
         resampler_ = load(context, "resampler.plan", stream_.get());
+        require_matrix(*vision_, "patches", DType::kBFloat16, 588, true);
+        require_matrix(*vision_, "phases", DType::kFloat32, 80, true);
+        require_matrix(*vision_, "spatial", DType::kBFloat16, kMergedWidth, false);
+        require_matrix(*resampler_, "first", DType::kBFloat16, kMergedWidth, true);
+        require_matrix(*resampler_, "second", DType::kBFloat16, kMergedWidth, true);
+        require_matrix(*resampler_, "embeddings", DType::kBFloat16, kHidden, false);
+        if (tokenizer_.vocabulary_size() == 0 || tokenizer_.vocabulary_size() > kVocab)
+            throw std::invalid_argument("ERNIE VL tokenizer vocabulary does not fit the engine");
         for (int layer = 0; layer < kLayers; ++layer) {
             auto module = load(context, "layer_" + std::to_string(layer) + ".plan", stream_.get());
             bind(*module, "hidden", hidden_[layer % 2], true);
@@ -369,11 +385,7 @@ class Pipeline final : public IModel, public IImagesTextToText, public IVideoTex
     std::vector<int32_t> decode(Prompt& prompt, int64_t count) {
         std::vector<int32_t> ids;
         for (int64_t i = 0; i < count; ++i) {
-            if (!std::all_of(logits_.begin(), logits_.end(),
-                             [](float value) { return std::isfinite(value); }))
-                throw std::runtime_error("ERNIE VL decoder produced non-finite logits");
-            const auto selected = std::max_element(logits_.begin(), logits_.end());
-            const auto token = static_cast<int32_t>(selected - logits_.begin());
+            const auto token = greedy_token(logits_, tokenizer_.vocabulary_size());
             ids.push_back(token);
             if (token == 2 || i + 1 == count)
                 break;
