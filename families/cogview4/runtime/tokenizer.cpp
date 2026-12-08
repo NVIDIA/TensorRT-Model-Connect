@@ -73,48 +73,6 @@ json parse_json_no_duplicates(const char* begin, const char* end, const char* ct
     return json::parse(begin, end);
 }
 
-std::uint32_t next_codepoint(std::string_view text, std::size_t& pos) {
-    const auto b0 = static_cast<unsigned char>(text[pos]);
-    if (b0 < 0x80u) {
-        ++pos;
-        return b0;
-    }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < text.size()) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        if ((b1 & 0xC0u) == 0x80u) {
-            const std::uint32_t cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
-            if (cp >= 0x80u) {
-                pos += 2;
-                return cp;
-            }
-        }
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < text.size()) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
-            const std::uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
-            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
-                pos += 3;
-                return cp;
-            }
-        }
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < text.size()) {
-        const auto b1 = static_cast<unsigned char>(text[pos + 1]);
-        const auto b2 = static_cast<unsigned char>(text[pos + 2]);
-        const auto b3 = static_cast<unsigned char>(text[pos + 3]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-            const std::uint32_t cp =
-                ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
-            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
-                pos += 4;
-                return cp;
-            }
-        }
-    }
-    ++pos;
-    return 0xFFFDu;
-}
-
 constexpr std::string_view kExpectedPattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
@@ -300,8 +258,7 @@ void parse_template_processing(const json& step,
                 throw std::runtime_error(
                     "cogview4 TemplateProcessing SpecialToken item is malformed");
             }
-            (void)parse_strict_id(payload.at("type_id"), std::numeric_limits<std::int32_t>::max(),
-                                  "TemplateProcessing.type_id");
+            (void)parse_strict_id(payload.at("type_id"), 65536, "TemplateProcessing.type_id");
             const auto sp_id = payload.at("id").get<std::string>();
             const auto found = special_map.find(sp_id);
             if (found == special_map.end()) {
@@ -309,6 +266,10 @@ void parse_template_processing(const json& step,
                     "cogview4 TemplateProcessing references undeclared SpecialToken: " + sp_id);
             }
             auto& dst = saw_seq ? out_suffix : out_prefix;
+            if (dst.size() + found->second.size() > 64u) {
+                throw std::runtime_error(
+                    "cogview4 TemplateProcessing prefix/suffix exceeds 64-token runtime limit");
+            }
             dst.insert(dst.end(), found->second.begin(), found->second.end());
         } else if (item.contains("Sequence")) {
             if (saw_seq) {
@@ -321,8 +282,7 @@ void parse_template_processing(const json& step,
                 throw std::runtime_error(
                     "cogview4 TemplateProcessing Sequence item must target 'A'");
             }
-            (void)parse_strict_id(payload.at("type_id"), std::numeric_limits<std::int32_t>::max(),
-                                  "TemplateProcessing.type_id");
+            (void)parse_strict_id(payload.at("type_id"), 65536, "TemplateProcessing.type_id");
             saw_seq = true;
         } else {
             throw std::runtime_error(
@@ -333,116 +293,161 @@ void parse_template_processing(const json& step,
         throw std::runtime_error("cogview4 TemplateProcessing.single is missing Sequence('A')");
 }
 
-struct CodePointList {
-    std::vector<std::uint32_t> cps;
-    std::vector<std::size_t> offsets;
-};
+constexpr std::size_t kMaxWsLookaheadBytes = 2u * kMaxPieceBytes;
 
-CodePointList decode_codepoints(std::string_view text) {
-    CodePointList out;
-    out.cps.reserve(text.size());
-    out.offsets.reserve(text.size() + 1);
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        out.offsets.push_back(pos);
+std::size_t next_split_piece_end(std::string_view text, std::size_t piece_start,
+                                 bool enforce_piece_limit) {
+    const std::size_t total = text.size();
+    auto peek_cp = [&](std::size_t pos, std::size_t& next_pos) -> std::uint32_t {
         std::uint32_t cp = 0;
         const std::size_t len = decode_utf8(text, pos, cp);
         if (len > 0) {
-            out.cps.push_back(cp);
-            pos += len;
-        } else {
-            out.cps.push_back(0xFFFDu);
-            ++pos;
+            next_pos = pos + len;
+            return cp;
         }
-    }
-    out.offsets.push_back(text.size());
-    return out;
-}
-
-std::size_t match_next_piece(const std::vector<std::uint32_t>& cps, std::size_t i) {
-    const std::size_t n = cps.size();
-    const std::uint32_t c0 = cps[i];
-
-    if (c0 == '\'' && i + 1 < n) {
-        const std::uint32_t c1 = ascii_lower(cps[i + 1]);
-        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd')
-            return i + 2;
-        if (i + 2 < n) {
-            const std::uint32_t c2 = ascii_lower(cps[i + 2]);
-            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l'))
-                return i + 3;
-        }
-    }
-
-    if (is_letter(c0)) {
-        std::size_t j = i + 1;
-        while (j < n && is_letter(cps[j]))
-            ++j;
-        return j;
-    }
-    if (!is_newline(c0) && !is_number(c0) && i + 1 < n && is_letter(cps[i + 1])) {
-        std::size_t j = i + 2;
-        while (j < n && is_letter(cps[j]))
-            ++j;
-        return j;
-    }
-
-    if (is_number(c0)) {
-        std::size_t j = i + 1;
-        while (j < n && j < i + 3 && is_number(cps[j]))
-            ++j;
-        return j;
-    }
-
+        next_pos = pos + 1;
+        return 0xFFFDu;
+    };
     auto is_punct_or_sym = [](std::uint32_t cp) {
         return !is_space(cp) && !is_letter(cp) && !is_number(cp);
     };
-    if (is_punct_or_sym(c0) || (c0 == ' ' && i + 1 < n && is_punct_or_sym(cps[i + 1]))) {
-        std::size_t j = (c0 == ' ') ? (i + 2) : (i + 1);
-        while (j < n && is_punct_or_sym(cps[j]))
-            ++j;
-        while (j < n && is_newline(cps[j]))
-            ++j;
-        return j;
-    }
 
-    if (is_space(c0)) {
-        std::size_t j = i;
-        std::size_t last_nl = n;
-        while (j < n && is_space(cps[j])) {
-            if (is_newline(cps[j]))
-                last_nl = j;
-            ++j;
+    std::size_t p1 = 0;
+    const std::uint32_t c0 = peek_cp(piece_start, p1);
+    std::size_t piece_end = p1;
+    auto checked_advance = [&](std::size_t next_p) {
+        if (enforce_piece_limit && next_p - piece_start > kMaxPieceBytes)
+            throw std::invalid_argument("cogview4 pre-tokenized piece exceeds size limit");
+        piece_end = next_p;
+    };
+
+    bool matched = false;
+    if (c0 == '\'' && p1 < total) {
+        std::size_t p2 = 0;
+        const std::uint32_t f1 = ascii_lower(peek_cp(p1, p2));
+        if (p2 < total) {
+            std::size_t p3 = 0;
+            const std::uint32_t f2 = ascii_lower(peek_cp(p2, p3));
+            if ((f1 == 'r' && f2 == 'e') || (f1 == 'v' && f2 == 'e') || (f1 == 'l' && f2 == 'l')) {
+                checked_advance(p3);
+                matched = true;
+            }
         }
-        if (last_nl != n)
-            return last_nl + 1;
-
-        const std::size_t ws_end = j;
-        if (ws_end == n)
-            return ws_end;
-        if (ws_end > i + 1)
-            return ws_end - 1;
-        return ws_end;
+        if (!matched && (f1 == 's' || f1 == 't' || f1 == 'm' || f1 == 'd')) {
+            checked_advance(p2);
+            matched = true;
+        }
     }
-
-    return i + 1;
+    if (!matched && is_letter(c0)) {
+        std::size_t cur = p1;
+        while (cur < total) {
+            std::size_t nxt = 0;
+            if (!is_letter(peek_cp(cur, nxt)))
+                break;
+            checked_advance(nxt);
+            cur = nxt;
+        }
+        matched = true;
+    }
+    if (!matched && !is_newline(c0) && !is_number(c0) && p1 < total) {
+        std::size_t p2 = 0;
+        if (is_letter(peek_cp(p1, p2))) {
+            checked_advance(p2);
+            std::size_t cur = p2;
+            while (cur < total) {
+                std::size_t nxt = 0;
+                if (!is_letter(peek_cp(cur, nxt)))
+                    break;
+                checked_advance(nxt);
+                cur = nxt;
+            }
+            matched = true;
+        }
+    }
+    if (!matched && is_number(c0)) {
+        std::size_t cur = p1;
+        for (int k = 1; k < 3 && cur < total; ++k) {
+            std::size_t nxt = 0;
+            if (!is_number(peek_cp(cur, nxt)))
+                break;
+            checked_advance(nxt);
+            cur = nxt;
+        }
+        matched = true;
+    }
+    if (!matched) {
+        std::size_t start_sym = 0;
+        bool ok = false;
+        if (is_punct_or_sym(c0)) {
+            start_sym = p1;
+            ok = true;
+        } else if (c0 == ' ' && p1 < total) {
+            std::size_t p2 = 0;
+            if (is_punct_or_sym(peek_cp(p1, p2))) {
+                checked_advance(p2);
+                start_sym = p2;
+                ok = true;
+            }
+        }
+        if (ok) {
+            std::size_t cur = start_sym;
+            while (cur < total) {
+                std::size_t nxt = 0;
+                if (!is_punct_or_sym(peek_cp(cur, nxt)))
+                    break;
+                checked_advance(nxt);
+                cur = nxt;
+            }
+            while (cur < total) {
+                std::size_t nxt = 0;
+                if (!is_newline(peek_cp(cur, nxt)))
+                    break;
+                checked_advance(nxt);
+                cur = nxt;
+            }
+            matched = true;
+        }
+    }
+    if (!matched && is_space(c0)) {
+        std::size_t cur = piece_start;
+        std::size_t prev_end = piece_start;
+        std::size_t last_nl_end = std::string_view::npos;
+        std::size_t ws_count = 0;
+        while (cur < total) {
+            std::size_t nxt = 0;
+            const std::uint32_t cp = peek_cp(cur, nxt);
+            if (!is_space(cp))
+                break;
+            if (enforce_piece_limit && nxt - piece_start > kMaxWsLookaheadBytes)
+                throw std::invalid_argument("cogview4 pre-tokenized piece exceeds size limit");
+            if (is_newline(cp))
+                last_nl_end = nxt;
+            prev_end = cur;
+            cur = nxt;
+            ++ws_count;
+        }
+        if (last_nl_end != std::string_view::npos) {
+            piece_end = last_nl_end;
+        } else if (cur == total || ws_count <= 1) {
+            piece_end = cur;
+        } else {
+            piece_end = prev_end;
+        }
+        if (enforce_piece_limit && piece_end - piece_start > kMaxPieceBytes)
+            throw std::invalid_argument("cogview4 pre-tokenized piece exceeds size limit");
+    }
+    return piece_end;
 }
 
 } // namespace
 
 std::vector<std::string> GlmBpeTokenizer::pre_tokenize(std::string_view text) {
     std::vector<std::string> pieces;
-    if (text.empty())
-        return pieces;
-    const auto decoded = decode_codepoints(text);
-    const std::size_t n = decoded.cps.size();
-    std::size_t i = 0;
-    while (i < n) {
-        const std::size_t next = match_next_piece(decoded.cps, i);
-        const std::size_t b0 = decoded.offsets[i];
-        const std::size_t b1 = decoded.offsets[next];
-        pieces.emplace_back(text.substr(b0, b1 - b0));
-        i = next;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t next = next_split_piece_end(text, pos, false);
+        pieces.emplace_back(text.substr(pos, next - pos));
+        pos = next;
     }
     return pieces;
 }
@@ -786,162 +791,36 @@ std::size_t GlmBpeTokenizer::encode_plain(std::string_view text, std::vector<std
 
     std::size_t byte_pos = 0;
     const std::size_t total = text.size();
-    auto peek_cp = [&](std::size_t p, std::size_t& after) -> std::uint32_t {
-        after = p;
-        return next_codepoint(text, after);
-    };
-    auto is_punct_or_sym = [](std::uint32_t cp) {
-        return !is_space(cp) && !is_letter(cp) && !is_number(cp);
-    };
-
     while (byte_pos < total && byte_pos < start_limit && out.size() < max_tokens) {
         const std::size_t piece_start = byte_pos;
-        std::size_t p1 = 0;
-        const std::uint32_t c0 = peek_cp(byte_pos, p1);
-        std::size_t piece_end = p1;
-
-        auto checked_advance = [&](std::size_t next_p) {
-            if (next_p - piece_start > kMaxPieceBytes)
-                throw std::invalid_argument("cogview4 pre-tokenized piece exceeds size limit");
-            piece_end = next_p;
-        };
-
-        bool matched = false;
-        if (c0 == '\'' && p1 < total) {
-            std::size_t p2 = 0;
-            const std::uint32_t f1 = ascii_lower(peek_cp(p1, p2));
-            if (p2 < total) {
-                std::size_t p3 = 0;
-                const std::uint32_t f2 = ascii_lower(peek_cp(p2, p3));
-                if ((f1 == 'r' && f2 == 'e') || (f1 == 'v' && f2 == 'e') ||
-                    (f1 == 'l' && f2 == 'l')) {
-                    checked_advance(p3);
-                    matched = true;
-                }
-            }
-            if (!matched && (f1 == 's' || f1 == 't' || f1 == 'm' || f1 == 'd')) {
-                checked_advance(p2);
-                matched = true;
-            }
-        }
-        if (!matched && is_letter(c0)) {
-            std::size_t cur = p1;
-            while (cur < total) {
-                std::size_t nxt = 0;
-                if (!is_letter(peek_cp(cur, nxt)))
-                    break;
-                checked_advance(nxt);
-                cur = nxt;
-            }
-            matched = true;
-        }
-        if (!matched && !is_newline(c0) && !is_number(c0) && p1 < total) {
-            std::size_t p2 = 0;
-            if (is_letter(peek_cp(p1, p2))) {
-                checked_advance(p2);
-                std::size_t cur = p2;
-                while (cur < total) {
-                    std::size_t nxt = 0;
-                    if (!is_letter(peek_cp(cur, nxt)))
-                        break;
-                    checked_advance(nxt);
-                    cur = nxt;
-                }
-                matched = true;
-            }
-        }
-        if (!matched && is_number(c0)) {
-            std::size_t cur = p1;
-            for (int k = 1; k < 3 && cur < total; ++k) {
-                std::size_t nxt = 0;
-                if (!is_number(peek_cp(cur, nxt)))
-                    break;
-                checked_advance(nxt);
-                cur = nxt;
-            }
-            matched = true;
-        }
-        if (!matched) {
-            std::size_t start_sym = 0;
-            bool ok = false;
-            if (is_punct_or_sym(c0)) {
-                start_sym = p1;
-                ok = true;
-            } else if (c0 == ' ' && p1 < total) {
-                std::size_t p2 = 0;
-                if (is_punct_or_sym(peek_cp(p1, p2))) {
-                    checked_advance(p2);
-                    start_sym = p2;
-                    ok = true;
-                }
-            }
-            if (ok) {
-                std::size_t cur = start_sym;
-                while (cur < total) {
-                    std::size_t nxt = 0;
-                    if (!is_punct_or_sym(peek_cp(cur, nxt)))
-                        break;
-                    checked_advance(nxt);
-                    cur = nxt;
-                }
-                while (cur < total) {
-                    std::size_t nxt = 0;
-                    if (!is_newline(peek_cp(cur, nxt)))
-                        break;
-                    checked_advance(nxt);
-                    cur = nxt;
-                }
-                matched = true;
-            }
-        }
-        if (!matched && is_space(c0)) {
-            std::size_t cur = piece_start;
-            std::size_t prev_end = piece_start;
-            std::size_t last_nl_end = std::string_view::npos;
-            std::size_t ws_count = 0;
-            while (cur < total) {
-                std::size_t nxt = 0;
-                const std::uint32_t cp = peek_cp(cur, nxt);
-                if (!is_space(cp))
-                    break;
-                if (nxt - piece_start > kMaxPieceBytes)
-                    throw std::invalid_argument("cogview4 pre-tokenized piece exceeds size limit");
-                if (is_newline(cp))
-                    last_nl_end = nxt;
-                prev_end = cur;
-                cur = nxt;
-                ++ws_count;
-            }
-            if (last_nl_end != std::string_view::npos) {
-                piece_end = last_nl_end;
-            } else if (cur == total || ws_count <= 1) {
-                piece_end = cur;
-            } else {
-                piece_end = prev_end;
-            }
-        }
-
+        const std::size_t piece_end = next_split_piece_end(text, piece_start, true);
         encode_bpe_piece(text.substr(piece_start, piece_end - piece_start), out, max_tokens);
         byte_pos = piece_end;
     }
     return byte_pos;
 }
 
-std::vector<std::int32_t> GlmBpeTokenizer::encode_raw_truncated(std::string_view text,
-                                                                std::size_t max_tokens) const {
+std::vector<std::int32_t>
+GlmBpeTokenizer::encode_raw_truncated(std::string_view text, std::size_t max_tokens,
+                                      std::size_t* furthest_scanned_byte) const {
+    if (furthest_scanned_byte != nullptr)
+        *furthest_scanned_byte = 0;
     std::vector<std::int32_t> ids;
     if (text.empty() || max_tokens == 0)
         return ids;
 
     const std::size_t max_added_len =
         added_tokens_.empty() ? 0u : added_tokens_.front().content.size();
-    const std::size_t safe_horizon = 2u * kMaxPieceBytes;
+    const std::size_t safe_horizon = 3u * kMaxPieceBytes;
     const std::size_t window_span = safe_horizon + max_added_len;
 
     std::size_t pos = 0;
+    std::size_t max_seen = 0;
     while (pos < text.size() && ids.size() < max_tokens) {
         const std::size_t rem = text.size() - pos;
-        const std::string_view window = text.substr(pos, std::min(rem, window_span));
+        const std::size_t win_len = std::min(rem, window_span);
+        const std::string_view window = text.substr(pos, win_len);
+        max_seen = std::max(max_seen, pos + win_len);
 
         std::size_t best_rel = std::string_view::npos;
         const AddedToken* best_tok = nullptr;
@@ -964,22 +843,30 @@ std::vector<std::int32_t> GlmBpeTokenizer::encode_raw_truncated(std::string_view
             if (ids.size() < max_tokens)
                 ids.push_back(best_tok->id);
             pos += best_rel + best_tok->content.size();
+            max_seen = std::max(max_seen, pos);
             continue;
         }
 
         if (rem <= window_span) {
-            (void)encode_plain(text.substr(pos), ids, max_tokens, rem);
+            const std::size_t plain_len = (best_tok != nullptr) ? best_rel : rem;
+            const std::size_t consumed =
+                encode_plain(text.substr(pos, plain_len), ids, max_tokens, plain_len);
+            max_seen = std::max(max_seen, pos + consumed);
             break;
         }
 
-        // No added token starts in [pos, pos + 2 * kMaxPieceBytes), so every Split piece
-        // starting in [pos, pos + kMaxPieceBytes) ends strictly before any added token.
+        // No added token starts in [pos, pos + 3 * kMaxPieceBytes), and Split starts only at
+        // piece_start < kMaxPieceBytes with lookahead <= 2 * kMaxPieceBytes (< 3 * kMaxPieceBytes).
+        const std::size_t safe_len = (best_tok != nullptr) ? best_rel : std::min(rem, safe_horizon);
         const std::size_t consumed =
-            encode_plain(text.substr(pos), ids, max_tokens, kMaxPieceBytes);
+            encode_plain(text.substr(pos, safe_len), ids, max_tokens, kMaxPieceBytes);
+        max_seen = std::max(max_seen, pos + consumed);
         if (consumed == 0)
             break;
         pos += consumed;
     }
+    if (furthest_scanned_byte != nullptr)
+        *furthest_scanned_byte = max_seen;
     return ids;
 }
 

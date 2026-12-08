@@ -13,6 +13,7 @@ import errno
 import json
 import math
 import os
+import re
 import stat
 import struct
 from dataclasses import dataclass
@@ -109,20 +110,22 @@ def open_confined_fd(root_dir: Path, rel_path: str | Path) -> int:
         raise ValueError(f"unsafe relative checkpoint path {rel_path!r}")
 
     nonblock = getattr(os, "O_NONBLOCK", 0)
-    root_abs = Path(os.path.abspath(os.fspath(root_dir)))
+    # Resolve the caller-selected root once so symlinked snapshot aliases are classified properly,
+    # while keeping descriptor-relative O_NOFOLLOW checks on all subdirectories and blob targets.
+    root_real = Path(os.path.realpath(os.fspath(root_dir)))
     repo_fd: int | None = None
     expected_ups = 0
 
-    if root_abs.parent.name == "snapshots" and root_abs.parent.parent.name.startswith("models--"):
-        repo_dir = root_abs.parent.parent
-        snap_prefix: tuple[str, ...] = ("snapshots", root_abs.name)
+    if root_real.parent.name == "snapshots" and root_real.parent.parent.name.startswith("models--"):
+        repo_dir = root_real.parent.parent
+        snap_prefix: tuple[str, ...] = ("snapshots", root_real.name)
         expected_ups = (len(rel.parts) - 1) + 2
     elif (
-        root_abs.parent.parent.name == "snapshots"
-        and root_abs.parent.parent.parent.name.startswith("models--")
+        root_real.parent.parent.name == "snapshots"
+        and root_real.parent.parent.parent.name.startswith("models--")
     ):
-        repo_dir = root_abs.parent.parent.parent
-        snap_prefix = ("snapshots", root_abs.parent.name, root_abs.name)
+        repo_dir = root_real.parent.parent.parent
+        snap_prefix = ("snapshots", root_real.parent.name, root_real.name)
         expected_ups = (len(rel.parts) - 1) + 3
     else:
         repo_dir = None
@@ -135,7 +138,7 @@ def open_confined_fd(root_dir: Path, rel_path: str | Path) -> int:
             dir_fd = os.dup(repo_fd)
             walk_dirs = snap_prefix + rel.parts[:-1]
         else:
-            dir_fd = os.open(os.fspath(root_abs), os.O_RDONLY | os.O_DIRECTORY)
+            dir_fd = os.open(os.fspath(root_real), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             walk_dirs = rel.parts[:-1]
 
         for seg in walk_dirs:
@@ -916,13 +919,23 @@ def _parse_template_processing(
                 raise ValueError(f"{ctx}.single[{index}].SpecialToken must be an object")
             sp_id = require_str(payload, "id", context=f"{ctx}.single[{index}].SpecialToken")
             _ = require_int(
-                payload, "type_id", context=f"{ctx}.single[{index}].SpecialToken", minimum=0
+                payload,
+                "type_id",
+                context=f"{ctx}.single[{index}].SpecialToken",
+                minimum=0,
+                maximum=65535,
             )
             if sp_id not in validated_special:
                 raise ValueError(
                     f"{ctx}.single[{index}] references undeclared special token {sp_id!r}"
                 )
-            (suffix if saw_seq else prefix).extend(validated_special[sp_id])
+            dst_side = suffix if saw_seq else prefix
+            to_add = validated_special[sp_id]
+            if len(dst_side) + len(to_add) > 64:
+                raise ValueError(
+                    f"{ctx} prefix/suffix special token count exceeds runtime limit 64"
+                )
+            dst_side.extend(to_add)
         elif "Sequence" in item:
             if saw_seq:
                 raise ValueError(f"{ctx}.single contains multiple Sequence items")
@@ -933,7 +946,11 @@ def _parse_template_processing(
             if seq_id != "A":
                 raise ValueError(f"{ctx}.single[{index}].Sequence.id must be 'A', got {seq_id!r}")
             _ = require_int(
-                payload, "type_id", context=f"{ctx}.single[{index}].Sequence", minimum=0
+                payload,
+                "type_id",
+                context=f"{ctx}.single[{index}].Sequence",
+                minimum=0,
+                maximum=65535,
             )
             saw_seq = True
         else:
@@ -1155,6 +1172,9 @@ def _validate_special_token_ref(
     return content
 
 
+_CANONICAL_UINT_RE = re.compile(r"0|[1-9][0-9]*\Z")
+
+
 def _validate_tokenizer_sidecar(
     cfg_obj: dict[str, Any], added_tokens: dict[str, tuple[int, bool]], *, context: str
 ) -> None:
@@ -1167,11 +1187,13 @@ def _validate_tokenizer_sidecar(
         if not isinstance(decoder, dict):
             raise ValueError(f"{context}.added_tokens_decoder must be an object")
         for raw_id, entry in decoder.items():
-            if not isinstance(raw_id, str) or not raw_id.isdigit():
+            if not isinstance(raw_id, str) or _CANONICAL_UINT_RE.fullmatch(raw_id) is None:
                 raise ValueError(
-                    f"{context}.added_tokens_decoder key {raw_id!r} must be integer string"
+                    f"{context}.added_tokens_decoder key {raw_id!r} must be canonical ASCII decimal"
                 )
             tid = int(raw_id)
+            if tid > _INT32_MAX:
+                raise ValueError(f"{context}.added_tokens_decoder key {raw_id!r} exceeds int32")
             content = _validate_special_token_ref(
                 entry, added_tokens, context=f"{context}.added_tokens_decoder[{raw_id}]"
             )
@@ -1252,6 +1274,31 @@ def validate_tokenizer_dir(
     if sp_bytes is not None:
         sp_map = parse_json_object_bytes(sp_bytes, str(sp_map_path))
         _validate_tokenizer_sidecar(sp_map, added_map, context="special_tokens_map.json")
+        for role in (
+            "bos_token",
+            "eos_token",
+            "unk_token",
+            "sep_token",
+            "cls_token",
+            "mask_token",
+            "pad_token",
+        ):
+            if (
+                role in sp_map
+                and sp_map[role] is not None
+                and role in tok_cfg
+                and tok_cfg[role] is not None
+            ):
+                c_sp = _validate_special_token_ref(
+                    sp_map[role], added_map, context=f"special_tokens_map.json.{role}"
+                )
+                c_tc = _validate_special_token_ref(
+                    tok_cfg[role], added_map, context=f"tokenizer_config.json.{role}"
+                )
+                if c_sp != c_tc:
+                    raise ValueError(
+                        f"special_tokens_map.json.{role} ({c_sp!r}) disagrees with tokenizer_config.json ({c_tc!r})"
+                    )
 
     pad_str = _validate_special_token_ref(
         tok_cfg.get("pad_token"), added_map, context="tokenizer_config.json.pad_token"
@@ -1355,10 +1402,12 @@ def compute_t2i_schedule(
         raise ValueError(f"image_seq_len={image_seq_len} must be positive")
 
     t_max = float(sched.num_train_timesteps)
+    t_max_f32 = _f32(t_max)
     mu = (
         math.sqrt(float(image_seq_len) / float(sched.base_image_seq_len)) * sched.max_shift
         + sched.base_shift
     )
+    mu_f32 = _f32(mu)
 
     timesteps: list[float] = []
     sigmas: list[float] = []
@@ -1372,17 +1421,19 @@ def compute_t2i_schedule(
 
     for i, raw_t in enumerate(raw_vals):
         truncated = int(raw_t)
-        t_f32 = struct.unpack("<f", struct.pack("<f", float(truncated)))[0]
+        t_f32 = _f32(float(truncated))
         if i > 0 and t_f32 >= timesteps[i - 1]:
             raise ValueError(
                 f"num_steps={num_steps} produces non-strictly-decreasing truncated timesteps at step {i}"
             )
         timesteps.append(t_f32)
-        s = float(t_f32) / t_max
-        if not (0.0 < s <= 1.0):
-            raise ValueError(f"derived sigma {s} outside (0, 1]")
-        shifted = mu / (mu + (1.0 / s - 1.0))
-        shifted_f32 = _f32(shifted)
+        # Match NumPy 2.x / Diffusers 0.42.1 float32 weak-scalar rounding across s, 1/s - 1, and mu/(mu + ...).
+        s_f32 = _f32(t_f32 / t_max_f32)
+        if not math.isfinite(s_f32) or not (0.0 < s_f32 <= 1.0):
+            raise ValueError(f"derived sigma {s_f32} outside (0, 1]")
+        inv_m1_f32 = _f32(_f32(1.0 / s_f32) - 1.0)
+        denom_f32 = _f32(mu_f32 + inv_m1_f32)
+        shifted_f32 = _f32(mu_f32 / denom_f32) if denom_f32 > 0.0 else math.nan
         if not math.isfinite(shifted_f32) or not (0.0 < shifted_f32 <= 1.0):
             raise ValueError(f"derived shifted sigma {shifted_f32} outside (0, 1] in float32")
         if i > 0 and shifted_f32 >= sigmas[i - 1]:

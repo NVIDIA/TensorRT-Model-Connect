@@ -6,12 +6,28 @@
 // Adapted from diffusers CogView4Pipeline and FlowMatchEulerDiscreteScheduler; see NOTICE.
 #include "families/cogview4/runtime/scheduler.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 
 namespace trtmc::cogview4 {
+namespace {
+
+struct ScopedNearestRounding {
+    int prev;
+    ScopedNearestRounding() noexcept : prev(std::fegetround()) {
+        if (prev != FE_TONEAREST)
+            (void)std::fesetround(FE_TONEAREST);
+    }
+    ~ScopedNearestRounding() {
+        if (prev != FE_TONEAREST)
+            (void)std::fesetround(prev);
+    }
+};
+
+} // namespace
 
 std::uint64_t SplitMix64::next_u64() noexcept {
     std::uint64_t z = (state_ += 0x9E3779B97F4A7C15ULL);
@@ -28,6 +44,7 @@ double SplitMix64::next_open_unit() noexcept {
 
 FlowMatchSchedule build_flow_match_schedule(std::int32_t num_steps, std::int32_t image_seq_len,
                                             const SchedulerRuntimeConfig& config) {
+    ScopedNearestRounding nearest_guard;
     if (num_steps < 1 || num_steps > config.num_train_timesteps) {
         throw std::invalid_argument("cogview4 num_steps must be in [1, num_train_timesteps]");
     }
@@ -39,21 +56,32 @@ FlowMatchSchedule build_flow_match_schedule(std::int32_t num_steps, std::int32_t
     out.sigmas.resize(static_cast<std::size_t>(num_steps) + 1u);
 
     const double t_max = static_cast<double>(config.num_train_timesteps);
+    const float t_max_f32 = static_cast<float>(t_max);
     const double mu = std::sqrt(static_cast<double>(image_seq_len) /
                                 static_cast<double>(config.base_image_seq_len)) *
                           config.max_shift +
                       config.base_shift;
+    const float mu_f32 = static_cast<float>(mu);
+
+    auto shift_sigma_f32 = [&](float t_val) -> float {
+        volatile float s_f32 = t_val / t_max_f32;
+        if (!std::isfinite(s_f32) || !(s_f32 > 0.0F && s_f32 <= 1.0F))
+            throw std::invalid_argument("cogview4 derived sigma out of (0, 1]");
+        volatile float inv_s = 1.0F / s_f32;
+        volatile float inv_m1 = inv_s - 1.0F;
+        volatile float denom = mu_f32 + inv_m1;
+        volatile float shifted_f32 = (denom > 0.0F) ? (mu_f32 / denom) : 0.0F;
+        const float res = shifted_f32;
+        if (!std::isfinite(res) || !(res > 0.0F && res <= 1.0F))
+            throw std::invalid_argument("cogview4 derived shifted sigma out of (0, 1] in float32");
+        return res;
+    };
 
     if (num_steps == 1) {
         const auto truncated = static_cast<std::int64_t>(t_max);
         const float t = static_cast<float>(truncated);
         out.timesteps[0] = t;
-        const double s = static_cast<double>(t) / t_max;
-        const double shifted = mu / (mu + (1.0 / s - 1.0));
-        const float shifted_f32 = static_cast<float>(shifted);
-        if (!std::isfinite(shifted_f32) || !(shifted_f32 > 0.0F && shifted_f32 <= 1.0F))
-            throw std::invalid_argument("cogview4 derived shifted sigma out of (0, 1] in float32");
-        out.sigmas[0] = shifted_f32;
+        out.sigmas[0] = shift_sigma_f32(t);
         out.sigmas[1] = 0.0F;
         return out;
     }
@@ -74,14 +102,7 @@ FlowMatchSchedule build_flow_match_schedule(std::int32_t num_steps, std::int32_t
                 "cogview4 num_steps yields duplicate or non-decreasing timesteps");
         }
         out.timesteps[static_cast<std::size_t>(i)] = t;
-        const double s = static_cast<double>(t) / t_max;
-        if (!(s > 0.0 && s <= 1.0))
-            throw std::invalid_argument("cogview4 derived sigma out of (0, 1]");
-        const double shifted = mu / (mu + (1.0 / s - 1.0));
-        const float shifted_f32 = static_cast<float>(shifted);
-        if (!std::isfinite(shifted_f32) || !(shifted_f32 > 0.0F && shifted_f32 <= 1.0F)) {
-            throw std::invalid_argument("cogview4 derived shifted sigma out of (0, 1] in float32");
-        }
+        const float shifted_f32 = shift_sigma_f32(t);
         if (i > 0 && shifted_f32 >= out.sigmas[static_cast<std::size_t>(i - 1)]) {
             throw std::invalid_argument(
                 "cogview4 schedule yields non-strictly-decreasing float32 sigmas");
@@ -109,31 +130,94 @@ std::vector<float> sample_initial_latents(std::uint64_t seed, std::size_t count)
     return out;
 }
 
-bool is_bf16_representable(float v) noexcept {
+float round_to_bf16_rne(float v) noexcept {
     if (!std::isfinite(v))
-        return false;
+        return v;
     std::uint32_t bits = 0;
     std::memcpy(&bits, &v, sizeof(float));
     const std::uint32_t lsb = (bits >> 16) & 1u;
-    const std::uint32_t rounded = bits + 0x7FFFu + lsb;
-    return ((rounded >> 23) & 0xFFu) != 0xFFu;
+    const std::uint32_t rounded_top = (bits + 0x7FFFu + lsb) & 0xFFFF0000u;
+    float out = 0.0F;
+    std::memcpy(&out, &rounded_top, sizeof(float));
+    return out;
+}
+
+bool is_bf16_representable(float v) noexcept {
+    return std::isfinite(v) && std::isfinite(round_to_bf16_rne(v));
+}
+
+void apply_cfg_guidance(std::vector<float>& cond, const std::vector<float>& uncond,
+                        double cfg_scale, DType compute_dtype) {
+    if (cond.size() != uncond.size())
+        throw std::invalid_argument("cogview4 CFG guidance size mismatch");
+    const float gs_f32 = static_cast<float>(cfg_scale);
+    if (!std::isfinite(gs_f32))
+        throw std::invalid_argument("cogview4 CFG scale is not finite in float32");
+    const bool use_bf16 = (compute_dtype == DType::kBFloat16);
+    for (std::size_t i = 0; i < cond.size(); ++i) {
+        if (!std::isfinite(cond[i]) || !std::isfinite(uncond[i]))
+            throw std::runtime_error("cogview4 denoiser produced non-finite prediction");
+        float guided = 0.0F;
+        if (use_bf16) {
+            // Match PyTorch CogView4Pipeline: uncond + guidance_scale * (cond - uncond) on BF16
+            // tensors, falling back to double when an intermediate overflows.
+            const float u = round_to_bf16_rne(uncond[i]);
+            const float c = round_to_bf16_rne(cond[i]);
+            const float diff = round_to_bf16_rne(c - u);
+            const float scaled = round_to_bf16_rne(gs_f32 * diff);
+            guided = round_to_bf16_rne(u + scaled);
+            if (!std::isfinite(guided)) {
+                const double wide = static_cast<double>(u) +
+                                    cfg_scale * (static_cast<double>(c) - static_cast<double>(u));
+                guided = round_to_bf16_rne(static_cast<float>(wide));
+            }
+        } else {
+            volatile float diff = cond[i] - uncond[i];
+            volatile float scaled = gs_f32 * diff;
+            volatile float sum = uncond[i] + scaled;
+            guided = sum;
+            if (!std::isfinite(guided)) {
+                const double wide =
+                    static_cast<double>(uncond[i]) +
+                    cfg_scale * (static_cast<double>(cond[i]) - static_cast<double>(uncond[i]));
+                guided = static_cast<float>(wide);
+            }
+        }
+        if (!std::isfinite(guided))
+            throw std::runtime_error("cogview4 CFG guidance overflowed");
+        cond[i] = guided;
+    }
 }
 
 void apply_euler_step(std::vector<float>& latents, const std::vector<float>& velocity, float sigma,
                       float sigma_next, DType compute_dtype) {
     if (latents.size() != velocity.size())
         throw std::invalid_argument("cogview4 euler step size mismatch");
-    const double dt = static_cast<double>(sigma_next) - static_cast<double>(sigma);
-    const bool check_bf16 = (compute_dtype == DType::kBFloat16);
+    volatile float dt_vol = sigma_next - sigma;
+    const float dt_f32 = dt_vol;
+    const bool use_bf16 = (compute_dtype == DType::kBFloat16);
     for (std::size_t i = 0; i < latents.size(); ++i) {
         if (!std::isfinite(velocity[i]))
             throw std::runtime_error("cogview4 denoiser produced non-finite velocity");
-        const float next = static_cast<float>(static_cast<double>(latents[i]) +
-                                              dt * static_cast<double>(velocity[i]));
-        if (!std::isfinite(next) || (check_bf16 && !is_bf16_representable(next)))
+        float stored = 0.0F;
+        if (use_bf16) {
+            // Match Diffusers FlowMatchEulerDiscreteScheduler.step:
+            // sample_f32 = sample.to(float32); delta_bf16 = dt_f32 * vel_bf16;
+            // prev_sample = (sample_f32 + delta_bf16).to(bfloat16)
+            const float vel_bf16 = round_to_bf16_rne(velocity[i]);
+            const float delta_bf16 = round_to_bf16_rne(dt_f32 * vel_bf16);
+            volatile float sum_f32 = latents[i] + delta_bf16;
+            stored = round_to_bf16_rne(sum_f32);
+        } else {
+            volatile float prod_f32 = dt_f32 * velocity[i];
+            volatile float sum_f32 = latents[i] + prod_f32;
+            stored = sum_f32;
+        }
+        if (!std::isfinite(stored)) {
             throw std::runtime_error(
                 "cogview4 euler step produced non-finite or overflowing latent");
-        latents[i] = next;
+        }
+        latents[i] = stored;
     }
 }
 

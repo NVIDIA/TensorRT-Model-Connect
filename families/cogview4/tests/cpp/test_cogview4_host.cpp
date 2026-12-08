@@ -7,6 +7,7 @@
 #include "families/cogview4/runtime/scheduler.h"
 #include "families/cogview4/runtime/tokenizer.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -233,16 +234,60 @@ void test_tokenizer() {
     // Multi-megabyte prompt without added tokens streams bounded windows without scanning the tail.
     {
         std::string huge_prompt;
-        huge_prompt.reserve(6u * 1024u * 1024u);
-        for (std::size_t k = 0; k < 1000000u; ++k)
+        huge_prompt.reserve(8u * 1024u * 1024u + 64u);
+        for (std::size_t k = 0; k < 2000000u; ++k)
             huge_prompt.append("abc ");
         huge_prompt.append("<sop>");
-        const auto head_ids = tok_ig.encode_raw_truncated(huge_prompt, 5);
+        std::size_t furthest_scanned = 0;
+        const auto head_ids = tok_ig.encode_raw_truncated(huge_prompt, 5, &furthest_scanned);
         check(head_ids == std::vector<std::int32_t>{258, ' ', 258, ' ', 258},
               "bounded streaming matcher truncates multi-MiB prompt cleanly");
+        check(furthest_scanned > 0 && furthest_scanned <= 3u * 1024u * 1024u + 64u &&
+                  furthest_scanned < huge_prompt.size() / 2u,
+              "encode_raw_truncated bounds scan offset strictly below full multi-MiB prompt");
     }
 
-    // Reject raw NUL byte and non-standard NaN literal in tokenizer.json.
+    // Whitespace run crossing added-token boundary: added token starting with '\n' beyond 3 MiB
+    // does not contaminate earlier newline piece under max_tokens=1.
+    {
+        auto nl_tok_json = make_base_tokenizer_json(true);
+        nl_tok_json["added_tokens"].push_back({
+            {"id", tok_ig.total_vocab_size()},
+            {"content", "\n<sop>"},
+            {"single_word", false},
+            {"lstrip", false},
+            {"rstrip", false},
+            {"normalized", false},
+            {"special", true},
+        });
+        const auto nl_str = nl_tok_json.dump();
+        GlmBpeTokenizer nl_tok(nl_str.data(), nl_str.size(), 300);
+        const std::string cross_ws = "\n" + std::string(3u * 1024u * 1024u + 128u, ' ') + "\n<sop>";
+        check_throws_matching([&] { (void)nl_tok.encode_raw_truncated(cross_ws, 1); },
+                              "piece exceeds size limit",
+                              "unresolved >2 MiB whitespace run is rejected safely");
+        const std::string bounded_ws = "\n" + std::string(1536u * 1024u, ' ') + "\n<sop>";
+        const auto bounded_ids = nl_tok.encode_raw_truncated(bounded_ws, 1);
+        check(bounded_ids.size() == 1 && bounded_ids[0] == nl_tok.encode_raw_truncated("\n", 1)[0],
+              "1.5 MiB whitespace run before '\\n<sop>' emits leading newline cleanly");
+    }
+
+    // Leading newline followed by >1 MiB spaces + letter with max_tokens=1 emits newline cleanly,
+    // whereas an oversized whitespace piece itself is still rejected.
+    {
+        const std::string nl_then_spaces = "\n" + std::string((1u << 20) + 32u, ' ') + "a";
+        const auto nl_ids = tok_ig.encode_raw_truncated(nl_then_spaces, 1);
+        check(nl_ids.size() == 1 && nl_ids[0] == tok_ig.encode_raw_truncated("\n", 1)[0],
+              "newline before >1 MiB spaces emits newline token under max_tokens=1");
+
+        const std::string huge_spaces((1u << 20) + 32u, ' ');
+        check_throws_matching([&] { (void)tok_ig.encode_raw_truncated(huge_spaces, 1); },
+                              "piece exceeds size limit",
+                              "oversized whitespace piece itself is rejected");
+    }
+
+    // Reject raw NUL byte and non-standard NaN / overflowing 1e309 literals on a valid fixture,
+    // while accepting a finite float control on the same fixture.
     {
         std::string with_nul = j_ig;
         with_nul.push_back('\0');
@@ -250,14 +295,48 @@ void test_tokenizer() {
                               "NUL", "reject raw NUL byte in tokenizer.json");
     }
     {
-        const std::string nan_json = R"({"version":"1.0","extra":NaN})";
-        check_throws([&] { GlmBpeTokenizer t(nan_json.data(), nan_json.size(), 300); },
-                     "reject non-standard NaN literal in tokenizer.json");
+        std::string valid_base = make_base_tokenizer_json(true).dump();
+        check(!valid_base.empty() && valid_base.back() == '}', "valid_base ends with brace");
+        valid_base.pop_back();
+        const std::string finite_ctrl = valid_base + R"(,"extra":1.5})";
+        GlmBpeTokenizer ok_tok(finite_ctrl.data(), finite_ctrl.size(), 300);
+        check(ok_tok.total_vocab_size() == tok_ig.total_vocab_size(),
+              "finite float field in valid tokenizer.json loads");
+
+        const std::string nan_json = valid_base + R"(,"extra":NaN})";
+        check_throws_matching([&] { GlmBpeTokenizer t(nan_json.data(), nan_json.size(), 300); },
+                              "not valid JSON", "reject NaN literal in valid tokenizer.json");
+
+        const std::string ovf_json = valid_base + R"(,"extra":1e309})";
+        check_throws_matching([&] { GlmBpeTokenizer t(ovf_json.data(), ovf_json.size(), 300); },
+                              "not valid JSON",
+                              "reject overflowing 1e309 float literal in valid tokenizer.json");
+    }
+
+    // Reject repeated TemplateProcessing SpecialToken items expanding prefix beyond 64 IDs.
+    {
+        auto huge_tpl = make_base_tokenizer_json(true);
+        json single_arr = json::array();
+        for (int r = 0; r < 65; ++r)
+            single_arr.push_back({{"SpecialToken", {{"id", "[gMASK]"}, {"type_id", 0}}}});
+        single_arr.push_back({{"Sequence", {{"id", "A"}, {"type_id", 0}}}});
+        huge_tpl["post_processor"]["processors"][1]["single"] = single_arr;
+        const auto s = huge_tpl.dump();
+        check_throws_matching([&] { GlmBpeTokenizer t(s.data(), s.size(), 300); }, "64-token",
+                              "reject TemplateProcessing prefix exceeding 64 IDs before append");
     }
     {
-        const std::string ovf_json = R"({"version":"1.0","extra":1e309})";
-        check_throws([&] { GlmBpeTokenizer t(ovf_json.data(), ovf_json.size(), 300); },
-                     "reject overflowing 1e309 float literal in tokenizer.json");
+        auto ok_tid = make_base_tokenizer_json(true);
+        ok_tid["post_processor"]["processors"][1]["single"][0]["SpecialToken"]["type_id"] = 65535;
+        const auto ok_s = ok_tid.dump();
+        GlmBpeTokenizer t_ok(ok_s.data(), ok_s.size(), 300);
+        check(t_ok.prefix_token_ids().size() == 2, "TemplateProcessing accepts type_id=65535");
+
+        auto bad_tid = make_base_tokenizer_json(true);
+        bad_tid["post_processor"]["processors"][1]["single"][0]["SpecialToken"]["type_id"] = 65536;
+        const auto bad_s = bad_tid.dump();
+        check_throws_matching([&] { GlmBpeTokenizer t(bad_s.data(), bad_s.size(), 300); },
+                              "type_id", "TemplateProcessing rejects type_id=65536");
     }
 
     // Reject TemplateProcessing item holding multiple operations.
@@ -319,6 +398,12 @@ void test_scheduler() {
               std::abs(sched1.sigmas[0] - 1.0F) < 1e-6F && sched1.sigmas[1] == 0.0F,
           "num_steps=1 schedule matches CogView4Pipeline");
 
+    // 512x512 (image_seq_len=1024), 25 steps: timestep 750 matches Diffusers 0.42.1 float32
+    // rounding.
+    const auto sched25 = build_flow_match_schedule(25, 1024, sc);
+    check(sched25.timesteps[6] == 750.0F && sched25.sigmas[6] == 0.8399999141693115F,
+          "num_steps=25 timestep 750 matches Diffusers 0.42.1 float32 sigma bit-for-bit");
+
     // num_steps == 50 at 1024x1024 (image_seq_len=4096, mu=3.25): endpoints 1000.0 .. 1.0.
     const auto sched50 = build_flow_match_schedule(50, 4096, sc);
     check(sched50.timesteps.size() == 50 && sched50.sigmas.size() == 51 &&
@@ -327,10 +412,16 @@ void test_scheduler() {
               std::abs(sched50.sigmas[49] - 0.003242704F) < 1e-6F && sched50.sigmas.back() == 0.0F,
           "num_steps=50 schedule matches diffusers==0.42.1 CogView4Pipeline");
 
-    // FMA contraction guard: step 56 of 64 (divisor 63) must truncate to 112 even under FMA.
-    const auto sched64 = build_flow_match_schedule(64, 4096, sc);
-    check(sched64.timesteps[56] == 112.0F && sched64.timesteps[63] == 1.0F,
-          "schedule step 56 of 64 truncates to 112 matching NumPy under FMA");
+    // FMA contraction & directed-rounding guard: step 56 of 64 must truncate to 112 even under
+    // FE_DOWNWARD.
+    {
+        const int saved_rm = std::fegetround();
+        (void)std::fesetround(FE_DOWNWARD);
+        const auto sched64 = build_flow_match_schedule(64, 4096, sc);
+        (void)std::fesetround(saved_rm);
+        check(sched64.timesteps[56] == 112.0F && sched64.timesteps[63] == 1.0F,
+              "schedule step 56 of 64 truncates to 112 under FE_DOWNWARD and FMA");
+    }
 
     // num_steps == 1000 valid; 1001 rejected.
     const auto sched1000 = build_flow_match_schedule(1000, 1024, sc);
@@ -358,6 +449,49 @@ void test_scheduler() {
     apply_euler_step(x, vel, 1.0F, 0.5F);
     check(std::abs(x[0] - 0.75F) < 1e-6F && std::abs(x[1] - (-1.5F)) < 1e-6F,
           "apply_euler_step updates latents cleanly");
+
+    // BF16 Euler step rounds dt * velocity to BF16 BEFORE adding to sample, then rounds to BF16:
+    // sample = 1.0, dt = -0.5, velocity = 0.0157470703125 (BF16 0x3C81):
+    //   unrounded product: 1.0 + (-0.00787353515625) = 0.99212646484375 -> BF16 RNE 0.9921875
+    //   (0x3F7E) BF16 product first: round_bf16(-0.00787353515625) = -0.00787353515625; wait: use
+    //   dt = -0.33333334F, vel = 0.0235595703125F (BF16 0x3CC1 = 193 * 2^-13):
+    //     exact f32 dt * vel = -0.007853190414607525F; 1.0F + prod = 0.9921468F -> BF16 0.9921875F
+    //     (0x3F7E) BF16 round_bf16(dt * vel) = -0.00787353515625F (-129 * 2^-14); Use cancellation
+    //     near 0: sample = 0.00787353515625F (BF16 0x3C01), dt = -0.33333334F, vel =
+    //     0.0235595703125F (BF16 0x3CC1):
+    //       round_bf16(dt * vel) = -0.00787353515625F -> sample + delta_bf16 == 0.0F exact!
+    //       without intermediate BF16 product rounding: 0.00787353515625F - 0.0078531904146F
+    //       = 2.03447e-5F != 0.0F!
+    {
+        std::vector<float> s_cancel = {0.00787353515625F};
+        std::vector<float> v_cancel = {0.0235595703125F};
+        apply_euler_step(s_cancel, v_cancel, 1.0F, 1.0F - 0.33333334F, trtmc::DType::kBFloat16);
+        check(s_cancel[0] == 0.0F,
+              "apply_euler_step rounds dt * velocity to BF16 before adding to sample");
+    }
+
+    // CFG guidance in BF16 mode rounds each operation to BF16 matching CogView4Pipeline.
+    {
+        std::vector<float> cond = {2.015625F}; // BF16 exact
+        std::vector<float> uncond = {1.0F};    // BF16 exact
+        // diff = 1.015625 (BF16 exact); gs = 3.3 -> 3.3 * 1.015625 = 3.3515625 -> BF16 3.34375;
+        // 1.0 + 3.34375 = 4.34375 (whereas unrounded 1.0 + 3.3515625 = 4.3515625 -> BF16 4.34375;
+        // pick gs = 1.005: 1.005 * 1.015625 = 1.0207031 -> BF16 1.0234375; 1.0 + 1.0234375
+        // = 2.0234375 -> BF16 2.03125, whereas unrounded 1.0 + 1.0207031 = 2.0207031 ->
+        // BF16 2.015625!).
+        apply_cfg_guidance(cond, uncond, 1.005, trtmc::DType::kBFloat16);
+        check(cond[0] == 2.03125F,
+              "apply_cfg_guidance matches PyTorch BF16 per-op rounding (2.03125 vs 2.015625)");
+
+        // Intermediate subtraction overflow (2e38 - (-2e38) = 4e38 > FP32/BF16 max) falls back to
+        // double when final guided value (-2e38 + 0.1 * 4e38 = -1.6e38) fits BF16.
+        std::vector<float> hi_c = {round_to_bf16_rne(2.0e38F)};
+        std::vector<float> lo_u = {round_to_bf16_rne(-2.0e38F)};
+        apply_cfg_guidance(hi_c, lo_u, 0.1, trtmc::DType::kBFloat16);
+        check(std::isfinite(hi_c[0]) && hi_c[0] < -1.5e38F && hi_c[0] > -1.7e38F,
+              "apply_cfg_guidance recovers finite guided value when intermediate subtraction "
+              "overflows");
+    }
 
     std::vector<float> bad_vel = {std::numeric_limits<float>::quiet_NaN(), 0.0F};
     check_throws([&] { apply_euler_step(x, bad_vel, 1.0F, 0.5F); },

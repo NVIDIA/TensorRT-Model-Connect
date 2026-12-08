@@ -252,8 +252,10 @@ def _glm_layer(
         graph, normed_mlp, take(weights, f"{p}.mlp.gate_up_proj.weight", (2 * inter, h))
     )
     gate, up = _slice_gate_up(graph, gate_up, seq_len, inter)
-    mlp_act = trt_ops.swiglu(graph, gate, up)
-    mlp_out = trt_ops.linear(graph, mlp_act, take(weights, f"{p}.mlp.down_proj.weight", (h, inter)))
+    mlp_act = trt_ops.swiglu_fp32(graph, gate, up)
+    mlp_out = trt_ops.linear_fp32(
+        graph, mlp_act, take(weights, f"{p}.mlp.down_proj.weight", (h, inter))
+    )
     return trt_ops.residual_add(graph, hidden, mlp_out)
 
 
@@ -319,4 +321,9 @@ def build_text_encoder_plan(
     out = trt_ops.cast(graph, hidden, FP32)
     out.name = "hidden_states"
     graph.network.mark_output(out)
-    trt_ops.write_plan(graph, "text_encoder", destination)
+    trt_ops.write_plan(
+        graph,
+        "text_encoder",
+        destination,
+        expected_max_out={"hidden_states": (1, max_seq_len, h)},
+    )

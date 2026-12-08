@@ -23,8 +23,9 @@ class GlmBpeTokenizer {
     GlmBpeTokenizer(const char* json_bytes, std::size_t json_size, std::int32_t vocab_limit);
 
     // Raw BPE + added-token encoding without post-processor template, bounded by max_tokens.
-    std::vector<std::int32_t> encode_raw_truncated(std::string_view text,
-                                                   std::size_t max_tokens) const;
+    std::vector<std::int32_t>
+    encode_raw_truncated(std::string_view text, std::size_t max_tokens,
+                         std::size_t* furthest_scanned_byte = nullptr) const;
 
     // Matches CogView4Pipeline._get_glm_embeds:
     //   1. Tokenize text (truncating body to max_sequence_length - fixed_template_tokens),

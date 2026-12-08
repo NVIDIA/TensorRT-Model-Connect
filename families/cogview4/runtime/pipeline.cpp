@@ -179,7 +179,8 @@ Pipeline::Pipeline(Engines engines, std::unique_ptr<GlmBpeTokenizer> tokenizer,
         {"seed", ConfigKind::I64, std::int64_t{0},
          "Seed for Gaussian initial latents when initial_latents is empty"},
         {"num_steps", ConfigKind::I64, std::int64_t{config_.scheduler.default_num_steps},
-         "Number of FlowMatch Euler denoising steps"},
+         "FlowMatch Euler denoising steps in [1, num_train_timesteps] yielding strictly decreasing "
+         "float32 sigmas"},
         {"cfg_scale", ConfigKind::F64, config_.scheduler.default_cfg_scale,
          "Classifier-free guidance scale; CFG is active when > 1.0"},
         {"negative_prompt", ConfigKind::String, internal::ConfigValue{kEmpty},
@@ -443,20 +444,8 @@ ImageResult Pipeline::run(const internal::TextToImageRequest& request,
             if (do_cfg) {
                 const auto noise_uncond =
                     predict_velocity(latents, neg_embeds, neg_seq_len, model_t, settings);
-                const double gs = settings.cfg_scale;
-                for (std::size_t i = 0; i < noise_pred.size(); ++i) {
-                    if (!std::isfinite(noise_pred[i]) || !std::isfinite(noise_uncond[i])) {
-                        throw std::runtime_error(
-                            "cogview4 denoiser produced non-finite prediction");
-                    }
-                    const float guided =
-                        static_cast<float>(static_cast<double>(noise_uncond[i]) +
-                                           gs * (static_cast<double>(noise_pred[i]) -
-                                                 static_cast<double>(noise_uncond[i])));
-                    if (!std::isfinite(guided))
-                        throw std::runtime_error("cogview4 CFG guidance overflowed float32");
-                    noise_pred[i] = guided;
-                }
+                apply_cfg_guidance(noise_pred, noise_uncond, settings.cfg_scale,
+                                   config_.compute_dtype);
             }
             apply_euler_step(latents, noise_pred, schedule.sigmas[static_cast<std::size_t>(step)],
                              schedule.sigmas[static_cast<std::size_t>(step + 1)],

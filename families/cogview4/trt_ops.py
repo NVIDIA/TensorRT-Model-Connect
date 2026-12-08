@@ -68,7 +68,12 @@ def add_profile(
     graph.config.add_optimization_profile(profile)
 
 
-def _verify_serialized_plan(graph: Graph, plan: trt.IHostMemory, label: str) -> None:
+def _verify_serialized_plan(
+    graph: Graph,
+    plan: trt.IHostMemory,
+    label: str,
+    expected_max_out: dict[str, tuple[int, ...]] | None = None,
+) -> None:
     """Deserialize ``plan`` and verify I/O names, dtypes, profile bounds, and kMax output shapes."""
     expected_in = {
         graph.network.get_input(i).name: (
@@ -104,7 +109,25 @@ def _verify_serialized_plan(graph: Graph, plan: trt.IHostMemory, label: str) -> 
     if actual_in != expected_in or actual_out != expected_out:
         raise RuntimeError(f"cogview4 {label} serialized engine I/O signature mismatch")
 
-    ctx = engine.create_execution_context()
+    has_dynamic = any(any(d == -1 for d in shape) for _, shape in expected_in.values()) or any(
+        any(d == -1 for d in shape) for _, shape in expected_out.values()
+    )
+    if not has_dynamic:
+        for name, (_, exp_shape) in expected_out.items():
+            if any(d <= 0 for d in exp_shape):
+                raise RuntimeError(
+                    f"cogview4 {label} invalid static output shape {exp_shape} for {name}"
+                )
+        return
+
+    if hasattr(engine, "create_runtime_config"):
+        rt_cfg = engine.create_runtime_config()
+        rt_cfg.set_execution_context_allocation_strategy(
+            trt.ExecutionContextAllocationStrategy.USER_MANAGED
+        )
+        ctx = engine.create_execution_context(rt_cfg)
+    else:
+        ctx = engine.create_execution_context(trt.ExecutionContextAllocationStrategy.USER_MANAGED)
     if ctx is None:
         raise RuntimeError(f"cogview4 {label} failed to create verification execution context")
     for name, (_, shape) in expected_in.items():
@@ -116,10 +139,16 @@ def _verify_serialized_plan(graph: Graph, plan: trt.IHostMemory, label: str) -> 
                 raise RuntimeError(f"cogview4 {label} invalid profile bounds for {name}")
             if not ctx.set_input_shape(name, tuple(int(d) for d in hi)):
                 raise RuntimeError(f"cogview4 {label} failed to set kMax shape on {name}")
+    if expected_max_out is not None and set(expected_max_out.keys()) != set(expected_out.keys()):
+        raise RuntimeError(f"cogview4 {label} expected_max_out keys mismatch serialized outputs")
     for name, (_, exp_shape) in expected_out.items():
         resolved = tuple(int(d) for d in ctx.get_tensor_shape(name))
         if len(resolved) != len(exp_shape) or any(d <= 0 for d in resolved):
             raise RuntimeError(f"cogview4 {label} unresolved output shape {resolved} for {name}")
+        if expected_max_out is not None and resolved != expected_max_out[name]:
+            raise RuntimeError(
+                f"cogview4 {label} output {name} kMax shape {resolved} != {expected_max_out[name]}"
+            )
         for r_d, e_d in zip(resolved, exp_shape):
             if e_d != -1 and r_d != e_d:
                 raise RuntimeError(
@@ -127,16 +156,27 @@ def _verify_serialized_plan(graph: Graph, plan: trt.IHostMemory, label: str) -> 
                 )
 
 
-def serialize(graph: Graph, label: str) -> trt.IHostMemory:
+def serialize(
+    graph: Graph,
+    label: str,
+    *,
+    expected_max_out: dict[str, tuple[int, ...]] | None = None,
+) -> trt.IHostMemory:
     plan = graph.builder.build_serialized_network(graph.network, graph.config)
     if plan is None:
         raise RuntimeError(f"TensorRT failed to build the cogview4 {label} engine")
-    _verify_serialized_plan(graph, plan, label)
+    _verify_serialized_plan(graph, plan, label, expected_max_out=expected_max_out)
     return plan
 
 
-def write_plan(graph: Graph, label: str, destination: BinaryIO) -> None:
-    plan = serialize(graph, label)
+def write_plan(
+    graph: Graph,
+    label: str,
+    destination: BinaryIO,
+    *,
+    expected_max_out: dict[str, tuple[int, ...]] | None = None,
+) -> None:
+    plan = serialize(graph, label, expected_max_out=expected_max_out)
     destination.write(memoryview(plan))
 
 
@@ -314,12 +354,17 @@ def silu(graph: Graph, tensor: trt.ITensor) -> trt.ITensor:
     return cast(graph, mul(graph, wide, sig), tensor.dtype)
 
 
-def swiglu(graph: Graph, gate: trt.ITensor, up: trt.ITensor) -> trt.ITensor:
-    """``up * silu(gate)`` computed in FP32 before casting to ``gate.dtype``."""
+def swiglu_fp32(graph: Graph, gate: trt.ITensor, up: trt.ITensor) -> trt.ITensor:
+    """``up * silu(gate)`` retained in FP32 for an FP32 down-projection."""
     gate_wide = cast(graph, gate, FP32)
     up_wide = cast(graph, up, FP32)
     sig = graph.network.add_activation(gate_wide, trt.ActivationType.SIGMOID).get_output(0)
-    return cast(graph, mul(graph, up_wide, mul(graph, gate_wide, sig)), gate.dtype)
+    return mul(graph, up_wide, mul(graph, gate_wide, sig))
+
+
+def swiglu(graph: Graph, gate: trt.ITensor, up: trt.ITensor) -> trt.ITensor:
+    """``up * silu(gate)`` computed in FP32 before casting to ``gate.dtype``."""
+    return cast(graph, swiglu_fp32(graph, gate, up), gate.dtype)
 
 
 def gelu_tanh(graph: Graph, tensor: trt.ITensor) -> trt.ITensor:
@@ -334,6 +379,83 @@ def gelu_tanh(graph: Graph, tensor: trt.ITensor) -> trt.ITensor:
     return cast(graph, out, tensor.dtype)
 
 
+def prepare_linear_constants(
+    graph: Graph,
+    rank: int,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+) -> tuple[trt.ITensor, trt.ITensor | None]:
+    """Create reusable weight/bias constant tensors once for multi-stream linear layers."""
+    out_features, in_features = weight.shape
+    lead = (1,) * (rank - 2)
+    w_t = np.ascontiguousarray(compute_array(graph, weight).T).reshape(
+        *lead, in_features, out_features
+    )
+    rhs = constant_compute(graph, w_t)
+    bias_t = (
+        constant_compute(graph, np.asarray(bias).reshape(*lead, 1, out_features))
+        if bias is not None
+        else None
+    )
+    return rhs, bias_t
+
+
+def linear_prepared(
+    graph: Graph,
+    tensor: trt.ITensor,
+    rhs: trt.ITensor,
+    bias_t: trt.ITensor | None = None,
+) -> trt.ITensor:
+    in_features = int(rhs.shape[-2])
+    if int(tensor.shape[-1]) != in_features:
+        raise ValueError(f"linear expects {in_features} input features, got {tensor.shape[-1]}")
+    prod = graph.network.add_matrix_multiply(
+        cast(graph, tensor, graph.compute),
+        trt.MatrixOperation.NONE,
+        rhs,
+        trt.MatrixOperation.NONE,
+    ).get_output(0)
+    if bias_t is not None:
+        prod = add(graph, prod, bias_t)
+    return prod
+
+
+def linear_fp32(
+    graph: Graph,
+    tensor_fp32: trt.ITensor,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+) -> trt.ITensor:
+    """FP32 ``tensor_fp32 @ weight.T (+ bias)`` cast back to ``graph.compute``."""
+    out_features, in_features = weight.shape
+    rank = len(tensor_fp32.shape)
+    if int(tensor_fp32.shape[-1]) != in_features:
+        raise ValueError(
+            f"linear_fp32 expects {in_features} input features, got {tensor_fp32.shape[-1]}"
+        )
+    lead = (1,) * (rank - 2)
+    w_f32 = np.ascontiguousarray(np.asarray(weight, dtype=np.float32).T).reshape(
+        *lead, in_features, out_features
+    )
+    if not np.all(np.isfinite(w_f32)):
+        raise ValueError("cogview4 weight contains NaN or Inf in FP32")
+    rhs = constant(graph, w_f32)
+    prod = graph.network.add_matrix_multiply(
+        cast(graph, tensor_fp32, FP32),
+        trt.MatrixOperation.NONE,
+        rhs,
+        trt.MatrixOperation.NONE,
+    ).get_output(0)
+    if bias is not None:
+        b_f32 = np.ascontiguousarray(np.asarray(bias, dtype=np.float32)).reshape(
+            *lead, 1, out_features
+        )
+        if not np.all(np.isfinite(b_f32)):
+            raise ValueError("cogview4 bias contains NaN or Inf in FP32")
+        prod = add(graph, prod, constant(graph, b_f32))
+    return cast(graph, prod, graph.compute)
+
+
 def linear(
     graph: Graph,
     tensor: trt.ITensor,
@@ -341,25 +463,8 @@ def linear(
     bias: np.ndarray | None = None,
 ) -> trt.ITensor:
     """``tensor @ weight.T (+ bias)`` for checkpoint weight ``[out, in]``."""
-    out_features, in_features = weight.shape
-    rank = len(tensor.shape)
-    if int(tensor.shape[-1]) != in_features:
-        raise ValueError(f"linear expects {in_features} input features, got {tensor.shape[-1]}")
-    lead = (1,) * (rank - 2)
-    w_t = np.ascontiguousarray(compute_array(graph, weight).T).reshape(
-        *lead, in_features, out_features
-    )
-    rhs = constant_compute(graph, w_t)
-    prod = graph.network.add_matrix_multiply(
-        cast(graph, tensor, graph.compute),
-        trt.MatrixOperation.NONE,
-        rhs,
-        trt.MatrixOperation.NONE,
-    ).get_output(0)
-    if bias is not None:
-        b = constant_compute(graph, np.asarray(bias).reshape(*lead, 1, out_features))
-        prod = add(graph, prod, b)
-    return prod
+    rhs, bias_t = prepare_linear_constants(graph, len(tensor.shape), weight, bias)
+    return linear_prepared(graph, tensor, rhs, bias_t)
 
 
 def _unit_scale(graph: Graph, wide_fp32: trt.ITensor, axis_mask: int) -> trt.ITensor:

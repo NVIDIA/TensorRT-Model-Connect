@@ -401,9 +401,9 @@ def test_dit_bf16_size_condition_rounding_parity() -> None:
     latents = torch.zeros(1, 4, 4, 4, device="cuda", dtype=torch.bfloat16)
     enc = torch.zeros(1, 16, 32, device="cuda", dtype=torch.bfloat16)
     timestep = torch.tensor([500.0], device="cuda", dtype=torch.float32)
-    # 257.0 and 513.0 are non-representable in BF16 (round to 256.0 and 512.0 in CogView4Pipeline).
+    # 257.0, 513.0, 769.0, and 1025.0 are non-representable in BF16 (round to 256, 512, 768, 1024).
     orig_bf16 = torch.tensor([[1025.0, 769.0]], device="cuda", dtype=torch.bfloat16)
-    targ_bf16 = torch.tensor([[512.0, 512.0]], device="cuda", dtype=torch.bfloat16)
+    targ_bf16 = torch.tensor([[513.0, 769.0]], device="cuda", dtype=torch.bfloat16)
     crop_bf16 = torch.tensor([[257.0, 513.0]], device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
         ref_v = (
@@ -421,8 +421,8 @@ def test_dit_bf16_size_condition_rounding_parity() -> None:
             .numpy()
         )
 
-    # Pass unrounded 257.0 / 513.0 / 1025.0 / 769.0 in FP32; engine must match BF16-rounded reference
-    # and match passing 256.0 / 512.0 / 1024.0 / 768.0 bit-for-bit!
+    # Pass unrounded 257.0 / 513.0 / 769.0 / 1025.0 in FP32; engine must match BF16-rounded reference
+    # and match passing 256.0 / 512.0 / 768.0 / 1024.0 bit-for-bit!
     out_unrounded = _run_trt_engine(
         plan,
         {
@@ -430,7 +430,7 @@ def test_dit_bf16_size_condition_rounding_parity() -> None:
             "encoder_hidden_states": enc.float().cpu().numpy(),
             "timestep": np.array([500.0], dtype=np.float32),
             "original_size": np.array([[1025.0, 769.0]], dtype=np.float32),
-            "target_size": np.array([[512.0, 512.0]], dtype=np.float32),
+            "target_size": np.array([[513.0, 769.0]], dtype=np.float32),
             "crop_coords": np.array([[257.0, 513.0]], dtype=np.float32),
         },
     )["velocity"]
@@ -441,10 +441,11 @@ def test_dit_bf16_size_condition_rounding_parity() -> None:
             "encoder_hidden_states": enc.float().cpu().numpy(),
             "timestep": np.array([500.0], dtype=np.float32),
             "original_size": np.array([[1024.0, 768.0]], dtype=np.float32),
-            "target_size": np.array([[512.0, 512.0]], dtype=np.float32),
+            "target_size": np.array([[512.0, 768.0]], dtype=np.float32),
             "crop_coords": np.array([[256.0, 512.0]], dtype=np.float32),
         },
     )["velocity"]
+    assert out_unrounded.shape == ref_v.shape and out_rounded.shape == ref_v.shape
     np.testing.assert_array_equal(out_unrounded, out_rounded)
     assert np.max(np.abs(out_unrounded - ref_v)) < 5e-2
 
@@ -605,11 +606,16 @@ def test_gelu_tanh_and_swiglu_bf16_precision() -> None:
     x_bf = trt_ops.cast(graph, x_in, trt_ops.BF16)
     u_bf = trt_ops.cast(graph, u_in, trt_ops.BF16)
     g_out = trt_ops.cast(graph, trt_ops.gelu_tanh(graph, x_bf), trt_ops.FP32)
-    s_out = trt_ops.cast(graph, trt_ops.swiglu(graph, x_bf, u_bf), trt_ops.FP32)
+    s_fp32 = trt_ops.swiglu_fp32(graph, x_bf, u_bf)
+    s_out = trt_ops.cast(graph, trt_ops.cast(graph, s_fp32, trt_ops.BF16), trt_ops.FP32)
+    down_w = np.full((1, 8), 1.0e-4, dtype=np.float32)
+    d_out = trt_ops.cast(graph, trt_ops.linear_fp32(graph, s_fp32, down_w), trt_ops.FP32)
     g_out.name = "gelu"
     s_out.name = "swiglu"
+    d_out.name = "swiglu_down"
     graph.network.mark_output(g_out)
     graph.network.mark_output(s_out)
+    graph.network.mark_output(d_out)
     plan = bytes(trt_ops.serialize(graph, "act_precision_test"))
 
     vals = np.array([[-1e14, -50.0, -1.5, 1.25, 1.5, 1.8203125, 1.90625, 1e14]], dtype=np.float32)
@@ -649,3 +655,11 @@ def test_gelu_tanh_and_swiglu_bf16_precision() -> None:
     )
     assert np.max(np.abs(naive_bf16_swiglu - expected_swiglu)) > 0.007
     assert np.max(np.abs(out["swiglu"][:, 2:7] - expected_swiglu)) < 1e-5
+
+    # Two finite BF16 values (3.37e38 -> 3.3762391e38 and 1.0078125) whose FP32 product (3.402616e38)
+    # exceeds BF16 max (3.3895314e38) stay finite through FP32 down-projection (1e-4).
+    huge_gate = np.full((1, 8), 3.37e38, dtype=np.float32)
+    huge_up = np.full((1, 8), 1.0078125, dtype=np.float32)
+    out_huge = _run_trt_engine(plan, {"x": huge_gate, "u": huge_up})
+    assert not np.all(np.isfinite(out_huge["swiglu"]))
+    assert np.all(np.isfinite(out_huge["swiglu_down"]))

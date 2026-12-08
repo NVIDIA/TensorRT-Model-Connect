@@ -37,6 +37,10 @@ std::vector<float> sample_initial_latents(std::uint64_t seed, std::size_t count)
 // Returns true iff v is finite in IEEE binary32 and remains finite after round-to-nearest-even BF16
 // cast.
 bool is_bf16_representable(float v) noexcept;
+float round_to_bf16_rne(float v) noexcept;
+
+void apply_cfg_guidance(std::vector<float>& cond, const std::vector<float>& uncond,
+                        double cfg_scale, DType compute_dtype = DType::kBFloat16);
 
 void apply_euler_step(std::vector<float>& latents, const std::vector<float>& velocity, float sigma,
                       float sigma_next, DType compute_dtype = DType::kBFloat16);

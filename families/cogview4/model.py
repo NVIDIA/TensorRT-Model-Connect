@@ -71,6 +71,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     text_config = parse_text_encoder_config(
         load_json_object(model_dir / "text_encoder" / "config.json", root_dir=model_dir)
     )
+    elem_bytes = 2 if precision == "bf16" else 4
+    expected_embed_bytes = text_config.vocab_size * text_config.hidden_size * elem_bytes
+    if expected_embed_bytes > (16 << 30):
+        raise ValueError(
+            f"cogview4 text_embeddings.bin ({expected_embed_bytes} bytes) exceeds 16 GiB runtime limit"
+        )
     dit_config = parse_dit_config(
         load_json_object(model_dir / "transformer" / "config.json", root_dir=model_dir)
     )
@@ -130,6 +136,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         embed_array = np.ascontiguousarray(embed_weight, dtype=np.float32)
         if not np.all(np.isfinite(embed_array)):
             raise ValueError("cogview4 embed_tokens.weight contains NaN or Inf in FP32")
+    if embed_array.nbytes > (16 << 30):
+        raise ValueError(
+            f"cogview4 text_embeddings.bin ({embed_array.nbytes} bytes) exceeds 16 GiB runtime limit"
+        )
     with writer.open_section("text_embeddings.bin") as section:
         section.write(memoryview(embed_array.view(np.uint8)))
     del embed_weight, embed_array

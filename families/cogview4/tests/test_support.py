@@ -455,6 +455,23 @@ def test_tokenizer_contract_and_template_single_op_guard(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="single-operation"):
         validate_tokenizer_json(bad_tp, 300)
 
+    # Reject repeated TemplateProcessing SpecialToken items expanding prefix beyond 64 IDs.
+    huge_tpl = json.loads(json.dumps(tok_raw))
+    huge_tpl["post_processor"]["processors"][1]["single"] = [
+        {"SpecialToken": {"id": "[gMASK]", "type_id": 0}} for _ in range(65)
+    ] + [{"Sequence": {"id": "A", "type_id": 0}}]
+    with pytest.raises(ValueError, match="limit 64"):
+        validate_tokenizer_json(huge_tpl, 300)
+
+    # TemplateProcessing type_id accepts 65535 and rejects 65536 (matching C++ runtime).
+    max_tid_tpl = json.loads(json.dumps(tok_raw))
+    max_tid_tpl["post_processor"]["processors"][1]["single"][0]["SpecialToken"]["type_id"] = 65535
+    validate_tokenizer_json(max_tid_tpl, 300)
+    bad_tid_tpl = json.loads(json.dumps(tok_raw))
+    bad_tid_tpl["post_processor"]["processors"][1]["single"][0]["SpecialToken"]["type_id"] = 65536
+    with pytest.raises(ValueError, match="type_id"):
+        validate_tokenizer_json(bad_tid_tpl, 300)
+
     # Reject mismatched pad_token in tokenizer_config.json.
     tok_dir = tmp_path / "tokenizer"
     tok_dir.mkdir()
@@ -537,6 +554,31 @@ def test_tokenizer_contract_and_template_single_op_guard(tmp_path: Path) -> None
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="disagrees"):
+        validate_tokenizer_dir(tok_dir, te_cfg)
+
+    # Reject non-canonical added_tokens_decoder keys ("0256") and conflicting special_tokens_map.json.
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "pad_token": "<|endoftext|>",
+                "padding_side": "left",
+                "added_tokens_decoder": {"0256": {"content": "<|endoftext|>", "special": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="canonical ASCII decimal"):
+        validate_tokenizer_dir(tok_dir, te_cfg)
+
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({"pad_token": "<|endoftext|>", "padding_side": "left"}),
+        encoding="utf-8",
+    )
+    (tok_dir / "special_tokens_map.json").write_text(
+        json.dumps({"pad_token": "<sop>"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disagrees with tokenizer_config.json"):
         validate_tokenizer_dir(tok_dir, te_cfg)
 
 

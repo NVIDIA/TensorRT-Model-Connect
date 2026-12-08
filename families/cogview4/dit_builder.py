@@ -169,14 +169,14 @@ def _modulate(
 def _feed_forward(
     graph: Graph,
     tensor: trt.ITensor,
-    w0: np.ndarray,
-    b0: np.ndarray,
-    w2: np.ndarray,
-    b2: np.ndarray,
+    rhs0: trt.ITensor,
+    bias0: trt.ITensor | None,
+    rhs2: trt.ITensor,
+    bias2: trt.ITensor | None,
 ) -> trt.ITensor:
-    h = trt_ops.linear(graph, tensor, w0, b0)
+    h = trt_ops.linear_prepared(graph, tensor, rhs0, bias0)
     h = trt_ops.gelu_tanh(graph, h)
-    return trt_ops.linear(graph, h, w2, b2)
+    return trt_ops.linear_prepared(graph, h, rhs2, bias2)
 
 
 def _transformer_block(
@@ -275,15 +275,23 @@ def _transformer_block(
     hidden = trt_ops.gated_residual_add(graph, hidden, attn_h, gate_msa)
     encoder_hidden = trt_ops.gated_residual_add(graph, encoder_hidden, attn_e, c_gate_msa)
 
-    # 3. Shared FeedForward on both streams
+    # 3. Shared FeedForward on both streams (instantiate projection constants once per block)
     ff_h_in = _modulate(graph, hidden, scale_mlp, shift_mlp)
     ff_e_in = _modulate(graph, encoder_hidden, c_scale_mlp, c_shift_mlp)
-    w0 = take(weights, f"{p}.ff.net.0.proj.weight", (4 * d, d))
-    b0 = take(weights, f"{p}.ff.net.0.proj.bias", (4 * d,))
-    w2 = take(weights, f"{p}.ff.net.2.weight", (d, 4 * d))
-    b2 = take(weights, f"{p}.ff.net.2.bias", (d,))
-    ff_h = _feed_forward(graph, ff_h_in, w0, b0, w2, b2)
-    ff_e = _feed_forward(graph, ff_e_in, w0, b0, w2, b2)
+    rhs0, bias0 = trt_ops.prepare_linear_constants(
+        graph,
+        len(ff_h_in.shape),
+        take(weights, f"{p}.ff.net.0.proj.weight", (4 * d, d)),
+        take(weights, f"{p}.ff.net.0.proj.bias", (4 * d,)),
+    )
+    rhs2, bias2 = trt_ops.prepare_linear_constants(
+        graph,
+        len(ff_h_in.shape),
+        take(weights, f"{p}.ff.net.2.weight", (d, 4 * d)),
+        take(weights, f"{p}.ff.net.2.bias", (d,)),
+    )
+    ff_h = _feed_forward(graph, ff_h_in, rhs0, bias0, rhs2, bias2)
+    ff_e = _feed_forward(graph, ff_e_in, rhs0, bias0, rhs2, bias2)
     hidden = trt_ops.gated_residual_add(graph, hidden, ff_h, gate_mlp)
     encoder_hidden = trt_ops.gated_residual_add(graph, encoder_hidden, ff_e, c_gate_mlp)
     return hidden, encoder_hidden

@@ -53,16 +53,20 @@ def test_schedule_matches_numpy_linspace_and_diffusers_shift() -> None:
             ts, sigmas = compute_t2i_schedule(steps, image_seq_len, sched)
             ref_t = np.linspace(1000.0, 1.0, steps).astype(np.int64).astype(np.float32)
             np.testing.assert_array_equal(np.asarray(ts, dtype=np.float32), ref_t)
-            ref_s = ref_t / 1000.0
+            # Match NumPy 2.x / Diffusers 0.42.1 float32 weak-scalar rounding bit-for-bit.
+            ref_s = ref_t / 1000
             ref_shifted = np.concatenate(
                 [
-                    (mu / (mu + (1.0 / ref_s.astype(np.float64) - 1.0))).astype(np.float32),
+                    np.asarray(mu / (mu + (1 / ref_s - 1) ** 1.0), dtype=np.float32),
                     np.array([0.0], dtype=np.float32),
                 ]
             )
-            np.testing.assert_allclose(
-                np.asarray(sigmas, dtype=np.float32), ref_shifted, rtol=1e-6, atol=1e-6
-            )
+            np.testing.assert_array_equal(np.asarray(sigmas, dtype=np.float32), ref_shifted)
+
+    # Specifically verify timestep 750 on 512x512 (image_seq_len=1024), 25 steps matches Diffusers 0.42.1.
+    ts25, sig25 = compute_t2i_schedule(25, 1024, sched)
+    assert ts25[6] == 750.0
+    assert sig25[6] == float(np.float32(0.8399999141693115))
 
 
 def test_safetensors_header_byte_span_nan_and_traversal_guards(tmp_path: Path) -> None:
@@ -96,6 +100,48 @@ def test_safetensors_header_byte_span_nan_and_traversal_guards(tmp_path: Path) -
     )
     with pytest.raises(ValueError, match="byte span"):
         inspect_headers(bad_span_dir)
+
+    # Reject overlapping tensor spans, interior gaps, and trailing unreferenced bytes; accept adjacent spans.
+    ovl_dir = tmp_path / "overlap_span"
+    ovl_dir.mkdir()
+    ovl_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            "b": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        }
+    ).encode()
+    (ovl_dir / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(ovl_hdr)) + ovl_hdr + b"\x00" * 16
+    )
+    with pytest.raises(ValueError, match="overlaps"):
+        inspect_headers(ovl_dir)
+
+    gap_dir = tmp_path / "gap_span"
+    gap_dir.mkdir()
+    gap_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            "b": {"dtype": "F32", "shape": [4], "data_offsets": [20, 36]},
+        }
+    ).encode()
+    (gap_dir / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(gap_hdr)) + gap_hdr + b"\x00" * 36
+    )
+    with pytest.raises(ValueError, match="gap"):
+        inspect_headers(gap_dir)
+
+    adj_dir = tmp_path / "adjacent_span"
+    adj_dir.mkdir()
+    adj_hdr = json.dumps(
+        {
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [16, 24]},
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+        }
+    ).encode()
+    (adj_dir / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(adj_hdr)) + adj_hdr + b"\x00" * 24
+    )
+    assert inspect_headers(adj_dir) == {"a": ("F32", (4,)), "b": ("F32", (2,))}
 
     # Reject path traversal in shard index.
     for idx_i, bad_shard in enumerate(("../outside.safetensors", "/etc/passwd")):
@@ -167,8 +213,24 @@ def test_safetensors_header_byte_span_nan_and_traversal_guards(tmp_path: Path) -
     hf_comp.mkdir(parents=True)
     blob_file = hf_blobs / "deadbeef"
     save_file({"a": np.zeros((2, 2), dtype=np.float32)}, str(blob_file))
+    blob_idx = hf_blobs / "idxblob"
+    blob_idx.write_text(json.dumps({"_class_name": "CogView4Pipeline"}), encoding="utf-8")
+    (hf_snap / "model_index.json").symlink_to(Path("../../blobs/idxblob"))
     (hf_comp / "diffusion_pytorch_model.safetensors").symlink_to(Path("../../../blobs/deadbeef"))
+    assert load_json_object(hf_snap / "model_index.json", root_dir=hf_snap) == {
+        "_class_name": "CogView4Pipeline"
+    }
     assert inspect_headers(hf_comp, root_dir=hf_snap) == {"a": ("F32", (2, 2))}
+
+    # Snapshot reached through a caller-supplied local directory alias is also recognized.
+    alias_snap = tmp_path / "cogview4_snapshot_alias"
+    alias_snap.symlink_to(hf_snap)
+    assert load_json_object(alias_snap / "model_index.json", root_dir=alias_snap) == {
+        "_class_name": "CogView4Pipeline"
+    }
+    assert inspect_headers(alias_snap / "transformer", root_dir=alias_snap) == {
+        "a": ("F32", (2, 2))
+    }
 
     hf_bad_repo = tmp_path / "models--evil--RedirectedBlobs"
     hf_bad_snap = hf_bad_repo / "snapshots" / "11111111"

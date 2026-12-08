@@ -41,9 +41,39 @@ install(FILES
 )
 
 if(TRTMC_BUILD_TESTS)
-  foreach(_variant IN ITEMS "" "_fma")
-    set(_target "test_cogview4_host${_variant}")
-    set(_test_name "cogview4_host${_variant}")
+  set(_cogview4_enable_fma_test TRUE)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    if(CMAKE_CROSSCOMPILING)
+      set(_cogview4_enable_fma_test FALSE)
+    else()
+      include(CheckCXXSourceRuns)
+      set(_cogview4_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+      set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -O2 -mfma -ffp-contract=fast")
+      check_cxx_source_runs("
+        int main() {
+          volatile double a = 1.25, b = 2.5, c = 0.5;
+          return (__builtin_fma(a, b, c) > 3.6) ? 0 : 1;
+        }
+      " _cogview4_host_supports_fma)
+      set(CMAKE_REQUIRED_FLAGS "${_cogview4_saved_req_flags}")
+      if(NOT _cogview4_host_supports_fma)
+        set(_cogview4_enable_fma_test FALSE)
+      endif()
+    endif()
+  endif()
+
+  set(_cogview4_test_variants "base")
+  if(_cogview4_enable_fma_test)
+    list(APPEND _cogview4_test_variants "_fma")
+  endif()
+
+  foreach(_variant IN LISTS _cogview4_test_variants)
+    set(_suffix "")
+    if(_variant STREQUAL "_fma")
+      set(_suffix "_fma")
+    endif()
+    set(_target "test_cogview4_host${_suffix}")
+    set(_test_name "cogview4_host${_suffix}")
     add_executable(${_target}
       ${PROJECT_SOURCE_DIR}/families/cogview4/tests/cpp/test_cogview4_host.cpp
       runtime_config.cpp

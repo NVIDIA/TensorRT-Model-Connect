@@ -99,6 +99,7 @@ def _parse_fd_header(
     data_bytes = file_size - data_start
 
     parsed: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
+    spans: list[tuple[int, int, str]] = []
     for name, meta in header.items():
         if name == "__metadata__":
             continue
@@ -129,6 +130,17 @@ def _parse_fd_header(
                 f"tensor {name!r} byte span [{start}, {end}) does not match {expected_nbytes} bytes in {label}"
             )
         parsed[name] = (dtype, tuple(dims), data_start + start, expected_nbytes)
+        spans.append((start, end, name))
+
+    spans.sort(key=lambda item: (item[0], item[1]))
+    cursor = 0
+    for start, end, name in spans:
+        if start != cursor:
+            reason = "overlaps previous tensor" if start < cursor else "leaves unreferenced gap"
+            raise ValueError(f"tensor {name!r} byte span [{start}, {end}) {reason} in {label}")
+        cursor = end
+    if cursor != data_bytes:
+        raise ValueError(f"safetensors payload coverage {cursor} != {data_bytes} bytes in {label}")
     return data_start, parsed
 
 

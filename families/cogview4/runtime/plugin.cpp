@@ -30,18 +30,24 @@ void validate_bundle_envelope(const BundleInfo& info) {
     if (info.task != trtmc::internal::ITextToImage::kTask)
         throw std::runtime_error("cogview4 bundle declares unsupported task: " + info.task);
 
-    const std::unordered_set<std::string> expected{
+    const std::unordered_set<std::string> required{
         "runtime.json",      "tokenizer.json", "text_embeddings.bin",
         "text_encoder.plan", "denoiser.plan",  "vae_decoder.plan",
     };
-    if (info.sections.size() != expected.size())
-        throw std::runtime_error("cogview4 bundle has unexpected section count");
     std::unordered_set<std::string> seen;
+    std::size_t required_seen = 0;
     for (const auto& sec : info.sections) {
-        if (sec.length == 0 || expected.count(sec.name) == 0 || !seen.insert(sec.name).second)
-            throw std::runtime_error("cogview4 bundle has unexpected or empty section: " +
-                                     sec.name);
+        if (sec.length == 0 || !seen.insert(sec.name).second) {
+            throw std::runtime_error("cogview4 bundle has duplicate or empty section: " + sec.name);
+        }
+        if (required.count(sec.name) != 0) {
+            ++required_seen;
+        } else if (sec.name != "trtmc.provenance.json") {
+            throw std::runtime_error("cogview4 bundle has unexpected section: " + sec.name);
+        }
     }
+    if (required_seen != required.size())
+        throw std::runtime_error("cogview4 bundle is missing required family sections");
 }
 
 std::vector<char> require_section(const BundleReader& bundle, const char* name,
@@ -86,7 +92,21 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto tok_bytes = require_section(context.reader, "tokenizer.json", 64ULL << 20);
     auto tokenizer = std::make_unique<GlmBpeTokenizer>(tok_bytes.data(), tok_bytes.size(),
                                                        config.text_encoder.vocab_size);
-    auto text_embeddings = require_section(context.reader, "text_embeddings.bin", 16ULL << 30);
+    constexpr std::uint64_t kMaxTextEmbedBytes = 16ULL << 30;
+    const std::uint64_t elem_bytes =
+        (config.text_encoder.embed_dtype == trtmc::DType::kFloat32) ? 4ULL : 2ULL;
+    const std::uint64_t expected_embed_bytes =
+        static_cast<std::uint64_t>(config.text_encoder.vocab_size) *
+        static_cast<std::uint64_t>(config.text_encoder.hidden_size) * elem_bytes;
+    if (expected_embed_bytes > kMaxTextEmbedBytes) {
+        throw std::runtime_error("cogview4 text_embeddings.bin exceeds 16 GiB runtime limit");
+    }
+    const auto* embed_sec = context.reader.find_section("text_embeddings.bin");
+    if (embed_sec == nullptr || embed_sec->length != expected_embed_bytes) {
+        throw std::runtime_error("cogview4 text_embeddings.bin size mismatch before engine load");
+    }
+    auto text_embeddings =
+        require_section(context.reader, "text_embeddings.bin", expected_embed_bytes);
 
     cudaStream_t raw_stream = nullptr;
     if (cudaStreamCreateWithFlags(&raw_stream, cudaStreamNonBlocking) != cudaSuccess)

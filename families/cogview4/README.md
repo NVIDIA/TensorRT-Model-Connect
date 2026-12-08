@@ -15,7 +15,7 @@ Supported build precisions are `bf16` (default) and `fp32`.
 ## Runtime Config Fields
 
 - `seed` (`int64`, default `0`): seed for Gaussian initial latents when `initial_latents` is empty.
-- `num_steps` (`int64`, default `50`): FlowMatch Euler denoising steps in `[1, num_train_timesteps]`.
+- `num_steps` (`int64`, default `50`): FlowMatch Euler denoising steps in `[1, num_train_timesteps]`; an override must also produce strictly decreasing truncated timesteps and strictly decreasing float32 shifted sigmas or the scheduler rejects it.
 - `cfg_scale` (`float64`, default `5.0`): classifier-free guidance scale (active when `> 1.0`).
 - `negative_prompt` (`string`, default `""`): negative prompt encoded when `cfg_scale > 1.0`.
 - `height`, `width` (`int64`): fixed output dimensions of the built bundle.
