@@ -195,8 +195,16 @@ def reference(root, case):
 
 
 def check_small_math():
+    from huggingface_hub import snapshot_download
+    from kernels import get_local_kernel
+    from transformers.integrations.hub_kernels import _KERNEL_MODULE_MAPPING
+
     from families.mimo_v2_flash.tests.math_check import check_math
 
+    (dependency,) = MANIFEST["hf_dependencies"]
+    snapshot = snapshot_download(**dependency, local_files_only=True)
+    # Transformers 5.19 checks this cache before looking up a Hub kernel.
+    _KERNEL_MODULE_MAPPING["finegrained-fp8"] = get_local_kernel(Path(snapshot))
     check_math()
 
 

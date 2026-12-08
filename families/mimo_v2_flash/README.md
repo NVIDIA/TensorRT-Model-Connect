@@ -8,9 +8,9 @@ parameters use BF16; normalization reductions, routing and expert accumulation
 use the reference FP32 boundaries.
 
 Install this directory's requirements in the builder and reference environment.
-The original Transformers reference also needs version 4 of
-`kernels-community/finegrained-fp8` cached before running offline. The reference
-uses Transformers 5.19.0's built-in MiMo implementation. Its loader explicitly
+Cache the manifest-pinned version 4 snapshot of
+`kernels-community/finegrained-fp8` before running offline. The test registers
+the local kernel for Transformers 5.19.0's built-in MiMo reference. Its loader
 keeps `lm_head` unquantized because the published checkpoint stores that head in
 BF16 without an FP8 scale tensor. MTP weights are outside this greedy decoder's
 scope.

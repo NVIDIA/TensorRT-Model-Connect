@@ -2,6 +2,12 @@
   "name": "mimo-v2-flash",
   "hf_id": "XiaomiMiMo/MiMo-V2-Flash",
   "hf_revision": "8b60b288e8325b7890fcdfe32bbb1d172c591a2d",
+  "hf_dependencies": [
+    {
+      "repo_id": "kernels-community/finegrained-fp8",
+      "revision": "3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8"
+    }
+  ],
   "bundle": "mimo-v2-flash.bundle",
   "family": "mimo_v2_flash",
   "task": "text_generation",
