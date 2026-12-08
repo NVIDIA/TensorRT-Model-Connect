@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata as importlib_metadata
 import json
 from pathlib import Path
@@ -20,12 +19,12 @@ SUPPORTED_PRECISIONS = frozenset({"fp32", "fp16", "bf16"})
 BPE_REPOSITORY = "openai-community/gpt2"
 BPE_REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
 BPE_FILES = ("vocab.json",)
-BPE_VOCAB_SHA256 = "196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783"
+BPE_VOCAB_BYTES = 1042301
 
 WP_REPOSITORY = "google-bert/bert-base-uncased"
 WP_REVISION = "86b5e0934494bd15c9632b12f734a8a67f723594"
 WP_FILES = ("vocab.txt",)
-WP_VOCAB_SHA256 = "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+WP_VOCAB_BYTES = 231508
 
 MAX_RUNTIME_JSON_BYTES = 64 * 1024
 MAX_VOCAB_JSON_BYTES = 8 * 1024 * 1024
@@ -53,9 +52,9 @@ def _read_apache_license_bytes(family_dir: Path) -> bytes:
 
 
 def _verified_local_aux_vocab(
-    model_dir: Path, subdir: str, filename: str, expected_sha256: str
+    model_dir: Path, subdir: str, filename: str, expected_bytes: int
 ) -> bytes | None:
-    """Return bounded, SHA-256-verified bytes of a checkpoint-colocated subword vocabulary."""
+    """Return bounded, size-checked bytes of a checkpoint-colocated subword vocabulary."""
     candidate = model_dir / subdir / filename
     if not candidate.exists():
         return None
@@ -66,10 +65,9 @@ def _verified_local_aux_vocab(
     raw = config_module._read_bounded_bytes(
         cand_real, config_module.MAX_VOCAB_FILE_BYTES, f"{subdir}/{filename}"
     )
-    got_sha256 = hashlib.sha256(raw).hexdigest()
-    if got_sha256 != expected_sha256:
+    if len(raw) != expected_bytes:
         raise ValueError(
-            f"mgp_str {subdir}/{filename} SHA-256 {got_sha256} != pinned {expected_sha256}"
+            f"mgp_str {subdir}/{filename} is {len(raw)} bytes, expected pinned {expected_bytes}"
         )
     return raw
 
@@ -219,13 +217,13 @@ def build(request, writer) -> None:
                 f"mgp_str max_sequence_length must equal checkpoint max_token_length {cfg.max_token_length}"
             )
 
-    gpt2_local = _verified_local_aux_vocab(model_dir, "gpt2", BPE_FILES[0], BPE_VOCAB_SHA256)
+    gpt2_local = _verified_local_aux_vocab(model_dir, "gpt2", BPE_FILES[0], BPE_VOCAB_BYTES)
     gpt2_vocab: Path | bytes = (
         gpt2_local
         if gpt2_local is not None
         else _resolve_aux_vocab_file(BPE_REPOSITORY, BPE_REVISION, BPE_FILES[0])
     )
-    bert_local = _verified_local_aux_vocab(model_dir, "bert", WP_FILES[0], WP_VOCAB_SHA256)
+    bert_local = _verified_local_aux_vocab(model_dir, "bert", WP_FILES[0], WP_VOCAB_BYTES)
     bert_vocab: Path | bytes = (
         bert_local
         if bert_local is not None

@@ -53,7 +53,7 @@ def load_reference_model(model_source: str | Path, **pretrained_kwargs: Any):
         hidden_size=cfg.hidden_size,
         num_hidden_layers=cfg.num_hidden_layers,
         num_attention_heads=cfg.num_attention_heads,
-        mlp_ratio=cfg.mlp_hidden_dim / cfg.hidden_size,
+        mlp_ratio=cfg.mlp_ratio,
         qkv_bias=cfg.qkv_bias,
         layer_norm_eps=cfg.layer_norm_eps,
         drop_rate=0.0,
@@ -70,6 +70,9 @@ def load_reference_model(model_source: str | Path, **pretrained_kwargs: Any):
 
 
 def _load_pinned_processor(model_source: str, **pretrained_kwargs: Any):
+    import shutil
+    import tempfile
+
     from huggingface_hub import snapshot_download
     from transformers import (
         BertTokenizerFast,
@@ -82,28 +85,62 @@ def _load_pinned_processor(model_source: str, **pretrained_kwargs: Any):
 
     local_only = bool(pretrained_kwargs.get("local_files_only", False))
     model_dir = _resolve_model_dir(model_source, **pretrained_kwargs)
-    gpt2_dir = snapshot_download(
-        repo_id=BPE_REPOSITORY,
-        revision=BPE_REVISION,
-        allow_patterns=[
-            "config.json",
-            "vocab.json",
-            "merges.txt",
-            "tokenizer.json",
-            "tokenizer_config.json",
-        ],
-        local_files_only=local_only,
+    bpe_files = (
+        "config.json",
+        "vocab.json",
+        "merges.txt",
+        "tokenizer.json",
+        "tokenizer_config.json",
     )
-    bert_dir = snapshot_download(
-        repo_id=WP_REPOSITORY,
-        revision=WP_REVISION,
-        allow_patterns=["config.json", "vocab.txt", "tokenizer.json", "tokenizer_config.json"],
-        local_files_only=local_only,
+    wp_files = ("config.json", "vocab.txt", "tokenizer.json", "tokenizer_config.json")
+    gpt2_dir = Path(
+        snapshot_download(
+            repo_id=BPE_REPOSITORY,
+            revision=BPE_REVISION,
+            allow_patterns=list(bpe_files),
+            local_files_only=local_only,
+        )
     )
-    image_processor = ViTImageProcessor.from_pretrained(str(model_dir), local_files_only=True)
-    char_tokenizer = MgpstrTokenizer.from_pretrained(str(model_dir), local_files_only=True)
-    bpe_tokenizer = GPT2TokenizerFast.from_pretrained(gpt2_dir, local_files_only=local_only)
-    wp_tokenizer = BertTokenizerFast.from_pretrained(bert_dir, local_files_only=local_only)
+    bert_dir = Path(
+        snapshot_download(
+            repo_id=WP_REPOSITORY,
+            revision=WP_REVISION,
+            allow_patterns=list(wp_files),
+            local_files_only=local_only,
+        )
+    )
+    stage_root = Path(tempfile.mkdtemp(prefix="mgp_str_ref_proc_"))
+    try:
+        ckpt_iso = stage_root / "ckpt"
+        bpe_iso = stage_root / "gpt2"
+        wp_iso = stage_root / "bert"
+        ckpt_iso.mkdir()
+        bpe_iso.mkdir()
+        wp_iso.mkdir()
+        for fn in ("config.json", "preprocessor_config.json", "vocab.json"):
+            (ckpt_iso / fn).write_bytes(
+                config_module._read_bounded_bytes(
+                    model_dir / fn, config_module.MAX_VOCAB_FILE_BYTES, fn
+                )
+            )
+        for fn in bpe_files:
+            (bpe_iso / fn).write_bytes(
+                config_module._read_bounded_bytes(
+                    gpt2_dir / fn, config_module.MAX_VOCAB_FILE_BYTES, f"gpt2/{fn}"
+                )
+            )
+        for fn in wp_files:
+            (wp_iso / fn).write_bytes(
+                config_module._read_bounded_bytes(
+                    bert_dir / fn, config_module.MAX_VOCAB_FILE_BYTES, f"bert/{fn}"
+                )
+            )
+        image_processor = ViTImageProcessor.from_pretrained(str(ckpt_iso), local_files_only=True)
+        char_tokenizer = MgpstrTokenizer.from_pretrained(str(ckpt_iso), local_files_only=True)
+        bpe_tokenizer = GPT2TokenizerFast.from_pretrained(str(bpe_iso), local_files_only=True)
+        wp_tokenizer = BertTokenizerFast.from_pretrained(str(wp_iso), local_files_only=True)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
     processor = MgpstrProcessor.__new__(MgpstrProcessor)
     processor.char_tokenizer = char_tokenizer
@@ -143,5 +180,7 @@ class Adapter:
 
         logits, model_ms = self.host.timed(forward)
         fp32_logits = tuple(tensor.float().cpu() for tensor in logits)
+        if not all(bool(torch.isfinite(t).all()) for t in fp32_logits):
+            raise self.host.Error("mgp_str reference produced non-finite logits")
         text = self.processor.batch_decode(fp32_logits)["generated_text"][0]
         return self.host.invocation({"text": text, "token_ids": [], "output_tokens": 0}, model_ms)

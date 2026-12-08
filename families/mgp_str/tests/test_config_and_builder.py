@@ -241,6 +241,10 @@ def test_config_rejects_invalid_values(tmp_path: Path, overrides: dict, match: s
         ({"feature_extractor_type": "CLIPImageProcessor"}, "ViTImageProcessor"),
         ({"image_processor_type": "ViTImageProcessor", "feature_extractor_type": None}, "null"),
         ({"do_normalize": True, "image_mean": [10**400, 0.0, 0.0]}, "overflows"),
+        (
+            {"do_normalize": True, "image_mean": [int(np.finfo(np.float32).max) + 1, 0.0, 0.0]},
+            "overflows",
+        ),
         ({"do_resize": False}, "do_resize=true"),
         ({"do_rescale": False}, "do_rescale=true"),
         ({"resample": 1}, "resample"),
@@ -554,10 +558,9 @@ def test_e2e_selector_rejects_empty_explicit_match() -> None:
 def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import hashlib
-
     repo_root = Path(model_mod.__file__).resolve().parents[2]
     from families.mgp_str.reference import prepare as prep_mod
+    from families.mgp_str.reference.adapter import load_reference_model
     from families.mgp_str.tests import common as e2e_common
     from tools.community_gpu_ci import family_plan
 
@@ -571,6 +574,7 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     import sys
 
     import families.mgp_str as mgp_pkg
+    import transformers
     from tokenizers import Tokenizer
     from tokenizers.models import BPE, WordPiece
     from tensorrt_model_connect import build as public_build
@@ -605,31 +609,38 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
         "tokenizer.json": bert_tok_json,
         "tokenizer_config.json": b'{"tokenizer_class": "BertTokenizer", "do_lower_case": true}',
     }
-    fake_hashes = {}
+    fake_sizes = {}
     for fn, payload in bpe_payloads.items():
         (ext_dir / "gpt2" / fn).write_bytes(payload)
-        fake_hashes[f"gpt2/{fn}"] = hashlib.sha256(payload).hexdigest()
+        fake_sizes[f"gpt2/{fn}"] = len(payload)
     for fn, payload in wp_payloads.items():
         (ext_dir / "bert" / fn).write_bytes(payload)
-        fake_hashes[f"bert/{fn}"] = hashlib.sha256(payload).hexdigest()
+        fake_sizes[f"bert/{fn}"] = len(payload)
 
-    monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_SHA256", fake_hashes)
-    monkeypatch.setattr(model_mod, "BPE_VOCAB_SHA256", fake_hashes["gpt2/vocab.json"])
-    monkeypatch.setattr(model_mod, "WP_VOCAB_SHA256", fake_hashes["bert/vocab.txt"])
+    monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_BYTES", fake_sizes)
+    monkeypatch.setattr(model_mod, "BPE_VOCAB_BYTES", fake_sizes["gpt2/vocab.json"])
+    monkeypatch.setattr(model_mod, "WP_VOCAB_BYTES", fake_sizes["bert/vocab.txt"])
+    monkeypatch.delenv("TRTMC_MGP_STR_CHECKPOINT_DIR", raising=False)
     monkeypatch.setenv("TRTMC_MGP_STR_MODEL_DIR", str(ext_dir))
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor_cache"))
+
+    pinned_rev = "5d06493b6b2a8c4c023d2c030175c03be30f4202"
 
     def snapshot_only_main_ckpt(
         repo_id, revision=None, allow_patterns=None, local_files_only=False
     ):
         assert local_files_only is True
         if repo_id == "alibaba-damo/mgp-str-base":
+            assert revision == pinned_rev
+            assert set(allow_patterns or ()) == set(e2e_common.CHECKPOINT_FILES)
             return str(ckpt)
         raise LocalEntryNotFoundError(f"empty HF cache has no {repo_id}")
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_only_main_ckpt)
-    manifest = {"hf_id": "alibaba-damo/mgp-str-base", "hf_revision": "5d06493b"}
+    manifest = {"hf_id": "alibaba-damo/mgp-str-base", "hf_revision": pinned_rev}
     resolved_dir = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work")
+    resolved_dir2 = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work")
+    assert resolved_dir != resolved_dir2
     assert not (resolved_dir / "gpt2" / "added_tokens.json").exists()
 
     stub = SimpleNamespace(build_engine=lambda *_a, **_kw: b"PLAN")
@@ -647,6 +658,18 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     )
     assert built_bundle.is_file()
 
+    # Separately verify load_pinned_processor isolates allowlisted files even if an extra sidecar sits in the overlay.
+    (resolved_dir / "gpt2" / "added_tokens.json").write_text(
+        '{"<injected2>": 99998}', encoding="utf-8"
+    )
+    seen_gpt2_files: list[set[str]] = []
+    orig_gpt2_from_pretrained = transformers.GPT2TokenizerFast.from_pretrained
+
+    def spy_gpt2_from_pretrained(directory, *args, **kwargs):
+        seen_gpt2_files.append({p.name for p in Path(directory).iterdir()})
+        return orig_gpt2_from_pretrained(directory, *args, **kwargs)
+
+    monkeypatch.setattr(transformers.GPT2TokenizerFast, "from_pretrained", spy_gpt2_from_pretrained)
     proc = e2e_common.load_pinned_processor(
         resolved_dir,
         [
@@ -654,7 +677,17 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
             {"repo_id": "google-bert/bert-base-uncased", "revision": model_mod.WP_REVISION},
         ],
     )
-    assert "<injected>" not in proc.bpe_tokenizer.get_vocab()
+    assert seen_gpt2_files == [set(prep_mod.BPE_TOKENIZER_FILES)]
+    assert "<injected2>" not in proc.bpe_tokenizer.get_vocab()
+
+    # Verify fractional mlp_ratio (e.g. hidden_size=56, mlp_ratio=1.09 -> mlp_hidden_dim=61) round-trips in load_reference_model.
+    frac_ckpt = _write_checkpoint(
+        tmp_path / "frac_mlp_ckpt",
+        config_overrides={"hidden_size": 56, "num_attention_heads": 1, "mlp_ratio": 1.09},
+        with_weights=True,
+    )
+    frac_model = load_reference_model(frac_ckpt, local_files_only=True)
+    assert frac_model.config.mlp_ratio == 1.09
 
     broken_dir = tmp_path / "broken_override"
     broken_dir.mkdir()

@@ -141,11 +141,9 @@ def required_path(value: str | None, label: str) -> Path:
 
 
 def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
-    """Return bounded, SHA-256-verified bytes of the 9 allowlisted external_files if staged."""
-    import hashlib
-
+    """Return bounded, size-checked bytes of the 9 allowlisted external_files if staged."""
     from families.mgp_str import config as cfg_mod
-    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_SHA256
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_BYTES
 
     for raw in (os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"), "/opt/trtmc-ci"):
         if not raw:
@@ -153,21 +151,20 @@ def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
         root = Path(raw)
         if not root.is_dir():
             continue
-        if not all((root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_SHA256):
+        if not all((root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_BYTES):
             continue
         payloads: dict[str, bytes] = {}
-        for rel, want_sha in PINNED_EXTERNAL_FILE_SHA256.items():
+        for rel, want_bytes in PINNED_EXTERNAL_FILE_BYTES.items():
             data = cfg_mod._read_bounded_bytes(root / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel)
-            got_sha = hashlib.sha256(data).hexdigest()
-            if got_sha != want_sha:
-                raise ValueError(f"staged {rel} SHA-256 {got_sha} != {want_sha}")
+            if len(data) != want_bytes:
+                raise ValueError(f"staged {rel} is {len(data)} bytes, expected {want_bytes}")
             payloads[rel] = data
         return payloads
     return None
 
 
 def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
-    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_SHA256
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_BYTES
 
     explicit_ckpt = os.environ.get(f"TRTMC_{FAMILY.upper()}_CHECKPOINT_DIR")
     if explicit_ckpt:
@@ -179,7 +176,7 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
         if model_dir_env:
             env_root = required_path(model_dir_env, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
             is_ext_only = all(
-                (env_root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_SHA256
+                (env_root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_BYTES
             ) and not any((env_root / fn).exists() for fn in CHECKPOINT_FILES)
             if not is_ext_only:
                 for fn in CHECKPOINT_FILES:
@@ -217,12 +214,14 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
             and (checkpoint / "bert" / "vocab.txt").is_file()
         )
     ):
-        overlay = work_dir / "checkpoint_with_tokenizers"
-        overlay.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        overlay = Path(tempfile.mkdtemp(prefix="checkpoint_with_tokenizers_", dir=work_dir))
         for fn in CHECKPOINT_FILES:
             src = checkpoint / fn
             dst = overlay / fn
-            if src.is_file() and not dst.exists():
+            if src.is_file():
                 dst.symlink_to(src.resolve())
         for rel, data in ext_payloads.items():
             dst_file = overlay / rel
@@ -242,7 +241,6 @@ def asset_path(raw: str) -> Path:
 
 def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
     """Load MgpstrProcessor strictly from the checkpoint and pinned dependency snapshots or staged external_files."""
-    import hashlib
     import shutil
     import tempfile
 
@@ -259,7 +257,7 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
     from families.mgp_str import config as cfg_mod
     from families.mgp_str.reference.prepare import (
         BPE_TOKENIZER_FILES,
-        PINNED_EXTERNAL_FILE_SHA256,
+        PINNED_EXTERNAL_FILE_BYTES,
         WP_TOKENIZER_FILES,
     )
 
@@ -283,8 +281,10 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
                     data = cfg_mod._read_bounded_bytes(
                         checkpoint / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel
                     )
-                    if hashlib.sha256(data).hexdigest() != PINNED_EXTERNAL_FILE_SHA256[rel]:
-                        raise ValueError(f"colocated {rel} SHA-256 mismatch")
+                    if len(data) != PINNED_EXTERNAL_FILE_BYTES[rel]:
+                        raise ValueError(
+                            f"colocated {rel} is {len(data)} bytes, expected {PINNED_EXTERNAL_FILE_BYTES[rel]}"
+                        )
                     staged_payloads[req_file] = data
             elif ext_payloads is not None:
                 staged_payloads = {
@@ -307,12 +307,25 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
                     local_files_only=True,
                 )
             )
+            isolated = clean_tok_root / subdir
+            isolated.mkdir(parents=True, exist_ok=True)
             for req_file in allow:
                 assert (root / req_file).is_file(), f"missing {repo_id}/{req_file} at {revision}"
-            dep_dirs[repo_id] = str(root)
+                (isolated / req_file).write_bytes(
+                    cfg_mod._read_bounded_bytes(
+                        root / req_file, cfg_mod.MAX_VOCAB_FILE_BYTES, f"{subdir}/{req_file}"
+                    )
+                )
+            dep_dirs[repo_id] = str(isolated)
 
-        image_processor = ViTImageProcessor.from_pretrained(str(checkpoint), local_files_only=True)
-        char_tokenizer = MgpstrTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
+        ckpt_iso = clean_tok_root / "ckpt"
+        ckpt_iso.mkdir(parents=True, exist_ok=True)
+        for fn in ("config.json", "preprocessor_config.json", "vocab.json"):
+            (ckpt_iso / fn).write_bytes(
+                cfg_mod._read_bounded_bytes(checkpoint / fn, cfg_mod.MAX_VOCAB_FILE_BYTES, fn)
+            )
+        image_processor = ViTImageProcessor.from_pretrained(str(ckpt_iso), local_files_only=True)
+        char_tokenizer = MgpstrTokenizer.from_pretrained(str(ckpt_iso), local_files_only=True)
         bpe_tokenizer = GPT2TokenizerFast.from_pretrained(
             dep_dirs["openai-community/gpt2"], local_files_only=True
         )

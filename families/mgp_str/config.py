@@ -69,6 +69,7 @@ class MgpstrBundleConfig:
     qkv_bias: bool
     layer_norm_eps: float
     preprocess: PreprocessConfig
+    mlp_ratio: float = 4.0
 
     @property
     def head_dim(self) -> int:
@@ -196,17 +197,22 @@ def _parse_hw(value: Any, key: str, *, maximum: int) -> tuple[int, int]:
 
 def _parse_triple(obj: dict[str, Any], key: str, default: float) -> tuple[float, float, float]:
     raw = _get(obj, key, [default, default, default])
-    try:
-        if type(raw) in (int, float):
-            values = [float(raw)] * 3
-        elif isinstance(raw, list) and len(raw) == 3 and all(type(x) in (int, float) for x in raw):
-            values = [float(x) for x in raw]
-        else:
-            raise ValueError(
-                f"mgp_str preprocessor {key}={raw!r} must be a number or 3-element list"
-            )
-    except OverflowError as error:
-        raise ValueError(f"mgp_str preprocessor {key} overflows float32") from error
+    f32_max = float(np.finfo(np.float32).max)
+    f32_max_int = int(f32_max)
+    items = (
+        [raw] * 3
+        if type(raw) in (int, float)
+        else raw
+        if isinstance(raw, list) and len(raw) == 3 and all(type(x) in (int, float) for x in raw)
+        else None
+    )
+    if items is None:
+        raise ValueError(f"mgp_str preprocessor {key}={raw!r} must be a number or 3-element list")
+    values: list[float] = []
+    for item in items:
+        if type(item) is int and abs(item) > f32_max_int:
+            raise ValueError(f"mgp_str preprocessor {key} overflows float32")
+        values.append(float(item))
     result: list[float] = []
     f32_max = float(np.finfo(np.float32).max)
     for item in values:
@@ -439,6 +445,7 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
         qkv_bias=qkv_bias,
         layer_norm_eps=eps_f32,
         preprocess=preprocess,
+        mlp_ratio=mlp_ratio,
     )
     total_fp32_bytes = sum(math.prod(s) * 4 for s in expected_weight_shapes(resolved).values())
     if total_fp32_bytes > MAX_FP32_WEIGHT_BYTES:
