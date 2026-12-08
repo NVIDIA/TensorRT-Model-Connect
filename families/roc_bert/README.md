@@ -33,6 +33,12 @@ and omit auxiliary shape/pronunciation modalities (`0` when concatenated, omitte
 
 ## Usage
 
+Install the family build dependency before building a bundle from a clean wheel environment:
+
+```bash
+python3 -m pip install -r families/roc_bert/requirements.txt
+```
+
 Bundles embed a serialized TensorRT plan (`engine.plan`) and follow the repository's standard
 bundle trust boundary: only load `.bundle` artifacts produced by trusted builds.
 
@@ -47,3 +53,12 @@ trtmc encode roc-bert-base-zh.bundle --task masked_text_to_token_scores --text "
 trtmc encode roc-bert-base-zh.bundle --task text_to_pooled_features --text "巴黎是法国的首都。"
 trtmc encode roc-bert-base-zh.bundle --task text_to_token_features --text "巴黎是法国的首都。"
 ```
+
+## Validation Checkpoint Staging
+
+End-to-end tests (`families/roc_bert/tests/test_e2e.py`) run offline (`local_files_only=True`).
+Before running local E2E validation, stage the pinned checkpoint in one of two ways:
+
+- Populate the local Hugging Face cache with `weiweishi/roc-bert-base-zh` at revision
+  `0348c672af2fc2aea383cd1275e43398e7a1ebd1`.
+- Or set `TRTMC_ROC_BERT_MODEL_DIR` to a local directory containing that snapshot.

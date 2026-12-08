@@ -17,8 +17,13 @@
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unicode/utf16.h>
+#include <unicode/uvernum.h>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+static_assert(U_ICU_VERSION_MAJOR_NUM >= 72,
+              "RoCBert tokenizer requires ICU >= 72 (Unicode >= 15.0)");
 
 namespace trtmc::roc_bert {
 namespace {
@@ -142,10 +147,20 @@ std::size_t shrink_utf8(std::string_view word, std::size_t start, std::size_t en
     return pos;
 }
 
+// Match Python 3.12 (Unicode 15.0.0) assignment used by the Transformers 5.2.0 reference:
+// code points assigned after Unicode 15.0 (such as U+2FFC, added in Unicode 15.1) are Cn there.
+bool is_unassigned_in_unicode_15_0(char32_t cp) {
+    UVersionInfo age{};
+    u_charAge(static_cast<UChar32>(cp), age);
+    return age[0] > 15 || (age[0] == 15 && age[1] > 0);
+}
+
 // Match transformers.tokenization_python._is_control: category starts with 'C', except \t, \n, \r.
 bool is_bert_control(char32_t cp) {
     if (cp == '\t' || cp == '\n' || cp == '\r')
         return false;
+    if (is_unassigned_in_unicode_15_0(cp))
+        return true;
     const auto cat = u_charType(static_cast<UChar32>(cp));
     return cat == U_CONTROL_CHAR || cat == U_FORMAT_CHAR || cat == U_SURROGATE ||
            cat == U_PRIVATE_USE_CHAR || cat == U_UNASSIGNED;
@@ -155,6 +170,8 @@ bool is_bert_control(char32_t cp) {
 bool is_bert_whitespace(char32_t cp) {
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r')
         return true;
+    if (is_unassigned_in_unicode_15_0(cp))
+        return false;
     return u_charType(static_cast<UChar32>(cp)) == U_SPACE_SEPARATOR;
 }
 
@@ -162,6 +179,8 @@ bool is_bert_whitespace(char32_t cp) {
 bool is_python_split_whitespace(char32_t cp) {
     if ((cp >= 0x1C && cp <= 0x1F) || cp == 0x85)
         return true;
+    if (is_unassigned_in_unicode_15_0(cp))
+        return false;
     return u_isUWhiteSpace(static_cast<UChar32>(cp)) != 0;
 }
 
@@ -170,7 +189,48 @@ bool is_bert_punctuation(char32_t cp) {
     if ((cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) ||
         (cp >= 123 && cp <= 126))
         return true;
+    if (is_unassigned_in_unicode_15_0(cp))
+        return false;
     return (U_GET_GC_MASK(static_cast<UChar32>(cp)) & U_GC_P_MASK) != 0;
+}
+
+std::string nfc_utf8(std::string_view input);
+std::string lowercase_utf8(std::string_view input);
+std::string strip_accents_utf8(std::string_view input);
+
+// Count guaranteed pieces contributed by one complete NFC normalization unit (`unit`, bounded by
+// NFC starter boundaries on both sides) after NFC + configured lowercasing/accent stripping.
+std::pair<std::size_t, bool> unit_nfc_piece_counts(std::string_view unit, bool do_lower_case,
+                                                   bool strip_accents) {
+    if (unit.empty())
+        return {0, false};
+    if (unit.size() == 1 && static_cast<unsigned char>(unit[0]) < 0x80) {
+        const auto cp = static_cast<char32_t>(static_cast<unsigned char>(unit[0]));
+        if (is_bert_punctuation(cp))
+            return {1, false};
+        if (!is_python_split_whitespace(cp))
+            return {0, true};
+        return {0, false};
+    }
+    std::string norm = nfc_utf8(unit);
+    if (do_lower_case)
+        norm = lowercase_utf8(norm);
+    if (strip_accents)
+        norm = strip_accents_utf8(norm);
+    std::size_t cur = 0;
+    std::size_t punc_count = 0;
+    bool has_word = false;
+    while (cur < norm.size()) {
+        const char32_t ncp = next_codepoint(norm, cur);
+        if (is_bert_punctuation(ncp)) {
+            ++punc_count;
+        } else if (u_getCombiningClass(static_cast<UChar32>(ncp)) == 0 &&
+                   (U_GET_GC_MASK(static_cast<UChar32>(ncp)) & U_GC_M_MASK) == 0 &&
+                   !is_python_split_whitespace(ncp)) {
+            has_word = true;
+        }
+    }
+    return {punc_count, has_word};
 }
 
 template <typename Callback>
@@ -461,11 +521,25 @@ RoCBertTokenizer::load(const char* json_data, std::size_t json_size,
     }
     tok->all_never_split_ = tok->basic_never_split_;
     tok->all_never_split_.insert(tok->special_tokens_.begin(), tok->special_tokens_.end());
+    for (const auto& raw_prot : tok->all_never_split_) {
+        for (const auto& form : {raw_prot, nfc_utf8(raw_prot)}) {
+            std::size_t pcur = 0;
+            std::size_t pcount = 0;
+            while (pcur < form.size()) {
+                const char32_t pcp = next_codepoint(form, pcur);
+                if (is_bert_punctuation(pcp))
+                    ++pcount;
+            }
+            tok->max_protected_punc_count_ = std::max(tok->max_protected_punc_count_, pcount);
+        }
+    }
     return tok;
 }
 
 void RoCBertTokenizer::append_token(std::string_view token, std::size_t max_body_tokens,
-                                    EncodedTriplet& out) const {
+                                    EncodedTriplet& out, std::size_t* processed_pieces) const {
+    if (processed_pieces != nullptr)
+        ++(*processed_pieces);
     if (out.input_ids.size() - 1 >= max_body_tokens)
         throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
     const std::string key(token);
@@ -480,22 +554,26 @@ void RoCBertTokenizer::append_token(std::string_view token, std::size_t max_body
 }
 
 void RoCBertTokenizer::emit_basic_piece(std::string_view piece, std::size_t max_body_tokens,
-                                        EncodedTriplet& out) const {
+                                        EncodedTriplet& out, std::size_t* processed_pieces) const {
     for_each_python_whitespace_token(piece, [&](std::string_view basic_tok) {
         if (basic_never_split_.find(std::string(basic_tok)) != basic_never_split_.end()) {
-            append_token(basic_tok, max_body_tokens, out);
+            append_token(basic_tok, max_body_tokens, out, processed_pieces);
         } else {
-            wordpiece_tokenize(basic_tok, max_body_tokens, out);
+            wordpiece_tokenize(basic_tok, max_body_tokens, out, processed_pieces);
         }
     });
 }
 
 void RoCBertTokenizer::wordpiece_tokenize(std::string_view word, std::size_t max_body_tokens,
-                                          EncodedTriplet& out) const {
+                                          EncodedTriplet& out,
+                                          std::size_t* processed_pieces) const {
     if (word.empty())
         return;
-    if (out.input_ids.size() - 1 >= max_body_tokens)
+    if (out.input_ids.size() - 1 >= max_body_tokens) {
+        if (processed_pieces != nullptr)
+            ++(*processed_pieces);
         throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
+    }
 
     std::size_t char_count = 0;
     std::size_t cursor = 0;
@@ -503,7 +581,7 @@ void RoCBertTokenizer::wordpiece_tokenize(std::string_view word, std::size_t max
         (void)next_codepoint(word, cursor);
         ++char_count;
         if (char_count > static_cast<std::size_t>(max_input_chars_per_word_)) {
-            append_token("[UNK]", max_body_tokens, out);
+            append_token("[UNK]", max_body_tokens, out, processed_pieces);
             return;
         }
     }
@@ -529,18 +607,18 @@ void RoCBertTokenizer::wordpiece_tokenize(std::string_view word, std::size_t max
             end = shrink_utf8(word, start, end);
         }
         if (!matched) {
-            append_token("[UNK]", max_body_tokens, out);
+            append_token("[UNK]", max_body_tokens, out, processed_pieces);
             return;
         }
     }
 
     for (const auto& sub : sub_tokens)
-        append_token(sub, max_body_tokens, out);
+        append_token(sub, max_body_tokens, out, processed_pieces);
 }
 
 void RoCBertTokenizer::basic_tokenize_token(
     const std::string& raw_word, const std::unordered_set<std::string>& active_never_split,
-    std::size_t max_body_tokens, EncodedTriplet& out) const {
+    std::size_t max_body_tokens, EncodedTriplet& out, std::size_t* processed_pieces) const {
     if (raw_word.empty())
         return;
 
@@ -559,7 +637,7 @@ void RoCBertTokenizer::basic_tokenize_token(
         }
 
         if (active_never_split.find(token) != active_never_split.end()) {
-            emit_basic_piece(token, max_body_tokens, out);
+            emit_basic_piece(token, max_body_tokens, out, processed_pieces);
             return;
         }
 
@@ -573,38 +651,73 @@ void RoCBertTokenizer::basic_tokenize_token(
             if (is_bert_punctuation(cp)) {
                 if (run_start != std::string_view::npos) {
                     emit_basic_piece(view.substr(run_start, cp_start - run_start), max_body_tokens,
-                                     out);
+                                     out, processed_pieces);
                     run_start = std::string_view::npos;
                 }
-                emit_basic_piece(view.substr(cp_start, cursor - cp_start), max_body_tokens, out);
+                emit_basic_piece(view.substr(cp_start, cursor - cp_start), max_body_tokens, out,
+                                 processed_pieces);
             } else if (run_start == std::string_view::npos) {
                 run_start = cp_start;
             }
         }
         if (run_start != std::string_view::npos)
-            emit_basic_piece(view.substr(run_start), max_body_tokens, out);
+            emit_basic_piece(view.substr(run_start), max_body_tokens, out, processed_pieces);
     });
 }
 
 void RoCBertTokenizer::encode_segment(std::string_view segment, std::size_t max_body_tokens,
-                                      EncodedTriplet& out) const {
+                                      EncodedTriplet& out, std::size_t* processed_pieces) const {
     if (segment.empty())
         return;
 
     if (!do_basic_tokenize_) {
         for_each_python_whitespace_token(segment, [&](std::string_view word) {
-            wordpiece_tokenize(word, max_body_tokens, out);
+            wordpiece_tokenize(word, max_body_tokens, out, processed_pieces);
         });
         return;
     }
 
-    // Stream _clean_text + _tokenize_chinese_chars flushing on U+0020 / Zl / Zp boundaries.
+    UErrorCode seg_nfc_status = U_ZERO_ERROR;
+    const icu::Normalizer2* seg_nfc = icu::Normalizer2::getNFCInstance(seg_nfc_status);
+    if (U_FAILURE(seg_nfc_status) || seg_nfc == nullptr)
+        throw std::runtime_error("ICU getNFCInstance failed");
+
+    // Stream _clean_text + _tokenize_chinese_chars flushing ONLY on exact upstream whitespace and
+    // assigned-CJK boundaries so every non-whitespace/non-CJK word (`ba..Σ`, `ΟΣ..Σ`, `BA.`,
+    // `\u037e\u037e`, `=\u0338`) reaches `basic_tokenize_token` intact; bound work on pathological
+    // unspaced punctuation runs by counting ONLY punctuation guaranteed to survive NFC unchanged
+    // (`NFC_QC == YES` and followed by an NFC starter boundary).
     std::string current;
+    std::string nfc_unit;
+    std::size_t word_punc_count = 0;
+    bool word_has_non_punc = false;
+    auto flush_unit = [&]() {
+        if (nfc_unit.empty())
+            return;
+        const auto [p_inc, w_inc] = unit_nfc_piece_counts(nfc_unit, do_lower_case_, strip_accents_);
+        nfc_unit.clear();
+        if (w_inc)
+            word_has_non_punc = true;
+        if (p_inc > 0) {
+            word_punc_count += p_inc;
+            const std::size_t emitted = out.input_ids.size() - 1;
+            const std::size_t min_word_pieces = word_punc_count + (word_has_non_punc ? 1u : 0u);
+            if (word_punc_count > max_protected_punc_count_ &&
+                emitted + min_word_pieces > max_body_tokens) {
+                if (processed_pieces != nullptr)
+                    *processed_pieces += (max_body_tokens - emitted) + 1;
+                throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
+            }
+        }
+    };
     auto flush_raw = [&]() {
+        flush_unit();
         if (!current.empty()) {
-            basic_tokenize_token(current, all_never_split_, max_body_tokens, out);
+            basic_tokenize_token(current, all_never_split_, max_body_tokens, out, processed_pieces);
             current.clear();
         }
+        word_punc_count = 0;
+        word_has_non_punc = false;
     };
 
     std::size_t cursor = 0;
@@ -620,34 +733,35 @@ void RoCBertTokenizer::encode_segment(std::string_view segment, std::size_t max_
             flush_raw();
             std::string cjk;
             append_utf8(cjk, cp);
-            basic_tokenize_token(cjk, all_never_split_, max_body_tokens, out);
+            basic_tokenize_token(cjk, all_never_split_, max_body_tokens, out, processed_pieces);
             continue;
         }
+        if (!nfc_unit.empty() && seg_nfc->hasBoundaryBefore(static_cast<UChar32>(cp)) != 0)
+            flush_unit();
+        append_utf8(nfc_unit, cp);
         append_utf8(current, cp);
     }
     flush_raw();
 }
 
 EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_tokens,
-                                        std::size_t* emitted_before_stop) const {
-    if (emitted_before_stop != nullptr)
-        *emitted_before_stop = 0;
+                                        std::size_t* processed_pieces,
+                                        std::size_t* scanned_trie_bytes) const {
+    if (processed_pieces != nullptr)
+        *processed_pieces = 0;
+    if (scanned_trie_bytes != nullptr)
+        *scanned_trie_bytes = 0;
     if (max_tokens < 2)
         throw std::invalid_argument("RoCBert max_tokens must be at least 2");
     if (text.size() > kMaxInputBytes)
         throw std::invalid_argument("RoCBert input text exceeds 16 MiB byte limit");
+    // Validate full UTF-8 structure upfront (bounded to <=16 MiB) so malformed trailing sequences
+    // are always rejected; `scanned_codepoints` tracks post-validation Trie + segment scanning work
+    // from byte 0 so token-budget aborts happen without scanning the remaining prompt.
     validate_utf8(text);
 
     const std::size_t max_body_tokens = max_tokens - 2;
     EncodedTriplet out;
-    struct EmitCounterGuard {
-        const EncodedTriplet& ref;
-        std::size_t* dest;
-        ~EmitCounterGuard() {
-            if (dest != nullptr && !ref.input_ids.empty())
-                *dest = ref.input_ids.size() - 1;
-        }
-    } guard{out, emitted_before_stop};
     out.has_aux_ids = 1;
     const std::size_t reserve_n = std::min<std::size_t>(max_tokens, text.size() + 2);
     out.input_ids.reserve(reserve_n);
@@ -671,11 +785,44 @@ EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_t
         std::size_t start;
         int node;
     };
+    UErrorCode trie_nfc_status = U_ZERO_ERROR;
+    const icu::Normalizer2* trie_nfc = icu::Normalizer2::getNFCInstance(trie_nfc_status);
+    if (U_FAILURE(trie_nfc_status) || trie_nfc == nullptr)
+        throw std::runtime_error("ICU getNFCInstance failed");
+
     std::vector<ActiveState> states;
     states.reserve(kMaxSpecialTokenBytes + 1);
     std::size_t seg_start = 0;
+    std::size_t committed_pos = 0;
+    std::string trie_nfc_unit;
+    std::size_t seg_punc_count = 0;
+    bool seg_has_non_punc = false;
+    auto flush_trie_unit = [&]() {
+        if (trie_nfc_unit.empty())
+            return;
+        const auto [p_inc, w_inc] =
+            unit_nfc_piece_counts(trie_nfc_unit, do_lower_case_, strip_accents_);
+        trie_nfc_unit.clear();
+        if (w_inc)
+            seg_has_non_punc = true;
+        if (p_inc > 0) {
+            seg_punc_count += p_inc;
+            const std::size_t emitted = out.input_ids.size() - 1;
+            const std::size_t min_pieces = seg_punc_count + (seg_has_non_punc ? 1u : 0u);
+            if (seg_punc_count > max_protected_punc_count_ &&
+                emitted + min_pieces > max_body_tokens) {
+                if (processed_pieces != nullptr)
+                    *processed_pieces += (max_body_tokens - emitted) + 1;
+                throw std::invalid_argument("RoCBert input exceeds engine max_sequence_length");
+            }
+        }
+    };
 
     for (std::size_t current = 0; current <= text.size(); ++current) {
+        if (scanned_trie_bytes != nullptr) {
+            *scanned_trie_bytes =
+                std::max(*scanned_trie_bytes, std::min<std::size_t>(current + 1, text.size()));
+        }
         bool matched = false;
         for (std::size_t idx = 0; idx < states.size(); ++idx) {
             const auto st = states[idx];
@@ -709,10 +856,17 @@ EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_t
                         break;
                     }
                 }
-                encode_segment(text.substr(seg_start, best_start - seg_start), max_body_tokens,
-                               out);
-                append_token(text.substr(best_start, best_end - best_start), max_body_tokens, out);
+                if (scanned_trie_bytes != nullptr)
+                    *scanned_trie_bytes = std::max(*scanned_trie_bytes, best_end);
+                encode_segment(text.substr(seg_start, best_start - seg_start), max_body_tokens, out,
+                               processed_pieces);
+                append_token(text.substr(best_start, best_end - best_start), max_body_tokens, out,
+                             processed_pieces);
                 seg_start = best_end;
+                committed_pos = best_end;
+                trie_nfc_unit.clear();
+                seg_punc_count = 0;
+                seg_has_non_punc = false;
                 states.clear();
                 current = best_end - 1;
                 matched = true;
@@ -736,13 +890,54 @@ EncodedTriplet RoCBertTokenizer::encode(std::string_view text, std::size_t max_t
             if (root_next >= 0)
                 states.push_back({current, root_next});
         }
+        // Advance `committed_pos` over full UTF-8 codepoints strictly before the earliest active
+        // Trie candidate (`states.front().start`), so even a long run of `[` (which starts fresh
+        // Trie states that expire on the next `[`) enforces the token budget immediately.
+        const std::size_t safe_limit = states.empty() ? text.size() : states.front().start;
+        const std::size_t ready_limit = std::min<std::size_t>(current + 1, safe_limit);
+        while (committed_pos < ready_limit) {
+            if ((static_cast<unsigned char>(text[committed_pos]) & 0xC0u) == 0x80u) {
+                ++committed_pos;
+                continue;
+            }
+            std::size_t next_cp_end = committed_pos + 1;
+            while (next_cp_end < text.size() &&
+                   (static_cast<unsigned char>(text[next_cp_end]) & 0xC0u) == 0x80u) {
+                ++next_cp_end;
+            }
+            if (next_cp_end > ready_limit)
+                break;
+            std::size_t tmp_cur = committed_pos;
+            const char32_t cp = next_codepoint(text, tmp_cur);
+            committed_pos = next_cp_end;
+            if (do_basic_tokenize_ && (cp == 0 || cp == 0xFFFD || is_bert_control(cp)))
+                continue;
+            const bool is_ws = do_basic_tokenize_
+                                   ? (is_bert_whitespace(cp) || cp == 0x2028 || cp == 0x2029)
+                                   : is_python_split_whitespace(cp);
+            const bool is_assigned_cjk =
+                do_basic_tokenize_ && tokenize_chinese_chars_ && is_cjk(cp);
+            if (is_ws || is_assigned_cjk) {
+                trie_nfc_unit.clear();
+                encode_segment(text.substr(seg_start, committed_pos - seg_start), max_body_tokens,
+                               out, processed_pieces);
+                seg_start = committed_pos;
+                seg_punc_count = 0;
+                seg_has_non_punc = false;
+            } else if (do_basic_tokenize_) {
+                if (!trie_nfc_unit.empty() &&
+                    trie_nfc->hasBoundaryBefore(static_cast<UChar32>(cp)) != 0) {
+                    flush_trie_unit();
+                }
+                append_utf8(trie_nfc_unit, cp);
+            }
+        }
+        if (current == text.size() && do_basic_tokenize_)
+            flush_trie_unit();
     }
-    encode_segment(text.substr(seg_start), max_body_tokens, out);
+    encode_segment(text.substr(seg_start), max_body_tokens, out, processed_pieces);
 
     // [SEP] framing uses word_shape["[UNK]"] and word_pronunciation["[UNK]"].
-    guard.dest = nullptr;
-    if (emitted_before_stop != nullptr)
-        *emitted_before_stop = out.input_ids.size() - 1;
     out.input_ids.push_back(sep_token_id_);
     out.input_shape_ids.push_back(shape_unk_id_);
     out.input_pronunciation_ids.push_back(pronunciation_unk_id_);

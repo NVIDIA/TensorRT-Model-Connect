@@ -15,10 +15,11 @@ import numpy as np
 from .support import ARCHITECTURE, is_roc_bert_config
 
 _INT32_MAX = (1 << 31) - 1
-_MAX_LAYERS = 256
+_MAX_LAYERS = 64
 _MAX_POSITIONS = 65536
 _MAX_SPECIAL_BYTES = 64
 _MAX_JSON_BYTES = 32 * 1024 * 1024
+_MAX_VOCAB_BYTES = 32 * 1024 * 1024
 _SPECIAL_DEFAULTS = {
     "pad_token": "[PAD]",
     "unk_token": "[UNK]",
@@ -152,8 +153,32 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _reject_lone_surrogates(value: object, label: str) -> None:
+    if isinstance(value, str):
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise ValueError(f"RoCBert {label} contains isolated Unicode surrogate")
+    elif isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item, label)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_lone_surrogates(k, label)
+            _reject_lone_surrogates(v, label)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted in RoCBert metadata")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Overflowing JSON float {token!r} is not permitted in RoCBert metadata")
+    return val
+
+
 def load_json_object(path: Path, label: str) -> dict[str, object]:
-    """Load a UTF-8 JSON object rejecting missing/oversized files, raw NUL bytes, and duplicate keys."""
+    """Load a UTF-8 JSON object rejecting missing/oversized files, raw NULs, surrogates, NaN/Inf, and duplicate keys."""
     if not path.is_file():
         raise FileNotFoundError(f"RoCBert checkpoint lacks {label}: {path}")
     if path.stat().st_size > _MAX_JSON_BYTES:
@@ -164,9 +189,15 @@ def load_json_object(path: Path, label: str) -> dict[str, object]:
         raise ValueError(f"RoCBert {label} exceeds {_MAX_JSON_BYTES}-byte limit: {path}")
     if b"\x00" in raw:
         raise ValueError(f"RoCBert {label} contains raw NUL byte")
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+    data = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_pairs,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
     if not isinstance(data, dict):
         raise ValueError(f"RoCBert {label} must be a JSON object")
+    _reject_lone_surrogates(data, label)
     return data
 
 
@@ -241,6 +272,8 @@ def load_config(model_dir: Path) -> RoCBertConfig:
         raise ValueError("RoCBert supports encoder checkpoints only (is_decoder=false)")
     if _require_bool(raw, "add_cross_attention", default=False):
         raise ValueError("RoCBert does not support cross-attention")
+    if _require_int(raw, "chunk_size_feed_forward", default=0, minimum=0) != 0:
+        raise ValueError("RoCBert requires chunk_size_feed_forward=0")
 
     vocab_size = _require_int(raw, "vocab_size", default=30522, minimum=5)
     hidden_size = _require_int(raw, "hidden_size", default=768, minimum=1)
@@ -316,12 +349,18 @@ def load_config(model_dir: Path) -> RoCBertConfig:
     return cfg
 
 
-def _extract_special_token(entry: object, name: str) -> str:
+def _extract_special_token(
+    entry: object, name: str, *, require_added_token_type: bool = False
+) -> str:
     if isinstance(entry, str):
         if not entry:
             raise ValueError(f"RoCBert {name} must be non-empty")
         return entry
     if isinstance(entry, dict):
+        if require_added_token_type and entry.get("__type") != "AddedToken":
+            raise ValueError(
+                f"RoCBert tokenizer_config.json {name} dict requires '__type': 'AddedToken'"
+            )
         content = entry.get("content")
         if not isinstance(content, str) or not content:
             raise ValueError(f"RoCBert {name} AddedToken requires non-empty string content")
@@ -335,17 +374,25 @@ def _extract_special_token(entry: object, name: str) -> str:
 def _load_vocab_txt(path: Path, expected_size: int) -> tuple[list[str], dict[str, int]]:
     if not path.is_file():
         raise FileNotFoundError(f"RoCBert checkpoint lacks vocab.txt: {path}")
+    if path.stat().st_size > _MAX_VOCAB_BYTES:
+        raise ValueError(f"RoCBert vocab.txt exceeds {_MAX_VOCAB_BYTES}-byte limit: {path}")
     # Size-bounded readline pass matching RoCBertTokenizer load_vocab (preserving U+2028/U+2029)
-    # while rejecting raw NULs, overlong lines, and excess entries before reading the remainder.
+    # while rejecting raw NULs, overlong lines, oversized files, and excess entries.
     tokens: list[str] = []
     vocab_map: dict[str, int] = {}
     idx = 0
+    total_bytes = 0
     try:
         with open(path, encoding="utf-8") as reader:
             while True:
                 line = reader.readline(4097)
                 if not line:
                     break
+                total_bytes += len(line.encode("utf-8"))
+                if total_bytes > _MAX_VOCAB_BYTES:
+                    raise ValueError(
+                        f"RoCBert vocab.txt exceeds {_MAX_VOCAB_BYTES}-byte limit: {path}"
+                    )
                 if "\x00" in line:
                     raise ValueError("RoCBert vocab.txt contains raw NUL byte")
                 if len(line) > 4096:
@@ -397,18 +444,30 @@ def load_tokenizer(model_dir: Path, cfg: RoCBertConfig) -> RoCBertTokenizerBundl
         if added:
             raise ValueError("RoCBert does not support external added_tokens.json entries")
 
-    tokens, vocab_map = _load_vocab_txt(root / "vocab.txt", cfg.vocab_size)
-    word_shape = _load_id_table(root / "word_shape.json", "word_shape.json", cfg.shape_vocab_size)
-    word_pron = _load_id_table(
-        root / "word_pronunciation.json", "word_pronunciation.json", cfg.pronunciation_vocab_size
-    )
-
     tok_cfg: dict[str, object] = {}
     if (root / "tokenizer_config.json").is_file():
         tok_cfg = load_json_object(root / "tokenizer_config.json", "tokenizer_config.json")
     tok_class = tok_cfg.get("tokenizer_class", "RoCBertTokenizer")
     if tok_class != "RoCBertTokenizer":
         raise ValueError(f"RoCBert requires tokenizer_class='RoCBertTokenizer', got {tok_class!r}")
+    for file_key, canonical_name in (
+        ("vocab_file", "vocab.txt"),
+        ("word_shape_file", "word_shape.json"),
+        ("word_pronunciation_file", "word_pronunciation.json"),
+        ("special_tokens_map_file", "special_tokens_map.json"),
+    ):
+        override = tok_cfg.get(file_key)
+        if override is not None:
+            raise ValueError(
+                f"RoCBert does not support non-null {file_key}={override!r} override in "
+                f"tokenizer_config.json (expected null; canonical asset is {canonical_name})"
+            )
+
+    tokens, vocab_map = _load_vocab_txt(root / "vocab.txt", cfg.vocab_size)
+    word_shape = _load_id_table(root / "word_shape.json", "word_shape.json", cfg.shape_vocab_size)
+    word_pron = _load_id_table(
+        root / "word_pronunciation.json", "word_pronunciation.json", cfg.pronunciation_vocab_size
+    )
 
     do_basic_tokenize = _require_bool(tok_cfg, "do_basic_tokenize", default=True)
     do_lower_case = _require_bool(tok_cfg, "do_lower_case", default=True)
@@ -426,20 +485,23 @@ def load_tokenizer(model_dir: Path, cfg: RoCBertConfig) -> RoCBertTokenizerBundl
 
     never_split = _parse_never_split(tok_cfg.get("never_split"), "never_split")
 
+    # In Transformers >= 5, `special_tokens_map.json` is skipped when `tokenizer_config.json`
+    # already defines `added_tokens_decoder`.
     special_map: dict[str, object] = {}
-    if (root / "special_tokens_map.json").is_file():
+    if "added_tokens_decoder" not in tok_cfg and (root / "special_tokens_map.json").is_file():
         special_map = load_json_object(root / "special_tokens_map.json", "special_tokens_map.json")
+        non_role_keys = sorted(set(special_map) - set(_SPECIAL_DEFAULTS))
+        if non_role_keys:
+            raise ValueError(
+                f"RoCBert special_tokens_map.json contains unsupported non-role keys: {non_role_keys}"
+            )
 
     special_strings: dict[str, str] = {}
     for key, default_tok in _SPECIAL_DEFAULTS.items():
         if key in special_map:
-            chosen = _extract_special_token(special_map[key], key)
-            if key in tok_cfg and _extract_special_token(tok_cfg[key], key) != chosen:
-                raise ValueError(
-                    f"RoCBert special_tokens_map.json and tokenizer_config.json disagree on {key}"
-                )
+            chosen = _extract_special_token(special_map[key], key, require_added_token_type=False)
         elif key in tok_cfg:
-            chosen = _extract_special_token(tok_cfg[key], key)
+            chosen = _extract_special_token(tok_cfg[key], key, require_added_token_type=True)
         else:
             chosen = default_tok
         special_strings[key] = chosen

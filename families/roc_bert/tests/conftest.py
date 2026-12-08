@@ -14,18 +14,25 @@ FAMILY = "roc_bert"
 MANIFEST_PATH = Path(__file__).parent / "manifests" / "roc-bert-base-zh.json"
 
 
-def _selectors(values) -> set[str]:
-    return {
-        item.strip() for value in values or [] for item in str(value).split(",") if item.strip()
-    }
+def _selectors(values, flag_name: str | None = None) -> set[str]:
+    parsed: set[str] = set()
+    for value in values or []:
+        chunk = {item.strip() for item in str(value).split(",") if item.strip()}
+        if not chunk and flag_name is not None:
+            raise pytest.UsageError(f"{flag_name} contained an empty selector: {value!r}")
+        parsed |= chunk
+    return parsed
 
 
 def _models_from_file(models_file: object) -> set[str]:
-    if not models_file:
+    if models_file is None:
         return set()
+    literal_path = str(models_file)
+    if not literal_path.strip():
+        raise pytest.UsageError("--e2e-models-file path must not be empty")
     entries = {
         line.strip()
-        for line in Path(str(models_file)).read_text(encoding="utf-8").splitlines()
+        for line in Path(literal_path).read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     }
     if not entries:
@@ -67,17 +74,17 @@ def _known_testcases(items) -> set[str]:
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items) -> None:
     """Reject empty --e2e-models-file, disjoint family/case selectors, and deselected E2E runs."""
-    models = _selectors(config.getoption("--e2e-model")) | _models_from_file(
+    models = _selectors(config.getoption("--e2e-model"), "--e2e-model") | _models_from_file(
         config.getoption("--e2e-models-file")
     )
-    selected = _selectors(config.getoption("--e2e-testcase"))
+    selected = _selectors(config.getoption("--e2e-testcase"), "--e2e-testcase")
     matched, targets_family = _validate_manifest_selection(models, selected)
     known = _known_testcases(items)
-    if targets_family and not (set(matched) & known):
+    if targets_family and not (set(matched) <= known):
         raise pytest.UsageError(
-            "The explicit RoCBert model selection left no collected E2E testcases"
+            "The explicit RoCBert model selection left deselected or missing E2E testcases"
         )
-    if selected and not models:
+    if selected and (not models or targets_family):
         unknown = sorted(selected - known)
         if unknown:
             raise pytest.UsageError(f"Unknown E2E testcase(s): {unknown}")

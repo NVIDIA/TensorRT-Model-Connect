@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-find_package(ICU REQUIRED COMPONENTS uc i18n)
+find_package(ICU 72.0 REQUIRED COMPONENTS uc i18n)
 
 add_library(trtmc_model_roc_bert SHARED
   tokenizer.cpp

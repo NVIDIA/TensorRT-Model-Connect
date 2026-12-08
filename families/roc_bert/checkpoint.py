@@ -12,6 +12,7 @@ from pathlib import Path
 import pickletools
 import re
 import struct
+import zlib
 
 import numpy as np
 
@@ -23,7 +24,7 @@ _MAX_PKL_BYTES = 4 * 1024 * 1024
 _MAX_PKL_OPS = 100000
 _MAX_STACK_DEPTH = 4096
 _MAX_MEMO_INDEX = 65536
-_MAX_ZIP_ENTRIES = 4096
+_MAX_ZIP_ENTRIES = 8192
 _MAX_CENTRAL_DIR_BYTES = 4 * 1024 * 1024
 _MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 _IGNORED_INT_BUFFERS = frozenset(
@@ -37,8 +38,11 @@ _IGNORED_INT_BUFFERS = frozenset(
 @dataclass(frozen=True)
 class _ArchiveMember:
     name: str
+    flags: int
     size: int
+    crc32: int
     header_offset: int
+    limit_offset: int
 
 
 @dataclass(frozen=True)
@@ -155,11 +159,37 @@ def _check_tuple_items(items: list[object]) -> tuple[object, ...]:
     return tuple(items)
 
 
+def _validate_ordered_dict_build_state(target: object, state: object) -> None:
+    """Accept only standard PyTorch state_dict({'_metadata': ...}) BUILD payloads and discard them."""
+    if not isinstance(target, OrderedDict) or type(state) is not dict:
+        raise ValueError("Disallowed BUILD target or state type in RoCBert pytorch_model.bin")
+    if set(state.keys()) - {"_metadata"}:
+        raise ValueError("Disallowed BUILD attribute keys in RoCBert pytorch_model.bin")
+    if "_metadata" in state:
+        meta = state["_metadata"]
+        if not isinstance(meta, (dict, OrderedDict)) or len(meta) > _MAX_ZIP_ENTRIES:
+            raise ValueError("Invalid state_dict _metadata mapping in RoCBert pytorch_model.bin")
+        for mkey, mval in meta.items():
+            if (
+                type(mkey) is not str
+                or len(mkey) > 256
+                or type(mval) is not dict
+                or len(mval) > 16
+                or not all(
+                    type(k) is str and len(k) <= 64 and isinstance(v, (int, bool, str))
+                    for k, v in mval.items()
+                )
+            ):
+                raise ValueError("Invalid state_dict _metadata entry in RoCBert pytorch_model.bin")
+
+
 def _insert_state_entry(target: object, key: object, val: object) -> None:
     if not isinstance(target, (dict, OrderedDict)):
         raise ValueError("SETITEM target must be a dict in RoCBert checkpoint")
     if type(key) is not str or len(key) > 256:
         raise ValueError("State-dict keys in RoCBert checkpoint must be short strings")
+    if key in target:
+        raise ValueError(f"Duplicate state-dict key in RoCBert checkpoint: {key!r}")
     if len(target) >= _MAX_ZIP_ENTRIES:
         raise ValueError("State-dict entry count exceeds bound in RoCBert checkpoint")
     target[key] = val
@@ -257,6 +287,11 @@ def _parse_state_metadata_pickle(raw_pkl: bytes) -> dict[str, _TensorMeta]:
                 target = stack[-1]
                 for i in range(0, len(items), 2):
                     _insert_state_entry(target, items[i], items[i + 1])
+            elif name == "BUILD":
+                state = stack.pop()
+                if not stack:
+                    raise ValueError("BUILD on empty stack in RoCBert pytorch_model.bin")
+                _validate_ordered_dict_build_state(stack[-1], state)
             elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
                 idx = int(arg)
                 if not (0 <= idx <= _MAX_MEMO_INDEX) or not stack:
@@ -403,7 +438,7 @@ def _read_stored_zip_index(handle: io.BufferedReader) -> dict[str, _ArchiveMembe
             compress_method,
             _mtime,
             _mdate,
-            _crc,
+            crc,
             comp_size,
             uncomp_size,
             fname_len,
@@ -437,15 +472,39 @@ def _read_stored_zip_index(handle: io.BufferedReader) -> dict[str, _ArchiveMembe
         comp_size, uncomp_size, lh_offset = _parse_zip64_extra(
             extra, comp_size, uncomp_size, lh_offset
         )
-        if comp_size != uncomp_size or lh_offset + 30 + uncomp_size > file_size:
+        if comp_size != uncomp_size or lh_offset + 30 + uncomp_size > cd_offset:
             raise ValueError(f"Invalid stored entry bounds for {name!r} in pytorch_model.bin")
         if name in members:
             raise ValueError(f"Duplicate archive entry {name!r} in pytorch_model.bin")
-        members[name] = _ArchiveMember(name=name, size=uncomp_size, header_offset=lh_offset)
+        members[name] = _ArchiveMember(
+            name=name,
+            flags=flags,
+            size=uncomp_size,
+            crc32=crc,
+            header_offset=lh_offset,
+            limit_offset=cd_offset,
+        )
 
     if pos != len(cd_buf):
         raise ValueError("Trailing bytes in pytorch_model.bin central directory")
-    return members
+
+    ordered = sorted(members.values(), key=lambda m: m.header_offset)
+    bounded: dict[str, _ArchiveMember] = {}
+    for idx, cur in enumerate(ordered):
+        limit = ordered[idx + 1].header_offset if idx + 1 < len(ordered) else cd_offset
+        if cur.header_offset + 30 + len(cur.name.encode("utf-8")) + cur.size > limit:
+            raise ValueError(
+                f"Overlapping or out-of-bounds local record for {cur.name!r} in pytorch_model.bin"
+            )
+        bounded[cur.name] = _ArchiveMember(
+            name=cur.name,
+            flags=cur.flags,
+            size=cur.size,
+            crc32=cur.crc32,
+            header_offset=cur.header_offset,
+            limit_offset=limit,
+        )
+    return bounded
 
 
 def _read_stored_member(handle: io.BufferedReader, member: _ArchiveMember, max_bytes: int) -> bytes:
@@ -457,16 +516,92 @@ def _read_stored_member(handle: io.BufferedReader, member: _ArchiveMember, max_b
     lh = handle.read(30)
     if len(lh) != 30 or lh[:4] != b"PK\x03\x04":
         raise ValueError(f"Malformed local header for {member.name!r} in pytorch_model.bin")
-    _ver, _flags, method, _mt, _md, _crc, _csz, _usz, fn_len, ex_len = struct.unpack_from(
+    _ver, l_flags, method, _mt, _md, l_crc, l_csz, l_usz, fn_len, ex_len = struct.unpack_from(
         "<HHHHHIIIHH", lh, 4
     )
     if method != 0:
         raise ValueError(f"Local header for {member.name!r} is not ZIP_STORED")
+    if l_flags != member.flags:
+        raise ValueError(
+            f"Local/central general-purpose flags mismatch for {member.name!r} in pytorch_model.bin"
+        )
+    expected_name = member.name.encode("utf-8")
+    if fn_len != len(expected_name):
+        raise ValueError(
+            f"Local/central filename length mismatch for {member.name!r} in pytorch_model.bin"
+        )
     data_offset = member.header_offset + 30 + fn_len + ex_len
+    end_payload = data_offset + member.size
+    if end_payload > member.limit_offset:
+        raise ValueError(
+            f"Local record for {member.name!r} extends past member boundary in pytorch_model.bin"
+        )
+    local_name = handle.read(fn_len)
+    if local_name != expected_name:
+        raise ValueError(
+            f"Local/central filename mismatch for {member.name!r} in pytorch_model.bin"
+        )
+    local_extra = handle.read(ex_len)
+    if len(local_extra) != ex_len:
+        raise ValueError(f"Truncated local extra field for {member.name!r} in pytorch_model.bin")
+    if l_csz == 0xFFFFFFFF or l_usz == 0xFFFFFFFF:
+        l_csz, l_usz, _unused_off = _parse_zip64_extra(local_extra, l_csz, l_usz, 0)
+        if l_csz == 0xFFFFFFFF or l_usz == 0xFFFFFFFF:
+            raise ValueError(
+                f"Missing local ZIP64 size extra field for {member.name!r} in pytorch_model.bin"
+            )
+    if (l_flags & 0x0008) == 0:
+        if l_crc != member.crc32 or l_csz != member.size or l_usz != member.size:
+            raise ValueError(
+                f"Local/central header mismatch for {member.name!r} in pytorch_model.bin"
+            )
+    elif (
+        l_crc not in (0, member.crc32)
+        or l_csz not in (0, member.size)
+        or l_usz
+        not in (
+            0,
+            member.size,
+        )
+    ):
+        raise ValueError(
+            f"Inconsistent streaming local header for {member.name!r} in pytorch_model.bin"
+        )
     handle.seek(data_offset)
     payload = handle.read(member.size)
     if len(payload) != member.size:
         raise ValueError(f"Truncated payload for {member.name!r} in pytorch_model.bin")
+    if (l_flags & 0x0008) != 0:
+        rem = member.limit_offset - end_payload
+        if rem < 12:
+            raise ValueError(
+                f"Missing streaming data descriptor for {member.name!r} in pytorch_model.bin"
+            )
+        dd_raw = handle.read(min(rem, 24))
+        has_sig = dd_raw[:4] == b"PK\x07\x08"
+        dd_off = 4 if has_sig else 0
+        if rem >= dd_off + 20 and (member.size >= 0xFFFFFFFF or rem == dd_off + 20):
+            dd_crc, dd_csz, dd_usz = struct.unpack_from("<IQQ", dd_raw, dd_off)
+        elif len(dd_raw) >= dd_off + 12:
+            dd_crc, dd_csz, dd_usz = struct.unpack_from("<III", dd_raw, dd_off)
+        else:
+            raise ValueError(
+                f"Truncated streaming data descriptor for {member.name!r} in pytorch_model.bin"
+            )
+        if dd_crc != member.crc32 or dd_csz != member.size or dd_usz != member.size:
+            raise ValueError(
+                f"Streaming data-descriptor mismatch for {member.name!r} in pytorch_model.bin"
+            )
+    actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    if actual_crc != member.crc32:
+        if member.size > 0 and member.crc32 == 0:
+            raise ValueError(
+                f"Archive member {member.name!r} in pytorch_model.bin omits recorded CRC-32 checksum"
+            )
+        raise ValueError(
+            f"CRC-32 checksum mismatch for {member.name!r} in pytorch_model.bin "
+            f"(actual 0x{actual_crc:08x}, expected 0x{member.crc32:08x})"
+        )
     return payload
 
 
@@ -538,7 +673,7 @@ def _validate_archive_and_metadata(
     pkl_member = pkl_candidates[0]
     prefix = pkl_member.name[: -len("data.pkl")]
 
-    if prefix and f"{prefix}byteorder" in members:
+    if f"{prefix}byteorder" in members:
         order = _read_stored_member(handle, members[f"{prefix}byteorder"], 16).strip()
         if order != b"little":
             raise ValueError(f"Unsupported pytorch_model.bin byteorder: {order!r}")
@@ -622,6 +757,7 @@ def _validate_archive_and_metadata(
 
     max_total_storage = min(_MAX_ARCHIVE_BYTES, max(16 * 1024 * 1024, logical_bytes * 2))
     seen_storages: dict[str, int] = {}
+    seen_storage_specs: dict[str, tuple[str, int]] = {}
     for key, meta in meta_state.items():
         elem_count = int(np.prod(meta.size, dtype=np.int64))
         if meta.storage_offset != 0 or not _is_c_contiguous(meta.size, meta.stride):
@@ -633,6 +769,14 @@ def _validate_archive_and_metadata(
                 f"RoCBert tensor {key} backing storage ({meta.storage.numel} elements) "
                 f"disagrees with element count ({elem_count})"
             )
+        spec = (meta.storage.dtype_name, meta.storage.numel)
+        prev_spec = seen_storage_specs.get(meta.storage.key)
+        if prev_spec is not None and prev_spec != spec:
+            raise ValueError(
+                f"RoCBert checkpoint has conflicting storage descriptor on data/{meta.storage.key}: "
+                f"{prev_spec} vs {spec}"
+            )
+        seen_storage_specs[meta.storage.key] = spec
         blob_name = f"{prefix}data/{meta.storage.key}"
         blob_member = members.get(blob_name)
         if blob_member is None:
@@ -651,6 +795,12 @@ def _validate_archive_and_metadata(
             f"RoCBert checkpoint backing storage ({total_storage} bytes) exceeds allowed bound "
             f"({max_total_storage} bytes)"
         )
+    # Verify local header + CRC-32 integrity on ignored integer buffer members as well.
+    for buf_key in sorted(_IGNORED_INT_BUFFERS):
+        if buf_key in meta_state:
+            bmeta = meta_state[buf_key]
+            bwant = bmeta.storage.numel * bmeta.storage.itemsize
+            _ = _read_stored_member(handle, members[f"{prefix}data/{bmeta.storage.key}"], bwant)
     return prefix, {key: meta_state[key] for key in filtered_keys}
 
 

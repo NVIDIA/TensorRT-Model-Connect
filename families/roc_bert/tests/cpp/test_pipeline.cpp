@@ -75,6 +75,8 @@ class FakeRoCBertEngine final : public ITrtModule {
     void forward_async(const TensorMap&) override {}
     void sync() override {
         ++sync_calls;
+        if (become_unhealthy_on_sync_)
+            ok_ = false;
         if (throw_on_sync_)
             throw std::runtime_error("simulated CUDA sync failure");
     }
@@ -131,7 +133,7 @@ class FakeRoCBertEngine final : public ITrtModule {
         if (has_input(name))
             return {-1};
         if (name == "prediction_logits")
-            return {max_len_, vocab_};
+            return {unresolved_output_rows_ ? -1 : max_len_, vocab_};
         if (name == "last_hidden_state")
             return {max_len_, hidden_};
         return {1, hidden_};
@@ -150,6 +152,7 @@ class FakeRoCBertEngine final : public ITrtModule {
     }
 
     TensorMap forward(const TensorMap& inputs) override {
+        ++forward_calls;
         const auto& ids_t = inputs.at("input_ids");
         const auto& shapes_t = inputs.at("input_shape_ids");
         const auto& prons_t = inputs.at("input_pronunciation_ids");
@@ -202,15 +205,20 @@ class FakeRoCBertEngine final : public ITrtModule {
         return {
             {"prediction_logits", Tensor{logits_buf_.data(), {out_r64, vocab_}, DType::kFloat32}},
             {"last_hidden_state", Tensor{hidden_buf_.data(), {out_r64, hidden_}, DType::kFloat32}},
-            {"pooler_output", Tensor{pool_buf_.data(), {1, hidden_}, DType::kFloat32}},
+            {"pooler_output",
+             Tensor{pool_buf_.data(), {zero_row_pooler_ ? 0 : 1, hidden_}, DType::kFloat32}},
         };
     }
 
     bool ok_{true};
     std::int32_t profiles_{1};
     bool inject_nan_{false};
+    bool unresolved_output_rows_{false};
+    bool zero_row_pooler_{false};
     bool throw_on_forward_{false};
     bool throw_on_sync_{false};
+    bool become_unhealthy_on_sync_{false};
+    int forward_calls{0};
     int sync_calls{0};
     std::vector<std::int32_t> last_ids;
     std::vector<std::int32_t> last_shapes;
@@ -347,6 +355,15 @@ int main() {
                   pooled.values.size() == 4,
               "pooled features");
 
+        // Unicode 15.0 reference contract through text_to_token_features: U+2FFC yields 2 rows
+        // ([CLS], [SEP]), whereas U+2FFB yields 3 rows ([CLS], [UNK], [SEP]).
+        const auto tok_u151 = pipeline.run(
+            trtmc::internal::TextToTokenFeaturesRequest{std::string_view("\xE2\xBF\xBC")}, {});
+        check(tok_u151.tokens.size() == 2, "text_to_token_features drops U+2FFC to 2 rows");
+        const auto tok_u30 = pipeline.run(
+            trtmc::internal::TextToTokenFeaturesRequest{std::string_view("\xE2\xBF\xBB")}, {});
+        check(tok_u30.tokens.size() == 3, "text_to_token_features keeps U+2FFB as 3 rows");
+
         engine_ptr->inject_nan_ = true;
         expect_throws(
             [&] {
@@ -356,8 +373,68 @@ int main() {
             "non-finite engine output", "non-finite prediction_logits");
         engine_ptr->inject_nan_ = false;
 
+        // Drained submission error (forward throws, sync succeeds, engine remains ok) surfaces the
+        // original error while keeping the pipeline usable for subsequent requests.
+        engine_ptr->throw_on_forward_ = true;
+        engine_ptr->throw_on_sync_ = false;
+        expect_throws(
+            [&] {
+                (void)pipeline.run(
+                    trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba")}, {});
+            },
+            "drained submission failure", "simulated TensorRT enqueue failure");
+        check(engine_ptr->sync_calls == 1, "sync called on drained submission failure");
+        engine_ptr->throw_on_forward_ = false;
+        const auto recovered = pipeline.run(
+            trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba fa")}, {});
+        check(recovered.values.size() == 4,
+              "pipeline remains usable after drained submission error");
+
+        // Submission failure where sync() succeeds without throwing, but the backend reports
+        // !engine_->ok(): pipeline latches failed_ and rejects retries before forward().
+        {
+            auto unhealthy_engine = std::make_unique<FakeRoCBertEngine>(8, 4, settings.vocab_size);
+            auto* u_ptr = unhealthy_engine.get();
+            RoCBertPipeline u_pipeline(std::move(unhealthy_engine), tok, settings);
+            u_ptr->throw_on_forward_ = true;
+            u_ptr->become_unhealthy_on_sync_ = true;
+            expect_throws(
+                [&] {
+                    (void)u_pipeline.run(
+                        trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba")}, {});
+                },
+                "forward failure with unhealthy post-sync engine",
+                "simulated TensorRT enqueue failure");
+            const int calls_before_retry = u_ptr->forward_calls;
+            u_ptr->throw_on_forward_ = false;
+            expect_throws(
+                [&] {
+                    (void)u_pipeline.run(
+                        trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba")}, {});
+                },
+                "latched after !engine_->ok() post-sync", "unavailable");
+            check(u_ptr->forward_calls == calls_before_retry,
+                  "retry rejected before reaching forward()");
+        }
+        {
+            auto unresolved_engine = std::make_unique<FakeRoCBertEngine>(8, 4, settings.vocab_size);
+            unresolved_engine->unresolved_output_rows_ = true;
+            expect_throws(
+                [&] { (void)RoCBertPipeline(std::move(unresolved_engine), tok, settings); },
+                "reject unresolved -1 max-profile output rows", "max-profile shape disagrees");
+        }
+        {
+            auto zero_pool_engine = std::make_unique<FakeRoCBertEngine>(8, 4, settings.vocab_size);
+            zero_pool_engine->zero_row_pooler_ = true;
+            expect_throws(
+                [&] { (void)RoCBertPipeline(std::move(zero_pool_engine), tok, settings); },
+                "reject zero-row pooler output despite clamped allocation shape",
+                "invalid pooler_output");
+        }
+
         // Double failure (forward throws AND sync throws) retains the failing request's own
-        // buffers until engine teardown.
+        // buffers until engine teardown, and a rejected raw token-ID retry (has_aux_ids=0) cannot
+        // overwrite active_has_aux_ (still 1 at teardown).
         engine_ptr->throw_on_forward_ = true;
         engine_ptr->throw_on_sync_ = true;
         expect_throws(
@@ -366,17 +443,20 @@ int main() {
                     trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba")}, {});
             },
             "double failure", "simulated TensorRT enqueue failure");
-        check(engine_ptr->sync_calls == 1, "sync called on enqueue failure");
+        check(engine_ptr->sync_calls == 2, "sync called on double failure");
         engine_ptr->throw_on_forward_ = false;
         engine_ptr->throw_on_sync_ = false;
+        const std::vector<std::int32_t> retry_raw_ids{2, 5, 3};
         expect_throws(
             [&] {
                 (void)pipeline.run(
-                    trtmc::internal::TextToPooledFeaturesRequest{std::string_view("ba")}, {});
+                    trtmc::internal::TextToPooledFeaturesRequest{
+                        Span<const std::int32_t>(retry_raw_ids.data(), retry_raw_ids.size())},
+                    {});
             },
-            "pipeline latched after enqueue failure", "unavailable");
+            "pipeline latched after unsynchronized failure", "unavailable");
     }
-    check(teardown_ok, "failing request buffers outlived engine destructor");
+    check(teardown_ok, "failing request buffers and active_has_aux_==1 outlived engine destructor");
 
     return 0;
 }

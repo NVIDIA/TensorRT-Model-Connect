@@ -101,10 +101,13 @@ def _write_tiny_checkpoint(root: Path, **cfg_overrides: object):
     (root / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
     _write_tiny_tokenizer(root, vocab_size=int(cfg_dict["vocab_size"]), crlf=True)
 
-    torch.manual_seed(20261208)
-    hf_cfg = HfRoCBertConfig.from_dict(cfg_dict)
-    hf_model = RoCBertForPreTraining(hf_cfg).eval()
-    state = {k: v.detach().clone() for k, v in hf_model.state_dict().items()}
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20261208)
+        hf_cfg = HfRoCBertConfig.from_dict(cfg_dict)
+        hf_model = RoCBertForPreTraining(hf_cfg).eval()
+    # Save OrderedDict state_dict() directly (including its `_metadata` BUILD payload) so every
+    # fixture exercises standard `torch.save(model.state_dict(), ...)` output.
+    state = hf_model.state_dict()
     state["roc_bert.embeddings.position_ids"] = torch.arange(
         int(cfg_dict["max_position_embeddings"]), dtype=torch.int64
     ).unsqueeze(0)
@@ -243,7 +246,7 @@ def test_config_applies_roc_bert_defaults_when_omitted(tmp_path):
         ({"layer_norm_eps": 0.0}, "layer_norm_eps"),
         ({"layer_norm_eps": 10**400}, "layer_norm_eps"),
         ({"layer_norm_eps": 1e-45}, "underflows"),
-        ({"layer_norm_eps": float("nan")}, "layer_norm_eps"),
+        ({"layer_norm_eps": float("nan")}, "Non-standard JSON constant"),
         ({"pad_token_id": 16}, "pad_token_id"),
         ({"pad_token_id": 13, "pronunciation_vocab_size": 12}, "pronunciation_vocab_size"),
         ({"pad_token_id": 15, "shape_vocab_size": 14}, "shape_vocab_size"),
@@ -358,6 +361,174 @@ def test_tokenizer_rejects_unsupported_special_token_settings_and_bad_tables(tmp
         config.load_tokenizer(tmp_path, cfg)
 
 
+def test_tokenizer_json_rejects_lone_surrogates_without_torch(tmp_path):
+    cfg_dict = _tiny_config_dict()
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    _write_tiny_tokenizer(tmp_path, vocab_size=int(cfg_dict["vocab_size"]), crlf=True)
+    cfg = config.load_config(tmp_path)
+
+    (tmp_path / "word_shape.json").write_text(
+        '{"[UNK]": 2, "[PAD]": 0, "[MASK]": 1, "\\ud800": 3, "a": 4, "b": 5, "c": 6, "d": 7}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="surrogate"):
+        config.load_tokenizer(tmp_path, cfg)
+
+    (tmp_path / "word_shape.json").write_text(
+        '{"[UNK]": 2, "[PAD]": 0, "[MASK]": 1, "\\ud840\\udc00": 3, "a": 4, "b": 5, "c": 6, "d": 7}',
+        encoding="utf-8",
+    )
+    ok_payload = config.load_tokenizer(tmp_path, cfg)
+    assert "\U00020000" in ok_payload.word_shape
+
+    # When `added_tokens_decoder` is present in `tokenizer_config.json`, legacy
+    # `special_tokens_map.json` is ignored (matching Transformers 5.2 precedence).
+    (tmp_path / "vocab.txt").write_text(
+        "\n".join(
+            [
+                "[PAD]",
+                "[UNK]",
+                "[CLS]",
+                "[SEP]",
+                "[MASK]",
+                "<m>",
+                *(f"t{i}" for i in range(6, 16)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "word_shape.json").write_text(
+        json.dumps(
+            {
+                "[PAD]": 0,
+                "[UNK]": 2,
+                "[MASK]": 1,
+                "<m>": 1,
+                "a": 3,
+                "b": 4,
+                "c": 5,
+                "d": 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "word_pronunciation.json").write_text(
+        json.dumps(
+            {
+                "[PAD]": 0,
+                "[UNK]": 2,
+                "[MASK]": 1,
+                "<m>": 1,
+                "a": 3,
+                "b": 4,
+                "c": 5,
+                "d": 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": {
+                    "0": {"content": "[PAD]", "special": True},
+                    "1": {"content": "[UNK]", "special": True},
+                    "2": {"content": "[CLS]", "special": True},
+                    "3": {"content": "[SEP]", "special": True},
+                    "4": {"content": "[MASK]", "special": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "special_tokens_map.json").write_text(
+        json.dumps({"mask_token": "<m>"}), encoding="utf-8"
+    )
+    precedence_tok = config.load_tokenizer(tmp_path, cfg)
+    assert precedence_tok.mask_token_id == 4
+
+    # Without `added_tokens_decoder`, legacy `special_tokens_map.json` overrides `tokenizer_config.json`,
+    # while non-role options in `special_tokens_map.json` are rejected.
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"mask_token": "[MASK]"}), encoding="utf-8"
+    )
+    legacy_tok = config.load_tokenizer(tmp_path, cfg)
+    assert legacy_tok.mask_token_id == 5
+
+    (tmp_path / "special_tokens_map.json").write_text(
+        json.dumps({"mask_token": "<m>", "do_lower_case": False}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-role keys"):
+        config.load_tokenizer(tmp_path, cfg)
+    (tmp_path / "special_tokens_map.json").write_text(
+        json.dumps({"mask_token": "<m>"}), encoding="utf-8"
+    )
+
+    # Untagged special-token dict in `tokenizer_config.json` (without `__type == 'AddedToken'`)
+    # is rejected, whereas tagged `AddedToken` dict is accepted.
+    (tmp_path / "special_tokens_map.json").unlink()
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"mask_token": {"content": "<m>"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="AddedToken"):
+        config.load_tokenizer(tmp_path, cfg)
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"mask_token": {"__type": "AddedToken", "content": "<m>"}}), encoding="utf-8"
+    )
+    assert config.load_tokenizer(tmp_path, cfg).mask_token_id == 5
+
+    # Oversized vocab.txt (with individual lines <= 4096 chars) is rejected by the byte cap.
+    big_vocab_path = tmp_path / "huge_vocab.txt"
+    with big_vocab_path.open("w", encoding="utf-8") as vf:
+        chunk_line = "x" * 2048 + "\n"
+        for _ in range((config._MAX_VOCAB_BYTES // len(chunk_line)) + 2):
+            vf.write(chunk_line)
+    with pytest.raises(ValueError, match="byte limit"):
+        config._load_vocab_txt(big_vocab_path, 100000)
+    big_vocab_path.unlink()
+
+    # Non-null vocab_file / word_shape_file / word_pronunciation_file overrides are rejected.
+    for file_key, bad_val in (
+        ("vocab_file", "alt_vocab.txt"),
+        ("word_shape_file", "alt_shape.json"),
+        ("word_pronunciation_file", "alt_pron.json"),
+    ):
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({file_key: bad_val}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match=file_key):
+            config.load_tokenizer(tmp_path, cfg)
+
+    # Nonzero chunk_size_feed_forward in config.json is rejected before weight loading.
+    bad_chunk_cfg = _tiny_config_dict(chunk_size_feed_forward=4)
+    (tmp_path / "config.json").write_text(json.dumps(bad_chunk_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="chunk_size_feed_forward"):
+        config.load_config(tmp_path)
+
+    # Nonstandard JSON numeric constants (NaN / Infinity) and overflowing exponents (`1e400`) in
+    # ignored nested fields are rejected.
+    (tmp_path / "config.json").write_text(
+        json.dumps(_tiny_config_dict())[:-1] + ', "ignored_meta": {"x": NaN}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-standard JSON constant"):
+        config.load_config(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps(_tiny_config_dict())[:-1] + ', "ignored_meta": {"big": 1e400}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Overflowing JSON float"):
+        config.load_config(tmp_path)
+
+    # Max supported encoder layer count (64) fits inside checkpoint._MAX_ZIP_ENTRIES and loads end-to-end.
+    max_layers_cfg = _tiny_config_dict(num_hidden_layers=64)
+    (tmp_path / "config.json").write_text(json.dumps(max_layers_cfg), encoding="utf-8")
+    parsed_64 = config.load_config(tmp_path)
+    assert parsed_64.num_hidden_layers == 64
+    assert len(checkpoint._expected_shapes(parsed_64)) + 32 <= checkpoint._MAX_ZIP_ENTRIES
+
+
 def test_checkpoint_validates_meta_without_reading_storage_payloads_and_rejects_corrupt_weights(
     tmp_path,
 ):
@@ -464,13 +635,155 @@ def test_checkpoint_validates_meta_without_reading_storage_payloads_and_rejects_
     with pytest.raises(ValueError, match="position_ids"):
         checkpoint.load_weights(tmp_path, cfg)
 
-    # Small tensor saved as a view of oversized backing storage is rejected before CPU load.
+    # Non-OrderedDict or arbitrary BUILD state is rejected, while standard state_dict _metadata passed above.
+    evil_build = tmp_path / "evil_build"
+    evil_build.mkdir()
+    with zipfile.ZipFile(
+        evil_build / "pytorch_model.bin", "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        # PROTO 2, GLOBAL OrderedDict, EMPTY_TUPLE, REDUCE, {'evil': 1}, BUILD, STOP
+        zout.writestr(
+            "archive/data.pkl",
+            b"\x80\x02ccollections\nOrderedDict\n)R}X\x04\x00\x00\x00evilK\x01sb.",
+        )
+    with pytest.raises(ValueError, match="Disallowed BUILD"):
+        checkpoint.load_weights(evil_build, cfg)
+
+    # Duplicate state-dict tensor keys in data.pkl are rejected during insertion.
+    dup_key_dir = tmp_path / "dup_key"
+    dup_key_dir.mkdir()
+    with zipfile.ZipFile(
+        dup_key_dir / "pytorch_model.bin", "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        # PROTO 2, EMPTY_DICT, MARK, 'a', 1, 'a', 2, SETITEMS, STOP
+        zout.writestr(
+            "archive/data.pkl",
+            b"\x80\x02}(X\x01\x00\x00\x00aK\x01X\x01\x00\x00\x00aK\x02u.",
+        )
+    with pytest.raises(ValueError, match="Duplicate state-dict key"):
+        checkpoint.load_weights(dup_key_dir, cfg)
+
+    # Root-level data.pkl + big-endian byteorder is rejected.
+    root_be_dir = tmp_path / "root_big_endian"
+    root_be_dir.mkdir()
+    with zipfile.ZipFile(
+        root_be_dir / "pytorch_model.bin", "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        zout.writestr("byteorder", b"big")
+        zout.writestr("data.pkl", b"\x80\x02}.")
+    with pytest.raises(ValueError, match="byteorder"):
+        checkpoint.load_weights(root_be_dir, cfg)
+
+    # Local/central header filename mismatch is rejected before accepting payload bytes.
+    bad_lh_dir = tmp_path / "bad_lh"
+    bad_lh_dir.mkdir()
+    _write_tiny_checkpoint(bad_lh_dir)
+    with (bad_lh_dir / "pytorch_model.bin").open("rb") as f_lh:
+        lh_map = checkpoint._read_stored_zip_index(f_lh)
+    pkl_mem = [m for m in lh_map.values() if m.name.endswith("/data.pkl")][0]
+    lh_bytes = bytearray((bad_lh_dir / "pytorch_model.bin").read_bytes())
+    lh_bytes[pkl_mem.header_offset + 30] ^= 0x01
+    (bad_lh_dir / "pytorch_model.bin").write_bytes(bytes(lh_bytes))
+    with pytest.raises(ValueError, match="filename mismatch"):
+        checkpoint.load_weights(bad_lh_dir, cfg)
+
+    # Corrupted storage byte without updating recorded CRC-32 is rejected.
+    crc_dir = tmp_path / "crc_corrupt"
+    crc_dir.mkdir()
+    _write_tiny_checkpoint(crc_dir)
+    with (crc_dir / "pytorch_model.bin").open("rb") as f_idx:
+        idx_map = checkpoint._read_stored_zip_index(f_idx)
+    data0 = [m for m in idx_map.values() if m.name.endswith("/data/0")][0]
+    bin_bytes = bytearray((crc_dir / "pytorch_model.bin").read_bytes())
+    hdr_idx = data0.header_offset
+    fn_len = int.from_bytes(bin_bytes[hdr_idx + 26 : hdr_idx + 28], "little")
+    ex_len = int.from_bytes(bin_bytes[hdr_idx + 28 : hdr_idx + 30], "little")
+    bin_bytes[hdr_idx + 30 + fn_len + ex_len] ^= 0x01
+    (crc_dir / "pytorch_model.bin").write_bytes(bytes(bin_bytes))
+    with pytest.raises(ValueError, match="CRC-32"):
+        checkpoint.load_weights(crc_dir, cfg)
+
+    # Corrupted ignored integer buffer (`roc_bert.embeddings.position_ids`) is also rejected by CRC-32.
+    crc_buf_dir = tmp_path / "crc_ignored_buf"
+    crc_buf_dir.mkdir()
+    _write_tiny_checkpoint(crc_buf_dir)
+    with zipfile.ZipFile(crc_buf_dir / "pytorch_model.bin", "r") as zin:
+        buf_pkl = [zin.read(n) for n in zin.namelist() if n.endswith("/data.pkl")][0]
+    pos_skey = checkpoint._parse_state_metadata_pickle(buf_pkl)[
+        "roc_bert.embeddings.position_ids"
+    ].storage.key
+    with (crc_buf_dir / "pytorch_model.bin").open("rb") as f_idx2:
+        idx_map2 = checkpoint._read_stored_zip_index(f_idx2)
+    pos_mem = [m for m in idx_map2.values() if m.name.endswith(f"/data/{pos_skey}")][0]
+    buf_bytes = bytearray((crc_buf_dir / "pytorch_model.bin").read_bytes())
+    b_hdr = pos_mem.header_offset
+    b_fn = int.from_bytes(buf_bytes[b_hdr + 26 : b_hdr + 28], "little")
+    b_ex = int.from_bytes(buf_bytes[b_hdr + 28 : b_hdr + 30], "little")
+    buf_bytes[b_hdr + 30 + b_fn + b_ex] ^= 0x01
+    (crc_buf_dir / "pytorch_model.bin").write_bytes(bytes(buf_bytes))
+    with pytest.raises(ValueError, match="CRC-32"):
+        checkpoint.load_weights(crc_buf_dir, cfg)
+
+    # Two tensors aliasing the same storage key with conflicting dtypes (FP16 vs BF16, both 32 B)
+    # are rejected before reading storage.
+    conflict_dir = tmp_path / "conflict_storage"
+    conflict_dir.mkdir()
+    _write_tiny_checkpoint(conflict_dir)
+    # Save a checkpoint with two 16-element FP16/BF16 biases, then rewrite the BF16 bias's
+    # persistent storage key in data.pkl to alias the FP16 bias's 32-byte storage blob.
+    mixed = {
+        k: v.detach().clone()
+        for k, v in torch.load(
+            conflict_dir / "pytorch_model.bin", map_location="cpu", weights_only=True
+        ).items()
+    }
+    mixed["roc_bert.embeddings.LayerNorm.bias"] = mixed["roc_bert.embeddings.LayerNorm.bias"].to(
+        torch.float16
+    )
+    mixed["roc_bert.pooler.dense.bias"] = mixed["roc_bert.pooler.dense.bias"].to(torch.bfloat16)
+    torch.save(mixed, conflict_dir / "pytorch_model.bin")
+    with zipfile.ZipFile(conflict_dir / "pytorch_model.bin", "r") as zin:
+        mixed_entries = {n: zin.read(n) for n in zin.namelist()}
+    mpkl_name = [n for n in mixed_entries if n.endswith("/data.pkl")][0]
+    meta_parsed = checkpoint._parse_state_metadata_pickle(mixed_entries[mpkl_name])
+    fp16_key = meta_parsed["roc_bert.embeddings.LayerNorm.bias"].storage.key
+    bf16_key = meta_parsed["roc_bert.pooler.dense.bias"].storage.key
+    raw_mpkl = mixed_entries[mpkl_name]
+    needle = b"BFloat16Storage"
+    pos_bf = raw_mpkl.find(needle)
+    assert pos_bf >= 0
+    # After BFloat16Storage\n... comes BINUNICODE <len(bf16_key)> <bf16_key>
+    old_k = b"X" + len(bf16_key).to_bytes(4, "little") + bf16_key.encode("ascii")
+    new_k = b"X" + len(fp16_key).to_bytes(4, "little") + fp16_key.encode("ascii")
+    idx_k = raw_mpkl.find(old_k, pos_bf)
+    assert idx_k >= 0
+    patched_mpkl = raw_mpkl[:idx_k] + new_k + raw_mpkl[idx_k + len(old_k) :]
+    with zipfile.ZipFile(
+        conflict_dir / "pytorch_model.bin", "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        for n, payload in mixed_entries.items():
+            zout.writestr(n, patched_mpkl if n == mpkl_name else payload)
+    with pytest.raises(ValueError, match="conflicting storage descriptor"):
+        checkpoint.load_weights(conflict_dir, cfg)
+
+    # Zero-offset, C-contiguous (16, 16) view backed by a larger allocation reaches the
+    # backing-storage check specifically (not a stride error).
     oversized_view = dict(raw)
-    huge_backing = torch.zeros(2048, 2048, dtype=torch.float32)
-    oversized_view["roc_bert.pooler.dense.weight"] = huge_backing[:16, :16]
+    huge_backing = torch.zeros(2048 * 2048, dtype=torch.float32)
+    oversized_view["roc_bert.pooler.dense.weight"] = huge_backing[:256].view(16, 16)
     torch.save(oversized_view, tmp_path / "pytorch_model.bin")
-    with pytest.raises(ValueError, match="C-contiguous|backing storage"):
+    with pytest.raises(ValueError, match="backing storage"):
         checkpoint.load_weights(tmp_path, cfg)
+
+    # Full serialized checkpoint at max supported layer count (64 layers) loads cleanly.
+    max_dir = tmp_path / "max_64_layers"
+    max_dir.mkdir()
+    _write_tiny_checkpoint(
+        max_dir, num_hidden_layers=64, hidden_size=4, num_attention_heads=2, intermediate_size=8
+    )
+    cfg_64 = config.load_config(max_dir)
+    loaded_64 = checkpoint.load_weights(max_dir, cfg_64)
+    assert "roc_bert.encoder.layer.63.output.LayerNorm.weight" in loaded_64
 
     # Untied checkpoint (tie_word_embeddings=false) keeps distinct decoder.weight and decoder.bias.
     untied_dir = tmp_path / "untied"
@@ -563,6 +876,7 @@ def _run_trt_plan(
 def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_path, cfg_overrides):
     torch = pytest.importorskip("torch")
     pytest.importorskip("tensorrt")
+    pytest.importorskip("transformers")
     from transformers import RoCBertForPreTraining
 
     if not torch.cuda.is_available():
@@ -603,11 +917,20 @@ def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_p
             base_out = hf_model.roc_bert(**t_in)
             mlm_out = hf_model(**t_in)
 
-        np.testing.assert_allclose(trt_logits, mlm_out.logits[0].numpy(), rtol=1e-5, atol=1e-5)
-        np.testing.assert_allclose(
-            trt_hidden, base_out.last_hidden_state[0].numpy(), rtol=1e-5, atol=1e-5
+        ref_logits = mlm_out.logits[0].numpy()
+        ref_hidden = base_out.last_hidden_state[0].numpy()
+        ref_pool = base_out.pooler_output.numpy()
+        assert trt_logits.shape == (length, cfg.vocab_size) and ref_logits.shape == trt_logits.shape
+        assert (
+            trt_hidden.shape == (length, cfg.hidden_size) and ref_hidden.shape == trt_hidden.shape
         )
-        np.testing.assert_allclose(trt_pool, base_out.pooler_output.numpy(), rtol=1e-5, atol=1e-5)
+        assert trt_pool.shape == (1, cfg.hidden_size) and ref_pool.shape == trt_pool.shape
+        assert np.isfinite(trt_logits).all() and np.isfinite(ref_logits).all()
+        assert np.isfinite(trt_hidden).all() and np.isfinite(ref_hidden).all()
+        assert np.isfinite(trt_pool).all() and np.isfinite(ref_pool).all()
+        np.testing.assert_allclose(trt_logits, ref_logits, rtol=1e-5, atol=1e-5, strict=True)
+        np.testing.assert_allclose(trt_hidden, ref_hidden, rtol=1e-5, atol=1e-5, strict=True)
+        np.testing.assert_allclose(trt_pool, ref_pool, rtol=1e-5, atol=1e-5, strict=True)
 
     # Verify raw-ID mode (has_aux=0, zeros for shape/pron) AND padded attention_mask parity
     # for both concat_input=True and concat_input=False!
@@ -623,13 +946,20 @@ def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_p
         }
         ref_raw_base = hf_model.roc_bert(**raw_in)
         ref_raw_mlm = hf_model(**raw_in)
-    np.testing.assert_allclose(trt_raw_logits, ref_raw_mlm.logits[0].numpy(), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        trt_raw_hidden, ref_raw_base.last_hidden_state[0].numpy(), rtol=1e-5, atol=1e-5
+    ref_raw_l = ref_raw_mlm.logits[0].numpy()
+    ref_raw_h = ref_raw_base.last_hidden_state[0].numpy()
+    ref_raw_p = ref_raw_base.pooler_output.numpy()
+    assert trt_raw_logits.shape == (6, cfg.vocab_size) and np.isfinite(trt_raw_logits).all()
+    assert trt_raw_hidden.shape == (6, cfg.hidden_size) and np.isfinite(trt_raw_hidden).all()
+    assert trt_raw_pool.shape == (1, cfg.hidden_size) and np.isfinite(trt_raw_pool).all()
+    assert (
+        np.isfinite(ref_raw_l).all()
+        and np.isfinite(ref_raw_h).all()
+        and np.isfinite(ref_raw_p).all()
     )
-    np.testing.assert_allclose(
-        trt_raw_pool, ref_raw_base.pooler_output.numpy(), rtol=1e-5, atol=1e-5
-    )
+    np.testing.assert_allclose(trt_raw_logits, ref_raw_l, rtol=1e-5, atol=1e-5, strict=True)
+    np.testing.assert_allclose(trt_raw_hidden, ref_raw_h, rtol=1e-5, atol=1e-5, strict=True)
+    np.testing.assert_allclose(trt_raw_pool, ref_raw_p, rtol=1e-5, atol=1e-5, strict=True)
 
 
 @pytest.mark.gpu

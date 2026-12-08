@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,12 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 from tools.variant_coverage import covers_variant
+
+from families.roc_bert.tests.conftest import (
+    _known_testcases,
+    _models_from_file,
+    _selectors,
+)
 
 FAMILY = "roc_bert"
 MANIFEST_PATH = Path(__file__).parent / "manifests" / "roc-bert-base-zh.json"
@@ -30,29 +37,15 @@ TOKEN_TASK = "text_to_token_features"
 # transformers 5.2.0 across 34 comparisons (3 premerge prompts, 58 framed token rows +
 # 66 raw-ID rows + 3 contrastive pooler vectors):
 #   healthy worst-case: max_abs_logit_diff = 3.34e-5, max_row_relative_l2 = 1.75e-6,
-#                       min_row_cosine = 0.9999999999985, contrastive margin = 0.2940.
+#                       min_row_cosine = 0.9999999999985, contrastive margin = 0.2940;
+#   defective controls (3 premerge prompts):
+#     zeroing shape/pronunciation modalities -> max_abs_logit_diff = 28.92,
+#       max_row_relative_l2 = 0.4348, min_row_cosine = 0.4475;
+#     dropping final encoder layer -> max_abs_logit_diff = 43.65,
+#       max_row_relative_l2 = 0.5000, min_row_cosine = 0.6525.
 MAX_LOGIT_ABS_DIFF = 1e-3
 MAX_RELATIVE_L2 = 1e-3
 MIN_COSINE = 0.99999
-
-
-def _selectors(values) -> set[str]:
-    return {
-        item.strip() for value in values or [] for item in str(value).split(",") if item.strip()
-    }
-
-
-def _models_from_file(models_file: object) -> set[str]:
-    if not models_file:
-        return set()
-    entries = {
-        line.strip()
-        for line in Path(str(models_file)).read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    }
-    if not entries:
-        raise pytest.UsageError(f"--e2e-models-file contained no model selectors: {models_file}")
-    return entries
 
 
 def _resolve_selection(models: set[str], cases: set[str]) -> list[str]:
@@ -74,27 +67,14 @@ def pytest_generate_tests(metafunc) -> None:
     if "case_name" not in metafunc.fixturenames:
         return
     config = metafunc.config
-    models = _selectors(config.getoption("--e2e-model")) | _models_from_file(
+    models = _selectors(config.getoption("--e2e-model"), "--e2e-model") | _models_from_file(
         config.getoption("--e2e-models-file")
     )
-    cases = _selectors(config.getoption("--e2e-testcase"))
+    cases = _selectors(config.getoption("--e2e-testcase"), "--e2e-testcase")
     matched = _resolve_selection(models, cases)
     enabled = bool(models or cases)
     params = matched if enabled else []
     metafunc.parametrize("case_name", params or [None])
-
-
-def _known_testcases(items) -> set[str]:
-    known: set[str] = set()
-    for item in items:
-        name = getattr(item, "originalname", "") or ""
-        if (name == "test_e2e" or (name.startswith("test_") and name.endswith("_e2e"))) and hasattr(
-            item, "callspec"
-        ):
-            val = item.callspec.params.get("case_name")
-            if isinstance(val, str) and val:
-                known.add(val)
-    return known
 
 
 def _required_path(variable: str) -> Path:
@@ -129,13 +109,20 @@ def checkpoint() -> Path:
         return path
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
-            local_files_only=True,
+    try:
+        return Path(
+            snapshot_download(
+                repo_id=MANIFEST["hf_id"],
+                revision=MANIFEST["hf_revision"],
+                local_files_only=True,
+            )
         )
-    )
+    except Exception as error:
+        raise RuntimeError(
+            f"Offline Hugging Face cache miss for {MANIFEST['hf_id']} @ {MANIFEST['hf_revision']}; "
+            "populate the local cache or set TRTMC_ROC_BERT_MODEL_DIR "
+            "(see families/roc_bert/README.md)."
+        ) from error
 
 
 @pytest.fixture(scope="module")
@@ -157,6 +144,9 @@ def bundle(request, tmp_path_factory) -> Path:
     return path
 
 
+PINNED_WEIGHTS_SHA256 = "f551ab7624f3bff6f023cc0263a3e93e82c044a1736ffd89845b50772c64e567"
+
+
 @pytest.fixture(scope="module")
 def reference(checkpoint):
     import torch
@@ -167,24 +157,81 @@ def reference(checkpoint):
     )
 
     from families.roc_bert.checkpoint import load_weights as load_validated_weights
-    from families.roc_bert.config import load_config as load_validated_config
-
-    tokenizer = RoCBertTokenizer.from_pretrained(
-        checkpoint, local_files_only=True, trust_remote_code=False
+    from families.roc_bert.config import (
+        load_config as load_validated_config,
+        load_tokenizer as load_validated_tokenizer,
     )
+
     validated_cfg = load_validated_config(checkpoint)
+    validated_tok = load_validated_tokenizer(checkpoint, validated_cfg)
     validated_arrays = load_validated_weights(checkpoint, validated_cfg)
 
-    hf_cfg = HfRoCBertConfig.from_pretrained(
-        checkpoint, local_files_only=True, trust_remote_code=False
+    weights_path = checkpoint / "pytorch_model.bin"
+    digest = hashlib.sha256()
+    with weights_path.open("rb") as wf:
+        while chunk := wf.read(4 * 1024 * 1024):
+            digest.update(chunk)
+    assert digest.hexdigest() == PINNED_WEIGHTS_SHA256, (
+        f"Unexpected pytorch_model.bin SHA-256 for {MANIFEST['hf_id']} @ {MANIFEST['hf_revision']}"
+    )
+
+    vocab_list = validated_tok.vocab
+    tokenizer = RoCBertTokenizer(
+        vocab_file=str(checkpoint / "vocab.txt"),
+        word_shape_file=str(checkpoint / "word_shape.json"),
+        word_pronunciation_file=str(checkpoint / "word_pronunciation.json"),
+        do_lower_case=validated_tok.do_lower_case,
+        do_basic_tokenize=validated_tok.do_basic_tokenize,
+        never_split=list(validated_tok.never_split),
+        unk_token=vocab_list[validated_tok.unk_token_id],
+        sep_token=vocab_list[validated_tok.sep_token_id],
+        pad_token=vocab_list[validated_tok.pad_token_id],
+        cls_token=vocab_list[validated_tok.cls_token_id],
+        mask_token=vocab_list[validated_tok.mask_token_id],
+        tokenize_chinese_chars=validated_tok.tokenize_chinese_chars,
+        strip_accents=validated_tok.strip_accents,
+    )
+
+    hf_cfg = HfRoCBertConfig(
+        vocab_size=validated_cfg.vocab_size,
+        hidden_size=validated_cfg.hidden_size,
+        num_hidden_layers=validated_cfg.num_hidden_layers,
+        num_attention_heads=validated_cfg.num_attention_heads,
+        intermediate_size=validated_cfg.intermediate_size,
+        hidden_act="gelu",
+        max_position_embeddings=validated_cfg.max_position_embeddings,
+        type_vocab_size=validated_cfg.type_vocab_size,
+        layer_norm_eps=validated_cfg.layer_norm_eps,
+        pad_token_id=validated_cfg.pad_token_id,
+        enable_pronunciation=validated_cfg.enable_pronunciation,
+        enable_shape=validated_cfg.enable_shape,
+        pronunciation_embed_dim=validated_cfg.pronunciation_embed_dim,
+        pronunciation_vocab_size=validated_cfg.pronunciation_vocab_size,
+        shape_embed_dim=validated_cfg.shape_embed_dim,
+        shape_vocab_size=validated_cfg.shape_vocab_size,
+        concat_input=validated_cfg.concat_input,
+        tie_word_embeddings=validated_cfg.tie_word_embeddings,
     )
     hf_cfg._attn_implementation = "eager"
     model = RoCBertForPreTraining(hf_cfg).to(dtype=torch.float32)
-    state_tensors = {k: torch.from_numpy(v.copy()) for k, v in validated_arrays.items()}
-    missing, unexpected = model.load_state_dict(state_tensors, strict=False)
+    raw_ref_sd = torch.load(weights_path, map_location="cpu", weights_only=True)
+    filtered_ref_sd = {
+        k: v.to(dtype=torch.float32)
+        for k, v in raw_ref_sd.items()
+        if k not in ("roc_bert.embeddings.position_ids", "roc_bert.embeddings.token_type_ids")
+    }
+    missing, unexpected = model.load_state_dict(filtered_ref_sd, strict=False)
     assert set(missing) <= {"roc_bert.embeddings.position_ids"}
     assert not unexpected
     model.eval()
+
+    ref_sd = model.state_dict()
+    for key, arr in validated_arrays.items():
+        assert key in ref_sd, f"Missing reference tensor on pinned checkpoint: {key}"
+        ref_arr = ref_sd[key].detach().cpu().to(torch.float32).numpy()
+        assert np.array_equal(arr, ref_arr), (
+            f"Family checkpoint loader disagrees with Transformers on {key}"
+        )
     return tokenizer, model
 
 
@@ -330,6 +377,46 @@ def _compare_arrays(
     return rel_l2, min_cos, max_abs
 
 
+def _compare_contract_arrays(
+    tmp_path: Path,
+    slug: str,
+    label: str,
+    actual: np.ndarray,
+    expected: np.ndarray,
+    *,
+    max_abs_limit: float = 1e-6,
+) -> float:
+    assert actual.shape == expected.shape and actual.size > 0
+    assert np.isfinite(actual).all() and np.isfinite(expected).all()
+    max_abs = float(np.max(np.abs(actual.astype(np.float64) - expected.astype(np.float64))))
+    actual_file = tmp_path / f"{slug}_sdk.npy"
+    cli_file = tmp_path / f"{slug}_cli.npy"
+    np.save(actual_file, actual)
+    np.save(cli_file, expected)
+    record_evidence(
+        "contract_comparison",
+        {
+            "label": label,
+            "scope": "contract",
+            "enforced": True,
+            "native": actual_file,
+            "reference": cli_file,
+            "checks": [
+                {
+                    "name": "max_sdk_vs_cli_abs_diff",
+                    "label": "Maximum absolute difference vs CLI output",
+                    "scope": "contract",
+                    "actual": max_abs,
+                    "operator": "<=",
+                    "expected": max_abs_limit,
+                    "passed": max_abs <= max_abs_limit,
+                }
+            ],
+        },
+    )
+    return max_abs
+
+
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_reference_e2e(case_name, request, tmp_path):
@@ -354,6 +441,11 @@ def test_reference_e2e(case_name, request, tmp_path):
     prompt = str(case["prompt"])
     expected_top1 = case.get("expected_top1")
     contrastive = case.get("contrastive_triplet")
+    initial_inputs: dict[str, object] = {"prompt": prompt}
+    if contrastive is not None:
+        initial_inputs["contrastive_triplet"] = list(contrastive)
+    record_evidence("inputs", initial_inputs)
+
     bundle_path = request.getfixturevalue("bundle")
     checkpoint_dir = request.getfixturevalue("checkpoint")
     runtime_cfg = json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
@@ -389,14 +481,10 @@ def test_reference_e2e(case_name, request, tmp_path):
     assert len(tok_json["values"]) == len(native_ids) * 768
     native_hidden = np.asarray(tok_json["values"], dtype=np.float32).reshape(len(native_ids), 768)
 
-    raw_input_ids = [*native_ids, pad_id, pad_id]
-    input_record: dict[str, object] = {
-        "prompt": prompt,
-        "raw_token_ids": raw_input_ids,
-    }
-    if contrastive is not None:
-        input_record["contrastive_triplet"] = list(contrastive)
-    record_evidence("inputs", input_record)
+    # Include an interior [PAD] token as well as two trailing [PAD] tokens so both metadata and
+    # reference attention masking exercise arbitrary pad positions via `tid != pad_id`.
+    raw_input_ids = [native_ids[0], pad_id, *native_ids[1:], pad_id, pad_id]
+    record_evidence("inputs", {**initial_inputs, "raw_token_ids": raw_input_ids})
 
     sdk_mlm_by_lang: dict[str, np.ndarray] = {}
     sdk_pool_by_lang: dict[str, np.ndarray] = {}
@@ -467,9 +555,7 @@ def test_reference_e2e(case_name, request, tmp_path):
         )
         assert [item["token_id"] for item in raw_tok_json["tokens"]] == raw_input_ids
         assert [item["input_index"] for item in raw_tok_json["tokens"]] == [
-            *([0] * len(native_ids)),
-            -2,
-            -2,
+            0 if tid != pad_id else -2 for tid in raw_input_ids
         ]
         assert raw_tok_json["shape"] == [len(raw_input_ids), 768]
         native_raw_hidden = np.asarray(raw_tok_json["values"], dtype=np.float32).reshape(
@@ -527,7 +613,7 @@ def test_reference_e2e(case_name, request, tmp_path):
             for row_i in range(ref_mlm.shape[0])
         ]
 
-        raw_attn_mask = [*([1] * len(native_ids)), 0, 0]
+        raw_attn_mask = [1 if tid != pad_id else 0 for tid in raw_input_ids]
         raw_selected_pos = [i for i, tid in enumerate(raw_input_ids) if tid == mask_id] or [
             i for i, tid in enumerate(raw_input_ids) if tid != pad_id
         ]
@@ -553,7 +639,36 @@ def test_reference_e2e(case_name, request, tmp_path):
                 for sent in contrastive
             ]
 
-    assert native_ids == ref_ids
+    ids_exact = 1.0 if native_ids == ref_ids else 0.0
+    nat_ids_file = tmp_path / "token_ids_native.npy"
+    ref_ids_file = tmp_path / "token_ids_reference.npy"
+    np.save(nat_ids_file, np.asarray(native_ids, dtype=np.int32))
+    np.save(ref_ids_file, np.asarray(ref_ids, dtype=np.int32))
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Tokenizer token_ids parity vs Transformers reference",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": nat_ids_file,
+            "reference": ref_ids_file,
+            "checks": [
+                {
+                    "name": "exact_token_id_match",
+                    "label": "Exact token ID sequence match",
+                    "scope": "independent_reference",
+                    "actual": ids_exact,
+                    "operator": "==",
+                    "expected": 1.0,
+                    "passed": ids_exact == 1.0,
+                }
+            ],
+        },
+    )
+    if not ids_exact:
+        record_evidence("native", {"token_ids": native_ids})
+        record_evidence("reference", {"reference_ids": ref_ids})
+    assert native_ids == ref_ids, f"Token ID mismatch: native={native_ids} vs reference={ref_ids}"
     vocab_size = ref_mlm.shape[1]
     native_mlm = _extract_cli_mlm(
         mlm_json, ref_ids, selected_pos, vocab_size, framed_from_text=True
@@ -576,11 +691,19 @@ def test_reference_e2e(case_name, request, tmp_path):
         assert sdk_json["masked_positions"] == selected_pos
         assert sdk_json["masked_shape"] == list(native_mlm.shape)
         assert sdk_json["token_shape"] == [len(ref_ids), 768]
+        assert len(sdk_json["masked_logits"]) == int(native_mlm.size)
+        assert len(sdk_json["pooled"]) == int(native_pool.size)
+        assert len(sdk_json["token_values"]) == int(native_hidden.size)
         sdk_mlm_arr = np.asarray(sdk_json["masked_logits"], dtype=np.float32).reshape(
             native_mlm.shape
         )
         sdk_pool_arr = np.asarray(sdk_json["pooled"], dtype=np.float32)
-        sdk_hidden_arr = np.asarray(sdk_json["token_values"], dtype=np.float32).reshape(-1, 768)
+        sdk_hidden_arr = np.asarray(sdk_json["token_values"], dtype=np.float32).reshape(
+            native_hidden.shape
+        )
+        assert sdk_mlm_arr.shape == native_mlm.shape
+        assert sdk_pool_arr.shape == native_pool.shape
+        assert sdk_hidden_arr.shape == native_hidden.shape
         sdk_mlm_by_lang[lang] = sdk_mlm_arr
         sdk_pool_by_lang[lang] = sdk_pool_arr
         sdk_hidden_by_lang[lang] = sdk_hidden_arr
@@ -660,7 +783,7 @@ def test_reference_e2e(case_name, request, tmp_path):
             "operator": "==",
             "expected": 1.0,
             "passed": top1_agreement == 1.0,
-        }
+        },
     ]
     if expected_top1 is not None:
         want_tokens = list(expected_top1)
@@ -721,84 +844,57 @@ def test_reference_e2e(case_name, request, tmp_path):
     comparisons.append(("raw_token_ids_hidden", rel, cos, None, diff))
 
     for lang, sdk_arr in sdk_mlm_by_lang.items():
-        mlm_cli_diff = float(
-            np.max(np.abs(sdk_arr.astype(np.float64) - native_mlm.astype(np.float64)))
-        )
-        sdk_cli_diffs.append((f"sdk_{lang}_logits_vs_cli", mlm_cli_diff))
         rel, cos, diff = _compare_arrays(
             tmp_path,
             f"sdk_{lang}_logits",
-            f"Public {lang.upper()} SDK vocabulary logits",
+            f"Public {lang.upper()} SDK vocabulary logits vs Transformers reference",
             sdk_arr,
             ref_mlm,
             max_abs_limit=MAX_LOGIT_ABS_DIFF,
-            extra_checks=[
-                {
-                    "name": "max_sdk_vs_cli_abs_diff",
-                    "label": "Maximum absolute difference vs CLI output",
-                    "scope": "contract",
-                    "actual": mlm_cli_diff,
-                    "operator": "<=",
-                    "expected": 1e-6,
-                    "passed": mlm_cli_diff <= 1e-6,
-                }
-            ],
         )
         comparisons.append((f"sdk_{lang}_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
-
-        pool_cli_diff = float(
-            np.max(
-                np.abs(sdk_pool_by_lang[lang].astype(np.float64) - native_pool.astype(np.float64))
-            )
+        mlm_cli_diff = _compare_contract_arrays(
+            tmp_path,
+            f"sdk_{lang}_logits_vs_cli",
+            f"Public {lang.upper()} SDK vs CLI vocabulary logits",
+            sdk_arr,
+            native_mlm,
         )
-        sdk_cli_diffs.append((f"sdk_{lang}_pooler_vs_cli", pool_cli_diff))
+        sdk_cli_diffs.append((f"sdk_{lang}_logits_vs_cli", mlm_cli_diff))
+
         rel, cos, diff = _compare_arrays(
             tmp_path,
             f"sdk_{lang}_pooler",
-            f"Public {lang.upper()} SDK pooler output",
+            f"Public {lang.upper()} SDK pooler output vs Transformers reference",
             sdk_pool_by_lang[lang],
             ref_pool,
-            extra_checks=[
-                {
-                    "name": "max_sdk_vs_cli_abs_diff",
-                    "label": "Maximum absolute difference vs CLI output",
-                    "scope": "contract",
-                    "actual": pool_cli_diff,
-                    "operator": "<=",
-                    "expected": 1e-6,
-                    "passed": pool_cli_diff <= 1e-6,
-                }
-            ],
         )
         comparisons.append((f"sdk_{lang}_pooler", rel, cos, None, diff))
-
-        hid_cli_diff = float(
-            np.max(
-                np.abs(
-                    sdk_hidden_by_lang[lang].astype(np.float64) - native_hidden.astype(np.float64)
-                )
-            )
+        pool_cli_diff = _compare_contract_arrays(
+            tmp_path,
+            f"sdk_{lang}_pooler_vs_cli",
+            f"Public {lang.upper()} SDK vs CLI pooler output",
+            sdk_pool_by_lang[lang],
+            native_pool,
         )
-        sdk_cli_diffs.append((f"sdk_{lang}_hidden_vs_cli", hid_cli_diff))
+        sdk_cli_diffs.append((f"sdk_{lang}_pooler_vs_cli", pool_cli_diff))
+
         rel, cos, diff = _compare_arrays(
             tmp_path,
             f"sdk_{lang}_hidden",
-            f"Public {lang.upper()} SDK token hidden states",
+            f"Public {lang.upper()} SDK token hidden states vs Transformers reference",
             sdk_hidden_by_lang[lang],
             ref_hidden,
-            extra_checks=[
-                {
-                    "name": "max_sdk_vs_cli_abs_diff",
-                    "label": "Maximum absolute difference vs CLI output",
-                    "scope": "contract",
-                    "actual": hid_cli_diff,
-                    "operator": "<=",
-                    "expected": 1e-6,
-                    "passed": hid_cli_diff <= 1e-6,
-                }
-            ],
         )
         comparisons.append((f"sdk_{lang}_hidden", rel, cos, None, diff))
+        hid_cli_diff = _compare_contract_arrays(
+            tmp_path,
+            f"sdk_{lang}_hidden_vs_cli",
+            f"Public {lang.upper()} SDK vs CLI token hidden states",
+            sdk_hidden_by_lang[lang],
+            native_hidden,
+        )
+        sdk_cli_diffs.append((f"sdk_{lang}_hidden_vs_cli", hid_cli_diff))
 
     rel, cos, diff = _compare_arrays(
         tmp_path,

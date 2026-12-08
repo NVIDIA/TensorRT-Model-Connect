@@ -152,6 +152,14 @@ void test_unicode_edge_cases() {
     const std::string s3 = "\xCE\x9F\xCE\xA3 \xCE\x9F\xCE\xA3'\xCE\xA3";
     const auto r3 = tok->encode(s3, 32);
     check(r3.input_ids == std::vector<std::int32_t>{2, 15, 16, 12, 17, 3}, "Greek Final_Sigma");
+    const std::string s3_dots = "\xCE\x9F\xCE\xA3..\xCE\xA3"; // ΟΣ..Σ -> οσ, ., ., ς
+    const auto r3_dots = tok->encode(s3_dots, 32);
+    check(r3_dots.input_ids == std::vector<std::int32_t>{2, 16, 11, 11, 17, 3},
+          "Greek Final_Sigma across Case_Ignorable '..' (ΟΣ..Σ)");
+    const std::string s3_mixed = "ba..\xCE\xA3"; // ba..Σ -> ba, ., ., ς (not σ)
+    const auto r3_mixed = tok->encode(s3_mixed, 32);
+    check(r3_mixed.input_ids == std::vector<std::int32_t>{2, 5, 11, 11, 17, 3},
+          "Mixed-script Final_Sigma across Case_Ignorable '..' (ba..Σ -> ς)");
 
     const std::string long_word(101, 'a');
     const std::string s4 = "unknown [KEEP] " + long_word;
@@ -160,41 +168,252 @@ void test_unicode_edge_cases() {
           "WordPiece + never_split + >100 char UNK");
     check(r4.input_shape_ids == std::vector<std::int32_t>{2, 2, 8, 9, 2, 2},
           "subword & never_split shape ids");
+
+    // Unicode 15.0 reference assignment: U+2FFC (added in Unicode 15.1) is treated as unassigned Cn
+    // and dropped, whereas U+1F6DC (added in Unicode 15.0) and U+2FFB (Unicode 3.0) survive.
+    const auto u151_only = tok->encode("\xE2\xBF\xBC", 32); // U+2FFC (Unicode 15.1)
+    check(u151_only.input_ids == std::vector<std::int32_t>{2, 3},
+          "U+2FFC dropped as unassigned under Unicode 15.0 reference contract");
+    const auto u150_assigned = tok->encode("\xF0\x9F\x9B\x9C", 32); // U+1F6DC (Unicode 15.0)
+    check(u150_assigned.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "U+1F6DC (assigned in Unicode 15.0) survives text cleaning");
+    const auto u30_assigned = tok->encode("\xE2\xBF\xBB", 32); // U+2FFB (Unicode 3.0)
+    check(u30_assigned.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "U+2FFB preserved as assigned symbol under Unicode 15.0 reference contract");
+
+    // Unassigned codepoint inside a CJK block (`U+FA6E`) is dropped by `_clean_text` BEFORE CJK
+    // splitting so `"b\uFA6Ea"` stays a single `"ba"` token (token 5, shape 3, pron 4).
+    const auto unassigned_cjk = tok->encode("b\xEF\xA9\xAE"
+                                            "a",
+                                            32);
+    check(unassigned_cjk.input_ids == std::vector<std::int32_t>{2, 5, 3} &&
+              unassigned_cjk.input_shape_ids == std::vector<std::int32_t>{2, 3, 2} &&
+              unassigned_cjk.input_pronunciation_ids == std::vector<std::int32_t>{2, 4, 2},
+          "b+U+FA6E+a cleans U+FA6E before CJK splitting into single 'ba'");
 }
 
 void test_validation_and_bounds() {
     const auto tok = load_from_json(valid_tokenizer_json());
 
-    // Incremental token budget enforcement stops immediately at the budget boundary (2 body tokens
-    // when max_tokens=4) without tokenizing the remaining pieces.
-    std::size_t emitted = 999999;
-    expect_throws([&] { (void)tok->encode(std::string(10000, '.'), 4, &emitted); },
-                  "incremental punctuation budget", "exceeds");
-    check(emitted == 2, "punctuation scan stopped right at 2 body tokens");
+    // Incremental token budget enforcement stops immediately on the first over-budget piece attempt
+    // AND bounds actual Trie byte scanning from byte 0 across punctuation,
+    // leading-word+punctuation, CJK, special tokens, and non-basic whitespace.
+    std::size_t processed = 999999;
+    std::size_t scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode(std::string(10000, '.'), 4, &processed, &scanned_bytes); },
+        "incremental punctuation budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 4,
+          "punctuation scan stopped within 4 Trie bytes / 3 piece attempts");
+
+    // Punctuation run followed by 100,000 discarded control characters stops immediately on the 4th
+    // punctuation starter without scanning the discarded suffix (`scanned_bytes == 4`).
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] {
+            (void)tok->encode("...." + std::string(100000, '\x01'), 4, &processed, &scanned_bytes);
+        },
+        "punctuation + long discarded control suffix budget", "exceeds");
+    check(processed == 3 && scanned_bytes == 4,
+          "punctuation + control suffix stopped at byte 4 without lookahead into suffix");
+
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode("ba" + std::string(10000, '.'), 4, &processed, &scanned_bytes); },
+        "leading-word + punctuation budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 6,
+          "leading-word + punctuation scan stopped within 6 Trie bytes / 3 piece attempts");
+
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode(std::string(10000, ']'), 4, &processed, &scanned_bytes); },
+        "repeated ']' budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 4,
+          "repeated ']' scan stopped within 4 Trie bytes / 3 piece attempts");
+
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws(
+        [&] { (void)tok->encode(std::string(10000, '['), 4, &processed, &scanned_bytes); },
+        "repeated '[' budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 5,
+          "repeated '[' scan stopped within 5 Trie bytes / 3 piece attempts");
+
+    // With `strip_accents=false`, three `=\u0338` sequences (and three `=` + 256 U+0315 + U+0338
+    // sequences >512 bytes per NFC unit) normalize into a single non-punctuation `[UNK]` token in
+    // `max_tokens=3`.
+    auto no_strip_json = valid_tokenizer_json();
+    no_strip_json["strip_accents"] = false;
+    const auto no_strip_tok = load_from_json(no_strip_json);
+    const auto neq_res = no_strip_tok->encode("=\xCC\xB8=\xCC\xB8=\xCC\xB8", 3);
+    check(neq_res.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "three '=\\u0338' sequences with strip_accents=false compose to '≠≠≠' in max_tokens=3");
+    std::string long_nfc_unit = "=";
+    for (int i = 0; i < 256; ++i)
+        long_nfc_unit += "\xCC\x95"; // U+0315 (cc=232, does not block U+0338 cc=1!)
+    long_nfc_unit += "\xCC\xB8";
+    const auto neq_long = no_strip_tok->encode(long_nfc_unit + long_nfc_unit + long_nfc_unit, 3);
+    check(neq_long.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "three '>512B = + U+0315*256 + U+0338' units compose to one [UNK] in max_tokens=3");
+    // Intervening soft hyphens (U+00AD, `Cf`) are stripped by `_clean_text` before NFC, so
+    // `"=\u00AD\u0338" * 3` also composes to `"≠≠≠"` and fits in `max_tokens=3`.
+    const auto neq_shy =
+        no_strip_tok->encode("=\xC2\xAD\xCC\xB8=\xC2\xAD\xCC\xB8=\xC2\xAD\xCC\xB8", 3);
+    check(
+        neq_shy.input_ids == std::vector<std::int32_t>{2, 1, 3},
+        "three '=\\u00AD\\u0338' sequences clean soft hyphens before NFC and fit in max_tokens=3");
+
+    std::string many_ideographic_stops;
+    many_ideographic_stops.reserve(30000);
+    for (int i = 0; i < 10000; ++i)
+        many_ideographic_stops += "\xE3\x80\x82"; // 。 (U+3002, 3 UTF-8 bytes)
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_ideographic_stops, 4, &processed, &scanned_bytes); },
+                  "Unicode punctuation (U+3002) budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 12,
+          "U+3002 scan stopped within 12 Trie bytes / 3 piece attempts");
+
+    std::string many_greek_qmarks;
+    many_greek_qmarks.reserve(20000);
+    for (int i = 0; i < 10000; ++i)
+        many_greek_qmarks += "\xCD\xBE"; // U+037E (2 UTF-8 bytes -> ';' under NFC)
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_greek_qmarks, 4, &processed, &scanned_bytes); },
+                  "singleton NFC punctuation (U+037E) budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 8,
+          "U+037E scan stopped within 8 Trie bytes / 3 piece attempts");
+
+    // Punctuation followed by non-composing combining marks (`.` + U+0301, 3 UTF-8 bytes per unit)
+    // still normalizes to `.` + accent and enforces the early token budget after 3 units.
+    std::string many_accented_dots;
+    many_accented_dots.reserve(30000);
+    for (int i = 0; i < 10000; ++i)
+        many_accented_dots += ".\xCC\x81";
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_accented_dots, 4, &processed, &scanned_bytes); },
+                  "punctuation + combining mark ('.\\u0301') budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 12,
+          "'.\\u0301' scan stopped within 12 Trie bytes / 3 piece attempts");
+
+    // With default `strip_accents=true`, `≠` (U+2260, 3 UTF-8 bytes) decomposes under NFD to
+    // `=\u0338` and accent-stripping leaves punctuation `=`, so a run of `≠` also stops at 4 units.
+    std::string many_neq;
+    many_neq.reserve(30000);
+    for (int i = 0; i < 10000; ++i)
+        many_neq += "\xE2\x89\xA0";
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_neq, 4, &processed, &scanned_bytes); },
+                  "accent-stripped '≠' -> '=' punctuation budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= 12,
+          "repeated '≠' scan stopped within 12 Trie bytes / 3 piece attempts");
+
+    // Oversized (>4 KiB) NFC units starting with punctuation (`.` + 2500 * U+0301 = 5001
+    // bytes/unit) also stop on the 4th starter without normalizing the remaining units.
+    std::string big_punc_unit = ".";
+    for (int i = 0; i < 2500; ++i)
+        big_punc_unit += "\xCC\x81";
+    std::string many_big_units;
+    many_big_units.reserve(big_punc_unit.size() * 20);
+    for (int i = 0; i < 20; ++i)
+        many_big_units += big_punc_unit;
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_big_units, 4, &processed, &scanned_bytes); },
+                  ">4 KiB NFC punctuation units budget", "exceeds");
+    check(processed == 3 && scanned_bytes <= big_punc_unit.size() * 3 + 2,
+          ">4 KiB NFC units stopped at 4th starter without scanning remaining 16 units");
+
+    std::string many_cjk;
+    many_cjk.reserve(30000);
+    for (int i = 0; i < 10000; ++i)
+        many_cjk += "\xE9\xBB\x8E"; // 黎 (3 UTF-8 bytes)
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_cjk, 4, &processed, &scanned_bytes); },
+                  "incremental CJK budget", "exceeds");
+    check(processed == 3 && scanned_bytes == 9,
+          "CJK scan stopped at 9 Trie bytes (3 CJK chars) / 3 piece attempts");
 
     std::string many_masks;
     many_masks.reserve(6 * 2000 + 200000);
     for (int i = 0; i < 2000; ++i)
         many_masks += "[MASK]";
     many_masks.append(200000, 'x');
-    emitted = 999999;
-    expect_throws([&] { (void)tok->encode(many_masks, 8, &emitted); },
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)tok->encode(many_masks, 8, &processed, &scanned_bytes); },
                   "linear special-token scan budget", "exceeds");
-    check(emitted == 6, "special-token scan stopped right at 6 body tokens");
+    check(processed == 7 && scanned_bytes <= 43,
+          "special-token scan stopped on 7th [MASK] without scanning trailing segment");
 
     expect_throws([&] { (void)tok->encode(std::string(16 * 1024 * 1024 + 1, 'a'), 32); },
                   "oversized input byte bound", "16 MiB");
     auto non_basic_json = valid_tokenizer_json();
     non_basic_json["do_basic_tokenize"] = false;
     const auto non_basic_tok = load_from_json(non_basic_json);
+    // With `do_basic_tokenize=false`, `".."` stays a single unsplit word (`[UNK]`), NOT two `.`s.
+    const auto non_basic_dots = non_basic_tok->encode("..", 8);
+    check(non_basic_dots.input_ids == std::vector<std::int32_t>{2, 1, 3},
+          "do_basic_tokenize=false keeps '..' as one unsplit WordPiece token");
     std::string many_words;
     many_words.reserve(30000);
     for (int i = 0; i < 10000; ++i)
         many_words += "ba ";
-    emitted = 999999;
-    expect_throws([&] { (void)non_basic_tok->encode(many_words, 4, &emitted); },
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)non_basic_tok->encode(many_words, 4, &processed, &scanned_bytes); },
                   "incremental non-basic whitespace budget", "exceeds");
-    check(emitted == 2, "non-basic whitespace scan stopped right at 2 body tokens");
+    check(processed == 3 && scanned_bytes == 9,
+          "non-basic whitespace scan stopped at 9 Trie bytes / 3 piece attempts");
+
+    std::string many_vtabs;
+    many_vtabs.reserve(30000);
+    for (int i = 0; i < 10000; ++i)
+        many_vtabs += "ba\v";
+    processed = 999999;
+    scanned_bytes = 999999;
+    expect_throws([&] { (void)non_basic_tok->encode(many_vtabs, 4, &processed, &scanned_bytes); },
+                  "incremental non-basic vertical-tab budget", "exceeds");
+    check(processed == 3 && scanned_bytes == 9,
+          "non-basic vertical-tab scan stopped at 9 Trie bytes / 3 piece attempts");
+
+    // Two U+037E characters normalize under NFC to `;;` and match protected `never_split` `;;`.
+    auto greek_semi_json = valid_tokenizer_json();
+    greek_semi_json["vocab"][20] = ";;";
+    greek_semi_json["never_split"] = nlohmann::json::array({";;"});
+    greek_semi_json["word_shape"].erase("[KEEP]");
+    greek_semi_json["word_shape"][";;"] = 9;
+    greek_semi_json["word_pronunciation"].erase("[KEEP]");
+    greek_semi_json["word_pronunciation"][";;"] = 9;
+    const auto greek_semi_tok = load_from_json(greek_semi_json);
+    const auto greek_semi_res = greek_semi_tok->encode("\xCD\xBE\xCD\xBE", 8);
+    check(greek_semi_res.input_ids == std::vector<std::int32_t>{2, 20, 3},
+          "U+037E+U+037E normalizes under NFC to protected never_split ';;'");
+
+    // With `never_split=["BA"]` and `do_lower_case=true`, `"BA."` is checked against `never_split`
+    // as the whole word `"BA."` (not `"BA"`), so it lowercases to `"ba."` -> `["ba", "."]`.
+    auto prot_ba_json = valid_tokenizer_json();
+    prot_ba_json["vocab"][20] = "BA";
+    prot_ba_json["never_split"] = nlohmann::json::array({"BA"});
+    prot_ba_json["word_shape"].erase("[KEEP]");
+    prot_ba_json["word_shape"]["BA"] = 9;
+    prot_ba_json["word_pronunciation"].erase("[KEEP]");
+    prot_ba_json["word_pronunciation"]["BA"] = 9;
+    const auto prot_ba_tok = load_from_json(prot_ba_json);
+    const auto prot_ba_dot = prot_ba_tok->encode("BA.", 8);
+    check(
+        prot_ba_dot.input_ids == std::vector<std::int32_t>{2, 5, 11, 3},
+        "BA. with never_split=['BA'] lowercases whole word to ['ba', '.'] instead of ['BA', '.']");
+    const auto prot_ba_exact = prot_ba_tok->encode("BA", 8);
+    check(prot_ba_exact.input_ids == std::vector<std::int32_t>{2, 20, 3},
+          "Exact 'BA' with never_split=['BA'] preserves uppercase 'BA'");
     expect_throws([&] { (void)tok->encode("ba", 1); }, "max_tokens < 2", "at least 2");
 
     // Repeated-prefix and overlapping special tokens ("[ABCD]" vs "BC"):

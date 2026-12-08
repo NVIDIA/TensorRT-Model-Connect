@@ -119,6 +119,23 @@ def test_foreign_synthetic_e2e_item_runs_while_roc_bert_skips(capsys, monkeypatc
     assert rc == 0, captured.out + captured.err
     assert "1 passed" in captured.out and "1 skipped" in captured.out
 
+    # Foreign explicit `--e2e-model` + `--e2e-testcase` on a RoCBert-only collection also skips
+    # cleanly instead of failing as an unknown RoCBert testcase.
+    rc_foreign_model = pytest.main(
+        [
+            "families/roc_bert/tests/test_e2e.py",
+            "--e2e-model",
+            "foreign_family",
+            "--e2e-testcase",
+            "foreign-only-case",
+        ]
+    )
+    captured_foreign = capsys.readouterr()
+    assert rc_foreign_model in (0, int(pytest.ExitCode.NO_TESTS_COLLECTED)), (
+        captured_foreign.out + captured_foreign.err
+    )
+    assert "1 skipped" in captured_foreign.out
+
 
 def test_disjoint_or_deselected_model_fails_even_when_host_tests_exist():
     repo_root = Path(__file__).resolve().parents[3]
@@ -128,8 +145,42 @@ def test_disjoint_or_deselected_model_fails_even_when_host_tests_exist():
             "matched no cases",
         ),
         (
+            [
+                "--e2e-model",
+                "roc_bert",
+                "--e2e-testcase",
+                "roc-bert-base-zh-two-masks-capital,nonexistent-roc-bert-case",
+            ],
+            "Unknown E2E testcase(s)",
+        ),
+        (
+            ["--e2e-testcase", ""],
+            "--e2e-testcase contained an empty selector",
+        ),
+        (
+            ["--e2e-model", ","],
+            "--e2e-model contained an empty selector",
+        ),
+        (
+            ["--e2e-model", "roc_bert", "--e2e-model", ""],
+            "--e2e-model contained an empty selector",
+        ),
+        (
+            ["--e2e-models-file", ""],
+            "--e2e-models-file path must not be empty",
+        ),
+        (
+            [
+                "--e2e-model",
+                "roc-bert-base-zh-two-masks-capital,roc-bert-base-zh-adversarial-fill-mask",
+                "-k",
+                "two-masks",
+            ],
+            "left deselected or missing E2E testcases",
+        ),
+        (
             ["-m", "not gpu and not trt", "--e2e-model", "roc_bert"],
-            "left no collected E2E testcases",
+            "left deselected or missing E2E testcases",
         ),
     ):
         proc = subprocess.run(

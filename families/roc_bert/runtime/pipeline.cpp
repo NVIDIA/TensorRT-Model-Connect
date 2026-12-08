@@ -67,8 +67,7 @@ void validate_engine(const ITrtModule& engine, const RuntimeSettings& settings) 
         if (!engine.has_output(name) || engine.tensor_dtype(name) != DType::kFloat32)
             throw std::invalid_argument(std::string("RoCBert engine must expose FP32 ") + name);
         const auto shape = engine.tensor_shape(name);
-        if (shape.size() != 2 || shape[1] != expected_cols ||
-            (shape[0] != settings.max_sequence_length && shape[0] != -1))
+        if (shape != std::vector<std::int64_t>{settings.max_sequence_length, expected_cols})
             throw std::invalid_argument(std::string("RoCBert engine ") + name +
                                         " max-profile shape disagrees with runtime.json");
     };
@@ -193,6 +192,20 @@ RoCBertPipeline::RoCBertPipeline(std::unique_ptr<ITrtModule> engine,
     (void)require_output_tensor(probe_out, "prediction_logits", 1, settings_.vocab_size);
     (void)require_output_tensor(probe_out, "last_hidden_state", 1, settings_.hidden_size);
     (void)require_output_tensor(probe_out, "pooler_output", 1, settings_.hidden_size);
+
+    EncodedTriplet max_probe;
+    const auto max_n = static_cast<std::size_t>(settings_.max_sequence_length);
+    max_probe.has_aux_ids = 1;
+    max_probe.input_ids.assign(max_n, settings_.cls_token_id);
+    max_probe.input_shape_ids.assign(max_n, settings_.shape_unk_id);
+    max_probe.input_pronunciation_ids.assign(max_n, settings_.pronunciation_unk_id);
+    max_probe.attention_mask.assign(max_n, 1);
+    const auto max_probe_out = execute_locked(max_probe);
+    (void)require_output_tensor(max_probe_out, "prediction_logits", settings_.max_sequence_length,
+                                settings_.vocab_size);
+    (void)require_output_tensor(max_probe_out, "last_hidden_state", settings_.max_sequence_length,
+                                settings_.hidden_size);
+    (void)require_output_tensor(max_probe_out, "pooler_output", 1, settings_.hidden_size);
 }
 
 std::vector<internal::TaskInstance> RoCBertPipeline::task_bindings() {
@@ -251,10 +264,12 @@ TensorMap RoCBertPipeline::execute_locked(EncodedTriplet& triplet) {
     try {
         return engine_->forward(inputs);
     } catch (...) {
-        failed_ = true;
         try {
             engine_->sync();
+            if (!engine_->ok())
+                failed_ = true;
         } catch (...) {
+            failed_ = true;
             failed_triplet_ = std::move(triplet);
         }
         throw;

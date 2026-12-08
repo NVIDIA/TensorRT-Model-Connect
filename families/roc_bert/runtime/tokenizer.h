@@ -31,7 +31,8 @@ class RoCBertTokenizer {
          std::int32_t expected_shape_vocab_size, std::int32_t expected_pronunciation_vocab_size);
 
     EncodedTriplet encode(std::string_view text, std::size_t max_tokens,
-                          std::size_t* emitted_before_stop = nullptr) const;
+                          std::size_t* processed_pieces = nullptr,
+                          std::size_t* scanned_trie_bytes = nullptr) const;
 
     std::int32_t vocab_size() const noexcept { return vocab_size_; }
     std::int32_t shape_vocab_size() const noexcept { return shape_vocab_size_; }
@@ -47,17 +48,18 @@ class RoCBertTokenizer {
   private:
     RoCBertTokenizer() = default;
 
-    void append_token(std::string_view token, std::size_t max_body_tokens,
-                      EncodedTriplet& out) const;
-    void emit_basic_piece(std::string_view piece, std::size_t max_body_tokens,
-                          EncodedTriplet& out) const;
-    void wordpiece_tokenize(std::string_view word, std::size_t max_body_tokens,
-                            EncodedTriplet& out) const;
+    void append_token(std::string_view token, std::size_t max_body_tokens, EncodedTriplet& out,
+                      std::size_t* processed_pieces) const;
+    void emit_basic_piece(std::string_view piece, std::size_t max_body_tokens, EncodedTriplet& out,
+                          std::size_t* processed_pieces) const;
+    void wordpiece_tokenize(std::string_view word, std::size_t max_body_tokens, EncodedTriplet& out,
+                            std::size_t* processed_pieces) const;
     void basic_tokenize_token(const std::string& raw_word,
                               const std::unordered_set<std::string>& active_never_split,
-                              std::size_t max_body_tokens, EncodedTriplet& out) const;
-    void encode_segment(std::string_view segment, std::size_t max_body_tokens,
-                        EncodedTriplet& out) const;
+                              std::size_t max_body_tokens, EncodedTriplet& out,
+                              std::size_t* processed_pieces) const;
+    void encode_segment(std::string_view segment, std::size_t max_body_tokens, EncodedTriplet& out,
+                        std::size_t* processed_pieces) const;
 
     std::int32_t vocab_size_{0};
     std::int32_t shape_vocab_size_{0};
@@ -82,6 +84,7 @@ class RoCBertTokenizer {
     std::vector<std::string> special_tokens_;
     std::unordered_set<std::string> basic_never_split_;
     std::unordered_set<std::string> all_never_split_;
+    std::size_t max_protected_punc_count_{0};
 };
 
 } // namespace trtmc::roc_bert
