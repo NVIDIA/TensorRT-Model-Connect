@@ -1,5 +1,8 @@
 # Blenderbot
 
+Install this family's build dependencies with
+`python -m pip install -r families/blenderbot/requirements.txt`.
+
 Native FP32 encoder token features for `facebook/blenderbot-400M-distill`.
 The manifest pins the exact Hugging Face revision used by the E2E.
 
