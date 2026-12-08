@@ -257,7 +257,9 @@ def _native(
         bundle,
         manifest,
         case,
-        "text-to-pooled-features",
+        "encode",
+        "--task",
+        "text_to_pooled_features",
         "--text",
         _case_text(case),
     )
