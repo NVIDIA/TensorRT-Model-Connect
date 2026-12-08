@@ -71,6 +71,24 @@ class _Graph:
         w = self.const(weight, (1,) * (rank - 2) + tuple(weight.shape))
         return self.matmul(x, w, _TRANSPOSE, fp32=fp32)
 
+    def project(self, x: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
+        """``x @ weight.T`` for a ``[out, in]`` checkpoint weight, as a weight GEMM."""
+        rank = len(x.shape)
+        w = self.const(weight, (1,) * (rank - 2) + tuple(weight.shape))
+        return self.weight_matmul(x, w, _TRANSPOSE)
+
+    def weight_matmul(self, x, weight, operation) -> trt.ITensor:
+        """``x`` times a checkpoint weight constant, with a float32 result.
+
+        A BF16 build rounds ``x`` to BF16 and multiplies in BF16 (FP32
+        accumulation), as Transformers BF16 does; an FP32 build multiplies in FP32.
+        """
+        if self.work != trt.bfloat16:
+            return self.matmul(x, weight, operation, fp32=True)
+        x = self.cast(x, trt.bfloat16)
+        product = self.net.add_matrix_multiply(x, _NONE, weight, operation).get_output(0)
+        return self.cast(product, trt.float32)
+
     def matmul(self, x, weight, operation, *, fp32):
         if fp32:
             x = self.cast(x, trt.float32)
@@ -171,8 +189,7 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     kv_heads = cfg.num_key_value_heads
     width = cfg.head_dim
     q, k, v = (
-        g.linear(normed, weights[f"{prefix}.{name}"], fp32=True)
-        for name in ("q_proj", "k_proj", "v_proj")
+        g.project(normed, weights[f"{prefix}.{name}"]) for name in ("q_proj", "k_proj", "v_proj")
     )
     q = _rope(g, q, heads, width, tables, positions, width)
     k = g.cast(_rope(g, k, kv_heads, width, tables, positions, width), g.work)
@@ -198,7 +215,7 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     probabilities.axes = 1 << 3
     context = g.matmul(probabilities.get_output(0), values, _NONE, fp32=True)
     context = _heads_to_rows(g, g.reshape(context, (1, heads, -1, width)), cfg.hidden_size)
-    return g.linear(context, weights[f"{prefix}.o_proj"], fp32=True), k, v
+    return g.project(context, weights[f"{prefix}.o_proj"]), k, v
 
 
 def _moe(g, cfg, weights, prefix, x):
@@ -217,11 +234,8 @@ def _moe(g, cfg, weights, prefix, x):
 
     # Packed checkpoint projection order is [gate, up]. The expert dimension
     # broadcasts over the input rather than replicating activations or weights.
-    packed = g.matmul(
-        g.reshape(x, (1, -1, cfg.hidden_size)),
-        g.const(weights[f"{prefix}.expert_in"]),
-        _TRANSPOSE,
-        fp32=True,
+    packed = g.weight_matmul(
+        g.reshape(x, (1, -1, cfg.hidden_size)), g.const(weights[f"{prefix}.expert_in"]), _TRANSPOSE
     )
     projected = g.reshape(packed, (experts, -1, 2, inner))
     pick_gate = g.const(np.array(0, dtype=np.int32), ())
@@ -229,8 +243,8 @@ def _moe(g, cfg, weights, prefix, x):
     gate = g.net.add_gather(projected, pick_gate, 2).get_output(0)
     up = g.net.add_gather(projected, pick_up, 2).get_output(0)
     expert_hidden = g.ew(g.silu(gate), up, _EW.PROD)
-    expert_out = g.matmul(
-        expert_hidden, g.const(weights[f"{prefix}.expert_out"]), _TRANSPOSE, fp32=True
+    expert_out = g.weight_matmul(
+        expert_hidden, g.const(weights[f"{prefix}.expert_out"]), _TRANSPOSE
     )
     routing = g.net.add_shuffle(dense)
     routing.first_transpose = trt.Permutation([1, 0])
@@ -292,7 +306,7 @@ def define_network(
 
     hidden = g.rms_norm(_last_row(g, hidden, cfg.hidden_size), w["final_norm"], cfg.rms_norm_eps, 1)
     head = embed if cfg.tie_word_embeddings else g.const(w["lm_head"])
-    logits = g.matmul(hidden, head, _TRANSPOSE, fp32=True)
+    logits = g.weight_matmul(hidden, head, _TRANSPOSE)
     logits = g.ew(logits, g.scalar(cfg.logits_scaling, 2, trt.float32), _EW.DIV)
     logits.name = "logits"
     network.mark_output(logits)

@@ -10,6 +10,10 @@ uses a dual-profile decoder with chunked prefill and an append-only KV cache. Th
 `max_sequence_length` bounds the combined prompt and generated sequence. The reference tests
 pin the checkpoint and compare the CLI continuation with greedy Transformers generation.
 
+A BF16 build runs the q, k, v and o projections, the expert projections and the output head
+as BF16 GEMMs with FP32 accumulation, as Transformers BF16 does. The router, the attention
+scores and weighted sums, RoPE and the norms stay FP32. An FP32 build runs every product in FP32.
+
 The byte-level tokenizer uses Unicode 16.0.0 general categories from the
 [Unicode Character Database](https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt).
 The generator is `tools/generate_unicode_tables.py`. See `UNICODE_LICENSE.txt`.
