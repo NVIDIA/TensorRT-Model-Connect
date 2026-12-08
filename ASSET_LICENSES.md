@@ -155,6 +155,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/deepseek_vl/tests/data/blue-square.png` — synthetic blue shape drawn with Pillow
 - `families/deepseek_vl/tests/data/park-sign.png` — synthetic sign drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/deepseek_vl_hybrid/tests/data/blue-circle.png` — synthetic RGB circle drawn with Pillow
+- `families/deepseek_vl_hybrid/tests/data/stop-sign.png` — synthetic sign drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the page the GLM-OCR E2E
   cases read
