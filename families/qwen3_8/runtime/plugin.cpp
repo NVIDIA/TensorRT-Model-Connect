@@ -211,9 +211,9 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
     std::unique_ptr<ITrtModule> prefill_module;
     std::unique_ptr<ITrtModule> decode_profile_module;
     if (config.dual_profile) {
-        auto modules = context.backend.create_dual_profile_modules(
-            require_section(context.reader, "prefill_engine.plan").data(),
-            require_section(context.reader, "prefill_engine.plan").size(), {});
+        // One read of the plan: a second copy next to it would double the host memory at load.
+        const auto plan = require_section(context.reader, "prefill_engine.plan");
+        auto modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
         if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
             throw std::runtime_error("qwen3_8 failed to load the two-profile engine");
         modules.prefill->set_timing_label("qwen3_8 prefill");

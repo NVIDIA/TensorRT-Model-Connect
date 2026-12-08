@@ -199,6 +199,9 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
                       CD = conv_dim_;
         // Buffers are laid out for the maximum row count so the carve-up does not depend on T.
         std::size_t const Tm = seq_len_;
+        // The chunk-indexed operands cover whole chunks: a call shorter than one chunk still
+        // writes a full tile per head.
+        std::size_t const Tp = (Tm + chunk_ - 1) / chunk_ * chunk_;
         auto* const base = static_cast<char*>(workspace);
         void* const y = base;
         void* const g = base + align_up(Tm * CD * act_bytes_);
@@ -209,14 +212,14 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
         char* const wq = static_cast<char*>(o) + align_up(Tm * H * D * act_bytes_);
         // intra -> inter operands: fp16 for the CUDA chain kernel, fp32 for the cuTile one.
         std::size_t const hb = inter_cuda_ != 0 ? 2 : 4;
-        std::size_t const hd_h = align_up(static_cast<std::size_t>(H) * Tm * D * hb);
-        std::size_t const hd_f = align_up(static_cast<std::size_t>(H) * Tm * D * 4);
+        std::size_t const hd_h = align_up(static_cast<std::size_t>(H) * Tp * D * hb);
+        std::size_t const hd_f = align_up(static_cast<std::size_t>(H) * Tp * D * 4);
         std::size_t const CS_ = chunk_;
         void* const kq = wq;                                    // [H, NC, 2 CS, D]: k_cumdecay, then q * exp(g_cum)
         void* const kw = wq + 2 * hd_h;                         // [H, NC, CS, D] (CUDA: [H, NC, D, CS])
         void* const vc = wq + 3 * hd_h;                         // [H, NC, CS, D] fp32
         void* const qm = wq + 3 * hd_h + hd_f;                  // [H, NC, CS, CS]
-        void* const gc = wq + 3 * hd_h + hd_f + align_up(static_cast<std::size_t>(H) * Tm * CS_ * hb);
+        void* const gc = wq + 3 * hd_h + hd_f + align_up(static_cast<std::size_t>(H) * Tp * CS_ * hb);
         auto* const yb = static_cast<char*>(y);
         std::size_t const qk_bytes = static_cast<std::size_t>(NK) * D * act_bytes_;
         auto cast = [](void const* p) { return const_cast<void*>(p); };
@@ -346,10 +349,11 @@ class Qwen38GdnPrefillTileGymPlugin final : public nvinfer1::IPluginV3,
   private:
     std::size_t workspace_bytes() const noexcept {
         std::size_t const T = seq_len_, H = num_heads_, D = head_dim_, CD = conv_dim_;
+        std::size_t const Tp = (T + chunk_ - 1) / chunk_ * chunk_;  // whole chunks, see enqueue
         return align_up(T * CD * act_bytes_) + align_up(T * H * 4) + align_up(T * H * act_bytes_) +
-               align_up(T * H * D * act_bytes_) + 3 * align_up(H * T * D * (inter_cuda_ != 0 ? 2 : 4)) +
-               align_up(H * T * D * 4) + align_up(H * T * static_cast<std::size_t>(chunk_) * (inter_cuda_ != 0 ? 2 : 4)) +
-               align_up(H * T * 4);
+               align_up(T * H * D * act_bytes_) + 3 * align_up(H * Tp * D * (inter_cuda_ != 0 ? 2 : 4)) +
+               align_up(H * Tp * D * 4) + align_up(H * Tp * static_cast<std::size_t>(chunk_) * (inter_cuda_ != 0 ? 2 : 4)) +
+               align_up(H * Tp * 4);
     }
 
     int32_t num_heads_{0};

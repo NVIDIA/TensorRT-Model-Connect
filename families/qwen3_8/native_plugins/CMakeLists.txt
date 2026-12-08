@@ -19,8 +19,7 @@ find_library(QWEN3_8_CUDA_DRIVER_LIBRARY NAMES cuda REQUIRED
   PATHS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64
         /usr/local/cuda/lib64/stubs)
 
-add_library(trtmc_qwen3_8_native_plugin SHARED gdn_tilegym_plugin.cpp
-  gdn_prefill_plugin.cpp)
+add_library(trtmc_qwen3_8_native_plugin SHARED gdn_prefill_plugin.cpp)
 target_include_directories(trtmc_qwen3_8_native_plugin PRIVATE
   ${QWEN3_8_TRT_INCLUDE_DIR}
   ${QWEN3_8_CUDA_INCLUDE_DIR}

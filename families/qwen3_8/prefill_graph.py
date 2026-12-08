@@ -33,7 +33,6 @@ The math is in fp32, like the decode engine's recurrent step.
 
 from __future__ import annotations
 
-import os
 
 import numpy as np
 import tensorrt as trt
@@ -44,13 +43,6 @@ from . import graph_ops
 # Added before exp() to the entries a decay matrix must not use, so that
 # exp() yields exactly 0 instead of overflowing for future positions.
 _MASKED_EXPONENT = -1.0e9
-
-
-def _use_cutile_gdn_prefill_plugin(qkv: trt.ITensor) -> bool:
-    """Opt-in cuTile GDN prefill plugin (TRTMC_QWEN3_8_GDN_CUTILE_PREFILL=1); fp16/bf16 only."""
-    if os.environ.get("TRTMC_QWEN3_8_GDN_CUTILE_PREFILL") != "1":
-        return False
-    return qkv.dtype in (trt.float16, trt.bfloat16)
 
 
 def _owned(quant_ctx, name: str) -> bool:
@@ -322,7 +314,7 @@ def add_deltanet_layer_prefill(
                          "(the cuTile GDN prefill plugin)")
     # The dynamic engine always uses the plugin: the block loop of the separate-ops delta rule
     # has a fixed length per graph, so it cannot follow a runtime token count.
-    if valid_len is not None and (dynamic or _use_cutile_gdn_prefill_plugin(qkv)):
+    if valid_len is not None and dynamic:
         # Conv1d, gates, delta rule and gated RMSNorm as cuTile kernels (see
         # native_plugins/gdn_prefill_plugin.cpp). Rows >= valid_len are inert.
         from .native_plugins.gdn_plugin_builder import add_gdn_prefill_plugin
@@ -332,7 +324,7 @@ def add_deltanet_layer_prefill(
 
         def bf16_rounded(array):
             a = np.ascontiguousarray(array, dtype=np.float32)
-            if os.environ.get("TRTMC_QWEN3_8_GDN_CONV_FP32", "0") == "1" or qkv.dtype != trt.bfloat16:
+            if qkv.dtype != trt.bfloat16:
                 return a
             u = a.view(np.uint32)
             u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000

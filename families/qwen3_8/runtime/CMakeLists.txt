@@ -53,7 +53,6 @@ if(TRTMC_QWEN3_8_NATIVE_PLUGIN)
           /usr/local/cuda/lib64/stubs)
   if(TRTMC_QWEN3_8_CUDA_DRIVER_LIBRARY AND TRTMC_TRT_INCLUDE_DIR AND TRTMC_CUDA_INCLUDE_DIR)
     add_library(trtmc_qwen3_8_native_plugin SHARED
-      ${CMAKE_CURRENT_SOURCE_DIR}/../native_plugins/gdn_tilegym_plugin.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../native_plugins/gdn_prefill_plugin.cpp
     )
     target_include_directories(trtmc_qwen3_8_native_plugin SYSTEM PRIVATE

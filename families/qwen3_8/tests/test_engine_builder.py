@@ -603,6 +603,7 @@ def test_a_dynamic_native_bundle_is_one_engine_with_two_profiles(monkeypatch, tm
 
     config = _tiny_load_weights_config()
     config.raw["text_config"]["output_gate_type"] = "swish"
+    config.raw["text_config"]["linear_conv_kernel_dim"] = 4
     monkeypatch.setattr(model.ModelConfig, "from_dir", lambda _: config)
     monkeypatch.setattr(model.Qwen38Model, "load_weights", lambda *_args, **_kwargs: {})
     decode = _streamed(b"target")
@@ -658,3 +659,21 @@ def test_a_streamed_plan_goes_into_the_section_and_never_returns() -> None:
     builder.result = False
     with pytest.raises(RuntimeError, match="TensorRT prefill engine build failed"):
         engine_builder._serialize(builder, "network", "config", "prefill engine", io.BytesIO())
+
+
+def test_the_dynamic_prefill_engine_needs_the_plugin_conditions() -> None:
+    import pytest
+
+    from families.qwen3_8.model import _choose_prefill_engine
+
+    def choose(engine="auto", **kwargs):
+        return _choose_prefill_engine(
+            engine, precision="bf16", mtp=False, prefill_chunk_len=None,
+            plugin_unavailable=lambda: None, **kwargs)
+
+    assert choose() == (True, None)
+    for kwargs, text in (({"fp32_layers": True}, "--fp32-layer"), ({"conv_width": 3}, "conv width")):
+        dynamic, reason = choose(**kwargs)
+        assert not dynamic and text in reason
+        with pytest.raises(ValueError, match=text):
+            choose("dynamic", **kwargs)

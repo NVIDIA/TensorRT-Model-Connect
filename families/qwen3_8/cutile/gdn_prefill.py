@@ -5,7 +5,7 @@
 
 Adapted from NVIDIA/TileGym (MIT): the recurrent gated delta rule kernel
 (`tilegym/ops/cutile/recurrent_gated_delta_rule.py`) and the gate and gated-norm kernels
-(`tilegym/transformers/qwen3_5/kernels`). See also gdn_tilegym.py for the single-token decode set.
+(`tilegym/transformers/qwen3_5/kernels`).
 
 A prefill call processes one chunk of T tokens. `valid_len` (int32 in device memory, 1 <= L <= T)
 is the number of real tokens; the rest are padding (last chunk of a prompt). Padding tokens do not
@@ -21,7 +21,6 @@ Stages, in launch order:
   6. norm_kernel       : out[T, H, V] = gamma * rmsnorm(o) * silu(z), zero for padding rows
 """
 
-import os
 
 import cuda.tile as ct
 
@@ -31,19 +30,20 @@ ConstFloat = ct.Constant[float]
 
 # Operand type of the chunk matmuls. fp16 has the same 10-bit mantissa as TF32 and twice the tensor
 # core rate, so the chunk kernels are 10-15% faster (fp32 accumulate either way).
-_MM_DTYPE = ct.float16 if os.environ.get("TRTMC_GDN_PREFILL_MM", "fp16") == "fp16" else ct.tfloat32
+_MM_DTYPE = ct.float16
 
 
 def _mm(a, b):
-    """fp32 matmul on tensor cores (fp32 accumulate)."""
+    """Matmul on tensor cores with fp16 operands and an fp32 accumulator and result."""
     a = ct.astype(a, _MM_DTYPE)
     b = ct.astype(b, _MM_DTYPE)
-    return ct.astype(ct.matmul(a, b), ct.float32)
+    return ct.mma(a, b, ct.full((a.shape[0], b.shape[1]), 0.0, dtype=ct.float32))
 
 
 _SOLVE_BLOCK = 8
+PREFILL_CHUNK = 32  # tokens per chunk; the plugin builder and the CUDA chain kernel use the same value
 # Doubling steps that merge the diagonal blocks: log2(chunk / block).
-_SOLVE_MERGES = max(1, (int(os.environ.get("TRTMC_GDN_PREFILL_CHUNK", "32")) // _SOLVE_BLOCK).bit_length() - 1)
+_SOLVE_MERGES = (PREFILL_CHUNK // _SOLVE_BLOCK).bit_length() - 1
 
 
 def _solve_unit_lower(A, CS):
@@ -168,7 +168,9 @@ def gate_kernel(
     length = ct.gather(valid_len, (0,), check_bounds=False)
     keep = ct.astype(min(max(length - t, 0), 1), ct.float32)  # padding rows: g = 0, beta = 0
     beta = ct.truediv(1.0, ct.add(1.0, ct.exp(ct.negative(b)))) * keep
-    g = a_coef * ct.log(ct.add(1.0, ct.exp(a + dt_b))) * keep
+    x = a + dt_b
+    softplus = ct.where(x > 20.0, x, ct.log(ct.add(1.0, ct.exp(x))))  # linear above 20, as torch
+    g = a_coef * softplus * keep
 
     ct.scatter(beta_out, (t, offs), ct.astype(beta, beta_out.dtype), check_bounds=True)
     ct.scatter(g_out, (t, offs), ct.astype(g, g_out.dtype), check_bounds=True)
@@ -181,10 +183,10 @@ def _intra_chunk(Query, Key, Value, Gate, Beta, h, c, scale, CS, BLOCK_K):
     zero = ct.PaddingMode.ZERO
     k_t = ct.astype(ct.load(Key, index=(0, c, hk, 0), shape=(1, CS, 1, BLOCK_K),
                             padding_mode=zero).reshape((CS, BLOCK_K)), ct.float32)
-    k_t = k_t * ct.rsqrt(ct.sum(k_t * k_t, axis=1, keepdims=True) + 1e-6)
+    k_t = k_t * ct.truediv(1.0, ct.maximum(ct.sqrt(ct.sum(k_t * k_t, axis=1, keepdims=True)), 1e-6))
     q_t = ct.astype(ct.load(Query, index=(0, c, hk, 0), shape=(1, CS, 1, BLOCK_K),
                             padding_mode=zero).reshape((CS, BLOCK_K)), ct.float32)
-    q_t = q_t * ct.rsqrt(ct.sum(q_t * q_t, axis=1, keepdims=True) + 1e-6) * scale
+    q_t = q_t * ct.truediv(1.0, ct.maximum(ct.sqrt(ct.sum(q_t * q_t, axis=1, keepdims=True)), 1e-6)) * scale
     beta = ct.astype(ct.load(Beta, index=(0, c, h), shape=(1, CS, 1),
                              padding_mode=zero).reshape((CS,)), ct.float32)
     g = ct.astype(ct.load(Gate, index=(0, c, h), shape=(1, CS, 1),

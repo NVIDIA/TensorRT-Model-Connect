@@ -137,6 +137,14 @@ class TensorRTModelConnectConan(ConanFile):
             dst=str(module_bin),
             keep_path=False,
         )
+        # Optional family plugin libraries (for example a TensorRT plugin that a model engine needs).
+        copy(
+            self,
+            "libtrtmc_*_native_plugin.so",
+            src=str(build),
+            dst=str(module_bin),
+            keep_path=False,
+        )
         copy(self, "libtrtmc_cli_*.so", src=str(build), dst=str(module_bin), keep_path=False)
         expected_cli_libraries = set()
         for declaration in sorted((source / "families").glob("*/cli.json")):
@@ -229,6 +237,7 @@ class TensorRTModelConnectConan(ConanFile):
             *backends,
             *module_bin.glob("libtrtmc_model_*.so"),
             *module_bin.glob("libtrtmc_cli_*.so"),
+            *module_bin.glob("libtrtmc_*_native_plugin.so"),
         ):
             runpaths = ["$ORIGIN", "$ORIGIN/../../tensorrt_libs", "/usr/local/cuda/lib64"]
             dependencies = _needed_libraries(library)

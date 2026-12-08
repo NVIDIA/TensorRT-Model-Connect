@@ -1,20 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build-time helpers for the cuTile Gated DeltaNet decode plugin.
+"""Build-time helpers for the cuTile Gated DeltaNet prefill plugin.
 
   ensure_plugin_loaded()      build libtrtmc_qwen3_8_native_plugin.so, dlopen it
-  compile_cubins(...)         compile the four cuTile stage kernels for one shape/dtype
-  add_gdn_decode_plugin()     add the decode plugin layer to a TensorRT network
-  add_gdn_prefill_plugin()    add the static-shape prefill plugin layer to a TensorRT network
+  compile_prefill_cubins(...) compile the six prefill stage kernels for one shape/dtype
+  add_gdn_prefill_plugin()    add the prefill plugin layer to a TensorRT network
 
-Decode (T = 1) and prefill (static T, with valid_len for a padded last chunk) are separate plugins.
-
-Environment (all optional):
-  TRTMC_GDN_CONV_BLOCK / TRTMC_GDN_BLOCK_V / TRTMC_GDN_STREAM_V   decode kernel tile sizes
-  TRTMC_GDN_PREFILL_BLOCK_V                                       prefill delta-rule V tile
-  TRTMC_GDN_PREFILL_INTER=auto|cuda|cutile                        prefill state-chain kernel: CUDA (NVRTC,
-                                                                  validated on sm_120) or cuTile; auto picks CUDA where validated
+The state-chain stage is the CUDA kernel gdn_chain_inter.cu (NVRTC) on GPUs where it has been
+validated (sm_120), else a cuTile kernel.
 """
 
 from __future__ import annotations
@@ -23,7 +17,6 @@ import ctypes
 import importlib.util
 import io
 import math
-import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -32,19 +25,14 @@ import numpy as np
 
 _PLUGIN_PATH: Path | None = None
 _PLUGIN_HANDLE = None
-_CUBIN_CACHE: dict[tuple, dict[str, bytes]] = {}
 
-PLUGIN_NAME = "Qwen38GdnDecodeTileGym"
 _CONV_KERNEL = 4
 _NORM_EPS = 1e-6
-_STAGE_SYMBOLS = {"conv": "gdn_conv_silu", "gate": "gdn_gate", "gdn": "gdn_delta",
-                  "norm": "gdn_norm"}
+_PREFILL_BLOCK_V = 64  # V tile of the inter-chunk kernel (fastest on RTX 5090)
+_PREFILL_CHUNK = 32    # tokens per chunk of the chunked delta rule (fastest on RTX 5090)
 
 
 def _tensorrt_library() -> Path:
-    env = os.environ.get("TRT_LIB_DIR")
-    if env and (Path(env) / "libnvinfer.so.11").is_file():
-        return Path(env) / "libnvinfer.so.11"
     spec = importlib.util.find_spec("tensorrt_libs")
     for location in (spec.submodule_search_locations if spec else None) or ():
         library = Path(location) / "libnvinfer.so.11"
@@ -54,26 +42,26 @@ def _tensorrt_library() -> Path:
 
 
 def _tensorrt_include_dir() -> Path:
-    env = os.environ.get("TRT_ROOT")
-    candidates = [Path(env) / "include"] if env else []
-    candidates += [Path("/usr/include/x86_64-linux-gnu"), Path("/usr/include/aarch64-linux-gnu"),
-                   Path("/usr/include"), Path("/opt/tensorrt/include")]
+    candidates = [Path("/usr/include/x86_64-linux-gnu"), Path("/usr/include/aarch64-linux-gnu"),
+                  Path("/usr/include"), Path("/opt/tensorrt/include")]
     for candidate in candidates:
         if (candidate / "NvInferRuntime.h").is_file():
             return candidate
-    raise RuntimeError("NvInferRuntime.h not found; set TRT_ROOT to a TensorRT install")
+    raise RuntimeError("NvInferRuntime.h not found in the standard TensorRT include directories")
 
 
 def _cuda_include_dir() -> Path:
-    candidates = [Path(os.environ["CUDA_HOME"]) / "include"] if os.environ.get("CUDA_HOME") else []
-    candidates.append(Path("/usr/local/cuda/include"))
-    spec = importlib.util.find_spec("nvidia.cu13")
+    candidates = [Path("/usr/local/cuda/include")]
+    try:
+        spec = importlib.util.find_spec("nvidia.cu13")
+    except ModuleNotFoundError:  # no `nvidia` package at all
+        spec = None
     for location in (spec.submodule_search_locations if spec else None) or ():
         candidates.append(Path(location) / "include")
     for candidate in candidates:
         if (candidate / "cuda.h").is_file():
             return candidate
-    raise RuntimeError("cuda.h not found; set CUDA_HOME to a CUDA toolkit")
+    raise RuntimeError("cuda.h not found in /usr/local/cuda or the nvidia.cu13 package")
 
 
 def prefill_plugin_unavailable_reason() -> str | None:
@@ -145,81 +133,12 @@ def _array_constraint(ct, constraint_cls, dtype, shape, strides=None):
         stride_divisible_by=tuple(1 if st is None else math.gcd(int(st), vec) for st in strides))
 
 
-def block_sizes() -> tuple[int, int, int]:
-    """(conv block, delta-rule V block, V stream tile); overridable for tuning."""
-    return (int(os.environ.get("TRTMC_GDN_CONV_BLOCK", "256")),
-            int(os.environ.get("TRTMC_GDN_BLOCK_V", "32")),
-            int(os.environ.get("TRTMC_GDN_STREAM_V", "16")))
-
-
 def prefill_block_v() -> int:
-    """V tile of the prefill inter-chunk kernel (64 was fastest on RTX 5090)."""
-    return int(os.environ.get("TRTMC_GDN_PREFILL_BLOCK_V", "64"))
+    return _PREFILL_BLOCK_V
 
 
 def prefill_chunk() -> int:
-    """Tokens per chunk of the chunked delta rule (32 was fastest on RTX 5090)."""
-    return int(os.environ.get("TRTMC_GDN_PREFILL_CHUNK", "32"))
-
-
-def compile_cubins(*, num_heads: int, num_kv_heads: int, head_dim: int, bf16: bool,
-                   gpu_code: str, hidden_size: int = 0) -> dict[str, bytes]:
-    """Compile the four stage kernels (cutile/gdn_tilegym.py) for fixed shapes.
-
-    A nonzero `hidden_size` selects the gate kernel that also computes the a and b projections.
-    """
-    conv_block, block_v, stream_v = block_sizes()
-    key = (num_heads, num_kv_heads, head_dim, bf16, gpu_code, conv_block, block_v, stream_v,
-           hidden_size)
-    if key in _CUBIN_CACHE:
-        return _CUBIN_CACHE[key]
-
-    import cuda.tile as ct
-    from cuda.tile.compilation import (ArrayConstraint, CallingConvention, KernelSignature,
-                                       export_kernel)
-
-    from ..cutile import gdn_tilegym as K
-
-    H, D, NK = num_heads, head_dim, num_kv_heads
-    DI = H * D
-    CD = 2 * NK * D + DI
-    act = ct.bfloat16 if bf16 else ct.float16
-    f32 = ct.float32
-
-    def arr(dtype, shape):
-        return _array_constraint(ct, ArrayConstraint, dtype, shape)
-
-    def pow2(n):
-        return 1 << (n - 1).bit_length()
-
-    stages = {
-        "conv": (K.conv_silu_kernel, [
-            arr(act, (CD,)), arr(act, (CD, _CONV_KERNEL)), arr(f32, (CD, _CONV_KERNEL)),
-            arr(f32, (CD,)), arr(act, (CD,)), arr(act, (CD, _CONV_KERNEL)), conv_block]),
-        "gate": (K.gate_kernel, [
-            arr(act, (H,)), arr(act, (H,)), arr(f32, (H,)), arr(f32, (H,)), arr(act, (H,)),
-            arr(f32, (H,)), pow2(H)]) if not hidden_size else (K.ab_gate_kernel, [
-            arr(act, (hidden_size,)), arr(f32, (2 * H, hidden_size)), arr(f32, (H,)),
-            arr(f32, (H,)), arr(act, (H,)), arr(f32, (H,)), H, hidden_size,
-            min(1024, pow2(hidden_size))]),
-        "gdn": (K.gdn_kernel, [
-            arr(act, (1, 1, NK, D)), arr(act, (1, 1, NK, D)), arr(act, (1, 1, H, D)),
-            arr(f32, (1, 1, H)), arr(act, (1, 1, H)), arr(act, (1, 1, H, D)),
-            arr(f32, (1, H, D, D)), arr(f32, (1, H, D, D)), float(D) ** -0.5, pow2(D),
-            block_v, stream_v]),
-        "norm": (K.norm_gated_kernel, [
-            arr(act, (H, D)), arr(act, (H, D)), arr(f32, (H, D)), arr(act, (H, D)),
-            _NORM_EPS, D, pow2(D)]),
-    }
-    cubins = {}
-    for name, (kernel, parameters) in stages.items():
-        signature = KernelSignature(parameters, CallingConvention.cutile_python_v2(),
-                                    symbol=_STAGE_SYMBOLS[name])
-        buffer = io.BytesIO()
-        export_kernel(kernel, [signature], buffer, gpu_code=gpu_code, output_format="cubin")
-        cubins[name] = buffer.getvalue()
-    _CUBIN_CACHE[key] = cubins
-    return cubins
+    return _PREFILL_CHUNK
 
 
 def _block_threads(cubin: bytes) -> int:
@@ -263,46 +182,6 @@ def _gpu_code() -> str:
     return f"sm_{major}{minor}"
 
 
-def add_gdn_decode_plugin(network, trt, *, inputs, num_heads: int, num_kv_heads: int,
-                          head_dim: int, bf16: bool, hidden_size: int = 0):
-    """Add the Gated DeltaNet decode plugin layer (steps 3-10 of the GDN block).
-
-    `inputs` must be the 11 tensors listed in gdn_tilegym_plugin.cpp. A nonzero `hidden_size`
-    makes the plugin compute the a and b projections too: inputs 2 and 3 are then the
-    normalized hidden row [1, hidden_size] and the fp32 weight [2 * num_heads, hidden_size]
-    (a rows, then b rows).
-    Returns the layer; outputs are (gated out, present_conv, present_ssm).
-    """
-    ensure_plugin_loaded()
-    conv_dim = 2 * num_kv_heads * head_dim + num_heads * head_dim
-    cubins = compile_cubins(num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
-                            bf16=bf16, gpu_code=_gpu_code(), hidden_size=hidden_size)
-    creator = trt.get_plugin_registry().get_creator(PLUGIN_NAME, "1", "")
-    if creator is None:
-        raise RuntimeError(f"TensorRT plugin creator {PLUGIN_NAME} is not registered")
-    conv_block, block_v, _ = block_sizes()
-
-    def int_field(name, value):
-        return trt.PluginField(name, np.array([value], dtype=np.int32), trt.PluginFieldType.INT32)
-
-    fields = [int_field("num_heads", num_heads), int_field("num_kv_heads", num_kv_heads),
-              int_field("head_dim", head_dim), int_field("conv_dim", conv_dim),
-              int_field("act_bytes", 2), int_field("conv_block", conv_block),
-              int_field("block_v", block_v), int_field("fuse_ab", int(hidden_size > 0)),
-              int_field("hidden_size", hidden_size)]
-    fields.append(trt.PluginField(
-        "threads", np.array([_block_threads(blob) for blob in cubins.values()], dtype=np.int32),
-        trt.PluginFieldType.INT32))
-    for name, blob in cubins.items():
-        fields.append(trt.PluginField(f"cubin_{name}", np.frombuffer(blob, dtype=np.int8),
-                                      trt.PluginFieldType.INT8))
-    plugin = creator.create_plugin(PLUGIN_NAME, trt.PluginFieldCollection(fields),
-                                   trt.TensorRTPhase.BUILD)
-    if plugin is None:
-        raise RuntimeError(f"TensorRT failed to create plugin {PLUGIN_NAME}")
-    return network.add_plugin_v3(list(inputs), [], plugin)
-
-
 PREFILL_PLUGIN_NAME = "Qwen38GdnPrefillTileGym"
 _PREFILL_SYMBOLS = {"conv": "gdnp_conv", "conv_state": "gdnp_conv_state", "gate": "gdnp_gate",
                     "intra": "gdnp_intra", "inter": "gdnp_inter", "norm": "gdnp_norm"}
@@ -317,13 +196,6 @@ class _Cubins(dict):
     """Stage name -> cubin. `inter_cuda` tells that the inter stage is the CUDA kernel."""
 
     inter_cuda = False
-
-
-def _inter_cuda_mode() -> str:
-    mode = os.environ.get("TRTMC_GDN_PREFILL_INTER", "auto")
-    if mode not in ("auto", "cuda", "cutile"):
-        raise ValueError("TRTMC_GDN_PREFILL_INTER must be auto, cuda or cutile")
-    return mode
 
 
 def _inter_cuda_unsupported(K, gpu_code: str, chunk: int, head_dim: int) -> str | None:
@@ -344,23 +216,27 @@ def _compile_chain_inter(gpu_code: str, bf16: bool) -> bytes:
     err, prog = nvrtc.nvrtcCreateProgram(source.encode(), b"gdn_chain_inter.cu", 0, [], [])
     options = [f"--gpu-architecture={gpu_code}".encode(), b"-std=c++17",
                f"-DOUT_BF16={int(bf16)}".encode()]
-    result, = nvrtc.nvrtcCompileProgram(prog, len(options), options)
-    if int(result) != 0:
-        _, size = nvrtc.nvrtcGetProgramLogSize(prog)
-        log = b" " * size
-        nvrtc.nvrtcGetProgramLog(prog, log)
-        raise RuntimeError(f"NVRTC failed to compile gdn_chain_inter.cu: {log.decode(errors='replace')}")
-    _, size = nvrtc.nvrtcGetCUBINSize(prog)
-    cubin = b" " * size
-    nvrtc.nvrtcGetCUBIN(prog, cubin)
-    nvrtc.nvrtcDestroyProgram(prog)
-    return cubin
+    if int(err) != 0:
+        raise RuntimeError(f"NVRTC could not create the program for gdn_chain_inter.cu ({err})")
+    try:
+        result, = nvrtc.nvrtcCompileProgram(prog, len(options), options)
+        if int(result) != 0:
+            _, size = nvrtc.nvrtcGetProgramLogSize(prog)
+            log = b" " * size
+            nvrtc.nvrtcGetProgramLog(prog, log)
+            raise RuntimeError(f"NVRTC failed to compile gdn_chain_inter.cu: {log.decode(errors='replace')}")
+        _, size = nvrtc.nvrtcGetCUBINSize(prog)
+        cubin = b" " * size
+        nvrtc.nvrtcGetCUBIN(prog, cubin)
+        return cubin
+    finally:
+        nvrtc.nvrtcDestroyProgram(prog)
 
 
 def compile_prefill_cubins(*, num_heads: int, num_kv_heads: int, head_dim: int, seq_len: int,
                            bf16: bool, gpu_code: str, dynamic: bool = False) -> _Cubins:
     """Compile the six prefill stage kernels (cutile/gdn_prefill.py). The inter stage is the CUDA
-    kernel gdn_chain_inter.cu (NVRTC) when TRTMC_GDN_PREFILL_INTER allows it, else a cuTile kernel.
+    kernel gdn_chain_inter.cu (NVRTC) where it is validated, else a cuTile kernel.
 
     Static: shapes are constants for `seq_len` tokens. Dynamic: the token count is a runtime
     extent (any 1 <= T <= seq_len; the kernels read it from the array shapes)."""
@@ -369,8 +245,10 @@ def compile_prefill_cubins(*, num_heads: int, num_kv_heads: int, head_dim: int, 
     conv_block, conv_rows = K.CONV_BLOCK, K.CONV_ROWS
     block_v = prefill_block_v()
     chunk = prefill_chunk()
+    if chunk != K.PREFILL_CHUNK:
+        raise ValueError(f"the prefill chunk {chunk} does not match the kernels ({K.PREFILL_CHUNK})")
     key = (num_heads, num_kv_heads, head_dim, seq_len, bf16, gpu_code, conv_block, conv_rows,
-           block_v, chunk, dynamic, _inter_cuda_mode())
+           block_v, chunk, dynamic)
     if key in _PREFILL_CUBIN_CACHE:
         return _PREFILL_CUBIN_CACHE[key]
 
@@ -381,19 +259,13 @@ def compile_prefill_cubins(*, num_heads: int, num_kv_heads: int, head_dim: int, 
     H, D, NK, T = num_heads, head_dim, num_kv_heads, seq_len
     CD = 2 * NK * D + H * D
     act, f32, i32 = (ct.bfloat16 if bf16 else ct.float16), ct.float32, ct.int32
-    mode = _inter_cuda_mode()
-    use_cuda = False
-    if mode != "cutile":
-        reason = _inter_cuda_unsupported(K, gpu_code, chunk, head_dim)
-        chain_cubin = None
-        if reason is None:
-            try:
-                chain_cubin = _compile_chain_inter(gpu_code, bf16)
-            except Exception as error:  # NVRTC missing or failing
-                reason = str(error).splitlines()[0] if str(error) else type(error).__name__
-        if reason is not None and mode == "cuda":
-            raise RuntimeError(f"TRTMC_GDN_PREFILL_INTER=cuda is not available: {reason}")
-        use_cuda = reason is None
+    chain_cubin = None
+    use_cuda = _inter_cuda_unsupported(K, gpu_code, chunk, head_dim) is None
+    if use_cuda:
+        try:
+            chain_cubin = _compile_chain_inter(gpu_code, bf16)
+        except Exception:  # NVRTC missing or failing: the cuTile kernel does the same work
+            use_cuda = False
     if T % chunk and not dynamic:
         raise ValueError(f"seq_len {T} must be a multiple of the prefill chunk {chunk}")
     NC = None if dynamic else T // chunk

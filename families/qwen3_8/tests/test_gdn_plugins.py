@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""One-plugin TensorRT engines for the Qwen3.8 GDN decode and prefill plugins vs a torch reference.
+"""One-plugin TensorRT engines for the Qwen3.8 GDN prefill plugin vs a torch reference.
 
 Needs a CUDA GPU, TensorRT, cuda.tile (cuTile) and a C++ compiler with cmake; skipped otherwise.
 The reference runs the Gated DeltaNet core token by token in fp32.
 """
 
 from __future__ import annotations
+
+import shutil
 
 import numpy as np
 import pytest
@@ -17,11 +19,10 @@ trt = pytest.importorskip("tensorrt")
 pytest.importorskip("cuda.tile")
 if not torch.cuda.is_available():
     pytest.skip("CUDA GPU required", allow_module_level=True)
+if shutil.which("cmake") is None or shutil.which("c++") is None:
+    pytest.skip("cmake and a C++ compiler are required to build the plugin", allow_module_level=True)
 
-from families.qwen3_8.native_plugins.gdn_plugin_builder import (  # noqa: E402
-    add_gdn_decode_plugin,
-    add_gdn_prefill_plugin,
-)
+from families.qwen3_8.native_plugins.gdn_plugin_builder import add_gdn_prefill_plugin  # noqa: E402
 
 H, NKV, D, DC = 48, 16, 128, 4
 GPG = H // NKV
@@ -69,42 +70,39 @@ def add_constants(net, p):
     return [const(p["w"]), const(p["bias"]), const(p["A"]), const(p["dt_bias"]), const(p["gamma"])]
 
 
-HID = 5120  # hidden size of the a and b projections
-
-
-def build_engine(kind, bf16, p, fuse_ab=False):
+def build_engine(bf16, p, dynamic=False):
     tdt = trt.bfloat16 if bf16 else trt.float16
-    rows = 1 if kind == "decode" else SEQ
+    rows = -1 if dynamic else SEQ
     logger = trt.Logger(trt.Logger.ERROR)
     builder = trt.Builder(logger)
     net = builder.create_network(0)
-    ins = [net.add_input("qkv", tdt, (rows, CD)), net.add_input("z", tdt, (rows, DI))]
-    if fuse_ab:  # normalized hidden row and the a|b projection weight
-        ins += [net.add_input("x", tdt, (rows, HID)),
-                net.add_input("w_ab", trt.float32, (2 * H, HID))]
-    else:
-        ins += [net.add_input("a", tdt, (rows, H)), net.add_input("b", tdt, (rows, H))]
+    row_inputs = [("qkv", CD), ("z", DI), ("a", H), ("b", H)]
+    ins = [net.add_input(name, tdt, (rows, width)) for name, width in row_inputs[:2]]
+    ins += [net.add_input(name, tdt, (rows, width)) for name, width in row_inputs[2:]]
     ins.append(net.add_input("conv_in", tdt, (CD, DC)))
     ins += add_constants(net, p)
     ins.append(net.add_input("ssm_in", trt.float32, (H, D, D)))
-    if kind == "decode":
-        layer = add_gdn_decode_plugin(net, trt, inputs=ins, num_heads=H, num_kv_heads=NKV,
-                                      head_dim=D, bf16=bf16,
-                                      hidden_size=HID if fuse_ab else 0)
-    else:
-        ins.append(net.add_input("valid_len", trt.int32, (1,)))
-        layer = add_gdn_prefill_plugin(net, trt, inputs=ins, num_heads=H, num_kv_heads=NKV,
-                                       head_dim=D, seq_len=SEQ, bf16=bf16)
+    ins.append(net.add_input("valid_len", trt.int32, (1,)))
+    layer = add_gdn_prefill_plugin(net, trt, inputs=ins, num_heads=H, num_kv_heads=NKV,
+                                   head_dim=D, seq_len=SEQ, bf16=bf16, dynamic=dynamic)
     for i, name in enumerate(["out", "conv_out", "ssm_out"]):
         out = layer.get_output(i)
         out.name = name
         net.mark_output(out)
-    blob = builder.build_serialized_network(net, builder.create_builder_config())
+    config = builder.create_builder_config()
+    if dynamic:
+        profile = builder.create_optimization_profile()
+        for name, width in row_inputs:
+            profile.set_shape(name, (1, width), (SEQ // 2, width), (SEQ, width))
+        config.add_optimization_profile(profile)
+    blob = builder.build_serialized_network(net, config)
     assert blob is not None, "engine build failed"
     return trt.Runtime(logger).deserialize_cuda_engine(blob).create_execution_context()
 
 
-def run_engine(ctx, tensors):
+def run_engine(ctx, tensors, shapes=None):
+    for name, shape in (shapes or {}).items():
+        assert ctx.set_input_shape(name, shape)
     for name, t in tensors.items():
         ctx.set_tensor_address(name, t.data_ptr())
     assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
@@ -118,37 +116,6 @@ def tolerances(bf16, absmax):
 
 def err(x, y):
     return (x.float() - y.float()).abs().max().item()
-
-
-@pytest.mark.parametrize("fuse_ab", [False, True], ids=["ab_inputs", "fused_ab"])
-@pytest.mark.parametrize("bf16", [True, False], ids=["bf16", "fp16"])
-def test_decode_plugin(bf16, fuse_ab):
-    dt = torch.bfloat16 if bf16 else torch.float16
-    p = make_params()
-    ctx = build_engine("decode", bf16, p, fuse_ab)
-    torch.manual_seed(1)
-    qkv, z = torch.randn(1, CD, device=DEV, dtype=dt), torch.randn(1, DI, device=DEV, dtype=dt)
-    a, b = torch.randn(1, H, device=DEV, dtype=dt), torch.randn(1, H, device=DEV, dtype=dt)
-    conv0 = torch.randn(CD, DC, device=DEV).to(dt)
-    S0 = torch.randn(H, D, D, device=DEV) * 0.1
-    out = torch.empty(1, DI, device=DEV, dtype=dt)
-    conv_o, ssm_o = torch.empty(CD, DC, device=DEV, dtype=dt), torch.empty_like(S0)
-    if fuse_ab:  # a and b come from x @ w_ab^T, rounded to the activation dtype
-        x = torch.randn(1, HID, device=DEV, dtype=dt)
-        w_ab = torch.randn(2 * H, HID, device=DEV) * 0.05
-        ab = (x.float() @ w_ab.T).to(dt)
-        a, b = ab[:, :H].contiguous(), ab[:, H:].contiguous()
-        inputs = dict(qkv=qkv, z=z, x=x, w_ab=w_ab)
-    else:
-        inputs = dict(qkv=qkv, z=z, a=a, b=b)
-    run_engine(ctx, dict(**inputs, conv_in=conv0, ssm_in=S0, out=out, conv_out=conv_o,
-                         ssm_out=ssm_o))
-    r_out, r_conv, r_S = reference_step(qkv, z, a, b, conv0.float(), p["w"], p["bias"], p["A"],
-                                        p["dt_bias"], p["gamma"], S0, dt)
-    out_tol, ssm_tol = tolerances(bf16, r_out.float().abs().max().item())
-    assert err(out, r_out) <= out_tol
-    assert err(conv_o, r_conv) == 0
-    assert err(ssm_o, r_S) <= ssm_tol
 
 
 def reference_tokens(qkv, z, a, b, conv, S, p, count, dt):
@@ -167,7 +134,7 @@ def test_prefill_plugin_padding(bf16, valid_len):
     states reflect only the real tokens."""
     dt = torch.bfloat16 if bf16 else torch.float16
     p = make_params()
-    ctx = build_engine("prefill", bf16, p)
+    ctx = build_engine(bf16, p)
     torch.manual_seed(valid_len)
     qkv, z = torch.randn(SEQ, CD, device=DEV, dtype=dt), torch.randn(SEQ, DI, device=DEV, dtype=dt)
     a, b = torch.randn(SEQ, H, device=DEV, dtype=dt), torch.randn(SEQ, H, device=DEV, dtype=dt)
@@ -192,7 +159,7 @@ def test_prefill_plugin_chunked_prompt(bf16):
     dt = torch.bfloat16 if bf16 else torch.float16
     total = 300
     p = make_params()
-    ctx = build_engine("prefill", bf16, p)
+    ctx = build_engine(bf16, p)
     torch.manual_seed(77)
     qkv, z = torch.randn(total, CD, device=DEV, dtype=dt), torch.randn(total, DI, device=DEV, dtype=dt)
     a, b = torch.randn(total, H, device=DEV, dtype=dt), torch.randn(total, H, device=DEV, dtype=dt)
@@ -213,6 +180,40 @@ def test_prefill_plugin_chunked_prompt(bf16):
                              out=out, conv_out=conv_o, ssm_out=ssm_o))
         outs.append(out[:n].clone())
         conv, S = conv_o, ssm_o
+    out_tol, ssm_tol = tolerances(bf16, r_out.float().abs().max().item())
+    assert err(torch.cat(outs, 0), r_out) <= out_tol
+    assert err(conv, r_conv) == 0
+    assert err(S, r_S) <= ssm_tol
+
+
+@pytest.mark.parametrize("bf16", [True, False], ids=["bf16", "fp16"])
+def test_dynamic_prefill_plugin_follows_the_row_count(bf16):
+    """One dynamic engine and one context serve calls with different row counts (one token, a
+    partial tile, a full call); every output and both carried states match the reference."""
+    dt = torch.bfloat16 if bf16 else torch.float16
+    p = make_params()
+    ctx = build_engine(bf16, p, dynamic=True)
+    counts = [1, 33, SEQ, 7, 64]
+    total = sum(counts)
+    torch.manual_seed(13)
+    qkv, z = torch.randn(total, CD, device=DEV, dtype=dt), torch.randn(total, DI, device=DEV, dtype=dt)
+    a, b = torch.randn(total, H, device=DEV, dtype=dt), torch.randn(total, H, device=DEV, dtype=dt)
+    conv = torch.randn(CD, DC, device=DEV).to(dt)
+    S = torch.randn(H, D, D, device=DEV) * 0.1
+    r_out, r_conv, r_S = reference_tokens(qkv, z, a, b, conv.float(), S.clone(), p, total, dt)
+    outs, start = [], 0
+    for n in counts:
+        rows = slice(start, start + n)
+        out = torch.empty(n, DI, device=DEV, dtype=dt)
+        conv_o, ssm_o = torch.empty(CD, DC, device=DEV, dtype=dt), torch.empty_like(S)
+        shapes = {"qkv": (n, CD), "z": (n, DI), "a": (n, H), "b": (n, H)}
+        run_engine(ctx, dict(qkv=qkv[rows].contiguous(), z=z[rows].contiguous(),
+                             a=a[rows].contiguous(), b=b[rows].contiguous(), conv_in=conv,
+                             ssm_in=S, valid_len=torch.tensor([n], device=DEV, dtype=torch.int32),
+                             out=out, conv_out=conv_o, ssm_out=ssm_o), shapes)
+        outs.append(out)
+        conv, S = conv_o, ssm_o
+        start += n
     out_tol, ssm_tol = tolerances(bf16, r_out.float().abs().max().item())
     assert err(torch.cat(outs, 0), r_out) <= out_tol
     assert err(conv, r_conv) == 0
