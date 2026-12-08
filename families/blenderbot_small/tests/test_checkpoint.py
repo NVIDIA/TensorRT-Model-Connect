@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from families.blenderbot_small.config import Config
+from families.blenderbot_small.weights import LM_HEAD, SHARED_EMBEDDING, load_weights, weight_shapes
+
+
+def _config():
+    return {
+        "model_type": "blenderbot-small",
+        "architectures": ["BlenderbotSmallForConditionalGeneration"],
+        "d_model": 4,
+        "encoder_attention_heads": 2,
+        "decoder_attention_heads": 2,
+        "encoder_layers": 1,
+        "decoder_layers": 1,
+        "encoder_ffn_dim": 8,
+        "decoder_ffn_dim": 8,
+        "max_position_embeddings": 8,
+        "vocab_size": 16,
+    }
+
+
+def test_position_table_starts_at_zero_and_has_no_extra_rows():
+    config = Config.parse(_config(), {}, None)
+    shapes = weight_shapes(config)
+    for tower in ("encoder", "decoder"):
+        assert shapes[f"model.{tower}.embed_positions.weight"] == (8, 4)
+
+
+def test_generation_config_and_decoder_start_are_resolved():
+    config = Config.parse(
+        {**_config(), "max_length": 4, "no_repeat_ngram_size": 2},
+        {"max_length": 6, "min_length": 3, "forced_eos_token_id": None},
+        8,
+    )
+    assert config.decoder_start_token_id == 1
+    assert config.default_new_tokens == 5
+    assert config.min_length == 3
+    assert config.no_repeat_ngram_size == 2
+    assert config.forced_eos_token_id is None
+
+
+def test_conflicting_tied_weights_fail(tmp_path):
+    import torch
+
+    config = Config.parse(_config(), {}, None)
+    state = {key: torch.zeros(shape) for key, shape in weight_shapes(config).items()}
+    state[SHARED_EMBEDDING] = torch.zeros((16, 4))
+    state[LM_HEAD] = torch.ones((16, 4))
+    torch.save(state, tmp_path / "pytorch_model.bin")
+    with pytest.raises(ValueError, match="differs from the tied embedding"):
+        load_weights(tmp_path, config)
+
+
+def test_nonfinite_checkpoint_fails(tmp_path):
+    import torch
+
+    config = Config.parse(_config(), {}, None)
+    state = {key: torch.zeros(shape) for key, shape in weight_shapes(config).items()}
+    embeddings = torch.zeros((16, 4))
+    embeddings[0, 0] = float("inf")
+    state[SHARED_EMBEDDING] = embeddings
+    torch.save(state, tmp_path / "pytorch_model.bin")
+    with pytest.raises(ValueError, match="non-finite weights"):
+        load_weights(tmp_path, config)

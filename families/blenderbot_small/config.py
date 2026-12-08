@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Configuration for the BlenderBot Small encoder and decoder."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def read_object(path: Path) -> dict:
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError(f"Duplicate JSON key in {path.name}")
+        return result
+
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object in {path.name}")
+    return value
+
+
+def _integer(data: dict, name: str, low: int, high: int, default=None) -> int:
+    value = data.get(name, default)
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"BlenderBot Small {name} must be an integer in [{low}, {high}]")
+    return value
+
+
+@dataclass(frozen=True)
+class Config:
+    d_model: int
+    encoder_layers: int
+    decoder_layers: int
+    encoder_heads: int
+    decoder_heads: int
+    encoder_ffn: int
+    decoder_ffn: int
+    max_position_embeddings: int
+    vocab_size: int
+    scale_embedding: bool
+    bos_token_id: int
+    pad_token_id: int
+    eos_token_id: int
+    unk_token_id: int
+    decoder_start_token_id: int
+    forced_eos_token_id: int | None
+    capacity: int
+    default_new_tokens: int
+    min_length: int
+    no_repeat_ngram_size: int
+
+    @classmethod
+    def from_directory(cls, directory: Path, capacity: int | None) -> Config:
+        model = read_object(directory / "config.json")
+        generation_path = directory / "generation_config.json"
+        generation = read_object(generation_path) if generation_path.is_file() else {}
+        return cls.parse(model, generation, capacity)
+
+    @classmethod
+    def parse(cls, model: dict, generation: dict, capacity: int | None) -> Config:
+        if model.get("model_type") != "blenderbot-small" or model.get("architectures") != [
+            "BlenderbotSmallForConditionalGeneration"
+        ]:
+            raise ValueError("Expected BlenderBot Small conditional generation metadata")
+
+        topology = {
+            "activation_function": "gelu",
+            "is_encoder_decoder": True,
+            "normalize_before": False,
+            "normalize_embedding": True,
+            "do_blenderbot_90_layernorm": True,
+            "add_final_layer_norm": False,
+            "static_position_embeddings": False,
+            "extra_pos_embeddings": 0,
+        }
+        for name, expected in topology.items():
+            actual = model.get(name, expected)
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError(f"BlenderBot Small requires {name}={expected!r}")
+
+        d_model = _integer(model, "d_model", 4, 4096)
+        encoder_heads = _integer(model, "encoder_attention_heads", 1, d_model)
+        decoder_heads = _integer(model, "decoder_attention_heads", 1, d_model)
+        if d_model % encoder_heads or d_model % decoder_heads:
+            raise ValueError("BlenderBot Small width must divide evenly into attention heads")
+        max_positions = _integer(model, "max_position_embeddings", 2, 4096)
+        capacity = _integer(
+            {"capacity": max_positions if capacity is None else capacity},
+            "capacity",
+            2,
+            max_positions,
+        )
+        vocab = _integer(model, "vocab_size", 4, 250000)
+        bos, pad, eos, unk = (
+            _integer(model, name, 0, vocab - 1, default)
+            for name, default in (
+                ("bos_token_id", 1),
+                ("pad_token_id", 0),
+                ("eos_token_id", 2),
+                ("unk_token_id", 3),
+            )
+        )
+        if len({bos, pad, eos, unk}) != 4:
+            raise ValueError("BlenderBot Small special token IDs must be distinct")
+        for name, expected in (("bos_token_id", bos), ("eos_token_id", eos), ("pad_token_id", pad)):
+            if name in generation and _integer(generation, name, 0, vocab - 1) != expected:
+                raise ValueError(f"BlenderBot Small generation config conflicts on {name}")
+
+        scale = model.get("scale_embedding", False)
+        tied = model.get("tie_word_embeddings", True)
+        if type(scale) is not bool or tied is not True:
+            raise ValueError("BlenderBot Small requires boolean embedding scale and tied weights")
+        policy = {**model, **generation}
+        decoder_start = _integer(policy, "decoder_start_token_id", 0, vocab - 1, bos)
+        forced_eos = policy.get("forced_eos_token_id", eos)
+        if forced_eos is not None:
+            forced_eos = _integer(policy, "forced_eos_token_id", 0, vocab - 1, eos)
+        max_length = _integer(
+            policy, "max_length", 2, max_positions + 1, min(20, max_positions + 1)
+        )
+        return cls(
+            d_model=d_model,
+            encoder_layers=_integer(model, "encoder_layers", 1, 32),
+            decoder_layers=_integer(model, "decoder_layers", 1, 32),
+            encoder_heads=encoder_heads,
+            decoder_heads=decoder_heads,
+            encoder_ffn=_integer(model, "encoder_ffn_dim", 1, 16384),
+            decoder_ffn=_integer(model, "decoder_ffn_dim", 1, 16384),
+            max_position_embeddings=max_positions,
+            vocab_size=vocab,
+            scale_embedding=scale,
+            bos_token_id=bos,
+            pad_token_id=pad,
+            eos_token_id=eos,
+            unk_token_id=unk,
+            decoder_start_token_id=decoder_start,
+            forced_eos_token_id=forced_eos,
+            capacity=capacity,
+            default_new_tokens=min(capacity, max_length - 1),
+            min_length=_integer(policy, "min_length", 0, max_positions + 1, 0),
+            no_repeat_ngram_size=_integer(policy, "no_repeat_ngram_size", 0, max_positions + 1, 0),
+        )
