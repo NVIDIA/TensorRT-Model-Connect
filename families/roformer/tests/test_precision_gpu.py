@@ -130,13 +130,32 @@ def _write_synthetic_roformer(
 
 
 def _load_validated_ref_model(directory: Path, *, double: bool = False):
+    import torch
     from transformers import RoFormerConfig, RoFormerForMaskedLM
 
     validated_cfg = ckpt_mod.load_config(directory)
     validated_state = ckpt_mod._open_torch_checkpoint(directory, validated_cfg)
-    hf_cfg = RoFormerConfig.from_pretrained(directory, local_files_only=True)
-    model = RoFormerForMaskedLM(hf_cfg)
-    model.load_state_dict(validated_state, strict=False)
+    hf_cfg = RoFormerConfig(
+        vocab_size=validated_cfg.vocab_size,
+        embedding_size=validated_cfg.embedding_size,
+        hidden_size=validated_cfg.hidden_size,
+        num_hidden_layers=validated_cfg.num_hidden_layers,
+        num_attention_heads=validated_cfg.num_attention_heads,
+        intermediate_size=validated_cfg.intermediate_size,
+        hidden_act="gelu",
+        hidden_dropout_prob=0.0,
+        attention_probs_dropout_prob=0.0,
+        max_position_embeddings=validated_cfg.max_position_embeddings,
+        type_vocab_size=validated_cfg.type_vocab_size,
+        layer_norm_eps=validated_cfg.layer_norm_eps,
+        pad_token_id=validated_cfg.pad_token_id,
+        rotary_value=validated_cfg.rotary_value,
+        tie_word_embeddings=validated_cfg.tie_word_embeddings,
+        attn_implementation="eager",
+    )
+    model = RoFormerForMaskedLM.from_pretrained(
+        None, config=hf_cfg, state_dict=validated_state, dtype=torch.float32
+    )
     if double:
         model = model.double()
     return model.eval()

@@ -43,7 +43,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         info.task != trtmc::internal::IMaskedTextToTokenScores::kTask ||
         std::string_view(context.backend.name()) != "trt")
         throw std::invalid_argument("Unsupported RoFormer bundle header or backend: " + info.task);
-    if (info.sections.size() != 4)
+    std::size_t family_sections = 0;
+    for (const auto& sec : info.sections) {
+        if (std::string_view(sec.name).substr(0, 6) == "trtmc.")
+            continue;
+        ++family_sections;
+    }
+    if (family_sections != 4)
         throw std::invalid_argument("Unexpected RoFormer bundle section count");
 
     const auto config_bytes =

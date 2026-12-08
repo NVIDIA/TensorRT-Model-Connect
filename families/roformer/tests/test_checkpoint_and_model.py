@@ -374,6 +374,19 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
         orig_bf16.float().numpy(),
     )
 
+    # Extra unreferenced data/* storage entry inside ZIP is rejected before opening data/*
+    unref_zip = tmp_path / "pytorch_model.unref.bin"
+    with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(unref_zip, "w") as zout:
+        for info in zin.infolist():
+            zout.writestr(info, zin.read(info.filename))
+        zout.writestr("pytorch_model/data/999", b"\x00\x00\x00\x00")
+    unref_zip.replace(src_zip)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
+    with pytest.raises(ValueError, match="unreferenced storage entries"):
+        ckpt_mod.load_weights(tmp_path, cfg)
+    assert data_reads == 0
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
+
     # FP16 (> 65504) and BF16 (> 3.3895314e38) constant overflows rejected before compilation
     state["roformer.encoder.layer.0.intermediate.dense.weight"][0, 0] = 70000.0
     torch.save(state, tmp_path / "pytorch_model.bin")

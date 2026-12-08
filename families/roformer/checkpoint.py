@@ -10,6 +10,7 @@ import json
 import math
 import pickletools
 import struct
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -705,6 +706,10 @@ def _read_validated_archive_numpy(
             meta_bytes = 0
             total_data_bytes = 0
             for fname, info in infos.items():
+                if prefix and not fname.startswith(prefix):
+                    raise ValueError(
+                        f"RoFormer pytorch_model.bin entry {fname} lies outside archive root {prefix}"
+                    )
                 if fname.startswith(f"{prefix}data/"):
                     if info.file_size < 0 or info.file_size > _MAX_TOTAL_STORAGE_BYTES:
                         raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
@@ -765,6 +770,8 @@ def _read_validated_archive_numpy(
                 np_dtype, elem_bytes = dtype_spec
                 numel = math.prod(expected_shape)
                 dense_fp32_bytes += numel * 4
+                if any(s * elem_bytes > sys.maxsize for s in meta.stride):
+                    raise ValueError(f"RoFormer tensor {name} stride overflows platform index range")
                 required_elems = (
                     meta.offset
                     if numel == 0
@@ -791,6 +798,10 @@ def _read_validated_archive_numpy(
             for key, (_, _, byte_len) in seen_storages.items():
                 if byte_len > expected_storage_cap[key]:
                     raise ValueError("RoFormer storage exceeds expected tensor capacity")
+            referenced_blobs = {f"{prefix}data/{key}" for key in seen_storages}
+            actual_data_blobs = {fname for fname in infos if fname.startswith(f"{prefix}data/")}
+            if actual_data_blobs != referenced_blobs:
+                raise ValueError("RoFormer pytorch_model.bin contains unreferenced storage entries")
             if (
                 dense_fp32_bytes > _MAX_TOTAL_STORAGE_BYTES
                 or sum(v[2] for v in seen_storages.values()) > _MAX_TOTAL_STORAGE_BYTES

@@ -5,9 +5,15 @@
 
 #include "families/roformer/runtime/config.h"
 #include "families/roformer/runtime/pipeline.h"
+#include "trtmc/runtime/family_factory.h"
+#include "trtmc/runtime/trt_backend.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -389,6 +395,101 @@ void test_forward_failure_drain_and_retire() {
     }
 }
 
+class StubBackend final : public IBackend {
+  public:
+    std::unique_ptr<ITrtModule> create_module(const void*, size_t,
+                                              const ModuleCreateOptions&) override {
+        return std::make_unique<RecordingModule>(6, 8);
+    }
+    std::unique_ptr<ITrtModule>
+    create_module_prebound(const void*, size_t, const ModuleCreateOptions&,
+                           const std::vector<ModuleExternalBinding>&) override {
+        throw std::logic_error("unexpected create_module_prebound");
+    }
+    BackendDualProfileModules create_dual_profile_modules(const void*, size_t,
+                                                          const ModuleCreateOptions&) override {
+        throw std::logic_error("unexpected create_dual_profile_modules");
+    }
+    const char* name() const override { return "trt"; }
+};
+
+std::string write_test_bundle(const std::string& path,
+                              const std::vector<std::pair<std::string, std::string>>& sections) {
+    nlohmann::json sec_json = nlohmann::json::object();
+    std::string payload;
+    std::uint64_t offset = 0;
+    for (const auto& [name, bytes] : sections) {
+        sec_json[name] = {{"offset", offset}, {"length", static_cast<std::uint64_t>(bytes.size())}};
+        payload += bytes;
+        offset += static_cast<std::uint64_t>(bytes.size());
+    }
+    nlohmann::json hdr = {
+        {"format", 1},      {"family", "roformer"}, {"task", "masked_text_to_token_scores"},
+        {"backend", "trt"}, {"sections", sec_json},
+    };
+    const std::string hdr_str = hdr.dump();
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const char magic[8] = {'B', 'U', 'N', 'D', 'L', 'E', '\x01', '\0'};
+    out.write(magic, 8);
+    std::uint64_t len_le = static_cast<std::uint64_t>(hdr_str.size());
+    for (int i = 0; i < 8; ++i) {
+        const char b = static_cast<char>((len_le >> (8 * i)) & 0xFFU);
+        out.write(&b, 1);
+    }
+    out.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.close();
+    return path;
+}
+
+void test_factory_accepts_core_provenance_section() {
+    const std::string rt_json =
+        R"({"sequence_length":6,"vocab_size":8,"pad_token_id":0,"unk_token_id":1,"cls_token_id":2,"sep_token_id":3,"mask_token_id":4,"vocabulary_id":"roformer-spe-test"})";
+    const std::vector<std::pair<std::string, std::string>> base_sections = {
+        {"runtime.json", rt_json},
+        {"vocab.txt", valid_vocab_8()},
+        {"splits.txt", valid_splits()},
+        {"model.plan", "PLAN"},
+    };
+    auto prov_sections = base_sections;
+    prov_sections.emplace_back("trtmc.provenance.json", R"({"precision":"fp32"})");
+
+    std::string tmpl = (std::filesystem::current_path() / "roformer_test_XXXXXX").string();
+    const char* raw_dir = ::mkdtemp(tmpl.data());
+    require(raw_dir != nullptr, "mkdtemp failed in current working directory");
+    const std::filesystem::path priv_dir(raw_dir);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{priv_dir};
+
+    const std::string prov_path = (priv_dir / "prov.bundle").string();
+    write_test_bundle(prov_path, prov_sections);
+    StubBackend backend;
+    {
+        BundleReader reader(prov_path);
+        std::unique_ptr<ITask> task(trtmc_create_family(FamilyContext{reader, backend, 0}));
+        require(task != nullptr, "factory must accept 5-section bundle with trtmc.provenance.json");
+    }
+
+    auto bad_sections = base_sections;
+    bad_sections.emplace_back("unexpected_extra.bin", "X");
+    const std::string bad_path = (priv_dir / "bad.bundle").string();
+    write_test_bundle(bad_path, bad_sections);
+    {
+        BundleReader reader(bad_path);
+        require_throws<std::invalid_argument>(
+            [&] {
+                (void)std::unique_ptr<ITask>(
+                    trtmc_create_family(FamilyContext{reader, backend, 0}));
+            },
+            "section count", "unexpected non-core extra section");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -396,6 +497,7 @@ int main() {
         test_runtime_config_strictness();
         test_pipeline_execution_and_boundaries();
         test_forward_failure_drain_and_retire();
+        test_factory_accepts_core_provenance_section();
     } catch (const std::exception& err) {
         std::cerr << "test_roformer_runtime FAILED: " << err.what() << '\n';
         return 1;
