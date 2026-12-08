@@ -1,5 +1,8 @@
 # BigBird-Pegasus short-input encoder features
 
+Install this family's build dependencies with
+`python -m pip install -r families/bigbird_pegasus/requirements.txt`.
+
 This family implements `google/bigbird-pegasus-large-arxiv` at revision
 `c5ae494f3d319933617d513f8491c5be87f5d35b` as `text_to_token_features`
 in FP32 on one GPU. Supply pretokenized IDs; every supplied position is valid,
