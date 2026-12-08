@@ -73,7 +73,7 @@ def _make_synthetic_checkpoint(tmp_path, *, layer_types=("hybrid", "hybrid_slidi
 
 
 def test_reference_causality_and_delayed_value_dependence(tmp_path):
-    _make_synthetic_checkpoint(tmp_path)
+    cfg, _ = _make_synthetic_checkpoint(tmp_path)
     ref = ZayaReference(tmp_path, "cpu")
     prefix = [2, 10, 20, 30]
     extended_a = ref.forward_logits([*prefix, 40, 50])
@@ -84,6 +84,19 @@ def test_reference_causality_and_delayed_value_dependence(tmp_path):
     )
     # Token 4 differs so position 4 logits must differ.
     assert float((extended_a[len(prefix)] - extended_b[len(prefix)]).abs().max()) > 1e-3
+
+    # Verify delayed value slice is zero at row 0 and equals preceding row's v_proj_delayed.
+    x = torch.randn(1, 4, cfg.hidden_size, dtype=torch.float32)
+    _, _, v = ref.cca_projection(x, "model.layers.0.self_attn")
+    v_flat = v.reshape(1, 4, cfg.kv_width)
+    half_kv = cfg.kv_width // 2
+    expected_delayed = ref.linear(x, "model.layers.0.self_attn.qkv_proj.v_proj_delayed")
+    torch.testing.assert_close(
+        v_flat[:, 0, half_kv:], torch.zeros(1, half_kv, dtype=torch.float32), atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        v_flat[:, 1:, half_kv:], expected_delayed[:, :-1, :], atol=1e-6, rtol=0
+    )
 
 
 def test_reference_skip_expert_zeros_mlp_output(tmp_path):
@@ -126,3 +139,11 @@ def test_reference_generate_stops_at_limit_and_on_eos(tmp_path):
     ref.forward_logits = scripted_logits
     stopped = ref.generate([2, 10], max_new_tokens=5, vocab_limit=256)
     assert stopped == [17, cfg.eos_token_id]
+
+    # Nonfinite logits are rejected before argmax.
+    import pytest
+
+    nan_logits = torch.full((1, cfg.vocab_size), float("nan"), dtype=torch.float32)
+    ref.forward_logits = lambda tokens: nan_logits.expand(len(tokens), -1)
+    with pytest.raises(ValueError, match="nonfinite"):
+        ref.generate([2, 10], max_new_tokens=2, vocab_limit=256)

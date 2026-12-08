@@ -196,7 +196,7 @@ struct Tokenizer::Tables {
         if (serialized.size() > kMaxTableBytes)
             throw std::invalid_argument("Zaya tokenizer tables exceed 64 MiB");
         const auto data = parse_unique_json(serialized);
-        if (!data.is_object() || data.size() != 4)
+        if (!data.is_object() || data.size() != 5)
             throw std::invalid_argument("invalid Zaya tokenizer table object");
 
         const auto& raw_tokens = data.at("tokens");
@@ -205,16 +205,24 @@ struct Tokenizer::Tables {
             throw std::invalid_argument("invalid Zaya tokenizer vocabulary size");
 
         const auto vocab_count = static_cast<std::int32_t>(raw_tokens.size());
+        const auto base_vocab_size = unsigned_integer(data.at("base_vocab_size"), vocab_count);
+        if (base_vocab_size < 256)
+            throw std::invalid_argument("invalid Zaya base vocabulary size");
+
         tokens.reserve(raw_tokens.size());
-        vocab.reserve(raw_tokens.size());
+        vocab.reserve(static_cast<std::size_t>(base_vocab_size));
+        std::unordered_set<std::string> seen_tokens;
+        seen_tokens.reserve(raw_tokens.size());
         for (std::size_t i = 0; i < raw_tokens.size(); ++i) {
             if (!raw_tokens[i].is_string())
                 throw std::invalid_argument("Zaya tokenizer token must be a string");
             const auto text = raw_tokens[i].get<std::string>();
             if (text.empty() || text.size() > kMaxTokenBytes || !is_valid_utf8(text))
                 throw std::invalid_argument("invalid Zaya tokenizer token string");
-            if (!vocab.emplace(text, static_cast<std::int32_t>(i)).second)
+            if (!seen_tokens.insert(text).second)
                 throw std::invalid_argument("duplicate Zaya tokenizer token string");
+            if (static_cast<std::int32_t>(i) < base_vocab_size)
+                vocab.emplace(text, static_cast<std::int32_t>(i));
             longest_token_bytes = std::max(longest_token_bytes, text.size());
             tokens.push_back(text);
         }
@@ -222,13 +230,16 @@ struct Tokenizer::Tables {
         const auto& raw_bytes = data.at("bytes");
         if (!raw_bytes.is_array() || raw_bytes.size() != 256)
             throw std::invalid_argument("Zaya tokenizer requires 256 byte-fallback IDs");
+        std::unordered_set<std::int32_t> byte_id_set;
+        byte_id_set.reserve(256);
         for (std::size_t b = 0; b < 256; ++b) {
-            const auto id = unsigned_integer(raw_bytes[b], vocab_count - 1);
+            const auto id = unsigned_integer(raw_bytes[b], base_vocab_size - 1);
             char decoded_byte = 0;
             if (!parse_byte_token(tokens[static_cast<std::size_t>(id)], decoded_byte) ||
                 static_cast<unsigned char>(decoded_byte) != b)
                 throw std::invalid_argument("Zaya byte-fallback token ID mismatch");
             byte_tokens[b] = id;
+            byte_id_set.insert(id);
         }
 
         const auto& raw_merges = data.at("merges");
@@ -239,9 +250,12 @@ struct Tokenizer::Tables {
         for (const auto& entry : raw_merges) {
             if (!entry.is_array() || entry.size() != 3)
                 throw std::invalid_argument("invalid Zaya BPE merge entry");
-            const auto left = unsigned_integer(entry[0], vocab_count - 1);
-            const auto right = unsigned_integer(entry[1], vocab_count - 1);
-            const auto merged = unsigned_integer(entry[2], vocab_count - 1);
+            const auto left = unsigned_integer(entry[0], base_vocab_size - 1);
+            const auto right = unsigned_integer(entry[1], base_vocab_size - 1);
+            const auto merged = unsigned_integer(entry[2], base_vocab_size - 1);
+            if (tokens[static_cast<std::size_t>(merged)] !=
+                tokens[static_cast<std::size_t>(left)] + tokens[static_cast<std::size_t>(right)])
+                throw std::invalid_argument("Zaya BPE merge result disagrees with operands");
             if (!merges.emplace(pair_key(left, right), std::make_pair(rank++, merged)).second)
                 throw std::invalid_argument("duplicate Zaya BPE merge pair");
         }
@@ -252,6 +266,8 @@ struct Tokenizer::Tables {
         special.assign(tokens.size(), false);
         std::unordered_set<std::string> seen_raw;
         std::unordered_set<std::string> seen_norm;
+        std::unordered_set<std::int32_t> seen_added_ids;
+        std::int32_t extra_added_count = 0;
         for (const auto& entry : raw_added) {
             if (!entry.is_array() || entry.size() != 4 || !entry[0].is_string() ||
                 !entry[2].is_boolean() || !entry[3].is_boolean())
@@ -260,6 +276,12 @@ struct Tokenizer::Tables {
             const auto id = unsigned_integer(entry[1], vocab_count - 1);
             const bool is_special = entry[2].get<bool>();
             const bool is_normalized = entry[3].get<bool>();
+            if (!seen_added_ids.insert(id).second)
+                throw std::invalid_argument("duplicate Zaya added token ID");
+            if (byte_id_set.count(id) != 0)
+                throw std::invalid_argument("Zaya added token cannot claim a byte-fallback ID");
+            if (id >= base_vocab_size)
+                ++extra_added_count;
             if (text.empty() || text.size() > kMaxTokenBytes || !is_valid_utf8(text))
                 throw std::invalid_argument("invalid Zaya added token string");
             const auto& canonical = tokens[static_cast<std::size_t>(id)];
@@ -275,6 +297,7 @@ struct Tokenizer::Tables {
             }
             if (is_normalized ? (text != normalized_canonical) : (text != canonical))
                 throw std::invalid_argument("Zaya added token text disagrees with vocabulary ID");
+            longest_token_bytes = std::max(longest_token_bytes, text.size());
             special[static_cast<std::size_t>(id)] = is_special;
             if (is_normalized) {
                 if (!seen_norm.insert(text).second)
@@ -285,6 +308,15 @@ struct Tokenizer::Tables {
                     throw std::invalid_argument("duplicate raw Zaya added token");
                 raw_trie.insert(text, id);
             }
+        }
+        if (extra_added_count != vocab_count - base_vocab_size)
+            throw std::invalid_argument("every extra Zaya token ID must have an added entry");
+        for (const auto& [key, val] : merges) {
+            const auto left = static_cast<std::size_t>(key >> 32);
+            const auto right = static_cast<std::size_t>(key & 0xFFFFFFFFULL);
+            const auto merged = static_cast<std::size_t>(val.second);
+            if (special[left] || special[right] || special[merged])
+                throw std::invalid_argument("Zaya BPE merge cannot reference a special token");
         }
     }
 

@@ -4,11 +4,12 @@
 """Independent PyTorch full-prefix FP32 reference for ZayaForCausalLM checkpoints.
 
 Adapted from the mathematical specification of ZayaForCausalLM in Hugging Face
-Transformers (Copyright 2026 Zyphra and the HuggingFace Inc. team, Apache-2.0;
-see families/zaya/NOTICE).
+Transformers (commit 431e9e9df58ce80fcc7b83b112dcf42b3dcb6d5f, Copyright 2026
+Zyphra and the HuggingFace Inc. team, Apache-2.0), including the partial RoPE
+helper adapted from Transformers GLM (Copyright 2024 The GLM & ZhipuAI team and
+the HuggingFace Inc. team, Apache-2.0; see families/zaya/NOTICE).
 """
 
-import json
 import math
 from pathlib import Path
 
@@ -16,7 +17,8 @@ import torch
 from safetensors import safe_open
 from torch.nn import functional as F
 
-from ..config import HYBRID_SLIDING, ZayaConfig, parse_config
+from ..checkpoint import expected_tensors
+from ..config import HYBRID_SLIDING, ZayaConfig, parse_config, read_object
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -40,20 +42,46 @@ def _apply_partial_rope(
 
 class ZayaReference:
     def __init__(self, directory: Path, device: str | torch.device):
-        raw = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+        raw = read_object(directory / "config.json")
         self.cfg: ZayaConfig = parse_config(raw)
         self.device = torch.device(device)
+        expected = expected_tensors(self.cfg)
+        self.weights = {}
         index = directory / "model.safetensors.index.json"
         if index.exists():
-            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-            readers = {
-                name: safe_open(directory / name, framework="pt")
-                for name in set(weight_map.values())
-            }
-            self.weights = {tensor: readers[shard] for tensor, shard in weight_map.items()}
+            weight_map = read_object(index).get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError("shard index requires a nonempty weight_map")
+            by_shard: dict[str, set[str]] = {}
+            for tensor_name, shard_name in weight_map.items():
+                if (
+                    not isinstance(tensor_name, str)
+                    or not isinstance(shard_name, str)
+                    or Path(shard_name).name != shard_name
+                    or not shard_name.endswith(".safetensors")
+                ):
+                    raise ValueError(f"invalid safetensors shard entry {shard_name!r}")
+                by_shard.setdefault(shard_name, set()).add(tensor_name)
+            shard_items = list(by_shard.items())
         else:
-            reader = safe_open(directory / "model.safetensors", framework="pt")
-            self.weights = dict.fromkeys(reader.keys(), reader)
+            shard_items = [("model.safetensors", None)]
+        for shard_name, declared in shard_items:
+            shard_path = directory / shard_name
+            if not shard_path.is_file():
+                raise ValueError(f"missing safetensors shard {shard_name}")
+            reader = safe_open(shard_path, framework="pt")
+            keys = set(reader.keys())
+            if declared is not None and keys != declared:
+                raise ValueError(f"tensor keys in {shard_name} differ from shard index")
+            for name in keys:
+                if name in self.weights or name not in expected:
+                    raise ValueError(f"unexpected or repeated checkpoint tensor {name}")
+                meta = reader.get_slice(name)
+                if meta.get_dtype() != "BF16" or tuple(meta.get_shape()) != expected[name]:
+                    raise ValueError(f"{name} must be BF16 with shape {expected[name]}")
+                self.weights[name] = reader
+        if self.weights.keys() != expected.keys():
+            raise ValueError("checkpoint is missing expected tensors")
         self.embedding = self.weight("model.embed_tokens.weight")
 
     def weight(self, name: str) -> torch.Tensor:
@@ -255,7 +283,14 @@ class ZayaReference:
         tokens = list(prompt_ids)
         generated: list[int] = []
         for _ in range(max_new_tokens):
-            logits = self.forward_logits(tokens)[-1, :vocab_limit]
+            all_logits = self.forward_logits(tokens)
+            if all_logits.shape != (len(tokens), self.cfg.vocab_size):
+                raise ValueError(f"unexpected reference logits shape {tuple(all_logits.shape)}")
+            if not 1 <= vocab_limit <= all_logits.shape[1]:
+                raise ValueError(f"vocab_limit {vocab_limit} exceeds model vocab size")
+            if not torch.isfinite(all_logits[-1]).all():
+                raise ValueError("nonfinite reference logits")
+            logits = all_logits[-1, :vocab_limit]
             next_id = int(torch.argmax(logits).item())
             generated.append(next_id)
             if next_id == self.cfg.eos_token_id:

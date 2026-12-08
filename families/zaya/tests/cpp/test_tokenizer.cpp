@@ -52,6 +52,9 @@ std::string build_sample_tables() {
     tokens.push_back("\t");
     const int id_t2 = static_cast<int>(tokens.size());
     tokens.push_back("\t\t");
+    const int base_vocab_size = static_cast<int>(tokens.size());
+    const int id_spaces4 = static_cast<int>(tokens.size());
+    tokens.push_back("    ");
 
     nlohmann::json merges = nlohmann::json::array({
         {id_a, id_b, id_ab},
@@ -64,12 +67,41 @@ std::string build_sample_tables() {
         {"<think>", id_think, false, true},
         {"\t", id_t1, false, false},
         {"\t\t", id_t2, false, false},
+        {"\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81", id_spaces4, false, true},
     });
     return nlohmann::json{
+        {"base_vocab_size", base_vocab_size},
         {"tokens", tokens},
         {"bytes", bytes},
         {"merges", merges},
         {"added", added},
+    }
+        .dump();
+}
+
+std::string build_extra_spacemark_tables() {
+    nlohmann::json tokens = nlohmann::json::array();
+    tokens.push_back("<pad>");
+    tokens.push_back("<eos>");
+    tokens.push_back("<bos>");
+    tokens.push_back("<unk>");
+    nlohmann::json bytes = nlohmann::json::array();
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        bytes.push_back(static_cast<int>(tokens.size()));
+        tokens.push_back(std::string(buf));
+    }
+    const int base_vocab_size = static_cast<int>(tokens.size());
+    const int id_extra_sp = static_cast<int>(tokens.size());
+    tokens.push_back("\xE2\x96\x81");
+    nlohmann::json added = nlohmann::json::array({
+        {"<bos>", 2, true, false},
+        {"\xE2\x96\x81", id_extra_sp, false, false},
+    });
+    return nlohmann::json{
+        {"base_vocab_size", base_vocab_size}, {"tokens", tokens}, {"bytes", bytes},
+        {"merges", nlohmann::json::array()},  {"added", added},
     }
         .dump();
 }
@@ -81,7 +113,20 @@ int main() {
 
     const auto tables = build_sample_tables();
     Tokenizer tok(tables, 300, 2);
-    require(tok.vocabulary_size() == 269, "vocabulary_size mismatch");
+    require(tok.vocabulary_size() == 270, "vocabulary_size mismatch");
+
+    // Normalized trie key longer than canonical spelling fits within 1-token budget after BOS.
+    const auto enc_norm_key = tok.encode("\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81", 2);
+    require(enc_norm_key == (std::vector<std::int32_t>{2, 269}),
+            "normalized added key length must be counted in byte budget");
+
+    // Non-normalized extra added token U+2581 matches raw U+2581, not normalized ASCII space.
+    Tokenizer extra_sp_tok(build_extra_spacemark_tables(), 300, 2);
+    require(extra_sp_tok.encode_raw("\xE2\x96\x81", 8) == (std::vector<std::int32_t>{260}),
+            "raw U+2581 should hit raw added trie");
+    require(extra_sp_tok.encode_raw(" ", 8) ==
+                (std::vector<std::int32_t>{4 + 0xE2, 4 + 0x96, 4 + 0x81}),
+            "normalized space must not hit extra non-normalized added token in BPE vocab");
 
     // Plain prompt and explicit <bos> both prepend BOS unconditionally (matching
     // TemplateProcessing).
@@ -133,6 +178,61 @@ int main() {
         threw = std::string(ex.what()).find("budget") != std::string::npos;
     }
     require(threw, "oversized invalid UTF-8 must fail on budget before UTF-8 scan");
+
+    // Malformed merge result spelling is rejected at load.
+    auto bad_merge = nlohmann::json::parse(tables);
+    bad_merge["merges"][0][2] = 262; // 'a' + 'b' claimed to produce 'a'
+    threw = false;
+    try {
+        Tokenizer bad(bad_merge.dump(), 300, 2);
+    } catch (const std::invalid_argument& ex) {
+        threw = std::string(ex.what()).find("disagrees with operands") != std::string::npos;
+    }
+    require(threw, "mismatched merge spelling must throw");
+
+    // Duplicate added ID across raw and normalized tries is rejected at load.
+    auto dup_id = nlohmann::json::parse(tables);
+    dup_id["added"].push_back({"<think>", 266, true, false});
+    threw = false;
+    try {
+        Tokenizer bad(dup_id.dump(), 300, 2);
+    } catch (const std::invalid_argument& ex) {
+        threw = std::string(ex.what()).find("duplicate Zaya added token ID") != std::string::npos;
+    }
+    require(threw, "duplicate added token ID must throw");
+
+    // Unreferenced extra token ID beyond base_vocab_size is rejected at load.
+    auto orphan_extra = nlohmann::json::parse(tables);
+    orphan_extra["tokens"].push_back("<orphan>");
+    threw = false;
+    try {
+        Tokenizer bad(orphan_extra.dump(), 300, 2);
+    } catch (const std::invalid_argument& ex) {
+        threw = std::string(ex.what()).find("extra Zaya token ID") != std::string::npos;
+    }
+    require(threw, "unreferenced extra token ID must throw");
+
+    // Added token claiming a byte-fallback ID is rejected at load.
+    auto byte_claim = nlohmann::json::parse(tables);
+    byte_claim["added"].push_back({"<0x00>", 5, false, false});
+    threw = false;
+    try {
+        Tokenizer bad(byte_claim.dump(), 300, 2);
+    } catch (const std::invalid_argument& ex) {
+        threw = std::string(ex.what()).find("byte-fallback ID") != std::string::npos;
+    }
+    require(threw, "added token claiming byte-fallback ID must throw");
+
+    // Merge touching a special token is rejected at load.
+    auto special_merge = nlohmann::json::parse(tables);
+    special_merge["added"].push_back({"a", 262, true, false});
+    threw = false;
+    try {
+        Tokenizer bad(special_merge.dump(), 300, 2);
+    } catch (const std::invalid_argument& ex) {
+        threw = std::string(ex.what()).find("special token") != std::string::npos;
+    }
+    require(threw, "merge referencing special token must throw");
 
     return 0;
 }

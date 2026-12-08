@@ -116,7 +116,9 @@ def test_swiglu_keeps_fp32_precision_through_down_projection():
     np.testing.assert_array_equal(actual, [[expected]])
 
 
-def _build_tiny_zaya_checkpoint(tmp_path, *, layer_types, window, force_skip_layer0=False):
+def _build_tiny_zaya_checkpoint(
+    tmp_path, *, layer_types, window, force_skip_layer0=False, fix_expert0_layer1=False
+):
     from safetensors.numpy import save_file
 
     from ..checkpoint import BF16, expected_tensors
@@ -177,6 +179,10 @@ def _build_tiny_zaya_checkpoint(tmp_path, *, layer_types, window, force_skip_lay
         bias = np.full((cfg.num_experts + 1,), -10.0, dtype=np.float32)
         bias[-1] = 100.0
         tensors["model.layers.0.mlp.gate.balancing_biases"] = bias.astype(BF16)
+    if fix_expert0_layer1 and cfg.num_hidden_layers > 1:
+        bias = np.full((cfg.num_experts + 1,), -10.0, dtype=np.float32)
+        bias[0] = 100.0
+        tensors["model.layers.1.mlp.gate.balancing_biases"] = bias.astype(BF16)
     save_file(tensors, tmp_path / "model.safetensors")
     return cfg
 
@@ -231,7 +237,11 @@ def _run_tiny_trt_steps(checkpoint_dir, cfg, token_ids, capacity=16, *, poison_u
         bindings[f"present_vdel_{layer}"] = v_next
         cca_pairs.append((v_state, v_next))
 
+    assert engine.num_io_tensors == len(bindings)
     for name, buf in bindings.items():
+        expected_dtype = trt.int32 if buf.dtype == torch.int32 else trt.float32
+        assert tuple(engine.get_tensor_shape(name)) == tuple(buf.shape)
+        assert engine.get_tensor_dtype(name) == expected_dtype
         assert context.set_tensor_address(name, buf.data_ptr())
 
     rows = []
@@ -255,7 +265,11 @@ def test_tiny_hybrid_and_sliding_zaya_matches_reference_and_rejects_wrong_window
     window = 3
     seq = [2, 11, 22, 33, 44, 55, 66]
     cfg = _build_tiny_zaya_checkpoint(
-        tmp_path, layer_types=("hybrid", "hybrid_sliding"), window=window, force_skip_layer0=True
+        tmp_path,
+        layer_types=("hybrid", "hybrid_sliding"),
+        window=window,
+        force_skip_layer0=True,
+        fix_expert0_layer1=True,
     )
     prev_prec = torch.get_float32_matmul_precision()
     try:
@@ -264,13 +278,19 @@ def test_tiny_hybrid_and_sliding_zaya_matches_reference_and_rejects_wrong_window
     finally:
         torch.set_float32_matmul_precision(prev_prec)
 
-    # Exact window + poisoned unused V cache slots (inf) must match FP32 reference tightly.
+    # Exact window + poisoned unused V cache slots (inf) must match FP32 reference row by row.
     actual = _run_tiny_trt_steps(tmp_path, cfg, seq, capacity=16, poison_unused_v=True)
     assert np.isfinite(actual).all()
-    np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=0)
+    for row_idx in range(len(seq)):
+        np.testing.assert_allclose(actual[row_idx], expected[row_idx], atol=2e-4, rtol=0)
 
-    # Negative control: window +/- 1 must disagree once sequence exceeds the window.
-    for wrong_window in (window - 1, window + 1):
+    # Negative control: window +/- 1 matches before the boundary and diverges at the first affected row.
+    for wrong_window, first_diff_row in ((window - 1, window - 1), (window + 1, window)):
         wrong_cfg = cfg.__class__(**{**cfg.__dict__, "sliding_window": wrong_window})
-        wrong_actual = _run_tiny_trt_steps(tmp_path, wrong_cfg, seq, capacity=16)
-        assert float(np.max(np.abs(wrong_actual - expected))) > 1e-3
+        wrong_actual = _run_tiny_trt_steps(
+            tmp_path, wrong_cfg, seq, capacity=16, poison_unused_v=True
+        )
+        assert np.isfinite(wrong_actual).all()
+        for row_idx in range(first_diff_row):
+            np.testing.assert_allclose(wrong_actual[row_idx], expected[row_idx], atol=2e-4, rtol=0)
+        assert float(np.max(np.abs(wrong_actual[first_diff_row] - expected[first_diff_row]))) > 1e-3

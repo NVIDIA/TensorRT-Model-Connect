@@ -197,3 +197,134 @@ def test_build_rejects_non_boolean_tokenizer_config_flags(tmp_path):
     )
     with pytest.raises(ValueError, match="model BOS token"):
         build(req, None)
+
+
+def test_e2e_selection_skips_when_sibling_family_is_collected():
+    from types import SimpleNamespace
+
+    from .test_e2e import _require_selected
+
+    def _make_request(items, *, models=None, testcases=None):
+        opts = {
+            "--e2e-model": models or [],
+            "--e2e-models-file": None,
+            "--e2e-testcase": testcases or [],
+        }
+        return SimpleNamespace(
+            config=SimpleNamespace(getoption=lambda key, default=None: opts.get(key, default)),
+            session=SimpleNamespace(items=items),
+        )
+
+    sibling_e2e = SimpleNamespace(
+        nodeid="families/hstu/tests/test_e2e.py::test_e2e[dlrmv3-bf16-default-b1]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(
+            id="dlrmv3-bf16-default-b1",
+            params={"dlrm_case": "dlrmv3-bf16-default-b1"},
+        ),
+    )
+    sibling_custom_display = SimpleNamespace(
+        nodeid="families/other/tests/test_e2e.py::test_e2e[display-only-id]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="display-only-id", params={"case_name": "real-sibling-case"}),
+    )
+    unrelated_unit = SimpleNamespace(
+        nodeid="families/other/tests/test_support.py::test_other_support",
+        originalname="test_other_support",
+    )
+    zaya_item = SimpleNamespace(
+        nodeid="families/zaya/tests/test_e2e.py::test_e2e[zaya1-8b-bf16-capital]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(
+            id="zaya1-8b-bf16-capital", params={"case_name": "zaya1-8b-bf16-capital"}
+        ),
+    )
+    other_zaya_item = SimpleNamespace(
+        nodeid="families/zaya/tests/test_e2e.py::test_e2e[other-zaya-case]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="other-zaya-case", params={"case_name": "other-zaya-case"}),
+    )
+
+    # Sibling E2E owns the requested testcase (even with a different param name) -> skip.
+    with pytest.raises(pytest.skip.Exception):
+        _require_selected(
+            _make_request([zaya_item, sibling_e2e], testcases=["dlrmv3-bf16-default-b1"]),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Custom pytest display ID alone (not a declared case name) must FAIL instead of skipping.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request([zaya_item, sibling_custom_display], testcases=["display-only-id"]),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Unrelated unit test collected alongside Zaya must NOT suppress failure on unknown testcase.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request([zaya_item, unrelated_unit], testcases=["nonexistent-zaya-case"]),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Deselected Zaya case (absent from session.items) must fail instead of skipping all items.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request([other_zaya_item], models=["zaya"], testcases=["zaya1-8b-bf16-capital"]),
+            "other-zaya-case",
+        )
+
+    # Deselected Zaya case named by --e2e-model alone must also fail instead of skipping.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request([other_zaya_item], models=["zaya1-8b-bf16-capital"]),
+            "other-zaya-case",
+        )
+
+    # Sibling E2E whose case_name differs from custom pytest callspec.id -> skip.
+    sibling_custom_id = SimpleNamespace(
+        nodeid="families/other/tests/test_e2e.py::test_e2e[custom-id]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="custom-id", params={"case_name": "sibling-real-case"}),
+    )
+    with pytest.raises(pytest.skip.Exception):
+        _require_selected(
+            _make_request([zaya_item, sibling_custom_id], testcases=["sibling-real-case"]),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Sibling E2E parametrized only by backend must NOT turn unknown testcase into a skip.
+    sibling_backend_only = SimpleNamespace(
+        nodeid="families/other/tests/test_e2e.py::test_e2e[trt]",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="trt", params={"backend": "trt"}),
+    )
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request([zaya_item, sibling_backend_only], testcases=["trt"]),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Disjoint --e2e-model zaya --e2e-testcase bogus -> fail.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            _make_request(
+                [zaya_item, sibling_e2e], models=["zaya"], testcases=["dlrmv3-bf16-default-b1"]
+            ),
+            "zaya1-8b-bf16-capital",
+        )
+
+    # Matching --e2e-model zaya --e2e-testcase zaya1-8b-bf16-capital -> passes for matching case,
+    # skips for another collected Zaya case.
+    _require_selected(
+        _make_request(
+            [zaya_item, other_zaya_item], models=["zaya"], testcases=["zaya1-8b-bf16-capital"]
+        ),
+        "zaya1-8b-bf16-capital",
+    )
+    with pytest.raises(pytest.skip.Exception):
+        _require_selected(
+            _make_request(
+                [zaya_item, other_zaya_item], models=["zaya"], testcases=["zaya1-8b-bf16-capital"]
+            ),
+            "other-zaya-case",
+        )

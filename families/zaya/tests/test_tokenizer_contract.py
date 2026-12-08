@@ -123,6 +123,7 @@ def test_load_tokenizer_compiles_extra_added_tokens_and_merges(tmp_path):
     path = tmp_path / "tokenizer.json"
     path.write_text(json.dumps(_minimal_tokenizer_json()), encoding="utf-8")
     tables = json.loads(load_tokenizer(path, _cfg()).decode("utf-8"))
+    assert tables["base_vocab_size"] == 267
     assert len(tables["tokens"]) == 268
     assert tables["tokens"][267] == "<think>"
     assert len(tables["bytes"]) == 256
@@ -149,7 +150,7 @@ def test_load_tokenizer_compiles_extra_added_tokens_and_merges(tmp_path):
         (lambda r: r["added_tokens"][-1].update(id=269), "contiguous"),
         (
             lambda r: r["post_processor"]["special_tokens"]["<bos>"].update(ids=[1]),
-            "BOS token ID",
+            "special_tokens",
         ),
         (lambda r: r.update(post_processor=None), "TemplateProcessing"),
         (
@@ -169,6 +170,59 @@ def test_load_tokenizer_compiles_extra_added_tokens_and_merges(tmp_path):
         (
             lambda r: r["added_tokens"].append(dict(r["added_tokens"][0])),
             "duplicate added token",
+        ),
+        (
+            lambda r: r["added_tokens"].append(
+                {
+                    "id": 268,
+                    "content": " " * 683,
+                    "single_word": False,
+                    "lstrip": False,
+                    "rstrip": False,
+                    "normalized": True,
+                    "special": False,
+                }
+            ),
+            "normalized added token exceeds maximum byte length",
+        ),
+        (
+            lambda r: r["added_tokens"].extend(
+                [
+                    {
+                        "id": 268,
+                        "content": "a b",
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": True,
+                        "special": False,
+                    },
+                    {
+                        "id": 269,
+                        "content": f"a{SPACE_MARK}b",
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": True,
+                        "special": False,
+                    },
+                ]
+            ),
+            "colliding added token key after normalization",
+        ),
+        (
+            lambda r: r["post_processor"].update(pair=123),
+            "post_processor.pair",
+        ),
+        (
+            lambda r: r["post_processor"].update(pair=[{"Sequence": {"id": "C", "type_id": 0}}]),
+            "sequence id",
+        ),
+        (
+            lambda r: r["post_processor"]["special_tokens"].__setitem__(
+                "<extra>", {"id": "<extra>", "ids": "not-a-list", "tokens": ["<extra>"]}
+            ),
+            "special_tokens",
         ),
     ],
 )

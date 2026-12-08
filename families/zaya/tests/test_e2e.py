@@ -4,6 +4,7 @@
 """Offline ZAYA1-8B parity through the public text-continuation Task."""
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -33,6 +34,32 @@ def _names(config, option):
     }
 
 
+_CASE_PARAM_NAMES = ("case_name", "dlrm_case", "testcase", "case")
+
+
+def _collected_e2e_case_names(items) -> tuple[set[str], set[str]]:
+    zaya_cases: set[str] = set()
+    all_cases: set[str] = set()
+    for item in items:
+        if not getattr(item, "originalname", "").endswith("e2e"):
+            continue
+        callspec = getattr(item, "callspec", None)
+        if callspec is None:
+            continue
+        params = getattr(callspec, "params", {})
+        case_value = None
+        for key in _CASE_PARAM_NAMES:
+            candidate = params.get(key)
+            if isinstance(candidate, str) and candidate:
+                case_value = candidate
+                break
+        if isinstance(case_value, str) and case_value:
+            all_cases.add(case_value)
+            if str(getattr(item, "nodeid", "")).startswith(f"families/{FAMILY}/"):
+                zaya_cases.add(case_value)
+    return zaya_cases, all_cases
+
+
 def _require_selected(request, case_name):
     models = _names(request.config, "--e2e-model")
     models_file = request.config.getoption("--e2e-models-file", default=None)
@@ -45,21 +72,27 @@ def _require_selected(request, case_name):
     requested = _names(request.config, "--e2e-testcase")
     if not (models or requested or os.environ.get("TRTMC_E2E") == "1"):
         pytest.skip("select this checkpoint to run its full E2E")
-    if models and not models.intersection({FAMILY, MANIFEST["name"], case_name}):
+
+    collected_zaya, collected_all = _collected_e2e_case_names(request.session.items)
+    active_zaya = collected_zaya or {case_name}
+    family_targets = {FAMILY, MANIFEST["name"], *CASES, *active_zaya}
+    if models and not models.intersection(family_targets):
         pytest.skip("different model selected")
-    if requested and case_name not in requested:
-        if models:
-            pytest.fail("testcase selection does not match the selected Zaya model")
-        collected = {
-            str(item.callspec.params["case_name"])
-            for item in request.session.items
-            if getattr(item, "originalname", "").endswith("e2e")
-            and hasattr(item, "callspec")
-            and "case_name" in item.callspec.params
-        }
-        if not requested.intersection(collected):
-            pytest.fail("testcase selection did not match any collected E2E")
+
+    matched_cases = {
+        name
+        for name in active_zaya
+        if (not models or bool(models.intersection({FAMILY, MANIFEST["name"], name})))
+        and (not requested or name in requested)
+    }
+    if models and not matched_cases:
+        pytest.fail("model and testcase selection matched no collected Zaya E2E testcase")
+    if models and case_name not in matched_cases:
         pytest.skip("different testcase selected")
+    if requested and case_name not in requested:
+        if matched_cases or requested.intersection(collected_all):
+            pytest.skip("different testcase selected")
+        pytest.fail("testcase selection did not match any collected E2E")
 
 
 def _run_json(args, *, input_text=None, timeout=300):
@@ -161,6 +194,7 @@ def _tokenizer_parity(checkpoint, tokenizer, prompt, build_dir, tmp_path):
         )
         assert malformed.returncode != 0
         assert "not valid UTF-8" in malformed.stderr
+    return {"probes_matched": len(probes), "vocab_decoded": vocab_count}
 
 
 @pytest.mark.parametrize("case_name", CASES)
@@ -188,7 +222,7 @@ def test_e2e(case_name, request, tmp_path):
     prompt = read_object(input_file)["prompt"]
     record_evidence("inputs", {"prompt": prompt, "filename": input_file.name})
     tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    _tokenizer_parity(checkpoint, tokenizer, prompt, build_dir, tmp_path)
+    tok_parity = _tokenizer_parity(checkpoint, tokenizer, prompt, build_dir, tmp_path)
 
     cfg = parse_config(read_object(checkpoint / "config.json"))
     limit = case["max_new_tokens"]
@@ -233,13 +267,67 @@ def test_e2e(case_name, request, tmp_path):
         timeout=900,
     )
     native_ids, native_text = reply["token_ids"], reply["text"]
-    record_evidence("native", {"text": native_text, "token_ids": native_ids})
+    vocab_count = tokenizer.get_vocab_size()
+    assert isinstance(native_ids, list) and all(
+        type(tok) is int and 0 <= tok < vocab_count for tok in native_ids
+    ), f"invalid native token_ids: {native_ids!r}"
+    assert type(native_text) is str
+    raw_prefill = reply.get("prefill_ms")
+    raw_decode = reply.get("decode_ms")
+    prefill_ok = (
+        type(raw_prefill) in (int, float)
+        and math.isfinite(raw_prefill)
+        and float(raw_prefill) > 0.0
+    )
+    decode_ok = (
+        type(raw_decode) in (int, float)
+        and math.isfinite(raw_decode)
+        and ((float(raw_decode) > 0.0) if len(native_ids) > 1 else (float(raw_decode) >= 0.0))
+    )
+    prefill_ms = float(raw_prefill) if prefill_ok else 0.0
+    decode_ms = float(raw_decode) if decode_ok else 0.0
+    record_evidence(
+        "native",
+        {
+            "text": native_text,
+            "token_ids": native_ids,
+            "prefill_ms": prefill_ms,
+            "decode_ms": decode_ms,
+        },
+    )
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
     native_path = tmp_path / "native-ids.npy"
     reference_path = tmp_path / "reference-ids.npy"
     np.save(native_path, np.asarray(native_ids, dtype=np.int64), allow_pickle=False)
     np.save(reference_path, np.asarray(reference_ids, dtype=np.int64), allow_pickle=False)
     checks = [
+        {
+            "name": "tokenizer_vocab_decode_parity",
+            "label": "Full-vocabulary single-token decode parity",
+            "scope": "independent_reference",
+            "actual": tok_parity["vocab_decoded"],
+            "expected": tokenizer.get_vocab_size(),
+            "operator": "==",
+            "passed": tok_parity["vocab_decoded"] == tokenizer.get_vocab_size(),
+        },
+        {
+            "name": "prefill_ms",
+            "label": "Recorded prefill timing > 0 ms",
+            "scope": "contract",
+            "actual": prefill_ms,
+            "expected": 0.0,
+            "operator": ">",
+            "passed": prefill_ok,
+        },
+        {
+            "name": "decode_ms",
+            "label": "Recorded decode timing > 0 ms for multi-token output",
+            "scope": "contract",
+            "actual": decode_ms,
+            "expected": 0.0,
+            "operator": ">",
+            "passed": decode_ok,
+        },
         {
             "name": "decode_length_min",
             "label": "Reference decode length >= 2",
@@ -303,6 +391,8 @@ def test_e2e(case_name, request, tmp_path):
             "checks": checks,
         },
     )
+    assert prefill_ok
+    assert decode_ok
     assert 2 <= len(reference_ids) <= limit, "the reference must exercise decode beyond the prefix"
     assert reference_text.strip() == "Paris."
     assert native_text.strip() == "Paris."

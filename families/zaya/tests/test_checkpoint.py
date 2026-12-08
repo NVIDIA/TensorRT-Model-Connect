@@ -53,10 +53,14 @@ def test_checkpoint_validates_headers_and_rejects_mismatches(tmp_path):
     cfg = _tiny_config()
     shapes = expected_tensors(cfg)
     tensors = {name: np.zeros(shape, dtype=BF16) for name, shape in shapes.items()}
+    tensors["model.norm.weight"] = np.linspace(0.5, 4.25, 16, dtype=np.float32).astype(BF16)
     save_file(tensors, tmp_path / "model.safetensors")
 
     ckpt = Checkpoint(tmp_path, cfg)
-    assert ckpt.tensor("model.norm.weight").shape == (16,)
+    norm = ckpt.tensor("model.norm.weight")
+    assert norm.shape == (16,)
+    assert norm.dtype == BF16
+    np.testing.assert_array_equal(norm, tensors["model.norm.weight"])
 
     # Reject FP32 tensor where BF16 is required.
     bad_dtype = dict(tensors)
@@ -85,3 +89,23 @@ def test_checkpoint_validates_headers_and_rejects_mismatches(tmp_path):
     save_file(extra, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match="unexpected"):
         Checkpoint(tmp_path, cfg)
+
+
+def test_reference_rejects_shard_path_traversal(tmp_path):
+    import json
+
+    pytest.importorskip("torch")
+    from .reference import ZayaReference
+
+    ref_dir = tmp_path / "bad_ref"
+    ref_dir.mkdir()
+    (ref_dir / "config.json").write_text(
+        json.dumps({"model_type": "zaya", "architectures": ["ZayaForCausalLM"]}),
+        encoding="utf-8",
+    )
+    (ref_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.norm.weight": "../escape.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid safetensors shard"):
+        ZayaReference(ref_dir, "cpu")

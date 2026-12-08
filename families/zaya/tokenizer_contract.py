@@ -100,9 +100,12 @@ def _added_tokens(raw, vocab: dict, tokens: list[str], limit: int) -> tuple[list
         raise ValueError("invalid tokenizer added_tokens")
     byte_names = {f"<0x{b:02X}>" for b in range(256)}
     seen_content: dict[str, tuple[int, bool, bool]] = {}
+    seen_raw_keys: set[str] = set()
+    seen_norm_keys: set[str] = set()
     used_ids: set[int] = set()
     extra_tokens: dict[int, str] = {}
     special_names: set[str] = set()
+    compiled: list[list] = []
 
     for item in raw:
         if not isinstance(item, dict):
@@ -124,6 +127,9 @@ def _added_tokens(raw, vocab: dict, tokens: list[str], limit: int) -> tuple[list
             or type(normalized) is not bool
         ):
             raise ValueError("invalid added token field")
+        emitted = content.replace(" ", SPACE_MARK) if normalized else content
+        if len(emitted.encode("utf-8")) > MAX_TOKEN_BYTES:
+            raise ValueError("normalized added token exceeds maximum byte length")
         if content in byte_names:
             raise ValueError("an added token cannot replace a byte-fallback token")
         if index < len(vocab) or content in vocab:
@@ -137,10 +143,15 @@ def _added_tokens(raw, vocab: dict, tokens: list[str], limit: int) -> tuple[list
         entry = (index, special, normalized)
         if content in seen_content or index in used_ids:
             raise ValueError(f"duplicate added token {content!r} (id={index})")
+        key_set = seen_norm_keys if normalized else seen_raw_keys
+        if emitted in key_set:
+            raise ValueError(f"colliding added token key after normalization: {emitted!r}")
+        key_set.add(emitted)
         seen_content[content] = entry
         used_ids.add(index)
         if special:
             special_names.add(content)
+        compiled.append([emitted, index, special, normalized])
 
     if extra_tokens:
         expected_extra = list(range(len(vocab), len(vocab) + len(extra_tokens)))
@@ -149,10 +160,6 @@ def _added_tokens(raw, vocab: dict, tokens: list[str], limit: int) -> tuple[list
         for idx in expected_extra:
             tokens.append(extra_tokens[idx])
 
-    compiled = [
-        [content.replace(" ", SPACE_MARK) if normalized else content, idx, special, normalized]
-        for content, (idx, special, normalized) in seen_content.items()
-    ]
     return compiled, special_names
 
 
@@ -178,6 +185,48 @@ def _merges(raw, vocab: dict, special_names: set[str]) -> list[list[int]]:
     return result
 
 
+def _validate_template_items(items, specials: dict, name: str) -> None:
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"tokenizer post_processor.{name} must be a non-empty list")
+    for item in items:
+        if not isinstance(item, dict) or len(item) != 1:
+            raise ValueError(
+                f"tokenizer post_processor.{name} entry must hold exactly one operation"
+            )
+        op, body = next(iter(item.items()))
+        if op not in ("SpecialToken", "Sequence") or not isinstance(body, dict):
+            raise ValueError(f"unsupported tokenizer post_processor.{name} operation {op!r}")
+        if (
+            type(body.get("id")) is not str
+            or not body["id"]
+            or type(body.get("type_id")) is not int
+            or not 0 <= body["type_id"] <= 255
+        ):
+            raise ValueError(f"invalid tokenizer post_processor.{name} operation payload")
+        if op == "Sequence" and body["id"] not in ("A", "B"):
+            raise ValueError(f"tokenizer post_processor.{name} sequence id must be 'A' or 'B'")
+        if op == "SpecialToken" and body["id"] not in specials:
+            raise ValueError(f"tokenizer post_processor.{name} references unknown special token")
+
+
+def _validate_special_tokens_map(specials: dict, tokens: list[str]) -> None:
+    for key, entry in specials.items():
+        if not isinstance(key, str) or not key or not isinstance(entry, dict):
+            raise ValueError("invalid tokenizer post_processor special_tokens entry")
+        ids = entry.get("ids")
+        toks = entry.get("tokens")
+        if (
+            entry.get("id") != key
+            or not isinstance(ids, list)
+            or not ids
+            or not isinstance(toks, list)
+            or len(toks) != len(ids)
+            or any(type(i) is not int or not 0 <= i < len(tokens) for i in ids)
+            or any(type(t) is not str or tokens[i] != t for i, t in zip(ids, toks, strict=True))
+        ):
+            raise ValueError(f"invalid tokenizer post_processor special_tokens[{key!r}]")
+
+
 def _validate_special_ids(root: dict, tokens: list[str], cfg) -> None:
     if cfg.bos_token_id >= len(tokens) or cfg.eos_token_id >= len(tokens):
         raise ValueError("BOS or EOS token ID is outside the tokenizer vocabulary")
@@ -187,6 +236,9 @@ def _validate_special_ids(root: dict, tokens: list[str], cfg) -> None:
     specials = post.get("special_tokens")
     if not isinstance(specials, dict):
         raise ValueError("invalid tokenizer post_processor special_tokens")
+    _validate_special_tokens_map(specials, tokens)
+    if "pair" in post and post["pair"] is not None:
+        _validate_template_items(post["pair"], specials, "pair")
     bos_text = tokens[cfg.bos_token_id]
     eos_text = tokens[cfg.eos_token_id]
     bos_only_template = [
@@ -225,6 +277,7 @@ def load_tokenizer(path, cfg) -> bytes:
     _validate_special_ids(root, tokens, cfg)
     tables = json.dumps(
         {
+            "base_vocab_size": len(vocab),
             "tokens": tokens,
             "bytes": byte_ids,
             "merges": merges,

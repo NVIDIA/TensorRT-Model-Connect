@@ -12,6 +12,7 @@
 #include "trtmc/runtime/trt_module.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -192,22 +193,49 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         const auto prefix = prefix_tokens(request.prefix, budget);
         const auto max_new = generation_limit(cfg_.length, prefix.size(), requested);
         std::lock_guard<std::mutex> lock(mutex_);
+        struct StreamDrainGuard {
+            cudaStream_t stream;
+            bool active{true};
+            ~StreamDrainGuard() {
+                if (active)
+                    (void)cudaStreamSynchronize(stream);
+            }
+        } drain_on_error{engine_->stream()};
         for (auto& cache : kv_caches_)
             cache.reset();
         for (auto& state : cca_states_)
             state.reset();
+        using Clock = std::chrono::steady_clock;
+        using Millis = std::chrono::duration<double, std::milli>;
         std::int32_t position = 0;
         std::int32_t next = 0;
+        const auto prefill_start = Clock::now();
         for (const auto token : prefix)
             next = step(token, position++);
+        cuda_check(cudaStreamSynchronize(engine_->stream()), "synchronize Zaya prefill stream");
+        const auto prefill_end = Clock::now();
         TextResult result;
-        for (std::int64_t i = 0; i < max_new; ++i) {
-            result.token_ids.push_back(next);
-            if (next == cfg_.eos || i + 1 == max_new)
-                break;
-            next = step(next, position++);
+        result.prefill_ms = std::chrono::duration_cast<Millis>(prefill_end - prefill_start).count();
+        result.decode_ms = 0.0;
+        result.token_ids.push_back(next);
+        if (next != cfg_.eos && max_new > 1) {
+            const auto decode_start = Clock::now();
+            for (std::int64_t i = 1; i < max_new; ++i) {
+                next = step(next, position++);
+                result.token_ids.push_back(next);
+                if (next == cfg_.eos)
+                    break;
+            }
+            cuda_check(cudaStreamSynchronize(engine_->stream()), "synchronize Zaya decode stream");
+            const auto decode_end = Clock::now();
+            result.decode_ms =
+                std::chrono::duration_cast<Millis>(decode_end - decode_start).count();
         }
-        result.text = tokenizer_->decode(result.token_ids);
+        drain_on_error.active = false;
+        std::vector<std::int32_t> decode_ids = result.token_ids;
+        if (!decode_ids.empty() && decode_ids.back() == cfg_.eos)
+            decode_ids.pop_back();
+        result.text = tokenizer_->decode(decode_ids);
         return result;
     }
 
