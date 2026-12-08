@@ -308,3 +308,34 @@ def test_native_generation_retains_checkpoint_stop_tokens(tmp_path):
         generation.write_text(json.dumps({"eos_token_id": invalid}))
         with pytest.raises(ValueError, match="invalid eos_token_id"):
             model._generation_eos_ids(tmp_path, config)
+
+
+@pytest.mark.parametrize("revision", [None, "23aa9e4da4a549f15cf0357e0ab1b1d26071132e"])
+def test_edge_patch_sdk_receipt(monkeypatch, tmp_path, revision):
+    from families.phi4_multimodal.edge_llm import builder
+
+    receipt = tmp_path / "share/trtmc/edge-llm.json"
+    receipt.parent.mkdir(parents=True)
+    plugin = tmp_path / "lib/plugin.so"
+    plugin.parent.mkdir()
+    plugin.touch()
+    target = dict(arch="x86_64", sm=80, cuda_version="13.3", tensorrt_version="11.4.0.106")
+    fields = dict(schema_version=2, version="0.12.1", release_revision=revision, architectures=[80],
+                  plugin="lib/plugin.so", **target)
+    receipt.write_text(json.dumps(fields))
+    monkeypatch.setattr(builder, "_package_prefixes", lambda **_: [tmp_path])
+    package = builder.installed_package(target)
+    assert package["release_revision"] == revision and package["plugin"] == str(plugin)
+    with pytest.raises(ValueError, match="prepared checkpoints"):
+        builder.installed_package(target, onnx=True)
+
+    def probe(argv, **kwargs):
+        assert "from tensorrt_edgellm.builder.cli import main" in argv[-1]
+        assert "transformers.__version__ == '5.17.0'" in argv[-1]
+        return SimpleNamespace(stdout=json.dumps(["0.12.1", target["tensorrt_version"]]))
+
+    monkeypatch.setattr(builder.subprocess, "run", probe)
+    assert builder.builder_python(package, target) == builder.sys.executable
+    receipt.write_text(json.dumps({**fields, "release_revision": "wrong-patch-sha"}))
+    with pytest.raises(ValueError, match="source revision"):
+        builder.installed_package(target)
