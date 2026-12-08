@@ -235,18 +235,25 @@ LoadedImage read_image(const std::string& path, int expected_height, int expecte
     int height = 0;
     int channels = 0;
     const auto validate_shape = [&] {
+        // stb reports the signed height of top-down BMPs when probing the header.
+        const auto rows = height < 0 ? -static_cast<std::int64_t>(height) : height;
         if (max_pixels &&
-            (width <= 0 || height <= 0 ||
-             static_cast<std::size_t>(width) > max_pixels / static_cast<std::size_t>(height)))
+            (width <= 0 || rows <= 0 || rows > std::numeric_limits<int>::max() ||
+             static_cast<std::size_t>(width) > max_pixels / static_cast<std::size_t>(rows)))
             throw std::invalid_argument("image exceeds the decoded pixel limit: " + path);
-        if ((expected_height > 0 && height != expected_height) ||
+        if ((expected_height > 0 && rows != expected_height) ||
             (expected_width > 0 && width != expected_width))
             throw std::invalid_argument("image dimensions do not match the model profile: " + path);
     };
     if (max_pixels || expected_height > 0 || expected_width > 0) {
+        if (max_pixels && std::fseek(file.get(), 0, SEEK_SET) != 0)
+            throw std::invalid_argument("image pixel limit requires a seekable file: " + path);
         if (!stbi_info_from_file(file.get(), &width, &height, &channels))
             return {};
         validate_shape();
+        if (max_pixels && std::fseek(file.get(), 0, SEEK_SET) != 0)
+            throw std::invalid_argument("could not rewind image after checking its dimensions: " +
+                                        path);
     }
     const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
         stbi_load_from_file(file.get(), &width, &height, &channels, 3), stbi_image_free);
