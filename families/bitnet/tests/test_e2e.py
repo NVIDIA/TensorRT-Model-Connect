@@ -190,7 +190,8 @@ if __name__ == "__main__":
     from importlib.metadata import distribution
 
     direct_url = json.loads(distribution("transformers").read_text("direct_url.json") or "{}")
-    assert direct_url.get("vcs_info", {}).get("commit_id") == "096f25ae1f501a084d8ff2dcaf25fbc2bd60eba4"
+    hashes = direct_url.get("archive_info", {}).get("hashes", {})
+    assert hashes.get("sha256") == "5e6e05273a662e05452ab7af35916c7e41ab5461a3eedeebb2acde3d9061cc46"
 
     check_cached_decoder()
     _check_native_tokenizer(model_dir, native_build, work)

@@ -1,5 +1,5 @@
 # The unmodified reference revision specified by the checkpoint's model card.
-transformers @ git+https://github.com/huggingface/transformers.git@096f25ae1f501a084d8ff2dcaf25fbc2bd60eba4
+transformers @ https://codeload.github.com/huggingface/transformers/tar.gz/096f25ae1f501a084d8ff2dcaf25fbc2bd60eba4#sha256=5e6e05273a662e05452ab7af35916c7e41ab5461a3eedeebb2acde3d9061cc46
 tokenizers==0.21.4
 huggingface-hub==0.36.0
 torch==2.12.0
