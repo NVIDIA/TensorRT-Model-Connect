@@ -15,6 +15,10 @@ _describe_classifier = family_support(
 
 
 def describe(metadata: ModelMetadata):
-    if metadata.model_type == "poolformer":
+    if (
+        metadata.model_type == "poolformer"
+        and metadata.config.get("architectures") == ["PoolFormerForImageClassification"]
+        and metadata.architectures == ("PoolFormerForImageClassification",)
+    ):
         return _describe_classifier(metadata)
     return None

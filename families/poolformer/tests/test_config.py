@@ -65,6 +65,17 @@ def test_resolve_valid_poolformer_s12_layout(tmp_path: Path) -> None:
     assert resolved.labels == ["tench", "goldfish"]
 
 
+@pytest.mark.parametrize("size_spec", [224, {"shortest_edge": 224}])
+def test_resolve_accepts_shortest_edge_when_crop_pct_is_null(
+    tmp_path: Path, size_spec: object
+) -> None:
+    resolved = config.resolve(
+        _write_checkpoint_meta(tmp_path, processor_updates={"size": size_spec, "crop_pct": None})
+    )
+    assert resolved.image_size == 224
+    assert resolved.resize_shortest_edge == 224
+
+
 @pytest.mark.parametrize(
     ("model_updates", "processor_updates"),
     [
@@ -80,6 +91,8 @@ def test_resolve_valid_poolformer_s12_layout(tmp_path: Path) -> None:
         (None, {"do_normalize": False}),
         (None, {"image_std": [0.2, 0.0, 0.2]}),
         (None, {"crop_size": 200, "size": 224}),
+        (None, {"size": 256}),
+        (None, {"size": {"height": 224, "width": 224}, "crop_pct": None}),
     ],
 )
 def test_resolve_rejects_invalid_config(
