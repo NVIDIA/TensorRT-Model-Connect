@@ -93,6 +93,14 @@ def build(request, writer):
         or request.dynamic_kv_cache
     ):
         raise ValueError("SuperPoint expects one image on one GPU without quantization")
+    if (
+        request.fp32_layers
+        or request.max_sequence_length is not None
+        or request.mtp_seq_len is not None
+        or request.video_num_frames is not None
+        or request.verbose
+    ):
+        raise ValueError("SuperPoint does not support layer, sequence, video, or verbosity overrides")
     root = Path(request.model_dir)
     cfg = json.loads((root / "config.json").read_text())
     processor = json.loads((root / "preprocessor_config.json").read_text())

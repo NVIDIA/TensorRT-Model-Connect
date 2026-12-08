@@ -4,6 +4,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 
@@ -72,23 +73,27 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     binary = Path(os.environ["TRTMC_BINARY"])
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=root,
-                output_path=bundle,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision="fp32",
-                tensor_parallel_size=1,
-            )
+        request = BuildRequest(
+            model_dir=root,
+            output_path=bundle,
+            family=FAMILY,
+            task=MANIFEST["task"],
+            precision="fp32",
+            tensor_parallel_size=1,
+            image_height=480,
+            image_width=640,
         )
+        for overrides in ({"image_height": 512}, {"image_width": 768}):
+            with pytest.raises(ValueError, match="image size overrides must match"):
+                build(replace(request, **overrides))
+        build(request)
     torch.set_num_threads(4)
     model, loading = AutoModelForKeypointDetection.from_pretrained(
         root, local_files_only=True, output_loading_info=True
     )
     assert not loading["missing_keys"] and not loading["mismatched_keys"]
     model.eval()
-    for sample in ("photo.jpg", "office.png"):
+    for sample in ("photo.jpg", "brick.png"):
         source = Path(__file__).parent / "data" / sample
         record_evidence("input_image", source)
         with Image.open(source) as image:

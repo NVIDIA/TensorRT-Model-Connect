@@ -513,3 +513,11 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 
 `families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
 the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
+
+## SuperPoint image fixture
+
+The family owns `families/superpoint/tests/data/brick.png`. The original
+brick wall photograph is from CC0Textures and is licensed under Creative
+Commons CC0. This copy is the perspective-corrected and cropped version
+distributed by [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/brick.png).
+See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.brick).
