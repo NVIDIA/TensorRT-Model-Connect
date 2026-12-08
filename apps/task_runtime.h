@@ -19,6 +19,7 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
     constexpr const char* tasks[] = {
         ITextGeneration::kTask,
         IVisionLanguageGeneration::kTask,
+        IVideoLanguageGeneration::kTask,
         IImageGeneration::kTask,
         IImageEditing::kTask,
         IImageBatchGeneration::kTask,
