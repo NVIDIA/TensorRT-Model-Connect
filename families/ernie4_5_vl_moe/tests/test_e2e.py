@@ -45,7 +45,10 @@ def _selected(request, name):
             collected = {
                 item.callspec.params.get("case_name")
                 for item in request.session.items
-                if hasattr(item, "callspec")
+                if (test_name := getattr(item, "originalname", None))
+                and test_name.startswith("test_")
+                and test_name.endswith("e2e")
+                and hasattr(item, "callspec")
             }
             if cases - collected:
                 pytest.fail(f"Requested testcases were not collected: {sorted(cases - collected)}")
