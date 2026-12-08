@@ -176,21 +176,6 @@ LevitResizeShape compute_levit_resize_shape(std::int32_t image_height, std::int3
     return {scaled, target};
 }
 
-LevitSourceTransform compute_levit_source_transform(std::int32_t image_height,
-                                                    std::int32_t image_width,
-                                                    const LevitPreprocessConfig& config) {
-    const auto shape = compute_levit_resize_shape(image_height, image_width, config);
-    // The crop offset floors, matching the reference's centre crop.
-    const double crop_y = (shape.height - config.input_image_h) / 2;
-    const double crop_x = (shape.width - config.input_image_w) / 2;
-    LevitSourceTransform transform;
-    transform.scale_x = static_cast<double>(shape.width) / image_width;
-    transform.scale_y = static_cast<double>(shape.height) / image_height;
-    transform.offset_x = -crop_x;
-    transform.offset_y = -crop_y;
-    return transform;
-}
-
 std::vector<float> preprocess_levit_image(const float* image_pixels, std::int32_t image_height,
                                           std::int32_t image_width,
                                           const LevitPreprocessConfig& config) {

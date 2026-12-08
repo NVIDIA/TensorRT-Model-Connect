@@ -23,27 +23,10 @@ struct LevitResizeShape {
     std::int32_t width{0};
 };
 
-// Maps a source pixel onto the processed crop:
-//   processed_x = scale_x * source_x + offset_x
-// The task contract reports each patch's footprint in ORIGINAL-image
-// coordinates, so the runtime has to invert this. Returning it from the seam
-// keeps the resize rule and its inverse in one place instead of letting the
-// pipeline re-derive a second, silently different one.
-struct LevitSourceTransform {
-    double scale_x{1.0};
-    double scale_y{1.0};
-    double offset_x{0.0};
-    double offset_y{0.0};
-};
-
 // Shortest edge to shortest_edge, the other edge floored. Exposed so the unit
 // test can pin the rounding rule without running an engine.
 LevitResizeShape compute_levit_resize_shape(std::int32_t image_height, std::int32_t image_width,
                                             const LevitPreprocessConfig& config);
-
-LevitSourceTransform compute_levit_source_transform(std::int32_t image_height,
-                                                    std::int32_t image_width,
-                                                    const LevitPreprocessConfig& config);
 
 std::vector<float> preprocess_levit_image(const float* image_pixels, std::int32_t image_height,
                                           std::int32_t image_width,
