@@ -27,3 +27,5 @@ exclude:
     reason: random-weight test model; there is no accuracy to measure, and its timing of a few ms per call adds no qualification signal (on Jetson Thor it varied beyond the 5% comparability bound)
   - profile: swin2sr-classical-sr-x2-64-*
     reason: Swin2SR requires an empty prompt for super-resolution, while the shared image-edit qualification suites supply editing instructions
+  - profile: tiny-ernie-image
+    reason: The synthetic checkpoint has a zero denoiser output head. The family end-to-end tests cover fixed-noise pixel parity and a separate nonzero denoiser fixture.
