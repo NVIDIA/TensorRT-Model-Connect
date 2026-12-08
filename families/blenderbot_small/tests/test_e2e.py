@@ -161,6 +161,7 @@ def checkpoint(tmp_path_factory):
             backend="trt",
             precision=MANIFEST["precision"],
             max_sequence_length=MANIFEST["max_sequence_length"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         )
     )
 
