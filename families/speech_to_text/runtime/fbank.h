@@ -5,8 +5,9 @@
 
 #pragma once
 
+#include "trtmc/runtime/span.h"
+
 #include <cstddef>
-#include <span>
 #include <vector>
 
 namespace trtmc::speech_to_text {
@@ -25,6 +26,6 @@ struct Features {
     std::vector<float> values;
 };
 
-Features extract_features(std::span<const float> audio);
+Features extract_features(Span<const float> audio);
 
 } // namespace trtmc::speech_to_text

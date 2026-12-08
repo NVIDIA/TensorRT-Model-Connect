@@ -19,8 +19,15 @@ if(TRTMC_BUILD_TESTS)
     add_executable(${target}
       ${component}.cpp
       ${PROJECT_SOURCE_DIR}/families/speech_to_text/tests/cpp/test_${component}.cpp)
-    target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR})
+    target_include_directories(${target} PRIVATE
+      ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
     add_test(NAME speech_to_text_${component} COMMAND ${target})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(${target} PRIVATE -ffp-contract=fast)
+      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^x86_64$")
+        target_compile_options(${target} PRIVATE -mfma)
+      endif()
+    endif()
   endforeach()
 
   foreach(language IN ITEMS c cpp)

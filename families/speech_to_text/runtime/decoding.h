@@ -6,7 +6,6 @@
 #pragma once
 
 #include <cstdint>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -22,9 +21,9 @@ struct Candidate {
     std::int32_t token;
 };
 
-std::vector<Candidate> score_continuations(std::span<const std::vector<float>> logits,
-                                           std::span<const double> accumulated, int beam_width);
-std::string decode_tokens(std::span<const std::int32_t> tokens,
+std::vector<Candidate> score_continuations(const std::vector<std::vector<float>>& logits,
+                                           const std::vector<double>& accumulated, int beam_width);
+std::string decode_tokens(const std::vector<std::int32_t>& tokens,
                           const std::vector<std::string>& pieces);
 
 } // namespace trtmc::speech_to_text

@@ -10,7 +10,6 @@
 #include <cmath>
 #include <complex>
 #include <limits>
-#include <numbers>
 #include <numeric>
 #include <stdexcept>
 
@@ -32,7 +31,7 @@ struct FilterBank {
     std::array<std::array<double, kBins>, kMelBins> weights{};
 
     FilterBank() {
-        constexpr auto tau = 2 * std::numbers::pi;
+        const auto tau = 2 * std::acos(-1.0);
         for (int i = 0; i < kWindow; ++i)
             window[i] = std::pow(0.5 - 0.5 * std::cos(tau * i / (kWindow - 1)), 0.85);
         for (int i = 0; i < kFft / 2; ++i)
@@ -72,9 +71,9 @@ void transform(Spectrum& signal, const FilterBank& bank) {
     }
 }
 
-std::array<float, kMelBins> analyse(std::span<const float> frame, const FilterBank& bank) {
+std::array<float, kMelBins> analyse(Span<const float> frame, const FilterBank& bank) {
     const auto dc = std::accumulate(frame.begin(), frame.end(), 0.0) / kWindow;
-    auto previous = static_cast<double>(frame.front()) - dc;
+    auto previous = static_cast<double>(frame[0]) - dc;
     Spectrum signal{};
     for (int i = 0; i < kWindow; ++i) {
         const auto sample = static_cast<double>(frame[i]) - dc;
@@ -115,7 +114,7 @@ void normalize(float* begin, const int frames) {
 
 } // namespace
 
-Features extract_features(std::span<const float> audio) {
+Features extract_features(Span<const float> audio) {
     if (audio.size() < kWindow || audio.size() > kMaxSamples)
         throw std::invalid_argument("Speech2Text expects audio between 25 ms and 30 seconds");
     if (!std::all_of(audio.begin(), audio.end(), [](float value) { return std::isfinite(value); }))
@@ -124,7 +123,7 @@ Features extract_features(std::span<const float> audio) {
     const auto frames = 1 + static_cast<int>((audio.size() - kWindow) / kHop);
     Features output{frames, std::vector<float>(kMelBins * kMaxFrames, 0.0F)};
     for (int frame = 0; frame < frames; ++frame) {
-        const auto bands = analyse(audio.subspan(frame * kHop, kWindow), bank);
+        const auto bands = analyse({audio.data() + frame * kHop, kWindow}, bank);
         for (int band = 0; band < kMelBins; ++band)
             output.values[band * kMaxFrames + frame] = bands[band];
     }

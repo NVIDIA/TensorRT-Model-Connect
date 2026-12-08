@@ -108,3 +108,39 @@ def test_omitted_tokenizer_options_default(tmp_path, monkeypatch):
     path.write_text('{"clean_up_tokenization_spaces": null}', encoding="utf-8")
     with pytest.raises(ValueError, match="clean_up_tokenization_spaces"):
         _token_pieces(tmp_path, 4)
+
+
+def test_late_position_uses_fp32_frequency_arithmetic():
+    width = 256
+    position = 1025
+    half = width // 2
+    log_step = np.float32(-np.log(10000.0) / (half - 1))
+    frequencies = np.exp(np.arange(half, dtype=np.float32) * log_step)
+    phase = np.float32(position) * frequencies
+    expected = np.concatenate((np.sin(phase), np.cos(phase)))
+    np.testing.assert_allclose(positions(position, width, 1)[position], expected, atol=1e-6, rtol=0)
+
+
+def test_generation_requires_explicit_beam_policy(tmp_path):
+    import json
+
+    from families.speech_to_text.model import _generation
+
+    config = {
+        "bos_token_id": 0, "pad_token_id": 1, "eos_token_id": 2, "decoder_start_token_id": 2,
+        "num_beams": 5, "early_stopping": True, "max_length": 200,
+    }
+    path = tmp_path / "generation_config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert _generation(tmp_path) == config
+    for field, value in (
+        ("length_penalty", None), ("do_sample", 1), ("use_cache", None), ("num_beams", 5.0),
+        ("early_stopping", 1), ("max_length", None), ("forced_eos_token_id", 2),
+    ):
+        path.write_text(json.dumps({**config, field: value}), encoding="utf-8")
+        with pytest.raises(ValueError, match=field):
+            _generation(tmp_path)
+    for field in ("num_beams", "early_stopping", "max_length"):
+        path.write_text(json.dumps({key: value for key, value in config.items() if key != field}), encoding="utf-8")
+        with pytest.raises(ValueError, match=field):
+            _generation(tmp_path)

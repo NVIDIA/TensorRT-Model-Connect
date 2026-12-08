@@ -83,8 +83,9 @@ def checkpoint_config(data):
 
 def positions(count, width, pad):
     half = width // 2
-    frequencies = np.exp(np.arange(half, dtype=np.float32) * (-np.log(10000.0) / (half - 1)))
-    phase = np.arange(count + pad + 1, dtype=np.float32)[:, None] * frequencies.astype(np.float32)
+    log_step = np.float32(-np.log(10000.0) / (half - 1))
+    frequencies = np.exp(np.arange(half, dtype=np.float32) * log_step)
+    phase = np.arange(count + pad + 1, dtype=np.float32)[:, None] * frequencies
     table = np.concatenate((np.sin(phase), np.cos(phase)), axis=1)
     table[pad] = 0
     return table

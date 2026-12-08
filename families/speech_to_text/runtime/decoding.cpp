@@ -12,8 +12,8 @@
 
 namespace trtmc::speech_to_text {
 
-std::vector<Candidate> score_continuations(std::span<const std::vector<float>> logits,
-                                           std::span<const double> accumulated, int beam_width) {
+std::vector<Candidate> score_continuations(const std::vector<std::vector<float>>& logits,
+                                           const std::vector<double>& accumulated, int beam_width) {
     std::vector<Candidate> candidates;
     for (std::size_t parent = 0; parent < logits.size(); ++parent) {
         const auto& row = logits[parent];
@@ -44,7 +44,7 @@ std::vector<Candidate> score_continuations(std::span<const std::vector<float>> l
     return candidates;
 }
 
-std::string decode_tokens(std::span<const std::int32_t> tokens,
+std::string decode_tokens(const std::vector<std::int32_t>& tokens,
                           const std::vector<std::string>& pieces) {
     std::string text;
     constexpr std::string_view boundary = "▁";
