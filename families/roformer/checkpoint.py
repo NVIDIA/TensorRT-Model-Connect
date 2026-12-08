@@ -464,9 +464,10 @@ def _parse_data_pkl_opcodes(pkl_bytes: bytes) -> dict[str, object]:
                     raise ValueError("invalid OrderedDict arguments in RoFormer data.pkl")
                 stack.append({})
             elif fn == ("GLOBAL", "_rebuild_tensor_v2"):
-                if not isinstance(args, tuple) or len(args) < 4:
+                if not isinstance(args, tuple) or len(args) not in (6, 7):
                     raise ValueError("invalid tensor rebuild arguments in RoFormer data.pkl")
-                st, offset, shape, stride = args[0], args[1], args[2], args[3]
+                st, offset, shape, stride, req_grad, hooks = args[:6]
+                extra_meta = args[6] if len(args) == 7 else None
                 if (
                     not isinstance(st, tuple)
                     or st[0] != "STORAGE"
@@ -477,6 +478,13 @@ def _parse_data_pkl_opcodes(pkl_bytes: bytes) -> dict[str, object]:
                     or len(shape) != len(stride)
                     or any(type(d) is not int or d < 0 for d in shape)
                     or any(type(s) is not int or s < 0 for s in stride)
+                    or not isinstance(req_grad, bool)
+                    or not isinstance(hooks, dict)
+                    or len(hooks) != 0
+                    or (
+                        extra_meta is not None
+                        and (not isinstance(extra_meta, dict) or len(extra_meta) != 0)
+                    )
                 ):
                     raise ValueError("invalid tensor descriptor in RoFormer data.pkl")
                 stack.append(
@@ -495,6 +503,8 @@ def _parse_data_pkl_opcodes(pkl_bytes: bytes) -> dict[str, object]:
             v, k = stack.pop(), stack.pop()
             if not stack or not isinstance(stack[-1], dict) or not isinstance(k, str):
                 raise ValueError("invalid SETITEM in RoFormer data.pkl")
+            if k in stack[-1]:
+                raise ValueError("duplicate key in RoFormer data.pkl")
             total_entries += 1
             stack[-1][k] = v
         elif name == "SETITEMS":
@@ -509,6 +519,8 @@ def _parse_data_pkl_opcodes(pkl_bytes: bytes) -> dict[str, object]:
             for i in range(0, len(items), 2):
                 if not isinstance(items[i], str):
                     raise ValueError("non-string key in RoFormer data.pkl")
+                if items[i] in stack[-1]:
+                    raise ValueError("duplicate key in RoFormer data.pkl")
                 stack[-1][items[i]] = items[i + 1]
         elif name == "APPEND":
             v = stack.pop()
@@ -709,6 +721,9 @@ def _read_validated_archive_numpy(
                 raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
             if infos[pkl_name].file_size <= 0 or infos[pkl_name].file_size > _MAX_META_ENTRY_BYTES:
                 raise ValueError("RoFormer pytorch_model.bin data.pkl header exceeds size bounds")
+            for fname in infos:
+                if not fname.startswith(f"{prefix}data/") and fname != pkl_name:
+                    _ = zf.read(fname)
 
             byteorder_name = f"{prefix}byteorder"
             if byteorder_name in infos and zf.read(byteorder_name).strip() != b"little":
@@ -782,27 +797,35 @@ def _read_validated_archive_numpy(
             ):
                 raise ValueError("RoFormer checkpoint storage exceeds total byte budget")
 
-            # Materialize validated storage blobs directly from the ZIP archive into NumPy
-            blob_cache: dict[str, bytes] = {}
-            arrays: dict[str, np.ndarray] = {}
+            # Group validated tensor specs by storage key so each shared blob is read once,
+            # copied into dense arrays, and released before reading the next storage key.
+            specs_by_key: dict[str, list[tuple[str, _ParsedTensorSpec]]] = {}
             for name, spec in validated_specs.items():
-                np_dtype, elem_bytes, expected_bytes = seen_storages[spec.key]
-                if spec.key not in blob_cache:
-                    raw_blob = zf.read(f"{prefix}data/{spec.key}")
-                    if len(raw_blob) != expected_bytes:
-                        raise ValueError(f"RoFormer storage {spec.key} byte length mismatch")
-                    blob_cache[spec.key] = raw_blob
-                view = np.ndarray(
-                    shape=spec.shape,
-                    dtype=np_dtype,
-                    buffer=blob_cache[spec.key],
-                    offset=spec.offset * elem_bytes,
-                    strides=tuple(s * elem_bytes for s in spec.stride),
-                )
-                arr = view.astype(np.float32, copy=True) if as_float32 else np.array(view, copy=True)
-                if not np.isfinite(arr.astype(np.float32, copy=False)).all():
-                    raise ValueError(f"RoFormer tensor {name} contains non-finite values")
-                arrays[name] = arr
+                specs_by_key.setdefault(spec.key, []).append((name, spec))
+            arrays: dict[str, np.ndarray] = {}
+            for key, group in specs_by_key.items():
+                np_dtype, elem_bytes, expected_bytes = seen_storages[key]
+                raw_blob = zf.read(f"{prefix}data/{key}")
+                if len(raw_blob) != expected_bytes:
+                    raise ValueError(f"RoFormer storage {key} byte length mismatch")
+                for name, spec in group:
+                    view = np.ndarray(
+                        shape=spec.shape,
+                        dtype=np_dtype,
+                        buffer=raw_blob,
+                        offset=spec.offset * elem_bytes,
+                        strides=tuple(s * elem_bytes for s in spec.stride),
+                    )
+                    arr = (
+                        view.astype(np.float32, copy=True)
+                        if as_float32
+                        else np.array(view, copy=True)
+                    )
+                    if not np.isfinite(arr.astype(np.float32, copy=False)).all():
+                        raise ValueError(f"RoFormer tensor {name} contains non-finite values")
+                    arrays[name] = arr
+                    del view
+                del raw_blob
     return arrays
 
 

@@ -200,33 +200,35 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
     state["classifier.dense.weight"] = torch.zeros((2, 8))
     torch.save(state, tmp_path / "pytorch_model.bin")
     data_reads = 0
-    orig_zf_read = zipfile.ZipFile.read
+    orig_zf_open = zipfile.ZipFile.open
 
-    def spy_zf_read(self, name, *args, **kwargs):
+    def spy_zf_open(self, name, *args, **kwargs):
         nonlocal data_reads
         key = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
         if "/data/" in key or key.startswith("data/"):
             data_reads += 1
-        return orig_zf_read(self, name, *args, **kwargs)
+        return orig_zf_open(self, name, *args, **kwargs)
 
-    monkeypatch.setattr(zipfile.ZipFile, "read", spy_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="unexpected RoFormer checkpoint tensors"):
         ckpt_mod.load_weights(tmp_path, cfg)
-    assert data_reads == 0, "header check must reject unexpected tensors before reading data/*"
+    assert data_reads == 0, "header check must reject unexpected tensors before opening data/*"
 
-    # Shape mismatch is also rejected before reading any data/* storage blob
+    # Shape mismatch is also rejected before opening any data/* storage blob
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
     del state["classifier.dense.weight"]
     bad_shape = dict(state)
     bad_shape["roformer.encoder.layer.0.intermediate.dense.weight"] = torch.zeros((32, 8))
     torch.save(bad_shape, tmp_path / "pytorch_model.bin")
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="must have shape"):
         ckpt_mod.load_weights(tmp_path, cfg)
-    assert data_reads == 0, "header check must reject wrong shapes before reading data/*"
+    assert data_reads == 0, "header check must reject wrong shapes before opening data/*"
 
     # Craft a strided tensor view whose shape matches (16, 8) but stride (16, 1) needs 248 > 128 floats
     strided_buf = torch.zeros(128, dtype=torch.float32)
     strided_view = torch.as_strided(strided_buf[:8], size=(16, 8), stride=(0, 1))
-    monkeypatch.setattr(zipfile.ZipFile, "read", orig_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
     torch.save({**state, "roformer.encoder.layer.0.intermediate.dense.weight": strided_view}, tmp_path / "pytorch_model.bin")
 
     src_zip = tmp_path / "pytorch_model.bin"
@@ -238,11 +240,11 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
                 raw_bytes = raw_bytes.replace(b"K\x00K\x01\x86", b"K\x10K\x01\x86", 1)
             zout.writestr(info, raw_bytes)
     patched_zip.replace(src_zip)
-    monkeypatch.setattr(zipfile.ZipFile, "read", spy_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="exceeds declared storage extent"):
         ckpt_mod.load_weights(tmp_path, cfg)
-    assert data_reads == 0, "header check must reject out-of-bounds stride before reading data/*"
-    monkeypatch.setattr(zipfile.ZipFile, "read", orig_zf_read)
+    assert data_reads == 0, "header check must reject out-of-bounds stride before opening data/*"
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
 
     # Biases, LayerNorm weights, and token_type_embeddings row 0 stay in FP32 and may exceed 65,504
     fp32_kept = dict(state)
@@ -262,18 +264,18 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
     with pytest.raises(ValueError, match="missing cls.predictions.decoder.bias"):
         ckpt_mod.load_weights(tmp_path, untied_cfg)
 
-    # Oversized backing storage relative to tensor shape is rejected before reading data/*
+    # Oversized backing storage relative to tensor shape is rejected before opening data/*
     huge_storage = torch.zeros(1024, dtype=torch.float32)
     oversized_slice = dict(state)
     oversized_slice["roformer.embeddings.LayerNorm.bias"] = huge_storage[:4]
     torch.save(oversized_slice, tmp_path / "pytorch_model.bin")
-    monkeypatch.setattr(zipfile.ZipFile, "read", spy_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="exceeds expected tensor capacity"):
         ckpt_mod.load_weights(tmp_path, cfg)
-    assert data_reads == 0, "header check must reject oversized backing storage before reading data/*"
-    monkeypatch.setattr(zipfile.ZipFile, "read", orig_zf_read)
+    assert data_reads == 0, "header check must reject oversized backing storage before opening data/*"
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
 
-    # Duplicate ZIP member names are rejected from header before reading data/*
+    # Duplicate ZIP member names are rejected from header before opening data/*
     dup_zip = tmp_path / "pytorch_model.dup.bin"
     with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(dup_zip, "w") as zout:
         first_info = zin.infolist()[0]
@@ -281,13 +283,13 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
             zout.writestr(info, zin.read(info.filename))
         zout.writestr(first_info.filename, zin.read(first_info.filename))
     dup_zip.replace(src_zip)
-    monkeypatch.setattr(zipfile.ZipFile, "read", spy_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="duplicate archive entry"):
         ckpt_mod.load_weights(tmp_path, cfg)
-    assert data_reads == 0, "duplicate ZIP entry must be rejected before reading data/*"
-    monkeypatch.setattr(zipfile.ZipFile, "read", orig_zf_read)
+    assert data_reads == 0, "duplicate ZIP entry must be rejected before opening data/*"
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
 
-    # Oversized metadata entry (/version) inside ZIP is rejected before reading data/*
+    # Oversized metadata entry (/version) inside ZIP is rejected before opening data/*
     torch.save(state, src_zip)
     meta_zip = tmp_path / "pytorch_model.meta.bin"
     max_orig_meta = 0
@@ -301,12 +303,12 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
                 zout.writestr(info, zin.read(info.filename))
     meta_zip.replace(src_zip)
     monkeypatch.setattr(ckpt_mod, "_MAX_META_ENTRY_BYTES", max_orig_meta + 512)
-    monkeypatch.setattr(zipfile.ZipFile, "read", spy_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
     with pytest.raises(ValueError, match="metadata entry .*version exceeds size bounds"):
         ckpt_mod.load_weights(tmp_path, cfg)
     assert data_reads == 0
     monkeypatch.setattr(ckpt_mod, "_MAX_META_ENTRY_BYTES", 4 * 1024 * 1024)
-    monkeypatch.setattr(zipfile.ZipFile, "read", orig_zf_read)
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
 
     # Leading junk bytes before ZIP local file header are rejected (no legacy format disagreement)
     torch.save(state, src_zip)
@@ -333,6 +335,44 @@ def test_weights_validation_and_projection_or_tying(tmp_path: Path, monkeypatch:
     deflated_zip.replace(src_zip)
     with pytest.raises(ValueError, match="ZIP_STORED"):
         ckpt_mod.load_weights(tmp_path, cfg)
+
+    # Value-changing _rebuild_tensor_v2 metadata (e.g. negative-view bit on FP16) is rejected,
+    # while valid shared-storage views with nonzero storage_offset plus FP16 and BF16 storages
+    # decode identically to the original fixture tensors (without calling _read_validated_archive_numpy
+    # for expected values).
+    neg_view = torch._neg_view(torch.ones((16, 8), dtype=torch.float16))
+    neg_state = dict(state)
+    neg_state["roformer.encoder.layer.0.intermediate.dense.weight"] = neg_view
+    torch.save(neg_state, src_zip)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spy_zf_open)
+    with pytest.raises(ValueError, match="invalid tensor"):
+        ckpt_mod.load_weights(tmp_path, cfg)
+    assert data_reads == 0
+    monkeypatch.setattr(zipfile.ZipFile, "open", orig_zf_open)
+
+    shared_backing = torch.linspace(-1.75, 2.25, steps=8, dtype=torch.float32)
+    orig_ln_w = shared_backing[:4].clone().numpy()
+    orig_ln_b = shared_backing[4:].clone().numpy()
+    assert shared_backing[4:].storage_offset() == 4
+    orig_fp16 = torch.linspace(-3.5, 4.5, steps=16 * 8, dtype=torch.float16).reshape(16, 8)
+    orig_bf16 = torch.linspace(-6.0, 6.0, steps=8 * 16, dtype=torch.bfloat16).reshape(8, 16)
+    mixed_state = dict(state)
+    mixed_state["roformer.embeddings.LayerNorm.weight"] = shared_backing[:4]
+    mixed_state["roformer.embeddings.LayerNorm.bias"] = shared_backing[4:]
+    mixed_state["roformer.encoder.layer.0.intermediate.dense.weight"] = orig_fp16
+    mixed_state["roformer.encoder.layer.0.output.dense.weight"] = orig_bf16
+    torch.save(mixed_state, src_zip)
+    decoded_mixed = ckpt_mod.load_weights(tmp_path, cfg)
+    np.testing.assert_array_equal(decoded_mixed["roformer.embeddings.LayerNorm.weight"], orig_ln_w)
+    np.testing.assert_array_equal(decoded_mixed["roformer.embeddings.LayerNorm.bias"], orig_ln_b)
+    np.testing.assert_array_equal(
+        decoded_mixed["roformer.encoder.layer.0.intermediate.dense.weight"],
+        orig_fp16.float().numpy(),
+    )
+    np.testing.assert_array_equal(
+        decoded_mixed["roformer.encoder.layer.0.output.dense.weight"],
+        orig_bf16.float().numpy(),
+    )
 
     # FP16 (> 65504) and BF16 (> 3.3895314e38) constant overflows rejected before compilation
     state["roformer.encoder.layer.0.intermediate.dense.weight"][0, 0] = 70000.0

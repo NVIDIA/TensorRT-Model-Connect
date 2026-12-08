@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from pathlib import Path
 
@@ -23,8 +22,12 @@ _MAX_ATTENTION_SCORE_ELEMENTS = 134217728
 
 
 def vocabulary_id_for_bytes(vocab_bytes: bytes) -> str:
-    digest = hashlib.sha256(vocab_bytes).hexdigest()[:16]
-    return f"roformer-spe-{digest}"
+    acc = 0x6C62272E07BB014262B821756295C58D
+    prime = 0x0000000001000000000000000000013B
+    mask = (1 << 128) - 1
+    for byte in vocab_bytes:
+        acc = ((acc ^ byte) * prime) & mask
+    return f"roformer-spe-{len(vocab_bytes)}-{acc:032x}"
 
 
 def _validate_tensor_budgets(config: RoFormerConfigSpec, length: int) -> None:
