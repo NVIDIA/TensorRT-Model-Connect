@@ -17,6 +17,7 @@ using namespace trtmc::internal;
 std::atomic<int> boxes_batch_calls{0}, boxes_single_calls{0}, boxes_batch_items{0};
 
 class PerceptionModel final : public IModel,
+                              public IImageMaskExemplarToSemanticSegmentation,
                               public IImageToSemanticSegmentation,
                               public IImagePointsToMasks,
                               public IImageBoxToMasks,
@@ -44,6 +45,7 @@ class PerceptionModel final : public IModel,
             return {bind<IPoseHypothesesCropsToRefinedPoses>(
                 *this, fields_for(IPoseHypothesesCropsToRefinedPoses::kTask))};
         return {
+            bind<IImageMaskExemplarToSemanticSegmentation>(*this),
             bind<IImageToSemanticSegmentation>(*this,
                                                fields_for(IImageToSemanticSegmentation::kTask)),
             bind<IImagePointsToMasks>(*this, fields_for(IImagePointsToMasks::kTask)),
@@ -89,6 +91,22 @@ class PerceptionModel final : public IModel,
             return declared;
         }
         return {};
+    }
+    void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest& request,
+                          ConfigView) const override {
+        if (request.exemplar_image.width > 3)
+            throw std::invalid_argument("fixture rejects exemplar image profile");
+    }
+    SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest& request,
+                                   ConfigView) override {
+        SemanticSegmentationResult result;
+        result.height = request.image.height;
+        result.width = request.image.width;
+        const auto area = static_cast<std::size_t>(result.height) * result.width;
+        const auto sample = request.exemplar_labels[1];
+        result.labels.assign(area, sample);
+        result.class_ids = {sample};
+        return result;
     }
     SemanticSegmentationResult run(const ImageToSemanticSegmentationRequest& request,
                                    ConfigView config) override {
