@@ -40,10 +40,10 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
     for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first =
-            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
-        const auto end =
-            std::min<std::int32_t>(input_size, static_cast<std::int32_t>(center + support + 0.5));
+        const auto first = static_cast<std::int32_t>(
+            std::clamp(center - support + 0.5, 0.0, static_cast<double>(input_size)));
+        const auto end = static_cast<std::int32_t>(
+            std::clamp(center + support + 0.5, 0.0, static_cast<double>(input_size)));
         if (end <= first)
             throw std::runtime_error("imagegpt Pillow resize produced empty support");
 
