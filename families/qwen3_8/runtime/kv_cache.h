@@ -116,7 +116,6 @@ class Qwen38KvCache : public Qwen38InferenceState {
     void write_bidirectional_mask(TensorMap& inputs, int32_t seq_len);
     void write_decode_mask(TensorMap& inputs);
     void write_native_decode_inputs(TensorMap& inputs);
-    void shift_native_rows();
 
     std::vector<DeviceTensor> cache_k_;   // [num_layers], shape [max_length, kv_dim]
     std::vector<DeviceTensor> cache_v_;   // [num_layers]

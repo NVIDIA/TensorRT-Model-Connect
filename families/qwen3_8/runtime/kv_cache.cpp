@@ -202,16 +202,11 @@ void Qwen38KvCache::write_decode_mask(TensorMap& inputs) {
 }
 
 void Qwen38KvCache::write_native_decode_inputs(TensorMap& inputs) {
-    // The new row goes at `position_`; with a full cache the oldest row is dropped first, as the
-    // non-native cache does, so the new row lands in the last slot and the position stays at the end.
-    if (position_ >= max_length_) {
-        shift_native_rows();
-        write_idx_buf_ = max_length_ - 1;
-        kv_len_buf_ = max_length_;
-    } else {
-        write_idx_buf_ = position_;
-        kv_len_buf_ = position_ + 1;
-    }
+    // The pipeline stops before a full cache; advance() rejects it as well.
+    if (position_ >= max_length_)
+        throw std::runtime_error("Qwen38KvCache: the KV cache is full");
+    write_idx_buf_ = position_;
+    kv_len_buf_ = position_ + 1;
     Tensor t;
     t.shape = {1};
     t.dtype = DType::kInt32;
@@ -219,29 +214,6 @@ void Qwen38KvCache::write_native_decode_inputs(TensorMap& inputs) {
     inputs[names_.cache_write_idx] = t;
     t.data = &kv_len_buf_;
     inputs[names_.kv_len] = t;
-}
-
-// Cache full: move rows [1, max_length) of every head down by one row.
-void Qwen38KvCache::shift_native_rows() {
-    const auto head_row_bytes = static_cast<std::size_t>(head_dim_) * cache_element_size_;
-    const auto head_stride = static_cast<std::size_t>(cache_rows_) * head_row_bytes;
-    const auto move_bytes = static_cast<std::size_t>(max_length_ - 1) * head_row_bytes;
-    if (move_bytes == 0)
-        return;
-    DeviceTensor& scratch_tensor = shift_scratch();
-    if (!scratch_tensor.ok())
-        throw std::runtime_error("Qwen38KvCache: failed to allocate scratch for the cache shift");
-    auto* scratch = static_cast<uint8_t*>(scratch_tensor.data());
-    for (int32_t i = 0; i < num_layers_; ++i) {
-        for (DeviceTensor* cache : {&cache_k_[static_cast<std::size_t>(i)], &cache_v_[static_cast<std::size_t>(i)]}) {
-            auto* base = static_cast<uint8_t*>(cache->data());
-            for (int32_t h = 0; h < num_kv_heads_; ++h) {
-                uint8_t* head = base + static_cast<std::size_t>(h) * head_stride;
-                cudaMemcpyAsync(scratch, head + head_row_bytes, move_bytes, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(head, scratch, move_bytes, cudaMemcpyDeviceToDevice, stream_);
-            }
-        }
-    }
 }
 
 void Qwen38KvCache::prepare_step(TensorMap& inputs, int32_t seq_len) {
