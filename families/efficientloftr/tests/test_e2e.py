@@ -137,6 +137,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 family=FAMILY,
                 task=MANIFEST["task"],
                 precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
 

@@ -39,8 +39,8 @@ void grayscale(const internal::ImageView& image, float* output) {
     };
     for (std::size_t i = 0; i < kPixels; ++i) {
         const auto value = channel(i * 3);
-        if (!std::isfinite(value) || value < 0.0F || value > 1.0F ||
-            value != channel(i * 3 + 1) || value != channel(i * 3 + 2))
+        if (!std::isfinite(value) || value < 0.0F || value > 1.0F || value != channel(i * 3 + 1) ||
+            value != channel(i * 3 + 2))
             throw std::invalid_argument("EfficientLoFTR requires normalized grayscale RGB pixels");
         output[i] = value;
     }
@@ -68,8 +68,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
         return {internal::bind<internal::IImagesToKeypointMatches>(*this)};
     }
 
-    internal::KeypointMatchesResult run(
-        const internal::ImagesToKeypointMatchesRequest& request, internal::ConfigView config) override {
+    internal::KeypointMatchesResult run(const internal::ImagesToKeypointMatchesRequest& request,
+                                        internal::ConfigView config) override {
         if (!config.empty())
             throw internal::ConfigError("EfficientLoFTR has no runtime options");
         std::vector<float> images(2 * kPixels);
@@ -84,8 +84,8 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
             tensor(outputs, "keypoints", {1, 2, kPoints, 2}, DType::kFloat32));
         const auto* matches = static_cast<const std::int32_t*>(
             tensor(outputs, "matches", {1, 2, kPoints}, DType::kInt32));
-        const auto* scores = static_cast<const float*>(
-            tensor(outputs, "scores", {1, 2, kPoints}, DType::kFloat32));
+        const auto* scores =
+            static_cast<const float*>(tensor(outputs, "scores", {1, 2, kPoints}, DType::kFloat32));
 
         std::array<std::vector<std::size_t>, 2> indices;
         for (std::size_t side = 0; side < indices.size(); ++side) {
@@ -130,8 +130,9 @@ class Pipeline final : public internal::IModel, public internal::IImagesToKeypoi
 } // namespace trtmc::efficientloftr
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.kv_cache_size_bytes ||
-        context.reader.info().task != trtmc::internal::IImagesToKeypointMatches::kTask)
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("efficientloftr does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IImagesToKeypointMatches::kTask)
         throw std::invalid_argument("Invalid EfficientLoFTR runtime request");
     const auto plan = context.reader.read_section("model.plan");
     if (plan.empty())

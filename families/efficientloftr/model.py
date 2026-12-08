@@ -9,7 +9,6 @@ from pathlib import Path
 
 from .support import TASK
 
-FAMILY = "efficientloftr"
 HEIGHT, WIDTH = 480, 640
 
 
@@ -61,13 +60,14 @@ def export_graph(model):
 def build(request, writer):
     if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
         raise ValueError("EfficientLoFTR requires FP32 TensorRT keypoint matching")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("efficientloftr does not support dynamic_kv_cache")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
         or request.quantization not in (None, "none")
         or request.fp32_layers
-        or request.dynamic_kv_cache
         or request.graph_transform is not None
         or request.max_sequence_length is not None
         or request.image_height not in (None, HEIGHT)
@@ -94,10 +94,11 @@ def build(request, writer):
         messages = "\n".join(str(parser.get_error(index)) for index in range(parser.num_errors))
         raise RuntimeError(f"EfficientLoFTR ONNX import failed: {messages}")
     config = builder.create_builder_config()
+    config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("EfficientLoFTR TensorRT engine build failed")
-    writer.set_header(family=FAMILY, task=request.task, backend=request.backend)
+    writer.set_header(family="efficientloftr", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", bytes(plan))
