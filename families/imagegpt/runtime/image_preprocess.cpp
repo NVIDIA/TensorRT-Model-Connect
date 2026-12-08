@@ -117,7 +117,8 @@ std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t inpu
                 const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
                 const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
                 output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, static_cast<std::size_t>(output_w) * 3U, span)) /
+                                     horizontal.data() + source_offset,
+                                     static_cast<std::size_t>(output_w) * 3U, span)) /
                                  255.0F;
             }
         }
