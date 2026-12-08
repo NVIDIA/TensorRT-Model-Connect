@@ -1,0 +1,23 @@
+{
+  "name": "ddpm-cifar10",
+  "hf_id": "google/ddpm-cifar10-32",
+  "hf_revision": "267b167dc01f0e4e61923ea244e8b988f84deb80",
+  "bundle": "ddpm-cifar10.bundle",
+  "family": "ddpm",
+  "task": "image_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ddpm-cifar10-fixed-large",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "num_steps": 20,
+      "seeds": [7, 41],
+      "denoiser_timesteps": [0, 500, 999],
+      "max_denoiser_abs_error": 0.0002,
+      "max_image_rmse": 0.0002,
+      "max_image_abs_error": 0.001
+    }
+  ]
+}

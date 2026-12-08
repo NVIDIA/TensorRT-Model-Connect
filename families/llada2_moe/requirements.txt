@@ -1,0 +1,5 @@
+numpy>=2.0
+safetensors>=0.4
+ml_dtypes>=0.5
+transformers==5.19.0
+torch==2.12.0

@@ -312,9 +312,9 @@ def test_models_are_derived_from_the_catalog_and_task_defaults():
         assert resolve_model("sana-wm-bidirectional", environment, root=root)["reference"]["backend"] == "unsupported"
 
 
-def test_a_family_definition_is_merged_over_config_models(tmp_path):
-    """sana-wm-bidirectional: its native adapter in config/models, its reference build policy in the family's own
-    definition (families/sana_wm/tests/aiperf). The resolved reference has both."""
+def test_config_models_is_the_only_definition_of_a_profile(tmp_path):
+    """sana-wm-bidirectional: its native adapter and its reference build policy both come from config/models; without
+    that file the profile has its Task defaults alone (a family holds no AIPerf settings)."""
     import shutil
 
     from trtmc_aiperf_qual.config import CONFIG_ROOT
@@ -326,7 +326,7 @@ def test_a_family_definition_is_merged_over_config_models(tmp_path):
     shutil.copytree(CONFIG_ROOT, root)
     (root / "models/sana-wm-bidirectional.yaml").unlink()
     alone = resolve_model("sana-wm-bidirectional", _environment(), root=root)["reference"]
-    assert "adapter" not in alone and alone["build_isolation"] is False
+    assert "adapter" not in alone and "build_isolation" not in alone
 
 
 def test_task_sdk_migrations_keep_their_tasks_qualification():
@@ -378,32 +378,79 @@ def test_migrated_text_encoders_keep_their_benchmarks():
     assert tasks["text_to_token_features"] == {**tasks["encoding"], "reference": {"options": {"all_tokens": True}}}
 
 
-def test_text_encoders_the_generic_references_cannot_serve_are_excluded_with_a_reason():
-    from trtmc_aiperf_qual.selection import catalog
-
-    excluded = {profile.name: profile.excluded for profile in catalog(REPOSITORY)}
-    assert all(excluded[name] for name in ("gte-base-en-v1_5", "gte-base-en-v1_5-fp16", "gte-base-en-v1_5-fp8",
-                                           "nomic-embed-text-v1_5", "nomic-embed-text-v1_5-fp16",
-                                           "deberta-v3-base", "deberta-v3-base-fp16"))
-    assert not any(excluded[name] for name in ("nemotron-embed-vl-1b-v2", "albert-base-token-features"))
-
-
-def test_every_ready_catalog_task_has_defaults_or_a_stated_gap():
-    """A ready profile whose Task has no defaults is a configuration error that reports leave out, so a Task SDK
-    rename drops its profiles without a trace: alias the old entry in config/tasks.yaml, or state the gap here."""
+def test_migrated_decoder_language_models_keep_their_benchmarks():
+    """text_continuation (the qwen3 profiles migrated to the Task SDK) keeps text_generation's benchmarks."""
     import yaml
 
     from trtmc_aiperf_qual.config import CONFIG_ROOT
+
+    tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())["tasks"]
+    assert tasks["text_continuation"] == tasks["text_generation"]
+
+
+def test_a_benchmark_without_its_suite_is_a_configuration_error_of_the_profile(tmp_path):
+    """A Task's benchmark whose suite each profile states (action_chunk_parity), named by a profile that states none:
+    the profile's configuration error, never an exception that stops a campaign's other profiles."""
+    import yaml
+
+    from trtmc_aiperf_qual.config import CONFIG_ROOT, ConfigError, Environment
+    from trtmc_aiperf_qual.models import resolve_model
+
+    tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())
+    tasks["benchmarks"]["stated_per_profile"] = {"suite": "parity", "metric": "action_parity", "gate": {}}
+    tasks["tasks"]["text_continuation"] = {**tasks["tasks"]["text_continuation"], "absolute": ["stated_per_profile"]}
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "tasks.yaml").write_text(yaml.safe_dump(tasks))
+    with pytest.raises(ConfigError, match="qwen3-0.6b-fp16: benchmark 'parity' names no suite_definition"):
+        resolve_model("qwen3-0.6b-fp16", Environment({"repo": str(REPOSITORY)}), root=root)
+
+
+def test_text_encoders_that_need_custom_framing_or_pooling_use_family_adapters():
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.models import resolve_model
     from trtmc_aiperf_qual.selection import catalog
 
-    not_qualified = {  # Tasks no generic native reference or benchmark serves yet
-        "structured_decision": "no generic native adapter for decide",
-        "image_text_to_boxes": "no generic native adapter for detect_prompted",
-        "image_to_token_and_pooled_features": "no image feature benchmark outside the families that state one",
-        "speech_transcription": "the generic transcribe reference loads Whisper-style speech-seq2seq models only",
+    excluded = {profile.name: profile.excluded for profile in catalog(REPOSITORY)}
+    env = Environment({"repo": str(REPOSITORY)})
+    expected = {
+        "gte-base-en-v1_5": "families/gte/reference/adapter.py",
+        "gte-base-en-v1_5-fp16": "families/gte/reference/adapter.py",
+        "gte-base-en-v1_5-fp8": "families/gte/reference/adapter.py",
+        "nomic-embed-text-v1_5": "families/nomic_bert/reference/adapter.py",
+        "nomic-embed-text-v1_5-fp16": "families/nomic_bert/reference/adapter.py",
+        "deberta-v3-base": "families/deberta_v2/reference/adapter.py",
+        "deberta-v3-base-fp16": "families/deberta_v2/reference/adapter.py",
     }
+    for name, adapter in expected.items():
+        assert excluded[name] is None
+        assert resolve_model(name, env)["reference"]["adapter"] == adapter
+    assert not any(excluded[name] for name in ("nemotron-embed-vl-1b-v2", "albert-base-token-features"))
+
+
+def test_profiles_whose_only_native_reference_is_vllm_are_excluded():
+    # The family's independent native reference is a pinned vLLM snapshot, and AIPerf has no vLLM native backend.
+    # Drop this test with the exclusion once AIPerf can serve that reference.
+    from trtmc_aiperf_qual.selection import catalog
+
+    profiles = {profile.name: profile for profile in catalog(REPOSITORY)}
+    assert "vLLM" in profiles["nemotron-omni-nvfp4-text-image"].excluded
+    assert profiles["nemotron-omni-nvfp4-native"].excluded is not None
+
+
+def test_every_task_entry_serves_a_catalog_task():
+    """A Task SDK rename leaves the old entry of config/tasks.yaml serving no catalog profile, and the renamed
+    profiles without defaults (left out: no Task defaults): alias the old entry under the new name. A Task new to the
+    catalog has no entry yet, and its profiles are left out with that reason."""
+    import yaml
+
+    from trtmc_benchmark.catalog import ManifestCatalog
+    from trtmc_aiperf_qual.config import CONFIG_ROOT
+
     tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())["tasks"]
-    assert {profile.task for profile in catalog(REPOSITORY)} - set(tasks) == set(not_qualified)
+    used = {entry.model.task for entry in ManifestCatalog(REPOSITORY / "families").entries() if entry.model} & set(tasks)
+    # An alias is the same entry: the old name stays as its YAML anchor.
+    assert not [name for name, entry in tasks.items() if not any(entry is tasks[task] for task in used)]
 
 
 def test_top1_near_tie_tolerance_is_opt_in():
@@ -657,6 +704,23 @@ def test_a_quantized_profile_is_qualified_as_its_models_highest_precision_profil
     assert qualified_as("m", entries) == "m"  # not quantized: its own configuration
     assert qualified_as("x-fp8", entries) == "x-fp8"  # nothing ranks higher
     assert qualified_as("y-nvfp4", entries) == "y-fp8"  # the highest precision there is, quantized too
+    entries["m-int4-awq"] = entry("m-int4-awq", precision="fp16", quantization="int4_awq")
+    assert qualified_as("m-int4-awq", entries) == "m-bf16"  # both name parts name the quantization
+    from trtmc_aiperf_qual.models import highest_precision_sibling
+
+    # An unquantized precision variant is not qualified as its sibling, but can take its sibling's configuration.
+    assert highest_precision_sibling("m", entries) == "m-bf16"
+    assert highest_precision_sibling("m-bf16", entries) == "m-bf16"  # nothing ranks higher
+
+
+def test_only_the_profiles_own_suffix_marks_an_l0_or_regression_variant():
+    from trtmc_aiperf_qual.models import smoke_variant
+
+    assert smoke_variant("qwen3-0.6b-regression-native-kv-chunked-prefill", "Qwen/Qwen3-0.6B")
+    assert smoke_variant("cosmos3-nano-l0", "nvidia/Cosmos3-Nano") and smoke_variant("ltx-video-fp8-l0", "")
+    # A regression model, not a regression variant: the word is its checkpoint's name.
+    assert not smoke_variant("patchtst-etth1-regression-distribution",
+                             "ibm-research/patchtst-etth1-regression-distribution")
 
 
 def test_quantized_profiles_take_their_bases_native_reference_and_benchmarks():
@@ -736,12 +800,24 @@ def test_rwkv_qualification_build_and_selection_use_the_same_capacity():
 
 
 def test_timing_reference_precision_can_differ_from_the_candidate_precision():
-    from trtmc_aiperf_qual.models import resolve_model
     from trtmc_aiperf_qual.runner import timing_precisions
 
-    z_image = resolve_model("z-image-turbo", _environment())["reference"]
-    assert z_image["perf_precision"] == "fp16" and timing_precisions(z_image) == ["bf16"]
+    # A native model with no valid output at the candidate precision is timed at the declared one alone.
+    declared = {"perf_precision": "fp16", "precision": "fp32", "timing_precision": "bf16"}
+    assert timing_precisions(declared) == ["bf16"]
     assert timing_precisions({"perf_precision": "fp16", "precision": "fp32"}) == ["fp16", "fp32"]
+
+
+def test_report_reference_names_the_precision_the_native_model_ran_at():
+    from trtmc_aiperf_qual.runner import reported_reference
+
+    reference = {"backend": "reference", "perf_precision": "fp16", "precision": "fp32", "timing_precision": None}
+    accuracy = [{"suite": "encoder-parity", "native": {"backend": "reference", "precision": "fp16", "mode": "eager"}}]
+    reported = reported_reference(reference, [], accuracy)
+    assert reported["precision"] == "fp16" and reported["fallback_precision"] == "fp32"
+    timed = [{"reference": {"precision": "fp32", "precision_fallback": "fp16 failed"}}]
+    assert reported_reference(reference, timed, accuracy)["precision"] == "fp32"  # as timed, after a fallback
+    assert reported_reference(reference, [], [])["precision"] == "fp16"  # nothing ran: the first it would time at
 
 
 def test_always_sampling_tts_models_compare_duration_in_perf():
@@ -1064,15 +1140,15 @@ def test_reports_label_a_timing_normalized_per_audio_second(tmp_path):
     assert "40.000 per audio second</td><td>90.000 per audio second" in report_html._performance([item])
 
 
-def test_a_family_file_adds_an_outlier_allowance_to_a_shared_benchmark_gate(tmp_path):
+def test_a_profile_configuration_adds_an_outlier_allowance_to_a_shared_benchmark_gate(tmp_path):
     from trtmc_aiperf_qual.models import deep_merge, profile_override
 
-    family_file = tmp_path / "families" / "fam" / "tests" / "aiperf" / "enc.yaml"
-    family_file.parent.mkdir(parents=True)
-    family_file.write_text("benchmarks:\n  encoder_parity:\n"
-                           "    gate: {outliers: {max_fraction: 0.01, gate: {max_relative_l2: 0.04}}}\n")
+    definition = tmp_path / "config" / "models" / "enc.yaml"
+    definition.parent.mkdir(parents=True)
+    definition.write_text("benchmarks:\n  encoder_parity:\n"
+                          "    gate: {outliers: {max_fraction: 0.01, gate: {max_relative_l2: 0.04}}}\n")
     shared = {"encoder_parity": {"metric": "vector_parity", "gate": {"min_cosine": 0.999, "max_relative_l2": 0.02}}}
-    override = profile_override("enc", "fam", tmp_path, root=tmp_path / "config")
+    override = profile_override("enc", root=tmp_path / "config")
     gate = deep_merge(shared, override["benchmarks"])["encoder_parity"]["gate"]
     assert gate == {"min_cosine": 0.999, "max_relative_l2": 0.02,
                     "outliers": {"max_fraction": 0.01, "gate": {"max_relative_l2": 0.04}}}

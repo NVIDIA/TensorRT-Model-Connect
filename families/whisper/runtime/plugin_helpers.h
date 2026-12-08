@@ -36,6 +36,6 @@ struct MelFilterbank {
     std::int32_t n_mel_bins{0};
 };
 
-MelFilterbank load_mel_filterbank(const BundleReader& bundle);
+MelFilterbank load_mel_filterbank(const BundleReader& bundle, std::int32_t n_fft);
 
 } // namespace trtmc

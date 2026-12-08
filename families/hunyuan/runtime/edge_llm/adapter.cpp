@@ -12,10 +12,17 @@
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#ifdef TRTMC_HUNYUAN_EDGE_012
+#include <tensorrt_edgellm/chatTemplate/chatTemplate.h>
+#include <tensorrt_edgellm/common/trtInterop.h>
+#include <tensorrt_edgellm/runtime/llmInferenceRuntime.h>
+#include <tensorrt_edgellm/runtime/streaming.h>
+#else
 #include <edgellm/cpp/chatTemplate/chatTemplate.h>
 #include <edgellm/cpp/common/logger.h>
 #include <edgellm/cpp/runtime/llmInferenceRuntime.h>
 #include <edgellm/cpp/runtime/streaming.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -29,6 +36,16 @@
 namespace trtmc::hunyuan::edge_llm {
 namespace {
 namespace fs = std::filesystem;
+
+#ifdef TRTMC_HUNYUAN_EDGE_PATCH_1
+constexpr const char* kRelease = "0.12.1";
+constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_HUNYUAN_EDGE_012)
+constexpr const char* kRelease = "0.12.0";
+constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
+#else
+constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
+#endif
 
 /// Turn CUDA failures into caller-visible load or inference errors.
 void check_cuda(cudaError_t result) {
@@ -145,7 +162,12 @@ std::unique_ptr<void, CloseLibrary> load_plugin() {
                                  std::string(dlerror()));
     using Initialize = bool (*)(void*, const char*);
     auto initialize = reinterpret_cast<Initialize>(dlsym(plugin.get(), "initEdgellmPlugins"));
-    if (!initialize || !initialize(static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger), ""))
+#ifdef TRTMC_HUNYUAN_EDGE_012
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::TrtLogger::instance());
+#else
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger);
+#endif
+    if (!initialize || !initialize(logger, ""))
         throw std::runtime_error("Cannot initialize Hunyuan Edge plugin");
     return plugin;
 }
@@ -263,10 +285,20 @@ class EdgeTask final : public ITextGeneration {
 };
 } // namespace
 
+bool accepts_release(const nlohmann::json& marker) {
+    const auto& revision = marker.at("edge_revision");
+#ifdef TRTMC_HUNYUAN_EDGE_012
+    // External 0.12 SDK packages attest the release, not a Git checkout.
+    return marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
+#else
+    return revision == kRevision;
+#endif
+}
+
 ITask* create(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm.json");
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (marker.at("version") != 1 || marker.at("edge_revision") != kRevision ||
+    if (marker.at("version") != 1 || !accepts_release(marker) ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||

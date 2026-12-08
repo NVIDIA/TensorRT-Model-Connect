@@ -3,27 +3,13 @@
 
 """InternVL-owned FP8 TensorRT Q/DQ graph context for the language model.
 
-FP8 (``quantization="fp8"``) is self-quantization of the original checkpoint, because
-no ModelOpt FP8 checkpoint exists for InternVL3 (the FP8 repositories on the Hub use the
-compressed-tensors format with per-token dynamic activation scales, which TensorRT does
-not run as an FP8 GEMM). Weights are quantized at build time, one projection at a time:
-``scale = max(abs(weight)) / 448`` (448 is the largest finite e4m3 value), and the FP8
-bytes are fed to the engine as a constant. The activation scale of each projection input
-needs real images and prompts, so it was calibrated once offline with
-``calibrate_fp8_scales.py`` (ModelOpt ``FP8_DEFAULT_CFG``) and is read from
-``fp8_activation_scales.json``. Users do not run calibration. A projection with no entry
-in that file stays unquantized. Each quantized projection becomes
-``activation -> Quantize -> Dequantize -> MatMul`` with ``FP8 weight -> Dequantize`` on
-the other input.
-
-Quantized projections (internal weight names, ``N`` is the layer index):
-
-  language model  ``layer.N.w_{q,k,v,gate,up,down}``
-
-The attention output projection ``w_o`` stays fp16: TensorRT 11.4 cannot compile an FP8
-Quantize right after the fused attention. The vision tower, the projector, the embedding,
-the norms, the biases and the output projection stay fp16. Weights keep the checkpoint's
-``[out_features, in_features]`` layout, so the matmul transposes the weight operand.
+For an original checkpoint, the native builder quantizes each decoder projection
+with a committed activation scale and weight scale max(abs(weight)) / 448.
+This path leaves the attention output projection dense. For a prepared,
+HF-native ModelOpt checkpoint, the builder reads the supplied E4M3 bytes,
+activation scales and weight scales for all decoder projections, including the
+attention output. Neither path quantizes the vision tower, projector, head or
+KV cache. TensorRT owns the Q/DQ graph and matrix multiplication.
 """
 
 from __future__ import annotations
@@ -53,8 +39,7 @@ PROJECTIONS = (
     ("mlp.up_proj", "w_up"),
     ("mlp.down_proj", "w_down"),
 )
-# Attention output projections stay in fp16 even though ModelOpt calibrates them:
-# TensorRT 11.4 cannot compile an FP8 Quantize right after the fused attention.
+# Original-checkpoint self-quantization leaves the attention output in FP16.
 UNQUANTIZED = re.compile(r"^layer\.\d+\.w_o$")
 _LAYER_PREFIXES = (
     "language_model.model.layers",
@@ -80,6 +65,7 @@ class _LayerScales:
 
     input_scale: float
     weight: _FP8Weight
+    bound_input: bool = False
 
 
 def _scale_const(network, graph_ops, value: float):
@@ -112,7 +98,16 @@ def _wrap_fp8_matmul(network, activation, scales: _LayerScales, *, graph_ops, ke
     )
 
     act_scale = _scale_const(network, graph_ops, scales.input_scale)
-    a_quant = network.add_quantize(activation, act_scale, trt.DataType.FP8)
+    quant_input = activation
+    if scales.bound_input:
+        # Make the calibrated E4M3 saturation boundary explicit after attention.
+        # Otherwise TensorRT may propagate FP8 through the preceding softmax.
+        value = network.add_cast(activation, trt.float32).get_output(0)
+        clip = network.add_activation(value, trt.ActivationType.CLIP)
+        clip.alpha = -FP8_E4M3_MAX * scales.input_scale
+        clip.beta = FP8_E4M3_MAX * scales.input_scale
+        quant_input = clip.get_output(0)
+    a_quant = network.add_quantize(quant_input, act_scale, trt.DataType.FP8)
     a_dequant = network.add_dequantize(a_quant.get_output(0), act_scale, trt.float32)
 
     output = network.add_matrix_multiply(
@@ -231,6 +226,103 @@ def decoder_layer_prefix(readers) -> str:
         if _has_tensor(readers, f"{prefix}.0.input_layernorm.weight"):
             return prefix
     raise RuntimeError("Cannot find text decoder layer weights")
+
+
+def is_prepared_modelopt(raw: dict) -> bool:
+    """Identify a root ModelOpt declaration without guessing from filenames."""
+    fmt = raw.get("quantization_config")
+    if fmt is None:
+        return False
+    if not isinstance(fmt, dict):
+        raise ValueError("InternVL quantization_config must contain an object")
+    return fmt.get("quant_method") == "modelopt"
+
+
+def validate_prepared_fp8_format(model_dir: Path, raw: dict) -> None:
+    """Accept only static ModelOpt decoder FP8 with original vision, head and KV."""
+    if (
+        raw.get("model_type") != "internvl"
+        or not is_prepared_modelopt(raw)
+        or raw["quantization_config"].get("quant_algo") != "FP8"
+    ):
+        raise ValueError("Expected a HF-native InternVL ModelOpt per-tensor FP8 checkpoint")
+    try:
+        metadata = json.loads((model_dir / "hf_quant_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("InternVL prepared FP8 requires a readable hf_quant_config.json") from exc
+    sidecar = metadata.get("quantization") if isinstance(metadata, dict) else None
+    excluded = {"lm_head", "model.language_model.embed_tokens", "model.multi_modal_projector*", "model.vision_tower*"}
+
+    def dense_exclusions(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value) and set(value) == excluded
+
+    if (
+        not isinstance(sidecar, dict)
+        or sidecar.get("quant_algo") != "FP8"
+        or sidecar.get("kv_cache_quant_algo") is not None
+        or not dense_exclusions(sidecar.get("exclude_modules"))
+        or not dense_exclusions(raw["quantization_config"].get("ignore"))
+    ):
+        raise ValueError("InternVL FP8 expects language projections only, with dense vision, head and KV")
+
+    groups = raw["quantization_config"].get("config_groups")
+    group = next(iter(groups.values())) if isinstance(groups, dict) and len(groups) == 1 else None
+    static_fp8 = {"dynamic": False, "num_bits": 8, "type": "float"}
+    if (
+        not isinstance(group, dict)
+        or group.get("targets") != ["Linear"]
+        or group.get("input_activations") != static_fp8
+        or group.get("weights") != static_fp8
+    ):
+        raise ValueError("InternVL prepared FP8 requires static per-tensor Linear inputs and weights")
+
+
+def load_prepared_fp8(model_dir: Path, graph_ops, config) -> InternVLQuantContext:
+    """Load the published ModelOpt language-only FP8 layout, without recalibration.
+
+    PyTorch is used only to expose safetensors E4M3 storage as bytes on CPU;
+    all projection computation is in the native TensorRT Q/DQ graph.
+    """
+    import torch
+    from safetensors import safe_open
+    from .checkpoint_mapper import _indexed_readers
+
+    validate_prepared_fp8_format(model_dir, config.raw)
+    # NumPy cannot expose safetensors' F8_E4M3 storage. Use a CPU tensor
+    # view for this layout only, without probing or changing the dense reader.
+    readers = _indexed_readers(model_dir, lambda path: safe_open(str(path), framework="pt", device="cpu"))
+    prefix = decoder_layer_prefix(readers)
+    names = {
+        f"layer.{i}.{key}": f"{prefix}.{i}.{stem}"
+        for i in range(config.num_hidden_layers) for stem, key in PROJECTIONS
+    }
+    expected = {f"{stem}.weight" for stem in names.values()}
+    observed = {k for k, reader in readers.tensor_map.items()
+                if reader.get_slice(k).get_dtype() == "F8_E4M3"}
+    if observed != expected:
+        raise ValueError("Expected FP8 language projections only; mixed or quantized vision is not supported")
+
+    def scalar(key: str) -> float:
+        if key not in readers.tensor_map:
+            raise ValueError(f"InternVL prepared FP8 checkpoint is missing scale {key}")
+        tensor = readers.tensor_map[key].get_tensor(key)
+        if tensor.numel() != 1 or not tensor.is_floating_point():
+            raise ValueError(f"{key} must contain one floating-point scale")
+        value = float(tensor.item())
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{key} must be finite and positive")
+        return value
+
+    scales = {}
+    for name, stem in names.items():
+        key = f"{stem}.weight"
+        tensor = readers.tensor_map[key].get_tensor(key)
+        if tensor.ndim != 2:
+            raise ValueError(f"Expected a rank-2 FP8 projection: {key}")
+        packed = tensor.view(torch.uint8).numpy()
+        weight = _FP8Weight(packed, scalar(f"{stem}.weight_scale"), *packed.shape)
+        scales[name] = _LayerScales(scalar(f"{stem}.input_scale"), weight, bound_input=name.endswith(".w_o"))
+    return InternVLQuantContext(scales=scales, hf_names=names, graph_ops=graph_ops)
 
 
 def calibrate_internvl(

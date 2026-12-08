@@ -128,6 +128,74 @@ def _assert_matches_reference(
             assert abs(float(actual["boxes"][index * 4 + axis]) - want) < 1.0
 
 
+def _box_iou(left, right) -> float:
+    width = max(0.0, min(left[2], right[2]) - max(left[0], right[0]))
+    height = max(0.0, min(left[3], right[3]) - max(left[1], right[1]))
+    union = (
+        (left[2] - left[0]) * (left[3] - left[1])
+        + (right[2] - right[0]) * (right[3] - right[1])
+        - width * height
+    )
+    return width * height / union if union > 0.0 else 0.0
+
+
+def _assert_fp8_matches_reference(
+    actual: dict, near: np.ndarray, scale: float, pad_x: float, pad_y: float, case: dict
+) -> None:
+    """Task-level oracle for the FP8 build, which cannot meet the fp16 bounds.
+
+    FP8 moves scores by up to about 0.09 and boxes by about a pixel here, so each
+    engine detection must match a reference detection of the same class with a tight
+    box IoU and a bounded score error, and every reference detection clear of the 0.25
+    threshold must be found. Detections within the near-tie margin of the threshold may
+    appear or vanish. ``near`` holds the reference detections down to the threshold minus
+    the margin. Under-scaled activation scales (x0.1 to x0.3) lose the detection or
+    change its class and fail this check.
+    """
+    threshold = 0.25
+    margin = float(case["fp8_near_tie_margin"])
+    min_iou = float(case["fp8_min_box_iou"])
+    max_score_error = float(case["fp8_max_score_error"])
+    reference = [
+        (
+            [(float(row[axis]) - (pad_x if axis % 2 == 0 else pad_y)) / scale for axis in range(4)],
+            float(row[4]),
+            int(row[5]),
+        )
+        for row in near
+        if float(row[4]) >= threshold - margin
+    ]
+    assert any(score >= threshold + margin for _, score, _ in reference), (
+        "the reference found nothing clear of the threshold to compare against"
+    )
+    scores = [float(value) for value in actual["scores"]]
+    matched = set()
+    for index in sorted(range(len(scores)), key=lambda item: -scores[item]):
+        box = [float(value) for value in actual["boxes"][index * 4 : index * 4 + 4]]
+        label = int(actual["classes"][index])
+        best, best_iou = None, 0.0
+        for candidate, (ref_box, _, ref_label) in enumerate(reference):
+            if candidate in matched or ref_label != label:
+                continue
+            iou = _box_iou(box, ref_box)
+            if iou > best_iou:
+                best, best_iou = candidate, iou
+        if best is None or best_iou < 0.5:
+            assert scores[index] < threshold + margin, (
+                f"FP8 detection class={label} score={scores[index]:.3f} has no reference match"
+            )
+            continue
+        assert best_iou >= min_iou, f"FP8 box IoU {best_iou:.4f} < {min_iou}"
+        error = abs(scores[index] - reference[best][1])
+        assert error <= max_score_error, f"FP8 score error {error:.4f} > {max_score_error}"
+        print(f"YOLOv8 FP8 parity: class={label} IoU {best_iou:.4f} score error {error:.4f}")
+        matched.add(best)
+    for candidate, (_, score, label) in enumerate(reference):
+        assert candidate in matched or score < threshold + margin, (
+            f"FP8 engine missed reference class={label} score={score:.3f}"
+        )
+
+
 def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Path) -> list[dict]:
     """Run the public C and C++ consumers on the reference's own decoded pixels."""
     from PIL import Image
@@ -189,6 +257,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             precision=manifest["precision"],
             max_sequence_length=int(manifest["max_sequence_length"]),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
     image = _asset(case)
@@ -218,9 +287,20 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     )
     with np.load(reference_output, allow_pickle=False) as result:
         kept = result["kept"]
+        near = result["near"]
         scale, pad_x, pad_y = (float(result[name]) for name in ("scale", "pad_x", "pad_y"))
-    _assert_matches_reference(actual, kept, scale, pad_x, pad_y)
+    if manifest.get("quantization"):
+
+        def compare(result: dict) -> None:
+            _assert_fp8_matches_reference(result, near, scale, pad_x, pad_y, case)
+
+    else:
+
+        def compare(result: dict) -> None:
+            _assert_matches_reference(result, kept, scale, pad_x, pad_y)
+
+    compare(actual)
     # The public SDK reads the same pixels the reference decoded, so it is held to
     # the same oracle; the CLI's own JPEG decoder is not claimed bitwise equal.
     for sdk in _sdk_detections(runtime_root, bundle, image, tmp_path):
-        _assert_matches_reference(sdk, kept, scale, pad_x, pad_y)
+        compare(sdk)

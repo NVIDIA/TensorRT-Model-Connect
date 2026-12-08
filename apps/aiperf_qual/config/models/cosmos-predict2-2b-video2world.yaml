@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Explicit controls matching the manifest's 128x128 5-frame profile so neither side uses implicit defaults.
+request: {guidance_scale: 3.0, num_steps: 2, height: 128, width: 128, num_frames: 5}
+
+reference:
+  adapter: families/cosmos2_video/reference/adapter.py
+  requirements: families/cosmos2_video/requirements.txt
+  precision: fp32
+  mode: eager
+  options: {max_sequence_length: 64}

@@ -14,6 +14,7 @@
 #include <NvInfer.h>
 #include <cstddef>
 #include <cuda_runtime_api.h>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -66,7 +67,7 @@ class TrtModuleImpl final : public ITrtModule {
     bool input_is_dynamic(const std::string& name) const override;
     void reset_execution_context() override;
     void set_timing_label(std::string label) override;
-    bool ok() const override { return ctx_ != nullptr; }
+    bool ok() const override { return ctx_ != nullptr && !stream_failed_; }
     void keep_alive(std::shared_ptr<void> resource) override;
 
   private:
@@ -95,6 +96,7 @@ class TrtModuleImpl final : public ITrtModule {
     bool use_cuda_graph_{false};
     bool backend_managed_cuda_graph_{false};
     bool alias_groups_ready_{true};
+    bool stream_failed_{false};
     std::unique_ptr<CudaGraphExec> cuda_graph_;
     std::vector<std::shared_ptr<void>> keep_alive_;
     std::unordered_map<std::string, void*> initial_external_bindings_;
@@ -104,10 +106,14 @@ class TrtModuleImpl final : public ITrtModule {
     std::unordered_map<std::string, std::vector<uint8_t>> host_output_staging_;
     std::unordered_map<std::string, DeviceTensor> output_device_tensors_;
     std::string timing_label_{"engine"};
-    std::vector<TimingEvent> timing_events_;
+    std::deque<TimingEvent> timing_events_;
+    double timing_total_ms_{0};
+    std::uint64_t timing_launches_{0};
 
     void allocate_buffers(nvinfer1::ICudaEngine* engine);
     void discover_tensor_aliases(nvinfer1::ICudaEngine* engine);
+    nvinfer1::Dims initial_external_binding_dims(nvinfer1::ICudaEngine* engine,
+                                                 const std::string& name) const;
     void
     validate_initial_external_bindings(nvinfer1::ICudaEngine* engine,
                                        const std::vector<ModuleExternalBinding>& external_bindings);
@@ -129,8 +135,11 @@ class TrtModuleImpl final : public ITrtModule {
                                   nvinfer1::OptProfileSelector selector);
     void update_dynamic_shape(const std::string& name, BufferEntry& entry,
                               const std::vector<int64_t>& new_shape);
+    void upload_host_inputs(const TensorMap& inputs);
     void execute_enqueue();
     void flush_timing_events();
+    void collect_timing_events(bool wait);
+    bool collect_timing_event(TimingEvent& event, bool wait);
     bool begin_timing_event(TimingEvent& event);
     void finish_timing_event(TimingEvent event);
     void launch_ready_cuda_graph();

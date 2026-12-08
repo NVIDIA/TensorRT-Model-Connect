@@ -20,6 +20,7 @@ from .checkpoint_mapper import (
     _transpose_2d,
 )
 from .config import ModelConfig
+from .quantization import calibrate_chronos_bolt
 from .time_series_trt import (
     add_gelu,
     add_linear,
@@ -212,6 +213,38 @@ def _make_encoder_mask(
     return mask_heads.get_output(0)
 
 
+def _add_projections(
+    network: trt.INetworkDefinition,
+    inp: trt.ITensor,
+    weights: WeightDict,
+    *,
+    prefix: str,
+    parts: tuple[str, ...],
+    module: str,
+    in_width: int,
+    out_width: int,
+    quant_ctx=None,
+) -> list[trt.ITensor]:
+    """Projections ``parts`` of ``prefix`` that read ``inp``; FP8 when ``module`` is quantized.
+
+    Projections that read the same input share one Quantize/Dequantize pair.
+    """
+    if quant_ctx is not None and quant_ctx.should_quantize(module):
+        quantized = quant_ctx.quantize_input(network, inp, module)
+        return [quant_ctx.matmul(network, quantized, module, index) for index in range(len(parts))]
+    return [
+        graph_ops.add_matmul_rhs_constant(
+            network,
+            inp,
+            in_width,
+            out_width,
+            weights[f"{prefix}.{part}.weight"],
+            fp32_accumulation=(inp.dtype == trt.float16),
+        )
+        for part in parts
+    ]
+
+
 def _add_t5_attention_rows(
     network: trt.INetworkDefinition,
     hidden: trt.ITensor,
@@ -225,33 +258,45 @@ def _add_t5_attention_rows(
     kv: trt.ITensor | None = None,
     kv_seq: int | None = None,
     mask: trt.ITensor | None = None,
+    quant_ctx=None,
 ) -> trt.ITensor:
-    kv_in = hidden if kv is None else kv
     kv_seq = q_seq if kv_seq is None else kv_seq
-    q = graph_ops.add_matmul_rhs_constant(
-        network,
-        hidden,
-        hidden_size,
-        num_heads * head_dim,
-        weights[f"{prefix}.q.weight"],
-        fp32_accumulation=(hidden.dtype == trt.float16),
-    )
-    k = graph_ops.add_matmul_rhs_constant(
-        network,
-        kv_in,
-        hidden_size,
-        num_heads * head_dim,
-        weights[f"{prefix}.k.weight"],
-        fp32_accumulation=(kv_in.dtype == trt.float16),
-    )
-    v = graph_ops.add_matmul_rhs_constant(
-        network,
-        kv_in,
-        hidden_size,
-        num_heads * head_dim,
-        weights[f"{prefix}.v.weight"],
-        fp32_accumulation=(kv_in.dtype == trt.float16),
-    )
+    width = num_heads * head_dim
+    if kv is None:
+        q, k, v = _add_projections(
+            network,
+            hidden,
+            weights,
+            prefix=prefix,
+            parts=("q", "k", "v"),
+            module=f"{prefix}.qkv",
+            in_width=hidden_size,
+            out_width=width,
+            quant_ctx=quant_ctx,
+        )
+    else:
+        (q,) = _add_projections(
+            network,
+            hidden,
+            weights,
+            prefix=prefix,
+            parts=("q",),
+            module=f"{prefix}.q",
+            in_width=hidden_size,
+            out_width=width,
+            quant_ctx=quant_ctx,
+        )
+        k, v = _add_projections(
+            network,
+            kv,
+            weights,
+            prefix=prefix,
+            parts=("k", "v"),
+            module=f"{prefix}.kv",
+            in_width=hidden_size,
+            out_width=width,
+            quant_ctx=quant_ctx,
+        )
     if mask is not None and mask.dtype != q.dtype:
         mask = network.add_cast(mask, q.dtype).get_output(0)
     ctx = graph_ops.add_attention_from_rows(
@@ -266,14 +311,18 @@ def _add_t5_attention_rows(
         mask=mask,
         scale=1.0,
     )
-    return graph_ops.add_matmul_rhs_constant(
+    (out,) = _add_projections(
         network,
         ctx,
-        num_heads * head_dim,
-        hidden_size,
-        weights[f"{prefix}.o.weight"],
-        fp32_accumulation=(ctx.dtype == trt.float16),
+        weights,
+        prefix=prefix,
+        parts=("o",),
+        module=f"{prefix}.o",
+        in_width=width,
+        out_width=hidden_size,
+        quant_ctx=quant_ctx,
     )
+    return out
 
 
 def _add_t5_ffn(
@@ -285,6 +334,7 @@ def _add_t5_ffn(
     hidden_size: int,
     d_ff: int,
     eps_t: trt.ITensor,
+    quant_ctx=None,
 ) -> trt.ITensor:
     norm = graph_ops.add_rms_norm(
         network,
@@ -294,22 +344,28 @@ def _add_t5_ffn(
         eps_t,
         dtype=(np.float16 if hidden.dtype == trt.float16 else np.float32),
     )
-    ff = graph_ops.add_matmul_rhs_constant(
+    (ff,) = _add_projections(
         network,
         norm,
-        hidden_size,
-        d_ff,
-        weights[f"{prefix}.DenseReluDense.wi.weight"],
-        fp32_accumulation=(norm.dtype == trt.float16),
+        weights,
+        prefix=f"{prefix}.DenseReluDense",
+        parts=("wi",),
+        module=f"{prefix}.DenseReluDense.wi",
+        in_width=hidden_size,
+        out_width=d_ff,
+        quant_ctx=quant_ctx,
     )
     ff = network.add_activation(ff, trt.ActivationType.RELU).get_output(0)
-    ff = graph_ops.add_matmul_rhs_constant(
+    (ff,) = _add_projections(
         network,
         ff,
-        d_ff,
-        hidden_size,
-        weights[f"{prefix}.DenseReluDense.wo.weight"],
-        fp32_accumulation=(ff.dtype == trt.float16),
+        weights,
+        prefix=f"{prefix}.DenseReluDense",
+        parts=("wo",),
+        module=f"{prefix}.DenseReluDense.wo",
+        in_width=d_ff,
+        out_width=hidden_size,
+        quant_ctx=quant_ctx,
     )
     return network.add_elementwise(hidden, ff, trt.ElementWiseOperation.SUM).get_output(0)
 
@@ -325,6 +381,7 @@ def _add_encoder(
     eps_t: trt.ITensor,
     precision: str,
     fp32_layers: frozenset[int],
+    quant_ctx=None,
 ) -> trt.ITensor:
     hidden_size = int(raw.get("d_model", 256))
     num_heads = int(raw.get("num_heads", 4))
@@ -365,6 +422,7 @@ def _add_encoder(
             head_dim=head_dim,
             q_seq=seq_len,
             mask=enc_mask,
+            quant_ctx=quant_ctx,
         )
         hidden = network.add_elementwise(hidden, attn, trt.ElementWiseOperation.SUM).get_output(0)
         hidden = _add_t5_ffn(
@@ -375,6 +433,7 @@ def _add_encoder(
             hidden_size=hidden_size,
             d_ff=d_ff,
             eps_t=eps_t,
+            quant_ctx=quant_ctx,
         )
     return graph_ops.add_rms_norm(
         network,
@@ -398,6 +457,7 @@ def _add_decoder(
     precision: str,
     fp32_layers: frozenset[int],
     encoder_layer_count: int,
+    quant_ctx=None,
 ) -> trt.ITensor:
     hidden_size = int(raw.get("d_model", 256))
     num_heads = int(raw.get("num_heads", 4))
@@ -454,6 +514,7 @@ def _add_decoder(
             head_dim=head_dim,
             q_seq=1,
             mask=one_mask,
+            quant_ctx=quant_ctx,
         )
         hidden = network.add_elementwise(hidden, attn, trt.ElementWiseOperation.SUM).get_output(0)
         norm = graph_ops.add_rms_norm(
@@ -476,6 +537,7 @@ def _add_decoder(
             kv=encoder_hidden,
             kv_seq=seq_len,
             mask=cross_mask_slice,
+            quant_ctx=quant_ctx,
         )
         hidden = network.add_elementwise(hidden, cross, trt.ElementWiseOperation.SUM).get_output(0)
         hidden = _add_t5_ffn(
@@ -486,6 +548,7 @@ def _add_decoder(
             hidden_size=hidden_size,
             d_ff=d_ff,
             eps_t=eps_t,
+            quant_ctx=quant_ctx,
         )
     return graph_ops.add_rms_norm(
         network,
@@ -503,6 +566,7 @@ def _build_chronos_network(
     *,
     precision: str,
     verbose: bool,
+    quant_ctx=None,
 ) -> bytes:
     raw = config.raw
     chronos = _chronos_raw_config(config)
@@ -651,6 +715,7 @@ def _build_chronos_network(
         eps_t=eps_t,
         precision=precision,
         fp32_layers=fp32_layers,
+        quant_ctx=quant_ctx,
     )
     decoder_hidden = _add_decoder(
         network,
@@ -663,6 +728,7 @@ def _build_chronos_network(
         precision=precision,
         fp32_layers=fp32_layers,
         encoder_layer_count=num_encoder_layers,
+        quant_ctx=quant_ctx,
     )
     preds = _add_residual_block(
         network,
@@ -690,7 +756,12 @@ def _build_chronos_network(
     add_named_output(network, pred_t, "quantile_preds")
 
     return build_serialized_network(
-        builder, network, precision=precision, verbose=verbose, tag="chronos_bolt"
+        builder,
+        network,
+        precision=precision,
+        verbose=verbose,
+        tag="chronos_bolt",
+        quant_ctx=quant_ctx,
     )
 
 
@@ -716,8 +787,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "time_series_forecast":
-        raise ValueError("Chronos-Bolt supports only time_series_forecast")
+    if request.task != "series_to_quantile_forecast":
+        raise ValueError("Chronos-Bolt supports only series_to_quantile_forecast")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     raw = config.raw
@@ -732,8 +803,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         )
     if request.max_sequence_length is not None:
         raise ValueError("Chronos-Bolt derives context_length from its checkpoint")
-    if request.quantization is not None:
-        raise ValueError("Chronos-Bolt does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"Chronos-Bolt supports quantization fp8 or none; got {request.quantization!r}"
+        )
+    if quantization == "fp8" and request.fp32_layers:
+        raise NotImplementedError("Chronos-Bolt FP8 does not support fp32_layers")
     if request.tensor_parallel_size not in {1, 2, 4, 8}:
         raise ValueError("Chronos-Bolt tensor_parallel_size must be 1, 2, 4, or 8")
 
@@ -747,11 +823,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         num_encoder_layers=encoder_layers,
         num_decoder_layers=int(raw.get("num_decoder_layers", encoder_layers)),
     )
+    quant_ctx = None
+    if quantization == "fp8":
+        if "quantization_config" in raw or (model_dir / "hf_quant_config.json").is_file():
+            raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
+        quant_ctx = calibrate_chronos_bolt(raw, weights, "fp8", precision=precision)
     plan = _build_chronos_network(
         config,
         weights,
         precision=precision,
         verbose=request.verbose,
+        quant_ctx=quant_ctx,
     )
     context_length = _first_positive_int(
         chronos,

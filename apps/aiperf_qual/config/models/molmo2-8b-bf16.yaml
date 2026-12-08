@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/molmo2/reference/adapter.py
+  requirements: families/molmo2/tests/requirements.txt
+  trust_remote_code: true

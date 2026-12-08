@@ -34,6 +34,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import calibrate_timm_xcit, configure_fp8_build
 
 
 if TYPE_CHECKING:
@@ -325,7 +326,28 @@ def _scaled(network, tokens, weights, name: str, dtype: np.dtype):
     return graph.multiply(network, tokens, values)
 
 
-def _cross_covariance_attention(network, tokens, weights, prefix, heads, dtype):
+def _shared_input(network, tokens, quant, module: str):
+    """One Quantize/Dequantize on an input read by several FP8 projections, or None."""
+    if quant is not None and quant.should_quantize(module):
+        return quant.quantize_input(network, tokens, module)
+    return None
+
+
+def _linear(
+    network, tokens, weights, quant, module: str, weight_name: str, dtype, *, part=0, shared=None
+):
+    """A Linear layer, as an FP8 GEMM when the calibration quantized ``module``."""
+    bias = weights[f"{weight_name}.bias"]
+    if quant is not None and quant.should_quantize(module):
+        activation = shared if shared is not None else quant.quantize_input(network, tokens, module)
+        product = quant.matmul(network, activation, module, part)
+        return graph.add_bias(network, product, bias, rank=len(tuple(tokens.shape)), dtype=dtype)
+    return graph.matmul_constant(
+        network, tokens, weights[f"{weight_name}.weight"], bias, dtype=dtype
+    )
+
+
+def _cross_covariance_attention(network, tokens, weights, prefix, heads, dtype, quant=None):
     """Attention over channels rather than tokens.
 
     The query and key are normalised along the token axis and multiplied the
@@ -335,20 +357,27 @@ def _cross_covariance_attention(network, tokens, weights, prefix, heads, dtype):
     count, width = int(tokens.shape[1]), int(tokens.shape[2])
     head_dim = width // heads
 
-    def project(name: str):
-        projected = graph.matmul_constant(
+    qkv_module = f"{prefix}.attn.qkv"
+    shared = _shared_input(network, tokens, quant, qkv_module)
+
+    def project(name: str, part: int):
+        projected = _linear(
             network,
             tokens,
-            weights[f"{prefix}.{name}.weight"],
-            weights[f"{prefix}.{name}.bias"],
-            dtype=dtype,
+            weights,
+            quant,
+            qkv_module,
+            f"{prefix}.{name}",
+            dtype,
+            part=part,
+            shared=shared,
         )
         # [1, N, C] -> [1, heads, head_dim, N]: the token axis goes last.
         return graph.permute(network, projected, (1, count, heads, head_dim), (0, 2, 3, 1), None)
 
-    query = graph.l2_normalize(network, project("query"), axis=3, dtype=dtype)
-    key = graph.l2_normalize(network, project("key"), axis=3, dtype=dtype)
-    value = project("value")
+    query = graph.l2_normalize(network, project("query", 0), axis=3, dtype=dtype)
+    key = graph.l2_normalize(network, project("key", 1), axis=3, dtype=dtype)
+    value = project("value", 2)
 
     temperature = graph.constant(
         network, weights[f"{prefix}.temperature"].reshape(1, heads, 1, 1), dtype=dtype, like=query
@@ -358,12 +387,8 @@ def _cross_covariance_attention(network, tokens, weights, prefix, heads, dtype):
     )
     attended = graph.matmul(network, graph.softmax(network, scores, axis=3), value)
     merged = graph.permute(network, attended, None, (0, 3, 1, 2), (1, count, width))
-    return graph.matmul_constant(
-        network,
-        merged,
-        weights[f"{prefix}.attn.proj.weight"],
-        weights[f"{prefix}.attn.proj.bias"],
-        dtype=dtype,
+    return _linear(
+        network, merged, weights, quant, f"{prefix}.attn.proj", f"{prefix}.attn.proj", dtype
     )
 
 
@@ -402,25 +427,15 @@ def _local_interaction(network, tokens, weights, prefix, rows, columns, dtype):
     return graph.permute(network, spatial, (1, width, count), (0, 2, 1), (1, count, width))
 
 
-def _feed_forward(network, tokens, weights, prefix, dtype):
-    hidden = graph.matmul_constant(
-        network,
-        tokens,
-        weights[f"{prefix}.mlp.fc1.weight"],
-        weights[f"{prefix}.mlp.fc1.bias"],
-        dtype=dtype,
+def _feed_forward(network, tokens, weights, prefix, dtype, quant=None):
+    hidden = _linear(
+        network, tokens, weights, quant, f"{prefix}.mlp.fc1", f"{prefix}.mlp.fc1", dtype
     )
     hidden = graph.gelu(network, hidden, dtype=dtype)
-    return graph.matmul_constant(
-        network,
-        hidden,
-        weights[f"{prefix}.mlp.fc2.weight"],
-        weights[f"{prefix}.mlp.fc2.bias"],
-        dtype=dtype,
-    )
+    return _linear(network, hidden, weights, quant, f"{prefix}.mlp.fc2", f"{prefix}.mlp.fc2", dtype)
 
 
-def _block(network, tokens, weights, prefix, heads, rows, columns, dtype):
+def _block(network, tokens, weights, prefix, heads, rows, columns, dtype, quant=None):
     """One XCiT block.
 
     The residual order is attention, then the local interaction, then the feed
@@ -434,6 +449,7 @@ def _block(network, tokens, weights, prefix, heads, rows, columns, dtype):
         prefix,
         heads,
         dtype,
+        quant,
     )
     tokens = graph.add(
         network, tokens, _scaled(network, attended, weights, f"{prefix}.gamma1", dtype)
@@ -451,14 +467,19 @@ def _block(network, tokens, weights, prefix, heads, rows, columns, dtype):
     tokens = graph.add(network, tokens, _scaled(network, local, weights, f"{prefix}.gamma3", dtype))
 
     forwarded = _feed_forward(
-        network, _norm(network, tokens, weights, f"{prefix}.norm2", dtype), weights, prefix, dtype
+        network,
+        _norm(network, tokens, weights, f"{prefix}.norm2", dtype),
+        weights,
+        prefix,
+        dtype,
+        quant,
     )
     return graph.add(
         network, tokens, _scaled(network, forwarded, weights, f"{prefix}.gamma2", dtype)
     )
 
 
-def _class_attention(network, tokens, weights, prefix, heads, dtype):
+def _class_attention(network, tokens, weights, prefix, heads, dtype, quant=None):
     """Only the class token asks a question; every token answers."""
     count, width = int(tokens.shape[1]), int(tokens.shape[2])
     head_dim = width // heads
@@ -473,17 +494,25 @@ def _class_attention(network, tokens, weights, prefix, heads, dtype):
     )
     query = graph.permute(network, query, (1, 1, heads, head_dim), (0, 2, 1, 3), None)
 
-    def project(name: str):
-        projected = graph.matmul_constant(
+    # Only the key and value projections run over every token; k and v share one input scale.
+    kv_module = f"{prefix}.attn.kv"
+    shared = _shared_input(network, tokens, quant, kv_module)
+
+    def project(name: str, part: int):
+        projected = _linear(
             network,
             tokens,
-            weights[f"{prefix}.attn.{name}.weight"],
-            weights[f"{prefix}.attn.{name}.bias"],
-            dtype=dtype,
+            weights,
+            quant,
+            kv_module,
+            f"{prefix}.attn.{name}",
+            dtype,
+            part=part,
+            shared=shared,
         )
         return graph.permute(network, projected, (1, count, heads, head_dim), (0, 2, 1, 3), None)
 
-    attended = graph.attention(network, query, project("k"), project("v"), None, dtype=dtype)
+    attended = graph.attention(network, query, project("k", 0), project("v", 1), None, dtype=dtype)
     merged = graph.permute(network, attended, None, (0, 2, 1, 3), (1, 1, width))
     return graph.matmul_constant(
         network,
@@ -494,7 +523,7 @@ def _class_attention(network, tokens, weights, prefix, heads, dtype):
     )
 
 
-def _class_block(network, tokens, weights, prefix, heads, dtype, *, tokens_norm: bool):
+def _class_block(network, tokens, weights, prefix, heads, dtype, *, tokens_norm: bool, quant=None):
     """One class-attention block.
 
     Only the class token is rewritten. The rest of the sequence is carried
@@ -503,7 +532,7 @@ def _class_block(network, tokens, weights, prefix, heads, dtype, *, tokens_norm:
     """
     count = int(tokens.shape[1])
     normed = _norm(network, tokens, weights, f"{prefix}.norm1", dtype)
-    attended = _class_attention(network, normed, weights, prefix, heads, dtype)
+    attended = _class_attention(network, normed, weights, prefix, heads, dtype, quant)
     carried = graph.slice_tokens(network, normed, 1, count - 1)
     joined = graph.concatenate_tokens(network, [attended, carried])
     tokens = graph.add(
@@ -541,11 +570,38 @@ def _configure_precision(builder_config, precision: str) -> None:
         builder_config.clear_flag(trt.BuilderFlag.TF32)
 
 
+def scale_layout(
+    layout: dict[str, int], weights: dict[str, np.ndarray], config: dict[str, Any]
+) -> dict[str, int]:
+    """The layout values that name a model config in the FP8 scale file."""
+    return {
+        **layout,
+        "embed": int(weights["head.weight"].shape[1]),
+        "mlp_hidden": int(weights["blocks.0.mlp.fc1.weight"].shape[0]),
+        "patch": 1 << layout["stem_convolutions"],
+        "image_height": config["image_height"],
+        "image_width": config["image_width"],
+    }
+
+
+def load_scale_inputs(model_dir: Path) -> tuple[dict[str, int], dict[str, np.ndarray], dict]:
+    """Model-config layout, fp16 weights and config.json of a checkpoint, as the build sees them.
+
+    The FP8 calibration tool uses this so its scale-file key matches the build's key.
+    """
+    raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    layout = _layout(checkpoint)
+    weights = _weights(checkpoint, layout, np.float16)
+    return scale_layout(layout, weights, _preprocess_config(raw)), weights, raw
+
+
 def _build_engine(
     raw: dict[str, Any],
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -556,6 +612,15 @@ def _build_engine(
     config = _preprocess_config(raw)
     layout = _layout(checkpoint)
     weights = _weights(checkpoint, layout, numpy_dtype)
+    quant_ctx = None
+    if quantization == "fp8":
+        # The projections are quantized from the original checkpoint; the weights above stay
+        # fp16 and only the Q/DQ constants of quantized projections are new.
+        if any(name.endswith((".weight_scale", ".input_scale")) for name in checkpoint.names):
+            raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
+        quant_ctx = calibrate_timm_xcit(
+            scale_layout(layout, weights, config), weights, "fp8", precision=precision
+        )
     architecture = str(raw.get("architecture") or raw.get("model_type") or "")
     tokens_norm = tokens_norm_of(architecture)
 
@@ -588,6 +653,7 @@ def _build_engine(
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     _configure_precision(builder_config, precision)
+    configure_fp8_build(builder_config, quant_ctx)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -628,7 +694,15 @@ def _build_engine(
 
     for index in range(layout["depth"]):
         tokens = _block(
-            network, tokens, weights, f"blocks.{index}", layout["heads"], rows, columns, numpy_dtype
+            network,
+            tokens,
+            weights,
+            f"blocks.{index}",
+            layout["heads"],
+            rows,
+            columns,
+            numpy_dtype,
+            quant_ctx,
         )
 
     cls_token = graph.constant(
@@ -644,6 +718,7 @@ def _build_engine(
             layout["heads"],
             numpy_dtype,
             tokens_norm=tokens_norm,
+            quant=quant_ctx,
         )
 
     tokens = _norm(network, tokens, weights, "norm", numpy_dtype)
@@ -685,8 +760,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_xcit does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_xcit supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_xcit does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"timm_xcit supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_xcit does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -696,14 +773,22 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
     plan, runtime = _build_engine(
-        raw, Checkpoint.open(model_dir), str(request.precision).lower(), bool(request.verbose)
+        raw,
+        Checkpoint.open(model_dir),
+        str(request.precision).lower(),
+        bool(request.verbose),
+        "fp8" if request.quantization == "fp8" else None,
     )
     vocabulary_id = raw.get("vocabulary_id", "")
     labels = raw.get("label_names", [])
     if not isinstance(vocabulary_id, str):
         raise ValueError("timm XCiT vocabulary_id must be a string")
     if not isinstance(labels, list) or (
-        labels and (len(labels) != runtime["num_classes"] or any(not isinstance(label, str) or not label for label in labels))
+        labels
+        and (
+            len(labels) != runtime["num_classes"]
+            or any(not isinstance(label, str) or not label for label in labels)
+        )
     ):
         raise ValueError("timm XCiT label_names must name every class in order")
     writer.set_header(family="timm_xcit", task=request.task, backend=request.backend)

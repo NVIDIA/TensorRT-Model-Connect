@@ -1,0 +1,237 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Strongly typed FP32 SEW-D inference graph for one unpadded utterance."""
+
+import numpy as np
+import tensorrt as trt
+
+from . import config as c
+
+
+def _constant(net, values, dtype=np.float32):
+    data = np.ascontiguousarray(values, dtype=dtype)
+    return net.add_constant(data.shape, data).get_output(0)
+
+
+def _binary(net, left, right, operation):
+    return net.add_elementwise(left, right, operation).get_output(0)
+
+
+def _sum(net, left, right):
+    return _binary(net, left, right, trt.ElementWiseOperation.SUM)
+
+
+def _scale(net, value, scale):
+    operand = _constant(net, np.full((1,) * len(value.shape), scale))
+    return _binary(net, value, operand, trt.ElementWiseOperation.PROD)
+
+
+def _matmul(net, left, right, *, transpose=False):
+    operation = trt.MatrixOperation.TRANSPOSE if transpose else trt.MatrixOperation.NONE
+    return net.add_matrix_multiply(left, trt.MatrixOperation.NONE, right, operation).get_output(0)
+
+
+def _linear(net, tensor, weights, name):
+    weight = _constant(net, weights[name + ".weight"])
+    bias = _constant(net, weights[name + ".bias"][None, :])
+    return _sum(net, _matmul(net, tensor, weight, transpose=True), bias)
+
+
+def _norm(net, value, weights, name, eps, axis, affine_axis):
+    rank = len(value.shape)
+    mean = net.add_reduce(value, trt.ReduceOperation.AVG, 1 << axis, True).get_output(0)
+    centered = _binary(net, value, mean, trt.ElementWiseOperation.SUB)
+    square = _binary(net, centered, centered, trt.ElementWiseOperation.PROD)
+    variance = net.add_reduce(square, trt.ReduceOperation.AVG, 1 << axis, True).get_output(0)
+    shifted = _sum(net, variance, _constant(net, np.full((1,) * rank, eps)))
+    deviation = net.add_unary(shifted, trt.UnaryOperation.SQRT).get_output(0)
+    normalized = _binary(net, centered, deviation, trt.ElementWiseOperation.DIV)
+    shape = [1] * rank
+    shape[affine_axis] = -1
+    gamma = _constant(net, weights[name + ".weight"].reshape(shape))
+    beta = _constant(net, weights[name + ".bias"].reshape(shape))
+    return _sum(net, _binary(net, normalized, gamma, trt.ElementWiseOperation.PROD), beta)
+
+
+def _conv(net, tensor, weight, stride, *, padding=0, groups=1, bias=None):
+    out_channels, _, kernel = weight.shape
+    layer = net.add_convolution_nd(
+        tensor,
+        out_channels,
+        (1, kernel),
+        trt.Weights(np.ascontiguousarray(weight[:, :, None, :])),
+        trt.Weights(bias) if bias is not None else trt.Weights(),
+    )
+    layer.stride_nd = (1, stride)
+    layer.padding_nd = (0, padding)
+    layer.num_groups = groups
+    return layer.get_output(0)
+
+
+def _gelu(net, tensor):
+    return net.add_activation(tensor, trt.ActivationType.GELU_ERF).get_output(0)
+
+
+def _reshape(net, tensor, shape, *, before=None, after=None):
+    layer = net.add_shuffle(tensor)
+    if before is not None:
+        layer.first_transpose = before
+    layer.reshape_dims = shape
+    if after is not None:
+        layer.second_transpose = after
+    return layer.get_output(0)
+
+
+def _rows(net, tensor, width):
+    return _reshape(net, tensor, (-1, width), before=(0, 3, 1, 2))
+
+
+def _features(net, audio, weights, feature_eps):
+    value = audio
+    for index, stride in enumerate(c.CONV_STRIDES):
+        prefix = f"sew_d.feature_extractor.conv_layers.{index}."
+        value = _conv(net, value, weights[prefix + "conv.weight"], stride)
+        if index == 0:
+            value = _norm(net, value, weights, prefix + "layer_norm", 1e-5, 3, 1)
+        value = _gelu(net, value)
+    rows = _rows(net, value, c.CONV_WIDTHS[-1])
+    rows = _norm(net, rows, weights, c.FEATURE_NORM, feature_eps, 1, 1)
+    return _linear(net, rows, weights, c.FEATURE_PROJECTION)
+
+
+def _squeeze(net, projected, weights):
+    channels = _reshape(net, projected, (1, c.WIDTH, 1, -1), before=(1, 0))
+    pooling = net.add_pooling_nd(channels, trt.PoolingType.AVERAGE, (1, c.SQUEEZE))
+    pooling.stride_nd = (1, c.SQUEEZE)
+    pooled = pooling.get_output(0)
+    kernel = c.weight_normed_kernel(
+        weights[c.POSITION + "weight_g"], weights[c.POSITION + "weight_v"]
+    )
+    position = _conv(
+        net,
+        channels,
+        kernel,
+        c.SQUEEZE,
+        padding=c.POSITION_KERNEL // 2,
+        groups=c.POSITION_GROUPS,
+        bias=weights[c.POSITION + "bias"],
+    )
+    # With an odd input length the convolution has one more frame than pooling.
+    crop = net.add_slice(position, (0, 0, 0, 0), (1, c.WIDTH, 1, 1), (1, 1, 1, 1))
+    crop.set_input(2, net.add_shape(pooled).get_output(0))
+    return _rows(net, _sum(net, pooled, _gelu(net, crop.get_output(0))), c.WIDTH)
+
+
+def _index_windows(net, rows, max_samples):
+    length = c.feature_frames(max_samples) // c.SQUEEZE
+    indices = c.relative_indices(length, c.POSITION_BUCKETS, c.MAX_POSITION)
+    time = net.add_gather(
+        net.add_shape(rows).get_output(0),
+        _constant(net, [0], np.int32),
+        0,
+    ).get_output(0)
+    time = net.add_cast(time, trt.int32).get_output(0)
+    size = net.add_concatenation([_constant(net, [c.HEADS], np.int32), time, time]).get_output(0)
+    result = []
+    # The position-to-content term gathers over (key, query) before transposing.
+    for matrix in (indices, indices.T):
+        source = _constant(net, matrix[None, :, :], np.int32)
+        crop = net.add_slice(source, (0, 0, 0), (c.HEADS, 1, 1), (0, 1, 1))
+        crop.set_input(2, size)
+        result.append(crop.get_output(0))
+    return result
+
+
+def _attention(net, hidden, relative, indices, weights, stem):
+    def projection(value, name):
+        projected = _linear(net, value, weights, stem + name + "_proj")
+        return _reshape(net, projected, (-1, c.HEADS, c.WIDTH // c.HEADS), after=(1, 0, 2))
+
+    def gather(scores, index):
+        layer = net.add_gather_v2(scores, index, trt.GatherMode.ELEMENT)
+        layer.axis = 2
+        return layer.get_output(0)
+
+    scale = (3 * (c.WIDTH // c.HEADS)) ** -0.5
+    query = projection(hidden, "query")
+    key = projection(hidden, "key")
+    value = projection(hidden, "value")
+    position_key = projection(relative, "key")
+    position_query = projection(relative, "query")
+    scores = _matmul(net, query, _scale(net, key, scale), transpose=True)
+    c2p = gather(_matmul(net, query, position_key, transpose=True), indices[0])
+    p2c = gather(_matmul(net, key, position_query, transpose=True), indices[1])
+    transpose = net.add_shuffle(p2c)
+    transpose.first_transpose = (0, 2, 1)
+    scores = _sum(net, scores, _scale(net, _sum(net, c2p, transpose.get_output(0)), scale))
+    softmax = net.add_softmax(scores)
+    softmax.axes = 1 << 2
+    context = _matmul(net, softmax.get_output(0), value)
+    return _reshape(net, context, (-1, c.WIDTH), before=(1, 0, 2))
+
+
+def _encoder(net, hidden, weights, eps, max_samples):
+    indices = _index_windows(net, hidden, max_samples)
+    relative = _constant(net, weights[c.ENCODER + "rel_embeddings.weight"])
+    relative = _norm(net, relative, weights, c.ENCODER + "LayerNorm", eps, 1, 1)
+    for index in range(c.LAYERS):
+        stem = f"{c.ENCODER}layer.{index}."
+        attended = _attention(net, hidden, relative, indices, weights, stem + "attention.self.")
+        attended = _linear(net, attended, weights, stem + "attention.output.dense")
+        hidden = _norm(
+            net,
+            _sum(net, hidden, attended),
+            weights,
+            stem + "attention.output.LayerNorm",
+            eps,
+            1,
+            1,
+        )
+        inner = _gelu(net, _linear(net, hidden, weights, stem + "intermediate.dense"))
+        update = _linear(net, inner, weights, stem + "output.dense")
+        hidden = _norm(
+            net, _sum(net, hidden, update), weights, stem + "output.LayerNorm", eps, 1, 1
+        )
+    return hidden
+
+
+def _upsample(net, hidden, projected, weights):
+    expanded = _gelu(net, _linear(net, hidden, weights, c.UPSAMPLE))
+    expanded = _reshape(net, expanded, (-1, c.WIDTH))
+    # An odd input frame count leaves one zero hidden row before the CTC bias.
+    pad = net.add_slice(expanded, (0, 0), (1, c.WIDTH), (1, 1))
+    pad.mode = trt.SampleMode.FILL
+    pad.set_input(2, net.add_shape(projected).get_output(0))
+    pad.set_input(4, net.add_constant((), np.asarray(0.0, dtype=np.float32)).get_output(0))
+    return _linear(net, pad.get_output(0), weights, "lm_head")
+
+
+def build_engine(weights, eps, feature_eps, max_samples, *, verbose):
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    options = builder.create_builder_config()
+    options.builder_optimization_level = 3
+    options.clear_flag(trt.BuilderFlag.TF32)
+    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
+
+    audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
+    projected = _features(network, audio, weights, feature_eps)
+    hidden = _encoder(network, _squeeze(network, projected, weights), weights, eps, max_samples)
+    output = _upsample(network, hidden, projected, weights)
+    output.name = "logits"
+    network.mark_output(output)
+
+    profile = builder.create_optimization_profile()
+    profile.set_shape(
+        "audio",
+        (1, 1, 1, c.MIN_SAMPLES),
+        (1, 1, 1, min(c.OPT_SAMPLES, max_samples)),
+        (1, 1, 1, max_samples),
+    )
+    options.add_optimization_profile(profile)
+    plan = builder.build_serialized_network(network, options)
+    if plan is None:
+        raise RuntimeError("SEW-D TensorRT engine build failed")
+    return bytes(plan)

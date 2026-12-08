@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/granite_speech/reference/adapter.py
+  requirements: families/granite_speech/requirements.txt
+
+# The family infers the spoken language from audio.
+absolute: [{name: librispeech, request: {language: null}}]

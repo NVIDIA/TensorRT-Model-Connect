@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/llava_onevision/reference/adapter.py
+  requirements: families/llava_onevision/requirements.txt
+
+# Manifest testcase generates synthetic frames without an image_path: time the first OCRBench clip.
+performance:
+  suite: {from_benchmark: ocrbench}

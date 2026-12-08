@@ -22,9 +22,17 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph_ops
+from .quantization import PixArtQuantContext, configure_build
 
 if TYPE_CHECKING:
     from .checkpoint_mapper import WeightDict
+
+
+def _projection(network, x, in_dim, out_dim, w_io, name, dtype, quant_ctx):
+    """``x @ w_io`` in the graph precision, or through FP8 Q/DQ when ``name`` is quantized."""
+    if quant_ctx is not None and quant_ctx.should_quantize(name):
+        return quant_ctx.matmul(network, x, w_io, name)
+    return graph_ops.add_matmul_rhs_constant(network, x, in_dim, out_dim, w_io, dtype=dtype)
 
 
 def build_t5_encoder_engine(
@@ -42,6 +50,7 @@ def build_t5_encoder_engine(
     eps: float = 1e-6,
     precision: str = "fp32",
     verbose: bool = False,
+    quant_ctx: PixArtQuantContext | None = None,
 ) -> bytes:
     """Build T5 encoder TRT engine plan.
 
@@ -65,6 +74,10 @@ def build_t5_encoder_engine(
         relative_attention_max_distance: Max distance for relative position.
         eps: RMSNorm epsilon.
         verbose: Enable TRT builder verbose logging.
+        quant_ctx: FP8 quantization context (None for an unquantized build; needs
+            ``precision="fp32"``). Projections it names
+            (``encoder.block.N.layer.0.SelfAttention.q`` ...) run through FP8 Q/DQ with fp32
+            Dequantize; all other layers are unchanged.
 
     Returns:
         Serialized TRT engine plan bytes.
@@ -81,6 +94,8 @@ def build_t5_encoder_engine(
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 1
+    if quant_ctx is not None:
+        configure_build(config)
 
     # --- Inputs ---
     input_ids = network.add_input("input_ids", trt.int32, (1, max_seq_len))
@@ -171,14 +186,15 @@ def build_t5_encoder_engine(
         w_o = weights[f"{prefix}.layer.0.SelfAttention.o.weight"]
 
         # Self-attention with relative position bias
-        q = graph_ops.add_matmul_rhs_constant(
-            network, normed, d_model, attention_size, w_q, dtype=work_np_dtype
+        attn = f"{prefix}.layer.0.SelfAttention"
+        q = _projection(
+            network, normed, d_model, attention_size, w_q, f"{attn}.q", work_np_dtype, quant_ctx
         )
-        k = graph_ops.add_matmul_rhs_constant(
-            network, normed, d_model, attention_size, w_k, dtype=work_np_dtype
+        k = _projection(
+            network, normed, d_model, attention_size, w_k, f"{attn}.k", work_np_dtype, quant_ctx
         )
-        v = graph_ops.add_matmul_rhs_constant(
-            network, normed, d_model, attention_size, w_v, dtype=work_np_dtype
+        v = _projection(
+            network, normed, d_model, attention_size, w_v, f"{attn}.v", work_np_dtype, quant_ctx
         )
 
         # T5 attention is intentionally unscaled; relative position bias and
@@ -199,8 +215,15 @@ def build_t5_encoder_engine(
         )
 
         # Output projection
-        attn_out = graph_ops.add_matmul_rhs_constant(
-            network, context_flat, attention_size, d_model, w_o, dtype=work_np_dtype
+        attn_out = _projection(
+            network,
+            context_flat,
+            attention_size,
+            d_model,
+            w_o,
+            f"{attn}.o",
+            work_np_dtype,
+            quant_ctx,
         )
 
         # Residual
@@ -220,11 +243,12 @@ def build_t5_encoder_engine(
         w_fc1_gate = weights[f"{prefix}.layer.1.DenseReluDense.wi_1.weight"]
         w_fc2 = weights[f"{prefix}.layer.1.DenseReluDense.wo.weight"]
 
-        fc1 = graph_ops.add_matmul_rhs_constant(
-            network, ffn_normed, d_model, d_ff, w_fc1, dtype=work_np_dtype
+        ffn = f"{prefix}.layer.1.DenseReluDense"
+        fc1 = _projection(
+            network, ffn_normed, d_model, d_ff, w_fc1, f"{ffn}.wi_0", work_np_dtype, quant_ctx
         )
-        fc1_gate = graph_ops.add_matmul_rhs_constant(
-            network, ffn_normed, d_model, d_ff, w_fc1_gate, dtype=work_np_dtype
+        fc1_gate = _projection(
+            network, ffn_normed, d_model, d_ff, w_fc1_gate, f"{ffn}.wi_1", work_np_dtype, quant_ctx
         )
 
         # GELU activation on fc1, multiply with gate
@@ -232,8 +256,15 @@ def build_t5_encoder_engine(
         gated = network.add_elementwise(activated, fc1_gate, trt.ElementWiseOperation.PROD)
 
         # Output projection
-        ffn_out = graph_ops.add_matmul_rhs_constant(
-            network, gated.get_output(0), d_ff, d_model, w_fc2, dtype=work_np_dtype
+        ffn_out = _projection(
+            network,
+            gated.get_output(0),
+            d_ff,
+            d_model,
+            w_fc2,
+            f"{ffn}.wo",
+            work_np_dtype,
+            quant_ctx,
         )
 
         # Residual

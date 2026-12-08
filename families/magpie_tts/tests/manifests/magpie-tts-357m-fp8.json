@@ -1,0 +1,41 @@
+{
+  "name": "magpie-tts-357m-fp8",
+  "hf_id": "nvidia/magpie_tts_multilingual_357m",
+  "hf_dependencies": [
+    {
+      "repo_id": "openai/whisper-large-v3-turbo"
+    },
+    {
+      "repo_id": "nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps"
+    },
+    {
+      "repo_id": "google/byt5-small"
+    },
+    {
+      "repo_id": "microsoft/wavlm-base-plus"
+    },
+    {
+      "repo_id": "Edresson/Speaker_Encoder_H_ASP"
+    }
+  ],
+  "hf_revision": "34d7e40da85cabc97f92198889b65cea27bc7fd1",
+  "bundle": "magpie-tts-357m-fp8.bundle",
+  "family": "magpie_tts",
+  "task": "audio_generation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "magpie-tts-357m-fp8",
+      "premerge": true,
+      "prompt": "Hello, welcome to this audio test.",
+      "max_new_tokens": 220,
+      "seed": 42,
+      "teacher_forced_frames": 120,
+      "teacher_forced_min_top1": 0.65,
+      "teacher_forced_max_kl": 0.06
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512
+}

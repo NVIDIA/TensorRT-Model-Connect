@@ -1,4 +1,16 @@
-# BERT
+# BERT runtime tasks
+
+The family implements `encoding` (first-token hidden features) and `embedding`
+(mean-pooled, L2-normalized hidden features). Its CLI exposes `encode` and `embed`.
+
+Reranking builds, legacy reranking bundles and the old `rerank` CLI command are
+rejected. The encoder graph has no trained scoring head; the first hidden-state
+coordinate is not a relevance score. Real reranking support requires the
+checkpoint scoring head and matching query/document pair tokenization.
+
+Encoding and embedding bundles keep their existing tasks and results. The CPU
+capability and CLI tests use deterministic tensors; they do not establish
+pretrained TensorRT/GPU parity or performance.
 
 This family builds BERT encoders as one TensorRT engine for the `encoding` and
 `embedding` tasks: `google-bert/bert-base-uncased` and the embedders
@@ -7,6 +19,22 @@ This family builds BERT encoders as one TensorRT engine for the `encoding` and
 `BAAI/bge-small-en-v1.5` and `intfloat/multilingual-e5-small` in the manifests.
 Batch is 1. The manifests build fp16, bf16 (`bge-small-en-v1.5`) and fp32 with
 tensor parallelism (`bert-base-uncased`, 4 GPUs).
+
+## Unigram score precision
+
+Metaspace respects `split` in both top-level and supported Sequence configurations.
+Missing or true values keep replacement-delimited boundaries; false keeps each
+transformed span together for Viterbi. A preceding WhitespaceSplit still separates
+its spans before Metaspace runs.
+
+Vocabulary scores, unknown-token penalties and accumulated path scores use
+double precision, matching the reference tokenizer. Float rounding can select
+different token IDs when competing paths have close scores. Exact ties retain
+the existing strict winner comparison.
+
+Rebuild the family runtime after this change. Host score elements grow from
+32 to 64 bits; process memory and latency have not been measured. Tokenizer
+validation does not qualify checkpoint embeddings, model quality or performance.
 
 ## Quantization
 

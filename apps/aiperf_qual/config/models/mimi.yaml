@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/mimi/reference/adapter.py
+  requirements: families/mimi/requirements.txt
+
+absolute: [codebook_audio_parity]
+benchmarks:
+  codebook_audio_parity:
+    suite: mimi-audio-parity
+    metric: audio_parity
+    gate: {min_duration_ratio: 0.99, max_duration_ratio: 1.01, min_rms_ratio: 0.9,
+           max_rms_ratio: 1.1, max_log_spectral_distance: 1.0}
+    suite_definition:
+      suite: mimi-librispeech-codes-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/mimi/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: mimi-audio-parity}

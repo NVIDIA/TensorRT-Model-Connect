@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/kolibri1/reference/adapter.py
+  precision: fp16
+  mode: eager
+  requirements: families/kolibri1/requirements.txt

@@ -1,0 +1,20 @@
+{
+  "name": "resnest50d-in1k-fp8",
+  "hf_id": "timm/resnest50d.in1k",
+  "hf_revision": "2239b0d822126dee3bc7a5357514de35b8f42092",
+  "bundle": "resnest50d-in1k-fp8.bundle",
+  "family": "timm_resnest",
+  "task": "image_to_class_scores",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "resnest50d-in1k-fp8",
+      "premerge": true,
+      "test_image": "data/stop.png",
+      "logit_cosine_floor": 0.9975
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "quantization": "fp8"
+}

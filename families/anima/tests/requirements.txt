@@ -1,0 +1,6 @@
+diffusers==0.43.0
+transformers==5.19.0
+torch>=2.12
+torchvision>=0.27
+Pillow>=13
+pytest>=8

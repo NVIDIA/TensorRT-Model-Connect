@@ -12,6 +12,23 @@
 extern "C" {
 #endif
 
+enum { TRTMC_TRIMAP_BACKGROUND = 0, TRTMC_TRIMAP_UNKNOWN = 1, TRTMC_TRIMAP_FOREGROUND = 2 };
+/* Borrowed categorical [H,W] states, aligned with the original image. */
+typedef struct {
+    const uint8_t* states;
+    uint64_t count;
+    uint32_t height, width;
+} trtmc_trimap_view_v1;
+typedef struct {
+    trtmc_image_input_v1 image;
+    trtmc_trimap_view_v1 trimap;
+} trtmc_image_trimap_request_v1;
+/* Continuous foreground opacity at original-image resolution, not mask logits. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 alpha;
+} trtmc_alpha_matte_view_v1;
+#define TRTMC_TASK_IMAGE_TRIMAP_TO_ALPHA "image_trimap_to_alpha"
+
 /* Original-image pixel coordinates: x right, y down. Boxes use XYXY corners. */
 typedef struct {
     float x, y;
@@ -30,6 +47,20 @@ typedef struct {
 typedef struct {
     trtmc_image_input_v1 image;
 } trtmc_perception_image_request_v1;
+/* Row-major class IDs. Height and width match the exemplar image, and count equals height * width.
+ * Class IDs are nonnegative, with ID 0 denoting background. Consult the model family documentation
+ * for supported label ranges and image profiles. The caller owns the mask for the duration of run.
+ */
+typedef struct {
+    const int32_t* labels;
+    uint64_t count;
+    uint32_t height, width;
+} trtmc_exemplar_label_map_view_v1;
+/* The two images may have different dimensions. The result has the target image's dimensions. */
+typedef struct {
+    trtmc_image_input_v1 image, exemplar_image;
+    trtmc_exemplar_label_map_view_v1 exemplar_mask;
+} trtmc_image_mask_exemplar_request_v1;
 typedef struct {
     trtmc_image_input_v1 image;
     const trtmc_point_prompt_v1* points;
@@ -61,6 +92,20 @@ typedef struct {
 typedef struct {
     trtmc_image_input_v1 left, right;
 } trtmc_stereo_images_request_v1;
+/* The two images may have different spatial dimensions. */
+typedef struct {
+    trtmc_image_input_v1 first, second;
+} trtmc_image_pair_request_v1;
+typedef struct {
+    trtmc_pixel_point_v1 first, second; /* Coordinates in each original image. */
+    uint64_t first_index, second_index; /* Zero-based indices within the two detections. */
+    float score;                        /* Confidence in [0, 1]. */
+} trtmc_keypoint_match_v1;
+typedef struct {
+    const trtmc_keypoint_match_v1* matches; /* Borrowed from the result handle. */
+    uint64_t count;                         /* Zero matches is a valid result. */
+    uint64_t first_keypoint_count, second_keypoint_count;
+} trtmc_keypoint_matches_view_v1;
 
 typedef struct {
     const int32_t* labels;
@@ -237,6 +282,8 @@ typedef struct {
     uint32_t rigid;
 } trtmc_object_pose_view_v1;
 
+#define TRTMC_TASK_IMAGE_MASK_EXEMPLAR_TO_SEMANTIC_SEGMENTATION                                    \
+    "image_mask_exemplar_to_semantic_segmentation"
 #define TRTMC_TASK_IMAGE_TO_SEMANTIC_SEGMENTATION "image_to_semantic_segmentation"
 #define TRTMC_TASK_IMAGE_POINTS_TO_MASKS "image_points_to_masks"
 #define TRTMC_TASK_IMAGE_BOX_TO_MASKS "image_box_to_masks"
@@ -245,6 +292,7 @@ typedef struct {
 #define TRTMC_TASK_IMAGE_TEXT_TO_INSTANCE_MASKS "image_text_to_instance_masks"
 #define TRTMC_TASK_IMAGE_BOX_EXEMPLARS_TO_INSTANCE_MASKS "image_box_exemplars_to_instance_masks"
 #define TRTMC_TASK_STEREO_IMAGES_TO_DISPARITY "stereo_images_to_disparity"
+#define TRTMC_TASK_IMAGES_TO_KEYPOINT_MATCHES "images_to_keypoint_matches"
 #define TRTMC_TASK_IMAGE_TO_METRIC_GEOMETRY "image_to_metric_geometry"
 #define TRTMC_TASK_IMAGE_TO_BOXES "image_to_boxes"
 #define TRTMC_TASK_IMAGE_TEXT_TO_BOXES "image_text_to_boxes"
@@ -259,6 +307,8 @@ typedef struct {
                                       trtmc_result**, trtmc_error**);                              \
         trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, View*, trtmc_error**);          \
     } Name;
+TRTMC_PERCEPTION_API(trtmc_image_mask_exemplar_to_semantic_segmentation_api_v1,
+                     trtmc_image_mask_exemplar_request_v1, trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_semantic_segmentation_api_v1, trtmc_perception_image_request_v1,
                      trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_points_to_masks_api_v1, trtmc_image_points_request_v1,
@@ -275,6 +325,8 @@ TRTMC_PERCEPTION_API(trtmc_image_box_exemplars_to_instance_masks_api_v1,
                      trtmc_image_exemplars_request_v1, trtmc_masks_view_v1)
 TRTMC_PERCEPTION_API(trtmc_stereo_images_to_disparity_api_v1, trtmc_stereo_images_request_v1,
                      trtmc_disparity_view_v1)
+TRTMC_PERCEPTION_API(trtmc_images_to_keypoint_matches_api_v1, trtmc_image_pair_request_v1,
+                     trtmc_keypoint_matches_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_metric_geometry_api_v1, trtmc_perception_image_request_v1,
                      trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_boxes_api_v1, trtmc_perception_image_request_v1,
@@ -287,6 +339,8 @@ TRTMC_PERCEPTION_API(trtmc_pose_hypotheses_crops_to_refined_poses_api_v1,
                      trtmc_pose_refinement_request_v1, trtmc_refined_poses_view_v1)
 TRTMC_PERCEPTION_API(trtmc_rgbd_mesh_mask_to_object_pose_api_v1, trtmc_rgbd_mesh_mask_request_v1,
                      trtmc_object_pose_view_v1)
+TRTMC_PERCEPTION_API(trtmc_image_trimap_to_alpha_api_v1, trtmc_image_trimap_request_v1,
+                     trtmc_alpha_matte_view_v1)
 #undef TRTMC_PERCEPTION_API
 
 #define TRTMC_TASK_BATCH_IMAGE_TEXT_TO_BOXES "batch_image_text_to_boxes"

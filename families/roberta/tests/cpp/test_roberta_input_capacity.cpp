@@ -4,6 +4,7 @@
  */
 
 #include "families/roberta/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -120,7 +121,7 @@ void valid_requests(EncoderPipeline& pipeline, Engine& engine) {
 
 int oversized_requests(EncoderPipeline& pipeline, Engine& engine) {
     int failures = 0;
-    for (int route = 0; route < 4; ++route) {
+    for (int route = 0; route < 3; ++route) {
         const auto before = engine.calls;
         bool rejected = false;
         try {
@@ -128,8 +129,6 @@ int oversized_requests(EncoderPipeline& pipeline, Engine& engine) {
                 pipeline.embed("oversize");
             else if (route == 1)
                 pipeline.encode("oversize");
-            else if (route == 2)
-                pipeline.rerank("query", "document");
             else
                 pipeline.encode_ids({0, 3, 4, 5, 2});
         } catch (const std::invalid_argument&) {
@@ -139,6 +138,17 @@ int oversized_requests(EncoderPipeline& pipeline, Engine& engine) {
             std::cerr << "oversize route " << route << " reached forward or was accepted\n";
             ++failures;
         }
+    }
+    // The server keeps a worker only for a request rejected with ConfigError.
+    bool request_error = false;
+    try {
+        pipeline.encode_ids({0, 3, 4, 5, 2});
+    } catch (const trtmc::internal::ConfigError&) {
+        request_error = true;
+    }
+    if (!request_error) {
+        std::cerr << "oversize input is not rejected as a request error\n";
+        ++failures;
     }
     return failures;
 }

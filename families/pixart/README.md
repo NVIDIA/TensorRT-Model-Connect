@@ -6,20 +6,156 @@ denoiser (28 blocks, hidden size 1152, 16 heads) and the VAE decoder. The
 runtime runs the denoising loop with classifier-free guidance, so each step
 calls the DiT twice (conditional and unconditional), at batch 1. The manifests
 build fp16 at 512 x 512 and 1024 x 1024 (T5 kept in fp32) and fp32 with tensor
-parallel size 4. The family has no quantized build.
+parallel size 4. `--quantization fp8` (with `--precision fp16 --fp32-layer 0`,
+one GPU) runs the T5 encoder linears in FP8 (see FP8 quantization); the default
+stays `none`.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
+
+`--quantization fp8` quantizes the T5-XXL text encoder of the original
+checkpoint at build time; no FP8 or NVFP4 checkpoint and no official
+quantization config exist for PixArt-Sigma. The DiT denoiser and the VAE
+decoder are the default engines. It needs `--precision fp16` and
+`--fp32-layer 0` (the T5 graph in fp32, as in the manifests): the fp16 T5 graph
+gives non-finite embeddings, with or without FP8.
+
+### Summary
+
+TensorRT 11.4.0.106, PixArt-Sigma-XL-2-1024-MS, against the default build
+(fp16, T5 fp32). A request is two T5 calls (prompt and empty negative prompt),
+40 DiT calls (20 steps with guidance) and one VAE call.
+
+| Item | default | FP8 | FP8 vs default |
+|---|---|---|---|
+| T5 plan | 18190 MiB | 6575 MiB | -64% |
+| Bundle (1024) | 19488 MiB | 7873 MiB | -60% |
+| T5 call, B200 / B300 | 8.69 / 7.74 ms | 5.01 / 4.40 ms | 1.73x / 1.76x |
+| Request 1024, B200 / B300 | 500.3 / 444.4 ms | 492.9 / 437.7 ms | 1.015x / 1.015x |
+| Request 512, B200 / B300 | 183.5 / 175.0 ms | 176.2 / 168.3 ms | 1.04x / 1.04x |
+| 1024: LPIPS / PSNR vs PyTorch fp32, B200 | 0.041 / 27.8 dB | 0.078 / 24.4 dB | +0.037 LPIPS |
+| 1024: LPIPS / PSNR vs PyTorch fp32, B300 | 0.039 / 27.9 dB | 0.080 / 24.4 dB | +0.041 LPIPS |
+| 512: LPIPS / PSNR vs PyTorch fp32, B200 and B300 | 0.106 / 21.6 dB | 0.136 / 20.1 dB | +0.030 LPIPS |
+| Non-finite outputs | 0 | 0 | none |
+
+The gain is size: the bundle is 2.5x smaller and the request is 1% to 4%
+faster. The images move about as far from the PyTorch fp32 images as running the
+T5 encoder in bf16 in PyTorch does at 512 (LPIPS 0.151 both) and about twice as
+far at 1024 (0.080 vs 0.042), see "T5 precision reference".
+
+### Recipe
+
+| Choice | Decision |
+|---|---|
+| Quantized | T5 `layer.0.SelfAttention.q`, `.k`, `.v` and `layer.1.DenseReluDense.wi_0`, `.wi_1`, `.wo` of the 24 encoder blocks (140 of 144; see outlier rule) |
+| Kept unquantized (fp32) | token embedding, relative attention bias, layer norms and final norm, attention output projection `o` (TensorRT 11.4 cannot build an FP8 Quantize right after the fused attention; 11.1 can) |
+| Not quantized | DiT denoiser and VAE decoder (see the DiT study below) |
+| Graph | T5 graph in fp32: `input -> Quantize -> Dequantize(fp32) -> MatMul`, weight `FP8 constant -> Dequantize(fp32)` |
+| Weight scale | per tensor, amax / 448, at build time |
+| Activation scale | static per tensor; ModelOpt `FP8_DEFAULT_CFG` (max) on the diffusers pipeline (fp32) over 128 prompts of `Gustavosta/Stable-Diffusion-Prompts` (the ModelOpt diffusers default) plus the empty negative prompt (`calibrate_fp8_scales.py`) |
+| Outlier rule | a scale above 20x the median of the same projection stays unquantized (`null`); measured: `wo` of blocks 7, 10, 22 and 23 (massive activations) |
+| Scale file | `fp8_activation_scales.json`, keyed by the T5 config plus two weight sums |
+| Checks | an already-quantized text encoder, an fp16 T5 graph, precision fp32, tensor parallelism and other formats are refused |
+
+### Method
+
+- GPUs: B200 and B300, one GPU per job; TensorRT 11.4.0.106 (target) and
+  11.1.0.106 (B300 check). All bundles are built through the family `build()`
+  at 512 and 1024 with `fp32_layers=[0]`.
+- Speed: T5, DiT and VAE engines of the bundles, random inputs, 7 interleaved
+  rounds (10 calls for T5 and VAE, 30 for the DiT); median. The DiT is built
+  three times per DiT variant and the median of the per-build medians is used.
+  Request time = 2 x T5 + 40 x DiT + VAE.
+- Quality: the bundle's T5 engine gives the prompt and negative embeddings, the
+  bundle's DiT engine runs inside the diffusers pipeline (two batch 1 calls per
+  step), the VAE is PyTorch fp32 for all; 20 steps, guidance 4.5. LPIPS
+  (AlexNet) and PSNR against the all-PyTorch fp32 pipeline and against the
+  default engines, 8 held-out prompts x 2 seeds (16 images per size and
+  variant), none of them in the calibration set.
+- Non-finite scan: every DiT call of the quality runs, the T5 engine on the 9
+  evaluation texts plus 8 scan texts (empty, one letter, punctuation, numbers,
+  German, Japanese, a prompt longer than 300 tokens, upper case), and random
+  latents (std 1 and 10) and zero latents at timesteps 999, 500 and 1.
+
+### Results
+
+Variants, TensorRT 11.4 (x = default request time over variant request time;
+LPIPS against PyTorch fp32, with the default-engine floor in the first row):
+
+| Variant | T5 plan MiB | DiT plan MiB | x 1024, B200 / B300 | x 512, B200 / B300 | LPIPS 1024, B200 / B300 | LPIPS 512, B200 / B300 |
+|---|---|---|---|---|---|---|
+| default (floor) | 18190 | 1141 | 1 / 1 | 1 / 1 | 0.041 / 0.039 | 0.106 / 0.106 |
+| A: T5 FP8 (shipped) | 6575 | 1141 | 1.015 / 1.015 | 1.041 / 1.040 | 0.078 / 0.080 | 0.136 / 0.136 |
+| A2: T5 FP8, `wo` fp32 | 8976 | 1141 | 1.013 / 1.012 | 1.035 / 1.031 | 0.109 / 0.108 | 0.166 / 0.166 |
+| B: A + DiT cross q/k/v FP8 | 6575 | 1034 | 1.050 / 1.025 | 1.053 / 1.028 | 0.118 / 0.120 | 0.196 / 0.196 |
+| C: B, DiT blocks 0, 1, 26, 27 fp16 | 6575 | 1050 | 1.042 / 1.021 | 1.051 / 1.027 | 0.121 / 0.121 | 0.196 / 0.196 |
+| D: DiT cross q/k/v FP8 only | 18190 | 1034 | 1.034 / 1.009 | 1.011 / 0.989 | 0.110 / 0.110 | 0.210 / 0.210 |
+| B with the earlier 24-prompt DiT scales | 6575 | 1034 | not timed | not timed | 0.135 / 0.136 | 0.209 / 0.209 |
+
+A against the default engines (not PyTorch): LPIPS 0.069 / 0.072 and PSNR 24.7
+dB at 1024, 0.130 and 20.3 dB at 512 (B200 / B300). No non-finite output in any
+variant. A is the shipped recipe: it has the smallest image change of the
+quantized variants and the largest size gain. Adding the DiT FP8 (B) changes
+the request time by -1% to +3% and raises the LPIPS 1.4x to 1.5x; keeping the
+first and last two DiT blocks in fp16 (C) does not help. The 128-prompt DiT
+scales (1024 only) are 0.92x to 1.45x the earlier 24-prompt ones (512 and 1024)
+and give a lower LPIPS (0.118 vs 0.135 at 1024).
+
+T5 embeddings against PyTorch fp32 (relative L2 over the valid tokens, 8
+prompts and the empty prompt):
+
+| T5 engine | plan MiB | relative error mean (max) | scan texts max | non-finite texts |
+|---|---|---|---|---|
+| fp32 (default) | 18190 | 0.0008 (0.0015) | 0.004 | 0 of 17 |
+| FP8 | 6575 | 0.082 (0.225) | 0.249 | 0 of 17 |
+| FP8, `wo` fp32 | 8976 | 0.090 (0.331) | 0.145 | 0 of 17 |
+| fp16 graph (no `fp32_layers`) | 9099 | non-finite | non-finite | 17 of 17 |
+| FP8 in the fp16 graph | 5227 | non-finite | non-finite | 17 of 17 |
+
+T5 call time, ms (B200 / B300): fp32 8.69 / 7.74, FP8 5.01 / 4.40, FP8 with
+`wo` fp32 5.58 / 5.11.
+
+T5 precision reference (PyTorch only: T5 in the listed precision, DiT and VAE
+fp32, the same 16 images; LPIPS / PSNR against all-fp32):
+
+| T5 | relative error mean | LPIPS / PSNR 1024 | LPIPS / PSNR 512 |
+|---|---|---|---|
+| fp16 (diffusers keeps `wo` fp32) | 0.002 | 0.002 / 42.7 dB | 0.039 / 27.6 dB |
+| bf16 | 0.028 | 0.042 / 27.8 dB | 0.151 / 19.2 dB |
+| FP8 fake quantization (this recipe) | 0.103 | 0.080 / 24.1 dB | 0.151 / 19.8 dB |
+
+The fake quantization matches the FP8 engine (LPIPS 0.080 vs 0.078 / 0.080).
+Sensitivity (fake quantization, one group at a time): q/k/v 0.083, `wi_0` 0.040,
+`wi_1` 0.063, `wo` 0.039 relative error (all groups 0.103); leaving one block,
+or the first or last two blocks, unquantized gives 0.076 to 0.152. The error is
+spread over all groups and blocks, so no small exclusion list brings it near the
+bf16 level.
+
+TensorRT 11.1.0.106, B300 (check): the FP8 bundle builds and runs; T5 call
+7.54 to 4.22 ms, request 1.015x (1024) and 1.039x (512), LPIPS against PyTorch
+fp32 0.083 at 1024 (floor 0.036) and 0.189 at 512 (floor 0.110); no non-finite
+output.
+
+The premerge case `pixart-sigma-1024-fp8-l0` (`tests/manifests`, 512 x 512, the
+native runtime against the diffusers fp16 pipeline; PSNR >= 14 dB and SSIM >=
+0.85, the fp16 case uses 10 dB and 0.75) passes with PSNR 18.9 / 19.7 dB and
+SSIM 0.968 / 0.973 on B200 / B300 (fp16 case: 26.6 / 26.9 dB, 0.994 / 0.995).
+FP8 builds with all activation scales x0.1 and x0.3 fail it (PSNR 7.5 to 9.2
+dB, SSIM 0.54 to 0.69); x3 passes (17.4 / 17.9 dB, SSIM 0.95 / 0.96: e4m3 keeps
+large values and loses only resolution near zero).
+
+## FP8 of the DiT linears (study, not shipped)
 
 FP8 self-quantization of the DiT linears was built and measured on TensorRT
-11.4 (and 11.1) on B200 and B300. It is not shipped: the variants that give a
+11.4 (and 11.1) on B200 and B300. It is not shipped (the shipped FP8 build
+quantizes only the T5 encoder, see FP8 quantization; the DiT cross-attention
+q/k/v with 128-prompt scales are variants B to D there): the variants that give a
 speedup (feed-forward and self-attention q/k/v linears) give 1.05x to 1.15x on
 the DiT call at batch 1, but their denoiser error is 3.5x to 6x the fp16 floor
 and the images move clearly away from the reference (LPIPS 0.07 to 0.20 against
 0.016 to 0.04 for fp16). The only variant at the fp16 floor (cross-attention
 q/k/v) gives no speedup (1.00x to 1.01x). NVFP4 was not tried. This section
 records the recipe, the method and the numbers, so that the study does not have
-to be repeated. The FP8 code was not merged; this family has no FP8 build. All
-numbers come from a local study.
+to be repeated. All numbers come from a local study.
 
 ### Summary and decision
 
@@ -164,7 +300,8 @@ fp16 DiT call time split at batch 1 (TensorRT 11.1, B200, CUDA profiler):
 The masked cross-attention runs as a decomposed softmax chain: 0.88 ms (21% of
 the call) at 512 and 1.09 ms (10%) at 1024. End to end (20 steps, two DiT calls
 per step), the DiT is 93% of the time; T5 is 1% to 3% and the VAE decoder 7.0
-ms (512) and 27.1 ms (1024), so FP8 of T5 could give at most 1.4% end to end.
+ms (512) and 27.1 ms (1024). FP8 of T5 (now shipped) gives 1.5% to 4% end to
+end; its gain is size.
 
 ### Why there is no fair gain
 
@@ -186,7 +323,7 @@ built.
 | Item | Note |
 |---|---|
 | Per-timestep activation scales, SmoothQuant, quantization-aware tuning | not measured |
-| FP8 of T5 and convolution FP8 of the VAE decoder | at most 1.4% (T5); the VAE is a small share |
+| Convolution FP8 of the VAE decoder | the VAE is a small share (7.0 ms of 184 ms at 512, 27 ms of 500 ms at 1024) |
 | H100, the native runtime with an FP8 bundle | not measured |
 
 ### When to revisit

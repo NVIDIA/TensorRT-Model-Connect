@@ -88,11 +88,13 @@ std::unique_ptr<ITrtModule> load_module(IBackend& backend, const std::vector<cha
     return module;
 }
 
-std::shared_ptr<ITokenizer> create_tokenizer(const BundleReader& bundle) {
+std::shared_ptr<ITokenizer> create_tokenizer(const BundleReader& bundle, bool add_special_tokens) {
     const auto& section = require_section(bundle, "tokenizer.json");
+    bool prefix_bos = false;
     const bool pinned =
-        lfm2_uses_pinned_split_byte_level_pretokenizer(section.data(), section.size());
-    auto tokenizer = CreateBpeTokenizer(section.data(), section.size(), !pinned);
+        lfm2_uses_pinned_split_byte_level_pretokenizer(section.data(), section.size(), &prefix_bos);
+    auto tokenizer =
+        CreateBpeTokenizer(section.data(), section.size(), add_special_tokens && !pinned);
     if (tokenizer == nullptr)
         throw std::runtime_error("lfm2 BPE tokenizer construction failed");
     if (lfm2_uses_sequence_byte_level_decoder(section.data(), section.size()))
@@ -100,6 +102,8 @@ std::shared_ptr<ITokenizer> create_tokenizer(const BundleReader& bundle) {
     if (pinned) {
         tokenizer = lfm2_wrap_pinned_pretokenizer(
             std::move(tokenizer), lfm2_tokenizer_added_tokens(section.data(), section.size()));
+    }
+    if (add_special_tokens && prefix_bos) {
         const std::int32_t bos = tokenizer->id_for_token("<|startoftext|>");
         if (bos < 0)
             throw std::runtime_error("lfm2 tokenizer has no start token");

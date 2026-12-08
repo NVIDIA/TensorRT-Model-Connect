@@ -1,0 +1,3 @@
+jinja2
+ml-dtypes
+numpy>=1.24,<2.5

@@ -33,7 +33,7 @@ from .judge import qualifying
 from .models import checkpoints
 from .compat import report as normalized_report
 from .report import acc_value, plain
-from .services import reference_python
+from .services import platform_fingerprint, reference_python
 
 KEPT_ASIDE = re.compile(r"\.\d{10}$")  # <profile>.<unix time> of a previous run
 RUN_KEY = "run-key.txt"
@@ -117,7 +117,8 @@ def run_key(environment: Environment, model: Mapping[str, Any]) -> str:
     reference interpreters. A finished result counts only under the same key."""
     mode = "smoke" if environment.values.get("smoke") else "formal"
     pythons = {str(environment.values.get("serve_python") or ""), sys.executable}
-    if (model.get("reference") or {}).get("requirements") and environment.values.get("reference_env_root"):
+    reference = model.get("reference") or {}
+    if (reference.get("requirements") or reference.get("prepare")) and environment.values.get("reference_env_root"):
         try:
             pythons.add(reference_python(environment, dict(model)))
         except Exception:  # noqa: BLE001 - the run itself reports the environment failure
@@ -166,22 +167,53 @@ def warm_selections(environment: Environment, model: Mapping[str, Any]) -> None:
                 pass
 
 
-def _sandbox_run_key(environment: Environment, model: Mapping[str, Any], out: Path, reason: str) -> str:
+def _sandbox_run_key(environment: Environment, model: Mapping[str, Any], out: Path, reason: str,
+                     blocked_by: str = "code_sandbox") -> str:
     # Note (Jiaxin Deng): A blocked run must not prepare reference dependencies just to identify its result.
     value = {"model": model, "harness": harness_digest(), "smoke": bool(environment.values.get("smoke")),
-             "blocked_by": "code_sandbox", "reason": reason,
+             "blocked_by": blocked_by, "reason": reason,
              "protected_roots": gold_metrics.protected_roots(environment.values, out)}
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _sandbox_blocked_result(environment: Environment, model: Mapping[str, Any], out: Path,
-                            started: float, error: gold_metrics.SandboxUnavailable) -> dict[str, Any]:
+def _blocked_result(environment: Environment, model: Mapping[str, Any], out: Path, started: float,
+                    blocked_by: str, reason: str, key_reason: str | None = None) -> dict[str, Any]:
     record = {"profile": model["model"], "task": model.get("task"), "category": "environment-blocked",
-              "failure_type": "environment", "blocked_by": "code_sandbox", "reason": _error(error),
+              "failure_type": "environment", "blocked_by": blocked_by, "reason": reason,
               "seconds": round(time.time() - started)}
-    (out / RUN_KEY).write_text(_sandbox_run_key(environment, model, out, str(error)) + "\n")
+    key = _sandbox_run_key(environment, model, out, reason if key_reason is None else key_reason, blocked_by)
+    (out / RUN_KEY).write_text(key + "\n")
     (out / "error.json").write_text(json.dumps(record, indent=2))
     return record
+
+
+def _sandbox_blocked_result(environment: Environment, model: Mapping[str, Any], out: Path,
+                            started: float, error: gold_metrics.SandboxUnavailable) -> dict[str, Any]:
+    return _blocked_result(environment, model, out, started, "code_sandbox", _error(error), str(error))
+
+
+_GPU_ARCH: dict[str, str] = {}
+
+
+def device_capacity_limit(environment: Environment, model: Mapping[str, Any]) -> str | None:
+    """Why the serving GPU cannot hold the model: its ``capacity_limits`` entry for this GPU architecture, else
+    None. Only a model that declares limits reads the platform."""
+    limits = model.get("capacity_limits") or {}
+    if not limits:
+        return None
+    python = str(environment["serve_python"])
+    if python not in _GPU_ARCH:
+        _GPU_ARCH[python] = str(platform_fingerprint(environment)["fingerprint"].get("gpu_arch", "unknown"))
+    arch = _GPU_ARCH[python]
+    return f"device capacity ({arch}): {limits[arch]}" if arch in limits else None
+
+
+def _probe_capacity(environment: Environment, model: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """(capacity limit, probe failure): a platform probe that fails is the profile's error, never built past."""
+    try:
+        return device_capacity_limit(environment, model), None
+    except Exception as error:  # noqa: BLE001 - reported as the profile's result
+        return None, f"platform probe for capacity_limits failed: {_error(error)}"
 
 
 def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[str, Any]:
@@ -196,6 +228,14 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         gold_metrics.preflight_code_sandbox(model, environment.values, out)
     except gold_metrics.SandboxUnavailable as error:
         return _sandbox_blocked_result(environment, configured_model, out, started, error)
+    limit, probe_error = _probe_capacity(environment, model)  # before any download or build
+    if probe_error:
+        record = {"profile": model["model"], "task": model.get("task"), "category": "error", "reason": probe_error,
+                  "seconds": round(time.time() - started)}
+        (out / "error.json").write_text(json.dumps(record, indent=2))
+        return record
+    if limit:
+        return _blocked_result(environment, configured_model, out, started, "device_capacity", limit)
     (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
     bundle_policy, hf_policy = retention.policies(environment)
     record: dict[str, Any] = {"profile": model["model"], "task": model.get("task")}
@@ -291,17 +331,22 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                     # Note (Jiaxin Deng): run_one records the blocked profile without speculative weight downloads.
                     pass
                 else:
-                    downloads.submit(prefetch, environment, following)
+                    if not any(_probe_capacity(environment, following)):  # blocked or unknown: no download
+                        downloads.submit(prefetch, environment, following)
             started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             finished = None
             if out.is_dir():
+                key = None
                 try:
                     gold_metrics.preflight_code_sandbox(model, environment.values, out)
                 except gold_metrics.SandboxUnavailable as error:
                     key = _sandbox_run_key(environment, model, out, str(error))
                 else:
-                    key = run_key(environment, model)
-                finished = _finished(out, key)
+                    limit, probe_error = _probe_capacity(environment, model)
+                    if not probe_error:  # a failed probe leaves the profile unfinished: run_one records it
+                        key = (_sandbox_run_key(environment, model, out, limit, "device_capacity") if limit
+                               else run_key(environment, model))
+                finished = _finished(out, key) if key else None
             if finished and not rerun:
                 record = {"profile": profile, "status": "skipped", "category": finished}
             else:
@@ -351,7 +396,8 @@ def exit_code(records: Sequence[Mapping[str, Any]], config_errors: Sequence[Mapp
 
 
 def write_exclusions(out_root: Path, excluded: Sequence[Mapping[str, Any]]) -> None:
-    """Audit the profiles the machine's model list leaves out, outside result statistics."""
+    """Audit the profiles the run leaves out (``selection``: each with its reason and source), outside result
+    statistics."""
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / EXCLUSIONS).write_text(json.dumps(list(excluded), indent=2) + "\n")
 
@@ -554,9 +600,12 @@ def signal_reason(profile: str, row: Mapping[str, Any]) -> str:
 
 def run_context(roots: Sequence[Path]) -> str:
     """Which run the roots hold: each root's host, the assignment and campaign inputs it ran under (``plan.json``),
-    and when its first and last results started."""
+    and when its first and last results started. The campaign inputs' digest covers the part hosts must share, so
+    hosts that may merge show the same one (each host's own runtime build and dependency set are informational)."""
     import datetime
     import hashlib
+
+    from .split import required_inputs
 
     def day(stamp: float) -> str:
         return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -566,9 +615,11 @@ def run_context(roots: Sequence[Path]) -> str:
         plan = json.loads((root / PLAN).read_text()) if (root / PLAN).is_file() else {}
         times = [row["time"] for row in (_row(path) for path in root.iterdir() if path.is_dir()) if row]
         inputs = plan.get("inputs")
-        digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:12] if inputs else ""
+        digest = (hashlib.sha256(json.dumps(required_inputs(inputs), sort_keys=True).encode()).hexdigest()[:12]
+                  if inputs else "")
         parts.append(f"{root.name}: host {plan.get('host') or '-'}"
                      + (f", assignment {str(plan['assignment'])[:12]}" if plan.get("assignment") else "")
+                     + (f", fragment {plan['fragment']}" if plan.get("fragment") else "")
                      + (f", campaign inputs {digest}" if digest else "")
                      + (f", {day(min(times))} to {day(max(times))}" if times else ""))
     return " · ".join(parts)

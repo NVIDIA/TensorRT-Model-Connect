@@ -1,0 +1,33 @@
+{
+  "name": "fuyu-8b-bf16",
+  "hf_id": "adept/fuyu-8b",
+  "hf_revision": "f41defefdb89be0d28cac19d94ce216e37cb6be5",
+  "bundle": "fuyu-8b-bf16.bundle",
+  "family": "fuyu",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "fuyu-8b-bf16-ocr",
+      "premerge": true,
+      "reference_backend": "hf_transformers",
+      "reference_precision": "fp32",
+      "oracle": "greedy_tokens",
+      "prompt": "What word is written on the sign?\n",
+      "max_new_tokens": 9,
+      "expected_word": "stop"
+    },
+    {
+      "name": "fuyu-8b-bf16-color",
+      "premerge": true,
+      "reference_backend": "hf_transformers",
+      "reference_precision": "fp32",
+      "oracle": "greedy_tokens",
+      "prompt": "What color is the sign?\n",
+      "max_new_tokens": 9,
+      "expected_word": "red"
+    }
+  ]
+}

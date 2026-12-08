@@ -41,6 +41,8 @@ install(TARGETS trtmc_model_lfm2
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
+include("${CMAKE_CURRENT_LIST_DIR}/edge_llm/Adapter.cmake")
+
 if(TRTMC_BUILD_TESTS)
   foreach(test_name IN ITEMS
       test_lfm2_byte_level_decoder

@@ -1,0 +1,31 @@
+{
+  "name": "wmt19-en-de",
+  "hf_id": "facebook/wmt19-en-de",
+  "hf_revision": "857182e5c5204797a05cec7953d6a55b26831552",
+  "bundle": "wmt19-en-de.bundle",
+  "family": "fsmt",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "fsmt-berlin-train",
+      "premerge": true,
+      "source_file": "berlin-train.txt",
+      "max_new_tokens": 48
+    },
+    {
+      "name": "fsmt-company-payment",
+      "premerge": true,
+      "source_file": "company-payment.txt",
+      "max_new_tokens": 48
+    },
+    {
+      "name": "fsmt-ellipsis",
+      "premerge": true,
+      "source_file": "are-you-there.txt",
+      "max_new_tokens": 48
+    }
+  ]
+}

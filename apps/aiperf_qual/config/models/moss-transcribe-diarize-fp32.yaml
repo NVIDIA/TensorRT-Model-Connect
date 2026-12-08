@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  trust_remote_code: true
+  mode: eager
+  adapter: families/moss_transcribe_diarize/reference/adapter.py
+  requirements: families/moss_transcribe_diarize/requirements.txt
+
+# The transcription Task detects the spoken language itself.
+absolute: [{name: librispeech, request: {language: null, source_language: null}}]

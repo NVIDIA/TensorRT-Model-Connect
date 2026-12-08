@@ -31,6 +31,21 @@ family's owner-selected cases; nightly runs the complete declared inventory.
   checkpoint evidence without importing unrelated families.
 - Package validation finds every family dependency file and DSO while avoiding
   unselected family imports.
+- A change confined to `apps/aiperf_qual` selects no family E2E, because no
+  family, core code, or other application depends on it.
+  `tools/test_impact.py --validate` rejects any file under `families/`, `core/`,
+  or another application that names it.
+
+## Nightly waives
+
+`tools/nightly_waive_list.json` lists the family E2E testcases that nightly does
+not run until a fix lands. Each entry names the family, the manifest testcase,
+the public issue that tracks the failure, and a short reason. Nightly removes
+waived cases from its selection, skips a family left without a case, and lists
+every waived case with its issue in the run summary. Premerge and local runs
+ignore the list, so a change to a waived testcase still runs it. Family tests
+never declare their own expected failures. Remove the entry in the change that
+fixes the testcase.
 
 ## Local checks
 
