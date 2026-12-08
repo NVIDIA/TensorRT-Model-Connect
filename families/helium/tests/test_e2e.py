@@ -19,6 +19,17 @@ MANIFEST = json.loads((ROOT / "manifests/helium-1-preview-2b.json").read_text(en
 CASE = MANIFEST["testcases"][0]
 
 
+def _can_run(item):
+    for mark in item.iter_markers():
+        if mark.name == "skip":
+            return False
+        if mark.name == "skipif" or (mark.name == "xfail" and mark.kwargs.get("run") is False):
+            # An unevaluated string condition cannot establish that a case will run.
+            if any(mark.args or (mark.kwargs.get("condition", True),)):
+                return False
+    return True
+
+
 def _require_selected(case_name, request):
     config = request.config
     testcase_filters = {
@@ -50,7 +61,7 @@ def _require_selected(case_name, request):
     for item in request.session.items:
         if not (getattr(item, "originalname", "") or "").endswith("e2e"):
             continue
-        if any(item.iter_markers("skip")):
+        if not _can_run(item):
             continue
         params = getattr(getattr(item, "callspec", None), "params", {})
         collected_case = params.get("case_name")
@@ -61,13 +72,9 @@ def _require_selected(case_name, request):
             continue
         if not model_filters or model_filters & {family, collected_case}:
             pytest.skip(f"{case_name} was not selected")
-        # For model-only selection, a sibling that collected a runnable case
-        # owns validation of its manifest aliases.
-        if not testcase_filters and not matches_model and family != MANIFEST["family"]:
-            pytest.skip(f"{case_name} was not selected")
     pytest.fail(
         f"Requested model/testcase filters do not match any collected E2E case: "
-        f"{model_filters}, {testcase_filters}. Use family or exact testcase IDs in combined filters."
+        f"{model_filters}, {testcase_filters}. Use family or exact testcase IDs across families."
     )
 
 
