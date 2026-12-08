@@ -23,7 +23,8 @@ function(_pi05_install_capability enabled)
   install(CODE "${_script}" COMPONENT sdk EXCLUDE_FROM_ALL)
 endfunction()
 
-if(NOT TRTMC_EDGELLM_RELEASE STREQUAL "0.12.0" OR NOT TARGET TensorRTEdgeLLM::Core)
+set(_pi05_edge_releases "0.12.0" "0.12.1")
+if(NOT TRTMC_EDGELLM_RELEASE IN_LIST _pi05_edge_releases OR NOT TARGET TensorRTEdgeLLM::Core)
   _pi05_install_capability(0)
   return()
 endif()
@@ -52,6 +53,9 @@ target_sources(trtmc_model_lerobot_pi05 PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/device_link.cu"
 )
 target_compile_definitions(trtmc_model_lerobot_pi05 PRIVATE TRTMC_PI05_EDGE_012=1)
+if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+  target_compile_definitions(trtmc_model_lerobot_pi05 PRIVATE TRTMC_PI05_EDGE_PATCH_1=1)
+endif()
 target_include_directories(trtmc_model_lerobot_pi05 SYSTEM PRIVATE
   "${_pi05_prefix}/include" "${_pi05_include}" "${_pi05_prefix}/include/tensorrt_edgellm")
 target_link_libraries(trtmc_model_lerobot_pi05 PRIVATE "${_pi05_lib}" TensorRTEdgeLLM::Core)
@@ -68,5 +72,5 @@ add_custom_command(TARGET trtmc_model_lerobot_pi05 POST_BUILD
   VERBATIM
 )
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/edge-0.12.json"
-  "{\"edge_release\":\"0.12.0\",\"policies\":[\"pi05_aloha\",\"pi05_droid\",\"pi05_libero\"]}\n")
+  "{\"edge_release\":\"${TRTMC_EDGELLM_RELEASE}\",\"policies\":[\"pi05_aloha\",\"pi05_droid\",\"pi05_libero\"]}\n")
 _pi05_install_capability(1)
