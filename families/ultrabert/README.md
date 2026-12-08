@@ -14,10 +14,11 @@ The default build profile is 1–192 tokens, bounded by the checkpoint's declare
 
 The checkpoint stores the backbone under `encoder.*` alongside decision heads.
 The builder uses only that prefix. The independent reference instantiates the
-pinned custom `UltrabertModel` and loads those same backbone tensors with
-`strict=True`; no randomly initialized active parameters remain. Custom source
-is used only by the reference, with `transformers==5.16.1` in an isolated family
-environment. The production builder reads weights without executing it.
+reviewable copy of the pinned upstream `UltrabertModel` in `tests/reference/`
+and loads those same backbone tensors with `strict=True`. The eager reference
+reads the checkpoint configuration and SafeTensors weights as data. Both
+the builder and the validation path avoid executing Python from the model
+cache. See [NOTICE](NOTICE) for the encoder source, license, and local changes.
 
 The E2E manifest qualifies lengths 1, 5, 128, 129, and 192, repeated requests,
 ID 0, and invalid inputs against the independent FP32 eager reference at
@@ -30,8 +31,8 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 ```
 
 Install `families/ultrabert/requirements.txt` in the family environment. Set
-`TRTMC_ULTRABERT_MODEL_DIR` to the pinned checkpoint, including its custom
-configuration and modeling Python files, `TRTMC_BINARY` to `trtmc`, and
+`TRTMC_ULTRABERT_MODEL_DIR` to the pinned checkpoint directory,
+`TRTMC_BINARY` to `trtmc`, and
 `TRTMC_RUNTIME_ROOT` to the directory containing the native backend and
 `libtrtmc_model_ultrabert.so`. Without a model directory, the pinned snapshot
 must be locally cached.

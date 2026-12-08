@@ -44,8 +44,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select ultrabert with an explicit E2E selector")
     import torch
-    from transformers import AutoConfig, AutoModel
     from safetensors.torch import load_file
+
+    from .reference.configuration_ultrabert import UltrabertConfig
+    from .reference.modeling_ultrabert import UltrabertModel
 
     model_dir = os.environ.get("TRTMC_ULTRABERT_MODEL_DIR")
     if not model_dir:
@@ -70,8 +72,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     )
     torch.set_num_threads(4)
-    config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
-    reference = AutoModel.from_config(config, trust_remote_code=True, attn_implementation="eager")
+    config = UltrabertConfig.from_dict(
+        json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    )
+    reference = UltrabertModel._from_config(config, attn_implementation="eager")
     tensors = load_file(str(Path(model_dir) / "model.safetensors"), device="cpu")
     reference.load_state_dict(
         {

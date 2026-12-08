@@ -1,2 +1,2 @@
-# Pinned custom checkpoint reference, isolated from other family environments.
+# Pinned dependencies for the local upstream encoder reference.
 transformers==5.16.1
