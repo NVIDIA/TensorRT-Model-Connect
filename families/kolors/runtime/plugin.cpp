@@ -31,8 +31,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto raw = trtmc::kolors::section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(raw.begin(), raw.end());
     trtmc::kolors::RuntimeConfig runtime{config.at("hidden_size").get<std::int32_t>(),
-                                        config.at("vocab_size").get<std::int32_t>(),
-                                        config.at("max_sequence_length").get<std::int32_t>()};
+                                         config.at("vocab_size").get<std::int32_t>(),
+                                         config.at("max_sequence_length").get<std::int32_t>()};
     const auto plan = trtmc::kolors::section(context.reader, "model.plan");
     auto engine =
         context.backend.create_module(plan.data(), plan.size(), trtmc::ModuleCreateOptions{});
