@@ -6,7 +6,6 @@
 import json
 import math
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -74,16 +73,6 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", cases)
 
 
-def _missing_case_names(requested, items):
-    collected = set()
-    for item in items:
-        params = getattr(getattr(item, "callspec", None), "params", {})
-        name = getattr(item, "originalname", "") or ""
-        if re.fullmatch(r"test_.*e2e", name) and params.get("case_name") is not None:
-            collected.add(params["case_name"])
-    return sorted(requested - collected)
-
-
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
     path = Path(value)
@@ -141,12 +130,14 @@ def _logit_cosine(scores: np.ndarray, reference: np.ndarray) -> float:
     return float(np.clip(np.dot(scores_f64, reference_f64) / scale, -1.0, 1.0))
 
 
-def _record_comparison(tmp_path: Path, scores, expected, labels, top: int, checks):
+def _record_comparison(
+    tmp_path: Path, scores, expected, native_label: str, labels, top: int, checks
+):
     native_path = tmp_path / "native-logits.npy"
     reference_path = tmp_path / "reference-logits.npy"
     np.save(native_path, scores)
     np.save(reference_path, expected)
-    record_evidence("native", {"label": labels[top], "top_class": top, "logits": scores})
+    record_evidence("native", {"label": native_label, "top_class": top, "logits": scores})
     ref_top = int(expected.argmax())
     record_evidence(
         "reference",
@@ -188,7 +179,7 @@ def _assert_sdk_consumers(
     expected_labels: list[str],
     expected_vocab: str,
     tmp_path: Path,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], bool]:
     from PIL import Image
 
     native_build = _required_path(
@@ -237,19 +228,12 @@ def _assert_sdk_consumers(
         assert actual["vocabulary_id"] == expected_vocab
         sdk_scores = np.asarray(actual["scores"], dtype=np.float32)
         sdk_diffs[language] = float(np.max(np.abs(sdk_scores - cli_scores)))
-        np.testing.assert_array_equal(sdk_scores, cli_scores)
         outputs.append(actual)
-    assert outputs[0] == outputs[1]
-    return sdk_diffs
+    return sdk_diffs, outputs[0] == outputs[1]
 
 
 @pytest.mark.gpu
-def test_e2e(case_name, request, tmp_path):
-    requested = _values(request.config, "--e2e-testcase")
-    if requested:
-        missing = _missing_case_names(requested, request.session.items)
-        if missing:
-            pytest.fail(f"--e2e-testcase names no E2E case of this session: {', '.join(missing)}")
+def test_e2e(case_name, tmp_path):
     if case_name is None:
         pytest.skip("the E2E selection matches a different family")
     assert case_name == CASE["name"]
@@ -305,19 +289,26 @@ def test_e2e(case_name, request, tmp_path):
     )
     payload = json.loads(result.stdout)
     assert payload["score_kind"] == "logit"
-    assert payload["labels"] == labels
-    assert payload["vocabulary_id"] == "mobilenet_v1"
     scores = np.asarray(payload["scores"], dtype=np.float32)
     assert scores.shape == expected.shape == (1001,)
     assert np.isfinite(scores).all() and np.isfinite(expected).all()
 
-    sdk_diffs = _assert_sdk_consumers(
-        runtime_root, bundle, path, scores, labels, payload["vocabulary_id"], tmp_path
+    sdk_diffs, sdk_pair_equal = _assert_sdk_consumers(
+        runtime_root, bundle, path, scores, labels, "mobilenet_v1", tmp_path
     )
 
     error = float(np.max(np.abs(scores - expected)))
     cosine = _logit_cosine(scores, expected)
     top, ref_top = int(scores.argmax()), int(expected.argmax())
+    payload_labels = payload.get("labels")
+    payload_vocab = payload.get("vocabulary_id")
+    payload_top_class = payload.get("top_class")
+    payload_top_score = payload.get("top_score")
+    top_score_ok = (
+        type(payload_top_score) in (int, float)
+        and math.isfinite(float(payload_top_score))
+        and math.isclose(float(payload_top_score), float(scores[top]), rel_tol=1e-6, abs_tol=1e-6)
+    )
     checks = [
         (
             "max_absolute_logit_error",
@@ -347,22 +338,40 @@ def test_e2e(case_name, request, tmp_path):
             top == ref_top,
         ),
         (
+            "cli_top_class_match",
+            "CLI reported top_class matches argmax",
+            "contract",
+            type(payload_top_class) is int and payload_top_class == top,
+            "==",
+            True,
+            type(payload_top_class) is int and payload_top_class == top,
+        ),
+        (
+            "cli_top_score_match",
+            "CLI reported top_score matches max logit",
+            "contract",
+            top_score_ok,
+            "==",
+            True,
+            top_score_ok,
+        ),
+        (
             "labels_match",
             "Checkpoint label vocabulary match",
             "contract",
-            payload["labels"] == labels,
+            payload_labels == labels,
             "==",
             True,
-            payload["labels"] == labels,
+            payload_labels == labels,
         ),
         (
             "vocabulary_match",
             "Vocabulary identifier match",
             "contract",
-            payload["vocabulary_id"] == "mobilenet_v1",
+            payload_vocab == "mobilenet_v1",
             "==",
             True,
-            payload["vocabulary_id"] == "mobilenet_v1",
+            payload_vocab == "mobilenet_v1",
         ),
         (
             "sdk_c_max_diff",
@@ -382,8 +391,22 @@ def test_e2e(case_name, request, tmp_path):
             0.0,
             sdk_diffs["cpp"] == 0.0,
         ),
+        (
+            "sdk_pair_equal",
+            "C and C++ SDK outputs match",
+            "contract",
+            sdk_pair_equal,
+            "==",
+            True,
+            sdk_pair_equal,
+        ),
     ]
-    _record_comparison(tmp_path, scores, expected, labels, top, checks)
+    native_label = (
+        payload_labels[top]
+        if isinstance(payload_labels, list) and top < len(payload_labels)
+        else ""
+    )
+    _record_comparison(tmp_path, scores, expected, native_label, labels, top, checks)
     assert all(check[-1] for check in checks), checks
     print(
         f"MobileNetV1 FP32: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "

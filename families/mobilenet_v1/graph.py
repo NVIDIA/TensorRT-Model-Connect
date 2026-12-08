@@ -20,7 +20,10 @@ def compute_padding(
     *,
     tf_padding: bool,
 ) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Return ((pad_top, pad_left), (pad_bottom, pad_right)) matching MobileNetV1ConvLayer."""
+    """Return ((pad_top, pad_left), (pad_bottom, pad_right)) matching MobileNetV1ConvLayer.
+
+    Adapted from Transformers v5.2.0 modeling_mobilenet_v1.py (Apache-2.0); see NOTICE.
+    """
     if not tf_padding:
         pad = (kernel_size - 1) // 2
         return (pad, pad), (pad, pad)

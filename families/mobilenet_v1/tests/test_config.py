@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from families.mobilenet_v1.checkpoint import (
+    _require_safe_torch_version,
     compute_conv_specs,
     expected_weight_shapes,
     fold_batch_norm,
@@ -237,6 +238,15 @@ def test_safetensors_weight_validation(metadata):
     safetensors.save_file(extra, str(path / "model.safetensors"))
     with pytest.raises(ValueError, match="tensor names mismatch"):
         load_folded_weights(path, cfg)
+
+
+def test_bin_loader_rejects_unpatched_torch_versions():
+    _require_safe_torch_version("2.6.0")
+    _require_safe_torch_version("2.12.0+cu130")
+    _require_safe_torch_version("2.15.0a0+875d815")
+    for old in ("2.5.1", "2.0.0+cu118", "1.13.1", "unknown"):
+        with pytest.raises(RuntimeError):
+            _require_safe_torch_version(old)
 
 
 def test_unsupported_build_requests_rejected(metadata):

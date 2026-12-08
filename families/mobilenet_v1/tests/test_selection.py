@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from .conftest import pytest_collection_modifyitems
-from .test_e2e import CASE, _missing_case_names, _selected_case_names
+from .test_e2e import CASE, _selected_case_names
+from .test_e2e import test_e2e as run_e2e
 
 
 def test_named_family_rejects_unknown_case():
@@ -19,19 +20,6 @@ def test_other_families_are_ignored():
     assert _selected_case_names({"another-family"}, {CASE["name"]}) == []
     assert _selected_case_names(set(), {"other-case"}) == []
     assert _selected_case_names({"mobilenet_v1"}, {CASE["name"]}) == [CASE["name"]]
-
-
-def test_case_filter_distinguishes_other_families_from_typos():
-    def item(name):
-        return SimpleNamespace(
-            originalname="test_e2e",
-            callspec=SimpleNamespace(
-                params={"case_name": name},
-            ),
-        )
-
-    assert _missing_case_names({"other-case"}, [item(None), item("other-case")]) == []
-    assert _missing_case_names({"typo"}, [item(None), item("other-case")]) == ["typo"]
 
 
 def test_collection_hook_rejects_typo_and_allows_other_family():
@@ -47,6 +35,11 @@ def test_collection_hook_rejects_typo_and_allows_other_family():
         originalname="test_e2e",
         callspec=SimpleNamespace(params={"case_name": "other-case"}, id="other-case"),
     )
+    sibling_manifest_case = SimpleNamespace(
+        path=other_path,
+        originalname="test_e2e",
+        callspec=SimpleNamespace(params={"manifest": "m", "case": "c"}, id="sibling-case-id"),
+    )
     cfg_typo = SimpleNamespace(getoption=lambda opt: ["typo"] if opt == "--e2e-testcase" else [])
     with pytest.raises(pytest.UsageError, match="typo"):
         pytest_collection_modifyitems(cfg_typo, [own_item, other_item])
@@ -56,9 +49,19 @@ def test_collection_hook_rejects_typo_and_allows_other_family():
     )
     pytest_collection_modifyitems(cfg_other, [own_item, other_item])
 
+    cfg_sibling_id = SimpleNamespace(
+        getoption=lambda opt: ["sibling-case-id"] if opt == "--e2e-testcase" else []
+    )
+    pytest_collection_modifyitems(cfg_sibling_id, [own_item, sibling_manifest_case])
+
     cfg_bad_model = SimpleNamespace(
         getoption=lambda opt: ["unknown-model"] if opt == "--e2e-model" else None
     )
     with pytest.raises(pytest.UsageError, match="unknown-model"):
         pytest_collection_modifyitems(cfg_bad_model, [own_item])
     pytest_collection_modifyitems(cfg_bad_model, [own_item, other_item])
+
+
+def test_placeholder_case_skips_cleanly(tmp_path):
+    with pytest.raises(pytest.skip.Exception, match="different family"):
+        run_e2e(None, tmp_path)

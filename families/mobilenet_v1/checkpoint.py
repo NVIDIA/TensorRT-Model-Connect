@@ -380,7 +380,10 @@ def read_config(model_dir: Path) -> MobileNetV1Config:
 
 
 def compute_conv_specs(cfg: MobileNetV1Config) -> tuple[ConvLayerSpec, ...]:
-    """Compute the 27 Conv2d+BatchNorm2d layer specs matching MobileNetV1Model."""
+    """Compute the 27 Conv2d+BatchNorm2d layer specs matching MobileNetV1Model.
+
+    Adapted from Transformers v5.2.0 modeling_mobilenet_v1.py (Apache-2.0); see NOTICE.
+    """
     depth = BASE_DEPTH
     out_channels = max(int(depth * cfg.depth_multiplier), cfg.min_depth)
     if not (1 <= out_channels <= MAX_CHANNELS):
@@ -473,6 +476,27 @@ def fold_batch_norm(
     return np.ascontiguousarray(folded_weight), np.ascontiguousarray(folded_bias)
 
 
+def _require_safe_torch_version(version_str: str) -> None:
+    """Require PyTorch >= 2.6 before loading .bin files with weights_only=True."""
+    base = version_str.split("+", 1)[0]
+    parts = []
+    for token in base.split(".")[:2]:
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            raise RuntimeError(f"Unrecognized PyTorch version for .bin loading: {version_str!r}")
+        parts.append(int(digits))
+    if len(parts) < 2 or tuple(parts) < (2, 6):
+        raise RuntimeError(
+            f"Loading pytorch_model.bin requires PyTorch >= 2.6 (found {version_str}); "
+            "upgrade PyTorch or convert the checkpoint to model.safetensors"
+        )
+
+
 def _read_raw_tensors(
     model_dir: Path, expected: dict[str, tuple[int, ...]], optional_batches: set[str]
 ) -> dict[str, np.ndarray]:
@@ -504,6 +528,7 @@ def _read_raw_tensors(
     if bin_path.is_file():
         import torch
 
+        _require_safe_torch_version(torch.__version__)
         state = torch.load(str(bin_path), map_location="cpu", weights_only=True)
         if not isinstance(state, dict):
             raise ValueError("MobileNetV1 pytorch_model.bin must contain a state dict")
