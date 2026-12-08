@@ -221,6 +221,12 @@ distributed under the Apache License 2.0 with the rest of the project:
   scientific table with invented values, rendered for structure-recognition
   parity testing; no external document or model output is embedded
 
+## BiT-50 classification fixture
+
+- `families/bit/tests/data/chelsea.png` — Stefan van der Walt's photograph of Chelsea, distributed under
+  CC0 1.0 as documented by [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
+  Byte-identical to [the scikit-image v0.25.2 fixture](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/chelsea.png).
+
 ## Project overview media
 
 The following project overview images and animation were supplied by the
