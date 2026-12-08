@@ -317,3 +317,18 @@ def test_latent_seed_becomes_a_noise_file_or_is_dropped_and_reported(tmp_path):
     body = client.post("/v1/tasks/generate_image", json={"request": {"prompt": "cat", "latent_seed": 3}}).json()
     assert body["trtmc_observation"]["latent_replay"] is False and "latent_seed" not in plain.requests[0]
     assert "latent_replay" not in client.post("/v1/tasks/generate_image", json={"request": {"prompt": "c"}}).json()["trtmc_observation"]
+
+
+@pytest.mark.parametrize("base,override", [
+    ({"prompt": "default"}, {"token_ids": [12, 45]}),
+    ({"token_ids": [12, 45]}, {"prompt": "override"}),
+])
+def test_token_scores_replaces_the_catalog_text_source(tmp_path, base, override):
+    backend = FakeBackend("token_scores")
+    config = ServingConfig(base_request=base, records=tmp_path / "records.jsonl", scratch=tmp_path / "scratch")
+    client = TestClient(create_app(backend, config))
+
+    response = client.post("/v1/tasks/token_scores", json={"request": override})
+
+    assert response.status_code == 200
+    assert backend.requests[0]["request"] == override

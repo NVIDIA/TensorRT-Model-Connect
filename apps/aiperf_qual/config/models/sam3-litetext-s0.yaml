@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/sam3_lite_text/reference/adapter.py
+  requirements: families/sam3_lite_text/tests/requirements.txt
+  mode: eager
+absolute: [sam3_lite_text_parity]
+benchmarks:
+  sam3_lite_text_parity:
+    suite: sam3-litetext-fixed-image-parity
+    metric: prompted_mask_parity
+    gate: {min_mask_iou: 0.995}
+    suite_definition:
+      suite: sam3-litetext-fixed-image-parity
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/sam3_lite_text/reference/inputs.py
+      selection: {method: first, count: 2}

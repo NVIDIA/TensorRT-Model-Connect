@@ -580,3 +580,24 @@ def test_pose_parity_compares_refined_poses_scores_and_their_ranking():
     ok, message = gold_metrics.pose_parity(swapped, native, {"max_score_abs_error": 1.0})
     assert ok is False and "ranking differs" in message
     assert gold_metrics.pose_parity({}, native, {})[0] is None
+
+
+def test_prompted_mask_parity_preserves_empty_cases_and_checks_foreground():
+    empty = {"num_masks": 0, "height": 1, "width": 2, "masks": [], "mask_kind": "binary"}
+    left = {**empty, "num_masks": 1, "masks": [1, 0]}
+    right = {**left, "masks": [0, 1]}
+    gate = {"min_mask_iou": 0.995}
+    assert gold_metrics.prompted_mask_parity(empty, empty, gate)[0] is True
+    assert gold_metrics.prompted_mask_parity(left, empty, gate)[0] is False
+    assert gold_metrics.prompted_mask_parity(left, right, gate)[0] is False
+    assert gold_metrics.prompted_mask_parity(left, left, gate)[0] is True
+    assert gold_metrics.prompted_mask_parity(left, {**left, "width": 3}, gate)[0] is None
+
+
+def test_rouge_l_scores_summary_order_and_missing_output():
+    problems = [{"gold": "The trees shade the park."}] * 3
+    observations = {0: {"text": "The trees shade the park."}, 1: {"text": "Park shade trees."}}
+    exact, partial, missing = gold_metrics.rouge_l_units(problems, observations)
+    assert exact == 100.0
+    assert 0 < partial < exact
+    assert missing == 0

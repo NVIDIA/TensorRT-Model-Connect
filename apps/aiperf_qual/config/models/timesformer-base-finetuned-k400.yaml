@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/timesformer/reference/adapter.py
+  requirements: families/timesformer/requirements.txt
+  mode: eager
+absolute: [timesformer_logit_parity]
+benchmarks:
+  timesformer_logit_parity:
+    suite: timesformer-ordered-clip-parity
+    metric: vector_parity
+    gate: {field: logits, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: timesformer-ordered-clip-parity
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/timesformer/reference/inputs.py
+      selection: {method: first, count: 2}

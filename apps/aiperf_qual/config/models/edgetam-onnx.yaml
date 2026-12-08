@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/edgetam/reference/adapter.py
+  requirements: families/edgetam/requirements.txt
+  precision: fp32
+  mode: eager
+coverage: RefCOCO point-mask quality versus FP32 ONNX Runtime on CPU
+performance:
+  suite: {from_benchmark: refcoco-point-masks}
