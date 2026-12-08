@@ -138,6 +138,24 @@ struct VocabularyScoresStorage final : ResultStorage {
     std::vector<trtmc_feature_token_v1> positions;
     trtmc_vocabulary_scores_view_v1 view{};
 };
+struct RegionPretrainingScoresStorage final : ResultStorage {
+    RegionPretrainingScoresStorage(internal::RegionPretrainingScoresResult result,
+                                   uint64_t input_rows)
+        : logits(std::move(result.token_logits)), relations(std::move(result.relation_scores)) {
+        view.token_logits = matrix_view(logits);
+        result_require(logits.rows == input_rows, "pretraining logits must cover all input rows");
+        const auto& scores = relations.result;
+        result_require(scores.kind == internal::ScoreKind::Logit && !scores.scores.empty() &&
+                           scores.labels.size() == scores.scores.size(),
+                       "pretraining relation head must return explicit labeled logits");
+        for (const auto& label : scores.labels)
+            result_require(!label.empty(), "pretraining relation labels must be nonempty");
+        fill_label_scores_view(relations, &view.relation_scores);
+    }
+    internal::FloatMatrix logits;
+    LabelScoresStorage relations;
+    trtmc_region_pretraining_scores_view_v1 view{};
+};
 struct ReplacedTokenScoresStorage final : ResultStorage {
     explicit ReplacedTokenScoresStorage(internal::ReplacedTokenScoresResult result)
         : value(std::move(result)), tokens(token_views(value.tokens)) {
@@ -390,6 +408,49 @@ convert(const trtmc_text_pair_to_pretraining_relation_scores_request_v1& input) 
     return {string_view(input.first), string_view(input.second)};
 }
 
+internal::TextRegionFeaturesToPretrainingScoresRequest
+convert(const trtmc_text_region_features_to_pretraining_scores_request_v1& input) {
+    const auto ids = checked_span(input.token_ids.data, input.token_ids.size);
+    const auto features = checked_span(input.region_features.data, input.region_features.count);
+    const auto rows = input.region_features.rows, columns = input.region_features.columns;
+    require(!ids.empty() && rows > 0 && columns > 0,
+            "pretraining input requires text tokens and visual region features");
+    checked_size(rows, columns);
+    require(features.size() == rows * columns, "region features do not match the input shape");
+    require(rows <= std::numeric_limits<uint64_t>::max() - ids.size(),
+            "combined text and region sequence is too large");
+
+    const auto mask = [](trtmc_feature_u8_view view, uint64_t size) {
+        auto values = checked_span(view.data, view.size);
+        require(values.empty() || values.size() == size, "pretraining mask length mismatch");
+        for (const auto value : values)
+            require(value <= 1, "pretraining mask must contain zero or one");
+        return values;
+    };
+    const auto segments = [](trtmc_i64_view view, uint64_t size) {
+        auto values = checked_span(view.data, view.size);
+        require(values.empty() || values.size() == size, "pretraining segment length mismatch");
+        return values;
+    };
+    const auto alignment = checked_span(input.alignment.data, input.alignment.size);
+    if (input.alignment_columns != 0)
+        checked_size(rows, input.alignment_columns);
+    require(alignment.size() == rows * input.alignment_columns,
+            "pretraining alignment shape mismatch");
+    for (const auto index : alignment)
+        require(index == -1 || (index >= 0 && static_cast<uint64_t>(index) < ids.size()),
+                "pretraining alignment index is out of range");
+
+    return {ids,
+            mask(input.text_attention_mask, ids.size()),
+            segments(input.text_segment_ids, ids.size()),
+            {features, rows, columns},
+            mask(input.region_attention_mask, rows),
+            segments(input.region_segment_ids, rows),
+            alignment,
+            input.alignment_columns};
+}
+
 internal::TextToReplacedTokenScoresRequest
 convert(const trtmc_text_to_replaced_token_scores_request_v1& input) {
     return {text_source(input.text)};
@@ -592,7 +653,11 @@ trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* input,
             for (const auto& label : result.labels)
                 result_require(!label.empty(), "entity relation labels must be nonempty");
         }
-        *out = make_result<Storage>(std::move(result));
+        if constexpr (std::is_same_v<Interface, internal::ITextRegionFeaturesToPretrainingScores>)
+            *out = make_result<Storage>(std::move(result),
+                                        request.token_ids.size() + request.region_features.rows);
+        else
+            *out = make_result<Storage>(std::move(result));
     });
 }
 
@@ -678,6 +743,15 @@ const trtmc_text_pair_to_pretraining_relation_scores_api_v1
             trtmc_text_pair_to_pretraining_relation_scores_request_v1, LabelScoresStorage>,
         label_scores_result_view};
 static_assert(offsetof(trtmc_text_pair_to_pretraining_relation_scores_api_v1, header) == 0);
+
+const trtmc_text_region_features_to_pretraining_scores_api_v1
+    text_region_features_to_pretraining_scores_api = {
+        {1, 0, sizeof(trtmc_text_region_features_to_pretraining_scores_api_v1)},
+        run<internal::ITextRegionFeaturesToPretrainingScores,
+            trtmc_text_region_features_to_pretraining_scores_request_v1,
+            RegionPretrainingScoresStorage>,
+        result_view<RegionPretrainingScoresStorage, trtmc_region_pretraining_scores_view_v1>};
+static_assert(offsetof(trtmc_text_region_features_to_pretraining_scores_api_v1, header) == 0);
 
 const trtmc_text_to_replaced_token_scores_api_v1 text_to_replaced_token_scores_api = {
     {1, 0, sizeof(trtmc_text_to_replaced_token_scores_api_v1)},
@@ -1113,6 +1187,8 @@ const TaskBinding bindings[] = {
     {internal::ITextPairToPretrainingRelationScores::kTask, 1, 0,
      &text_pair_to_pretraining_relation_scores_api.header},
     {internal::ITextEntityPairToRelationScores::kTask, 1, 0, &entity_relation_api.header},
+    {internal::ITextRegionFeaturesToPretrainingScores::kTask, 1, 0,
+     &text_region_features_to_pretraining_scores_api.header},
     {internal::ITextToReplacedTokenScores::kTask, 1, 0, &text_to_replaced_token_scores_api.header},
     {internal::ITextPredictionPositionsToTokenScores::kTask, 1, 0,
      &text_prediction_positions_to_token_scores_api.header},

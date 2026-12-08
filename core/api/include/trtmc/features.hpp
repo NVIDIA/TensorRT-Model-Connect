@@ -81,6 +81,16 @@ struct TextEntityPairToRelationScoresRequest {
     std::string text;
     EntityByteSpan subject, object;
 };
+struct TextRegionFeaturesToPretrainingScoresRequest {
+    Span<const int64_t> token_ids;
+    Span<const uint8_t> text_attention_mask;
+    Span<const int64_t> text_segment_ids;
+    FloatMatrixView region_features;
+    Span<const uint8_t> region_attention_mask;
+    Span<const int64_t> region_segment_ids;
+    Span<const int64_t> alignment;
+    uint64_t alignment_columns{0};
+};
 struct TextToReplacedTokenScoresRequest {
     TextSource text;
 };
@@ -213,6 +223,31 @@ class VocabularyScoresResult : public detail::FeatureResultOwner<trtmc_vocabular
         return {view_.positions, static_cast<std::size_t>(view_.position_count)};
     }
     std::string_view vocabulary_id() const { return detail::string_view(view_.vocabulary_id); }
+};
+
+class RegionPretrainingScoresResult
+    : public detail::FeatureResultOwner<trtmc_region_pretraining_scores_view_v1> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    FloatMatrixView token_logits() const noexcept {
+        return detail::feature_matrix(view_.token_logits);
+    }
+    Span<const float> relation_scores() const noexcept {
+        const auto& relation = view_.relation_scores;
+        return {relation.scores, static_cast<std::size_t>(relation.count)};
+    }
+    std::vector<std::string_view> relation_labels() const {
+        const auto& labels = view_.relation_scores.labels;
+        std::vector<std::string_view> names;
+        names.reserve(static_cast<std::size_t>(labels.size));
+        for (std::uint64_t i = 0; i < labels.size; ++i)
+            names.push_back(detail::string_view(labels.data[i]));
+        return names;
+    }
+    std::uint32_t relation_score_kind() const noexcept { return view_.relation_scores.kind; }
+    std::string_view relation_vocabulary_id() const {
+        return detail::string_view(view_.relation_scores.vocabulary_id);
+    }
 };
 
 struct RankedTokenCandidate {
@@ -530,6 +565,17 @@ inline trtmc_text_pair_to_pretraining_relation_scores_request_v1
 feature_request(const TextPairToPretrainingRelationScoresRequest& input) {
     return {c_string(input.first), c_string(input.second)};
 }
+inline trtmc_text_region_features_to_pretraining_scores_request_v1
+feature_request(const TextRegionFeaturesToPretrainingScoresRequest& input) {
+    return {{input.token_ids.data(), input.token_ids.size()},
+            {input.text_attention_mask.data(), input.text_attention_mask.size()},
+            {input.text_segment_ids.data(), input.text_segment_ids.size()},
+            input.region_features.c_view(),
+            {input.region_attention_mask.data(), input.region_attention_mask.size()},
+            {input.region_segment_ids.data(), input.region_segment_ids.size()},
+            {input.alignment.data(), input.alignment.size()},
+            input.alignment_columns};
+}
 inline trtmc_text_to_replaced_token_scores_request_v1
 feature_request(const TextToReplacedTokenScoresRequest& input) {
     return {wire_text_source(input.text)};
@@ -683,6 +729,12 @@ struct TextPairToPretrainingRelationScoresTraits {
     using Result = LabelScoresResult;
     using Table = trtmc_text_pair_to_pretraining_relation_scores_api_v1;
 };
+struct TextRegionFeaturesToPretrainingScoresTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_REGION_FEATURES_TO_PRETRAINING_SCORES;
+    using Request = TextRegionFeaturesToPretrainingScoresRequest;
+    using Result = RegionPretrainingScoresResult;
+    using Table = trtmc_text_region_features_to_pretraining_scores_api_v1;
+};
 struct TextEntityPairToRelationScoresTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES;
     using Request = TextEntityPairToRelationScoresRequest;
@@ -779,6 +831,8 @@ using TitleBodyToEmbedding = detail::FeatureTask<detail::TitleBodyToEmbeddingTra
 using MaskedTextToTokenScores = detail::FeatureTask<detail::MaskedTextToTokenScoresTraits>;
 using TextPairToPretrainingRelationScores =
     detail::FeatureTask<detail::TextPairToPretrainingRelationScoresTraits>;
+using TextRegionFeaturesToPretrainingScores =
+    detail::FeatureTask<detail::TextRegionFeaturesToPretrainingScoresTraits>;
 using TextEntityPairToRelationScores =
     detail::FeatureTask<detail::TextEntityPairToRelationScoresTraits>;
 using TextToReplacedTokenScores = detail::FeatureTask<detail::TextToReplacedTokenScoresTraits>;

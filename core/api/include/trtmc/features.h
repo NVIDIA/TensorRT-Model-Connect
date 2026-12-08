@@ -384,6 +384,41 @@ typedef struct {
                                           trtmc_error**);
 } trtmc_text_pair_to_pretraining_relation_scores_api_v1;
 
+/* One tokenized text sequence followed by visual regions. Optional masks contain
+ * 0 (masked) or 1 (visible); omitted masks mean all visible. Omitted segment
+ * IDs use checkpoint defaults. Alignment, when present, has one row per region
+ * with zero-based text token indices and -1 for unused slots. Buffers are
+ * borrowed for the duration of run. */
+typedef struct {
+    trtmc_i64_view token_ids;
+    trtmc_feature_u8_view text_attention_mask;
+    trtmc_i64_view text_segment_ids;
+    trtmc_f32_matrix_view_v1 region_features;
+    trtmc_feature_u8_view region_attention_mask;
+    trtmc_i64_view region_segment_ids;
+    trtmc_i64_view alignment;
+    uint64_t alignment_columns;
+} trtmc_text_region_features_to_pretraining_scores_request_v1;
+
+/* Vocabulary logits have one row per input token and then one row per region,
+ * including masked rows. Relation scores are raw logits with explicit labels.
+ * The result owns all view data. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 token_logits;
+    trtmc_label_scores_view_v1 relation_scores;
+} trtmc_region_pretraining_scores_view_v1;
+
+#define TRTMC_TASK_TEXT_REGION_FEATURES_TO_PRETRAINING_SCORES                                      \
+    "text_region_features_to_pretraining_scores"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(
+        trtmc_model*, const trtmc_text_region_features_to_pretraining_scores_request_v1*,
+        const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
+                                          trtmc_region_pretraining_scores_view_v1*, trtmc_error**);
+} trtmc_text_region_features_to_pretraining_scores_api_v1;
+
 #define TRTMC_TASK_TEXT_TO_REPLACED_TOKEN_SCORES "text_to_replaced_token_scores"
 typedef struct {
     trtmc_api_header header;
