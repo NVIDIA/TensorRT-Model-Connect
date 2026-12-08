@@ -1,10 +1,15 @@
 # Muse-Glimmer with Edge-LLM
 
 The `muse_glimmer` family owns complete-network offload, argument mapping,
-engine assets, runtime orchestration, and validation. Edge-enabled builds use the 0.12 SDK by default.
+engine assets, runtime orchestration, and validation. During the patch
+migration, Edge-enabled builds use 0.12.0 by default.
+For 0.12.1, configure `-DTRTMC_EDGELLM_RELEASE=0.12.1` and rebuild the bundle.
 To select the earlier SDK, set `-DTRTMC_EDGELLM_RELEASE=0.11.0`.
 
 ## Edge 0.12
+
+For per-release results, including the distinction between a successful build
+and qualified inference, see the [Muse qualification table](../../../website/docs/models-recipes/muse-glimmer-edge-llm.md#0121-qualification).
 
 Muse needs both `-DTRTMC_EDGELLM_ONNX=ON` and
 `-DTRTMC_EDGELLM_ALL_KERNELS=ON`. Follow the
@@ -17,8 +22,11 @@ A packaged runner uses its own SDK. For a standalone runner, set
 `CMAKE_PREFIX_PATH` to the Model Connect SDK installation containing
 `share/trtmc/edge-llm.json`. Use an isolated Python environment
 with the matching 0.12 exporter (wheel or source installation), Transformers
-5.17.0 and the same TensorRT version as the SDK. Pass its absolute interpreter
-path to the family; the wheel alone does not provide the native runtime. For example:
+5.17.0 and the same TensorRT version as the SDK. The family probes the
+current interpreter by default. For an isolated exporter, pass its absolute
+interpreter path. The published 0.12.1 Python wheel includes runtime libraries,
+but not the C++ headers and static libraries required to build this adapter.
+For example:
 
 ```sh
 trtmc muse_glimmer build /models/muse-nvfp4 \
@@ -34,7 +42,7 @@ family's native TensorRT implementation. Neither a change in precision nor
 dropping the draft is a valid fallback.
 
 The prepared NVFP4 checkpoint is **text-only**. Ordinary decoding and both
-documented DFlash pairs have run through the 0.12 Edge backend. This is not
+documented DFlash pairs have run through the 0.12.0 Edge backend. This is not
 a lossless speculative-decoding or accuracy claim. In particular the released
 runner can return different greedy outputs with and without speculation on
 the same V1 or V2 paired engine. Thinking mode also affects the output boundary:
@@ -54,7 +62,9 @@ trtmc muse_glimmer build /models/Muse-Glimmer-30B \
   -o muse-media.bundle
 ```
 
-The six documented combinations below built and ran through both Model Connect
+### Edge 0.12.0 validation
+
+On 0.12.0, the six target and chain combinations below built and ran through both Model Connect
 routes at batch 1 and TP1. The results are for the tested checkpoints, prompts
 and profile, not for every GPU, prompt, or sampling mode.
 
