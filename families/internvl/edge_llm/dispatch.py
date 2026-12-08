@@ -279,6 +279,12 @@ def build(request, writer, native) -> None:
             # Edge preparation did not touch writer; publication cannot fallback.
             if adapter is not None:
                 edge_llm.publish(request, writer, files, marker)
+                if release == "0.12.1" and weight_format == "fp8":
+                    _LOG.warning(
+                        "InternVL prepared FP8: the Edge 0.12.1 bundle is runnable, "
+                        "but raw-text accuracy did not meet the qualification threshold "
+                        "for the tested checkpoints."
+                    )
                 log_path.unlink()
                 return
             log_path.unlink()  # A platform non-match is not an Edge failure.
