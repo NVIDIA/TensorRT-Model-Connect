@@ -16,9 +16,19 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 FAMILY = "canine"
-MANIFEST_PATH = Path(__file__).parent / "manifests/canine-c.json"
-MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFEST_PATHS = sorted((Path(__file__).parent / "manifests").glob("*.json"))
+MANIFESTS = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in MANIFEST_PATHS}
+# Case name -> (manifest file name, case).
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# NVIDIA B300, TensorRT 11.4.0.106: 266 character rows and two pooler vectors of the
+# fp32 engine had maximum error 5.08e-6. Swapping token order or substituting the
+# final character CLS for the pooler gave errors of at least 0.809. A case may set
+# its own bound (``max_relative_l2``).
+_RELATIVE_L2 = 0.0004
 TOKEN_TASK = "text_to_token_features"
 POOL_TASK = "text_to_pooled_features"
 
@@ -40,19 +50,27 @@ def pytest_generate_tests(metafunc):
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _selectors(config.getoption("--e2e-testcase"))
-    owned = {FAMILY, MANIFEST["name"], *CASES}
+    names = {manifest["name"] for manifest in MANIFESTS.values()}
+    owned = {FAMILY, *names, *CASES}
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(metafunc.function, "trtmc_variant", None)
     matched = [
         name
-        for name in CASES
-        if (not models or name in models or {FAMILY, MANIFEST["name"]} & models)
+        for name, (source, _) in CASES.items()
+        if (variant is None or _variant(MANIFESTS[source]) == variant)
+        and (not models or name in models or {FAMILY, MANIFESTS[source]["name"]} & models)
         and (not cases or name in cases)
     ]
-    if not matched and models & owned:
+    if not matched and models & owned and variant is None:
         raise pytest.UsageError("The explicit CANINE model and testcase selection matched no cases")
     enabled = models or cases
     params = matched if enabled else []
     # Keep one marked case available to check unmatched testcase-only requests at runtime.
     metafunc.parametrize("case_name", params or [None])
+
+
+def _variant(manifest):
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def _required_path(variable):
@@ -63,36 +81,49 @@ def _required_path(variable):
     return path
 
 
-@pytest.fixture(scope="module")
-def checkpoint():
+def _checkpoint(manifest):
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=manifest["hf_id"],
+            revision=manifest["hf_revision"],
             local_files_only=True,
         )
     )
 
 
 @pytest.fixture(scope="module")
-def bundle(request, tmp_path_factory):
-    model_dir = request.getfixturevalue("checkpoint")
-    path = tmp_path_factory.mktemp("canine_bundle") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir,
-                path,
-                FAMILY,
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return path
+def checkpoint():
+    return _checkpoint(next(iter(MANIFESTS.values())))
+
+
+@pytest.fixture(scope="module")
+def bundles(tmp_path_factory):
+    """One bundle per manifest, built on first use."""
+    built = {}
+
+    def bundle(source):
+        if source not in built:
+            manifest = MANIFESTS[source]
+            path = tmp_path_factory.mktemp("canine_bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        _checkpoint(manifest),
+                        path,
+                        FAMILY,
+                        manifest["task"],
+                        manifest["precision"],
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                        quantization=manifest.get("quantization"),
+                    )
+                )
+            built[source] = path
+        return built[source]
+
+    return bundle
 
 
 def _native_features(bundle_path, task, *source):
@@ -127,7 +158,7 @@ def reference(checkpoint):
     )
 
 
-def _compare(tmp_path, name, actual, expected):
+def _compare(tmp_path, name, actual, expected, limit):
     assert actual.shape == expected.shape and actual.size
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
     actual_rows = np.atleast_2d(actual).astype(np.float64)
@@ -135,10 +166,7 @@ def _compare(tmp_path, name, actual, expected):
     reference_norms = np.linalg.norm(expected_rows, axis=1)
     assert np.all(reference_norms > 0)
     error = float(np.max(np.linalg.norm(actual_rows - expected_rows, axis=1) / reference_norms))
-    # NVIDIA B300, TensorRT 11.4.0.106: 266 character rows and two pooler
-    # vectors had maximum error 5.08e-6. Swapping token order or substituting
-    # the final character CLS for the pooler gave errors of at least 0.809.
-    limit = 0.0004
+    print(f"CANINE {name}: max_row_relative_l2={error:.6g} (bound {limit})")
     native_file = tmp_path / f"{name}_native.npy"
     reference_file = tmp_path / f"{name}_reference.npy"
     np.save(native_file, actual)
@@ -181,6 +209,22 @@ def _known_testcases(items):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_fp16_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name, request, tmp_path):
     if case_name is None:
         selected = _selectors(request.config.getoption("--e2e-testcase"))
         if (
@@ -195,9 +239,10 @@ def test_reference_e2e(case_name, request, tmp_path):
     import torch
 
     assert torch.cuda.is_available(), "selected CANINE E2E requires one CUDA GPU"
-    case = CASES[case_name]
+    source, case = CASES[case_name]
+    manifest = MANIFESTS[source]
     prompt = case["prompt"]
-    record_evidence("inputs", {"prompt": prompt, "source": MANIFEST_PATH.name})
+    record_evidence("inputs", {"prompt": prompt, "source": source})
     tokenizer, model = request.getfixturevalue("reference")
     inputs = (
         tokenizer(prompt, return_tensors="pt", padding=True, pad_to_multiple_of=4)
@@ -206,18 +251,18 @@ def test_reference_e2e(case_name, request, tmp_path):
     )
     valid_length = int(inputs["attention_mask"].sum())
     token_ids = inputs["input_ids"][0, :valid_length].tolist()
-    if case_name == "canine-c-multilingual":
-        assert valid_length == MANIFEST["max_sequence_length"] and valid_length % 4 == 3
+    if len(prompt) >= 2:
+        assert valid_length == manifest["max_sequence_length"] and valid_length % 4 == 3
     else:
         assert valid_length == 3 and inputs["input_ids"].shape[-1] == 4
-    bundle_path = request.getfixturevalue("bundle")
+    bundle_path = request.getfixturevalue("bundles")(source)
     with evidence_stage("reference"):
         with torch.inference_mode():
             expected = model(**inputs)
     with evidence_stage("native"):
         native_tokens = _native_features(bundle_path, TOKEN_TASK, "--text", prompt)
         native_pool = _native_features(bundle_path, POOL_TASK, "--text", prompt)
-        if case_name == "canine-c-short-pooler":
+        if len(prompt) < 2:
             native_raw = _native_features(
                 bundle_path, TOKEN_TASK, "--token-ids", json.dumps(token_ids)
             )
@@ -248,5 +293,6 @@ def test_reference_e2e(case_name, request, tmp_path):
         "reference",
         {"reference_ids": token_ids, "characters": reference_rows, "pooled": reference_pooled},
     )
-    _compare(tmp_path, "Character hidden states", native_rows, reference_rows)
-    _compare(tmp_path, "CLS pooler output", native_pooled, reference_pooled)
+    limit = case.get("max_relative_l2", _RELATIVE_L2)
+    _compare(tmp_path, "Character hidden states", native_rows, reference_rows, limit)
+    _compare(tmp_path, "CLS pooler output", native_pooled, reference_pooled, limit)

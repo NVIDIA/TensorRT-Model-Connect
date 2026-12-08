@@ -7,7 +7,7 @@ Oracles (one per case):
 
 * ``token_exact``: the float32 bundle generates exactly the token IDs of greedy decoding
   with the float32 transformers model (TF32 off on both sides; one forward pass of the whole
-  sequence per token, see ``_greedy_reference``), and its text is the reference tokenizer's
+  sequence per token, see ``decode_tokens``), and its text is the reference tokenizer's
   decoding of those IDs.
 * ``sampling_support``: seeded sampling repeats for the same seed, and every sampled
   token is one that transformers' sampling allows at its step: its temperature,
@@ -286,24 +286,6 @@ def _sdk(build_dir: Path, runtime_root: Path, bundle: Path, mode: str, source: s
     return outputs
 
 
-def _greedy_reference(model, prompt_ids: list[int], max_new_tokens: int, torch) -> list[int]:
-    """Greedy decoding with one forward pass of the whole sequence per new token.
-
-    OpenAIGPTLMHeadModel has no KV cache. transformers 5.2.0 ``generate()`` nevertheless
-    passes, from its second step on, the cached-decoding ``position_ids`` of the newest token
-    alone together with the whole sequence, and the model then adds that one position
-    embedding to every token (README, "Validation"). The forward pass of the whole sequence
-    with the default positions is the model's own definition.
-    """
-    sequence = list(prompt_ids)
-    with torch.inference_mode():
-        for _ in range(max_new_tokens):
-            logits = model(torch.tensor([sequence], device="cuda")).logits[0, -1]
-            # torch.argmax takes the first maximum, as the native greedy sampler does.
-            sequence.append(int(torch.argmax(logits)))
-    return sequence[len(prompt_ids):]
-
-
 def _sampling_support(model, prompt_ids: list[int], native_ids: list[int], case: dict, torch):
     """Per sampled token: whether transformers' sampling processors keep it at its step."""
     from transformers.generation.logits_process import (
@@ -422,7 +404,9 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
     native_file = _artifact(tmp_path / "native.json", {"token_ids": native_ids, "text": native["text"]})
     if case["oracle"] == "token_exact":
         with evidence_stage("reference"):
-            reference_ids = _greedy_reference(model, prompt_ids, case["max_new_tokens"], torch)
+            from families.openai_gpt.reference.decoding import decode_tokens
+
+            reference_ids = decode_tokens(model, prompt_ids, case["max_new_tokens"])
         reference_text = tokenizer.decode(reference_ids, skip_special_tokens=True)
         record_evidence("reference", {"reference_ids": reference_ids, "reference_text": reference_text})
         matching = sum(a == b for a, b in zip(native_ids, reference_ids))

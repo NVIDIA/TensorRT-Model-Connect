@@ -1,0 +1,26 @@
+{
+  "name": "mms-tts-eng",
+  "hf_id": "facebook/mms-tts-eng",
+  "hf_revision": "c71de0fe7204c83f1c10820a7d696d0b450048ba",
+  "family": "vits",
+  "task": "text_to_speech",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "bundle": "mms-tts-eng.bundle",
+  "testcases": [
+    {
+      "name": "mms-tts-eng-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "waveform_atol": 0.0005,
+      "waveform_rtol": 0.0001,
+      "requests": [
+        {"text": "Hello, my dog is cute.", "seed": 555},
+        {"text": "The quick brown fox jumps over the lazy dog.", "seed": 555},
+        {"text": "Hello, my dog is cute.", "seed": 777},
+        {"text": "Hello, my dog is cute.", "seed": 555}
+      ]
+    }
+  ]
+}

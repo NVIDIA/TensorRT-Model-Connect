@@ -1161,6 +1161,17 @@ int main() {
               std::abs(loaded_image.pixels[1] - (128.0F / 255.0F)) < 1e-6F &&
               loaded_image.pixels[2] == 1.0F,
           "PNG clamps and round trips RGB pixels");
+    check(!trtmc::cli::io::read_image(png_path.string(), 0, 0, 1).empty(),
+          "an image at the decoded pixel limit is accepted");
+    trtmc::cli::io::save_png(png_path.string(), std::vector<float>(6), 2, 1);
+    bool oversized_rejected = false;
+    try {
+        (void)trtmc::cli::io::read_image(png_path.string(), 0, 0, 1);
+    } catch (const std::invalid_argument& error) {
+        oversized_rejected =
+            std::string_view(error.what()).find("decoded pixel limit") != std::string_view::npos;
+    }
+    check(oversized_rejected, "image dimensions above the decoded pixel limit are rejected");
     std::filesystem::remove(png_path);
     check(trtmc::cli::io::read_image(png_path.string()).empty(),
           "missing image returns an empty result");

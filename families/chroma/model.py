@@ -40,7 +40,7 @@ def _plan(name: str, precision: str, define, verbose: bool) -> "object":
     graph = Graph(network, precision)
     define(graph)
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = 3
     # FP32 tensors stay true FP32: the reference runs them without TF32.
     config.clear_flag(trt.BuilderFlag.TF32)
     begin = time.monotonic()

@@ -1,0 +1,31 @@
+{
+  "name": "dia-1.6b-0626",
+  "hf_id": "nari-labs/Dia-1.6B-0626",
+  "hf_revision": "ef2795fcc29c5abe6ffc91fd33808588b49bbc66",
+  "hf_dependencies": [
+    {"repo_id": "descript/dac_44khz", "revision": "c1bc521685adf9cfe247bc39a5ca58917eda1ac4"}
+  ],
+  "family": "dia",
+  "task": "audio_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "trust_remote_code": false,
+  "bundle": "dia-1.6b-0626.bundle",
+  "testcases": [
+    {
+      "name": "dia-1.6b-0626-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 48,
+      "waveform_atol": 5e-05,
+      "waveform_rtol": 5e-05,
+      "prompts": [
+        "[S1] Hello, welcome to our show.",
+        "[S1] The weather is beautiful today.",
+        "[S1] How are you? [S2] I am doing well.",
+        "[S1] Hello, welcome to our show."
+      ]
+    }
+  ]
+}

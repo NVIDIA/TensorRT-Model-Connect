@@ -249,6 +249,22 @@ void test_pinned_metadata_detection() {
     changed.replace(position, std::string("\"use_regex\":false").size(), "\"use_regex\":true");
     check(!trtmc::lfm2_uses_pinned_split_byte_level_pretokenizer(changed.data(), changed.size()),
           "fail closed for a different pretokenizer contract");
+    const auto start = pinned.find('{');
+    bool prefix = true;
+    const auto no_bos = pinned.substr(0, start + 1) + R"("post_processor":{"type":"ByteLevel"},)" +
+                        pinned.substr(start + 1);
+    check(trtmc::lfm2_uses_pinned_split_byte_level_pretokenizer(no_bos.data(), no_bos.size(),
+                                                                &prefix) &&
+              !prefix,
+          "ByteLevel alone does not prefix raw LFM2.5 prompts with BOS");
+    const auto with_bos =
+        pinned.substr(0, start + 1) +
+        R"("post_processor":{"type":"Sequence","processors":[{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|startoftext|>"}}]}]},)" +
+        pinned.substr(start + 1);
+    check(trtmc::lfm2_uses_pinned_split_byte_level_pretokenizer(with_bos.data(), with_bos.size(),
+                                                                &prefix) &&
+              prefix,
+          "original LFM2 template processor retains its declared BOS");
 }
 
 void test_supported_language_piece_and_id_parity() {
@@ -318,6 +334,9 @@ void test_real_pinned_tokenizer_when_provided() {
     const auto bundle_path = write_tokenizer_bundle(json);
     const trtmc::BundleReader bundle(bundle_path.string());
     auto tokenizer = trtmc::lfm2::create_tokenizer(bundle);
+    auto prompt_tokenizer = trtmc::lfm2::create_tokenizer(bundle, true);
+    check(prompt_tokenizer->encode("I'M") == Ids({1, 550, 51251}),
+          "old checkpoint's model input includes exactly the HF postprocessor prefix");
     std::filesystem::remove(bundle_path);
     check(tokenizer->decode({1334, 542, 518, 5242}) == ":\nA) Paris",
           "real pinned tokenizer fixes the reported decoder token sequence");

@@ -1,0 +1,33 @@
+{
+  "name": "marian-en-ru-fp8",
+  "hf_id": "Helsinki-NLP/opus-mt-en-ru",
+  "hf_revision": "bb09c99d180016eac6819df3dae68edb1690fdee",
+  "bundle": "marian-en-ru-fp8.bundle",
+  "family": "marian",
+  "task": "text_generation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "marian-en-ru-fp8",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "The house is wonderful.",
+      "max_new_tokens": 32,
+      "max_mean_kl": 0.03,
+      "min_top1": 0.93,
+      "teacher_forced_inputs": [
+        "My name is Sarah and I love learning new languages.",
+        "The weather in Paris was sunny yesterday, but it will rain tomorrow.",
+        "The government presented a new plan for the schools on Tuesday.",
+        "The cat has been sleeping on the couch since this morning.",
+        "Scientists have discovered a new species of frog in the rainforest of Brazil.",
+        "Please send me the report before the meeting on Friday.",
+        "The museum will be closed for renovation until the end of next year.",
+        "Children learn faster when they can play and ask questions."
+      ]
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256
+}

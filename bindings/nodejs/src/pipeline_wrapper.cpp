@@ -133,7 +133,11 @@ Napi::Value PipelineWrapper::Generate(const Napi::CallbackInfo& info) {
             return text_result(env, result.text(), result.token_ids(), result.setup_ms(),
                                result.prefill_ms(), result.decode_ms());
         }
+        auto* text_gen = dynamic_cast<trtmc::ITextGeneration*>(task_.get());
+        if (!text_gen)
+            throw std::runtime_error("Loaded task does not support text generation");
         trtmc::TextGenerationConfig config;
+        config.max_new_tokens = text_gen->default_request_max_new_tokens();
         if (info.Length() > 1 && info[1].IsObject()) {
             const auto options = info[1].As<Napi::Object>();
             if (options.Has("max_new_tokens"))
@@ -143,10 +147,6 @@ Napi::Value PipelineWrapper::Generate(const Napi::CallbackInfo& info) {
                 config.temperature = options.Get("temperature").As<Napi::Number>().FloatValue();
             if (options.Has("top_k"))
                 config.top_k = options.Get("top_k").As<Napi::Number>().Int32Value();
-        }
-        auto* text_gen = dynamic_cast<trtmc::ITextGeneration*>(task_.get());
-        if (!text_gen) {
-            throw std::runtime_error("Loaded task does not support text generation");
         }
         trtmc::TextResult result = text_gen->generate(prompt, config);
 

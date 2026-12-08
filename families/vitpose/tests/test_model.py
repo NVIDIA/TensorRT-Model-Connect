@@ -30,8 +30,9 @@ _MAX_ABS_ERROR = 1e-4
 
 
 def _manifest() -> dict:
-    (path,) = sorted((TEST_ROOT / "manifests").glob("*.json"))
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(
+        (TEST_ROOT / "manifests" / "vitpose-base-simple.json").read_text(encoding="utf-8")
+    )
 
 
 def _model_dir(manifest: dict) -> Path:
@@ -69,7 +70,13 @@ def _run_engine(plan: bytes, pixels, torch):
     return output
 
 
-def test_engine_heatmaps_match_the_reference_model() -> None:
+# fp16 (the default): the encoder layers in fp16, the head and the layer-norm statistics in float32.
+# Measured on B200 (TensorRT 11.4): the largest heatmap difference is 1.5e-3 on the E2E image's crop.
+_FP16_MAX_ABS_ERROR = 2e-2
+
+
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_engine_heatmaps_match_the_reference_model(precision: str) -> None:
     import torch
     from PIL import Image
     from transformers import AutoProcessor, VitPoseForPoseEstimation
@@ -78,7 +85,8 @@ def test_engine_heatmaps_match_the_reference_model() -> None:
     manifest = _manifest()
     model_dir = _model_dir(manifest)
     cfg = config_module.resolve(model_dir, weights_module.read_header(model_dir))
-    plan = model_module.build_engine(weights_module.load(model_dir, cfg), cfg)
+    plan = model_module.build_engine(weights_module.load(model_dir, cfg), cfg, precision=precision)
+    bound = _MAX_ABS_ERROR if precision == "fp32" else _FP16_MAX_ABS_ERROR
 
     image = Image.open(TEST_ROOT / manifest["testcases"][0]["test_image"]).convert("RGB")
     crop = AutoProcessor.from_pretrained(model_dir)(
@@ -106,11 +114,11 @@ def test_engine_heatmaps_match_the_reference_model() -> None:
             assert native.shape == expected.shape == (1, cfg.num_keypoints, *cfg.heatmap_size), name
             assert bool(torch.isfinite(native).all()), name
             error = float((native - expected).abs().max())
-            assert error <= _MAX_ABS_ERROR, f"{name}: largest heatmap difference {error:.3g}"
+            assert error <= bound, f"{name}: largest heatmap difference {error:.3g}"
             # Every peak, the keypoint the decoding starts from, is the reference's.
             native_peaks = native.flatten(2).argmax(dim=2).cpu().numpy()
             expected_peaks = expected.flatten(2).argmax(dim=2).cpu().numpy()
-            if name == "image crop":
+            if name == "image crop" and precision == "fp32":
                 assert np.array_equal(native_peaks, expected_peaks), name
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved

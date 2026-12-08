@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import shutil
 from pathlib import Path
@@ -165,6 +166,18 @@ class UnitTestRunner:
 
     def premerge(self) -> None:
         EnvironmentVerifier(self.context).verify()
+        self._run_python_units()
+        self._run_cpp_units()
+
+    def python_units(self) -> None:
+        EnvironmentVerifier(self.context).verify()
+        self._run_python_units()
+
+    def cpp_units(self) -> None:
+        EnvironmentVerifier(self.context).verify()
+        self._run_cpp_units()
+
+    def _run_python_units(self) -> None:
         self.context.run(
             [
                 "python",
@@ -201,6 +214,8 @@ class UnitTestRunner:
             },
             limit=self.context.env.get("PYTHON_UNIT_TIMEOUT", "20m"),
         )
+
+    def _run_cpp_units(self) -> None:
         build = Path(
             self.context.env.get(
                 "TRTMC_CORE_BUILD_DIR",
@@ -209,37 +224,72 @@ class UnitTestRunner:
         )
         if build.exists():
             shutil.rmtree(build)
-        self.context.run(
-            [
-                "cmake",
-                "-S",
-                self.context.repository,
-                "-B",
-                build,
-                "-G",
-                "Ninja",
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DTRTMC_BUILD_TESTS=ON",
-            ]
-        )
-        self.context.run(
-            [
-                "cmake",
-                "--build",
-                build,
-                "--parallel",
-                "8",
-            ],
-            limit=self.context.env.get("CPP_BUILD_TIMEOUT", "30m"),
-        )
+        configure = [
+            "cmake",
+            "-S",
+            self.context.repository,
+            "-B",
+            build,
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DTRTMC_BUILD_TESTS=ON",
+        ]
+        if self.context.env.get("CCACHE_DIR"):
+            configure.extend(
+                [
+                    "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+                    "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+                ]
+            )
+        self.context.run(configure)
+        try:
+            self.context.run(
+                [
+                    "cmake",
+                    "--build",
+                    build,
+                    "--parallel",
+                    "8",
+                ],
+                limit=self.context.env.get("CPP_BUILD_TIMEOUT", "30m"),
+            )
+        finally:
+            self._log_ccache_stats()
         self.context.run(
             [
                 "ctest",
                 "--test-dir",
                 build,
                 "--output-on-failure",
+                "--no-tests=error",
                 "--label-exclude",
                 "gpu",
             ],
             limit=self.context.env.get("CPP_UNIT_TIMEOUT", "20m"),
+        )
+
+    def _log_ccache_stats(self) -> None:
+        stats_log = self.context.env.get("CCACHE_STATSLOG", "").strip()
+        if not stats_log:
+            return
+        path = Path(stats_log)
+        try:
+            if not path.is_file():
+                return
+            counts = Counter(
+                line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+            )
+        except OSError:
+            return
+        if not counts:
+            return
+        hits = counts["direct_cache_hit"] + counts["preprocessed_cache_hit"]
+        misses = counts["cache_miss"]
+        total = hits + misses
+        rate = (100.0 * hits / total) if total else 0.0
+        print(
+            f"ccache summary: hits={hits} (direct={counts['direct_cache_hit']}, "
+            f"preprocessed={counts['preprocessed_cache_hit']}), "
+            f"misses={misses}, hit_rate={rate:.1f}%"
         )

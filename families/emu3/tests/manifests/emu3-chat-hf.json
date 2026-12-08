@@ -1,0 +1,30 @@
+{
+  "name": "emu3-chat-hf",
+  "hf_id": "BAAI/Emu3-Chat-hf",
+  "hf_revision": "414c0a163edad789827ee473a71b75c7de546347",
+  "family": "emu3",
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4480,
+  "image_height": 512,
+  "image_width": 512,
+  "trust_remote_code": false,
+  "bundle": "emu3-chat-hf.bundle",
+  "testcases": [
+    {
+      "name": "emu3-chat-hf-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "Describe this image.",
+        "Describe this image.",
+        "What is the main object?",
+        "Describe this image."
+      ],
+      "max_new_tokens": 8,
+      "exact_vq_codes": true,
+      "exact_tokens": true
+    }
+  ]
+}

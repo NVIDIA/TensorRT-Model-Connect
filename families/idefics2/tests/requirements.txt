@@ -1,0 +1,4 @@
+transformers==5.3.0
+torch>=2.12
+Pillow>=13
+pytest>=8

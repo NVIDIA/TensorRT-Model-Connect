@@ -87,9 +87,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("voxtral supports only the trt backend")
     if request.precision not in PRECISIONS:
         raise ValueError(f"voxtral precision must be one of {PRECISIONS}, not {request.precision!r}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(
-            "voxtral builds the checkpoint's own weights; quantization is not supported")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"voxtral quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision not in ("fp16", "bf16"):
+        raise ValueError("voxtral FP8 quantization requires fp16 or bf16 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("voxtral does not support dynamic_kv_cache")
     unsupported = {
@@ -123,13 +125,25 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     prefill_rows = min(PREFILL_MAX_ROWS, capacity)
 
     weights = Checkpoint(model_dir)
+    quant = None
+    if quantization != "none":
+        quantized = [name for name in weights.names()
+                     if name.endswith(("weight_scale", "input_scale", "weight_scale_2", "_amax"))]
+        if quantized:
+            raise ValueError("voxtral checkpoint is already quantized; FP8 self-quantization needs the "
+                             f"original checkpoint (found {quantized[0]})")
     weights.validate(expected_tensors(config))
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        norm = weights.vector("language_model.model.norm.weight", config.text.hidden_size)
+        quant = decoder_quantization(config, norm, quantization)
     precision = request.precision
     writer.set_header(family="voxtral", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", build_encoder(config, weights, precision, chunks,
                                                    verbose=request.verbose))
     writer.add_bytes("decoder.plan", build_decoder(config, weights, precision, capacity,
-                                                   prefill_rows, verbose=request.verbose))
+                                                   prefill_rows, verbose=request.verbose, quant=quant))
     _write_embeddings(writer, weights, config, precision)
     leftover = weights.unconsumed()
     if leftover:

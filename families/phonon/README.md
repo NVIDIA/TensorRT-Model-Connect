@@ -116,3 +116,16 @@ language rejection and retained result storage. The C++ consumer also checks
 nonzero-temperature seeded sampling after intervening requests and across
 independent model loads. Acceptance limits are owned
 by `tests/test_e2e.py`; no upstream reference or passing criterion is relaxed.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The bundle runs three small fp32 plans: the 6-layer,
+512-wide causal transformer, the one-step flow network, and the Mimi waveform
+decoder. The 31M parameters are about 125 MB in fp32 and read in about 0.016 ms
+at about 8 TB/s, so at batch 1 a call is not bound by weight reads, and its
+GEMMs are small. Most Mimi decoder layers are 1-D convolutions and transposed
+convolutions, and TensorRT has no FP4 convolution. Reduced precision is also
+not implemented yet; an fp16 build would come before any FP8 recipe. No
+text-to-speech family in this repository has a measured FP8 or NVFP4 result to
+compare with.

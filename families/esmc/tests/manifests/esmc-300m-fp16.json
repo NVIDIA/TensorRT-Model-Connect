@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "esmc-300m-fp16",
+      "premerge": true,
       "prompt": "MQIFVKTLTGKTITLEVEPSDTIENVKAK<mask>QDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
     }
   ],

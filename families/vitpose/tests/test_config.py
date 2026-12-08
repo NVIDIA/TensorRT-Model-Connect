@@ -322,8 +322,8 @@ def stub_engine(monkeypatch):
     monkeypatch.setattr(model_module.weights_module, "read_header", lambda _: _header())
     monkeypatch.setattr(model_module.weights_module, "load", lambda _directory, cfg: {"cfg": cfg})
 
-    def engine(weights, cfg, *, verbose=False):
-        built.append((weights, cfg, verbose))
+    def engine(weights, cfg, *, verbose=False, precision="fp32", quant_ctx=None):
+        built.append((weights, cfg, verbose, precision, quant_ctx))
         return b"plan"
 
     monkeypatch.setattr(model_module, "build_engine", engine)
@@ -335,6 +335,7 @@ def stub_engine(monkeypatch):
     [
         {},
         {"precision": "FP32", "quantization": "none", "verbose": True},
+        {"precision": "fp16"},
         {"image_height": 32, "image_width": 16},
     ],
 )
@@ -343,7 +344,8 @@ def test_a_supported_build_request_writes_the_bundle(changes, tmp_path: Path, st
     writer = _Writer()
     model_module.build(_request(directory, **changes), writer)
     cfg = config_module.resolve(directory, _header())
-    assert stub_engine == [({"cfg": cfg}, cfg, bool(changes.get("verbose")))]
+    precision = str(changes.get("precision", "fp32")).lower()
+    assert stub_engine == [({"cfg": cfg}, cfg, bool(changes.get("verbose")), precision, None)]
     assert writer.calls == [
         ("header", {"family": "vitpose", "task": "image_text_to_points", "backend": "trt"}),
         ("bytes", "engine.plan", b"plan"),
@@ -356,9 +358,8 @@ def test_a_supported_build_request_writes_the_bundle(changes, tmp_path: Path, st
     [
         ({"task": "image_to_boxes"}, ValueError),
         ({"backend": "trt_rtx"}, ValueError),
-        ({"precision": "fp16"}, NotImplementedError),
         ({"precision": "bf16"}, NotImplementedError),
-        ({"quantization": "fp8"}, NotImplementedError),
+        ({"quantization": "nvfp4"}, NotImplementedError),
         ({"fp32_layers": (0,)}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),
         ({"tensor_parallel_size": 2}, NotImplementedError),

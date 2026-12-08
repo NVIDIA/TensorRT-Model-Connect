@@ -1,0 +1,20 @@
+{
+  "name": "timesformer-base-finetuned-k400",
+  "hf_id": "facebook/timesformer-base-finetuned-k400",
+  "hf_revision": "8aaf40ea7d3d282dcb0a5dea01a198320d15d6c0",
+  "family": "timesformer",
+  "task": "video_classification",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "timesformer-base-finetuned-k400.bundle",
+  "testcases": [
+    {
+      "name": "timesformer-base-finetuned-k400-fp32",
+      "reference_precision": "fp32",
+      "premerge": true,
+      "max_logits_abs_error": 0.0005,
+      "max_probability_abs_error": 0.00001
+    }
+  ]
+}

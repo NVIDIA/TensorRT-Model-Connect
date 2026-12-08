@@ -36,7 +36,7 @@ ACTIVE_KEY_ROWS_OPTIMUM = 256
 
 
 if TYPE_CHECKING:
-    from tensorrt_model_connect.build import BuildRequest
+    from .edge_llm.cli import LFM2BuildRequest
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
@@ -1130,7 +1130,7 @@ def _positive_int(value: object, name: str) -> int:
     return result
 
 
-def build(request: "BuildRequest", writer: "BundleWriter") -> None:
+def build(request: "LFM2BuildRequest", writer: "BundleWriter") -> None:
     """Build one dense LFM2 bundle without shared model orchestration."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("lfm2 does not support dynamic_kv_cache")
@@ -1179,6 +1179,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.mtp_seq_len is not None:
         raise NotImplementedError("dense LFM2 does not support MTP speculative decoding")
 
+    from .edge_llm.builder import try_build
+
+    if try_build(request, writer, model_dir, max_cache_length):
+        return
     weights = load_lfm2_weights(str(model_dir), config, precision=precision)
     quant_ctx = None
     if request.quantization == "fp8":

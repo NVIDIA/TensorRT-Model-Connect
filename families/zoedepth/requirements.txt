@@ -1,0 +1,2 @@
+numpy>=1.26
+safetensors>=0.5

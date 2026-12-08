@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("LukeForEntityPairClassification",),
     tasks=("text_entity_pair_to_relation_scores",),
     default_task="text_entity_pair_to_relation_scores",
-    default_precision="fp32",
+    default_precision="fp16",
 )

@@ -22,7 +22,9 @@ configs are refused.
 For `RedHatAI/Mistral-7B-Instruct-v0.3-quantized.w8a16`, use FP16 compute
 and the original packed weights. No calibration or second checkpoint is needed.
 A build with the matching Edge-LLM 0.12 C++ SDK can offload ordinary batch-one
-text generation to the Edge checkpoint-direct builder:
+text generation to the Edge checkpoint-direct builder. Use the same patch release
+(0.12.0 or 0.12.1) for the Python builder and the C++ SDK. Rebuild the bundle
+when switching releases; the runtime rejects another release’s Edge bundle:
 
 ```bash
 trtmc mistral build RedHatAI/Mistral-7B-Instruct-v0.3-quantized.w8a16 \

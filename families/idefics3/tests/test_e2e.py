@@ -341,9 +341,26 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
         .eval()
         .to("cuda")
     )
-    record_evidence(
-        "thresholds", {"token_ids": "exact equality", "text": "exact equality", "pixel_atol": 2e-7}
-    )
+    oracle = case.get("oracle", "token_exact")
+    assert oracle in {"token_exact", "teacher_forced_near_tie"}
+    if oracle == "token_exact":
+        record_evidence(
+            "thresholds",
+            {"token_ids": "exact equality", "text": "exact equality", "pixel_atol": 2e-7},
+        )
+    else:
+        sidecar = json.loads((TEST_ROOT / "thresholds" / f"{manifest['name']}.json").read_text())
+        tolerance = float(sidecar["threshold_overrides"]["near_tie_logit_gap"])
+        record_evidence(
+            "thresholds",
+            {
+                "near_tie_logit_gap": tolerance,
+                "text": "decoding of native tokens",
+                "pixel_atol": 2e-7,
+            },
+        )
+    eos = reference.generation_config.eos_token_id
+    eos = set(eos if isinstance(eos, (list, tuple, set)) else [eos])
     for sample_index, question in enumerate([case["prompt"], *case["questions"]]):
         record_evidence("inputs", {"question": question})
         prompt = processor.apply_chat_template(
@@ -377,14 +394,65 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             "reference",
             {
                 "mode": "hf_transformers",
-                "precision": manifest["precision"],
+                "precision": "fp32",
                 "token_ids": expected_ids,
                 "text": expected_text,
             },
         )
+        native_ids = payload["token_ids"]
+        if oracle == "token_exact":
+            mismatches = abs(len(native_ids) - len(expected_ids)) + sum(
+                left != right for left, right in zip(native_ids, expected_ids)
+            )
+            checks = [
+                ("token_mismatches", mismatches, "==", 0, mismatches == 0),
+                (
+                    "text_mismatch",
+                    int(payload["text"] != expected_text),
+                    "==",
+                    0,
+                    payload["text"] == expected_text,
+                ),
+            ]
+        else:
+            # Teacher forcing: the reference's logits on the prompt plus the native tokens.
+            # Every native token must be the reference's greedy choice given the native
+            # prefix, or trail it by at most the near-tie tolerance.
+            forced_ids = torch.cat(
+                [inputs["input_ids"], torch.tensor([native_ids], device="cuda")], dim=1
+            )
+            with torch.no_grad():
+                forced = (
+                    reference(
+                        input_ids=forced_ids,
+                        attention_mask=torch.ones_like(forced_ids),
+                        pixel_values=inputs["pixel_values"],
+                        pixel_attention_mask=inputs["pixel_attention_mask"],
+                        use_cache=False,
+                    )
+                    .logits[0, inputs["input_ids"].shape[1] - 1 : -1]
+                    .float()
+                )
+            chosen = forced[torch.arange(len(native_ids)), torch.tensor(native_ids)]
+            gap = float((forced.max(dim=-1).values - chosen).max())
+            native_text = processor.batch_decode([native_ids], skip_special_tokens=True)[0]
+            stops = native_ids[-1] in eos or len(native_ids) == case["max_new_tokens"]
+            early = bool(eos.intersection(native_ids[:-1]))
+            checks = [
+                ("max_teacher_forced_logit_gap", gap, "<=", tolerance, gap <= tolerance),
+                (
+                    "text_mismatch",
+                    int(payload["text"] != native_text),
+                    "==",
+                    0,
+                    payload["text"] == native_text,
+                ),
+                ("stop_rule_violations", int(early or not stops), "==", 0, stops and not early),
+            ]
+            print(f"SmolVLM teacher-forced max logit gap {gap:.4f} (tolerance {tolerance})")
         if evidence_enabled():
-            # Persist the actual enforced equality checks so report readers do
-            # not have to infer the native/reference roles from local names.
+            # Persist the actual enforced checks so report readers do not have to
+            # infer the native/reference roles from local names.
             pair = {}
             for role, output in (
                 ("native", payload),
@@ -393,10 +461,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                 path = tmp_path / f"{role}-comparison-{sample_index}.json"
                 path.write_text(json.dumps(output, ensure_ascii=False, indent=2))
                 pair[role] = path
-            mismatches = abs(len(payload["token_ids"]) - len(expected_ids)) + sum(
-                left != right for left, right in zip(payload["token_ids"], expected_ids)
-            )
-            text_mismatch = int(payload["text"] != expected_text)
             record_evidence(
                 "reference_comparison",
                 {
@@ -409,22 +473,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                             "name": name,
                             "scope": "independent_reference",
                             "actual": value,
-                            "operator": "==",
-                            "expected": 0,
-                            "passed": value == 0,
+                            "operator": operator,
+                            "expected": bound,
+                            "passed": passed,
                         }
-                        for name, value in (
-                            ("token_mismatches", mismatches),
-                            ("text_mismatch", text_mismatch),
-                        )
+                        for name, value, operator, bound, passed in checks
                     ],
                 },
             )
 
-        assert payload["token_ids"] == expected_ids
-        assert payload["text"] == expected_text
-        assert expected_text.strip()
+        for name, value, operator, bound, passed in checks:
+            assert passed, f"{name}: {value} {operator} {bound} fails"
+        assert payload["text"].strip()
 
         print(
-            f"SmolVLM question={question!r}, generated={expected_text!r}, tokens={len(expected_ids)}"
+            f"SmolVLM question={question!r}, generated={payload['text']!r}, "
+            f"tokens={len(native_ids)}, reference={expected_text!r}"
         )

@@ -3,9 +3,12 @@
 
 """Pinned Qwen2.5 Omni Thinker parity through native incremental text continuation.
 
-The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. An
-FP8 bundle (``quantization`` in the manifest) must start with the reference's
-first ``min_equal_prefix_tokens`` tokens and contain the expected word.
+The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. A
+16-bit (FP16 / BF16) or FP8 (``quantization`` in the manifest) bundle must start
+with the reference's first ``min_equal_prefix_tokens`` tokens and contain the
+expected word. With ``max_guided_kl`` the bundle's engine is also fed the prompt
+and the reference answer one token per step, and the mean KL(Hugging Face FP32 ||
+engine) of those steps must stay below it.
 """
 
 from __future__ import annotations
@@ -211,6 +214,65 @@ def _equal_prefix(payload: dict, expected_ids: list[int]) -> int:
     return count
 
 
+def _bundle_section(path: Path, name: str) -> bytes:
+    """One named section of a bundle (magic, u64 header size, JSON header, section data)."""
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    with path.open("rb") as handle:
+        assert handle.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        size = int.from_bytes(handle.read(8), "little")
+        entry = json.loads(handle.read(size))["sections"][name]
+        handle.seek(len(BUNDLE_MAGIC) + 8 + size + entry["offset"])
+        return handle.read(entry["length"])
+
+
+def _guided_log_probs(bundle: Path, sequences: list[list[int]]) -> list:
+    """Engine log-probabilities of each next token of each sequence, fed one token per step
+    like the native runtime (teacher-forced, so every step sees the reference tokens)."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_bundle_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _bundle_section(bundle, "model.plan")
+    )
+    context = engine.create_execution_context()
+    kinds = {trt.float32: torch.float32, trt.float16: torch.float16, trt.bfloat16: torch.bfloat16}
+    cache_type = kinds[engine.get_tensor_dtype("cache_k_0")]
+    shape = (1, config["kv_heads"], config["sequence_length"], config["head_dim"])
+    caches = [
+        torch.zeros(shape, device="cuda", dtype=cache_type) for _ in range(2 * config["layers"])
+    ]
+    presents = [torch.zeros_like(cache) for cache in caches]
+    token = torch.zeros(1, dtype=torch.int32, device="cuda")
+    position = torch.zeros(1, dtype=torch.int32, device="cuda")
+    logits = torch.zeros(1, config["vocab_size"], device="cuda")
+    tensors = {"input_ids": token, "position": position, "logits": logits}
+    for layer in range(config["layers"]):
+        tensors[f"cache_k_{layer}"], tensors[f"cache_v_{layer}"] = caches[2 * layer : 2 * layer + 2]
+        tensors[f"present_k_{layer}"], tensors[f"present_v_{layer}"] = presents[
+            2 * layer : 2 * layer + 2
+        ]
+    for name, tensor in tensors.items():
+        context.set_tensor_address(name, tensor.data_ptr())
+    stream = torch.cuda.current_stream()
+    result = []
+    for ids in sequences:
+        for old in caches:
+            old.zero_()
+        rows = []
+        for step, token_id in enumerate(ids[:-1]):
+            token.fill_(token_id)
+            position.fill_(step)
+            assert context.execute_async_v3(stream.cuda_stream)
+            for old, present in zip(caches, presents):
+                old.copy_(present)
+            rows.append(logits.clone())
+        result.append(torch.log_softmax(torch.cat(rows).float(), -1).cpu())
+    torch.cuda.synchronize()
+    return result
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path, request):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
@@ -290,29 +352,72 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     )
     reference = complete.thinker
     quantized = manifest.get("quantization") not in (None, "none")
-    if quantized:
+    # 16-bit and FP8 bundles round differently from the FP32 reference: prefix and word checks.
+    approximate = quantized or manifest["precision"] != "fp32"
+    if approximate:
         record_evidence(
             "thresholds",
             {
                 "token_ids": f"first {case['min_equal_prefix_tokens']} tokens equal",
                 "text": "contains the expected word",
+                **(
+                    {"guided_kl_mean": f"at most {case['max_guided_kl']}"}
+                    if "max_guided_kl" in case
+                    else {}
+                ),
             },
         )
     else:
         record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
     expected = []
+    guided = []  # (prompt + reference answer ids, reference log-probabilities of the next tokens)
     for prompt in case["prompts"]:
         inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
         with torch.no_grad():
             generated = reference.generate(
                 **inputs, do_sample=False, max_new_tokens=case["max_new_tokens"]
             )
+            sequence = generated[0].tolist()
+            if "max_guided_kl" in case:
+                logits = reference(input_ids=generated, attention_mask=torch.ones_like(generated))
+                guided.append(
+                    (sequence, torch.log_softmax(logits.logits[0, :-1].float(), -1).cpu())
+                )
         ids = generated[0, inputs["input_ids"].shape[1] :].tolist()
         expected.append((ids, tokenizer.decode(ids, skip_special_tokens=True)))
     # Retain only the oracle outputs before loading the second full FP32 model.
     del reference, complete, inputs, generated
     gc.collect()
     torch.cuda.empty_cache()
+    if guided:
+        # Greedy tokens hide a mis-scaled FP8 build (input scales 0.3x still give the same
+        # answers); the mean KL of the engine on the teacher-forced prompt + answer does not.
+        engine = _guided_log_probs(bundle, [sequence for sequence, _ in guided])
+        kl = torch.cat(
+            [(ref.exp() * (ref - mine)).sum(-1) for (_, ref), mine in zip(guided, engine)]
+        )
+        assert torch.isfinite(kl).all()
+        guided_kl = float(kl.mean())
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": "Mean KL(PyTorch FP32 || engine) on the teacher-forced prompts and answers",
+                "scope": "independent_reference",
+                "enforced": True,
+                "checks": [
+                    {
+                        "name": "guided_kl_mean",
+                        "scope": "independent_reference",
+                        "actual": guided_kl,
+                        "operator": "<=",
+                        "expected": case["max_guided_kl"],
+                        "passed": guided_kl <= case["max_guided_kl"],
+                    }
+                ],
+            },
+        )
+        print(f"Qwen2.5 Omni Thinker guided KL {guided_kl:.5f} over {kl.numel()} steps")
+        assert guided_kl <= case["max_guided_kl"], guided_kl
     for sample_index, (prompt, (expected_ids, expected_text)) in enumerate(
         zip(case["prompts"], expected)
     ):
@@ -352,7 +457,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                 path = tmp_path / f"{role}-comparison-{sample_index}.json"
                 path.write_text(json.dumps(output, ensure_ascii=False, indent=2))
                 pair[role] = path
-            if quantized:
+            if approximate:
                 word = case["expected_words"][sample_index]
                 checks = [
                     (
@@ -394,17 +499,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             )
 
         assert expected_text.strip()
-        if quantized:
-            # FP8 changes the logits a little: the answer must start with the reference's
-            # tokens and contain the expected word; later tokens may leave it after a near tie.
+        if approximate:
+            # FP16 / BF16 / FP8 change the logits a little: the answer must start with the
+            # reference's tokens and contain the expected word; later tokens may leave it after
+            # a near tie.
             assert case["expected_words"][sample_index] in expected_text
             assert _equal_prefix(payload, expected_ids) >= case["min_equal_prefix_tokens"], {
                 "native": payload,
                 "reference": expected_ids,
             }
             assert case["expected_words"][sample_index] in payload["text"], payload
+            label = "FP8" if quantized else manifest["precision"].upper()
             print(
-                f"Qwen2.5 Omni Thinker FP8 answer {payload['text']!r} (reference {expected_text!r})"
+                f"Qwen2.5 Omni Thinker {label} answer {payload['text']!r} "
+                f"(reference {expected_text!r})"
             )
             continue
         assert payload["token_ids"] == expected_ids

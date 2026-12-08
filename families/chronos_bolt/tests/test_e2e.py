@@ -299,6 +299,11 @@ def _assert_parity(actual, expected, manifest: dict, case: dict, thresholds: dic
     assert actual["horizon_steps"] == list(range(1, right.shape[1] + 1))
     assert actual["quantile_levels"] == pytest.approx(expected["quantile_levels"], abs=1e-12)
     assert np.isfinite(left).all() and np.isfinite(right).all()
+    print(
+        f"chronos_bolt relative L2 {_relative_l2(left, right):.3e} (limit {thresholds['relative_l2']}),"
+        f" max pointwise error {np.max(np.abs(left.reshape(-1) - right.reshape(-1))):.3e}"
+        f" (limit {thresholds['max_pointwise_error']})"
+    )
     assert _relative_l2(left, right) <= float(thresholds["relative_l2"])
     assert np.max(np.abs(left.reshape(-1) - right.reshape(-1))) <= float(
         thresholds["max_pointwise_error"]

@@ -52,6 +52,18 @@ def _write(tmp_path, cfg=None, pre=None, vocab=None, added=None, tokenizer=None)
     return tmp_path
 
 
+def test_load_reads_original_pytorch_weights_without_changing_tensor_shapes(tmp_path):
+    torch = pytest.importorskip("torch")
+    source = torch.tensor([[0.5, 1.0, 1.5]], dtype=torch.bfloat16)
+    torch.save({"lm_head.weight": source}, tmp_path / "pytorch_model.bin")
+
+    weights, shapes = model._load(tmp_path)
+
+    assert shapes == {"lm_head.weight": (1, 3)}
+    assert weights["lm_head.weight"].dtype == np.float32
+    np.testing.assert_array_equal(weights["lm_head.weight"], source.float().numpy())
+
+
 def test_resolve_reads_the_large_layout_and_its_tokenizer(tmp_path):
     cfg = config_module.resolve(_write(tmp_path), {"lm_head.weight": (31, 1024)})
     assert cfg["do_stable_layer_norm"] is True

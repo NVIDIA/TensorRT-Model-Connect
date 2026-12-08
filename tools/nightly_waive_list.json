@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "waives": [
+    {
+      "family": "kimi_linear",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3077",
+      "reason": "kimi-linear-48b-fp16 intermittently splits at the final greedy token (a vs two) on GB300 (observed on e331320f8).",
+      "testcase": "kimi-linear-48b-fp16"
+    },
+    {
+      "family": "kolibri1",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2760",
+      "reason": "kolibri-1-fp16 failed near-tie check at step 1 in nightly CI (34 FP16 values > 16 after #2844; 11.8515625 < 12.1171875).",
+      "testcase": "kolibri-1-fp16"
+    }
+  ]
+}

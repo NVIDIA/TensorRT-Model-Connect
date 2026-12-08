@@ -64,7 +64,8 @@ def _pooling_head(network, hidden, weights, cfg, *, dtype=np.float32):
     return g.add_sum(network, attended, inner)
 
 
-def build_vision_tower(network, patches, position_weights, weights, cfg, *, dtype=np.float32):
+def build_vision_tower(network, patches, position_weights, weights, cfg, *, dtype=np.float32,
+                       quant_ctx=None):
     """``[patches, features]`` pixels and ``[patches, table rows]`` taps to ``[1, width]``."""
     width = cfg["hidden_size"]
 
@@ -78,7 +79,8 @@ def build_vision_tower(network, patches, position_weights, weights, cfg, *, dtyp
                                             table, trt.MatrixOperation.NONE).get_output(0)
     hidden = g.add_sum(network, hidden, positions)
 
-    hidden = encoder_builder.build_layers(network, hidden, weights, PREFIX, cfg, dtype=dtype)
+    hidden = encoder_builder.build_layers(network, hidden, weights, PREFIX, cfg, dtype=dtype,
+                                          quant_ctx=quant_ctx)
     hidden = g.add_layer_norm(network, hidden, weights[f"{PREFIX}.post_layernorm.weight"],
                               weights[f"{PREFIX}.post_layernorm.bias"], cfg["eps"])
     return _pooling_head(network, hidden, weights, cfg, dtype=dtype)

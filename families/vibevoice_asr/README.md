@@ -64,6 +64,46 @@ trtmc transcribe vibevoice-asr.bundle --runtime-root build --input speech.wav \
   --set context_info="Speakers: Ada, Grace" --set raw_output=true
 ```
 
+## Quantization
+
+`quantization="fp8"` (the default stays `none`) quantizes the original checkpoint while the decoder engine is
+built (`quantization.py`); FP8 weights are never stored. No FP8 or NVFP4 checkpoint of this model exists. As in
+the public audio-LLM recipes, only the language model is quantized:
+
+| Part | Precision |
+|---|---|
+| q, k, v, o, gate, up and down projections of the 28 decoder layers | FP8 W8A8: weight scale `amax / 448`, static input scale |
+| acoustic and semantic encoders, speech connectors, embeddings, output head, norms | BF16 |
+
+The q, k and v weights of a layer share one weight scale, the largest of the three. With a separate weight scale
+each, TensorRT 11.4 builds a wrong decoder (teacher-forced KL 12 to the BF16 model, every transcript wrong); with
+the shared scale, or with only the o and MLP projections in FP8, the decoder matches the BF16 one.
+
+The input scales in `fp8_activation_scales.json` come from the ModelOpt `FP8_DEFAULT_CFG` statistic
+(`max(abs(input)) / 448`) over 128 LibriSpeech validation-clean clips transcribed greedily by the
+transformers implementation (`calibrate_scales.py`); no scale is above 20 times the median of its kind, so every projection is
+quantized. The file is keyed by the decoder config and the first values of the final norm weight; other
+checkpoints raise. The fused gate/up kernel is turned off.
+
+TensorRT 11.4, 65,536-row bundles (the default), decode step under a CUDA graph at cache row 1,000 and a
+256-row prompt chunk (medians of 5 interleaved rounds):
+
+| GPU | Decode BF16 / FP8 | Prompt chunk | Decoder plan |
+|---|---|---|---|
+| B200 | 9.33 / 8.51 ms (1.10x) | 200.7 / 199.5 ms | 14.2 / 8.2 GiB |
+| B300 | 9.26 / 8.43 ms (1.10x) | 195.0 / 193.7 ms | 14.2 / 8.2 GiB |
+
+The prompt chunk and most of the decode step are attention over all 65,536 cache rows, which FP8 does not
+change. On 40 LibriSpeech test-clean clips (none used for calibration) the FP8 decoder, fed the speech rows of the
+transformers model, transcribes every clip as the transformers BF16 model does (word error rate 2.3%, like the
+BF16 bundle); teacher-forced along the transformers transcripts the mean KL divergence is 0.00037 with 99.8%
+top-1 agreement (BF16 bundle: 0.00006 and 99.9%). No non-finite logit occurred in these runs or in a noise and a
+silence clip decoded for 1,500 tokens, on B200 and B300.
+
+NVFP4 (block 16, `add_dynamic_quantize`, input scale = FP8 input scale / 6) was measured on B200 and B300 and is
+not used: with the MLP in NVFP4 the decode step is 1.02x to 1.03x faster than FP8 at 5.0 times the FP8 KL
+(word error rate 2.8%); with all projections in NVFP4 it is 1.01x to 1.02x faster at 8.1 times the FP8 KL.
+
 ## Validation
 
 The E2E compares the native runtime with the transformers implementation of the

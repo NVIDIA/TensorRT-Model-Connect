@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/vivit/reference/adapter.py
+  requirements: families/vivit/tests/requirements.txt
+
+absolute: [vivit_logit_parity]
+benchmarks:
+  vivit_logit_parity:
+    suite: vivit-logit-parity
+    metric: vector_parity
+    gate: {field: logits, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: vivit-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+      request: {num_frames: 32}
+performance:
+  suite: {from_benchmark: vivit-logit-parity}

@@ -78,27 +78,34 @@ build time (`quantization.py`); FP8 and FP4 weights are never stored.
   Quantize on the fused attention output, so the projection is split by input columns and only its MLP half
   is quantized. That half reads the output of a bias + GELU and stays FP8 in the NVFP4 build.
 
-Speed and size, TensorRT 11.4.0.106, bundles built by the family `build()`, one job per GPU. DiT call: batch
-1, 512 text tokens, median of 12 interleaved rounds of 5 calls. Image: 2 text-encoder calls, 80 DiT calls
-(40 steps with guidance) and the VAE decoder.
+All three plans are built at TensorRT builder optimization level 3. Speed and size, TensorRT 11.4.0.106,
+bundles built by the family `build()`, one job per GPU. DiT call: batch 1, 512 text tokens, median of 12
+interleaved rounds of 5 calls. Image: 2 text-encoder calls, 80 DiT calls (40 steps with guidance) and the VAE
+decoder.
 
 | GPU | Size | Build | DiT plan | Bundle | DiT call | Image | DiT vs `none` | DiT vs `fp8` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| B200 | 1024 | `none` | 16.59 GiB | 27.47 GiB | 90.1 ms | 7.34 s | 1.00x | 0.76x |
-| B200 | 1024 | `fp8` | 9.25 GiB | 20.12 GiB | 68.0 ms | 5.57 s | 1.32x | 1.00x |
-| B200 | 1024 | `nvfp4` | 8.66 GiB | 19.54 GiB | 65.4 ms | 5.36 s | 1.38x | 1.04x |
-| B200 | 512 | `none` | 16.59 GiB | 27.46 GiB | 27.7 ms | 2.30 s | 1.00x | 0.73x |
-| B200 | 512 | `fp8` | 9.24 GiB | 20.12 GiB | 20.2 ms | 1.70 s | 1.37x | 1.00x |
-| B200 | 512 | `nvfp4` | 8.66 GiB | 19.54 GiB | 19.0 ms | 1.60 s | 1.46x | 1.07x |
-| B300 | 1024 | `none` | 16.59 GiB | 27.47 GiB | 82.4 ms | 6.70 s | 1.00x | 0.77x |
-| B300 | 1024 | `fp8` | 9.25 GiB | 20.12 GiB | 63.4 ms | 5.18 s | 1.30x | 1.00x |
-| B300 | 1024 | `nvfp4` | 8.66 GiB | 19.54 GiB | 61.1 ms | 5.00 s | 1.35x | 1.04x |
-| B300 | 512 | `none` | 16.59 GiB | 27.46 GiB | 24.8 ms | 2.05 s | 1.00x | 0.78x |
-| B300 | 512 | `fp8` | 9.24 GiB | 20.12 GiB | 19.3 ms | 1.61 s | 1.28x | 1.00x |
-| B300 | 512 | `nvfp4` | 8.66 GiB | 19.54 GiB | 18.0 ms | 1.50 s | 1.38x | 1.08x |
+| B200 | 1024 | `none` | 16.59 GiB | 27.47 GiB | 84.9 ms | 6.90 s | 1.00x | 0.78x |
+| B200 | 1024 | `fp8` | 9.26 GiB | 20.14 GiB | 65.9 ms | 5.38 s | 1.29x | 1.00x |
+| B200 | 1024 | `nvfp4` | 8.67 GiB | 19.55 GiB | 63.4 ms | 5.18 s | 1.34x | 1.04x |
+| B200 | 512 | `none` | 16.59 GiB | 27.47 GiB | 25.6 ms | 2.11 s | 1.00x | 0.74x |
+| B200 | 512 | `fp8` | 9.26 GiB | 20.14 GiB | 18.9 ms | 1.57 s | 1.35x | 1.00x |
+| B200 | 512 | `nvfp4` | 8.67 GiB | 19.54 GiB | 18.3 ms | 1.52 s | 1.40x | 1.03x |
+| B300 | 1024 | `none` | 16.59 GiB | 27.47 GiB | 79.7 ms | 6.48 s | 1.00x | 0.79x |
+| B300 | 1024 | `fp8` | 9.26 GiB | 20.14 GiB | 63.2 ms | 5.16 s | 1.26x | 1.00x |
+| B300 | 1024 | `nvfp4` | 8.67 GiB | 19.55 GiB | 61.5 ms | 5.02 s | 1.30x | 1.03x |
+| B300 | 512 | `none` | 16.59 GiB | 27.47 GiB | 23.7 ms | 1.95 s | 1.00x | 0.76x |
+| B300 | 512 | `fp8` | 9.26 GiB | 20.13 GiB | 18.0 ms | 1.49 s | 1.32x | 1.00x |
+| B300 | 512 | `nvfp4` | 8.67 GiB | 19.54 GiB | 17.3 ms | 1.45 s | 1.36x | 1.04x |
 
-TensorRT 11.1.0.106 (B200, 512, same job layout): DiT call 27.4 ms `none`, 20.7 ms `fp8`, 19.5 ms `nvfp4`, same
-plan sizes, no non-finite output.
+Level 3 against the earlier level 1 (same jobs): an image is 1.04x to 1.13x faster on B200 and 1.01x to 1.10x
+on B300 (`fp8` and `nvfp4` at 1024 on B300 gain least); an FP32 image at 512 is 1.29x (B200) and 1.09x (B300)
+faster; the text encoder call drops from 36.4 to 25.2 ms (B200) and 27.2 to 23.5 ms (B300). Level 5 is not
+faster than level 3. Plans have the same size; a `none` bundle builds in about the same time (1024) or 1.5 min
+longer (512), an `fp8` or `nvfp4` bundle in 5.5 to 7 min instead of about 3.5 min, with the same peak memory.
+
+TensorRT 11.1.0.106 (B200, 512, same job layout): DiT call 26.4 ms `none`, 19.6 ms `fp8`, 19.0 ms `nvfp4`
+(1.04x to 1.09x faster than level 1), same plan sizes, no non-finite output.
 
 Quality: final images of held-out PartiPrompts (not calibration prompts), 40 steps, guidance 3.0, fixed
 seeds; the text encoder and the VAE run in PyTorch and only the DiT differs. LPIPS (AlexNet) against the
@@ -111,10 +118,15 @@ seeds; the text encoder and the VAE run in PyTorch and only the DiT differs. LPI
 | 512 x 512 (B300) | 32 | 0.114 | 0.165 | 1.45x | 23.9 / 21.4 dB |
 | 720 x 720 | 12 | 0.143 | 0.195 | 1.36x | 24.6 / 21.9 dB |
 
-For scale, a flow-matching sampler turns small numeric differences into visible changes: the BF16 plan
-against the PyTorch BF16 pipeline has LPIPS 0.066 (1024) and 0.043 (512), and the same BF16 network built
-at builder optimization level 3 instead of 1 has LPIPS 0.045 (1024) and 0.054 to 0.058 (512) against the
-level-1 plan.
+The table above was measured with level-1 plans. For scale, a flow-matching sampler turns small numeric
+differences into visible changes: the same network built at level 3 instead of 1 has LPIPS 0.03 to 0.04 (`none`), 0.06
+to 0.08 (`fp8`) and 0.09 to 0.11 (`nvfp4`) against the level-1 plan. Against the PyTorch BF16 pipeline (12
+prompts, B200 and B300) level 3 is as close as level 1:
+
+| Size | `none` level 1 / 3 | `fp8` level 1 / 3 | `nvfp4` level 1 / 3 |
+| --- | --- | --- | --- |
+| 1024 x 1024 | 0.137 / 0.141 | 0.176 / 0.165 | 0.204 / 0.191 |
+| 512 x 512 | 0.087 to 0.099 / 0.083 | 0.128 to 0.136 / 0.148 | 0.160 to 0.163 / 0.140 |
 
 No non-finite output: 13 stress inputs per build (timesteps 0, 1, 500 and 999; zero latent; latents x4, x10
 and x30; text embeddings x0, x4 and x8; an empty prompt; a full text mask) at 512, 720 and 1024 on B200 and

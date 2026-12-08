@@ -40,6 +40,7 @@ from .checkpoint_mapper import (
 )
 from . import graph_ops
 from . import graph_blocks
+from .quantization import configure_fp8_build
 
 
 _PROCESS_LOGGERS: dict[bool, trt.Logger] = {}
@@ -253,6 +254,7 @@ class _M2M100Model:
         verbose: bool = False,
         debug_layer_outputs: bool = False,
         precision: str = "fp32",
+        quant_ctx=None,
     ) -> bytes:
         """Build the DECODER TRT engine (with cross-attention to encoder output)."""
         dec_layers = weights["_dec_layers"]
@@ -281,6 +283,7 @@ class _M2M100Model:
         trt_config = builder.create_builder_config()
         trt_config.builder_optimization_level = 1
         trt_config.clear_flag(trt.BuilderFlag.TF32)
+        configure_fp8_build(trt_config, quant_ctx)
 
         token_id = network.add_input("token_id", trt.int32, (1,))
         position_id = network.add_input("position_id", trt.int32, (1,))
@@ -392,6 +395,7 @@ class _M2M100Model:
                 max_cache_length=max_cache_length,
                 max_source_length=max_source_length,
                 dtype=work_np_dtype,
+                quant_ctx=quant_ctx,
             )
             hidden_state = result["hidden"]
             present_k_outputs.append(result["present_k"])
@@ -448,9 +452,12 @@ class _M2M100Model:
         *,
         precision: str = "fp32",
         verbose: bool = False,
+        quant_ctx=None,
     ) -> bytes | None:
         """Build the text ENCODER TRT engine (stored as vision_engine_plan in the bundle)."""
-        return _build_m2m100_encoder(config, weights, precision=precision, verbose=verbose)
+        return _build_m2m100_encoder(
+            config, weights, precision=precision, verbose=verbose, quant_ctx=quant_ctx
+        )
 
     def get_vl_config(self, config: ModelConfig) -> dict | None:
         """Inject encoder-decoder config into bundle config.json."""
@@ -489,6 +496,7 @@ def _build_m2m100_encoder(
     *,
     precision="fp32",
     verbose=False,
+    quant_ctx=None,
 ):
     """Build M2M-100 text encoder TRT engine."""
     enc_layers = weights["_enc_layers"]
@@ -512,6 +520,12 @@ def _build_m2m100_encoder(
     tc = builder.create_builder_config()
     tc.builder_optimization_level = 1
     tc.clear_flag(trt.BuilderFlag.TF32)
+    configure_fp8_build(tc, quant_ctx)
+    matmul = (
+        None
+        if quant_ctx is None
+        else graph_blocks.make_matmul_fn(network, work_np_dtype, quant_ctx)
+    )
 
     # Input: token IDs [max_source_length]
     input_ids = network.add_input("input_ids", trt.int32, (max_source_length,))
@@ -576,6 +590,8 @@ def _build_m2m100_encoder(
             o_bias=weights[f"{pfx}.b_o"],
             mask=enc_mask,
             dtype=work_np_dtype,
+            matmul=matmul,
+            weight_prefix=pfx,
         )
         hs = network.add_elementwise(hs, attn, trt.ElementWiseOperation.SUM).get_output(0)
         n2 = graph_ops.add_layer_norm_native(
@@ -589,8 +605,8 @@ def _build_m2m100_encoder(
         )
         fc1 = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, n2, hidden, enc_ffn, weights[f"{pfx}.w_fc1"], dtype=work_np_dtype
+            _project(
+                network, n2, hidden, enc_ffn, weights, f"{pfx}.w_fc1", work_np_dtype, quant_ctx
             ),
             enc_ffn,
             weights[f"{pfx}.b_fc1"],
@@ -599,8 +615,8 @@ def _build_m2m100_encoder(
         act = graph_ops.add_activation(network, fc1, "relu", dtype=work_np_dtype)
         fc2 = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, act, enc_ffn, hidden, weights[f"{pfx}.w_fc2"], dtype=work_np_dtype
+            _project(
+                network, act, enc_ffn, hidden, weights, f"{pfx}.w_fc2", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_fc2"],
@@ -634,6 +650,17 @@ def _build_m2m100_encoder(
     return bytes(plan)
 
 
+def _project(network, lhs, lhs_width, rhs_width, weights, name, dtype, quant_ctx):
+    """Projection ``lhs @ weights[name]``; FP8 Q/DQ when ``quant_ctx`` quantizes ``name``."""
+    if quant_ctx is None:
+        return graph_ops.add_matmul_rhs_constant(
+            network, lhs, lhs_width, rhs_width, weights[name], dtype=dtype
+        )
+    return quant_ctx.maybe_quantized_matmul(
+        network, lhs, lhs_width, rhs_width, weights[name], name, dtype=dtype
+    )
+
+
 def _add_m2m100_decoder_layer(
     *,
     network,
@@ -654,6 +681,7 @@ def _add_m2m100_decoder_layer(
     max_cache_length,
     max_source_length,
     dtype=np.float32,
+    quant_ctx=None,
 ):
     """Single M2M-100 decoder layer: self-attn + cross-attn + relu MLP."""
     attention_size = hidden_size
@@ -671,8 +699,8 @@ def _add_m2m100_decoder_layer(
     )
     q = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, attention_size, weights[f"{prefix}.w_q"], dtype=dtype
+        _project(
+            network, normed, hidden_size, attention_size, weights, f"{prefix}.w_q", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.q_bias"],
@@ -680,8 +708,8 @@ def _add_m2m100_decoder_layer(
     )
     k = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, attention_size, weights[f"{prefix}.w_k"], dtype=dtype
+        _project(
+            network, normed, hidden_size, attention_size, weights, f"{prefix}.w_k", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.k_bias"],
@@ -689,8 +717,8 @@ def _add_m2m100_decoder_layer(
     )
     v = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, attention_size, weights[f"{prefix}.w_v"], dtype=dtype
+        _project(
+            network, normed, hidden_size, attention_size, weights, f"{prefix}.w_v", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.v_bias"],
@@ -722,8 +750,8 @@ def _add_m2m100_decoder_layer(
     )
     sa = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, cf, attention_size, hidden_size, weights[f"{prefix}.w_o"], dtype=dtype
+        _project(
+            network, cf, attention_size, hidden_size, weights, f"{prefix}.w_o", dtype, quant_ctx
         ),
         hidden_size,
         weights[f"{prefix}.o_bias"],
@@ -743,8 +771,15 @@ def _add_m2m100_decoder_layer(
     )
     cq = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, cn, hidden_size, attention_size, weights[f"{prefix}.cross_w_q"], dtype=dtype
+        _project(
+            network,
+            cn,
+            hidden_size,
+            attention_size,
+            weights,
+            f"{prefix}.cross_w_q",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_q"],
@@ -752,13 +787,15 @@ def _add_m2m100_decoder_layer(
     )
     ck_proj = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
+        _project(
             network,
             cross_k,
             hidden_size,
             attention_size,
-            weights[f"{prefix}.cross_w_k"],
-            dtype=dtype,
+            weights,
+            f"{prefix}.cross_w_k",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_k"],
@@ -766,13 +803,15 @@ def _add_m2m100_decoder_layer(
     )
     cv_proj = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
+        _project(
             network,
             cross_v,
             hidden_size,
             attention_size,
-            weights[f"{prefix}.cross_w_v"],
-            dtype=dtype,
+            weights,
+            f"{prefix}.cross_w_v",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_v"],
@@ -795,8 +834,15 @@ def _add_m2m100_decoder_layer(
     )
     ca = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, ccf, attention_size, hidden_size, weights[f"{prefix}.cross_w_o"], dtype=dtype
+        _project(
+            network,
+            ccf,
+            attention_size,
+            hidden_size,
+            weights,
+            f"{prefix}.cross_w_o",
+            dtype,
+            quant_ctx,
         ),
         hidden_size,
         weights[f"{prefix}.cross_b_o"],
@@ -822,6 +868,7 @@ def _add_m2m100_decoder_layer(
         hidden_size=hidden_size,
         mlp_size=ffn_dim,
         dtype=dtype,
+        quant_ctx=quant_ctx,
     )
     out = network.add_elementwise(pca, mlp, trt.ElementWiseOperation.SUM).get_output(0)
     return {"hidden": out, "present_k": present_k, "present_v": present_v}
@@ -912,8 +959,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("M2M-100 max_sequence_length exceeds checkpoint capacity")
     if request.tensor_parallel_size != 1:
         raise NotImplementedError("M2M-100 does not expose a tensor-parallel builder")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("M2M-100 does not support quantized builds")
+    quantization = str(request.quantization or "none").lower()
+    if quantization not in {"none", "fp8"}:
+        raise NotImplementedError(
+            f"M2M-100 supports quantization 'fp8' or none; got quantization={request.quantization!r}"
+        )
+    if quantization == "fp8" and config.raw.get("quantization_config"):
+        raise ValueError(
+            "the checkpoint is already quantized; FP8 self-quantization needs the original checkpoint"
+        )
     if request.fp32_layers:
         raise NotImplementedError("M2M-100 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -926,6 +980,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if not tokenizer_path.is_file():
         raise FileNotFoundError(f"M2M-100 checkpoint has no tokenizer.json: {tokenizer_path}")
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import calibrate_m2m100_fp8
+
+        quant_ctx = calibrate_m2m100_fp8(config, weights, graph_ops)
     decoder_plan = model.build_engine(
         config,
         weights,
@@ -933,6 +992,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         precision=precision,
         verbose=bool(request.verbose),
         debug_layer_outputs=False,
+        quant_ctx=quant_ctx,
     )
     encoder_plan = model.build_vision_engine(
         str(model_dir),
@@ -940,6 +1000,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         weights,
         precision=precision,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
     if encoder_plan is None:
         raise RuntimeError("M2M-100 encoder build returned no engine")

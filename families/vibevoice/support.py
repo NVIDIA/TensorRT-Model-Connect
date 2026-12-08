@@ -26,6 +26,10 @@ _ORIGINAL_LAYOUT = (
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
+    # The ASR checkpoint shares the original sub-config layout and model_type.
+    # Its declared head identifies it as a different family.
+    if "VibeVoiceForASRTraining" in (metadata.config.get("architectures") or ()):
+        return None
     support = _IDENTITY(metadata)
     if support is None:
         return None

@@ -19,7 +19,10 @@
 
 namespace {
 std::atomic<bool> reject_next_download{false};
-}
+std::atomic<bool> reject_next_upload{false};
+std::atomic<bool> report_failed_sync{false};
+std::atomic<cudaStream_t> undrained_upload{nullptr};
+} // namespace
 
 // Inject a transfer failure at the real backend's CUDA boundary.
 extern "C" cudaError_t CUDARTAPI cudaMemcpy(void* destination, const void* source,
@@ -29,6 +32,33 @@ extern "C" cudaError_t CUDARTAPI cudaMemcpy(void* destination, const void* sourc
     using Copy = cudaError_t(CUDARTAPI*)(void*, const void*, std::size_t, cudaMemcpyKind);
     static const auto copy = reinterpret_cast<Copy>(dlsym(RTLD_NEXT, "cudaMemcpy"));
     return copy ? copy(destination, source, bytes, kind) : cudaErrorUnknown;
+}
+
+extern "C" cudaError_t CUDARTAPI cudaMemcpyAsync(void* destination, const void* source,
+                                                 std::size_t bytes, cudaMemcpyKind kind,
+                                                 cudaStream_t stream) {
+    if (kind == cudaMemcpyHostToDevice && reject_next_upload.exchange(false)) {
+        undrained_upload = stream;
+        return cudaErrorInvalidValue;
+    }
+    using Copy =
+        cudaError_t(CUDARTAPI*)(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t);
+    static const auto copy = reinterpret_cast<Copy>(dlsym(RTLD_NEXT, "cudaMemcpyAsync"));
+    return copy ? copy(destination, source, bytes, kind, stream) : cudaErrorUnknown;
+}
+
+extern "C" cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream) {
+    using Synchronize = cudaError_t(CUDARTAPI*)(cudaStream_t);
+    static const auto synchronize =
+        reinterpret_cast<Synchronize>(dlsym(RTLD_NEXT, "cudaStreamSynchronize"));
+    const auto status = synchronize ? synchronize(stream) : cudaErrorUnknown;
+    if (status == cudaSuccess) {
+        auto expected = stream;
+        undrained_upload.compare_exchange_strong(expected, nullptr);
+    }
+    if (status == cudaSuccess && report_failed_sync.exchange(false))
+        return cudaErrorUnknown;
+    return status;
 }
 
 namespace trtmc {
@@ -332,6 +362,59 @@ void test_short_external_static_upload_preserves_its_tail(nvinfer1::ICudaEngine&
     cudaFree(external);
 }
 
+void test_failed_upload_is_drained_before_next_request(nvinfer1::ICudaEngine& engine,
+                                                       cudaStream_t stream) {
+    for (bool graph : {false, true}) {
+        trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream);
+        if (graph)
+            module.enable_cuda_graph();
+        float first[] = {1, 2, 3, 4}, next[] = {5, 6, 7, 8};
+        (void)module.forward({{"input", trtmc::Tensor{first, {4}, trtmc::DType::kFloat32}}});
+        reject_next_upload = true;
+        bool rejected = false;
+        try {
+            module.forward_async({{"input", trtmc::Tensor{next, {4}, trtmc::DType::kFloat32}}});
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).find("input transfer failed for input") !=
+                       std::string::npos;
+        }
+        check(!reject_next_upload.exchange(false), "upload fault injection reached CUDA copy");
+        check(rejected, "failed upload throws instead of executing with the previous input");
+        check(undrained_upload.exchange(nullptr) == nullptr,
+              "forward synchronizes the affected stream before returning the upload failure");
+        const auto result =
+            module.forward({{"input", trtmc::Tensor{next, {4}, trtmc::DType::kFloat32}}});
+        const auto* values = static_cast<const float*>(result.at("output").data);
+        check(result.at("output").numel() == 4 && values[0] == 5 && values[3] == 8,
+              "successful request after failed upload uses the current input");
+    }
+}
+
+void test_failed_sync_retires_module(nvinfer1::ICudaEngine& engine, cudaStream_t stream) {
+    trtmc::TrtModuleImpl module(&engine, engine.createExecutionContext(), stream);
+    float data[] = {1, 2, 3, 4};
+    const trtmc::TensorMap input{{"input", trtmc::Tensor{data, {4}, trtmc::DType::kFloat32}}};
+    report_failed_sync = true;
+    bool failed = false;
+    try {
+        (void)module.forward(input);
+    } catch (const std::runtime_error& error) {
+        failed =
+            std::string(error.what()).find("stream synchronization failed") != std::string::npos;
+    }
+    check(!report_failed_sync.exchange(false), "synchronization fault reached CUDA");
+    check(failed && !module.ok(), "failed synchronization retires the module");
+    reject_next_upload = true;
+    bool rejected = false;
+    try {
+        module.forward_async(input);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()).find("stream is unusable") != std::string::npos;
+    }
+    check(reject_next_upload.exchange(false) && rejected,
+          "retired module rejects the next request before upload");
+}
+
 void test_failed_download_never_returns_previous_output(nvinfer1::ICudaEngine& engine,
                                                         cudaStream_t stream) {
     for (bool graph : {false, true}) {
@@ -387,6 +470,8 @@ int main() {
     test_rejected_shape_fails_without_poisoning_the_next_request(*engine, stream);
     test_short_static_upload_does_not_keep_the_previous_input(*static_engine, stream);
     test_short_external_static_upload_preserves_its_tail(*static_engine, stream);
+    test_failed_upload_is_drained_before_next_request(*static_engine, stream);
+    test_failed_sync_retires_module(*static_engine, stream);
     test_failed_download_never_returns_previous_output(*static_engine, stream);
     cudaStreamDestroy(stream);
     return failures;

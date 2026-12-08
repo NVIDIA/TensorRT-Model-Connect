@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import traceback
 
+from ..quantization import is_prepared_modelopt
 from . import builder as edge_llm
 
 _LOG = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def mapped_request(request) -> bool:
         request.backend == "trt"
         and request.task == "vision_language_generation"
         and request.precision.lower() == "fp16"
-        and request.quantization in {None, "none", "int4_awq"}
+        and request.quantization in {None, "none", "int4_awq", "fp8"}
         and request.max_batch_size
         == request.tensor_parallel_size
         == request.context_parallel_size
@@ -107,6 +108,7 @@ def candidate(request, raw: dict) -> bool:
         and not vision.get("use_moe", False)
         and raw.get("downsample_ratio", 0.5) == 0.5
         and raw.get("image_seq_length", 256) == 256
+        and (request.quantization != "fp8" or is_prepared_modelopt(raw))
         and mapped_request(request)
     )
 
@@ -145,9 +147,11 @@ def validate_execution_capacity(
         ("0.11.0", "11.1.0.106", 384, 80): 49_913_047_296,
         ("0.11.0", "11.1.0.106", 384, 86): 52_849_060_096,
     }.get(profile)
-    if (profile == ("0.12.0", "11.4.0.106", 4096, 80)
-            and target.get("arch") == "x86_64" and target.get("cuda_version") == "13.4"):
-        minimum = 45_718_743_296
+    if target.get("arch") == "x86_64" and profile[1:] == ("11.4.0.106", 4096, 80):
+        minimum = {
+            ("0.12.0", "13.4"): 45_718_743_296,
+            ("0.12.1", "13.3"): 51_468_871_936,
+        }.get((release, target.get("cuda_version")))
     if minimum is not None and device_memory_bytes() < minimum:
         raise UnavailableEdgeConfiguration(
             f"InternVL3.5-14B Edge {release} FP16/context{request.max_sequence_length} "
@@ -204,7 +208,7 @@ def build(request, writer, native) -> None:
             target = edge_llm.local_target()
             weight_format = edge_llm.request_weight_format(request, raw)
             release = edge_llm.selected_release()
-            modern = release == "0.12.0"
+            modern = release in {"0.12.0", "0.12.1"}
             if modern:
                 # The installed native SDK validates its own architecture and GPU
                 # targets. Historical 0.11 ONNX allocation limits do not apply.
@@ -275,6 +279,12 @@ def build(request, writer, native) -> None:
             # Edge preparation did not touch writer; publication cannot fallback.
             if adapter is not None:
                 edge_llm.publish(request, writer, files, marker)
+                if release == "0.12.1" and weight_format == "fp8":
+                    _LOG.warning(
+                        "InternVL prepared FP8: the Edge 0.12.1 bundle is runnable, "
+                        "but raw-text accuracy did not meet the qualification threshold "
+                        "for the tested checkpoints."
+                    )
                 log_path.unlink()
                 return
             log_path.unlink()  # A platform non-match is not an Edge failure.

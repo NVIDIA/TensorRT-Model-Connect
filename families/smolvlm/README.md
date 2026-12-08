@@ -13,14 +13,15 @@ Validated checkpoint: `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at revision
 ```sh
 python -m tensorrt_model_connect build HuggingFaceTB/SmolVLM2-500M-Video-Instruct \
   --revision 7b375e1b73b11138ff12fe22c8f2822d8fe03467 \
-  --precision fp32 --max-sequence-length 4096 -o smolvlm2-500m.bundle
+  --max-sequence-length 4096 -o smolvlm2-500m.bundle          # fp16 by default
 trtmc run smolvlm2-500m.bundle --image photo.jpg --prompt "Can you describe this image?"
 ```
 
-`--precision` accepts `fp32` (default, the stored precision), `fp16` and `bf16`;
-norms, attention scores and softmax run in FP32 in every precision. FP32 and
-FP16 are validated (below). BF16 builds and runs but is not qualified: over the
-five E2E and nine more conversations the official BF16 run perturbs the FP32
+`--precision` accepts `fp16` (default), `fp32` (the stored precision) and
+`bf16`; norms, attention scores and softmax run in FP32 in every precision.
+FP16 and FP32 are validated (below); FP16 is the default because it is 2.4x
+to 2.6x faster per generated token (Precision and speed, below). BF16 builds
+and runs but is not qualified: over the five E2E and nine more conversations the official BF16 run perturbs the FP32
 reference's logit differences about six times as much as the official FP16 run
 (up to 0.50) and, in one conversation, picks a token the reference disfavors by
 0.149. On the five E2E conversations its departures stay within 0.1 logit, so
@@ -118,3 +119,55 @@ CPU tests: `test_support.py`, `test_config.py`, `test_oracle.py` and
 Transformers processor and `tokenizers`), plus the CTest targets
 `test_smolvlm_media` and `test_smolvlm_tokenizer`. `requirements.txt` lists what the reference
 processor needs beyond the base environment.
+
+## Precision and speed
+
+FP16 is the default build; `--precision fp32` still builds the stored
+precision. Measured with TensorRT 11.4 at batch 1, the native CLI on the
+repository's test photograph (13 tiles, 876 prompt tokens, 64 generated
+tokens), median of 5 runs. Request time is setup (host image processing and
+the vision engine) plus prefill plus decode.
+
+| GPU | Precision | Decode ms/token | Prefill ms | Request ms | Bundle MiB |
+|---|---|---|---|---|---|
+| B200 | fp32 | 8.80 | 56.3 | 879 | 1,946 |
+| B200 | fp16 (default) | 3.62 (2.43x) | 27.9 | 491 (1.79x) | 1,070 |
+| B200 | bf16 | 3.44 | 25.7 | 448 | 1,068 |
+| B300 | fp32 | 8.50 | 55.0 | 863 | 1,946 |
+| B300 | fp16 (default) | 3.24 (2.62x) | 27.5 | 466 (1.85x) | 1,068 |
+| B300 | bf16 | 3.24 | 26.9 | 439 | 1,068 |
+
+The vision engine alone takes 64.4 ms (fp32) and 9.1 ms (fp16) for the 13
+tiles on B200. TensorRT 11.1 (B200) gives the same picture: 8.90 and 3.75 ms
+per token.
+
+Quality against the Transformers FP32 model, teacher-forced along its greedy
+tokens: the test photograph, its mirror image and six stress images (noise,
+black, white, a 2048 x 256 noise strip, a tall strip and a 48 x 32 image),
+64 tokens each, B200 and B300, TensorRT 11.4:
+
+| Engine | KL per request (mean) | Top-1 agreement | Greedy text equal | Largest reference gap at a native token | Non-finite logits |
+|---|---|---|---|---|---|
+| fp32 | below 4e-11 | 100% | 8 of 8 | 0 | 0 |
+| fp16 | 2.0e-5 to 5.6e-5 | 98.4% to 100% | 6 to 7 of 8 | 0.009 | 0 |
+| bf16 | 4.9e-4 to 8.1e-4 | 93.8% to 100% | 4 of 8 | 0.072 | 0 |
+| Transformers FP16 (reference) | 1e-5 to 1.5e-5 | 98.4% to 100% | - | - | 0 |
+
+The fp16 texts that differ leave the reference at a near-tie (the reference
+prefers its own token by at most 0.009), within the 0.1 tolerance of the FP16
+E2E case. The FP16 E2E case passes on B200 and B300 and now runs in premerge
+next to the FP32 case.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantized builds. The
+decoder has about 0.36B parameters (32 layers, width 960) and decodes one
+token per step at batch 1; in fp16 its weights are about 0.7 GB, which take
+about 0.1 ms to read at B200 memory bandwidth (estimate, 8 TB/s), against
+3.2 to 3.6 ms per measured step. The step is bound by kernel launches, small
+GEMMs and attention over the fixed cache, not by weight reads, so 8-bit or
+4-bit weights cannot give a large gain; the 16-bit default above is the real
+speedup. The closest measured precedent is `gpt-neo-125m`: FP8 on its fp16
+engine was 1.10x faster in decode but raised wikitext-2 perplexity by 9% to
+10%, and was not shipped (see `families/gpt_neo/README.md`). FP8 and NVFP4
+were not measured on GPU for this family.

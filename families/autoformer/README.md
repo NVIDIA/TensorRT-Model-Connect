@@ -10,3 +10,13 @@ trtmc forecast autoformer-tourism-monthly.bundle --input history.f32 \
 ```
 
 The graph implements circular delay correlation, top-k delay aggregation, and seasonal/trend decomposition. The family tests compare the native forecast to the distribution mean from Hugging Face Transformers with the same history and covariates.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family, which builds fp32 only. The model is very small: about
+0.28M parameters (a 1.1 MB fp32 checkpoint file), with `d_model` 64, a
+feed-forward width of 32, and four encoder and four decoder layers. With GEMMs
+at most 64 wide on 61 input months and 24 forecast months, and weights of about
+1.1 MB, the call is not bound by weight reads or GEMM math, so FP8 or NVFP4
+GEMMs would not change the latency.
