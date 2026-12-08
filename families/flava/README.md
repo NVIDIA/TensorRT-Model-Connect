@@ -1,5 +1,8 @@
 # FLAVA
 
+Install this family's build dependencies with
+`python -m pip install -r families/flava/requirements.txt`.
+
 Native FP32 unmasked image embeddings for `facebook/flava-full` at revision
 `51e2b5fac49169959b01da7f3708d8e0d8d7304a`.
 
