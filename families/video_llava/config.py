@@ -57,8 +57,15 @@ def _unique_items(items):
     return result
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+
 def parse_json(content: bytes | str, name: str) -> dict:
-    return _object(json.loads(content, object_pairs_hook=_unique_items), name)
+    return _object(
+        json.loads(content, object_pairs_hook=_unique_items, parse_constant=_reject_json_constant),
+        name,
+    )
 
 
 def read_json(path: Path) -> dict:

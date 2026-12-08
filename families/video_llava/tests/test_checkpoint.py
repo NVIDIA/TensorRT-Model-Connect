@@ -98,6 +98,12 @@ def _minimal_tokenizer_doc(image_id=32000, video_id=32001):
         "post_processor": {
             "type": "TemplateProcessing",
             "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+            ],
             "special_tokens": {"<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}},
         },
         "decoder": {
@@ -218,6 +224,42 @@ def test_validates_and_rejects_tokenizer_config(document, generation):
     with pytest.raises(ValueError, match="uniform string pairs"):
         validate_tokenizer(json.dumps(bad2).encode("utf-8"), config)
 
+    # Non-UTF-8 (UTF-16) and NUL bytes must be rejected before native bundle embedding.
+    with pytest.raises(ValueError, match="NUL|UTF-8"):
+        validate_tokenizer(json.dumps(doc).encode("utf-16"), config)
+
+    # Float/bool substitutions must not pass type-sensitive JSON checks.
+    bad_float = json.loads(json.dumps(doc))
+    bad_float["decoder"]["decoders"][3]["start"] = 1.0
+    with pytest.raises(ValueError, match="decoder"):
+        validate_tokenizer(json.dumps(bad_float).encode("utf-8"), config)
+
+    bad_bool = json.loads(json.dumps(doc))
+    bad_bool["post_processor"]["single"][0]["SpecialToken"]["type_id"] = False
+    with pytest.raises(ValueError, match="post_processor"):
+        validate_tokenizer(json.dumps(bad_bool).encode("utf-8"), config)
+
+    # Non-standard JSON constants (NaN/Infinity) in ignored fields must be rejected.
+    bad_nan = json.dumps(doc).replace('"padding": null', '"padding": null, "extra": NaN')
+    with pytest.raises(ValueError, match="Non-standard JSON constant"):
+        validate_tokenizer(bad_nan.encode("utf-8"), config)
+
+    # Added special token shadowing <image><video> must be rejected.
+    bad_shadow = json.loads(json.dumps(doc))
+    bad_shadow["added_tokens"].append(
+        {
+            "id": 265,
+            "content": "<image><video>",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+    )
+    with pytest.raises(ValueError, match="shadow"):
+        validate_tokenizer(json.dumps(bad_shadow).encode("utf-8"), config)
+
 
 def test_build_rejects_max_sequence_length_below_task_media_minimum(
     tmp_path, document, generation, preprocessor
@@ -225,19 +267,76 @@ def test_build_rejects_max_sequence_length_below_task_media_minimum(
     from tensorrt_model_connect import BuildRequest
 
     from families.video_llava.model import build, min_context_for_task
+    from families.video_llava.tokenizer_config import prompt_framing_tokens
 
+    # Build a minimal tokenizer fixture that tokenizes "USER: " and " ASSISTANT:" exactly
+    # into 10 non-media rows (1 BOS + 4 prefix + 5 suffix), matching the real checkpoint.
+    document["image_token_index"] = 280
+    document["video_token_index"] = 281
     config = ModelConfig.parse(document, generation)
-    assert min_context_for_task(config, "images_text_to_text") == 260
-    assert min_context_for_task(config, "video_text_to_text") == 261
-    assert min_context_for_task(config, "image_video_text_to_text") == 517
+    doc = _minimal_tokenizer_doc(image_id=280, video_id=281)
+    vocab = doc["model"]["vocab"]
+    next_id = len(vocab)
+    # Add tokens and merges so "▁USER:▁" -> ["▁US", "ER", ":", "▁"] (4)
+    # and "▁ASSISTANT:" -> ["▁A", "SS", "IST", "ANT", ":"] (5).
+    for tok in (
+        "U",
+        "S",
+        "E",
+        "R",
+        ":",
+        "A",
+        "I",
+        "T",
+        "N",
+        "\u2581U",
+        "\u2581US",
+        "ER",
+        "\u2581A",
+        "SS",
+        "IS",
+        "IST",
+        "AN",
+        "ANT",
+    ):
+        if tok not in vocab:
+            vocab[tok] = next_id
+            next_id += 1
+    doc["added_tokens"][3]["id"] = next_id
+    doc["added_tokens"][4]["id"] = next_id + 1
+    document["image_token_index"] = next_id
+    document["video_token_index"] = next_id + 1
+    config = ModelConfig.parse(document, generation)
+    doc["model"]["merges"] = [
+        "\u2581 U",
+        "\u2581U S",
+        "E R",
+        "\u2581 A",
+        "S S",
+        "I S",
+        "IS T",
+        "A N",
+        "AN T",
+    ]
+    raw_tokenizer = json.dumps(doc).encode("utf-8")
+    framing = prompt_framing_tokens(raw_tokenizer, config)
+    assert framing == 10
+    assert min_context_for_task(config, "images_text_to_text", framing) == 266
+    assert min_context_for_task(config, "video_text_to_text", framing) == 267
+    assert min_context_for_task(config, "image_video_text_to_text", framing) == 523
 
     (tmp_path / "config.json").write_text(json.dumps(document), encoding="utf-8")
     (tmp_path / "generation_config.json").write_text(json.dumps(generation), encoding="utf-8")
     (tmp_path / "preprocessor_config.json").write_text(json.dumps(preprocessor), encoding="utf-8")
+    (tmp_path / "tokenizer.json").write_bytes(raw_tokenizer)
+
+    # Reject exact boundary - 1 (including 260 and 265 for images_text_to_text).
     for task, too_small in (
         ("images_text_to_text", 128),
-        ("video_text_to_text", 260),
-        ("image_video_text_to_text", 516),
+        ("images_text_to_text", 260),
+        ("images_text_to_text", 265),
+        ("video_text_to_text", 266),
+        ("image_video_text_to_text", 522),
     ):
         req = BuildRequest(
             model_dir=tmp_path,
@@ -249,6 +348,68 @@ def test_build_rejects_max_sequence_length_below_task_media_minimum(
         )
         with pytest.raises(ValueError, match="max_sequence_length"):
             build(req, None)
+
+    # Exact minimum (266 / 267 / 523) passes the context guard and reaches weight loading.
+    for task, exact_min in (
+        ("images_text_to_text", 266),
+        ("video_text_to_text", 267),
+        ("image_video_text_to_text", 523),
+    ):
+        req = BuildRequest(
+            model_dir=tmp_path,
+            output_path=tmp_path / "out.bundle",
+            family="video_llava",
+            task=task,
+            precision="bf16",
+            max_sequence_length=exact_min,
+        )
+        with pytest.raises(FileNotFoundError):
+            build(req, None)
+
+
+def test_prompt_framing_tokens_matches_hf_tokenizers_across_merge_tables(document, generation):
+    tokenizers = pytest.importorskip("tokenizers")
+    from families.video_llava.tokenizer_config import prompt_framing_tokens
+
+    # Fixture A: no merges -> every character in "▁USER:▁" (7) and "▁ASSISTANT:" (11) stays unmerged.
+    doc_a = _minimal_tokenizer_doc(image_id=263, video_id=264)
+    document["image_token_index"] = 263
+    document["video_token_index"] = 264
+    cfg_a = ModelConfig.parse(document, generation)
+    raw_a = json.dumps(doc_a).encode("utf-8")
+    framing_a = prompt_framing_tokens(raw_a, cfg_a)
+    hf_a = tokenizers.Tokenizer.from_str(raw_a.decode("utf-8"))
+    assert framing_a == len(hf_a.encode("USER: <image> ASSISTANT:").ids) - 1
+    assert framing_a == len(hf_a.encode("USER: <video> ASSISTANT:").ids) - 1
+    assert framing_a == len(hf_a.encode("USER: <image><video> ASSISTANT:").ids) - 2
+    assert framing_a > 10
+
+    # Fixture B: merges collapse "USER: " + " ASSISTANT:" to 10 non-media rows.
+    doc_b = _minimal_tokenizer_doc(image_id=280, video_id=281)
+    vocab = doc_b["model"]["vocab"]
+    next_id = len(vocab)
+    for tok in (
+        "U", "S", "E", "R", ":", "A", "I", "T", "N",
+        "\u2581U", "\u2581US", "ER", "\u2581A", "SS", "IS", "IST", "AN", "ANT",
+    ):
+        if tok not in vocab:
+            vocab[tok] = next_id
+            next_id += 1
+    doc_b["added_tokens"][3]["id"] = next_id
+    doc_b["added_tokens"][4]["id"] = next_id + 1
+    document["image_token_index"] = next_id
+    document["video_token_index"] = next_id + 1
+    cfg_b = ModelConfig.parse(document, generation)
+    doc_b["model"]["merges"] = [
+        "\u2581 U", "\u2581U S", "E R", "\u2581 A", "S S", "I S", "IS T", "A N", "AN T",
+    ]
+    raw_b = json.dumps(doc_b).encode("utf-8")
+    framing_b = prompt_framing_tokens(raw_b, cfg_b)
+    hf_b = tokenizers.Tokenizer.from_str(raw_b.decode("utf-8"))
+    assert framing_b == 10
+    assert framing_b == len(hf_b.encode("USER: <image> ASSISTANT:").ids) - 1
+    assert framing_b == len(hf_b.encode("USER: <image><video> ASSISTANT:").ids) - 2
+    assert framing_a != framing_b
 
 
 def test_checkpoint_weights_checks_bf16_headers_and_sharded_index(tmp_path):
@@ -281,3 +442,10 @@ def test_checkpoint_weights_checks_bf16_headers_and_sharded_index(tmp_path):
     with pytest.raises(ValueError, match="BF16"):
         with CheckpointWeights(tmp_path, {"a": (2, 2), "b": (2,)}):
             pytest.fail("Accepted F16 tensor for BF16 schema")
+
+    # Reject non-finite BF16 weights with the offending tensor name.
+    bad_a = np.array([[1.0, float("nan")], [0.5, 3.0]], dtype=bf16)
+    save_file({"a": bad_a}, tmp_path / "model-00001-of-00002.safetensors")
+    with CheckpointWeights(tmp_path, {"a": (2, 2), "b": (2,)}) as weights:
+        with pytest.raises(ValueError, match="'a' contains non-finite"):
+            _ = weights["a"]

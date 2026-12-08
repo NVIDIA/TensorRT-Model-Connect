@@ -11,7 +11,7 @@ import numpy as np
 
 from .checkpoint import IMAGE_TOWER, TEXT, VIDEO_TOWER, CheckpointWeights, expected_shapes
 from .config import ModelConfig, parse_preprocessor, read_json
-from .tokenizer_config import validate_tokenizer
+from .tokenizer_config import inspect_tokenizer
 
 TASKS = ("images_text_to_text", "video_text_to_text", "image_video_text_to_text")
 VISION_BATCH = 8
@@ -19,14 +19,14 @@ DEFAULT_CONTEXT = 4096
 PREFILL_CHUNK = 128
 
 
-def min_context_for_task(model: ModelConfig, task: str) -> int:
-    # Minimum prompt rows for one media item plus BOS and mandatory USER:/ASSISTANT: framing.
+def min_context_for_task(model: ModelConfig, task: str, framing_tokens: int) -> int:
+    """Minimum decoder context for one minimal request of the selected task."""
     media_rows = {
         "images_text_to_text": model.vision.num_patches,
         "video_text_to_text": model.vision.num_positions,
         "image_video_text_to_text": model.vision.num_patches + model.vision.num_positions,
     }[task]
-    return media_rows + 4
+    return media_rows + framing_tokens
 
 
 def build(request, writer):
@@ -54,8 +54,11 @@ def build(request, writer):
     root = Path(request.model_dir)
     model = ModelConfig.from_dir(root)
     preproc = parse_preprocessor(read_json(root / "preprocessor_config.json"), model)
+    tokenizer = (root / "tokenizer.json").read_bytes()
+    tokenizer_vocab, framing_tokens = inspect_tokenizer(tokenizer, model)
+
     text = model.text
-    min_capacity = min_context_for_task(model, request.task)
+    min_capacity = min_context_for_task(model, request.task, framing_tokens)
     capacity = request.max_sequence_length
     if capacity is None:
         capacity = min(text.max_position_embeddings, DEFAULT_CONTEXT)
@@ -65,15 +68,11 @@ def build(request, writer):
         )
     chunk = min(capacity, PREFILL_CHUNK)
 
-    tokenizer = (root / "tokenizer.json").read_bytes()
-    tokenizer_vocab = validate_tokenizer(tokenizer, model)
-
-    from .graph import build_decoder, build_vision
-
     with CheckpointWeights(root, expected_shapes(model)) as weights:
         embed_bf16 = weights[f"{TEXT}.embed_tokens.weight"]
         if not np.all(np.isfinite(embed_bf16.astype(np.float32))):
             raise ValueError("Video-LLaVA embedding table contains non-finite values")
+        from .graph import build_decoder, build_vision
         writer.set_header(family="video_llava", task=request.task, backend=request.backend)
         writer.add_bytes(
             "image_vision.plan",

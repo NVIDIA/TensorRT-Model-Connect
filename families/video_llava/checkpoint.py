@@ -130,7 +130,11 @@ class CheckpointWeights:
         if not self._readers:
             raise RuntimeError("Video-LLaVA checkpoint weight reader is closed")
         tensor = self._readers[self._index[key]].get_tensor(key)
-        return np.ascontiguousarray(tensor, dtype=BF16)
+        arr = np.ascontiguousarray(tensor, dtype=BF16)
+        # BF16 NaN and Inf have all 8 exponent bits set (0x7F80).
+        if np.any((arr.view(np.uint16) & 0x7F80) == 0x7F80):
+            raise ValueError(f"Video-LLaVA tensor {key!r} contains non-finite values")
+        return arr
 
     def __exit__(self, *exc) -> None:
         self._readers = {}

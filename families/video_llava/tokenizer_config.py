@@ -36,18 +36,73 @@ def _check_id(value, upper: int, label: str) -> int:
     return value
 
 
-def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
-    """Validate tokenizer.json and return its total vocabulary size."""
-    doc = parse_json(content, "tokenizer.json")
+def _strict_equal(actual, expected) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _strict_equal(actual[k], expected[k]) for k in expected
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _strict_equal(a, b) for a, b in zip(actual, expected)
+        )
+    return actual == expected
+
+
+def _encode_piece_len(
+    text: str,
+    *,
+    at_start: bool,
+    ids: dict[str, int],
+    special_ids: list[bool],
+    merges: dict[tuple[int, int], tuple[int, int]],
+) -> int:
+    """Count BPE tokens for a non-special text segment matching runtime/tokenizer.cpp."""
+    symbols: list[int] = []
+    if at_start and text and not text.startswith(" ") and not text.startswith(SPACE):
+        symbols.append(ids[SPACE])
+    for ch in text:
+        piece = SPACE if ch == " " else ch
+        tid = ids.get(piece, -1)
+        if tid >= 0 and not special_ids[tid]:
+            symbols.append(tid)
+        else:
+            for byte in piece.encode("utf-8"):
+                symbols.append(ids[f"<0x{byte:02X}>"])
+    while len(symbols) >= 2:
+        best: tuple[int, int, int] | None = None
+        for idx in range(len(symbols) - 1):
+            rule = merges.get((symbols[idx], symbols[idx + 1]))
+            if rule is not None:
+                cand = (rule[0], idx, rule[1])
+                if best is None or cand < best:
+                    best = cand
+        if best is None:
+            break
+        _, idx, merged = best
+        symbols[idx : idx + 2] = [merged]
+    return len(symbols)
+
+
+def inspect_tokenizer(content: bytes, config: ModelConfig) -> tuple[int, int]:
+    """Validate tokenizer.json and return (vocab_size, mandatory_framing_tokens)."""
+    if b"\x00" in content:
+        raise ValueError("Video-LLaVA tokenizer.json must not contain NUL bytes")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Video-LLaVA tokenizer.json must be valid UTF-8") from exc
+    doc = parse_json(text, "tokenizer.json")
     if doc.get("version") != "1.0":
         raise ValueError("Video-LLaVA tokenizer version must be '1.0'")
     if doc.get("truncation") is not None:
         raise ValueError("Video-LLaVA tokenizer does not support truncation")
     if "normalizer" not in doc or doc["normalizer"] is not None:
         raise ValueError("Video-LLaVA tokenizer requires an explicit null normalizer")
-    if doc.get("pre_tokenizer") != EXPECTED_PRE_TOKENIZER:
+    if not _strict_equal(doc.get("pre_tokenizer"), EXPECTED_PRE_TOKENIZER):
         raise ValueError("Video-LLaVA tokenizer requires Metaspace(prepend_scheme='first', split=False)")
-    if doc.get("decoder") != EXPECTED_DECODER:
+    if not _strict_equal(doc.get("decoder"), EXPECTED_DECODER):
         raise ValueError("Video-LLaVA tokenizer decoder does not match SentencePiece ByteFallback")
 
     model = doc.get("model")
@@ -103,6 +158,8 @@ def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
             or entry.get("rstrip") is not False
         ):
             raise ValueError(f"Unsupported Video-LLaVA added token {token!r}")
+        if token not in ("<image>", "<video>") and ("<image>" in token or "<video>" in token):
+            raise ValueError(f"Added token {token!r} must not shadow <image> or <video> media markers")
         if token in ids and ids[token] != tid:
             raise ValueError(f"Conflicting Video-LLaVA added token ID for {token!r}")
         if tid == len(tokens):
@@ -152,7 +209,7 @@ def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
     merges = model.get("merges")
     if not isinstance(merges, list) or len(merges) > MAX_MERGES:
         raise ValueError("Invalid Video-LLaVA merge table")
-    seen_pairs: set[tuple[int, int]] = set()
+    merge_rules: dict[tuple[int, int], tuple[int, int]] = {}
     for index, entry in enumerate(merges):
         if not isinstance(entry, str):
             raise ValueError("Video-LLaVA merges must be uniform string pairs")
@@ -174,9 +231,9 @@ def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
         ):
             raise ValueError(f"Invalid Video-LLaVA BPE merge {entry!r}")
         pair = (left, right)
-        if pair in seen_pairs:
+        if pair in merge_rules:
             raise ValueError(f"Duplicate Video-LLaVA BPE merge {entry!r}")
-        seen_pairs.add(pair)
+        merge_rules[pair] = (len(merge_rules), result)
 
     post = doc.get("post_processor")
     expected_single = [
@@ -186,13 +243,32 @@ def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
     if (
         not isinstance(post, dict)
         or post.get("type") != "TemplateProcessing"
-        or post.get("single") != expected_single
+        or not _strict_equal(post.get("single"), expected_single)
         or not isinstance(post.get("special_tokens"), dict)
         or not isinstance(post["special_tokens"].get("<s>"), dict)
-        or post["special_tokens"]["<s>"].get("ids") != [config.bos_token_id]
+        or not _strict_equal(post["special_tokens"]["<s>"].get("ids"), [config.bos_token_id])
     ):
         raise ValueError("Unsupported Video-LLaVA tokenizer post_processor")
 
     if len(tokens) > config.text.vocab_size:
         raise ValueError("Video-LLaVA tokenizer vocabulary exceeds text embedding rows")
-    return len(tokens)
+
+    # Minimal valid prompt in runtime/plugin.cpp is "USER: <media...> ASSISTANT:" with BOS.
+    framing_tokens = (
+        1
+        + _encode_piece_len("USER: ", at_start=True, ids=ids, special_ids=special_ids, merges=merge_rules)
+        + _encode_piece_len(" ASSISTANT:", at_start=False, ids=ids, special_ids=special_ids, merges=merge_rules)
+    )
+    return len(tokens), framing_tokens
+
+
+def validate_tokenizer(content: bytes, config: ModelConfig) -> int:
+    """Validate tokenizer.json and return its total vocabulary size."""
+    vocab_size, _ = inspect_tokenizer(content, config)
+    return vocab_size
+
+
+def prompt_framing_tokens(content: bytes, config: ModelConfig) -> int:
+    """Return exact non-media token count for a minimal USER/ASSISTANT prompt."""
+    _, framing_tokens = inspect_tokenizer(content, config)
+    return framing_tokens
