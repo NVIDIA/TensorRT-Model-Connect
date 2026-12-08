@@ -80,6 +80,7 @@ Tokenizer::Tokenizer(std::string_view data, std::int32_t vocab_size) : tokens_(v
         if (first.empty() || second.empty() || first.find('\0') != std::string::npos ||
             second.find('\0') != std::string::npos)
             throw std::invalid_argument("Invalid BlenderBot Small BPE symbols");
+        max_symbol_bytes_ = std::max(max_symbol_bytes_, first.size() + second.size());
         ranks_.insert_or_assign(pair_key(first, second), rank);
     }
 
@@ -170,6 +171,14 @@ void Tokenizer::append_word(std::string_view word, std::vector<std::int32_t>& id
                             std::size_t capacity) const {
     const auto lowercase = icu::UnicodeString::fromUTF8(icu::StringPiece(word.data(), word.size()))
                                .toLower(icu::Locale::getRoot());
+    // Even an unknown token can consume a merged symbol. Use the longest merge,
+    // rather than the longest vocabulary token, when bounding the remaining bytes.
+    std::string utf8;
+    lowercase.toUTF8String(utf8);
+    if (utf8.size() > (capacity - ids.size()) * max_symbol_bytes_)
+        throw std::invalid_argument(
+            "BlenderBot Small word cannot fit the remaining token capacity");
+
     std::vector<std::string> symbols;
     for (std::int32_t offset = 0; offset < lowercase.length();) {
         const auto end = lowercase.moveIndex32(offset, 1);

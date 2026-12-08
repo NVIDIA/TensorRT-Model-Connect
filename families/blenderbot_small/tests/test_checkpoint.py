@@ -24,7 +24,7 @@ def _config():
 
 
 def test_position_table_starts_at_zero_and_has_no_extra_rows():
-    config = Config.parse(_config(), {}, None)
+    config = Config.parse(_config(), None, None)
     shapes = weight_shapes(config)
     for tower in ("encoder", "decoder"):
         assert shapes[f"model.{tower}.embed_positions.weight"] == (8, 4)
@@ -33,20 +33,20 @@ def test_position_table_starts_at_zero_and_has_no_extra_rows():
 def test_generation_config_and_decoder_start_are_resolved():
     config = Config.parse(
         {**_config(), "max_length": 4, "no_repeat_ngram_size": 2},
-        {"max_length": 6, "min_length": 3, "forced_eos_token_id": None},
+        {"bos_token_id": 1, "max_length": 6, "min_length": 3, "forced_eos_token_id": None},
         8,
     )
     assert config.decoder_start_token_id == 1
     assert config.default_new_tokens == 5
     assert config.min_length == 3
-    assert config.no_repeat_ngram_size == 2
+    assert config.no_repeat_ngram_size == 0
     assert config.forced_eos_token_id is None
 
 
 def test_conflicting_tied_weights_fail(tmp_path):
     import torch
 
-    config = Config.parse(_config(), {}, None)
+    config = Config.parse(_config(), None, None)
     state = {key: torch.zeros(shape) for key, shape in weight_shapes(config).items()}
     state[SHARED_EMBEDDING] = torch.zeros((16, 4))
     state[LM_HEAD] = torch.ones((16, 4))
@@ -58,7 +58,7 @@ def test_conflicting_tied_weights_fail(tmp_path):
 def test_nonfinite_checkpoint_fails(tmp_path):
     import torch
 
-    config = Config.parse(_config(), {}, None)
+    config = Config.parse(_config(), None, None)
     state = {key: torch.zeros(shape) for key, shape in weight_shapes(config).items()}
     embeddings = torch.zeros((16, 4))
     embeddings[0, 0] = float("inf")
@@ -66,3 +66,33 @@ def test_nonfinite_checkpoint_fails(tmp_path):
     torch.save(state, tmp_path / "pytorch_model.bin")
     with pytest.raises(ValueError, match="non-finite weights"):
         load_weights(tmp_path, config)
+
+
+def test_model_generation_options_used_when_no_generation_file():
+    config = Config.parse({**_config(), "no_repeat_ngram_size": 3}, None, 8)
+    assert config.no_repeat_ngram_size == 3
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("repetition_penalty", 1.2),
+        ("encoder_repetition_penalty", 1.2),
+        ("encoder_no_repeat_ngram_size", 2),
+        ("forced_bos_token_id", 4),
+        ("bad_words_ids", [[8]]),
+        ("suppress_tokens", [3]),
+        ("begin_suppress_tokens", [3]),
+        ("exponential_decay_length_penalty", [3, 1.2]),
+        ("num_return_sequences", 2),
+        ("do_sample", True),
+        ("sequence_bias", {"8": 1}),
+        ("max_new_tokens", 2),
+        ("min_new_tokens", 2),
+        ("stop_strings", ["test"]),
+        ("max_time", 3.0),
+    ],
+)
+def test_unsupported_greedy_processors_fail_before_build(name, value):
+    with pytest.raises(ValueError, match=f"Unsupported BlenderBot Small generation option {name}"):
+        Config.parse(_config(), {"bos_token_id": 1, name: value}, None)

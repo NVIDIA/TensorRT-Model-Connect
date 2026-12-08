@@ -91,6 +91,7 @@ class _Graph:
         pos = self.gather(
             self.constant(self.weights[f"model.{tower}.embed_positions.weight"]), positions
         )
+        # The reference scales encoder embeddings only.
         if tower == "decoder":
             return self.binary(self.norm(tokens, norm_key), pos, EW.SUM)
         if self.config.scale_embedding:

@@ -57,11 +57,11 @@ class Config:
     def from_directory(cls, directory: Path, capacity: int | None) -> Config:
         model = read_object(directory / "config.json")
         generation_path = directory / "generation_config.json"
-        generation = read_object(generation_path) if generation_path.is_file() else {}
+        generation = read_object(generation_path) if generation_path.is_file() else None
         return cls.parse(model, generation, capacity)
 
     @classmethod
-    def parse(cls, model: dict, generation: dict, capacity: int | None) -> Config:
+    def parse(cls, model: dict, generation: dict | None, capacity: int | None) -> Config:
         if model.get("model_type") != "blenderbot-small" or model.get("architectures") != [
             "BlenderbotSmallForConditionalGeneration"
         ]:
@@ -106,22 +106,43 @@ class Config:
         )
         if len({bos, pad, eos, unk}) != 4:
             raise ValueError("BlenderBot Small special token IDs must be distinct")
+        policy = model if generation is None else generation
         for name, expected in (("bos_token_id", bos), ("eos_token_id", eos), ("pad_token_id", pad)):
-            if name in generation and _integer(generation, name, 0, vocab - 1) != expected:
+            if name in policy and _integer(policy, name, 0, vocab - 1) != expected:
                 raise ValueError(f"BlenderBot Small generation config conflicts on {name}")
 
         scale = model.get("scale_embedding", False)
         tied = model.get("tie_word_embeddings", True)
         if type(scale) is not bool or tied is not True:
             raise ValueError("BlenderBot Small requires boolean embedding scale and tied weights")
-        policy = {**model, **generation}
+        if generation is not None and not (
+            "decoder_start_token_id" in policy or "bos_token_id" in policy
+        ):
+            raise ValueError("BlenderBot Small generation config must define a decoder start token")
+        for name, default in {
+            "do_sample": False,
+            "num_return_sequences": 1,
+            "repetition_penalty": 1.0,
+            "encoder_repetition_penalty": 1.0,
+            "encoder_no_repeat_ngram_size": 0,
+            "forced_bos_token_id": None,
+            "bad_words_ids": None,
+            "suppress_tokens": None,
+            "begin_suppress_tokens": None,
+            "exponential_decay_length_penalty": None,
+            "sequence_bias": None,
+            "max_new_tokens": None,
+            "min_new_tokens": None,
+            "stop_strings": None,
+            "max_time": None,
+        }.items():
+            if policy.get(name, default) != default:
+                raise ValueError(f"Unsupported BlenderBot Small generation option {name}")
         decoder_start = _integer(policy, "decoder_start_token_id", 0, vocab - 1, bos)
-        forced_eos = policy.get("forced_eos_token_id", eos)
+        forced_eos = policy.get("forced_eos_token_id")
         if forced_eos is not None:
-            forced_eos = _integer(policy, "forced_eos_token_id", 0, vocab - 1, eos)
-        max_length = _integer(
-            policy, "max_length", 2, max_positions + 1, min(20, max_positions + 1)
-        )
+            forced_eos = _integer(policy, "forced_eos_token_id", 0, vocab - 1)
+        max_length = _integer(policy, "max_length", 2, 4097, 20)
         return cls(
             d_model=d_model,
             encoder_layers=_integer(model, "encoder_layers", 1, 32),

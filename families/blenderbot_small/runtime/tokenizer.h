@@ -33,6 +33,7 @@ class Tokenizer {
     std::unordered_set<std::int32_t> special_ids_;
     std::vector<std::string> tokens_;
     std::int32_t unk_id_;
+    std::size_t max_symbol_bytes_ = 4;
 };
 
 } // namespace trtmc::blenderbot_small

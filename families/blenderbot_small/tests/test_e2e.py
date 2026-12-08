@@ -50,6 +50,8 @@ def pytest_generate_tests(metafunc):
         if (not models or models & {name, FAMILY, MANIFEST["name"]})
         and (not cases or name in cases)
     ]
+    if models & {FAMILY, MANIFEST["name"], *CASES} and not selected:
+        raise pytest.UsageError("No BlenderBot Small E2E cases match the requested selectors")
     if not models and not cases:
         selected = [
             pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selector required"))
@@ -121,7 +123,14 @@ def _compare_tokenizer(directory, tokenizer, executable, runtime, temp_dir):
         "Apostrophe'\nnext; and a double line break.\n\nDone.",
     ]
     ids = [tokenizer(prompt)["input_ids"] for prompt in prompts]
-    decoded = [*ids, [0, 1, 2, 3], [5, 8, 6]]
+    vocab = range(config.vocab_size)
+    decoded = [
+        *ids,
+        [0, 1, 2, 3],
+        [5, 8, 6],
+        *([token] for token in vocab),
+        *(list(vocab[start : start + 256]) for start in range(0, config.vocab_size, 256)),
+    ]
     actual = _run_json(
         [executable, data],
         runtime,
@@ -132,6 +141,56 @@ def _compare_tokenizer(directory, tokenizer, executable, runtime, temp_dir):
         tokenizer.decode(sequence, skip_special_tokens=True, clean_up_tokenization_spaces=False)
         for sequence in decoded
     ]
+
+    too_long = subprocess.run(
+        [str(executable), str(data)],
+        input=json.dumps({"vocab": config.vocab_size, "prompts": ["a" * 1_000_000], "tokens": []}),
+        text=True,
+        capture_output=True,
+        timeout=10,
+        env={
+            **os.environ,
+            "LD_LIBRARY_PATH": os.pathsep.join(
+                filter(None, [str(runtime), os.environ.get("LD_LIBRARY_PATH")])
+            ),
+        },
+    )
+    assert too_long.returncode != 0
+    assert "word cannot fit the remaining token capacity" in too_long.stderr
+
+
+def _compare_output(label, native, reference, tmp_path):
+    native_path = tmp_path / f"{label}-native.json"
+    reference_path = tmp_path / f"{label}-reference.json"
+    native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+    reference_path.write_text(json.dumps(reference, ensure_ascii=False), encoding="utf-8")
+    checks = []
+    for field in ("token_ids", "text"):
+        equal = native[field] == reference[field]
+        checks.append(
+            {
+                "name": field,
+                "label": f"Exact {field.replace('_', ' ')}",
+                "scope": "independent_reference",
+                "actual": int(equal),
+                "operator": "==",
+                "expected": 1,
+                "passed": equal,
+            }
+        )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": checks,
+        },
+    )
+    assert native["token_ids"] == reference["token_ids"], label
+    assert native["text"] == reference["text"], label
 
 
 @pytest.fixture(scope="module")
@@ -177,7 +236,7 @@ def checkpoint(tmp_path_factory):
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
-def test_blenderbot_small_reference_e2e(case_name, request):
+def test_blenderbot_small_reference_e2e(case_name, request, tmp_path):
     import torch
 
     binary, native_dir, runtime, bundle, reference, tokenizer = request.getfixturevalue(
@@ -236,8 +295,8 @@ def test_blenderbot_small_reference_e2e(case_name, request):
         )
     native_ids, native_text = native["token_ids"], native["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
-    assert native_ids == reference_ids
-    assert native_text == reference_text
+    expected = {"token_ids": reference_ids, "text": reference_text}
+    _compare_output("CLI", native, expected, tmp_path)
 
     with evidence_stage("sdk"):
         sdk_c = _run_json(
@@ -254,7 +313,8 @@ def test_blenderbot_small_reference_e2e(case_name, request):
                 ]
             ),
         )
-        for sdk in [sdk_c, *sdk_cpp]:
+        for label, sdk in zip(
+            ("C SDK", "C++ SDK text", "C++ SDK token IDs"), [sdk_c, *sdk_cpp], strict=True
+        ):
             assert sdk["task"] == MANIFEST["task"]
-            assert sdk["token_ids"] == reference_ids
-            assert sdk["text"] == reference_text
+            _compare_output(label, sdk, expected, tmp_path)
