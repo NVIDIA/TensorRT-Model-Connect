@@ -550,6 +550,12 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 `families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
 the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
 
+## SwiftFormer XS classification photograph
+
+- `families/swiftformer/tests/data/beagle.png` is a lossless RGB PNG encoding of
+  [Beagle-dog.jpg by Karen Arnold](https://commons.wikimedia.org/wiki/File:Beagle-dog.jpg),
+  released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ## TimeSformer video classification frames
 
 These eight frames were sampled at 4 fps from the 8-second point of
