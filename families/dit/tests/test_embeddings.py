@@ -23,9 +23,15 @@ def test_2d_sincos_pos_embed_places_width_half_before_height_half() -> None:
     np.testing.assert_allclose(emb[0, 1, 4:], [0.0, 0.0, 1.0, 1.0], atol=1e-7)
     np.testing.assert_allclose(emb[0, 2, 4:], [0.0, 0.0, 1.0, 1.0], atol=1e-7)
 
+    # Nonzero width column (w=1, h=0 -> index 1) carries (2 / 3) * omega in the first half.
+    omega = np.array([1.0, 1.0 / (10000.0**0.5)], dtype=np.float64)
+    expected_w1 = np.concatenate([np.sin((2.0 / 3.0) * omega), np.cos((2.0 / 3.0) * omega)]).astype(
+        np.float32
+    )
+    np.testing.assert_allclose(emb[0, 1, :4], expected_w1, rtol=0, atol=1e-7)
+
     # Column 0 of row 1 has w=0, h=1: first half (width) is [0, 0, 1, 1], second half uses pos=1.
     np.testing.assert_allclose(emb[0, 3, :4], [0.0, 0.0, 1.0, 1.0], atol=1e-7)
-    omega = np.array([1.0, 1.0 / (10000.0**0.5)], dtype=np.float64)
     expected_h1 = np.concatenate([np.sin(omega), np.cos(omega)]).astype(np.float32)
     np.testing.assert_allclose(emb[0, 3, 4:], expected_h1, rtol=0, atol=1e-7)
 

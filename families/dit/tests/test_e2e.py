@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -23,6 +23,7 @@ from families.dit.checkpoint import (
     _inspect_zip_header_only,
     _stream_storage_slices,
     _validate_zip_eocd_bounds,
+    validate_snapshot,
 )
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
@@ -35,9 +36,16 @@ TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 ELSEWHERE = "__dit_other_family__"
 
-# Minimum image-quality parity thresholds against the independent FP32 Diffusers
-# DiTPipeline reference initialized from the exact same float32 initial_latents
-# (25 leading-spacing DDIM steps, guidance_scale=4.0).
+# Calibrated on NVIDIA GB300 & B300 (TensorRT 11.4.0.106, Diffusers 0.39.0, 25 leading-spacing
+# DDIM steps, guidance_scale=4.0) across n=3 classes/seeds per precision ("golden retriever"/33,
+# "volcano"/42, "macaw"/73) against the FP32 Diffusers DiTPipeline reference on identical latents:
+# - Healthy builds (n=3 per precision):
+#   * FP32: PSNR [76.4, 83.21] dB, windowed SSIM [0.999995, 0.999999], spatial std [38.2, 68.5]
+#   * FP16: PSNR [58.0, 61.14] dB, windowed SSIM [0.99970, 0.99978], spatial std [38.2, 68.5]
+#   * BF16: PSNR [46.5, 52.41] dB, windowed SSIM [0.9970, 0.9976], spatial std [38.1, 68.4]
+# - Defective controls on the same seeds (n=5): constant-color image spatial std 0.0; wrong class
+#   PSNR 6.45 dB / SSIM 0.1532; unguided (guidance_scale=1.0) PSNR 14.83 dB / SSIM 0.4347; swapped
+#   2D sincos XY PSNR <= 17.8 dB / SSIM <= 0.58; wrong timestep freq shift PSNR <= 28.5 dB.
 MIN_PSNR_DB_BY_PRECISION = {
     "fp32": 60.0,
     "bf16": 38.0,
@@ -102,7 +110,11 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
             for name in sorted(CASES)
         ]
     elif models and not (models & owned_models):
-        params = []
+        if cases & set(CASES):
+            raise pytest.UsageError(
+                f"DiT testcase {sorted(cases & set(CASES))} excluded by --e2e-model={sorted(models)}"
+            )
+        params = [ELSEWHERE] if cases else []
     else:
         selected = [
             name
@@ -123,15 +135,30 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 def _require_known_case(case_name: str, request: pytest.FixtureRequest) -> None:
+    models = _names(request.config.getoption("--e2e-model"))
+    models_file = request.config.getoption("--e2e-models-file")
+    if models_file:
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
     requested = _names(request.config.getoption("--e2e-testcase"))
     if requested:
+        this_file = Path(__file__).resolve()
         collected = {
             item.callspec.params.get("case_name")
             for item in request.session.items
             if hasattr(item, "callspec") and re.fullmatch(r"test_.*e2e", item.originalname or "")
         } - {ELSEWHERE}
+        has_other_e2e = any(
+            getattr(item, "path", None) != this_file
+            and re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
+            for item in request.session.items
+        )
         missing = requested - collected
-        if missing:
+        owned = {FAMILY, *(m["name"] for m, _ in CASES.values()), *CASES}
+        if missing and (not models or bool(models & owned) or has_other_e2e):
             pytest.fail(f"E2E selectors matched no collected cases: {sorted(missing)}")
     if case_name == ELSEWHERE:
         pytest.skip("The selection belongs to another collected family")
@@ -145,21 +172,47 @@ def _required_path(env_name: str) -> Path:
     return path
 
 
+_REQUIRED_SNAPSHOT_FILES = (
+    "model_index.json",
+    "scheduler/scheduler_config.json",
+    "transformer/config.json",
+    "transformer/diffusion_pytorch_model.bin",
+    "vae/config.json",
+    "vae/diffusion_pytorch_model.bin",
+)
+
+
+def _missing_snapshot_files(root: Path) -> list[str]:
+    return [rel for rel in _REQUIRED_SNAPSHOT_FILES if not (root / rel).is_file()]
+
+
 def _resolve_checkpoint(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
 
     hf_id = str(manifest["hf_id"])
     hf_rev = str(manifest["hf_revision"])
+    offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}
     try:
-        return Path(
+        local = Path(
             snapshot_download(repo_id=hf_id, revision=hf_rev, local_files_only=True, token=False)
         )
+        missing = _missing_snapshot_files(local)
+        if not missing:
+            return local
+        if offline:
+            raise FileNotFoundError(f"incomplete offline DiT snapshot {local}: missing {missing}")
     except Exception:
-        if os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}:
+        if offline:
             raise
-        return Path(
-            snapshot_download(repo_id=hf_id, revision=hf_rev, local_files_only=False, token=False)
+    repaired = Path(
+        snapshot_download(repo_id=hf_id, revision=hf_rev, local_files_only=False, token=False)
+    )
+    still_missing = _missing_snapshot_files(repaired)
+    if still_missing:
+        raise FileNotFoundError(
+            f"downloaded DiT snapshot {repaired} is still missing required files: {still_missing}"
         )
+    return repaired
 
 
 def _box_muller_latents(seed: int, shape: tuple[int, ...]) -> np.ndarray:
@@ -181,25 +234,26 @@ def _windowed_ssim(a_u8: np.ndarray, b_u8: np.ndarray, window: int = 8) -> float
     a = a_u8.astype(np.float64) / 255.0
     b = b_u8.astype(np.float64) / 255.0
     h, w, c = a.shape
-    a_blocks = a[: (h // window) * window, : (w // window) * window, :].reshape(
-        h // window, window, w // window, window, c
-    )
-    b_blocks = b[: (h // window) * window, : (w // window) * window, :].reshape(
-        h // window, window, w // window, window, c
-    )
-    a_blocks = a_blocks.transpose(0, 2, 4, 1, 3).reshape(-1, window * window)
-    b_blocks = b_blocks.transpose(0, 2, 4, 1, 3).reshape(-1, window * window)
-    mu_a = a_blocks.mean(axis=1)
-    mu_b = b_blocks.mean(axis=1)
-    var_a = ((a_blocks - mu_a[:, None]) ** 2).mean(axis=1)
-    var_b = ((b_blocks - mu_b[:, None]) ** 2).mean(axis=1)
-    cov = ((a_blocks - mu_a[:, None]) * (b_blocks - mu_b[:, None])).mean(axis=1)
     c1 = 0.01**2
     c2 = 0.03**2
-    ssim = ((2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2)) / (
-        (mu_a**2 + mu_b**2 + c1) * (var_a + var_b + c2)
-    )
-    return float(np.mean(ssim))
+    scores: list[float] = []
+    for y0 in range(0, h, window):
+        for x0 in range(0, w, window):
+            pa = a[y0 : min(y0 + window, h), x0 : min(x0 + window, w), :]
+            pb = b[y0 : min(y0 + window, h), x0 : min(x0 + window, w), :]
+            for ch in range(c):
+                va = pa[:, :, ch].ravel()
+                vb = pb[:, :, ch].ravel()
+                mu_a = float(va.mean())
+                mu_b = float(vb.mean())
+                var_a = float(((va - mu_a) ** 2).mean())
+                var_b = float(((vb - mu_b) ** 2).mean())
+                cov = float(((va - mu_a) * (vb - mu_b)).mean())
+                scores.append(
+                    ((2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2))
+                    / ((mu_a**2 + mu_b**2 + c1) * (var_a + var_b + c2))
+                )
+    return float(np.mean(scores))
 
 
 def _psnr_db(a_u8: np.ndarray, b_u8: np.ndarray) -> float:
@@ -208,46 +262,117 @@ def _psnr_db(a_u8: np.ndarray, b_u8: np.ndarray) -> float:
     return float(10.0 * np.log10((255.0**2) / max(mse, 1e-12)))
 
 
-def _export_safetensors_snapshot(src_dir: Path, dst_dir: Path) -> Path:
-    """Convert a validated ``.bin`` snapshot to ``.safetensors`` without ``torch.load``."""
-    import torch
-    from safetensors.torch import save_file
+_PINNED_SNAPSHOT_SHA256 = {
+    "model_index.json": "685dd8124152d9126f07528b728253041c5719426458c43176bd2f96c6f39f70",
+    "scheduler/scheduler_config.json": "265b971d5a725e033ede706220f19bbdd4573804cc9b86deb470108674708742",
+    "transformer/config.json": "26f9e069aa6d89fbb1f97acce3dba1628a41b3030879c98c0407562595c84bc4",
+    "transformer/diffusion_pytorch_model.bin": "e592d64df5a579691e65d2b245641a00bb070b652e2c5ca775cce20a729ce9d9",
+    "vae/config.json": "44b0169010f4a071272f69d03ead58b0661415bb9c88702a5e0ac631b80f7ee2",
+    "vae/diffusion_pytorch_model.bin": "4ec99ed96663e2418dba665762930f9eae8884e6b0a223fd53507931e8446eba",
+}
 
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src_dir / "model_index.json", dst_dir / "model_index.json")
-    (dst_dir / "scheduler").mkdir(exist_ok=True)
-    shutil.copyfile(
-        src_dir / "scheduler" / "scheduler_config.json",
-        dst_dir / "scheduler" / "scheduler_config.json",
+
+def _require_patched_torch():
+    import torch
+
+    ver = tuple(int(p) for p in torch.__version__.split("+")[0].split("a")[0].split(".")[:2])
+    assert ver >= (2, 10), (
+        f"DiT E2E reference requires patched PyTorch >= 2.10 (base.txt pins 2.12.0), got {torch.__version__}"
     )
-    for sub in ("transformer", "vae"):
-        (dst_dir / sub).mkdir(exist_ok=True)
-        shutil.copyfile(src_dir / sub / "config.json", dst_dir / sub / "config.json")
-        bin_path = src_dir / sub / "diffusion_pytorch_model.bin"
-        tensors: dict[str, torch.Tensor] = {}
-        with bin_path.open("rb") as handle:
-            stat = os.fstat(handle.fileno())
-            assert 0 < stat.st_size <= MAX_CHECKPOINT_BYTES
-            _validate_zip_eocd_bounds(handle, stat.st_size, bin_path.name)
-            with zipfile.ZipFile(handle, mode="r") as archive:
-                raw_header, storage_filenames, _storage_bytes = _inspect_zip_header_only(
-                    archive, bin_path.name
-                )
-                grouped: dict[str, list[tuple[int, int, str, tuple[int, ...], object]]] = {}
-                for key, (shape, dtype, sk, boff, blen) in raw_header.items():
-                    if blen == 0:
-                        tensors[key] = torch.zeros(shape, dtype=dtype)
-                    else:
-                        grouped.setdefault(sk, []).append((boff, blen, key, shape, dtype))
-                for sk, reqs in grouped.items():
-                    for key, shape, dtype, raw in _stream_storage_slices(
-                        archive, storage_filenames[sk], reqs
-                    ):
-                        t = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(shape).clone()
-                        assert torch.isfinite(t).all()
-                        tensors[key] = t
-        save_file(tensors, str(dst_dir / sub / "diffusion_pytorch_model.safetensors"))
-    return dst_dir
+    return torch
+
+
+def _read_verified_json(src_dir: Path, rel_path: str) -> dict:
+    with (src_dir / rel_path).open("rb") as handle:
+        raw = handle.read()
+    actual = hashlib.sha256(raw).hexdigest()
+    assert actual == _PINNED_SNAPSHOT_SHA256[rel_path], f"{rel_path} SHA-256 mismatch: {actual}"
+    data = json.loads(raw.decode("utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def _read_verified_state_dict(
+    src_dir: Path, rel_path: str, *, remap_vae_attn: bool = False
+) -> dict:
+    torch = _require_patched_torch()
+    bin_path = src_dir / rel_path
+    tensors: dict[str, torch.Tensor] = {}
+    with bin_path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        assert 0 < stat.st_size <= MAX_CHECKPOINT_BYTES
+        actual = hashlib.file_digest(handle, "sha256").hexdigest()
+        assert actual == _PINNED_SNAPSHOT_SHA256[rel_path], f"{rel_path} SHA-256 mismatch: {actual}"
+        handle.seek(0)
+        _validate_zip_eocd_bounds(handle, stat.st_size, bin_path.name)
+        with zipfile.ZipFile(handle, mode="r") as archive:
+            raw_header, storage_filenames, _storage_bytes = _inspect_zip_header_only(
+                archive, bin_path.name
+            )
+            grouped: dict[str, list[tuple[int, int, str, tuple[int, ...], object]]] = {}
+            for key, (shape, dtype, sk, boff, blen) in raw_header.items():
+                if blen == 0:
+                    tensors[key] = torch.zeros(shape, dtype=dtype)
+                else:
+                    grouped.setdefault(sk, []).append((boff, blen, key, shape, dtype))
+            for sk, reqs in grouped.items():
+                for key, shape, dtype, raw in _stream_storage_slices(
+                    archive, storage_filenames[sk], reqs
+                ):
+                    t = (
+                        torch.frombuffer(bytearray(raw), dtype=dtype)
+                        .reshape(shape)
+                        .to(torch.float32)
+                    )
+                    assert torch.isfinite(t).all()
+                    if remap_vae_attn and ".attentions.0." in key:
+                        for old, new in (
+                            (".query.", ".to_q."),
+                            (".key.", ".to_k."),
+                            (".value.", ".to_v."),
+                            (".proj_attn.", ".to_out.0."),
+                        ):
+                            key = key.replace(old, new)
+                        if t.ndim == 4 and t.shape[2:] == (1, 1):
+                            t = t.squeeze(-1).squeeze(-1)
+                    tensors[key] = t
+    return tensors
+
+
+def _build_in_memory_diffusers_pipeline(checkpoint_dir: Path):
+    """Instantiate fixed Diffusers classes in memory from SHA-256-verified files without ``from_pretrained``."""
+    from diffusers import AutoencoderKL, DDIMScheduler, DiTPipeline, DiTTransformer2DModel
+
+    _require_patched_torch()
+    validate_snapshot(checkpoint_dir)
+    model_index = _read_verified_json(checkpoint_dir, "model_index.json")
+    t_cfg = _read_verified_json(checkpoint_dir, "transformer/config.json")
+    v_cfg = _read_verified_json(checkpoint_dir, "vae/config.json")
+    s_cfg = _read_verified_json(checkpoint_dir, "scheduler/scheduler_config.json")
+
+    transformer = DiTTransformer2DModel.from_config(t_cfg)
+    transformer.load_state_dict(
+        _read_verified_state_dict(checkpoint_dir, "transformer/diffusion_pytorch_model.bin"),
+        strict=True,
+    )
+    transformer.eval()
+
+    vae = AutoencoderKL.from_config(v_cfg)
+    vae.load_state_dict(
+        _read_verified_state_dict(
+            checkpoint_dir, "vae/diffusion_pytorch_model.bin", remap_vae_attn=True
+        ),
+        strict=True,
+    )
+    vae.eval()
+
+    scheduler = DDIMScheduler.from_config(s_cfg)
+    id2label = {int(k): str(v) for k, v in model_index["id2label"].items()}
+    return DiTPipeline(transformer=transformer, vae=vae, scheduler=scheduler, id2label=id2label)
+
+
+def _spatial_channel_std(rgb_u8: np.ndarray) -> float:
+    return float(rgb_u8.astype(np.float32).std(axis=(0, 1)).mean())
 
 
 def _run_diffusers_reference(
@@ -256,15 +381,11 @@ def _run_diffusers_reference(
     num_steps: int,
     guidance_scale: float,
     initial_latents: np.ndarray,
+    expected_hw: tuple[int, int],
     output_png: Path,
 ) -> None:
     import diffusers.pipelines.dit.pipeline_dit as dit_mod
     import torch
-    from diffusers import DiTPipeline
-
-    sf_dir = output_png.parent / "safetensors_ref_snapshot"
-    if not (sf_dir / "vae" / "diffusion_pytorch_model.safetensors").is_file():
-        _export_safetensors_snapshot(checkpoint_dir, sf_dir)
 
     tf32_matmul = torch.backends.cuda.matmul.allow_tf32
     tf32_cudnn = torch.backends.cudnn.allow_tf32
@@ -279,22 +400,30 @@ def _run_diffusers_reference(
             return torch.from_numpy(initial_latents).to(device=device, dtype=dtype)
 
         dit_mod.randn_tensor = fixed_randn
-        pipe = DiTPipeline.from_pretrained(
-            str(sf_dir),
-            torch_dtype=torch.float32,
-            local_files_only=True,
-            use_safetensors=True,
-        )
+        pipe = _build_in_memory_diffusers_pipeline(checkpoint_dir)
         pipe.to("cuda")
         class_ids = pipe.get_label_ids([prompt])
-        with torch.no_grad():
-            images = pipe(
-                class_labels=class_ids,
-                guidance_scale=guidance_scale,
-                num_inference_steps=num_steps,
-                output_type="np",
-            ).images
-        h, w = initial_latents.shape[2] * 8, initial_latents.shape[3] * 8
+        saw_raw_vae = False
+
+        def check_raw_vae(_mod, _inputs, output):
+            nonlocal saw_raw_vae
+            sample = output.sample if hasattr(output, "sample") else output[0]
+            assert torch.isfinite(sample).all()
+            saw_raw_vae = True
+
+        hook = pipe.vae.decoder.register_forward_hook(check_raw_vae)
+        try:
+            with torch.no_grad():
+                images = pipe(
+                    class_labels=class_ids,
+                    guidance_scale=guidance_scale,
+                    num_inference_steps=num_steps,
+                    output_type="np",
+                ).images
+        finally:
+            hook.remove()
+        assert saw_raw_vae
+        h, w = expected_hw
         assert isinstance(images, np.ndarray) and images.shape == (1, h, w, 3)
         assert np.isfinite(images).all()
         assert float(images.min()) >= 0.0 and float(images.max()) <= 1.0
@@ -315,6 +444,7 @@ def built_bundles(tmp_path_factory):
     cache: dict[str, tuple[Path, Path]] = {}
 
     def get_bundle(manifest: dict) -> tuple[Path, Path]:
+        _require_patched_torch()
         key = str(manifest["name"])
         if key not in cache:
             model_dir = _resolve_checkpoint(manifest)
@@ -356,8 +486,15 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
     native_dir = _required_path("TRTMC_NATIVE_BUILD_DIR")
 
     model_dir, bundle_path = built_bundles(manifest)
+    ckpt_meta = validate_snapshot(model_dir)
+    assert height == ckpt_meta.image_size and width == ckpt_meta.image_size
 
-    latent_shape = (1, 4, height // 8, width // 8)
+    latent_shape = (
+        1,
+        ckpt_meta.transformer.in_channels,
+        ckpt_meta.transformer.sample_size,
+        ckpt_meta.transformer.sample_size,
+    )
     initial_latents = _box_muller_latents(seed, latent_shape)
     latents_path = tmp_path / "initial_latents.f32"
     initial_latents.astype("<f4").tofile(latents_path)
@@ -398,12 +535,12 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
         completed = subprocess.run(
             cli_cmd, capture_output=True, text=True, check=False, timeout=600
         )
-    assert completed.returncode == 0, (
-        f"CLI generate-image failed (rc={completed.returncode}):\n"
-        f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
-    )
-    cli_meta = json.loads(completed.stdout.strip().splitlines()[-1])
-    assert cli_meta["height"] == height and cli_meta["width"] == width
+        assert completed.returncode == 0, (
+            f"CLI generate-image failed (rc={completed.returncode}):\n"
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+        )
+        cli_meta = json.loads(completed.stdout.strip().splitlines()[-1])
+        assert cli_meta["height"] == height and cli_meta["width"] == width
     mark_loaded()
 
     # Verify native rejection of out-of-vocabulary natural-language prompts with expected diagnostic.
@@ -425,7 +562,7 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
         check=False,
         timeout=120,
     )
-    bad_has_diag = "ImageNet" in bad_proc.stderr
+    bad_has_diag = "DiT prompt must be an exact ImageNet label from id2label" in bad_proc.stderr
     record_evidence(
         "invalid_prompt_rejection",
         {
@@ -508,6 +645,7 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
             "width": width,
             "channels": 3,
         }
+        assert pixels_f32.stat().st_size == height * width * 3 * 4
         sdk_pixels = np.fromfile(pixels_f32, dtype="<f4").reshape(height, width, 3)
         assert np.isfinite(sdk_pixels).all()
         assert float(sdk_pixels.min()) >= 0.0 and float(sdk_pixels.max()) <= 1.0
@@ -540,7 +678,13 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
     reference_png = tmp_path / "reference.png"
     with evidence_stage("reference"):
         _run_diffusers_reference(
-            model_dir, prompt, num_steps, guidance_scale, initial_latents, reference_png
+            model_dir,
+            prompt,
+            num_steps,
+            guidance_scale,
+            initial_latents,
+            (height, width),
+            reference_png,
         )
     record_evidence(
         "reference",
@@ -555,8 +699,14 @@ def test_e2e(case_name: str, tmp_path: Path, request: pytest.FixtureRequest, bui
         ref_u8 = np.asarray(ref_img)
     assert ref_u8.shape == (height, width, 3)
 
-    native_std = float(native_u8.std())
-    ref_std = float(ref_u8.std())
+    assert _spatial_channel_std(np.broadcast_to(np.uint8([255, 0, 0]), (height, width, 3))) == 0.0
+    # Non-multiple-of-8 border corruption must reduce _windowed_ssim below 1.0.
+    border_a = np.zeros((10, 10, 3), dtype=np.uint8)
+    border_b = border_a.copy()
+    border_b[9, :, :] = 255
+    assert _windowed_ssim(border_a, border_b) < 1.0
+    native_std = _spatial_channel_std(native_u8)
+    ref_std = _spatial_channel_std(ref_u8)
     psnr = _psnr_db(native_u8, ref_u8)
     ssim = _windowed_ssim(native_u8, ref_u8)
     min_psnr = MIN_PSNR_DB_BY_PRECISION[precision]

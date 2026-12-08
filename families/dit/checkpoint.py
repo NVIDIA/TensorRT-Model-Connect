@@ -126,6 +126,17 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON literal {token!r} is not allowed")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"JSON float literal {token!r} overflowed to non-finite")
+    return val
+
+
 def _load_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"missing required configuration file: {path}")
@@ -141,7 +152,12 @@ def _load_json(path: Path) -> dict[str, Any]:
     raw = raw_bytes.decode("utf-8")
     if "\x00" in raw:
         raise ValueError(f"{path.name}: raw NUL bytes are not allowed")
-    data = json.loads(raw, object_pairs_hook=_unique_keys)
+    data = json.loads(
+        raw,
+        object_pairs_hook=_unique_keys,
+        parse_constant=_reject_nonfinite_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
     if not isinstance(data, dict):
         raise ValueError(f"{path.name}: top-level JSON value must be an object")
     return data
@@ -199,6 +215,8 @@ def _opt_float(
     raw = data[key] if key in data else default
     if type(raw) not in (int, float):
         raise ValueError(f"{key} must be a finite number, got {raw!r}")
+    if type(raw) is int and abs(raw) > int(MAX_FP32_FINITE):
+        raise ValueError(f"{key} integer out of float32 range: {raw!r}")
     value = float(raw)
     if not math.isfinite(value):
         raise ValueError(f"{key} must be finite, got {raw!r}")
@@ -305,6 +323,10 @@ def _parse_transformer_config(
     grid = sample_size // patch_size
     if grid * grid > MAX_PATCH_TOKENS:
         raise ValueError(f"patch token count ({grid * grid}) exceeds maximum {MAX_PATCH_TOKENS}")
+    if patch_size * patch_size * out_channels > 65_536:
+        raise ValueError(
+            f"patch projection rows ({patch_size * patch_size * out_channels}) exceed maximum 65536"
+        )
 
     activation_fn = _opt_str(data, "activation_fn", "gelu-approximate")
     if activation_fn not in ("gelu-approximate", "gelu"):
@@ -827,13 +849,17 @@ def _apply_header_reduce(fn: Any, args: Any, label: str) -> Any:
     if (
         fn == ("TAG_REBUILD",)
         and isinstance(args, tuple)
-        and len(args) >= 4
+        and len(args) in (6, 7)
         and isinstance(args[0], tuple)
         and len(args[0]) == 2
         and args[0][0] == "STORAGE"
+        and type(args[4]) is bool
+        and isinstance(args[5], dict)
+        and not args[5]
+        and (len(args) == 6 or args[6] is None)
     ):
         return ("TENSOR", args[0][1], args[1], args[2], args[3])
-    raise ValueError(f"{label}: unsupported header constructor call")
+    raise ValueError(f"{label}: unsupported header constructor call or tensor metadata")
 
 
 def _apply_setitems(stack: list[Any], items: list[Any], label: str) -> None:
@@ -841,9 +867,12 @@ def _apply_setitems(stack: list[Any], items: list[Any], label: str) -> None:
     if not isinstance(target, dict) or len(items) % 2 != 0:
         raise ValueError(f"{label}: malformed SETITEMS in header")
     for idx in range(0, len(items), 2):
-        if not isinstance(items[idx], str):
+        key = items[idx]
+        if not isinstance(key, str):
             raise ValueError(f"{label}: non-string dictionary key in header")
-        target[items[idx]] = items[idx + 1]
+        if key in target:
+            raise ValueError(f"{label}: duplicate tensor key {key!r} in header")
+        target[key] = items[idx + 1]
 
 
 def _apply_tuple_op(name: str, stack: list[Any], label: str) -> None:
@@ -958,27 +987,36 @@ def _inspect_zip_header_only(
     infos = archive.infolist()
     total_uncompressed = 0
     pkl_info = None
+    archive_prefix: str | None = None
     storage_bytes: dict[str, int] = {}
     storage_filenames: dict[str, str] = {}
     for info in infos:
         if info.file_size < 0 or info.compress_size < 0:
             raise ValueError(f"{label}: invalid ZIP entry size in {info.filename!r}")
+        if info.compress_type != zipfile.ZIP_STORED or info.compress_size != info.file_size:
+            raise ValueError(f"{label}: unsupported compressed ZIP member {info.filename!r}")
         total_uncompressed += info.file_size
         if total_uncompressed > MAX_CHECKPOINT_BYTES:
             raise ValueError(f"{label}: total uncompressed archive exceeds {MAX_CHECKPOINT_BYTES}")
-        if info.filename.endswith("/data.pkl") or info.filename == "data.pkl":
+        if "/" not in info.filename:
+            raise ValueError(f"{label}: ZIP member {info.filename!r} lacks archive root directory")
+        root_dir, rel = info.filename.split("/", 1)
+        if not root_dir or (archive_prefix is not None and root_dir != archive_prefix):
+            raise ValueError(f"{label}: inconsistent ZIP archive root in {info.filename!r}")
+        archive_prefix = root_dir
+        if rel == "data.pkl":
             if pkl_info is not None:
                 raise ValueError(f"{label}: multiple data.pkl entries in archive")
             pkl_info = info
-        elif info.filename.endswith("/byteorder") or info.filename == "byteorder":
+        elif rel == "byteorder":
             if info.file_size <= 0 or info.file_size > 32:
                 raise ValueError(f"{label}: invalid byteorder record size")
             if archive.read(info).strip() != sys.byteorder.encode("ascii"):
                 raise ValueError(
                     f"{label}: unsupported checkpoint byteorder (expected {sys.byteorder})"
                 )
-        elif "/data/" in info.filename:
-            key = info.filename.rsplit("/data/", 1)[1]
+        elif rel.startswith("data/"):
+            key = rel[5:]
             if not key or "/" in key or key in storage_bytes:
                 raise ValueError(f"{label}: invalid storage entry {info.filename!r}")
             storage_bytes[key] = info.file_size
@@ -996,6 +1034,7 @@ def _inspect_zip_header_only(
     raw_records = _parse_torch_pkl_records(pkl_bytes, label, allowed_dtypes)
 
     header: dict[str, tuple[tuple[int, ...], object, str, int, int]] = {}
+    seen_storage_types: dict[str, tuple[object, int]] = {}
     for key, (storage_meta, offset, size, stride) in raw_records.items():
         if (
             type(offset) is not int
@@ -1016,6 +1055,12 @@ def _inspect_zip_header_only(
         ):
             raise ValueError(f"{label}/{key}: non-contiguous tensor stride {stride} for {size}")
         dtype, itemsize, storage_key, storage_numel = storage_meta
+        prev_storage = seen_storage_types.get(storage_key)
+        if prev_storage is not None and prev_storage != (dtype, storage_numel):
+            raise ValueError(
+                f"{label}/{key}: conflicting storage dtype or element count on {storage_key!r}"
+            )
+        seen_storage_types[storage_key] = (dtype, storage_numel)
         numel = math.prod(size)
         if numel == 0:
             if offset > storage_numel:
@@ -1136,6 +1181,9 @@ def _stream_storage_slices(
                 raise ValueError(f"{filename}: truncated tensor slice")
             cursor += byte_len
             results.append((key, shape, storage_dtype, data))
+        # Drain any trailing alignment bytes through EOF so zipfile verifies the member CRC-32.
+        while stream.read(1024 * 1024):
+            pass
     return results
 
 
@@ -1150,7 +1198,7 @@ def _open_torch_checkpoint(
     try:
         import torch
     except ImportError as error:
-        raise RuntimeError("This family requires torch in the build environment") from error
+        raise RuntimeError("dit requires torch in the build environment") from error
 
     if not path.is_file():
         raise FileNotFoundError(f"required PyTorch checkpoint is missing: {path}")

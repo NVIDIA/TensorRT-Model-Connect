@@ -30,6 +30,7 @@ Transformer (`DiTPipeline`) checkpoints such as
   --output dit-xl-2-256.bundle \
   --precision fp32
 
+# Load only locally built or authenticated .bundle artifacts (see repository trust policy).
 ./build/trtmc generate-image dit-xl-2-256.bundle \
   --runtime-root ./build \
   --prompt "golden retriever" \

@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import io
 import json
+import pickletools
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -194,9 +197,17 @@ def test_strict_json_and_config_rejections(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="duplicate JSON"):
         validate_snapshot(tmp_path)
 
-    # Raw NUL rejection.
+    # Raw NUL and non-finite JSON literal (in an unconsumed extra field) rejection.
     t_path.write_text(orig_t + "\x00", encoding="utf-8")
     with pytest.raises(ValueError, match="NUL"):
+        validate_snapshot(tmp_path)
+
+    t_path.write_text(orig_t[:-1] + ', "unused_extra_field": NaN}', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite JSON literal"):
+        validate_snapshot(tmp_path)
+
+    t_path.write_text(orig_t[:-1] + ', "unused_extra_field": 1e400}', encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON float literal"):
         validate_snapshot(tmp_path)
 
     # Omitted out_channels vs explicit null out_channels rejected separately.
@@ -240,6 +251,16 @@ def test_strict_json_and_config_rejections(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="norm_eps"):
         validate_snapshot(tmp_path)
 
+    # Oversized patch_size^2 * out_channels (> 65,536) rejected during config validation.
+    bad = json.loads(orig_t)
+    bad["in_channels"] = 64
+    bad["out_channels"] = 128
+    bad["sample_size"] = 32
+    bad["patch_size"] = 32
+    t_path.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="patch projection rows"):
+        validate_snapshot(tmp_path)
+
     # Oversized latent sample_size rejected before allocation.
     bad = json.loads(orig_t)
     bad["sample_size"] = 1024
@@ -275,9 +296,13 @@ def test_strict_json_and_config_rejections(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match=block_key):
             validate_snapshot(tmp_path)
 
-    # Tiny vae scaling_factor overflowing FP32 reciprocal rejected.
+    # Tiny vae scaling_factor overflowing FP32 reciprocal or huge int overflowing float() rejected.
     bad_v = json.loads(orig_v)
     bad_v["scaling_factor"] = 1e-45
+    v_path.write_text(json.dumps(bad_v), encoding="utf-8")
+    with pytest.raises(ValueError, match="scaling_factor"):
+        validate_snapshot(tmp_path)
+    bad_v["scaling_factor"] = 10**400
     v_path.write_text(json.dumps(bad_v), encoding="utf-8")
     with pytest.raises(ValueError, match="scaling_factor"):
         validate_snapshot(tmp_path)
@@ -366,11 +391,182 @@ def test_strict_json_and_config_rejections(tmp_path: Path) -> None:
     mi_path.write_text(orig_mi, encoding="utf-8")
 
 
-def test_checkpoint_weight_shape_dtype_and_nan_validation(tmp_path: Path) -> None:
+def test_checkpoint_weight_shape_dtype_and_nan_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _write_tiny_snapshot(tmp_path)
     meta = validate_snapshot(tmp_path)
     bin_path = tmp_path / "transformer" / "diffusion_pytorch_model.bin"
     good_state = torch.load(bin_path, map_location="cpu", weights_only=True)
+
+    # FP32 / FP16 / BF16 signed values match independent torch.load, and missing torch raises clearly.
+    mixed_state = {}
+    for idx, (k, v) in enumerate(good_state.items()):
+        vals = torch.linspace(-1.75, 1.25, steps=v.numel(), dtype=torch.float32).reshape(v.shape)
+        if idx % 3 == 1:
+            mixed_state[k] = vals.to(torch.float16)
+        elif idx % 3 == 2:
+            mixed_state[k] = vals.to(torch.bfloat16)
+        else:
+            mixed_state[k] = vals
+    torch.save(mixed_state, bin_path)
+    independent = {
+        k: t.to(torch.float32).numpy()
+        for k, t in torch.load(bin_path, map_location="cpu", weights_only=True).items()
+    }
+    loaded_mixed = load_transformer_weights(tmp_path, meta.transformer)
+    for k, expected_arr in independent.items():
+        np.testing.assert_array_equal(loaded_mixed[k], expected_arr)
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "torch", None)
+        with pytest.raises(RuntimeError, match="requires torch"):
+            load_transformer_weights(tmp_path, meta.transformer)
+
+    # 7-argument _rebuild_tensor_v2 negative-view metadata is rejected instead of dropping sign flag.
+    neg_view_state = dict(good_state)
+    neg_view_state["pos_embed.proj.bias"] = torch._neg_view(
+        torch.ones_like(good_state["pos_embed.proj.bias"])
+    )
+    torch.save(neg_view_state, bin_path)
+    with pytest.raises(ValueError, match="unsupported header constructor call or tensor metadata"):
+        load_transformer_weights(tmp_path, meta.transformer)
+
+    # Compressed ZIP member (DEFLATED / LZMA) rejected before decompression.
+    torch.save(good_state, bin_path)
+    raw_entries: list[tuple[str, bytes]] = []
+    with zipfile.ZipFile(bin_path, mode="r") as src_zf:
+        for zi in src_zf.infolist():
+            raw_entries.append((zi.filename, src_zf.read(zi)))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+        for fname, payload in raw_entries:
+            dst_zf.writestr(fname, payload)
+    bin_path.write_bytes(buf.getvalue())
+    with pytest.raises(ValueError, match="unsupported compressed ZIP member"):
+        load_transformer_weights(tmp_path, meta.transformer)
+
+    # Duplicate tensor key inside a valid loadable data.pkl header is rejected, while the
+    # unmodified stored entries load cleanly.
+    clean_buf = io.BytesIO()
+    with zipfile.ZipFile(clean_buf, mode="w", compression=zipfile.ZIP_STORED) as dst_zf:
+        for fname, payload in raw_entries:
+            dst_zf.writestr(fname, payload)
+    bin_path.write_bytes(clean_buf.getvalue())
+    assert "pos_embed.proj.bias" in load_transformer_weights(tmp_path, meta.transformer)
+
+    # Find memo ID of the reconstructed pos_embed.proj.bias tensor (second REDUCE after its key,
+    # since the first REDUCE builds the empty backward-hooks OrderedDict); confirm injecting that
+    # memo under a fresh key produces a valid tensor ('weight mismatch'), while injecting it under
+    # pos_embed.proj.bias triggers 'duplicate tensor key'.
+    orig_pkl = next(p for fn, p in raw_entries if fn.endswith("/data.pkl") or fn == "data.pkl")
+    ops = list(pickletools.genops(io.BytesIO(orig_pkl)))
+    tensor_memo_id = None
+    after_bias_key = False
+    reduces_after_key = 0
+    for idx_op, (op, arg, _pos) in enumerate(ops):
+        if arg == "pos_embed.proj.bias":
+            after_bias_key = True
+        elif after_bias_key and op.name == "REDUCE":
+            reduces_after_key += 1
+            if (
+                reduces_after_key == 2
+                and idx_op + 1 < len(ops)
+                and ops[idx_op + 1][0].name in ("BINPUT", "LONG_BINPUT")
+            ):
+                tensor_memo_id = int(ops[idx_op + 1][1])
+                break
+    assert tensor_memo_id is not None and orig_pkl.endswith(b".")
+    get_op = (
+        bytes([ord("h"), tensor_memo_id])
+        if tensor_memo_id < 256
+        else b"j" + tensor_memo_id.to_bytes(4, "little")
+    )
+    suffix = b"b." if orig_pkl.endswith(b"}b.") else b"."
+    for injected_key, expected_err in (
+        (b"extra_valid_tensor", "weight mismatch"),
+        (b"pos_embed.proj.bias", "duplicate tensor key"),
+    ):
+        injected_pkl = (
+            orig_pkl[: -len(suffix)]
+            + b"X"
+            + len(injected_key).to_bytes(4, "little")
+            + injected_key
+            + get_op
+            + b"s"
+            + suffix
+        )
+        dup_buf = io.BytesIO()
+        with zipfile.ZipFile(dup_buf, mode="w", compression=zipfile.ZIP_STORED) as dst_zf:
+            for fname, payload in raw_entries:
+                dst_zf.writestr(
+                    fname,
+                    injected_pkl
+                    if (fname.endswith("/data.pkl") or fname == "data.pkl")
+                    else payload,
+                )
+        bin_path.write_bytes(dup_buf.getvalue())
+        with pytest.raises(ValueError, match=expected_err):
+            load_transformer_weights(tmp_path, meta.transformer)
+
+    # Corrupted byte well beyond the final requested slice AND zipfile's 4 KiB read-ahead buffer
+    # (via _stream_storage_slices on a 128 KiB stored entry reading only bytes [0..32)) fails CRC-32.
+    from families.dit.checkpoint import _stream_storage_slices
+
+    crc_member = io.BytesIO()
+    with zipfile.ZipFile(crc_member, mode="w", compression=zipfile.ZIP_STORED) as zf_w:
+        zf_w.writestr("archive/data/0", b"\x00" * (128 * 1024))
+    corrupted_zip = bytearray(crc_member.getvalue())
+    with zipfile.ZipFile(io.BytesIO(corrupted_zip), mode="r") as zf_r:
+        zi0 = zf_r.getinfo("archive/data/0")
+    nlen = int.from_bytes(corrupted_zip[zi0.header_offset + 26 : zi0.header_offset + 28], "little")
+    elen = int.from_bytes(corrupted_zip[zi0.header_offset + 28 : zi0.header_offset + 30], "little")
+    corrupted_zip[zi0.header_offset + 30 + nlen + elen + 128 * 1024 - 1] ^= 0xFF
+    with zipfile.ZipFile(io.BytesIO(corrupted_zip), mode="r") as zf_bad:
+        with pytest.raises(zipfile.BadZipFile):
+            _stream_storage_slices(zf_bad, "archive/data/0", [(0, 32, "b", (8,), torch.float32)])
+
+    # Conflicting storage dtypes (HalfStorage vs BFloat16Storage) referencing the same storage key
+    # are rejected before reading storage bytes.
+    dim = meta.transformer.inner_dim
+    fp16_bf16 = dict(good_state)
+    buf_f16 = torch.zeros((3 * dim,), dtype=torch.float16)
+    buf_bf16 = torch.zeros((3 * dim,), dtype=torch.bfloat16)
+    fp16_bf16["pos_embed.proj.bias"] = buf_f16[:dim]
+    fp16_bf16["proj_out_1.bias"] = buf_bf16[dim : 3 * dim]
+    torch.save(fp16_bf16, bin_path)
+    conflict_entries: list[tuple[str, bytes]] = []
+    with zipfile.ZipFile(bin_path, mode="r") as zf_c:
+        raw_c = [(zi.filename, zf_c.read(zi)) for zi in zf_c.infolist()]
+    pkl_c = next(p for fn, p in raw_c if fn.endswith("/data.pkl") or fn == "data.pkl")
+    # Locate the unique storage keys of HalfStorage and BFloat16Storage in pkl_c via genops.
+    ops_c = list(pickletools.genops(io.BytesIO(pkl_c)))
+    f16_key = bf16_key = None
+    for idx_c, (op, arg, _pos) in enumerate(ops_c):
+        if op.name == "GLOBAL" and arg == "torch HalfStorage":
+            f16_key = str(ops_c[idx_c + 2][1])
+        elif op.name == "GLOBAL" and arg == "torch BFloat16Storage":
+            bf16_key = str(ops_c[idx_c + 2][1])
+    assert f16_key is not None and bf16_key is not None and len(f16_key) == len(bf16_key)
+    patched_pkl = pkl_c.replace(
+        b"\x8c" + bytes([len(bf16_key)]) + bf16_key.encode("ascii"),
+        b"\x8c" + bytes([len(f16_key)]) + f16_key.encode("ascii"),
+    ).replace(
+        b"X" + len(bf16_key).to_bytes(4, "little") + bf16_key.encode("ascii"),
+        b"X" + len(f16_key).to_bytes(4, "little") + f16_key.encode("ascii"),
+    )
+    for fn, payload in raw_c:
+        if fn.endswith(f"/data/{bf16_key}"):
+            continue
+        conflict_entries.append(
+            (fn, patched_pkl if (fn.endswith("/data.pkl") or fn == "data.pkl") else payload)
+        )
+    cbuf = io.BytesIO()
+    with zipfile.ZipFile(cbuf, mode="w", compression=zipfile.ZIP_STORED) as dst_zf:
+        for fn, payload in conflict_entries:
+            dst_zf.writestr(fn, payload)
+    bin_path.write_bytes(cbuf.getvalue())
+    with pytest.raises(ValueError, match="conflicting storage dtype"):
+        load_transformer_weights(tmp_path, meta.transformer)
 
     # Non-contiguous strided view rejected from ZIP header before loading storage.
     bad_stride = dict(good_state)
