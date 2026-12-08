@@ -3,9 +3,13 @@
 
 from dataclasses import replace
 import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from families.altclip import model as altclip
 from families.altclip.model import build, resolve
 from tensorrt_model_connect import BuildRequest
 
@@ -95,3 +99,20 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def test_build_writes_image_decode_limits(tmp_path, monkeypatch):
+    _config(tmp_path)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=lambda *args, **kwargs: {}))
+    monkeypatch.setattr(altclip, "build_engine", lambda *args, **kwargs: b"test-plan")
+    request = BuildRequest(
+        tmp_path, tmp_path / "model.bundle", "altclip", "image_to_embedding", "fp32"
+    )
+    writer = Mock(spec=["set_header", "add_bytes", "add_json"])
+
+    build(request, writer)
+
+    writer.add_json.assert_any_call(
+        "image_input_limits.json",
+        {"max_decoded_pixels": 16_000_000, "max_decode_bytes": 536_870_912},
+    )
