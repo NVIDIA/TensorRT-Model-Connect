@@ -29,6 +29,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from torchvision import transforms
 
     model_dir = os.environ.get("TRTMC_TIPSV2_DPT_MODEL_DIR")
+    staged_reference = None
+    if model_dir:
+        reference_file = Path(model_dir) / MANIFEST["external_files"][0]["path"]
+        if reference_file.is_file():
+            staged_reference = reference_file
+            if not (Path(model_dir) / "config.json").is_file():
+                model_dir = None
     if not model_dir:
         from huggingface_hub import snapshot_download
 
@@ -53,6 +60,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     explicit = os.environ.get("TRTMC_TIPSV2_DPT_REFERENCE_ROOT")
     if explicit:
         reference_path = Path(explicit) / code["filename"]
+    elif staged_reference is not None:
+        reference_path = staged_reference
     else:
         from huggingface_hub import hf_hub_download
 

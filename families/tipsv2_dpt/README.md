@@ -30,3 +30,6 @@ Set `TRTMC_TIPSV2_DPT_MODEL_DIR` to the pinned DPT checkpoint,
 `TRTMC_TIPSV2_DPT_REFERENCE_ROOT` to the pinned upstream source directory,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the native build directory.
 Without a reference directory the pinned source must be locally cached.
+
+CI stages the pinned reference source declared in the manifest before running
+the offline comparison.

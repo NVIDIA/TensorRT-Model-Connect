@@ -17,5 +17,11 @@
       "name": "tipsv2-b14-dpt-spatial-features",
       "premerge": true
     }
+  ],
+  "external_files": [
+    {
+      "path": "reference/image_encoder.py",
+      "url": "https://huggingface.co/google/tipsv2-b14/resolve/ed1e4dc6b74bf3935ae099e9d5eb30fa96528454/image_encoder.py"
+    }
   ]
 }
