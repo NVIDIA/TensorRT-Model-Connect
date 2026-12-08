@@ -13,14 +13,16 @@ per-output weight standardization. The builder computes standardized weights
 on the host with float64 intermediate values and stores FP32 constants. The
 engine uses FP32 for normalization, residual arithmetic and spatial pooling.
 
-Run the offline reference case with the pinned checkpoint in the local Hub cache
-and the built native runtime. Set the runtime paths as described in the
-[testing guide](../../website/docs/reference/testing.md):
+Run the offline reference case from the repository root with the pinned
+checkpoint in the local Hub cache. This example uses the native build tree
+configured with `cmake -B build` and built with the `trtmc`,
+`trtmc_backend_trt`, and `trtmc_model_bit` targets.
 
 ```bash
-export TRTMC_BINARY="$PWD/build/apps/cli/trtmc"
-export TRTMC_RUNTIME_ROOT="$PWD/build/install/lib"
-python -m pytest families/bit/tests/test_e2e.py --e2e-testcase bit-50 -q
+export TRTMC_BINARY="$PWD/build/trtmc"
+export TRTMC_RUNTIME_ROOT="$PWD/build"
+HF_HUB_OFFLINE=1 PYTHONPATH=core/builder:. \
+  python -m pytest families/bit/tests/test_e2e.py --e2e-testcase bit-50 -q
 ```
 
 The test image is listed in [ASSET_LICENSES.md](../../ASSET_LICENSES.md).
