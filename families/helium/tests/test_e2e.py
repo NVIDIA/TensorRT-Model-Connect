@@ -72,9 +72,13 @@ def _require_selected(case_name, request):
             continue
         if not model_filters or model_filters & {family, collected_case}:
             pytest.skip(f"{case_name} was not selected")
+        if not testcase_filters and not matches_model and family != MANIFEST["family"]:
+            # Model-only aliases belong to the foreign module that collected
+            # the runnable case. Joint filters require a positive match above.
+            pytest.skip(f"{case_name} was not selected")
     pytest.fail(
         f"Requested model/testcase filters do not match any collected E2E case: "
-        f"{model_filters}, {testcase_filters}. Use family or exact testcase IDs across families."
+        f"{model_filters}, {testcase_filters}. Use family or exact testcase IDs in combined filters."
     )
 
 
