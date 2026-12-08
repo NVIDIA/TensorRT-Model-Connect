@@ -16,7 +16,9 @@ request, compared with an independent FP32 reference for the **same weights**.
 **Bold** values missed the 0.15 gate. Those builds and inference commands
 succeeded and remain runnable. Each completed route matched the reference
 tokens on the separate greedy text request. These are not cross-platform or
-catalog-wide accuracy claims.
+catalog-wide accuracy claims. The two native FP8 rows were retested on
+independently regenerated checkpoints. Each route was scored against its own
+prepared weights; the Edge and native numbers do not isolate backend effects.
 
 | Checkpoint and weight format (FP16 compute) | Edge image NED | Native image NED |
 | --- | ---: | ---: |
@@ -29,18 +31,20 @@ catalog-wide accuracy claims.
 | 31B, original | **0.1979** | 0.0000 |
 | 31B, NVFP4 + FP8 KV | **0.4211** | **0.3741** |
 | Bolt-E4B, original | **0.2852** | 0.0000 |
-| Unified 12B, calibrated FP8 | **0.2155** | **0.4572** |
+| Unified 12B, calibrated FP8 | **0.2155** | **0.3686** |
 | Unified 12B, calibrated NVFP4 | **0.4606** | **0.5394** |
-| E2B, calibrated FP8 | **0.5801** | 0.0266 |
+| E2B, calibrated FP8 | **0.5801** | 0.0258 |
 
 - On E2B, E4B, Unified 12B and Bolt-E4B, the separate audio request passed on
-  both backends. For prepared Unified 12B, audio NED was 0.0408/0.0612
+  both backends. For prepared Unified 12B, audio NED was 0.0408/0.0800
   (Edge/native) with FP8 and 0/0.1176 with NVFP4.
 - In the SM120 runs, the Unified 12B FP8 engines used 328 calibrated decoder
   projections, including the 48 MLP down-projections. The NVFP4 engines used
   280 calibrated projections and left those 48 unquantized.
   Neither format quantized the media towers or KV cache. E2B FP8 calibrated
   275 decoder projections and kept the shared per-layer projection in FP16.
+  Native FP8 applies the input scale to the FP32 gated MLP product before
+  narrowing. This preserves finite values outside the FP16 range.
 - The direct Edge runner reproduced the Model Connect image answer on the
   ordinary original E2B, E4B, 12B, 31B and Bolt-E4B engines, both prepared
   Unified 12B engines, prepared E2B and prepared dense 31B. For prepared

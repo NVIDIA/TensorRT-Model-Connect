@@ -66,8 +66,8 @@ For the official 12B Unified NVFP4 recipe, both the Edge and native TensorRT
 bundles built and ran. Text and audio passed on both. The image description
 missed the 0.15 normalized edit-distance limit on Edge (0.4606) and native
 (0.5394). Both remain runnable. With the FP8 recipe, text and audio passed on
-both backends; the image missed on Edge (0.2155) and native (0.4572). The reference for each
-recipe uses that recipe's prepared weights and activation scales.
+both backends. The Edge image missed (0.2155); the native image missed (0.3686). Each reference
+uses the corresponding prepared weights and activation scales.
 
 The [family results table](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#edge-0121-mtp-and-measured-media-accuracy)
 reports the image score per checkpoint and backend, including the NVFP4/FP8-KV

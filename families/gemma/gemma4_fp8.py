@@ -67,7 +67,8 @@ def linear(graph, value, name):
         trt.fp8, packed.ctypes.data, packed.size)).get_output(0)
     ws, xs = scale("weight_scale"), scale("input_scale")
     weight = graph.net.add_dequantize(weight, ws, graph.dtype).get_output(0)
-    x = graph.net.add_quantize(graph.cast(value, graph.dtype), xs, trt.fp8).get_output(0)
-    x = graph.net.add_dequantize(x, xs, graph.dtype).get_output(0)
-    return graph.net.add_matrix_multiply(graph.cast(x, value.dtype), trt.MatrixOperation.NONE,
+    # The gated MLP product can exceed FP16 range before its input scale is applied.
+    x = graph.net.add_quantize(value, xs, trt.fp8).get_output(0)
+    x = graph.net.add_dequantize(x, xs, value.dtype).get_output(0)
+    return graph.net.add_matrix_multiply(x, trt.MatrixOperation.NONE,
                                          graph.cast(weight, value.dtype), trt.MatrixOperation.TRANSPOSE).get_output(0)
