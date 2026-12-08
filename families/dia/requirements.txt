@@ -1,0 +1,5 @@
+numpy>=2
+safetensors>=0.7
+ml_dtypes>=0.5
+transformers==5.19.0
+soundfile>=0.13
