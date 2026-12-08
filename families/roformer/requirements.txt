@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Base image provides torch==2.12.0+cu130 and transformers==5.2.0; install only
+# family-specific SMILES Pair Encoding packages here (PyPI aarch64 torch wheels
+# require PyTorch's CUDA index rather than default PyPI).
+SmilesPE==0.0.3
+fastprogress==1.0.5
+gensim==4.4.0
+numpy>=1.24,<2.5
