@@ -268,11 +268,10 @@ def _verify_bundle_notices(bundle_path: Path) -> None:
 
 def _build_weight_matched_ref_model(checkpoint: Path, precision: str):
     import torch
-    from transformers import MgpstrForSceneTextRecognition
 
-    model = MgpstrForSceneTextRecognition.from_pretrained(
-        str(checkpoint), dtype=torch.float32, local_files_only=True
-    ).eval()
+    from families.mgp_str.reference.adapter import load_reference_model
+
+    model = load_reference_model(checkpoint, local_files_only=True)
     if precision in ("fp16", "bf16"):
         round_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
         with torch.no_grad():
@@ -332,17 +331,12 @@ def test_official_checkpoint_e2e(
 
     import numpy as np
     from PIL import Image
-    from transformers import MgpstrForSceneTextRecognition
+
+    from families.mgp_str.reference.adapter import load_reference_model
 
     with strict_fp32_cuda() as torch:
         processor = load_pinned_processor(checkpoint, expected_deps)
-        ref_model = (
-            MgpstrForSceneTextRecognition.from_pretrained(
-                str(checkpoint), dtype=torch.float32, local_files_only=True
-            )
-            .eval()
-            .to("cuda")
-        )
+        ref_model = load_reference_model(checkpoint, local_files_only=True).to("cuda")
         matched_ref_model = (
             ref_model
             if precision == "fp32"
