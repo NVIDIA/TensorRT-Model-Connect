@@ -106,6 +106,7 @@ Common load options are:
 | Text or vision-language generation | `run` with `--prompt`, and optional `--image` |
 | Encoding and embedding | `encode --text TEXT`, `encode-document --input JSON`, `embed --text TEXT` |
 | Reranking | `rerank --query TEXT --document TEXT` |
+| Keypoint detection | `detect-keypoints --image PATH [--regions JSON]` |
 | Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
@@ -214,9 +215,17 @@ The family owns feature meanings, category ranges and the forecast horizon.
 The response has `values` and `shape` fields. Consult the selected family's
 profile for its required history, feature dimensions and output interpretation.
 
+### Keypoint detection
+
+`detect-keypoints BUNDLE --image input.png --regions regions.json` accepts an
+optional JSON array of `[left, top, width, height]` regions in source-image pixels.
+The output contains ordered `instances`, each with its `box` in corner form and
+`keypoints` carrying `x`, `y`, `score`, and `label`. Coordinates refer to the source
+image. The family defines default regions, supported geometry and point labels.
+
 ### Video-language generation
 
 `trtmc describe-video BUNDLE --frame FIRST --frame NEXT --prompt TEXT`
 passes frames in command-line order and returns generated text and token IDs.
 Use `--max-new-tokens` to bound generation. The command accepts the common
-sampling and chat options; families declare the supported subset and frame profile.
+sampling and chat options. Each family declares its supported options and frame profile.

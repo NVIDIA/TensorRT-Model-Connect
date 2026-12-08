@@ -513,6 +513,28 @@ internal::TriangleMeshView mesh(const trtmc_triangle_mesh_v1& input) {
         return dispatch<internal::Interface, Store>(model, request, config, out, error, [          \
         ](internal::Interface & family, const Request& in, internal::ConfigView options) Body);    \
     }
+TRTMC_PERCEPTION_RUN(
+    semantic_exemplar, IImageMaskExemplarToSemanticSegmentation, SemanticStorage,
+    trtmc_image_mask_exemplar_request_v1, {
+        const auto image = image_input(in.image);
+        const auto exemplar = image_input(in.exemplar_image);
+        const auto labels = checked_span(in.exemplar_mask.labels, in.exemplar_mask.count);
+        require(reinterpret_cast<std::uintptr_t>(labels.data()) % alignof(std::int32_t) == 0,
+                "exemplar label map data is not aligned");
+        require(in.exemplar_mask.height == exemplar.height &&
+                    in.exemplar_mask.width == exemplar.width &&
+                    labels.size() == image_area(exemplar.height, exemplar.width),
+                "label map must align with the exemplar image");
+        const auto input =
+            (internal::ImageMaskExemplarToSemanticSegmentationRequest{image, exemplar, labels});
+        family.validate_request(input, options);
+        for (const auto label : labels)
+            require(label >= 0, "exemplar class IDs must be nonnegative");
+        auto result = family.run(input, options);
+        valid_output(result.height == image.height && result.width == image.width,
+                     "semantic result must retain target image dimensions");
+        return result;
+    })
 TRTMC_PERCEPTION_RUN(semantic, IImageToSemanticSegmentation, SemanticStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
@@ -664,6 +686,9 @@ trtmc_status TRTMC_CALL refine_pose(trtmc_model* model,
 
 #define TRTMC_PERCEPTION_TABLE(Name, Api, Function, Store, View)                                   \
     const Api Name{{1, 0, sizeof(Api)}, Function, result_view<Store, View>};
+TRTMC_PERCEPTION_TABLE(semantic_exemplar_api,
+                       trtmc_image_mask_exemplar_to_semantic_segmentation_api_v1, semantic_exemplar,
+                       SemanticStorage, trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_TABLE(semantic_api, trtmc_image_to_semantic_segmentation_api_v1, semantic,
                        SemanticStorage, trtmc_semantic_segmentation_view_v1)
 TRTMC_PERCEPTION_TABLE(points_api, trtmc_image_points_to_masks_api_v1, point_masks, MasksStorage,
@@ -768,23 +793,25 @@ Span<const TaskBinding> perception_task_bindings() noexcept {
     {                                                                                              \
         internal::Interface::kTask, 1, 0, &Table.header                                            \
     }
-    static const TaskBinding bindings[] = {B(IBatchImageTextToBoxes, boxes_batch_api),
-                                           B(IImageToSemanticSegmentation, semantic_api),
-                                           B(IImagePointsToMasks, points_api),
-                                           B(IImageBoxToMasks, box_api),
-                                           B(IImageMaskToMasks, prior_api),
-                                           B(IImageToMaskProposals, proposals_api),
-                                           B(IImageTextToInstanceMasks, text_masks_api),
-                                           B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
-                                           B(IImageTrimapToAlpha, matting_api),
-                                           B(IStereoImagesToDisparity, stereo_api),
-                                           B(IImagesToKeypointMatches, keypoint_matches_api),
-                                           B(IImageToMetricGeometry, geometry_api),
-                                           B(IImageToBoxes, detected_boxes_api),
-                                           B(IImageTextToBoxes, boxes_api),
-                                           B(IImageTextToPoints, ground_points_api),
-                                           B(IPoseHypothesesCropsToRefinedPoses, refine_api),
-                                           B(IRgbdMeshMaskToObjectPose, rgbd_api)};
+    static const TaskBinding bindings[] = {
+        B(IBatchImageTextToBoxes, boxes_batch_api),
+        B(IImageMaskExemplarToSemanticSegmentation, semantic_exemplar_api),
+        B(IImageToSemanticSegmentation, semantic_api),
+        B(IImagePointsToMasks, points_api),
+        B(IImageBoxToMasks, box_api),
+        B(IImageMaskToMasks, prior_api),
+        B(IImageToMaskProposals, proposals_api),
+        B(IImageTextToInstanceMasks, text_masks_api),
+        B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
+        B(IImageTrimapToAlpha, matting_api),
+        B(IStereoImagesToDisparity, stereo_api),
+        B(IImagesToKeypointMatches, keypoint_matches_api),
+        B(IImageToMetricGeometry, geometry_api),
+        B(IImageToBoxes, detected_boxes_api),
+        B(IImageTextToBoxes, boxes_api),
+        B(IImageTextToPoints, ground_points_api),
+        B(IPoseHypothesesCropsToRefinedPoses, refine_api),
+        B(IRgbdMeshMaskToObjectPose, rgbd_api)};
 #undef B
     return {bindings};
 }

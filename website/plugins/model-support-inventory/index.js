@@ -23,6 +23,7 @@ const TASKS = {
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_geometry: ['Monocular geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
+  keypoint_detection: ['Keypoint detection', 'Computer Vision', 'keypoint-detection', 'detect-keypoints'],
   object_detection: ['Object detection', 'Computer Vision', 'object-detection', 'detect'],
   points_to_semantic_segmentation: ['Point-cloud segmentation', 'Computer Vision', null, null],
   pose_hypothesis_refinement: ['Pose hypothesis refinement', 'Robotics', 'robotics', null],
@@ -165,6 +166,7 @@ const TASKS = {
   batch_series_to_quantile_forecast: ['Batch quantile forecasting', 'Time Series', null, null],
   batch_series_to_point_and_quantile_forecast: ['Batch point and quantile forecasting', 'Time Series', null, null],
 
+  image_mask_exemplar_to_semantic_segmentation: ['Exemplar-conditioned semantic segmentation', 'Computer Vision', 'image-segmentation', null],
   image_to_semantic_segmentation: ['Semantic image segmentation', 'Computer Vision', 'image-segmentation', 'segment'],
   image_points_to_masks: ['Image and points to masks', 'Computer Vision', 'mask-generation', 'segment'],
   image_box_to_masks: ['Image and box to masks', 'Computer Vision', 'mask-generation', null],

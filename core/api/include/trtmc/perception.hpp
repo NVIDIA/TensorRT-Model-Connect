@@ -27,6 +27,14 @@ struct BoxExemplar {
 struct ImageToSemanticSegmentationRequest {
     ImageInput image;
 };
+struct ExemplarLabelMapView {
+    Span<const std::int32_t> labels;
+    std::uint32_t height{0}, width{0};
+};
+struct ImageMaskExemplarToSemanticSegmentationRequest {
+    ImageInput image, exemplar_image;
+    ExemplarLabelMapView exemplar_mask;
+};
 struct ImagePointsToMasksRequest {
     ImageInput image;
     Span<const PointPrompt> points;
@@ -162,6 +170,13 @@ inline auto perception_request(const ImageTrimapToAlphaRequest& input) {
 }
 inline auto perception_request(const ImageToSemanticSegmentationRequest& input) {
     return PerceptionRequest<trtmc_perception_image_request_v1>({input.image.wire});
+}
+inline auto perception_request(const ImageMaskExemplarToSemanticSegmentationRequest& input) {
+    const auto& mask = input.exemplar_mask;
+    return PerceptionRequest<trtmc_image_mask_exemplar_request_v1>(
+        {input.image.wire,
+         input.exemplar_image.wire,
+         {mask.labels.data(), mask.labels.size(), mask.height, mask.width}});
 }
 inline auto perception_request(const ImageToMaskProposalsRequest& input) {
     return PerceptionRequest<trtmc_perception_image_request_v1>({input.image.wire});
@@ -332,6 +347,10 @@ inline trtmc_status TRTMC_CALL pose_crop_callback(void* context,
         std::shared_ptr<detail::ModelState> state_;                                                \
         const Api* api_;                                                                           \
     };
+TRTMC_PERCEPTION_WRAPPER(ImageMaskExemplarToSemanticSegmentation,
+                         TRTMC_TASK_IMAGE_MASK_EXEMPLAR_TO_SEMANTIC_SEGMENTATION,
+                         trtmc_image_mask_exemplar_to_semantic_segmentation_api_v1,
+                         SemanticSegmentationResult)
 TRTMC_PERCEPTION_WRAPPER(ImageToSemanticSegmentation, TRTMC_TASK_IMAGE_TO_SEMANTIC_SEGMENTATION,
                          trtmc_image_to_semantic_segmentation_api_v1, SemanticSegmentationResult)
 TRTMC_PERCEPTION_WRAPPER(ImagePointsToMasks, TRTMC_TASK_IMAGE_POINTS_TO_MASKS,

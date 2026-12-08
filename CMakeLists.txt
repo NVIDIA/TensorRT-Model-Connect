@@ -567,6 +567,12 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_audio_features_cli PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME audio_features_cli COMMAND test_audio_features_cli ${CMAKE_BINARY_DIR}/audio-features-cli-test)
 
+  add_executable(test_keypoint_cli apps/cli/tests/test_keypoint_cli.cpp)
+  target_include_directories(test_keypoint_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_keypoint_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_keypoint_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME keypoint_cli COMMAND test_keypoint_cli ${CMAKE_BINARY_DIR}/keypoint-cli-test)
+
 
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)
