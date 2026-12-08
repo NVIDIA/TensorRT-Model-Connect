@@ -1,0 +1,16 @@
+{
+  "name": "pp-ocrv6-medium-det",
+  "family": "pp_ocrv6_medium_det",
+  "hf_id": "PaddlePaddle/PP-OCRv6_medium_det_safetensors",
+  "hf_revision": "4236c2b61741a259c091fd879dcc4edc339e916c",
+  "task": "image_to_boxes",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-ocrv6-medium-det.bundle",
+  "reference_environment": "isolated",
+  "testcases": [
+    {"name": "pp-ocrv6-medium-det-landscape", "premerge": true},
+    {"name": "pp-ocrv6-medium-det-portrait", "premerge": true},
+    {"name": "pp-ocrv6-medium-det-strip", "premerge": true}
+  ]
+}
