@@ -1,0 +1,25 @@
+{
+  "name": "prophetnet-large-uncased",
+  "hf_id": "microsoft/prophetnet-large-uncased",
+  "hf_revision": "c5b84da76e7f132c85b5b361e508145eaf2c24cd",
+  "bundle": "prophetnet-large-uncased.bundle",
+  "family": "prophetnet",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "prophetnet-museum",
+      "premerge": true,
+      "source_file": "museum.txt",
+      "max_new_tokens": 24
+    },
+    {
+      "name": "prophetnet-bridge",
+      "premerge": true,
+      "source_file": "bridge.txt",
+      "max_new_tokens": 24
+    }
+  ]
+}
