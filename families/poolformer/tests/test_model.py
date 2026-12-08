@@ -70,6 +70,7 @@ def _write_minimal_meta(directory: Path) -> None:
                 "image_std": [0.229, 0.224, 0.225],
                 "resample": 3,
                 "size": 16,
+                "crop_size": 16,
             }
         ),
         encoding="utf-8",

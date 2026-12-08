@@ -30,6 +30,11 @@ def test_poolformer_support_resolves_classifier_checkpoint() -> None:
     "config",
     [
         {"model_type": "poolformer", "architectures": ["PoolFormerModel"]},
+        {
+            "model_type": "poolformer",
+            "architectures": ["PoolFormerForImageClassification", "Other"],
+        },
+        {"model_type": "poolformer", "architectures": "PoolFormerForImageClassification"},
         {"model_type": "vit", "architectures": ["PoolFormerForImageClassification"]},
         {"model_type": "convnext", "architectures": ["ConvNextForImageClassification"]},
         {},

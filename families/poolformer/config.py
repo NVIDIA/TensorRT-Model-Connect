@@ -109,15 +109,18 @@ def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]
     ):
         raise ValueError("PoolFormer preprocessing requires rescale_factor 1/255")
 
-    size = _size_value(processor.get("size", 224), "size")
+    raw_size = processor.get("size", 224)
+    size = _size_value(raw_size, "size")
     crop_size = (
-        _size_value(processor["crop_size"], "crop_size") if "crop_size" in processor else size
+        _size_value(processor["crop_size"], "crop_size") if "crop_size" in processor else 224
     )
     if crop_size != size:
         raise ValueError("PoolFormer crop_size must equal size")
 
     crop_pct_raw = processor.get("crop_pct", 0.9)
     if crop_pct_raw is None:
+        if isinstance(raw_size, dict) and "shortest_edge" not in raw_size:
+            raise ValueError("PoolFormer requires shortest_edge size when crop_pct is null")
         resize_shortest_edge = size
     else:
         if type(crop_pct_raw) not in (int, float):
