@@ -92,7 +92,7 @@ def vision(g, config, size=224, debug=False):
             g.rms(x, b + ".norm1", c["rms_norm_eps"]), b + ".attn.qkv", c["attention_bias"]
         )
         q, k, v = [g.take(qkv, np.arange(j * hidden, (j + 1) * hidden), 2) for j in range(3)]
-        out = g.attention(rotate(q), rotate(k), v, heads, heads, dim)
+        out = g.attention(rotate(q), rotate(k), v, heads, heads, dim, score_name=f"{b}.attn.scores")
         x = g.add(x, g.linear(out, b + ".attn.proj"))
         x = g.add(x, g.mlp(g.rms(x, b + ".norm2", c["rms_norm_eps"]), b + ".mlp"))
         if debug:

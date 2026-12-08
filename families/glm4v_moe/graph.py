@@ -132,13 +132,18 @@ class Graph:
         ).get_output(0)
         return self.cast(x, original)
 
-    def attention(self, q, k, v, heads, kv, dim, mask=None):
+    def attention(self, q, k, v, heads, kv, dim, mask=None, *, score_name=None):
         q = self.reshape(q, (1, -1, heads, dim), (0, 2, 1, 3))
         k, v = [self.reshape(t, (1, -1, kv, dim), (0, 2, 1, 3)) for t in (k, v)]
         if heads != kv:
             indices = np.repeat(np.arange(kv), heads // kv)
             k, v = [self.take(t, indices, 1) for t in (k, v)]
         score = self.matmul(q, k, transpose=True)
+        if score_name is not None:
+            # Keep the eager vision path's BF16 QK rounding boundary during fusion.
+            score.name = score_name
+            if not self.n.mark_debug(score):
+                raise RuntimeError(f"Could not preserve BF16 attention scores for {score_name}")
         score = self.cast(self.mul(self.cast(score, trt.float32), dim**-0.5), trt.bfloat16)
         if mask is not None:
             score = self.add(score, mask)
