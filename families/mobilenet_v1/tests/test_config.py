@@ -126,6 +126,7 @@ def test_duplicate_json_keys_rejected(metadata):
         ("config", "depth_multiplier", 0.0),
         ("config", "depth_multiplier", True),
         ("config", "depth_multiplier", None),
+        ("config", "depth_multiplier", 10**400),
         ("config", "min_depth", 0),
         ("config", "hidden_act", "gelu"),
         ("config", "hidden_act", None),
@@ -143,6 +144,7 @@ def test_duplicate_json_keys_rejected(metadata):
         ("processor", "crop_size", {"height": 192.5, "width": 192}),
         ("processor", "do_center_crop", False),
         ("processor", "do_normalize", None),
+        ("processor", "rescale_factor", 1e-46),
         ("processor", "image_std", [1e-50, 0.5, 0.5]),
         ("processor", "image_mean", [float("nan"), 0.5, 0.5]),
         ("processor", "unknown_option", True),
@@ -239,14 +241,51 @@ def test_safetensors_weight_validation(metadata):
     with pytest.raises(ValueError, match="tensor names mismatch"):
         load_folded_weights(path, cfg)
 
+    wrong_shape = dict(tensors)
+    wrong_shape["classifier.bias"] = np.zeros((3,), dtype=np.float32)
+    safetensors.save_file(wrong_shape, str(path / "model.safetensors"))
+    with pytest.raises(ValueError, match="tensor shape or dtype"):
+        load_folded_weights(path, cfg)
+
+    wrong_dtype = dict(tensors)
+    wrong_dtype["classifier.bias"] = np.zeros((2,), dtype=np.float16)
+    safetensors.save_file(wrong_dtype, str(path / "model.safetensors"))
+    with pytest.raises(ValueError, match="tensor shape or dtype"):
+        load_folded_weights(path, cfg)
+
 
 def test_bin_loader_rejects_unpatched_torch_versions():
-    _require_safe_torch_version("2.6.0")
+    _require_safe_torch_version("2.10.0")
+    _require_safe_torch_version("2.10.0.post1")
     _require_safe_torch_version("2.12.0+cu130")
     _require_safe_torch_version("2.15.0a0+875d815")
-    for old in ("2.5.1", "2.0.0+cu118", "1.13.1", "unknown"):
+    for old in (
+        "2.10.0rc1",
+        "2.10.0a0",
+        "2.10.0.dev20260101",
+        "2.9.1",
+        "2.6.0",
+        "2.5.1",
+        "2.0.0+cu118",
+        "1.13.1",
+        "unknown",
+    ):
         with pytest.raises(RuntimeError):
             _require_safe_torch_version(old)
+
+
+def test_bin_loader_rejects_oversized_bin(metadata):
+    path, config, processor = metadata
+    config["depth_multiplier"] = 0.25
+    config["min_depth"] = 8
+    config["id2label"] = {"0": "a", "1": "b"}
+    write_metadata(path, config, processor)
+    cfg = read_config(path)
+    oversized = path / "pytorch_model.bin"
+    with oversized.open("wb") as handle:
+        handle.truncate(16 * 1024 * 1024)
+    with pytest.raises(ValueError, match="exceeds expected bound"):
+        load_folded_weights(path, cfg)
 
 
 def test_unsupported_build_requests_rejected(metadata):

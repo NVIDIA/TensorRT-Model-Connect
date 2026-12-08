@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -148,12 +149,14 @@ def _require_number(
 ) -> float:
     if type(value) not in (int, float):
         raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
+    if (strict_min and value <= minimum) or (not strict_min and value < minimum):
+        raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
+    if value > maximum:
+        raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
     numeric = float(value)
     if not math.isfinite(numeric):
-        raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
-    if (strict_min and numeric <= minimum) or (not strict_min and numeric < minimum):
-        raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
-    if numeric > maximum:
         raise ValueError(f"Invalid MobileNetV1 {name}: {value!r}")
     return numeric
 
@@ -336,8 +339,19 @@ def read_config(model_dir: Path) -> MobileNetV1Config:
             "or explicit resize height/width"
         )
 
-    # Verify normalized extremes remain finite in float32.
-    max_pixel = float(np.float32(255.0 * rescale_factor)) if do_rescale else 255.0
+    # Verify rescaled and normalized extremes remain finite and nonzero in float32.
+    if do_rescale:
+        factor_f32 = float(np.float32(rescale_factor))
+        max_pixel = float(np.float32(255.0 * rescale_factor))
+        if (
+            not math.isfinite(factor_f32)
+            or factor_f32 <= 0.0
+            or not math.isfinite(max_pixel)
+            or max_pixel <= 0.0
+        ):
+            raise ValueError("MobileNetV1 rescale_factor underflows or overflows float32 pixels")
+    else:
+        max_pixel = 255.0
     if do_normalize:
         for mean, std in zip(image_mean, image_std, strict=True):
             mean_f32 = np.float32(mean)
@@ -477,10 +491,14 @@ def fold_batch_norm(
 
 
 def _require_safe_torch_version(version_str: str) -> None:
-    """Require PyTorch >= 2.6 before loading .bin files with weights_only=True."""
+    """Require PyTorch >= 2.10.0 (final) before loading .bin files with weights_only=True."""
     base = version_str.split("+", 1)[0]
-    parts = []
-    for token in base.split(".")[:2]:
+    raw_tokens = base.split(".")
+    if len(raw_tokens) < 2:
+        raise RuntimeError(f"Unrecognized PyTorch version for .bin loading: {version_str!r}")
+    parts: list[int] = []
+    prerelease = False
+    for index, token in enumerate(raw_tokens[:3]):
         digits = ""
         for ch in token:
             if ch.isdigit():
@@ -489,12 +507,47 @@ def _require_safe_torch_version(version_str: str) -> None:
                 break
         if not digits:
             raise RuntimeError(f"Unrecognized PyTorch version for .bin loading: {version_str!r}")
+        suffix = token[len(digits) :]
+        if suffix:
+            if any(tag in suffix.lower() for tag in ("a", "b", "rc", "dev")):
+                prerelease = True
+            elif not suffix.lower().startswith("post"):
+                raise RuntimeError(
+                    f"Unrecognized PyTorch version suffix for .bin loading: {version_str!r}"
+                )
         parts.append(int(digits))
-    if len(parts) < 2 or tuple(parts) < (2, 6):
+        if suffix and index < 2:
+            break
+    if any(
+        any(tag in extra.lower() for tag in ("a", "b", "rc", "dev")) for extra in raw_tokens[3:]
+    ):
+        prerelease = True
+    while len(parts) < 3:
+        parts.append(0)
+    if (parts[0], parts[1], parts[2], not prerelease) < (2, 10, 0, True):
         raise RuntimeError(
-            f"Loading pytorch_model.bin requires PyTorch >= 2.6 (found {version_str}); "
+            f"Loading pytorch_model.bin requires PyTorch >= 2.10.0 (found {version_str}); "
             "upgrade PyTorch or convert the checkpoint to model.safetensors"
         )
+
+
+def _preflight_bin_size(bin_path: Path, expected: dict[str, tuple[int, ...]]) -> None:
+    """Bound .bin archive size and uncompressed entries before calling torch.load."""
+    expected_bytes = sum(math.prod(shape) * 4 for shape in expected.values())
+    max_bytes = max(expected_bytes * 2 + 1_048_576, 4_194_304)
+    file_size = bin_path.stat().st_size
+    if file_size > max_bytes:
+        raise ValueError(
+            f"MobileNetV1 pytorch_model.bin size ({file_size} B) exceeds expected bound ({max_bytes} B)"
+        )
+    if zipfile.is_zipfile(bin_path):
+        with zipfile.ZipFile(bin_path, "r") as archive:
+            total_uncompressed = sum(info.file_size for info in archive.infolist())
+        if total_uncompressed > max_bytes:
+            raise ValueError(
+                f"MobileNetV1 pytorch_model.bin uncompressed size ({total_uncompressed} B) "
+                f"exceeds expected bound ({max_bytes} B)"
+            )
 
 
 def _read_raw_tensors(
@@ -529,6 +582,7 @@ def _read_raw_tensors(
         import torch
 
         _require_safe_torch_version(torch.__version__)
+        _preflight_bin_size(bin_path, expected)
         state = torch.load(str(bin_path), map_location="cpu", weights_only=True)
         if not isinstance(state, dict):
             raise ValueError("MobileNetV1 pytorch_model.bin must contain a state dict")
