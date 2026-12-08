@@ -114,6 +114,25 @@ def _reference(checkpoint, waveform):
     }
 
 
+def _record_comparison(tmp_path, native, reference):
+    scope = "independent_reference"
+    native_path = tmp_path / "native.json"
+    reference_path = tmp_path / "reference.json"
+    native_path.write_text(json.dumps(native), encoding="utf-8")
+    reference_path.write_text(json.dumps(reference), encoding="utf-8")
+    checks = []
+    for name, label in (("text", "Exact transcript"), ("token_ids", "Exact decoder token IDs")):
+        equal = native[name] == reference[name]
+        checks.append({
+            "name": name, "label": label, "scope": scope, "actual": int(equal),
+            "operator": "==", "expected": 1, "passed": equal,
+        })
+    record_evidence("reference_comparison", {
+        "label": "English speech transcription", "scope": scope, "enforced": True,
+        "native": native_path, "reference": reference_path, "checks": checks,
+    })
+
+
 @pytest.mark.parametrize("case_name", [CASE["name"]])
 def test_e2e(request, tmp_path, case_name):
     _select(request, case_name)
@@ -140,6 +159,7 @@ def test_e2e(request, tmp_path, case_name):
     record_evidence("inputs", {"audio": audio})
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    _record_comparison(tmp_path, native, reference)
     assert native_text == reference_text
     assert native_ids == reference_ids
 
