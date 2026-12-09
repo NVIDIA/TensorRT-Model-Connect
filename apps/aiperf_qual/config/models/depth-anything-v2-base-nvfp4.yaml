@@ -3,5 +3,3 @@
 
 reference:
   adapter: families/depth_anything/reference/adapter.py  # the engine's square resize, as for the Small model
-
-absolute: [depth_parity]
