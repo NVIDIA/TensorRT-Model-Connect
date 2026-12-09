@@ -230,6 +230,11 @@ void exercise() {
                                               {"eos_token_id", std::int64_t{-9}}};
     check(text.run({Span<const int32_t>{raw}}, fallback).token_ids == simple.token_ids,
           "legacy nonpositive budget and negative EOS defaults");
+    const auto resets = cache->resets;
+    const auto empty = text.run({Span<const int32_t>{}}, {});
+    check(empty.token_ids.empty() && empty.text.empty() && empty.setup_ms == 0 &&
+              cache->resets == resets,
+          "an empty pretokenized prefix performed no model setup");
 }
 } // namespace
 int main() {
