@@ -232,7 +232,7 @@ def _rope(
     head_dim: int,
 ) -> trt.ITensor:
     layer = net.network.add_rotary_embedding(tensor, cos, sin, False, head_dim)
-    layer.set_input(3, positions)
+    layer.set_input(3, net.cast(positions, trt.int64))
     return layer.get_output(0)
 
 

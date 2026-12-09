@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/vaultgemma/runtime/generation_config.h"
 #include "families/vaultgemma/runtime/profile_health.h"
 #include "families/vaultgemma/runtime/tokenizer.h"
 
@@ -18,7 +19,18 @@ void check(bool condition, const char* message) {
         throw std::runtime_error(message);
 }
 
+void check_generation_defaults() {
+    for (const auto capacity : {2, 32, 33, 1024}) {
+        const auto fields = trtmc::vaultgemma::generation_fields(capacity);
+        const trtmc::Span<const trtmc::internal::ConfigField> view{fields.data(), fields.size()};
+        const auto count = trtmc::internal::config_get<std::int64_t>({}, view, "max_new_tokens");
+        const auto expected = capacity <= 32 ? capacity - 1 : 32;
+        check(count == expected, "Default generation count must fit after BOS");
+    }
+}
+
 void self_test() {
+    check_generation_defaults();
     using Json = nlohmann::json;
     using Tokenizer = trtmc::vaultgemma::Tokenizer;
     auto pieces = Json::array({"<pad>", "<eos>", "<bos>", "a", "b", "ab", "▁", "▁ab", "<tag>"});

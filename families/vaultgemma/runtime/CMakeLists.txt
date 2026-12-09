@@ -14,7 +14,8 @@ install(TARGETS trtmc_model_vaultgemma LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDI
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_vaultgemma_tokenizer_probe ../tests/cpp/tokenizer_probe.cpp tokenizer.cpp)
-  target_include_directories(test_vaultgemma_tokenizer_probe PRIVATE ${PROJECT_SOURCE_DIR})
+  target_include_directories(test_vaultgemma_tokenizer_probe PRIVATE ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include)
   target_link_libraries(test_vaultgemma_tokenizer_probe PRIVATE
     nlohmann_json::nlohmann_json)
   add_executable(test_vaultgemma_sdk_cpp ../tests/cpp/run_text.cpp)

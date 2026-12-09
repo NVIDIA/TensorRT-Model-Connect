@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "generation_config.h"
 #include "greedy.h"
 #include "json.h"
 #include "kv_cache.h"
@@ -26,10 +27,6 @@ using Json = nlohmann::json;
 
 struct RuntimeConfig {
     Id vocab, layers, kv_heads, head_dim, capacity, chunk, bos, eos;
-};
-
-const internal::ConfigField kFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{32}, "Maximum generated tokens"},
 };
 
 std::vector<char> section(const BundleReader& reader, const char* name, std::uint64_t bound) {
@@ -118,16 +115,18 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
     Model(RuntimeConfig config, std::unique_ptr<Tokenizer> tokenizer,
           BackendDualProfileModules modules, std::unique_ptr<KvCache> cache)
         : config_(config), tokenizer_(std::move(tokenizer)), cache_(std::move(cache)),
-          modules_(std::move(modules)) {}
+          modules_(std::move(modules)), fields_(generation_fields(config.capacity)) {}
     const char* task() const noexcept override { return "text_continuation"; }
     std::vector<internal::TaskInstance> task_bindings() override {
-        return {internal::bind<internal::ITextContinuation>(*this, kFields)};
+        return {
+            internal::bind<internal::ITextContinuation>(*this, {fields_.data(), fields_.size()})};
     }
 
     internal::TextResult run(const internal::TextContinuationRequest& request,
                              internal::ConfigView supplied) override {
-        internal::validate_config(kFields, supplied);
-        const auto count = *internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
+        const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
+        internal::validate_config(fields, supplied);
+        const auto count = *internal::config_get<std::int64_t>(supplied, fields, "max_new_tokens");
         if (count < 1 || count >= config_.capacity)
             throw std::invalid_argument("VaultGemma max_new_tokens is outside the profile");
         const auto budget = static_cast<std::size_t>(config_.capacity - count);
@@ -184,6 +183,7 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
     std::unique_ptr<Tokenizer> tokenizer_;
     std::unique_ptr<KvCache> cache_;
     BackendDualProfileModules modules_;
+    const std::array<internal::ConfigField, 1> fields_;
     std::mutex mutex_;
 };
 

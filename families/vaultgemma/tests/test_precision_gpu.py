@@ -181,3 +181,46 @@ def test_attention_mask_and_active_rows_respect_cache_profile(write_index, valid
         actual["rows"].flatten(), (keys < valid_length).float(), atol=0, rtol=0
     )
     torch.testing.assert_close(actual["cache_prefix"], cache[:, :, :bucket].float(), atol=0, rtol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_rotary_indexes_use_int64_with_int32_engine_input():
+    import tensorrt as trt
+    import torch
+
+    from families.vaultgemma.graph import _rope
+
+    logger, builder, network, settings, net = _graph(trt)
+    options = {"device": "cuda", "dtype": torch.float32}
+    x = torch.arange(32, **options).reshape(1, 1, 2, 16)
+    cos_values = torch.tensor([1, -1, 0, 0], **options)[:, None].repeat(1, 8)
+    sin_values = torch.tensor([0, 0, -1, 1], **options)[:, None].repeat(1, 8)
+    ids = torch.tensor([[3, 1]], device="cuda", dtype=torch.int32)
+    activations = network.add_input("activations", trt.float32, tuple(x.shape))
+    cos = network.add_input("cos", trt.float32, tuple(cos_values.shape))
+    sin = network.add_input("sin", trt.float32, tuple(sin_values.shape))
+    positions = network.add_input("position_id", trt.int32, tuple(ids.shape))
+    rotated = _rope(net, activations, cos, sin, positions, 16)
+    (rope,) = [
+        network.get_layer(i)
+        for i in range(network.num_layers)
+        if network.get_layer(i).type == trt.LayerType.ROTARY_EMBEDDING
+    ]
+    assert rope.get_input(3).dtype == trt.int64
+    assert positions.dtype == trt.int32
+    actual = _execute(
+        trt,
+        torch,
+        logger,
+        builder,
+        network,
+        settings,
+        [("rotated", rotated, tuple(x.shape))],
+        {"activations": x, "cos": cos_values, "sin": sin_values, "position_id": ids},
+    )["rotated"]
+    left, right = x[..., :8], x[..., 8:]
+    expected = torch.stack(
+        (torch.cat((-right[:, :, 0], left[:, :, 0]), dim=-1), -x[:, :, 1]), dim=2
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
