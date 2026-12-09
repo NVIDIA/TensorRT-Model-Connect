@@ -13,7 +13,7 @@ source:
   label_field: answer
   extract: {field: prompt, pattern: 'translation of the sentence: (.*)</s>\n<s>Assistant'}
 selection: {method: first, count: 1012}
-fields: {source_text: prompt}
+fields: {prompt: source_text}
 request:
   max_new_tokens: 128
   temperature: 0.0

@@ -13,12 +13,19 @@
 
 namespace trtmc::m2m_100 {
 
-bool source_language_is_prefix(std::string_view tokenizer_config) {
-    if (tokenizer_config.empty())
-        return true;
-    const auto config = nlohmann::json::parse(tokenizer_config);
+namespace {
+nlohmann::json tokenizer_metadata(std::string_view text) {
+    if (text.empty())
+        return nlohmann::json::object();
+    auto config = nlohmann::json::parse(text);
     if (!config.is_object())
         throw std::runtime_error("m2m_100 tokenizer_config.json must be an object");
+    return config;
+}
+} // namespace
+
+bool source_language_is_prefix(std::string_view tokenizer_config) {
+    const auto config = tokenizer_metadata(tokenizer_config);
     const auto type = config.value("tokenizer_class", std::string{});
     if (type == "NllbTokenizer" || type == "NllbTokenizerFast")
         return !config.value("legacy_behaviour", false);
@@ -56,8 +63,7 @@ std::shared_ptr<ITokenizer> create_tokenizer(const BundleReader& bundle) {
 
 Languages load_languages(const BundleReader& bundle, const ITokenizer& tokenizer,
                          const std::string& tokenizer_config, int32_t vocabulary) {
-    const auto config = tokenizer_config.empty() ? nlohmann::json::object()
-                                                 : nlohmann::json::parse(tokenizer_config);
+    const auto config = tokenizer_metadata(tokenizer_config);
     Languages languages;
     const auto type = config.value("tokenizer_class", std::string{});
     if (type == "NllbTokenizer" || type == "NllbTokenizerFast")

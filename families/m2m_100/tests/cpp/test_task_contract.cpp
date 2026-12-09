@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/m2m_100/runtime/plugin_helpers.h"
+#include "families/m2m_100/runtime/translation.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
@@ -167,6 +169,16 @@ int main(int argc, char** argv) {
         if (argc != 2)
             return 1;
         BundleReader bundle(argv[1]);
+        const auto tokenizer = m2m_100::create_tokenizer(bundle);
+        for (const auto* malformed : {"[]", "null", "1", R"("NllbTokenizer")"}) {
+            bool rejected = false;
+            try {
+                (void)m2m_100::load_languages(bundle, *tokenizer, malformed, 8);
+            } catch (const std::runtime_error& error) {
+                rejected = std::string(error.what()).find("must be an object") != std::string::npos;
+            }
+            check(rejected);
+        }
         Backend backend;
         backend.invalid_present = true;
         try {
