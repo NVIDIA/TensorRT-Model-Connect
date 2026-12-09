@@ -34,33 +34,6 @@ def _is_hex_digest(name: str) -> bool:
     return len(name) in (40, 64) and all(c in "0123456789abcdef" for c in name)
 
 
-def _configured_hf_cache_roots() -> tuple[Path, ...]:
-    """Return canonical Hugging Face Hub cache roots configured for this process."""
-    import os
-
-    roots: list[Path] = []
-    if hub_cache := os.environ.get("HF_HUB_CACHE"):
-        roots.append(Path(hub_cache))
-    if hf_home := os.environ.get("HF_HOME"):
-        roots.append(Path(hf_home) / "hub")
-    try:
-        from huggingface_hub.constants import HF_HUB_CACHE
-
-        if HF_HUB_CACHE:
-            roots.append(Path(HF_HUB_CACHE))
-    except ImportError:
-        pass
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for r in roots:
-        if r.is_dir():
-            resolved = r.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                out.append(resolved)
-    return tuple(out)
-
-
 def _open_dir_nofollow(canonical_dir: Path) -> int:
     """Open an absolute canonical directory by walking every component with O_NOFOLLOW."""
     import os
@@ -136,17 +109,18 @@ def open_checkpoint_fd(root: Path, filename: str, *, required: bool = True) -> i
             if exc.errno != errno.ELOOP:
                 raise
 
-        # Only snapshots anchored inside a configured HF cache root may traverse blob symlinks.
-        cache_roots = _configured_hf_cache_roots()
+        # Only Hugging Face snapshot directories (models--*/snapshots/<rev>) with repo refs/blobs
+        # may follow blob symlinks into their cache blob store.
         if (
             root_resolved.parent.name != "snapshots"
             or len(root_resolved.parents) < 3
             or not root_resolved.parents[1].name.startswith("models--")
         ):
             raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
-        cache_root = root_resolved.parents[2]
-        if cache_root not in cache_roots:
+        repo_dir = root_resolved.parents[1]
+        if (repo_dir / "blobs").is_symlink() or not (repo_dir / "blobs").is_dir():
             raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
+        cache_root = root_resolved.parents[2]
         link1 = os.readlink(filename, dir_fd=root_fd)
         if not link1.startswith("../../blobs/"):
             raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
@@ -154,7 +128,7 @@ def open_checkpoint_fd(root: Path, filename: str, *, required: bool = True) -> i
         if not _is_hex_digest(digest):
             raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
 
-        repo_name = root_resolved.parents[1].name
+        repo_name = repo_dir.name
         cache_fd = _open_dir_nofollow(cache_root)
         try:
             try:
@@ -557,10 +531,6 @@ class TextConfig:
         if num_heads % num_kv_heads != 0:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
         if "head_dim" in raw and raw["head_dim"] is None:
-            if hidden_size % num_heads != 0:
-                raise ValueError(
-                    "Llama 4 text hidden_size must be divisible by num_attention_heads when head_dim is null"
-                )
             head_dim = hidden_size // num_heads
             if not 2 <= head_dim <= 512:
                 raise ValueError("Llama 4 inferred text head_dim must be in [2, 512]")

@@ -241,6 +241,7 @@ def _validate_tokenizer(
         "min_new_tokens",
         "penalty_alpha",
         "watermarking_config",
+        "max_time",
     ):
         if generation.get(key) is not None:
             raise ValueError(f"Llama 4 does not support generation_config.json {key}")
@@ -257,8 +258,10 @@ def _validate_tokenizer(
     seq_bias = generation.get("sequence_bias")
     if seq_bias is not None and (not isinstance(seq_bias, dict) or len(seq_bias) != 0):
         raise ValueError("Llama 4 does not support generation_config.json sequence_bias")
-    if "renormalize_logits" in generation and generation["renormalize_logits"] is not False:
-        raise ValueError("Llama 4 does not support renormalize_logits=true")
+    if "renormalize_logits" in generation:
+        rn = generation["renormalize_logits"]
+        if rn is not None and rn is not False:
+            raise ValueError("Llama 4 does not support renormalize_logits=true")
     for key, default_int in (
         ("no_repeat_ngram_size", 0),
         ("encoder_no_repeat_ngram_size", 0),
@@ -269,20 +272,17 @@ def _validate_tokenizer(
     ):
         if key in generation:
             v = generation[key]
-            if type(v) is not int or v != default_int:
+            if v is not None and (type(v) is not int or v != default_int):
                 raise ValueError(
                     f"Llama 4 does not support non-default generation_config.json {key}"
                 )
     for key, default_flt in (
         ("repetition_penalty", 1.0),
         ("diversity_penalty", 0.0),
-        ("typical_p", 1.0),
-        ("epsilon_cutoff", 0.0),
-        ("eta_cutoff", 0.0),
     ):
         if key in generation:
             v = generation[key]
-            if type(v) not in (int, float) or float(v) != default_flt:
+            if v is not None and (type(v) not in (int, float) or float(v) != default_flt):
                 raise ValueError(
                     f"Llama 4 does not support non-default generation_config.json {key}"
                 )

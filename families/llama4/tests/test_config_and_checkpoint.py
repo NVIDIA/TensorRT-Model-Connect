@@ -181,9 +181,9 @@ def test_config_rejects_duplicate_keys_nonfinite_and_bad_types(tmp_path: Path):
     with pytest.raises(ValueError, match="pixel_shuffle_ratio"):
         Llama4Config.from_dict(raw_tiny_ratio)
 
-    # Explicit head_dim: null derives hidden_size // num_attention_heads (2560 // 40 = 64 != 128).
+    # Explicit head_dim: null derives hidden_size // num_attention_heads (incl. non-divisible 2576 // 40 = 64).
     raw_null_hd = _sample_config_dict()
-    raw_null_hd["text_config"]["hidden_size"] = 2560
+    raw_null_hd["text_config"]["hidden_size"] = 2576
     raw_null_hd["text_config"]["head_dim"] = None
     assert Llama4Config.from_dict(raw_null_hd).text.head_dim == 64
 
@@ -543,6 +543,30 @@ def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch
     with pytest.raises(ValueError, match="stop_strings"):
         _validate_tokenizer(tmp_path, tiny_cfg)
 
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 256, "eos_token_id": [257], "max_time": 1.0}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="max_time"):
+        _validate_tokenizer(tmp_path, tiny_cfg)
+
+    # Explicit null defaults and sampling-only warpers are accepted for greedy builds.
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": 256,
+                "eos_token_id": [257],
+                "num_beams": None,
+                "repetition_penalty": None,
+                "typical_p": 0.9,
+                "epsilon_cutoff": 1e-4,
+                "eta_cutoff": 1e-4,
+            }
+        ),
+        "utf-8",
+    )
+    _validate_tokenizer(tmp_path, tiny_cfg)
+
     # Reject shard symlink escaping the checkpoint directory or pointing directly to unrelated shared blobs.
     from families.llama4.checkpoint import CheckpointWeights
     from families.llama4.config import read_checkpoint_bytes
@@ -558,11 +582,14 @@ def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch
 
     fake_hub = tmp_path / "hub"
     (fake_hub / "blobs").mkdir(parents=True)
-    monkeypatch.setenv("HF_HUB_CACHE", str(fake_hub))
+    # Works even with cache env vars unset for local snapshots in custom Hub caches.
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
     secret = fake_hub / "blobs" / "unrelated.txt"
     secret.write_text("unrelated", "utf-8")
     snap_dir = fake_hub / "models--org--repo" / "snapshots" / "rev1"
     snap_dir.mkdir(parents=True)
+    (fake_hub / "models--org--repo" / "refs").mkdir(parents=True, exist_ok=True)
     repo_blobs = fake_hub / "models--org--repo" / "blobs"
     repo_blobs.mkdir(parents=True, exist_ok=True)
     valid_d = "cd" + "1" * 62
