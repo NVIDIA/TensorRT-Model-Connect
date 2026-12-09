@@ -85,6 +85,8 @@ struct Tokenizer::Data {
     Data(std::string_view document, Id vocab_size) : tokens(static_cast<std::size_t>(vocab_size)) {
         check(document.find('\0') == std::string_view::npos, "FlexOlmo tokenizer contains NUL");
         const auto json = Json::parse(document);
+        check(!json.contains("version") || json.at("version") == "1.0",
+              "unsupported FlexOlmo tokenizer version");
         check(json.at("normalizer").is_null() && json.at("post_processor").is_null() &&
                   json.at("truncation").is_null() && json.at("padding").is_null() &&
                   json.at("decoder").at("type") == "ByteLevel",

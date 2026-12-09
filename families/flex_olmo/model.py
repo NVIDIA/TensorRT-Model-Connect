@@ -12,8 +12,11 @@ from .checkpoint import Config, Weights, read_object, read_tokenizer
 
 def rotary_tables(length, dimension, theta):
     exponent = np.arange(0, dimension, 2, dtype=np.float32) / np.float32(dimension)
-    inverse = np.reciprocal(np.power(np.float64(theta), exponent).astype(np.float32))
-    angles = np.arange(length, dtype=np.float32)[:, None] * inverse[None, :]
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        inverse = np.reciprocal(np.power(np.float64(theta), exponent).astype(np.float32))
+        angles = np.arange(length, dtype=np.float32)[:, None] * inverse[None, :]
+    if not np.isfinite(angles).all():
+        raise ValueError("FlexOlmo rotary angles exceed the finite FP32 range")
     angles = np.concatenate((angles, angles), axis=1)
     return np.cos(angles), np.sin(angles)
 
@@ -113,7 +116,7 @@ class Decoder:
         self.output("present_" + name, present)
         return self.reshape(present, (self.capacity, c.heads, c.dim), (1, 0, 2))
 
-    def block(self, index):
+    def block(self, index, tables):
         c = self.config
         prefix = f"model.layers.{index}."
         hidden = self.network.add_input("hidden", self.trt.float32, (1, c.width))
@@ -123,7 +126,7 @@ class Decoder:
                 self.network.add_gather(self.constant(table), position, 0).get_output(0),
                 (1, 1, c.dim),
             )
-            for table in rotary_tables(self.capacity, c.dim, c.theta)
+            for table in tables
         )
         compare = self.trt.ElementWiseOperation
         indices = self.constant(np.arange(self.capacity), np.int32)
@@ -151,7 +154,7 @@ class Decoder:
         self.output("logits", self.linear(self.norm(hidden, "model.norm"), "lm_head"))
 
 
-def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None):
+def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -163,7 +166,7 @@ def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_ind
     if block_index is None:
         graph.head()
     else:
-        graph.block(block_index)
+        graph.block(block_index, tables)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
         raise RuntimeError(f"FlexOlmo TensorRT build failed for {name}")
@@ -199,6 +202,7 @@ def build(request, writer):
         capacity = min(256, config.max_positions)
     if type(capacity) is not int or not 2 <= capacity <= config.max_positions:
         raise ValueError("FlexOlmo sequence capacity is outside checkpoint positions")
+    tables = rotary_tables(capacity, config.dim, config.theta)
     tokenizer = read_tokenizer(root / "tokenizer.json", config)
 
     import tensorrt as trt
@@ -212,7 +216,7 @@ def build(request, writer):
         del embedding
         for index in range(config.layers):
             _build_plan(
-                trt, writer, f"block_{index}.plan", config, weights, capacity, request.verbose, index
+                trt, writer, f"block_{index}.plan", config, weights, capacity, request.verbose, index, tables=tables
             )
         _build_plan(trt, writer, "head.plan", config, weights, capacity, request.verbose)
         writer.add_json(

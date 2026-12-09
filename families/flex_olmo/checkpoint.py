@@ -13,7 +13,7 @@ import numpy as np
 from safetensors import safe_open
 
 
-def _object(data, name):
+def _object(data, name, *, parse_int=int):
     def unique_object(items):
         result = {}
         for key, value in items:
@@ -22,7 +22,7 @@ def _object(data, name):
             result[key] = value
         return result
 
-    result = json.loads(data, object_pairs_hook=unique_object)
+    result = json.loads(data, object_pairs_hook=unique_object, parse_int=parse_int)
     if not isinstance(result, dict):
         raise ValueError(f"{name} must contain a JSON object")
     return result
@@ -45,13 +45,27 @@ def bytelevel_symbols():
             next_symbol += 1
 
 
+def _tokenizer_int(text):
+    if text == "-0":
+        raise ValueError("negative zero is not a valid tokenizer integer")
+    if not math.isfinite(float(text)):
+        raise ValueError("invalid JSON for the native tokenizer")
+    return int(text)
+
+
 def read_tokenizer(path, config):
     with path.open("rb") as source:
         payload = source.read((16 << 20) + 1)
     if not payload or len(payload) > 16 << 20 or b"\0" in payload:
         raise ValueError("invalid FlexOlmo tokenizer size or contents")
     try:
-        document = _object(payload.decode("utf-8"), "tokenizer.json")
+        document = _object(payload.decode("utf-8"), "tokenizer.json", parse_int=_tokenizer_int)
+        # Python accepts non-finite numbers and lone surrogates in JSON that
+        # the native parser rejects, including in otherwise unused fields.
+        try:
+            json.dumps(document, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError as error:
+            raise ValueError("invalid JSON for the native tokenizer") from error
         _validate_tokenizer(document, config)
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise ValueError(f"invalid FlexOlmo tokenizer: {error}") from error
@@ -59,6 +73,8 @@ def read_tokenizer(path, config):
 
 
 def _validate_tokenizer(document, config):
+    if document.get("version", "1.0") != "1.0":
+        raise ValueError("unsupported tokenizer version")
     if any(document[key] is not None for key in ("normalizer", "post_processor", "truncation", "padding")):
         raise ValueError("unsupported preprocessing")
     if document["decoder"]["type"] != "ByteLevel":
@@ -158,19 +174,22 @@ class Config:
                 values.get("architectures") != ["FlexOlmoForCausalLM"]):
             raise ValueError("expected FlexOlmoForCausalLM checkpoint metadata")
 
-        def positive(key, max_value):
-            return _integer(values.get(key), key, 1, max_value)
+        def positive(key, default):
+            return _integer(values.get(key, default), key, 1, default)
 
         width = positive("hidden_size", 4096)
         heads = positive("num_attention_heads", 32)
         dim = width // heads
-        kv_heads = _integer(values.get("num_key_value_heads", heads), "num_key_value_heads", 1, 32)
+        kv_heads = values.get("num_key_value_heads")
+        if kv_heads is None:
+            kv_heads = heads
+        kv_heads = _integer(kv_heads, "num_key_value_heads", 1, 32)
         if width % heads or dim % 2 or kv_heads != heads:
             raise ValueError("FlexOlmo requires equal query and KV heads with even rotary widths")
         if "head_dim" in values and positive("head_dim", width) != dim:
             raise ValueError("unsupported FlexOlmo head_dim")
         experts = positive("num_experts", 7)
-        if positive("num_experts_per_tok", experts) != experts:
+        if _integer(values.get("num_experts_per_tok", 5), "num_experts_per_tok", 1, 7) != experts:
             raise ValueError("FlexOlmo requires every expert to be active")
         for key in ("attention_bias", "tie_word_embeddings", "norm_topk_prob"):
             if values.get(key, False) is not False:
@@ -191,7 +210,7 @@ class Config:
             vocab=vocab,
             max_positions=positive("max_position_embeddings", 4096),
             bos=_integer(values.get("bos_token_id"), "bos_token_id", 0, vocab - 1),
-            eos=_integer(values.get("eos_token_id"), "eos_token_id", 0, vocab - 1),
+            eos=_integer(values.get("eos_token_id", 100257), "eos_token_id", 0, vocab - 1),
             epsilon=_positive_float(values.get("rms_norm_eps", 1e-6), "rms_norm_eps"),
             theta=_positive_float(values.get("rope_theta", 500000), "rope_theta"),
         )

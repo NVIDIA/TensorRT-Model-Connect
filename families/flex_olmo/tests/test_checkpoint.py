@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from families.flex_olmo import checkpoint
 from families.flex_olmo.checkpoint import Config, TOKENIZER_SPLIT, Weights, bytelevel_symbols, read_object, tensor_shapes
 
 
@@ -68,8 +71,42 @@ def test_tensor_shapes_include_post_norms_and_unpacked_experts(metadata):
     assert config.bos == 0
 
 
+@pytest.fixture
+def materialized_tensors(monkeypatch):
+    original_open = checkpoint.safe_open
+    names = []
+
+    @contextmanager
+    def track_open(*args, **kwargs):
+        with original_open(*args, **kwargs) as reader:
+            def get_tensor(name):
+                names.append(name)
+                return reader.get_tensor(name)
+
+            yield SimpleNamespace(keys=reader.keys, get_slice=reader.get_slice, get_tensor=get_tensor)
+
+    monkeypatch.setattr(checkpoint, "safe_open", track_open)
+    return names
+
+
+def test_rejects_rope_angles_that_overflow_fp32_before_loading_weights(
+    metadata, tmp_path, materialized_tensors
+):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.flex_olmo.model import build
+
+    metadata.update(hidden_size=256, max_position_embeddings=256,
+                    rope_theta=float(np.finfo(np.float32).tiny))
+    (tmp_path / "config.json").write_text(json.dumps(metadata))
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "flex_olmo", "text_continuation", "fp32")
+    with pytest.raises(ValueError, match="rotary"):
+        build(request, None)
+    assert materialized_tensors == []
+
+
 @pytest.mark.parametrize("defect", ["dtype", "shape", "mapping", "path", "missing"])
-def test_checks_safetensors_headers_before_loading_any_weights(metadata, tmp_path, defect):
+def test_checks_safetensors_headers_before_loading_any_weights(metadata, tmp_path, defect, materialized_tensors):
     config = Config.from_metadata(metadata)
     shapes = tensor_shapes(config)
     target = "model.layers.0.mlp.experts.2.down_proj.weight"
@@ -90,6 +127,7 @@ def test_checks_safetensors_headers_before_loading_any_weights(metadata, tmp_pat
     with pytest.raises(ValueError):
         with Weights(tmp_path, config):
             pytest.fail("malformed checkpoint passed header validation")
+    assert materialized_tensors == []
 
 
 def test_loads_each_tensor_in_native_storage(metadata, tmp_path):
@@ -121,15 +159,14 @@ def test_native_fp32_builder_rejects_narrowed_precision(precision, tmp_path):
         build(request, None)
 
 
-def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, monkeypatch):
+def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, monkeypatch, materialized_tensors):
     import sys
-    from types import SimpleNamespace
 
     from tensorrt_model_connect import BuildRequest, build
 
     from families.flex_olmo import model
 
-    metadata = dict(metadata, vocab_size=256)
+    metadata = dict(metadata, vocab_size=256, num_hidden_layers=2)
     (tmp_path / "config.json").write_text(json.dumps(metadata))
     tokenizer = {
         "normalizer": None, "post_processor": None, "truncation": None, "padding": None,
@@ -154,17 +191,25 @@ def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, m
     save_file(tensors, tmp_path / "model.safetensors")
     monkeypatch.setitem(sys.modules, "tensorrt", SimpleNamespace())
     seen = []
+    block_weights = [f"model.layers.{index}.self_attn.q_proj.weight" for index in range(2)]
 
-    def compile_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None):
+    def compile_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None):
         seen.append((name, block_index, capacity))
-        assert weights["lm_head.weight"].dtype == np.float32
+        if block_index is None:
+            assert materialized_tensors == ["model.embed_tokens.weight", *block_weights]
+            assert weights["lm_head.weight"].dtype == np.float32
+        else:
+            assert all(table.shape == (capacity, config.dim) for table in tables)
+            assert materialized_tensors == ["model.embed_tokens.weight", *block_weights[:block_index]]
+            assert weights[block_weights[block_index]].dtype == np.float32
         writer.add_bytes(name, b"plan")
 
     monkeypatch.setattr(model, "_build_plan", compile_plan)
     destination = tmp_path / "out.bundle"
     build(BuildRequest(tmp_path, destination, "flex_olmo", "text_continuation", "fp32"))
     assert destination.is_file()
-    assert seen == [("block_0.plan", 0, 32), ("head.plan", None, 32)]
+    assert seen == [("block_0.plan", 0, 32), ("block_1.plan", 1, 32), ("head.plan", None, 32)]
+    assert materialized_tensors == ["model.embed_tokens.weight", *block_weights, "lm_head.weight"]
 
 
 @pytest.mark.parametrize("document", [b"{}", b'{"model":{}}', b'{"normalizer":null}\x00'])
@@ -196,3 +241,60 @@ def test_missing_metadata_uses_reference_defaults(metadata, key, field, expected
 def test_missing_activation_uses_reference_silu_default(metadata):
     assert "hidden_act" not in metadata
     assert Config.from_metadata(metadata) == Config.from_metadata(dict(metadata, hidden_act="silu"))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("hidden_size", 4096), ("intermediate_size", 11008), ("num_attention_heads", 32),
+        ("num_hidden_layers", 32), ("num_experts", 7), ("vocab_size", 100352),
+        ("max_position_embeddings", 4096), ("eos_token_id", 100257),
+    ],
+)
+def test_omitted_geometry_uses_supported_reference_default(metadata, key, value):
+    metadata.update(num_key_value_heads=32, num_attention_heads=32, hidden_size=4096,
+                    num_experts=7, num_experts_per_tok=7, vocab_size=100352)
+    metadata.pop(key, None)
+    assert Config.from_metadata(metadata) == Config.from_metadata(dict(metadata, **{key: value}))
+    with pytest.raises(ValueError, match=key):
+        Config.from_metadata(dict(metadata, **{key: None}))
+
+
+def test_omitted_active_expert_count_is_not_silently_widened(metadata):
+    metadata.update(num_experts=7)
+    del metadata["num_experts_per_tok"]
+    with pytest.raises(ValueError, match="every expert"):
+        Config.from_metadata(metadata)
+
+
+def test_tokenizer_rejects_unsupported_serialization_version(metadata, tmp_path):
+    from families.flex_olmo.checkpoint import read_tokenizer
+
+    path = tmp_path / "tokenizer.json"
+    path.write_text(json.dumps({"version": "2.0"}))
+    with pytest.raises(ValueError, match="unsupported tokenizer version"):
+        read_tokenizer(path, Config.from_metadata(metadata))
+
+
+def test_builder_rejects_signed_zero_token_id(metadata, tmp_path):
+    from families.flex_olmo.checkpoint import read_tokenizer
+
+    path = tmp_path / "tokenizer.json"
+    path.write_text('{"model":{"vocab":{"!":-0}}}')
+    with pytest.raises(ValueError, match="negative zero"):
+        read_tokenizer(path, Config.from_metadata(metadata))
+
+
+@pytest.mark.parametrize("malformed", ["NaN", "Infinity", "-Infinity", "1e999", "1" + "0" * 400, '"\\ud800"'])
+def test_rejects_tokenizer_json_that_cannot_reach_native_parser(metadata, tmp_path, malformed):
+    from families.flex_olmo.checkpoint import read_tokenizer
+
+    path = tmp_path / "tokenizer.json"
+    path.write_text('{"unknown":' + malformed + "}")
+    with pytest.raises(ValueError, match="invalid JSON for the native tokenizer"):
+        read_tokenizer(path, Config.from_metadata(metadata))
+
+
+def test_null_kv_heads_matches_reference_default(metadata):
+    explicit = Config.from_metadata(metadata)
+    assert Config.from_metadata(dict(metadata, num_key_value_heads=None)) == explicit
