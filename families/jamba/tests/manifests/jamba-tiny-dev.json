@@ -4,7 +4,7 @@
   "hf_revision": "ed303361004ac875426a61675edecf8e9d976882",
   "bundle": "jamba-tiny-dev.bundle",
   "family": "jamba",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 128,
@@ -14,8 +14,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
-      "prompts": [
-        "Hello, world!",
+      "test_prompt": "Hello, world!",
+      "additional_prompts": [
         "A model for science and mathematics",
         "Café and 中文"
       ]

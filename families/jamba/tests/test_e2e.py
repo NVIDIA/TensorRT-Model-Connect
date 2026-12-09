@@ -85,16 +85,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "jamba"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "jamba_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_jamba.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = native_build / "jamba_e2e"
+    consumer = native_build / "test_jamba_sdk_cpp"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["test_prompt"], *case["additional_prompts"], case["test_prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})
