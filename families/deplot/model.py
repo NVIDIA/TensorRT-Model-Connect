@@ -400,11 +400,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("deplot does not support dynamic_kv_cache")
     if (
-        request.task != "vision_language_generation"
+        request.task != "images_text_to_text"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("deplot requires vision_language_generation, precision=fp32, backend=trt")
+        raise ValueError("deplot requires images_text_to_text, precision=fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
