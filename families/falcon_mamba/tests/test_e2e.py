@@ -82,7 +82,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "falcon_mamba"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
     helper_build = ["cmake", "--build", str(native_build), "--target", "falcon_mamba_e2e"]
     if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
         with evidence_stage("native_helpers"):
@@ -92,7 +92,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert (runtime / "libtrtmc_model_falcon_mamba.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     consumer = native_build / "falcon_mamba_e2e"
-    assert consumer.is_file()
+    for executable in (consumer, native_build / "falcon_mamba_sdk_c", binary):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing native executable: {executable}"
     prompts = [case["prompt"], *case["additional_prompts"], case["prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
