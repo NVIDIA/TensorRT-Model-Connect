@@ -8,6 +8,11 @@ manifest uses fp16 at 800 x 800). Multi-scale deformable attention is built from
 explicit matmul, softmax and GridSample layers. `--quantization fp8` builds an
 FP8 engine (see below); the default stays unquantized.
 
+Rebuild older `object_detection` bundles to use the `image_to_boxes` Task.
+The public C and C++ SDKs accept one interleaved FP32 RGB image in [0, 1]
+and return scored class IDs and XYXY boxes in original-image pixels.
+The CLI command remains `trtmc detect`.
+
 ## FP8 quantization
 
 `--quantization fp8` (with the default fp16 precision) quantizes 72 of the 100

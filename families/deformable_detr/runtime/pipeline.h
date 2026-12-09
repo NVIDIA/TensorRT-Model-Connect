@@ -7,8 +7,9 @@
 
 #include "families/deformable_detr/runtime/box_decode.h"
 #include "families/deformable_detr/runtime/image_preprocess_seam.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <memory>
 
@@ -25,13 +26,18 @@ struct DeformableDetrRuntimeConfig {
     std::int32_t top_k{100};
 };
 
-class DeformableDetrObjectDetectionPipeline final : public IObjectDetection {
+class DeformableDetrObjectDetectionPipeline final : public internal::IModel,
+                                                    public internal::IImageToBoxes {
   public:
     DeformableDetrObjectDetectionPipeline(std::unique_ptr<ITrtModule> model,
                                           DeformableDetrRuntimeConfig config);
 
-    ObjectDetectionResult detect(const float* pixels, std::int32_t height,
-                                 std::int32_t width) override;
+    const char* task() const noexcept override { return internal::IImageToBoxes::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IImageToBoxes>(*this)};
+    }
+    internal::DetectedBoxesResult run(const internal::ImageToBoxesRequest& request,
+                                      internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule> model_;

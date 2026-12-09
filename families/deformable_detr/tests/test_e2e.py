@@ -15,7 +15,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "deformable_detr"
-TASKS = frozenset({"object_detection"})
+TASKS = frozenset({"image_to_boxes"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
@@ -323,3 +323,21 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
     _assert_parity(actual, expected, case)
+
+    # The CLI uses the header-only C++ SDK. Exercise an independent C11 caller on the same image.
+    import numpy as np
+    from PIL import Image
+
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    pixels = np.asarray(Image.open(_asset(case["test_image"])).convert("RGB"), dtype=np.float32) / 255
+    raw = tmp_path / "input.f32"
+    pixels.tofile(raw)
+    output = subprocess.run(
+        [str(native_build / "test_deformable_detr_sdk_c"), str(bundle), str(runtime_root), str(raw),
+         str(pixels.shape[0]), str(pixels.shape[1])],
+        capture_output=True, text=True, check=True, timeout=600,
+    )
+    from_c = json.loads(output.stdout.strip().splitlines()[-1])
+    assert from_c["task"] == "image_to_boxes"
+    assert (from_c["image_height"], from_c["image_width"]) == pixels.shape[:2]
+    _assert_parity(from_c, expected, case)
