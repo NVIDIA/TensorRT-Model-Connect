@@ -71,18 +71,26 @@ verification steps respectively on the long request. The original **27B
 linear DFlash** pair also passed these checks at a 256-token capacity.
 
 The prepared **Qwen3.5-4B-NVFP4 + Qwen3.5-4B-DFlash-NVFP4** pair uses
-the 0.12 ONNX exporter and native Edge compilers. The direct builder recurses
-while resolving the tied quantized output head. Install the `onnx` extra for
-the matching Edge Python package and configure the SDK with
-`-DTRTMC_EDGELLM_ONNX=ON`. For example:
+the direct builder on **0.12.1**. On **0.12.0** the direct builder recurses
+while resolving the tied output head, so that release uses the ONNX exporter
+and native Edge compilers. For 0.12.0 install the matching Edge Python `onnx`
+extra and configure `-DTRTMC_EDGELLM_ONNX=ON`. Both releases use the same MC
+command, for example:
 
 ```sh
 trtmc qwen3_5 build "$TARGET" -o model.bundle --task text_generation --precision fp16 \
   --execution-variant dflash --companion "draft=$DRAFT" --max-sequence-length 2048
 ```
 
-If those tools are unavailable, the family retains both checkpoints and builds native TensorRT
-target and draft plans; native does not export ONNX. On SM120, both MC routes
+On 0.12.1, the prepared text chain, text DDTree and single-image chain ran on
+SM120 at batch one and capacity 2,048. The short reference checks passed,
+as did the released long-text ROUGE checks in MC and standalone Edge. Stock
+Edge reported 59, 53 and 64 verification steps respectively. This does not
+qualify a vision DDTree.
+
+If the selected tools are unavailable, the family retains both checkpoints and builds native TensorRT
+target and draft plans; native does not export ONNX. In the earlier 0.12.0
+validation on SM120, both MC routes
 matched the HF FP32 reference text for the two short thinking-mode checks at
 batch one and capacity 2,048, and passed the released long greedy check.
 Separate vision bundles on both routes also passed the existing car-color
