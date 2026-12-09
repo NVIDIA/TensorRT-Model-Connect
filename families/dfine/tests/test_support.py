@@ -11,5 +11,5 @@ def test_dfine_owner_and_detection_task():
             model_index={},
         )
     )
-    assert family == "dfine" and support.default_task == "object_detection"
+    assert family == "dfine" and support.default_task == "image_to_boxes"
     assert describe(ModelMetadata(config={"model_type": "rt_detr_v2"}, model_index={})) is None
