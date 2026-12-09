@@ -4,7 +4,7 @@
   "hf_revision": "1e76775f628fbf1350fbe4dbb3d971ba64af25a1",
   "bundle": "mamba-130m-tp4.bundle",
   "family": "mamba",
-  "task": "text_generation",
+  "task": "text_continuation",
   "trust_remote_code": false,
   "testcases": [
     {

@@ -144,7 +144,8 @@ static void test_mamba_pipeline() {
 
     trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
                                       "MambaPipeline");
-    check(std::string(pipeline.task()) == trtmc::ITextGeneration::kTask, "mamba pipeline task");
+    check(std::string(pipeline.task()) == trtmc::internal::ITextContinuation::kTask,
+          "mamba pipeline task");
 
     trtmc::TextGenerationConfig gen_cfg;
     gen_cfg.max_new_tokens = 5;
@@ -183,7 +184,8 @@ static void test_rwkv_pipeline() {
 
     trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
                                       "RwkvPipeline");
-    check(std::string(pipeline.task()) == trtmc::ITextGeneration::kTask, "rwkv pipeline task");
+    check(std::string(pipeline.task()) == trtmc::internal::ITextContinuation::kTask,
+          "rwkv pipeline task");
 
     trtmc::TextGenerationConfig gen_cfg;
     gen_cfg.max_new_tokens = 3;
@@ -224,11 +226,10 @@ static void test_generate_applies_chat_template() {
     trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
                                       "MambaPipeline", tokenizer);
 
-    trtmc::TextGenerationConfig gen_cfg;
-    gen_cfg.max_new_tokens = 1;
-    gen_cfg.use_chat_template = true;
-    gen_cfg.enable_thinking = false;
-    auto result = pipeline.generate("What is the capital of France?", gen_cfg);
+    const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", std::int64_t{1}},
+                                                    {"use_chat_template", true},
+                                                    {"enable_thinking", false}};
+    auto result = pipeline.run({std::string_view{"What is the capital of France?"}}, options);
 
     check(result.text == "Paris", "chat template: generated text decodes");
     check(tokenizer->last_text.find("<|im_start|>user\n") != std::string::npos,

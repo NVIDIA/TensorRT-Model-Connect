@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -33,14 +35,14 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
     : decoder_(std::move(decoder)), state_(std::move(state)), prefill_(std::move(prefill)),
       config_(config), stream_(stream), name_(name), tokenizer_(std::move(tokenizer)),
       model_id_(std::move(model_id_str)) {
-    if (!decoder_ || !decoder_->ok())
-        throw std::runtime_error(std::string(name_) + ": invalid decoder module");
+    if (!decoder_ || !decoder_->ok() || !state_ || !state_->ok() || config_.vocab_size <= 0)
+        throw std::runtime_error(std::string(name_) + ": invalid decoder, state, or vocabulary");
     if (prefill_) {
         if (!prefill_->ok())
             throw std::runtime_error(std::string(name_) + ": invalid prefill module");
         const auto rows = prefill_->input_profile_shape("token_id", prefill_->profile_idx(),
                                                         ProfileShapeSelector::kMax);
-        if (rows.size() != 1 || rows[0] < 1)
+        if (rows.size() != 1 || rows[0] < 1 || rows[0] > INT32_MAX)
             throw std::runtime_error(std::string(name_) + ": invalid prefill token profile");
         prefill_rows_ = static_cast<int32_t>(rows[0]);
     }
@@ -66,22 +68,123 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     return ids;
 }
 
-TextResult RecurrentPipeline::generate(const std::string& prompt, const TextGenerationConfig& cfg) {
-    if (!tokenizer_)
-        throw std::runtime_error(std::string(name_) + ": no tokenizer configured");
+namespace {
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Use auto or autoregressive continuation."},
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Token budget. Nonpositive values select 128."},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Override the checkpoint EOS or select -1 for its default."},
+    {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Top-k sampling cutoff."},
+    {"top_p", ConfigKind::F64, 1.0, "Nucleus probability cutoff. Zero selects greedy decoding."},
+    {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Sampling seed. A negative seed selects the native default."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "Only the neutral repetition penalty is supported."},
+    {"use_chat_template", ConfigKind::Bool, false,
+     "Render a single user message with a recognized bundle template."},
+    {"enable_thinking", ConfigKind::Bool, true, "Include the thinking prefix when rendering chat."},
+};
 
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
-    int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
-    int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
+std::int32_t integer_option(internal::ConfigView cfg, std::string_view name) {
+    const auto value = *internal::config_get<std::int64_t>(cfg, fields, name);
+    if (value < INT32_MIN || value > INT32_MAX)
+        throw internal::ConfigError(std::string(name) + " must fit a signed 32-bit integer");
+    return static_cast<std::int32_t>(value);
+}
 
-    auto sp = mamba_sampling_params_from_config(cfg, eos);
-    auto output_ids = generate_from_ids(input_ids, max_new, sp);
+float numeric_option(internal::ConfigView cfg, std::string_view name, double maximum) {
+    const auto value = *internal::config_get<double>(cfg, fields, name);
+    if (!std::isfinite(value) || value < 0.0 || value > maximum)
+        throw internal::ConfigError(std::string(name) + " is outside the supported range");
+    const auto result = static_cast<float>(value);
+    if (value > 0.0 && result == 0.0F)
+        throw internal::ConfigError(std::string(name) + " is too small for the native sampler");
+    return result;
+}
+const void* logits_output(ITrtModule& engine, std::int32_t vocabulary) {
+    const auto shape = engine.tensor_shape("logits");
+    if (!engine.has_output("logits") || engine.tensor_dtype("logits") != DType::kFloat32 ||
+        shape.empty() || shape.back() != vocabulary ||
+        !std::all_of(shape.begin(), shape.end() - 1, [](auto dimension) { return dimension == 1; }))
+        throw std::runtime_error("Mamba engine must return one FP32 logit per vocabulary token");
+    const auto* pointer = engine.device_ptr("logits");
+    if (!pointer)
+        throw std::runtime_error("Mamba engine has no logits storage");
+    return pointer;
+}
 
-    std::vector<int32_t> new_tokens(
-        output_ids.begin() + static_cast<std::ptrdiff_t>(input_ids.size()), output_ids.end());
-    std::string text = tokenizer_->decode(new_tokens);
+void copy_logits(std::vector<float>& logits, const void* device, int32_t vocabulary) {
+    logits.resize(static_cast<std::size_t>(vocabulary));
+    const auto status =
+        cudaMemcpy(logits.data(), device, logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("Mamba logits transfer failed: ") +
+                                 cudaGetErrorString(status));
+}
+} // namespace
 
-    return TextResult{std::move(text), std::move(new_tokens)};
+std::vector<internal::TaskInstance> RecurrentPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+
+TextResult RecurrentPipeline::run(const internal::TextContinuationRequest& request,
+                                  internal::ConfigView options) {
+    if (!tokenizer_ || !decoder_->ok())
+        throw std::runtime_error(std::string(name_) + ": decoder or tokenizer is unavailable");
+    internal::validate_config(fields, options);
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode != "auto" && mode != "autoregressive" && mode != "raw")
+        throw internal::ConfigError("unsupported Mamba generation mode");
+    TextGenerationConfig cfg;
+    const auto requested = integer_option(options, "max_new_tokens");
+    const auto budget = requested > 0 ? requested : 128;
+    cfg.top_k = integer_option(options, "top_k");
+    cfg.seed = integer_option(options, "seed");
+    cfg.eos_token_id = integer_option(options, "eos_token_id");
+    if (cfg.top_k < 0 || cfg.eos_token_id < -1 || cfg.eos_token_id >= config_.vocab_size ||
+        *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("unsupported Mamba sampling configuration");
+    cfg.temperature = numeric_option(options, "temperature", std::numeric_limits<float>::max());
+    cfg.top_p = numeric_option(options, "top_p", 1.0);
+    cfg.min_p = numeric_option(options, "min_p", 1.0);
+    cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    cfg.enable_thinking = *internal::config_get<bool>(options, fields, "enable_thinking");
+
+    // Recurrent state has no fixed history cache. Its position and engine row counts are int32.
+    const auto prefix_limit = static_cast<std::size_t>(INT32_MAX - budget);
+    std::vector<std::int32_t> ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Mamba text storage is missing");
+        if (cfg.use_chat_template && config_.chat_template_format.empty())
+            throw internal::ConfigError("Mamba bundle has no supported chat template");
+        ids = encode_prompt(*tokenizer_, config_, std::string(*text), cfg);
+    } else {
+        if (cfg.use_chat_template)
+            throw internal::ConfigError("Mamba requires text input to apply chat templating");
+        const auto span = std::get<Span<const std::int32_t>>(request.prefix);
+        if (span.size() > prefix_limit ||
+            (!span.empty() && (!span.data() || reinterpret_cast<std::uintptr_t>(span.data()) %
+                                                   alignof(std::int32_t))))
+            throw std::invalid_argument("Mamba token prefix has invalid storage or length");
+        if (!span.empty())
+            ids.assign(span.begin(), span.end());
+    }
+    if (ids.size() > prefix_limit)
+        throw std::invalid_argument("Mamba prefix and output exceed the recurrent position range");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("Mamba token ID is outside the checkpoint vocabulary");
+    const auto params = mamba_sampling_params_from_config(cfg, config_.id_eos);
+    const auto output = generate_from_ids(ids, budget, params);
+    std::vector<std::int32_t> generated(output.begin() + static_cast<std::ptrdiff_t>(ids.size()),
+                                        output.end());
+    return {tokenizer_->decode(generated), std::move(generated)};
 }
 
 RecurrentPipeline::GenerationResult
@@ -199,7 +302,7 @@ void RecurrentPipeline::run_prefill_chunks(const std::vector<int32_t>& input_ids
     // The prefill engine reads and writes the same recurrent state buffers.
     state_->bind_to(*prefill_);
     const auto total = static_cast<int32_t>(input_ids.size());
-    for (int32_t start = 0; start < total; start += prefill_rows_) {
+    for (int32_t start = 0; start < total;) {
         const int32_t rows = std::min(prefill_rows_, total - start);
         TensorMap inputs;
         inputs["token_id"] =
@@ -207,17 +310,10 @@ void RecurrentPipeline::run_prefill_chunks(const std::vector<int32_t>& input_ids
         state_->prepare_step(inputs, rows);
         prefill_->forward_async(inputs);
         state_->advance(rows);
+        start += rows;
     }
     prefill_->sync();
-    const auto* device_logits = prefill_->device_ptr("logits");
-    if (device_logits == nullptr)
-        throw std::runtime_error(std::string(name_) + ": prefill engine has no logits output");
-    logits.resize(static_cast<std::size_t>(config_.vocab_size));
-    const cudaError_t copied = cudaMemcpy(logits.data(), device_logits,
-                                          logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    if (copied != cudaSuccess)
-        throw std::runtime_error(std::string(name_) +
-                                 ": failed to copy prefill logits: " + cudaGetErrorString(copied));
+    copy_logits(logits, logits_output(*prefill_, config_.vocab_size), config_.vocab_size);
 }
 
 void RecurrentPipeline::run_step(int32_t token_id, std::vector<float>& logits) {
@@ -243,19 +339,7 @@ void RecurrentPipeline::run_step(int32_t token_id, std::vector<float>& logits) {
     // Resolve logits device pointer + size once on first call.
     if (!logits_device_ptr_) {
         decoder_->sync(); // must sync before first device_ptr query
-        logits_device_ptr_ = decoder_->device_ptr("logits");
-        if (!logits_device_ptr_)
-            throw std::runtime_error(std::string(name_) + ": no 'logits' output");
-        for (const auto& info : decoder_->output_info()) {
-            if (info.name == "logits") {
-                logits_numel_ = 1;
-                for (auto d : info.shape)
-                    logits_numel_ *= static_cast<std::size_t>(d);
-                break;
-            }
-        }
-        if (logits_numel_ == 0)
-            throw std::runtime_error(std::string(name_) + ": logits tensor has zero size");
+        logits_device_ptr_ = logits_output(*decoder_, config_.vocab_size);
     }
 
     // Wait for TRT kernel to finish.
@@ -265,9 +349,7 @@ void RecurrentPipeline::run_step(int32_t token_id, std::vector<float>& logits) {
 
     // D2H logits only (~512 KB). Synchronous cudaMemcpy is faster than
     // cudaMemcpyAsync+sync here because it bypasses stream ordering overhead.
-    logits.resize(logits_numel_);
-    cudaMemcpy(logits.data(), logits_device_ptr_, logits_numel_ * sizeof(float),
-               cudaMemcpyDeviceToHost);
+    copy_logits(logits, logits_device_ptr_, config_.vocab_size);
 
     auto t3 = SteadyClock::now();
 

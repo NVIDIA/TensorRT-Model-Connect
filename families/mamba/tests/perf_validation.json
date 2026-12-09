@@ -3,7 +3,7 @@
     {
       "model": "state-spaces/mamba-130m-hf",
       "family": "mamba",
-      "task": "text_generation",
+      "task": "text_continuation",
       "label": "A5-ssm",
       "benchmark": {
         "label": "CPU argmax",
