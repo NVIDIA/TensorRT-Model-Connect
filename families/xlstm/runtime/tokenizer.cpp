@@ -29,6 +29,28 @@ void check_icu(UErrorCode status) {
         throw std::runtime_error(std::string("xlstm tokenizer ICU error: ") + u_errorName(status));
 }
 
+std::string normalize_nfc(std::string_view text) {
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* normalizer = icu::Normalizer2::getNFCInstance(status);
+    check_icu(status);
+    std::string normalized;
+    normalizer->normalize(from_utf8(text), status).toUTF8String(normalized);
+    check_icu(status);
+    return normalized;
+}
+
+void validate_bpe(const nlohmann::json& model) {
+    for (const auto* name :
+         {"dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix"}) {
+        if (model.contains(name) && !model.at(name).is_null())
+            throw std::invalid_argument(std::string("xlstm unsupported BPE option: ") + name);
+    }
+    for (const auto* name : {"fuse_unk", "ignore_merges", "byte_fallback"}) {
+        if (model.value(name, false))
+            throw std::invalid_argument(std::string("xlstm unsupported BPE option: ") + name);
+    }
+}
+
 std::unordered_map<UChar32, char> byte_alphabet() {
     std::unordered_map<UChar32, char> alphabet;
     UChar32 next = 256;
@@ -58,6 +80,7 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         json.at("decoder").at("type") != "ByteLevel")
         throw std::invalid_argument("xlstm requires an NFC byte-level BPE tokenizer");
 
+    validate_bpe(model);
     const auto& vocab = model.at("vocab");
     std::unordered_map<std::int32_t, std::string> added_by_id;
     for (const auto& token : json.at("added_tokens")) {
@@ -69,7 +92,10 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         const bool special = token.at("special").get<bool>();
         decoded_[id] = special ? "" : text;
         defined_[id] = true;
-        added_.push_back({std::move(text), id});
+        if (token.at("normalized").get<bool>())
+            normalized_added_.push_back({normalize_nfc(text), id});
+        else
+            raw_added_.push_back({std::move(text), id});
     }
     const auto alphabet = byte_alphabet();
     for (const auto& [encoded, value] : vocab.items()) {
@@ -112,13 +138,16 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         if (!merges_.emplace(key, Merge{rank++, vocab.at(left + right).get<std::int32_t>()}).second)
             throw std::invalid_argument("xlstm tokenizer has duplicate merge rules");
     }
-    std::sort(added_.begin(), added_.end(), [](const Added& left, const Added& right) {
+    const auto longest_first = [](const Added& left, const Added& right) {
         return left.text.size() > right.text.size();
-    });
+    };
+    std::stable_sort(raw_added_.begin(), raw_added_.end(), longest_first);
+    std::stable_sort(normalized_added_.begin(), normalized_added_.end(), longest_first);
 
     UErrorCode status = U_ZERO_ERROR;
     pattern_.reset(icu::RegexPattern::compile(
-        from_utf8(R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)"),
+        from_utf8(
+            R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\p{White_Space}\p{L}\p{N}]+|\p{White_Space}+(?!\P{White_Space})|\p{White_Space}+)"),
         0, status));
     check_icu(status);
 }
@@ -190,32 +219,35 @@ void Tokenizer::encode_plain(std::string_view bytes, std::vector<std::int32_t>& 
     check_icu(status);
 }
 
-std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
-    UErrorCode status = U_ZERO_ERROR;
-    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
-    check_icu(status);
-    std::string storage;
-    nfc->normalize(from_utf8(text), status).toUTF8String(storage);
-    check_icu(status);
-    std::string_view normalized(storage);
-    std::vector<std::int32_t> ids;
-    while (!normalized.empty()) {
+void Tokenizer::encode_segment(std::string_view bytes, bool raw,
+                               std::vector<std::int32_t>& ids) const {
+    const auto& added = raw ? raw_added_ : normalized_added_;
+    while (!bytes.empty()) {
         const Added* found = nullptr;
-        auto position = normalized.size();
-        for (const auto& token : added_) {
-            const auto offset = normalized.find(token.text);
+        auto position = bytes.size();
+        for (const auto& token : added) {
+            const auto offset = bytes.find(token.text);
             if (offset < position) {
                 position = offset;
                 found = &token;
             }
         }
-        encode_plain(normalized.substr(0, position), ids);
-        normalized.remove_prefix(position);
+        const auto unmatched = bytes.substr(0, position);
+        if (raw)
+            encode_segment(normalize_nfc(unmatched), false, ids);
+        else
+            encode_plain(unmatched, ids);
+        bytes.remove_prefix(position);
         if (found) {
             ids.push_back(found->id);
-            normalized.remove_prefix(found->text.size());
+            bytes.remove_prefix(found->text.size());
         }
     }
+}
+
+std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
+    std::vector<std::int32_t> ids;
+    encode_segment(text, true, ids);
     return ids;
 }
 

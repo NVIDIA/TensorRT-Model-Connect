@@ -31,6 +31,7 @@ class Tokenizer {
         std::string text;
         std::int32_t id;
     };
+    void encode_segment(std::string_view bytes, bool raw, std::vector<std::int32_t>& result) const;
     void encode_plain(std::string_view bytes, std::vector<std::int32_t>& result) const;
     void encode_piece(std::string_view bytes, std::vector<std::int32_t>& result) const;
 
@@ -38,7 +39,8 @@ class Tokenizer {
     std::unordered_map<std::uint64_t, Merge> merges_;
     std::vector<std::string> decoded_;
     std::vector<bool> defined_;
-    std::vector<Added> added_;
+    std::vector<Added> raw_added_;
+    std::vector<Added> normalized_added_;
     std::unique_ptr<icu::RegexPattern> pattern_;
 };
 
