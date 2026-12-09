@@ -49,6 +49,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/chinese_clip/tests/data/test_img.jpeg`
 - `families/idefics3/tests/data/test_img.jpeg`
 - `families/vilt/tests/data/test_img.jpeg`
+- `families/dab_detr/tests/data/vehicle.jpeg`
 - `families/deit/tests/data/test_img.jpeg`
 - `families/detr/tests/data/test_img.jpeg`
 - `families/depth_pro/tests/data/test_img.jpeg`
