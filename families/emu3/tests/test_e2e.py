@@ -165,7 +165,7 @@ def reference(root, images, case, processor):
     from torch.nn.attention import sdpa_kernel, SDPBackend
 
     with torch.inference_mode(), sdpa_kernel(SDPBackend.MATH):
-        for image, prompt in zip(images, case["prompts"]):
+        for image, prompt in zip(images, [case["test_prompt"], *case["additional_prompts"]]):
             inputs = processor(
                 images=Image.fromarray(image),
                 text=formatted_prompt(processor, prompt),
@@ -208,12 +208,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == "emu3"
     assert (runtime / "libtrtmc_model_emu3.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "emu3_tokenizer", "emu3_preprocess", "emu3_vq", "emu3_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+    helpers = ("emu3_tokenizer", "emu3_preprocess", "emu3_vq", "test_emu3_sdk_cpp")
+    if any(not (native_build / name).is_file() for name in helpers):
+        helper_build = ["cmake", "--build", str(native_build), "--target", "test_emu3_sdk_cpp"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": helper_build})
+            subprocess.run(helper_build, check=True, timeout=1800)
     processor = Emu3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     images = fixtures()
+    recorded = Path(__file__).parent / case["test_image"]
+    with Image.open(recorded) as checker:
+        np.testing.assert_array_equal(np.asarray(checker.convert("RGB")),images[1])
     check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -246,7 +251,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             )
         )
     requests = []
-    for i, (image, prompt) in enumerate(zip(images, case["prompts"])):
+    for i, (image, prompt) in enumerate(zip(images, [case["test_prompt"], *case["additional_prompts"]])):
         path = tmp_path / f"input-{i}.f32"
         (image.astype(np.float32) / np.float32(255)).tofile(path)
         requests.append(
@@ -261,7 +266,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "emu3_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "test_emu3_sdk_cpp"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1800)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
@@ -284,7 +289,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--image",
             str(path),
             "--prompt",
-            case["prompts"][0],
+            case["test_prompt"],
             "--max-new-tokens",
             str(case["max_new_tokens"]),
         ]

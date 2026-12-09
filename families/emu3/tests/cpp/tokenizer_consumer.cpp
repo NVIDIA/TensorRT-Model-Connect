@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
         nlohmann::json result = {{"ids", nlohmann::json::array()},
                                  {"decoded", nlohmann::json::array()}};
         for (const auto& prompt : requests.at("prompts"))
-            result["ids"].push_back(tokenizer.encode_prompt(prompt));
+            result["ids"].push_back(tokenizer.encode_prompt(prompt.get_ref<const std::string&>()));
         for (const auto& ids : requests.at("decode"))
             result["decoded"].push_back(tokenizer.decode(ids.get<std::vector<std::int32_t>>()));
         std::cout << result.dump() << '\n';
