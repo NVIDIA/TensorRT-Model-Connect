@@ -14,10 +14,17 @@ set_target_properties(trtmc_model_ernie4_5 PROPERTIES
 install(TARGETS trtmc_model_ernie4_5 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
-  add_executable(ernie4_5_e2e
-    ${PROJECT_SOURCE_DIR}/families/ernie4_5/tests/cpp/e2e_consumer.cpp bpe_tokenizer.cpp)
-  target_include_directories(ernie4_5_e2e PRIVATE
+  add_executable(test_ernie4_5_sdk_cpp
+    ${PROJECT_SOURCE_DIR}/families/ernie4_5/tests/sdk_consumer.cpp
+    ${PROJECT_SOURCE_DIR}/families/ernie4_5/tests/cpp/continuation_c.c bpe_tokenizer.cpp)
+  target_include_directories(test_ernie4_5_sdk_cpp PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(ernie4_5_e2e PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json)
-  set_target_properties(ernie4_5_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  target_link_libraries(test_ernie4_5_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_ernie4_5_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_ernie4_5 test_ernie4_5_sdk_cpp)
+  add_executable(test_ernie4_5_task_binding ../tests/cpp/test_task_binding.cpp)
+  target_include_directories(test_ernie4_5_task_binding PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_ernie4_5_task_binding PRIVATE trtmc_model_ernie4_5 trtmc_core)
+  add_test(NAME ernie4_5_task_binding COMMAND test_ernie4_5_task_binding)
+  set_tests_properties(ernie4_5_task_binding PROPERTIES LABELS cpu)
 endif()
