@@ -59,10 +59,10 @@ def checkpoint():
     )
 
 
-def fixtures():
+def fixtures(audio_path):
     import wave
 
-    with wave.open(str(Path(__file__).parent / "data/speech_16k_mono.wav")) as f:
+    with wave.open(str(Path(__file__).parent / audio_path)) as f:
         assert f.getframerate() == 16000 and f.getnchannels() == 1 and f.getsampwidth() == 2
         speech = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype(np.float32) / np.float32(
             32768
@@ -170,7 +170,7 @@ def reference(root, processor, signals, case):
                 return_tensors="pt",
             ).to("cuda")
             output = model.generate(
-                **inputs, use_cache=False, do_sample=False, max_new_tokens=case["max_output_tokens"]
+                **inputs, use_cache=False, do_sample=False, max_new_tokens=case["max_new_tokens"]
             )
             ids = output[0, inputs.input_ids.shape[1] :].tolist()
             results.append(
@@ -193,7 +193,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "set TRTMC_NATIVE_BUILD_DIR to a CMake build tree with tests enabled"
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "granite_speech_plus_e2e", "granite_speech_plus_frontend"]
+    helper_build = ["cmake", "--build", str(native_build), "--target", "test_granite_speech_plus_sdk_cpp", "granite_speech_plus_frontend"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
@@ -204,7 +204,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     processor = GraniteSpeechProcessor.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     )
-    signals = fixtures()
+    signals = fixtures(case["test_input_audio"])
     assert all(s.shape == (case["num_samples"],) for s in signals)
     check_inputs(processor, native_build, tmp_path, signals, case)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
@@ -237,11 +237,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     for i, samples in enumerate(signals):
         path = tmp_path / f"audio-{i}.f32"
         samples.tofile(path)
-        requests.append(dict(file=str(path), max_output_tokens=case["max_output_tokens"]))
+        requests.append(dict(file=str(path), max_output_tokens=case["max_new_tokens"]))
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "granite_speech_plus_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "test_granite_speech_plus_sdk_cpp"), str(bundle), str(runtime), str(inputs)]
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -263,7 +263,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--input",
             str(wav),
             "--max-output-tokens",
-            str(case["max_output_tokens"]),
+            str(case["max_new_tokens"]),
         ]
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         cli = json.loads(p.stdout.strip().splitlines()[-1])
