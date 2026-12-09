@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "core/runtime/bundle/bundle_format.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -14,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <nlohmann/json.hpp>
 #include <thread>
@@ -60,7 +63,7 @@ void operator delete(void* memory, std::size_t) noexcept {
 
 namespace {
 struct Calls {
-    std::atomic<int> active{0}, overlaps{0};
+    std::atomic<int> active{0}, overlaps{0}, forwards{0};
     CopyProbe* copy_probe = nullptr;
 };
 
@@ -68,6 +71,7 @@ class Module final : public trtmc::ITrtModule {
   public:
     Module(bool text, Calls& calls) : text_(text), calls_(calls) {}
     trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
+        ++calls_.forwards;
         // Per-thread storage avoids a data race even in the unfixed pipeline;
         // the overlap counter independently detects broken engine transactions.
         static thread_local float output;
@@ -86,7 +90,7 @@ class Module final : public trtmc::ITrtModule {
         if (!text_)
             --calls_.active;
         if (!text_) {
-            masks.fill(output);
+            masks.fill(output / 32.0F);
             if (calls_.copy_probe &&
                 *static_cast<const float*>(inputs.at("conditional_embeddings").data) == 12.0F)
                 pending_copy = calls_.copy_probe;
@@ -161,7 +165,7 @@ void write_bundle(const std::filesystem::path& path) {
                                                                     {"mask.plan", "m"}};
     nlohmann::json header{{"format", 1},
                           {"family", "clipseg"},
-                          {"task", "text_prompted_segmentation"},
+                          {"task", "image_text_to_foreground_probability_map"},
                           {"backend", "trt"}};
     std::string payload;
     for (const auto& [name, value] : sections) {
@@ -178,13 +182,81 @@ void write_bundle(const std::filesystem::path& path) {
         throw std::runtime_error("cannot write concurrency fixture");
 }
 
-bool copy_is_serialized(trtmc::ITextPromptedSegmentation& pipeline, Calls& calls) {
+using ProbabilityMap = trtmc::internal::IImageTextToForegroundProbabilityMap;
+trtmc::internal::ImageTextToForegroundProbabilityMapRequest request(const float (&pixels)[3],
+                                                                    std::string_view text) {
+    return {{pixels, sizeof(pixels), 1, 1, 3, trtmc::internal::ImageFormat::Float32}, text};
+}
+
+bool rejects_invalid(ProbabilityMap& task, Calls& calls) {
+    const auto before = calls.forwards.load();
+    const float pixels[] = {0, 0, 0};
+    auto valid = request(pixels, "a");
+    auto rejected = [&](trtmc::internal::ImageTextToForegroundProbabilityMapRequest input) {
+        try {
+            (void)task.run(input, {});
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto bad = valid;
+    bad.image.byte_size--;
+    if (!rejected(bad))
+        return false;
+    alignas(float) unsigned char bytes[sizeof(pixels) + 1]{};
+    bad = valid;
+    bad.image.data = bytes + 1;
+    if (!rejected(bad))
+        return false;
+    bad = valid;
+    bad.image.data = nullptr;
+    if (!rejected(bad))
+        return false;
+    bad = valid;
+    bad.image.width = UINT32_MAX;
+    if (!rejected(bad))
+        return false;
+    bad = valid;
+    bad.text = {};
+    if (!rejected(bad))
+        return false;
+    const float not_finite[] = {0, std::numeric_limits<float>::quiet_NaN(), 0};
+    if (!rejected(request(not_finite, "a")))
+        return false;
+    const trtmc::internal::ConfigEntry field{"unknown", std::int64_t{1}};
+    try {
+        (void)task.run(valid, {&field, 1});
+        return false;
+    } catch (const trtmc::internal::ConfigError&) {
+    }
+    std::string long_prompt;
+    for (int i = 0; i < 32; ++i)
+        long_prompt += "a ";
+    try {
+        (void)task.run(request(pixels, long_prompt), {});
+        return false;
+    } catch (const trtmc::internal::ConfigError&) {
+    }
+    if (calls.forwards != before)
+        return false;
+    const auto good = task.run(valid, {});
+    const std::uint8_t rgb[] = {0, 0, 0};
+    auto raw = valid;
+    raw.image = {rgb, sizeof(rgb), 1, 1, 3, trtmc::internal::ImageFormat::UInt8};
+    const auto as_bytes = task.run(raw, {});
+    return good.probabilities.rows == kSide && good.probabilities.columns == kSide &&
+           good.probabilities.values == as_bytes.probabilities.values &&
+           good.probabilities.values.front() * 32.0F == 12.0F;
+}
+
+bool copy_is_serialized(ProbabilityMap& pipeline, Calls& calls) {
     CopyProbe probe;
     calls.copy_probe = &probe;
     const float pixels[] = {0, 0, 0};
     std::atomic<bool> first_completed{false};
     std::thread first([&] {
-        pipeline.segment_prompted_text(pixels, 1, 1, "a");
+        pipeline.run(request(pixels, "a"), {});
         first_completed = true;
     });
     std::thread contender([&] {
@@ -193,7 +265,7 @@ bool copy_is_serialized(trtmc::ITextPromptedSegmentation& pipeline, Calls& calls
         if (!probe.entered.load())
             return;
         probe.contender_ready = true;
-        pipeline.segment_prompted_text(pixels, 1, 1, "c");
+        pipeline.run(request(pixels, "c"), {});
     });
     first.join();
     contender.join();
@@ -211,8 +283,15 @@ int main() {
     Backend backend;
     const trtmc::BundleReader reader(path.string());
     std::unique_ptr<trtmc::ITask> family(trtmc_create_family({reader, backend}));
-    auto* pipeline = dynamic_cast<trtmc::ITextPromptedSegmentation*>(family.get());
-    if (!pipeline)
+    auto* model = dynamic_cast<trtmc::internal::IModel*>(family.get());
+    if (!model)
+        return 1;
+    auto table = model->task_bindings();
+    if (table.size() != 1 || table[0].key.id != ProbabilityMap::kTask || table[0].key.major != 1 ||
+        table[0].key.minor != 0)
+        return 1;
+    auto* pipeline = static_cast<ProbabilityMap*>(table[0].implementation);
+    if (!pipeline || !rejects_invalid(*pipeline, backend.calls))
         return 1;
     std::atomic<bool> start{false};
     std::atomic<int> failures{0};
@@ -225,11 +304,10 @@ int main() {
                 const auto value = static_cast<float>(index + call) / 255.0F;
                 const float pixels[] = {value, value, value};
                 const bool first = (index + call) % 2 == 0;
-                const auto result =
-                    pipeline->segment_prompted_text(pixels, 1, 1, first ? "a" : "c");
+                const auto result = pipeline->run(request(pixels, first ? "a" : "c"), {});
                 const float expected = (first ? 12.0F : 13.0F) + value;
-                if (result.masks.size() != kMaskCount ||
-                    std::abs(result.masks[0] - expected) > 1e-6F)
+                if (result.probabilities.values.size() != kMaskCount ||
+                    std::abs(result.probabilities.values[0] * 32.0F - expected) > 1e-6F)
                     ++failures;
             }
         });
