@@ -3,7 +3,7 @@
   "hf_id": "BAAI/Emu3-Chat-hf",
   "hf_revision": "414c0a163edad789827ee473a71b75c7de546347",
   "family": "emu3",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 4480,
@@ -16,8 +16,9 @@
       "name": "emu3-chat-hf-fp32",
       "premerge": true,
       "reference_precision": "fp32",
-      "prompts": [
-        "Describe this image.",
+      "test_image": "data/checker.png",
+      "test_prompt": "Describe this image.",
+      "additional_prompts": [
         "Describe this image.",
         "What is the main object?",
         "Describe this image."
