@@ -146,7 +146,17 @@ void test() {
                                {"seed", std::int64_t{42}},
                                {"generation_mode", std::string_view{"raw"}}};
     require(run_ids({4}, raw).text == "5", "valid controls must retain deterministic argmax");
+    const auto expected = run_ids({1}).token_ids;
+    for (std::int64_t seed : {INT32_MIN, 0, 42, INT32_MAX}) {
+        const ConfigEntry config[] = {
+            {"seed", seed}, {"temperature", 0.0}, {"top_k", std::int64_t{1}}};
+        require(run_ids({1}, config).token_ids == expected, "seeds must preserve greedy tokens");
+    }
     const auto calls = engine->calls;
+    for (const auto seed : {std::int64_t{INT32_MIN} - 1, std::int64_t{INT32_MAX} + 1}) {
+        const ConfigEntry config[] = {{"seed", seed}};
+        rejects<trtmc::internal::ConfigError>([&] { run_ids({1}, config); });
+    }
     const ConfigEntry bad_k{"top_k", std::int64_t{2}};
     rejects<trtmc::internal::ConfigError>([&] { run_ids({1}, {&bad_k, 1}); });
     rejects<trtmc::internal::ConfigError>([&] { run_ids({1, 2, 3, 4, 5}); });

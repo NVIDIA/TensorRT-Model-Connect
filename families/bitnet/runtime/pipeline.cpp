@@ -31,7 +31,8 @@ const internal::ConfigField fields[] = {
      "Nonnegative temperature. Greedy decoding selects argmax."},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]. Greedy decoding selects argmax."},
     {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]. Greedy decoding selects argmax."},
-    {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy decoding does not sample."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed 32-bit seed; greedy decoding does not sample."},
 };
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
@@ -86,6 +87,9 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         internal::config_get<bool>(config, fields, "use_chat_template") != false ||
         internal::config_get<bool>(config, fields, "stop_on_boxed_answer") != false)
         throw internal::ConfigError("bitnet supports raw greedy generation");
+    const auto seed = internal::config_get<std::int64_t>(config, fields, "seed").value();
+    if (seed < INT32_MIN || seed > INT32_MAX)
+        throw internal::ConfigError("bitnet seed must fit signed int32");
     const auto temperature = *internal::config_get<double>(config, fields, "temperature");
     const auto top_p = *internal::config_get<double>(config, fields, "top_p");
     const auto min_p = *internal::config_get<double>(config, fields, "min_p");
