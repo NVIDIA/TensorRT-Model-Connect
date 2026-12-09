@@ -356,6 +356,26 @@ void exercise(const std::filesystem::path& root) {
     check(target_only.status == 0 &&
               json::parse(target_only.output).at("text") == "translate:auto->fr!",
           "a target language selects translation without another flag");
+    for (const auto& selection : {std::vector<std::string>{"--translate", "false"},
+                                  std::vector<std::string>{"--task", "speech_transcription"}}) {
+        auto args = base;
+        args.insert(args.end(), selection.begin(), selection.end());
+        args.insert(args.end(), {"--source-language", "en", "--target-language", "en"});
+        const auto same = run(args);
+        check(same.status == 0 && json::parse(same.output).at("text") == "asr:en!",
+              "explicit transcription accepts an identical explicit target");
+    }
+    const auto same_implicit = invoke({"--source-language", "en", "--target-language", "en"});
+    check(same_implicit.status == 0 &&
+              json::parse(same_implicit.output).at("text") == "translate:en->en!",
+          "a target still selects translation when the caller does not choose transcription");
+    const auto batch_same =
+        run({"trtmc", "transcribe-batch", all.string(), "--runtime-root", root.string(), "--input",
+             input.string(), "--task", "batch_speech_transcription", "--source-language", "en",
+             "--target-language", "en"});
+    check(batch_same.status == 0 &&
+              json::parse(batch_same.output).at("results").at(0).at("text") == "batch_asr:en!",
+          "explicit batch transcription accepts the same redundant target");
     const auto fixed_translation =
         run({"trtmc", "transcribe", translation_default.string(), "--runtime-root", root.string(),
              "--input", input.string()});
@@ -365,6 +385,7 @@ void exercise(const std::filesystem::path& root) {
     for (const auto& extra : std::vector<std::vector<std::string>>{
              {"--task", "speech_transcription", "--target-language", "fr"},
              {"--source-language", ""},
+             {"--translate", "false", "--source-language", "en", "--target-language", "fr"},
              {"--task", "speech_transcription", "--translate", "true"},
              {"--task", "speech_translation", "--translate", "false"},
              {"--translate", "invalid"},
