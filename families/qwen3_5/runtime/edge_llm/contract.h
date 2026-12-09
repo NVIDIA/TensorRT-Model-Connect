@@ -44,15 +44,15 @@ inline bool safe_artifact_path(const std::string& name) {
 /// Reject invalid sampling settings and controls with no equivalent Edge request API.
 inline void validate_generation(const TextGenerationConfig& c) {
     if (!std::isfinite(c.temperature) || c.temperature < 0 || !std::isfinite(c.top_p) ||
-        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 ||
-        !std::isfinite(c.repetition_penalty) || c.repetition_penalty <= 0)
+        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 || !std::isfinite(c.repetition_penalty) ||
+        c.repetition_penalty <= 0)
         throw std::invalid_argument("Invalid Qwen3.5 Edge sampling parameters");
 #ifndef TRTMC_QWEN35_EDGE_0121
     if (c.repetition_penalty != 1)
         throw std::invalid_argument("Qwen3.5 Edge repetition penalty requires Edge 0.12.1");
 #endif
-    if (c.min_p != 0 || c.seed != -1 || c.eos_token_id != -1 ||
-        !c.lora_adapter_id.empty() || c.stop_on_boxed_answer ||
+    if (c.min_p != 0 || c.seed != -1 || c.eos_token_id != -1 || !c.lora_adapter_id.empty() ||
+        c.stop_on_boxed_answer ||
         (c.text_generation_mode != "auto" && c.text_generation_mode != "autoregressive") ||
         c.source_language_token_id != -1 || c.forced_bos_token_id != -1 || c.guidance_scale != -1 ||
         c.cfg_scale != -1 || c.num_steps != -1 || c.sde_gamma != -1 || !c.initial_latents.empty() ||
