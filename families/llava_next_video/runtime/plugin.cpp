@@ -9,6 +9,8 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IVideoTextToText::kTask)
+        throw std::invalid_argument("llava_next_video requires a video_text_to_text bundle");
     if (context.kv_cache_size_bytes)
         throw std::invalid_argument("llava_next_video does not support --kv-cache-size");
     auto section = [&](const char* name) {
