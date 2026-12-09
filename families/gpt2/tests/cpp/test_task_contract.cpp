@@ -47,7 +47,9 @@ class FakeTokenizer final : public trtmc::ITokenizer {
 
 class FakeTrtModule final : public trtmc::ITrtModule {
   public:
+    inline static int calls = 0;
     trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
+        ++calls;
         const auto& tokens = inputs.at("token_id");
         const auto* ids = static_cast<const int32_t*>(tokens.data);
         const auto next = (ids[tokens.numel() - 1] + 1) % 256;
@@ -328,6 +330,18 @@ void test_successful_continuation_after_rejection() {
         throw std::runtime_error("empty prefix was accepted");
     } catch (const std::invalid_argument&) {
     }
+    alignas(std::int32_t) unsigned char storage[sizeof(std::int32_t) + 1]{};
+    const auto misaligned = reinterpret_cast<const std::int32_t*>(storage + 1);
+    const auto before = FakeTrtModule::calls;
+    for (const std::int32_t* ptr : {static_cast<const std::int32_t*>(nullptr), misaligned}) {
+        try {
+            (void)task->run({trtmc::Span<const std::int32_t>{ptr, 1}}, {});
+            throw std::runtime_error("invalid token-ID storage was accepted");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    if (FakeTrtModule::calls != before)
+        throw std::runtime_error("invalid token-ID storage reached the engine");
     for (const trtmc::internal::TextContinuationRequest req :
          {trtmc::internal::TextContinuationRequest{std::string_view{"A"}},
           trtmc::internal::TextContinuationRequest{trtmc::Span<const std::int32_t>{ids, 1}}}) {

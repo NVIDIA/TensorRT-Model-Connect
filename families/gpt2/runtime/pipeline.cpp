@@ -13,6 +13,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -192,6 +193,9 @@ TextResult Gpt2TextGenerationPipeline::run(const internal::TextContinuationReque
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
         if (tokens.empty() || tokens.size() > static_cast<std::size_t>(config_.prefill_max_length))
             throw std::invalid_argument("gpt2 prefix length is outside the prefill profile");
+        if (!tokens.data() ||
+            reinterpret_cast<std::uintptr_t>(tokens.data()) % alignof(std::int32_t) != 0)
+            throw std::invalid_argument("gpt2 token-ID storage must be aligned and non-null");
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const auto id = tokens[i];
             if (id < 0 || id >= config_.vocab_size)
