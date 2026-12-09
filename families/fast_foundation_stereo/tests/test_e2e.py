@@ -26,7 +26,7 @@ from families.fast_foundation_stereo.tests.input_contract import ground_truth
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "fast_foundation_stereo"
-TASKS = frozenset({"stereo_disparity"})
+TASKS = frozenset({"stereo_images_to_disparity"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -296,6 +296,26 @@ def _native(
     )
 
 
+def _sdk_disparity(runtime_root: Path, bundle: Path, case: dict, tmp_path: Path) -> dict:
+    from PIL import Image
+
+    raw = []
+    for side in ("left", "right"):
+        with Image.open(_asset(case["inputs"][f"{side}_image"])) as image:
+            assert image.size == (700, 700)
+            pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / np.float32(255)
+        path = tmp_path / f"{side}.f32"
+        pixels.tofile(path)
+        raw.append(path)
+    build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
+    output = tmp_path / "sdk-disparity.f32"
+    argv = [str(build / "test_fast_foundation_stereo_sdk_c"), str(bundle), str(runtime_root),
+            *map(str, raw), str(output)]
+    subprocess.run(argv, check=True, timeout=600)
+    record_evidence("commands", {"argv": argv})
+    return {"disparity": np.fromfile(output, dtype=np.float32)}
+
+
 def _load_official_reference(model_dir: Path):
     import sys
 
@@ -377,13 +397,16 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         actual = _native(binary, runtime_root, bundle, manifest, case)
+        sdk = _sdk_disparity(runtime_root, bundle, case, tmp_path)
     record_evidence("native", actual)
     with evidence_stage("reference"):
         expected = _run_official_reference(_load_official_reference(model_dir), case)
     record_evidence("reference", expected)
     record_report_views(actual, expected, tmp_path / "stereo-views")
     with evidence_stage("compare"):
-        _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+        thresholds = record_evidence("thresholds", _thresholds(case_name))
+        _assert_parity(actual, expected, manifest, case, thresholds)
+        _assert_parity(sdk, expected, manifest, case, thresholds)
 
 
 def test_middlebury_q_task_accuracy_e2e(case_name: str, request, tmp_path: Path) -> None:

@@ -39,6 +39,20 @@ def test_builds_find_native_libraries_in_the_runtime_build_directory(tmp_path, m
     assert "CMAKE_PREFIX_PATH" not in build_env(Environment({"repo": str(REPOSITORY)}))
 
 
+def test_fast_foundation_stereo_profiles_keep_middlebury_accuracy():
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    for name in ("fast-foundation-stereo", "fast-foundation-stereo-fp8"):
+        profile = models.resolve_model(name, env)
+        suite, = profile["absolute"]
+        assert suite["metric"] == "disparity_parity"
+        assert suite["suite_definition"]["suite"] == "middlebury-q-700-15"
+        assert suite["gate"]["max_mean_epe"] == 0.1
+        assert profile["performance"]["output_grader"] == "parity_numeric"
+        assert profile["performance"]["output_grader_params"]["count_rtol"] == 0.01
+
+
 def mask(values, height=2, width=2):
     return {"height": height, "width": width, "mask": values}
 

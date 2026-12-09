@@ -1,13 +1,20 @@
 # Fast-FoundationStereo
 
 This family builds `nvidia/c-fast-foundationstereo` with the pinned
-`NVlabs/Fast-FoundationStereo` source for `stereo_disparity` as two TensorRT
+`NVlabs/Fast-FoundationStereo` source for `stereo_images_to_disparity` as two TensorRT
 engines: a feature engine (EdgeNeXt-style encoder, 704 x 704 input, fp32
 convolution accumulation) and a post engine (cost volume through the family
 plugins, 3-D cost aggregation, 8 GRU refinement iterations at 1/4 resolution,
 upsampling). The build is fp16, batch 1, at a fixed 704 x 704 input.
 `--quantization fp8` runs the eligible feature-engine convolutions in FP8 (see
 FP8 quantization); the default stays `none`.
+
+Rebuild older `stereo_disparity` bundles. The public C11 and C++17 interfaces
+take a rectified pair of 700 × 700 RGB images (Float32 samples in [0, 1]).
+The result owns a 700 × 700 raster on the original left-image grid. Disparity
+is measured in original-image pixels as `x_left - x_right`. The family clips
+negative network predictions to zero and exposes no per-request settings.
+The CLI command is `trtmc disparity BUNDLE --left LEFT --right RIGHT`.
 
 ## FP8 quantization
 

@@ -5,8 +5,9 @@
 
 #pragma once
 
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -18,14 +19,21 @@ namespace trtmc {
 void prepare_fast_foundation_stereo_image(const float* pixels, int32_t height, int32_t width,
                                           std::vector<float>& output);
 
-class FastFoundationStereoPipeline final : public IStereoDisparity {
+internal::DisparityResult crop_fast_foundation_stereo_output(Span<const float> padded);
+
+class FastFoundationStereoPipeline final : public internal::IModel,
+                                           public internal::IStereoImagesToDisparity {
   public:
     FastFoundationStereoPipeline(std::unique_ptr<ITrtModule> feature,
                                  std::unique_ptr<ITrtModule> post, std::string model_id);
     ~FastFoundationStereoPipeline() override;
 
-    StereoDisparityResult estimate_disparity(const float* left_pixels, const float* right_pixels,
-                                             int32_t height, int32_t width) override;
+    const char* task() const noexcept override { return kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IStereoImagesToDisparity>(*this)};
+    }
+    internal::DisparityResult run(const internal::StereoImagesToDisparityRequest& request,
+                                  internal::ConfigView config) override;
 
   private:
     void bind_post_inputs();

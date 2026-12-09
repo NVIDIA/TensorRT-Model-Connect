@@ -11,3 +11,5 @@ reference:
   adapter: families/fast_foundation_stereo/reference/adapter.py  # the pinned official source (no generic adapter)
   prepare: families/fast_foundation_stereo/reference/prepare.py
   requirements: families/fast_foundation_stereo/requirements.txt  # the family's dependencies, layered on the serving interpreter
+
+absolute: [disparity_parity]

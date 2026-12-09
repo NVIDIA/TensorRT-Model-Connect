@@ -26,8 +26,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "stereo_disparity":
-        raise ValueError("fast_foundation_stereo supports only task=stereo_disparity")
+    if request.task != "stereo_images_to_disparity":
+        raise ValueError("fast_foundation_stereo supports only task=stereo_images_to_disparity")
     if request.image_height is not None:
         raise NotImplementedError("fast_foundation_stereo does not support image_height")
     if request.image_width is not None:

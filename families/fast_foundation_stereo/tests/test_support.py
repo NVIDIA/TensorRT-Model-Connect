@@ -12,7 +12,8 @@ def test_prepared_official_model_without_hugging_face_config_is_supported() -> N
     )
 
     assert support is not None
-    assert support.default_task == "stereo_disparity"
+    assert support.tasks == ("stereo_images_to_disparity",)
+    assert support.default_task == "stereo_images_to_disparity"
 
 
 def test_unrelated_rootless_checkpoint_is_not_supported() -> None:
