@@ -643,6 +643,7 @@ def test_original_and_unified_gemma_pair_geometry(tmp_path, monkeypatch, model_t
     limit = 256 if variant == "jetspec" else 64
     request = replace(execution_request(target), max_sequence_length=limit)
     assert validate_pair(request, execution) == (raw, draft, limit)
+    assert validate_pair(replace(request, task="text_continuation"), execution) == (raw, draft, limit)
     if moe:
         from families.gemma.edge_llm import builder, standalone
 
@@ -807,3 +808,23 @@ def test_mtp_readonly_tokenizer_does_not_mutate_assistant_or_copy_weights(tmp_pa
     assert not (view / tokenizer.name).is_symlink()
     assert (view / tokenizer.name).stat().st_mode & 0o200
     assert not (tokenizer.stat().st_mode & 0o200)
+
+
+@pytest.mark.parametrize("task", ["text_continuation", "text_generation"])
+def test_paired_adapter_marker_uses_bundle_task(tmp_path, monkeypatch, task):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from families.gemma.edge_llm import builder
+
+    request = replace(execution_request(tmp_path), task=task)
+    monkeypatch.setattr(builder, "validate_pair", lambda *_: ({}, tmp_path, 64))
+    monkeypatch.setattr(builder, "local_target", lambda: {})
+    monkeypatch.setattr(builder, "prepare", lambda *_: ({}, {"execution_variant": "mtp"}))
+    recorded = {}
+    writer = SimpleNamespace(
+        set_header=lambda **header: recorded.update(header=header),
+        add_json=lambda key, value: recorded.update({key: value}),
+    )
+    builder.build(request, writer, SimpleNamespace(variant="mtp"))
+    assert recorded["edge_llm.json"]["task"] == recorded["header"]["task"] == task
+    assert recorded["edge_llm.json"]["execution_variant"] == "mtp"
