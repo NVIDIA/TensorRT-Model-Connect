@@ -413,6 +413,9 @@ static void image_tasks(trtmc_model* model, trtmc_model* restricted, trtmc_resul
     const trtmc_stereo_images_to_disparity_api_v1* stereo =
         (const trtmc_stereo_images_to_disparity_api_v1*)table(
             model, TRTMC_TASK_STEREO_IMAGES_TO_DISPARITY);
+    const trtmc_image_to_relative_depth_api_v1* relative =
+        (const trtmc_image_to_relative_depth_api_v1*)table(model,
+                                                           TRTMC_TASK_IMAGE_TO_RELATIVE_DEPTH);
     const trtmc_image_to_metric_geometry_api_v1* geometry =
         (const trtmc_image_to_metric_geometry_api_v1*)table(model,
                                                             TRTMC_TASK_IMAGE_TO_METRIC_GEOMETRY);
@@ -513,6 +516,21 @@ static void image_tasks(trtmc_model* model, trtmc_model* restricted, trtmc_resul
     check(d.disparity.data[0] == 0.5F && d.disparity.rows == 2 && d.disparity.columns == 3,
           "C ordered stereo pair");
     RELEASE();
+    trtmc_relative_depth_view_v1 depth_view = {0};
+    CALL(relative, single, depth_view);
+    check(depth_view.depth.count == 6 && depth_view.depth.rows == 2 &&
+              depth_view.depth.columns == 3 && depth_view.depth.data[1] == -0.25F,
+          "C relative depth retains original grid and signed values");
+    RELEASE();
+    trtmc_perception_image_request_v1 invalid_rgb = single;
+    invalid_rgb.image.channels = 1;
+    invalid_rgb.image.byte_size = 6 * sizeof(float);
+    checked(relative->run(model, &invalid_rgb, NULL, &result, &error), TRTMC_INVALID_ARGUMENT,
+            &error, "relative depth requires RGB");
+    pixels[2] = NAN;
+    checked(relative->run(model, &single, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+            "relative depth rejects nonfinite input");
+    pixels[2] = 0.75F;
     CALL(geometry, single, g);
     check(!g.valid[0] && isinf(g.depth[0]) && g.depth[1] == 2 && g.normalized_intrinsics[2] == 0.5F,
           "C metric geometry preserves invalid infinity");

@@ -122,6 +122,17 @@ void disparity(const Command& command, const Model& model, std::ostream& output)
                                 {"convention", "x_left_minus_x_right"}});
 }
 
+void relative_depth(const Command& command, const Model& model, std::ostream& output) {
+    const auto image = detail::read_image(require_option(command, "--image"));
+    const auto task = model.task<ImageToRelativeDepth>();
+    const auto config = detail::task_config(command, task.config_fields(), {"--image"});
+    const auto result = task.run({image_view(image)}, config);
+    const auto& depth = result.view().depth;
+    detail::write_json(output, {{"depth", values(depth.data, depth.count)},
+                                {"height", depth.rows},
+                                {"width", depth.columns}});
+}
+
 void geometry(const Command& command, const Model& model, std::ostream& output) {
     const auto image = detail::read_image(require_option(command, "--image"));
     const auto task = model.task<ImageToMetricGeometry>();
@@ -417,6 +428,8 @@ std::string_view perception_task_for_command(const Command& command, const Model
         return {};
     if (command.kind == CommandKind::kDisparity)
         return StereoImagesToDisparity::kTask;
+    if (command.kind == CommandKind::kDepth)
+        return ImageToRelativeDepth::kTask;
     if (command.kind == CommandKind::kGeometry)
         return ImageToMetricGeometry::kTask;
     if (command.kind == CommandKind::kSegment) {
@@ -457,6 +470,10 @@ bool dispatch_sdk_perception(const Command& command, const Model& model, std::st
     }
     if (command.kind == CommandKind::kDisparity && id == StereoImagesToDisparity::kTask) {
         disparity(command, model, output);
+        return true;
+    }
+    if (command.kind == CommandKind::kDepth && id == ImageToRelativeDepth::kTask) {
+        relative_depth(command, model, output);
         return true;
     }
     if (command.kind == CommandKind::kGeometry && id == ImageToMetricGeometry::kTask) {

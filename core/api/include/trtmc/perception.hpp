@@ -67,6 +67,9 @@ struct StereoImagesToDisparityRequest {
 struct ImagesToKeypointMatchesRequest {
     ImageInput first, second;
 };
+struct ImageToRelativeDepthRequest {
+    ImageInput image;
+};
 struct ImageToMetricGeometryRequest {
     ImageInput image;
 };
@@ -143,6 +146,7 @@ struct ImageTrimapToAlphaRequest {
 using AlphaMatteResult = detail::ViewResult<trtmc_alpha_matte_view_v1>;
 using DisparityResult = detail::ViewResult<trtmc_disparity_view_v1>;
 using KeypointMatchesResult = detail::ViewResult<trtmc_keypoint_matches_view_v1>;
+using RelativeDepthResult = detail::ViewResult<trtmc_relative_depth_view_v1>;
 using MetricGeometryResult = detail::ViewResult<trtmc_metric_geometry_view_v1>;
 using GroundedBoxesResult = detail::ViewResult<trtmc_grounded_boxes_view_v1>;
 using DetectedBoxesResult = detail::ViewResult<trtmc_detected_boxes_view_v1>;
@@ -179,6 +183,9 @@ inline auto perception_request(const ImageMaskExemplarToSemanticSegmentationRequ
          {mask.labels.data(), mask.labels.size(), mask.height, mask.width}});
 }
 inline auto perception_request(const ImageToMaskProposalsRequest& input) {
+    return PerceptionRequest<trtmc_perception_image_request_v1>({input.image.wire});
+}
+inline auto perception_request(const ImageToRelativeDepthRequest& input) {
     return PerceptionRequest<trtmc_perception_image_request_v1>({input.image.wire});
 }
 inline auto perception_request(const ImageToMetricGeometryRequest& input) {
@@ -370,6 +377,8 @@ TRTMC_PERCEPTION_WRAPPER(StereoImagesToDisparity, TRTMC_TASK_STEREO_IMAGES_TO_DI
                          trtmc_stereo_images_to_disparity_api_v1, DisparityResult)
 TRTMC_PERCEPTION_WRAPPER(ImagesToKeypointMatches, TRTMC_TASK_IMAGES_TO_KEYPOINT_MATCHES,
                          trtmc_images_to_keypoint_matches_api_v1, KeypointMatchesResult)
+TRTMC_PERCEPTION_WRAPPER(ImageToRelativeDepth, TRTMC_TASK_IMAGE_TO_RELATIVE_DEPTH,
+                         trtmc_image_to_relative_depth_api_v1, RelativeDepthResult)
 TRTMC_PERCEPTION_WRAPPER(ImageToMetricGeometry, TRTMC_TASK_IMAGE_TO_METRIC_GEOMETRY,
                          trtmc_image_to_metric_geometry_api_v1, MetricGeometryResult)
 TRTMC_PERCEPTION_WRAPPER(ImageToBoxes, TRTMC_TASK_IMAGE_TO_BOXES, trtmc_image_to_boxes_api_v1,

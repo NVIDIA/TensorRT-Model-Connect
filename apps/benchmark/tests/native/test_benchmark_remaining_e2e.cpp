@@ -615,6 +615,17 @@ int main(int argc, char** argv) {
         for (const auto& path : pose_files)
             std::filesystem::remove(path);
 
+        select("image_to_relative_depth", "perception_fixture", "depth",
+               {{"image_path", left.string()}});
+        for (const bool include_assets : {true, false}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto summary = run().at("output_summary");
+            check(summary.at("depth_images") == 1 && summary.at("height") == 1 &&
+                      summary.at("width") == 2 && summary.at("depth_pixels") == 2 &&
+                      summary.at("depth").at(1).get<double>() ==
+                          summary.at("depth").at(0).get<double>() - 1.0,
+                  "relative depth benchmark preserves the original raster and image count");
+        }
         select("image_to_metric_geometry", "perception_fixture", "geometry",
                {{"image_path", left.string()}, {"config", {{"fov_x", 42.0}}}});
         std::filesystem::path geometry_prefix(output);
