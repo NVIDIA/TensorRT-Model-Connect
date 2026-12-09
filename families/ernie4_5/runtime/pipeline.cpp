@@ -54,7 +54,8 @@ Span<const internal::ConfigField> config_fields() {
          "Nucleus cutoff in [0,1]; top_k=1 fixes the token"},
         {"min_p", ConfigKind::F64, ConfigValue{0.0},
          "Probability cutoff in [0,1]; top_k=1 fixes the token"},
-        {"seed", ConfigKind::I64, ConfigValue{std::int64_t{-1}}, "Greedy decoding does not sample"},
+        {"seed", ConfigKind::I64, ConfigValue{std::int64_t{-1}},
+         "Signed 32-bit seed; greedy decoding does not sample"},
     };
     return fields;
 }
@@ -86,6 +87,9 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         config_get<std::int64_t>(options, fields, "top_k").value() != 1 ||
         config_get<double>(options, fields, "repetition_penalty").value() != 1.0)
         throw ConfigError("ernie4_5 supports only raw greedy decoding");
+    const auto seed = config_get<std::int64_t>(options, fields, "seed").value();
+    if (seed < INT32_MIN || seed > INT32_MAX)
+        throw ConfigError("ernie4_5 seed must fit signed int32");
     const auto temperature = config_get<double>(options, fields, "temperature").value();
     const auto top_p = config_get<double>(options, fields, "top_p").value();
     const auto min_p = config_get<double>(options, fields, "min_p").value();
