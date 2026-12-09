@@ -76,9 +76,10 @@ const internal::ConfigField fields[] = {
     {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
      "Token budget. Nonpositive values select 128."},
     {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
-     "Override the checkpoint EOS or select -1 for its default."},
+     "Override the checkpoint EOS. Any negative value selects the checkpoint default."},
     {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Top-k sampling cutoff."},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted."},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus probability cutoff. Zero selects greedy decoding."},
     {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
     {"seed", ConfigKind::I64, std::int64_t{-1},
@@ -146,7 +147,7 @@ TextResult RecurrentPipeline::run(const internal::TextContinuationRequest& reque
     cfg.top_k = integer_option(options, "top_k");
     cfg.seed = integer_option(options, "seed");
     cfg.eos_token_id = integer_option(options, "eos_token_id");
-    if (cfg.top_k < 0 || cfg.eos_token_id < -1 || cfg.eos_token_id >= config_.vocab_size ||
+    if (cfg.eos_token_id >= config_.vocab_size ||
         *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
         throw internal::ConfigError("unsupported Mamba sampling configuration");
     cfg.temperature = numeric_option(options, "temperature", std::numeric_limits<float>::max());

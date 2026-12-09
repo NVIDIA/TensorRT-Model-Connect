@@ -166,6 +166,20 @@ void exercise() {
     auto seeded = task.run({source}, sample);
     check(!seeded.token_ids.empty() && task.run({source}, sample).token_ids == seeded.token_ids,
           "reproducible sample");
+    internal::ConfigEntry full_vocab[] = {{"seed", std::int64_t{7}},
+                                          {"temperature", 0.9},
+                                          {"top_p", 0.9},
+                                          {"top_k", std::int64_t{0}},
+                                          {"max_new_tokens", std::int64_t{8}},
+                                          {"eos_token_id", std::int64_t{7}}};
+    const auto unrestricted = task.run({source}, full_vocab);
+    full_vocab[3].value = std::int64_t{-5};
+    check(unrestricted.token_ids.size() > 1 &&
+              task.run({source}, full_vocab).token_ids == unrestricted.token_ids,
+          "negative top-k must use the same seeded full-vocabulary sampler as zero");
+    const internal::ConfigEntry checkpoint_eos{"eos_token_id", std::int64_t{INT32_MIN}};
+    check(task.run({source}, {&checkpoint_eos, 1}).token_ids == first.token_ids,
+          "negative override must select the checkpoint EOS");
     const auto before = observed->resets;
     alignas(std::int32_t) unsigned char unaligned[sizeof(std::int32_t) + 1]{};
     const std::int32_t invalid = 8;

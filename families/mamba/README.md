@@ -14,7 +14,9 @@ IDs and decoded text. The default budget is 128. Rebuild older
 `text_generation` bundles. The recurrent state has fixed storage independent
 of the number of input tokens. All four ranks participate on a TP4 bundle.
 The decoder supports temperature, top-k, top-p, min-p, a sampling seed and an
-EOS override. Only a neutral repetition penalty is supported. A bundle with
+EOS override. Nonpositive top-k values leave the vocabulary unrestricted when
+sampling. Negative EOS overrides select the checkpoint EOS. Only a neutral
+repetition penalty is supported. A bundle with
 a recognized chat template can format single-user text and its thinking
 prefix. The base 130M checkpoint accepts raw text or pretokenized input.
 
