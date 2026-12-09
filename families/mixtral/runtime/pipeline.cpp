@@ -101,10 +101,100 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     return ids;
 }
 
-TextResult MixtralTextGenerationPipeline::generate(const std::string& prompt,
-                                                   const TextGenerationConfig& cfg) {
+namespace {
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Use auto or autoregressive continuation."},
+    {"stop_on_boxed_answer", ConfigKind::Bool, false,
+     "Stop on a complete boxed answer or nonempty final answer."},
+    {"stop_check_interval", ConfigKind::I64, std::int64_t{16},
+     "Check the answer after this many tokens. Nonpositive values select one."},
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Token budget. Nonpositive values select 128."},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Override the checkpoint EOS. Any negative value selects the checkpoint default."},
+    {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted."},
+    {"top_p", ConfigKind::F64, 1.0, "Nucleus probability cutoff. Zero selects greedy decoding."},
+    {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Sampling seed. A negative seed selects the native default."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "Only the neutral repetition penalty is supported."},
+    {"use_chat_template", ConfigKind::Bool, false,
+     "Render a single user message with a recognized bundle template."},
+    {"enable_thinking", ConfigKind::Bool, true, "Include the thinking prefix when rendering chat."},
+};
 
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
+std::int32_t integer_option(internal::ConfigView cfg, std::string_view name) {
+    const auto value = *internal::config_get<std::int64_t>(cfg, fields, name);
+    if (value < INT32_MIN || value > INT32_MAX)
+        throw internal::ConfigError(std::string(name) + " must fit a signed 32-bit integer");
+    return static_cast<std::int32_t>(value);
+}
+
+float numeric_option(internal::ConfigView cfg, std::string_view name, double maximum) {
+    const auto value = *internal::config_get<double>(cfg, fields, name);
+    if (!std::isfinite(value) || value < 0.0 || value > maximum)
+        throw internal::ConfigError(std::string(name) + " is outside the supported range");
+    const auto result = static_cast<float>(value);
+    if (value > 0.0 && result == 0.0F)
+        throw internal::ConfigError(std::string(name) + " is too small for the native sampler");
+    return result;
+}
+} // namespace
+std::vector<internal::TaskInstance> MixtralTextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+TextResult MixtralTextGenerationPipeline::run(const internal::TextContinuationRequest& request,
+                                              internal::ConfigView opts) {
+    internal::validate_config(fields, opts);
+    TextGenerationConfig cfg;
+    cfg.max_new_tokens = integer_option(opts, "max_new_tokens");
+    cfg.eos_token_id = integer_option(opts, "eos_token_id");
+    cfg.top_k = integer_option(opts, "top_k");
+    cfg.seed = integer_option(opts, "seed");
+    cfg.stop_check_interval = integer_option(opts, "stop_check_interval");
+    cfg.stop_on_boxed_answer = *internal::config_get<bool>(opts, fields, "stop_on_boxed_answer");
+    cfg.temperature = numeric_option(opts, "temperature", std::numeric_limits<float>::max());
+    cfg.top_p = numeric_option(opts, "top_p", 1.0);
+    cfg.min_p = numeric_option(opts, "min_p", 1.0);
+    cfg.text_generation_mode =
+        *internal::config_get<std::string_view>(opts, fields, "generation_mode");
+    cfg.use_chat_template = *internal::config_get<bool>(opts, fields, "use_chat_template");
+    cfg.enable_thinking = *internal::config_get<bool>(opts, fields, "enable_thinking");
+    if (resolve_generation_mode(cfg) != "ar" || cfg.eos_token_id >= config_.vocab_size ||
+        *internal::config_get<double>(opts, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("unsupported Mixtral continuation controls");
+    const auto capacity = state_->max_length();
+    const auto limit = static_cast<std::size_t>(capacity >= 0 ? capacity : INT32_MAX);
+    std::vector<std::int32_t> input_ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Mixtral text prefix storage is missing");
+        if (cfg.use_chat_template && config_.chat_template_format.empty())
+            throw internal::ConfigError("Mixtral bundle has no supported chat template");
+        input_ids = encode_prompt(*tokenizer_, config_, std::string(*text), cfg);
+    } else {
+        if (cfg.use_chat_template)
+            throw internal::ConfigError(
+                "Mixtral token prefixes must contain any desired chat formatting");
+        const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
+        if (ids.size() > limit)
+            throw internal::ConfigError("Mixtral token prefix exceeds cache capacity");
+        if (!ids.empty()) {
+            if (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(std::int32_t))
+                throw std::invalid_argument("Mixtral requires aligned token prefix storage");
+            input_ids.assign(ids.begin(), ids.end());
+        }
+    }
+    if (input_ids.size() > limit)
+        throw internal::ConfigError("Mixtral tokenized prompt exceeds cache capacity");
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("Mixtral token ID outside checkpoint vocabulary");
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
 
@@ -134,6 +224,25 @@ MixtralTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_id
 }
 
 namespace {
+
+void copy_logits(const Tensor& out, int32_t vocabulary, bool allow_multiple_rows,
+                 std::vector<float>& destination) {
+    if (!out.data || out.dtype != DType::kFloat32 || out.shape.empty() || vocabulary <= 0 ||
+        out.shape.back() != vocabulary ||
+        reinterpret_cast<std::uintptr_t>(out.data) % alignof(float))
+        throw std::runtime_error("Mixtral engine returned invalid FP32 logits");
+    std::size_t count = 1;
+    for (auto extent : out.shape) {
+        if (extent <= 0 || static_cast<std::uint64_t>(extent) >
+                               std::numeric_limits<std::size_t>::max() / sizeof(float) / count)
+            throw std::runtime_error("invalid Mixtral logits extent");
+        count *= static_cast<std::size_t>(extent);
+    }
+    if (!allow_multiple_rows && count != static_cast<std::size_t>(vocabulary))
+        throw std::runtime_error("Mixtral decoder requires one vocabulary row");
+    const auto* end = static_cast<const float*>(out.data) + count;
+    destination.assign(end - vocabulary, end);
+}
 
 void require_prefill_kv_pointers(ITrtModule& prefill, const MixtralTextGenConfig& cfg,
                                  std::vector<const void*>& pk, std::vector<const void*>& pv) {
@@ -195,14 +304,7 @@ void MixtralTextGenerationPipeline::run_prefill_batched(const std::vector<int32_
         throw std::runtime_error(
             "MixtralTextGenerationPipeline: prefill module has no logits output");
 
-    const auto vocab = static_cast<std::size_t>(config_.vocab_size);
-    const auto& lt = logits_it->second;
-    if (static_cast<std::size_t>(lt.numel()) < vocab)
-        throw std::runtime_error(
-            "MixtralTextGenerationPipeline: prefill logits are smaller than vocabulary");
-    logits.resize(vocab);
-    const auto offset = static_cast<std::size_t>(lt.numel()) - vocab;
-    std::memcpy(logits.data(), static_cast<const float*>(lt.data) + offset, vocab * sizeof(float));
+    copy_logits(logits_it->second, config_.vocab_size, true, logits);
 
     std::vector<const void*> pk, pv;
     require_prefill_kv_pointers(*prefill_, config_, pk, pv);
@@ -361,10 +463,7 @@ void MixtralTextGenerationPipeline::run_step(int32_t token_id, std::vector<float
                                  "' output");
     }
 
-    const auto& logits_tensor = it->second;
-    auto num_logits = logits_tensor.numel();
-    logits.resize(static_cast<std::size_t>(num_logits));
-    std::memcpy(logits.data(), logits_tensor.data, num_logits * sizeof(float));
+    copy_logits(it->second, config_.vocab_size, false, logits);
 
     state_->advance();
 }

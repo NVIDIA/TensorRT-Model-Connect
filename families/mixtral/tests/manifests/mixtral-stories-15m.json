@@ -4,7 +4,7 @@
   "hf_revision": "b6dd737497465570b5f5e962dbc9d9454ed1e0eb",
   "bundle": "mixtral-stories-15m.bundle",
   "family": "mixtral",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "fp32_layers": [
     3,

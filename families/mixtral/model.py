@@ -919,8 +919,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("mixtral supports only task=text_generation")
+    if request.task != "text_continuation":
+        raise ValueError("mixtral supports only task=text_continuation")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     if str(config.model_type).lower() != "mixtral":
@@ -975,7 +975,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
                 parallel_config=parallel.for_rank(rank),
             )
             writer.add_bytes(f"engine.rank{rank}.plan", plan)
-        layout = "dual_profile"
+        # Rank-local engines consume one token per invocation.
+        layout = "single"
     else:
         plan = model.build_engine(
             config,
