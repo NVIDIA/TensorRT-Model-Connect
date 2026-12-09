@@ -107,7 +107,7 @@ def _asset(case: dict) -> Path:
 
 
 def _assert_matches_reference(
-    actual: dict, kept: np.ndarray, scale: float, pad_x: float, pad_y: float
+    actual: dict, kept: np.ndarray, scale: float, pad_x: float, pad_y: float, operation: str
 ) -> None:
     """The original native-vs-PyTorch oracle, applied unchanged to every path."""
     record_evidence("native", actual)
@@ -142,7 +142,7 @@ def _assert_matches_reference(
              "operator": "<", "expected": 1.0, "passed": True},
         ])
     record_reference_comparison(
-        "Detections against the independent reference", actual,
+        f"{operation} detections against the independent reference", actual,
         {"detections_letterbox": kept, "scale": scale, "pad_x": pad_x, "pad_y": pad_y},
         comparison_checks,
     )
@@ -332,24 +332,25 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
              "box_iou_min": case["fp8_min_box_iou"], "score_absolute_error_max": case["fp8_max_score_error"]},
         )
 
-        def compare(result: dict) -> None:
+        def compare(result: dict, operation: str) -> None:
             _assert_fp8_matches_reference(result, near, scale, pad_x, pad_y, case)
 
     else:
         preview_rows = kept
         record_evidence("thresholds", {"class_ids": "exact equality", "score_absolute_difference_strict_max": 5e-3, "box_coordinate_difference_strict_max_px": 1.0})
 
-        def compare(result: dict) -> None:
-            _assert_matches_reference(result, kept, scale, pad_x, pad_y)
+        def compare(result: dict, operation: str) -> None:
+            _assert_matches_reference(result, kept, scale, pad_x, pad_y, operation)
 
     record_detection_views(actual, preview_rows, image, tmp_path / "detection-views",
                            scale=scale, pad_x=pad_x, pad_y=pad_y)
     record_evidence("reference", {"detections_letterbox": preview_rows, "scale": scale, "pad_x": pad_x, "pad_y": pad_y})
-    compare(actual)
+    compare(actual, "CLI")
     # The public SDK reads the same pixels the reference decoded, so it is held to
     # the same oracle; the CLI's own JPEG decoder is not claimed bitwise equal.
     for sample_index, sdk in enumerate(_sdk_detections(runtime_root, bundle, image, tmp_path), start=1):
         language = ("c", "cpp")[sample_index - 1]
+        operation = "SDK C" if language == "c" else "SDK C++"
         record_evidence("inputs", {"operation": "sdk", "sdk_language": language})
         record_evidence("native", sdk)
         record_evidence("views", [])
@@ -357,5 +358,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         record_evidence("reference", {"detections_letterbox": preview_rows, "scale": scale, "pad_x": pad_x, "pad_y": pad_y})
         record_detection_views(sdk, preview_rows, image, tmp_path / "sdk-detection-views",
                                scale=scale, pad_x=pad_x, pad_y=pad_y, sample_index=sample_index,
-                               operation="SDK C" if language == "c" else "SDK C++")
-        compare(sdk)
+                               operation=operation)
+        compare(sdk, operation)

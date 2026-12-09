@@ -226,8 +226,9 @@ def test_detection_captions_name_the_operation_and_source_image(tmp_path, operat
         assert recorder.data["detection_view_summary"][role]["operation"] == operation
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypatch, fp8):
+@pytest.mark.parametrize(("fp8", "cpp_failure"), [(False, False), (True, False), (False, True)])
+def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypatch, fp8, cpp_failure):
+    from contextlib import nullcontext
     import json
     import sys
     from types import SimpleNamespace
@@ -257,6 +258,8 @@ def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypat
         if command[0] == sys.executable:
             near = np.vstack([kept, [10, 20, 40, 70, 0.23, 1], [50, 60, 100, 110, 0.17, 2]])
             np.savez(command[-1], kept=kept, near=near, **options)
+        if cpp_failure and command[0].endswith("_sdk_cpp"):
+            raise RuntimeError("second SDK failed")
         return SimpleNamespace(stdout=json.dumps(native))
 
     monkeypatch.setattr(e2e.subprocess, "run", run)
@@ -271,12 +274,21 @@ def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypat
     monkeypatch.setattr(e2e, "record_detection_views", views)
     token = e2e_evidence._ACTIVE.set(recorder)
     try:
-        e2e.test_official_checkpoint_e2e("report", tmp_path)
+        with pytest.raises(RuntimeError, match="second SDK failed") if cpp_failure else nullcontext():
+            e2e.test_official_checkpoint_e2e("report", tmp_path)
     finally:
         e2e_evidence._ACTIVE.reset(token)
-    assert recorder.data["detection_view_summary"]["reference"]["total"] == (2 if fp8 else 1)
     assert len(calls) == 4
     assert calls[2][0].endswith("_sdk_c") and calls[3][0].endswith("_sdk_cpp")
+    labels = [entry["value"]["label"] for entry in recorder.data["observations"]
+              if entry["name"] == "reference_comparison"]
+    if not fp8:
+        operations = ["CLI"] if cpp_failure else ["CLI", "SDK C", "SDK C++"]
+        assert labels == [f"{operation} detections against the independent reference" for operation in operations]
+    if cpp_failure:
+        assert recorder.data["reference"] is None and recorder.data["inputs"]["sdk_language"] == "cpp"
+        return
+    assert recorder.data["detection_view_summary"]["reference"]["total"] == (2 if fp8 else 1)
     assert captions == [("CLI", None), ("SDK C", "c"), ("SDK C++", "cpp")]
     assert recorder.data["inputs"]["sdk_language"] == "cpp"
     assert all(view["caption"].startswith("SDK C++ / source.png:") for view in recorder.data["views"])

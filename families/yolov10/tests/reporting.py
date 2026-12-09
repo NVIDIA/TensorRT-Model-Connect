@@ -4,6 +4,9 @@
 """Display YOLOv10 detections already expressed in original-image pixels."""
 
 import math
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tools.e2e_evidence import evidence_enabled, record_evidence
@@ -11,15 +14,6 @@ from tools.e2e_evidence import evidence_enabled, record_evidence
 
 _MAX_BOXES = 32
 _COLORS = {"Native": (14, 145, 150), "Reference": (224, 113, 25)}
-
-
-def begin_detection_operation(source: Path, operation: str) -> None:
-    """Keep earlier operation results in history, not the current preview."""
-    record_evidence("inputs", {"image": source, "operation": operation})
-    record_evidence("native", None)
-    record_evidence("reference", None)
-    record_evidence("views", [])
-    record_evidence("detection_view_summary", None)
 
 
 def _rows(payload):
@@ -84,24 +78,57 @@ def _view(role, rows, total, source, directory, sample_index, operation):
     }
 
 
-def record_detection_views(
-    actual, reference, source: Path, directory: Path, *, sample_index=0, operation="CLI"
-) -> None:
-    """Create bounded display copies; leave complete outputs and test gates intact."""
-    if not evidence_enabled():
-        return
-    views, summary = [], {}
-    for role, payload in (("Native", actual), ("Reference", reference)):
-        if payload is None:
-            continue
+@dataclass
+class DetectionOperation:
+    source: Path
+    directory: Path
+    name: str
+    sample_index: int
+    outputs: dict = field(default_factory=dict)
+    views: list = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
+
+    def capture(self, role, payload):
+        """Keep the overlay produced from these exact values, before later checks can fail."""
+        if payload is None or not evidence_enabled():
+            return
+        self.outputs[role.lower()] = payload
         try:
             rows, total = _rows(payload)
-            view, details = _view(role, rows, total, source, directory, sample_index, operation)
-            views.append(view)
-            summary[role.lower()] = details
+            view, details = _view(
+                role, rows, total, self.source, self.directory, self.sample_index, self.name
+            )
         except Exception as error:
             message = f"Detection preview unavailable: {type(error).__name__}: {error}"
-            views.append({"title": f"Sample {sample_index} / {role}", "caption": message})
-            summary[role.lower()] = {"unavailable": message}
-    record_evidence("detection_view_summary", summary)
-    record_evidence("views", views)
+            view = {"title": f"Sample {self.sample_index} / {role}", "caption": message}
+            details = {"unavailable": message}
+        self.views.append(view)
+        self.summary[role.lower()] = details
+
+    def publish(self):
+        record_evidence("inputs", {"image": self.source, "operation": self.name})
+        record_evidence("native", self.outputs.get("native"))
+        record_evidence("reference", self.outputs.get("reference"))
+        record_evidence("views", [])
+        record_evidence("detection_view_summary", self.summary or None)
+        if self.views:
+            record_evidence("views", self.views)
+
+
+@contextmanager
+def detection_operations(source: Path, directory: Path):
+    """Publish one snapshot per invocation and keep the last attempted operation current."""
+    operations = OrderedDict()
+
+    def select(name: str, sample_index: int):
+        if name not in operations:
+            operations[name] = DetectionOperation(source, directory / str(sample_index), name, sample_index)
+        operations.move_to_end(name)
+        record_evidence("inputs", {"operation": name})
+        return operations[name]
+
+    try:
+        yield select
+    finally:
+        for operation in operations.values():
+            operation.publish()

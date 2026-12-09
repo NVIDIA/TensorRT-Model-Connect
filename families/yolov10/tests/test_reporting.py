@@ -5,6 +5,7 @@
 
 from copy import deepcopy
 import json
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -38,10 +39,10 @@ def _record(tmp_path, native, reference, *, size=(120, 100)):
     recorder = _recorder(tmp_path)
     token = e2e_evidence._ACTIVE.set(recorder)
     try:
-        reporting.begin_detection_operation(source, "CLI")
-        e2e_evidence.record_evidence("native", native)
-        e2e_evidence.record_evidence("reference", reference)
-        reporting.record_detection_views(native, reference, source, tmp_path / "views")
+        with reporting.detection_operations(source, tmp_path / "views") as select_operation:
+            cli = select_operation("CLI", 0)
+            cli.capture("Native", native)
+            cli.capture("Reference", reference)
     finally:
         e2e_evidence._ACTIVE.reset(token)
     return recorder
@@ -113,8 +114,8 @@ def test_disabled_recording_does_not_read_images_or_convert_reference(tmp_path, 
         raise AssertionError("recording performed I/O while disabled")
 
     monkeypatch.setattr(Image, "open", forbidden)
-    reporting.begin_detection_operation(tmp_path / "missing.png", "CLI")
-    reporting.record_detection_views(None, None, tmp_path / "missing.png", tmp_path / "views")
+    with reporting.detection_operations(tmp_path / "missing.png", tmp_path / "views") as select_operation:
+        select_operation("CLI", 0).capture("Native", _native())
     assert e2e._record_reference_boxes(None, 0, 0, 0) is None
     assert list(tmp_path.iterdir()) == []
 
@@ -127,7 +128,7 @@ def test_malformed_native_preserves_reference_overlay(tmp_path):
     assert "image" in recorder.data["views"][1]
 
 
-def _official(tmp_path, monkeypatch, *, reference_failure=None, sdk_failure=None, actual=None):
+def _official(tmp_path, monkeypatch, *, reference_failure=None, sdk_failure=None, actual=None, sdk_results=None):
     source = tmp_path / "source.png"
     Image.new("RGB", (120, 100), "white").save(source)
     actual = actual or _native()
@@ -180,7 +181,9 @@ def _official(tmp_path, monkeypatch, *, reference_failure=None, sdk_failure=None
             )
         if str(command[0]).endswith("_sdk_cpp") and sdk_failure is not None:
             raise sdk_failure
-        return SimpleNamespace(stdout=json.dumps(actual), stderr="", args=command)
+        binary = str(command[0]).rsplit("/", 1)[-1]
+        output = {**actual, **(sdk_results or {}).get(binary, {})}
+        return SimpleNamespace(stdout=json.dumps(output), stderr="", args=command)
 
     monkeypatch.setattr(e2e.subprocess, "run", run)
     return _recorder(tmp_path), calls
@@ -192,6 +195,10 @@ def _run_official(recorder, tmp_path):
         e2e.test_official_checkpoint_e2e("report", tmp_path)
     finally:
         e2e_evidence._ACTIVE.reset(token)
+
+
+def _media_groups(document):
+    return sorted(re.findall(r'data-media-index="(\d+)" data-media-paired="(true|false)"', document))
 
 
 def test_failed_reference_keeps_native_and_original_exception(tmp_path, monkeypatch):
@@ -229,6 +236,14 @@ def test_preview_disk_failure_does_not_replace_original_count_assertion(tmp_path
 
 def test_official_success_preserves_runtime_order_and_sdk_pairing(tmp_path, monkeypatch):
     recorder, calls = _official(tmp_path, monkeypatch)
+    renders = []
+    original = reporting._view
+
+    def render(role, rows, total, source, directory, sample_index, operation):
+        renders.append((operation, role))
+        return original(role, rows, total, source, directory, sample_index, operation)
+
+    monkeypatch.setattr(reporting, "_view", render)
     _run_official(recorder, tmp_path)
     assert len(calls) == 4
     assert calls[0][0].endswith("binary") and calls[1][0] == sys.executable
@@ -240,9 +255,13 @@ def test_official_success_preserves_runtime_order_and_sdk_pairing(tmp_path, monk
     assert all(v["title"].startswith("Sample 2 /") for v in recorder.data["views"])
     assert all(v["caption"].startswith("SDK C++ / source.png:") for v in recorder.data["views"])
     recorder.finish("passed")
-    primary = render_case(recorder.data, recorder.directory).split(
-        '<details class="case-details">', 1
-    )[0]
+    document = render_case(recorder.data, recorder.directory)
+    assert _media_groups(document) == [("0", "true"), ("1", "true"), ("2", "true")]
+    assert renders == [
+        ("CLI", "Native"), ("CLI", "Reference"), ("SDK C", "Native"), ("SDK C++", "Native"),
+        ("SDK C", "Reference"), ("SDK C++", "Reference"),
+    ]
+    primary = document.split('<details class="case-details">', 1)[0]
     assert 'data-media-index="2" data-media-paired="true"' in primary
     assert 'data-media-index="0"' not in primary
 
@@ -269,7 +288,33 @@ def test_failed_second_sdk_clears_prior_results_and_previews(tmp_path, monkeypat
     assert recorder.data["views"] == [] and recorder.data["detection_view_summary"] is None
     recorder.finish("failed")
     document = render_case(recorder.data, recorder.directory)
+    assert _media_groups(document) == [("0", "true"), ("1", "false")]
     primary = document.split('<details class="case-details">', 1)[0]
     assert 'data-media-role="native"' not in primary
     assert 'data-media-role="reference"' not in primary
     assert "data:image/png;base64," in document
+
+
+@pytest.mark.parametrize("bindings_disagree", [False, True])
+def test_sdk_failure_keeps_only_reference_previews_reached_by_the_oracle(tmp_path, monkeypatch, bindings_disagree):
+    # Different SDK outputs fail binding equality. Equal but wrong SDK outputs reach the C oracle first.
+    wrong = {"scores": [0.75]}
+    results = {"test_yolov10_sdk_c": wrong, "test_yolov10_sdk_cpp": {} if bindings_disagree else wrong}
+    recorder, calls = _official(tmp_path, monkeypatch, sdk_results=results)
+    with pytest.raises(AssertionError) as raised:
+        _run_official(recorder, tmp_path)
+    assert len(calls) == 4
+    page = render_case(recorder.data, recorder.directory)
+    top = page.split('<details class="case-details">', 1)[0]
+    if bindings_disagree:
+        assert "the C and C++ SDK consumers disagree" in str(raised.value)
+        assert recorder.data["inputs"]["operation"] == "SDK C++"
+        assert recorder.data["reference"] is None
+        assert _media_groups(page) == [("0", "true"), ("1", "false"), ("2", "false")]
+        assert _media_groups(top) == [("2", "false")]
+    else:
+        assert recorder.data["inputs"]["operation"] == "SDK C"
+        assert recorder.data["native"]["scores"] == [0.75]
+        assert recorder.data["reference"]["scores"] == [0.9]
+        assert _media_groups(page) == [("0", "true"), ("1", "true"), ("2", "false")]
+        assert _media_groups(top) == [("1", "true")]
