@@ -74,12 +74,15 @@ class CountingModule final : public trtmc::ITrtModule {
     bool has_output(const std::string& name) const override {
         return name == "logits" || name == "present_k_0" || name == "present_v_0";
     }
-    trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
+    trtmc::DType tensor_dtype(const std::string& name) const override {
+        return name == "token_id" || name == "position_id" ? trtmc::DType::kInt32
+                                                           : trtmc::DType::kFloat32;
+    }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
         if (name == "cache_k_0" || name == "cache_v_0")
             return {kCacheLength, 1};
         if (name == "present_k_0" || name == "present_v_0")
-            return {1, 1};
+            return {prefill_ && !short_present ? kCacheLength : 1, 1};
         if (name == "attention_mask")
             return {1, kCacheLength + 1};
         if (name == "position_id")
@@ -116,6 +119,7 @@ class CountingModule final : public trtmc::ITrtModule {
     bool ok() const override { return !prefill_ || (present_k_.ok() && present_v_.ok()); }
     void keep_alive(std::shared_ptr<void>) override {}
 
+    bool short_present{false};
     int calls{0};
     int prime_calls{0};
 
@@ -193,6 +197,51 @@ void exercise(bool graphs) {
     require(pipeline.generate_ids({2, 3}, request).token_ids == std::vector<int32_t>({2, 3}),
             "zero-token request changed its prompt");
     require(prefill_view->calls == prefill_before, "zero-token request launched prefill");
+    const auto bindings = pipeline.task_bindings();
+    require(bindings.size() == 1 &&
+                bindings[0].key.id == trtmc::internal::ITextContinuation::kTask &&
+                bindings[0].key.major == 1 && bindings[0].key.minor == 0,
+            "GLM continuation not bound");
+    auto& task = *static_cast<trtmc::internal::ITextContinuation*>(bindings[0].implementation);
+    const trtmc::internal::ConfigEntry controls[] = {
+        {"max_new_tokens", int64_t{2}}, {"temperature", 0.0}, {"seed", int64_t{42}}};
+    const std::vector<int32_t> prefix{2, 3};
+    const auto result = task.run({std::string_view("prompt")}, controls);
+    require(result.token_ids == std::vector<int32_t>({4, 5}) &&
+                task.run({trtmc::Span<const int32_t>{prefix.data(), prefix.size()}}, controls)
+                        .token_ids == result.token_ids,
+            "GLM public prefix differs from raw text");
+    const auto calls = prefill_view->calls + decoder_view->calls;
+    for (const auto& entry :
+         {trtmc::internal::ConfigEntry{"eos_token_id", int64_t{kVocabulary}},
+          trtmc::internal::ConfigEntry{"seed", int64_t{INT32_MAX} + 1},
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")}}) {
+        try {
+            (void)task.run({std::string_view("prompt")}, {&entry, 1});
+            throw std::runtime_error("accepted invalid GLM configuration");
+        } catch (const trtmc::internal::ConfigError&) {
+        }
+    }
+    const int32_t bad[] = {-1};
+    try {
+        (void)task.run({trtmc::Span<const int32_t>{bad}}, controls);
+        throw std::runtime_error("accepted invalid GLM input ID");
+    } catch (const std::invalid_argument&) {
+    }
+    require(prefill_view->calls + decoder_view->calls == calls &&
+                task.run({std::string_view("prompt")}, controls).token_ids == result.token_ids,
+            "GLM did not recover after rejecting a request");
+    prefill_view->short_present = true;
+    bool failed_capacity = false;
+    try {
+        (void)task.run({std::string_view("prompt")}, controls);
+    } catch (const std::runtime_error& error) {
+        failed_capacity = std::string(error.what()).find("prefill KV output") != std::string::npos;
+    }
+    require(failed_capacity, "undersized prefill KV outputs must fail before copying");
+    prefill_view->short_present = false;
+    require(task.run({std::string_view("prompt")}, controls).token_ids == result.token_ids,
+            "GLM did not recover after invalid engine output");
     require(cudaDeviceSynchronize() == cudaSuccess, "pending KV copies failed");
 }
 
