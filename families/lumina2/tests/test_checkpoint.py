@@ -78,3 +78,94 @@ def test_tokenizer_rejects_unsupported_metadata(data, diagnostic):
 
     with pytest.raises(ValueError, match=diagnostic):
         validate_tokenizer(data)
+
+
+@pytest.fixture
+def usable_tokenizer():
+    vocab = {key: index for index, key in enumerate(("<pad>", "<eos>", "<bos>", "<unk>"))}
+    pieces = ["\t" if byte == 9 else f"<0x{byte:02X}>" for byte in range(256)]
+    pieces.extend(("a", "b", "ab"))
+    vocab.update({piece: index for index, piece in enumerate(pieces, start=len(vocab))})
+    vocab.update({f"unused{index}": index for index in range(len(vocab), 256000)})
+    return {
+        "version": "1.0",
+        "model": {
+            "type": "BPE", "dropout": None, "unk_token": "<unk>",
+            "continuing_subword_prefix": None, "end_of_word_suffix": None,
+            "fuse_unk": True, "byte_fallback": True, "ignore_merges": False,
+            "vocab": vocab, "merges": ["a b"],
+        },
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+        "pre_tokenizer": {
+            "type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False,
+        },
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+            ],
+            "special_tokens": {"<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]}},
+        },
+        "added_tokens": [],
+    }
+
+
+@pytest.mark.parametrize("malformation", ["empty_piece", "non_object"])
+def test_tokenizer_rejects_vocabulary_the_loader_cannot_open(usable_tokenizer, malformation):
+    from families.lumina2.tokenizer_asset import validate_tokenizer
+
+    validate_tokenizer(json.dumps(usable_tokenizer).encode())
+    vocab = usable_tokenizer["model"]["vocab"]
+    if malformation == "empty_piece":
+        vocab[""] = vocab.pop("unused255999")
+    else:
+        usable_tokenizer["model"]["vocab"] = list(vocab)
+    with pytest.raises(ValueError, match="invalid Gemma vocabulary"):
+        validate_tokenizer(json.dumps(usable_tokenizer).encode())
+
+
+@pytest.mark.parametrize("setting", ["type_id", "bos_id", "processor", "special_tokens"])
+def test_tokenizer_rejects_malformed_post_processor(usable_tokenizer, setting):
+    from families.lumina2.tokenizer_asset import validate_tokenizer
+
+    processor = usable_tokenizer["post_processor"]
+    if setting == "type_id":
+        processor["single"][0]["SpecialToken"]["type_id"] = False
+    elif setting == "bos_id":
+        processor["special_tokens"]["<bos>"]["ids"] = [2.0]
+    elif setting == "processor":
+        usable_tokenizer["post_processor"] = []
+    else:
+        processor["special_tokens"] = []
+    with pytest.raises(ValueError, match="post-processing"):
+        validate_tokenizer(json.dumps(usable_tokenizer).encode())
+
+
+def test_tokenizer_rejects_merge_with_more_than_two_pieces(usable_tokenizer):
+    from families.lumina2.tokenizer_asset import validate_tokenizer
+
+    vocab = usable_tokenizer["model"]["vocab"]
+    for index, piece in enumerate(("c", "b c", "ab c"), start=255997):
+        vocab[piece] = vocab.pop(f"unused{index}")
+    usable_tokenizer["model"]["merges"] = ["a b c"]
+    with pytest.raises(ValueError, match="invalid Gemma BPE merge rule"):
+        validate_tokenizer(json.dumps(usable_tokenizer).encode())
+
+
+@pytest.mark.parametrize("field", ["normalizer", "pre_tokenizer", "post_processor", "added_tokens"])
+def test_tokenizer_rejects_missing_required_sections(usable_tokenizer, field):
+    from families.lumina2.tokenizer_asset import validate_tokenizer
+
+    del usable_tokenizer[field]
+    with pytest.raises(ValueError, match="Gemma BPE|Gemma added token"):
+        validate_tokenizer(json.dumps(usable_tokenizer).encode())
+
+
+@pytest.mark.parametrize("item", [None, {}, {"content": "<bos>"}])
+def test_tokenizer_rejects_malformed_added_token(usable_tokenizer, item):
+    from families.lumina2.tokenizer_asset import validate_tokenizer
+
+    usable_tokenizer["added_tokens"] = [item]
+    with pytest.raises(ValueError, match="invalid Gemma added token"):
+        validate_tokenizer(json.dumps(usable_tokenizer).encode())
