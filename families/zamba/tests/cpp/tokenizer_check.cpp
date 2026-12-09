@@ -170,7 +170,7 @@ void run_unit_tests() {
     // The longer token must win at the same offset, even when the shorter one is listed first.
     Json overlapping = spec;
     const auto first_added = static_cast<std::int32_t>(overlapping["model"]["vocab"].size());
-    auto add_token = [&](const char* text, std::int32_t id) {
+    auto add_token = [&](const std::string& text, std::int32_t id) {
         overlapping["added_tokens"].push_back({{"id", id},
                                                {"content", text},
                                                {"single_word", false},
@@ -185,6 +185,25 @@ void run_unit_tests() {
     require(overlap.encode("<prefix-long><prefix", 2, false) ==
                 std::vector<std::int32_t>{first_added + 1, first_added},
             "leftmost longest added-token matches must be preserved");
+
+    const std::string repeated(32768, 'a');
+    const std::string long_token = repeated + "b";
+    add_token("aba", first_added + 2);
+    add_token("cabaq", first_added + 3);
+    add_token(long_token, first_added + 4);
+    const Tokenizer long_tokens(overlapping.dump(), 512, 1);
+    require(long_tokens.encode(long_token, 1, false) == std::vector<std::int32_t>{first_added + 4},
+            "a long added token must remain matched as one token");
+    require(long_tokens.encode(repeated, repeated.size() + 1, false) ==
+                tok.encode(repeated, repeated.size() + 1, false),
+            "an incomplete long match must still enter BPE");
+    require(long_tokens.encode("abaq", 8, false).front() == first_added + 2,
+            "a suffix of the reversed match path must produce the shorter token");
+
+    const std::string block_crossing = std::string(65535, 'c') + "<prefix-long>";
+    require(long_tokens.encode(block_crossing, block_crossing.size() + 1, false).back() ==
+                first_added + 1,
+            "an added token must match across a scan-window boundary");
 
     // Byte fallback on unknown UTF-8 glyph (中 = E4 B8 AD) and malformed UTF-8 (FF, E4 B8).
     const auto zh_ids = tok.encode("\xE4\xB8\xAD", 32, false);

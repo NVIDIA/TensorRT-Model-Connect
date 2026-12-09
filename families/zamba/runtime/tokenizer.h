@@ -29,10 +29,21 @@ class Tokenizer {
     std::int32_t bos_id() const noexcept { return bos_id_; }
 
   private:
+    using AddedTokenIndex = std::uint32_t;
     struct AddedTokenNode {
-        std::unordered_map<unsigned char, std::size_t> children;
-        std::int32_t id = -1;
+        AddedTokenIndex first_child = 0;
+        AddedTokenIndex next_sibling = 0;
+        AddedTokenIndex failure = 0;
+        std::int32_t match_id = -1;
+        unsigned char byte = 0;
     };
+    static_assert(sizeof(AddedTokenNode) <= 20, "Added-token nodes must remain compact");
+
+    AddedTokenIndex find_added_edge(AddedTokenIndex node, unsigned char byte) const;
+    AddedTokenIndex advance_added_match(AddedTokenIndex node, unsigned char byte) const;
+    void index_added_token(std::string_view content, std::int32_t id);
+    void build_added_failure_links();
+    void find_added_matches(std::string_view text, std::vector<std::int32_t>& matches) const;
 
     void encode_bpe_segment(std::string_view segment, std::vector<std::int32_t>& out,
                             std::size_t max_tokens) const;
@@ -45,6 +56,7 @@ class Tokenizer {
     std::unordered_map<std::uint64_t, std::pair<std::int32_t, std::int32_t>> merges_;
     std::vector<AddedTokenNode> added_token_trie_;
     std::size_t max_token_bytes_ = 1;
+    std::size_t max_added_token_bytes_ = 0;
     std::int32_t bos_id_ = 0;
 };
 
