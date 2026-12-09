@@ -5,6 +5,7 @@
 
 from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, Variant
 
+# These topology and processor fields identify the published Tiny Det export.
 MODEL = {
     "model_type": "pp_ocrv6_small_det",
     "reduction": 4,

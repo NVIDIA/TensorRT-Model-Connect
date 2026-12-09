@@ -7,6 +7,7 @@ import pytest
 
 from families.pp_ocrv6_small_det.support import (
     BACKBONE,
+    _BACKBONE_DEFAULTS,
     MODEL,
     PROCESSOR,
     describe,
@@ -54,3 +55,26 @@ def test_rejects_non_object_config_and_non_boolean_processor_flag():
     assert describe(metadata([])) is None
     with pytest.raises(ValueError, match="processor"):
         validate_processor({**PROCESSOR, "do_resize": 1})
+
+
+def test_explicit_backbone_defaults_match_omitted_defaults():
+    implicit = {**MODEL, "backbone_config": BACKBONE}
+    explicit = {**MODEL, "backbone_config": {**BACKBONE, **_BACKBONE_DEFAULTS}}
+    implicit_support = describe(metadata(implicit))
+    assert implicit_support is not None
+    assert describe(metadata(explicit)) == implicit_support
+
+
+@pytest.mark.parametrize("field", MODEL)
+def test_rejects_missing_export_topology_field(field):
+    config = {**MODEL, "backbone_config": BACKBONE}
+    del config[field]
+    assert describe(metadata(config)) is None
+
+
+@pytest.mark.parametrize("field", PROCESSOR)
+def test_rejects_missing_export_processor_field(field):
+    processor = dict(PROCESSOR)
+    del processor[field]
+    with pytest.raises(ValueError, match="processor"):
+        validate_processor(processor)

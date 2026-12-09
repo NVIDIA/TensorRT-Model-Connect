@@ -38,3 +38,16 @@ def test_rejects_dynamic_kv_before_accessing_the_checkpoint(tmp_path):
     )
     with pytest.raises(NotImplementedError, match="does not support dynamic_kv_cache"):
         build(request, None)
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_rejects_unsupported_reduced_precision_before_loading_weights(tmp_path, precision):
+    request = BuildRequest(
+        model_dir=tmp_path / "absent",
+        output_path=tmp_path / "detector.bundle",
+        family="pp_ocrv6_small_det",
+        task="image_to_boxes",
+        precision=precision,
+    )
+    with pytest.raises(ValueError, match="supports only fp32"):
+        build(request, None)
