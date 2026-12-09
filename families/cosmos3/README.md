@@ -8,6 +8,12 @@ transformer (an understanding
 stream for the text tokens and a generation stream for the video latents); the
 bundle also holds the VAE step.
 
+A generation request returns 189 RGB frames at 720×1280 with timestamps at
+24 frames per second. CP1 and CP2 use the same generation profile. With CP2,
+rank 0 returns the decoded frames and rank 1 reports worker completion. The
+C11 and C++17 consumers check both forms. The ordinary CLI command is
+`trtmc generate-video BUNDLE --prompt TEXT --output DIRECTORY`.
+
 ## Quantization
 
 `quantization=fp8` builds the denoiser from the official ModelOpt FP8

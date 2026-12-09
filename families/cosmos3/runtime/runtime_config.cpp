@@ -105,21 +105,22 @@ std::vector<internal::ConfigField> config_fields(const RuntimeConfig& runtime) {
          internal::ConfigValue{runtime.negative_prompt}, "Negative prompt for guidance"},
         {"num_steps", internal::ConfigKind::I64,
          internal::ConfigValue{static_cast<std::int64_t>(runtime.num_inference_steps)},
-         "Denoising steps (must match runtime.json)"},
+         "Denoising steps (-1 uses the bundle default)"},
         {"guidance_scale", internal::ConfigKind::F64,
          internal::ConfigValue{static_cast<double>(runtime.guidance_scale)},
-         "Classifier-free guidance scale (must match runtime.json)"},
+         "Classifier-free guidance (-1 uses the bundle default)"},
         {"flow_shift", internal::ConfigKind::F64,
          internal::ConfigValue{static_cast<double>(runtime.flow_shift)},
          "Flow-matching schedule shift (must match runtime.json)"},
         {"seed", internal::ConfigKind::I64,
-         internal::ConfigValue{static_cast<std::int64_t>(runtime.seed)}, "PRNG seed"},
+         internal::ConfigValue{static_cast<std::int64_t>(runtime.seed)},
+         "PRNG seed (-1 uses the bundle default)"},
         {"height", internal::ConfigKind::I64,
          internal::ConfigValue{static_cast<std::int64_t>(runtime.video_height)},
-         "Video height in pixels (must match runtime.json)"},
+         "Video height in pixels (0 uses the bundle default)"},
         {"width", internal::ConfigKind::I64,
          internal::ConfigValue{static_cast<std::int64_t>(runtime.video_width)},
-         "Video width in pixels (must match runtime.json)"},
+         "Video width in pixels (0 uses the bundle default)"},
     };
 }
 
@@ -128,38 +129,25 @@ GenerationRequest resolve_request(const RuntimeConfig& runtime, internal::Config
     validate_fixed_profile(runtime);
     internal::validate_config(fields, config);
 
-    const auto steps = checked_i32(internal::config_get<std::int64_t>(config, fields, "num_steps")
-                                       .value_or(runtime.num_inference_steps),
-                                   1, "num_steps");
-    if (steps != runtime.num_inference_steps)
+    const auto steps = internal::config_get<std::int64_t>(config, fields, "num_steps").value();
+    if (steps != -1 && steps != runtime.num_inference_steps)
         throw internal::ConfigError("Cosmos3 num_steps must match runtime.json");
 
-    const double guidance = internal::config_get<double>(config, fields, "guidance_scale")
-                                .value_or(static_cast<double>(runtime.guidance_scale));
-    if (!std::isfinite(guidance) || static_cast<float>(guidance) != runtime.guidance_scale)
+    const auto guidance = internal::config_get<double>(config, fields, "guidance_scale").value();
+    if (guidance != -1.0 && guidance != static_cast<double>(runtime.guidance_scale))
         throw internal::ConfigError("Cosmos3 guidance_scale must match runtime.json");
-
-    const double shift = internal::config_get<double>(config, fields, "flow_shift")
-                             .value_or(static_cast<double>(runtime.flow_shift));
-    if (!std::isfinite(shift) || static_cast<float>(shift) != runtime.flow_shift)
+    const auto shift = internal::config_get<double>(config, fields, "flow_shift").value();
+    if (shift != static_cast<double>(runtime.flow_shift))
         throw internal::ConfigError("Cosmos3 flow_shift must match runtime.json");
 
-    const auto height = checked_i32(
-        internal::config_get<std::int64_t>(config, fields, "height").value_or(runtime.video_height),
-        1, "height");
-    if (height != runtime.video_height)
-        throw internal::ConfigError("Cosmos3 height must match runtime.json");
+    const auto height = internal::config_get<std::int64_t>(config, fields, "height").value();
+    const auto width = internal::config_get<std::int64_t>(config, fields, "width").value();
+    if ((height != 0 && height != runtime.video_height) ||
+        (width != 0 && width != runtime.video_width))
+        throw internal::ConfigError("Cosmos3 dimensions must match runtime.json");
 
-    const auto width = checked_i32(
-        internal::config_get<std::int64_t>(config, fields, "width").value_or(runtime.video_width),
-        1, "width");
-    if (width != runtime.video_width)
-        throw internal::ConfigError("Cosmos3 width must match runtime.json");
-
-    const auto seed = checked_i32(
-        internal::config_get<std::int64_t>(config, fields, "seed").value_or(runtime.seed), 0,
-        "seed");
-
+    const auto seed =
+        checked_i32(internal::config_get<std::int64_t>(config, fields, "seed").value(), -1, "seed");
     const auto neg = internal::config_get<std::string_view>(config, fields, "negative_prompt");
     const std::string negative_prompt =
         (neg && !neg->empty()) ? std::string(*neg) : runtime.negative_prompt;
@@ -167,7 +155,8 @@ GenerationRequest resolve_request(const RuntimeConfig& runtime, internal::Config
         throw internal::ConfigError("Cosmos3 negative prompt must not be empty");
 
     return {
-        negative_prompt, steps, static_cast<float>(guidance), static_cast<float>(shift), seed,
+        negative_prompt,    runtime.num_inference_steps,      runtime.guidance_scale,
+        runtime.flow_shift, seed == -1 ? runtime.seed : seed,
     };
 }
 

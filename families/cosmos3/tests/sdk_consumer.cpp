@@ -4,6 +4,8 @@
  */
 
 /* Public C++ SDK consumer for the cosmos3 family (text_to_video). */
+#include "sdk_video_check.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -24,8 +26,8 @@ int main(int argc, char** argv) {
             bool threw = false;
             try {
                 task.run(trtmc::TextToVideoRequest{""});
-            } catch (const std::exception&) {
-                threw = true;
+            } catch (const trtmc::Error& error) {
+                threw = error.code() == TRTMC_INVALID_ARGUMENT;
             }
             if (!threw)
                 throw std::runtime_error("expected empty prompt to fail");
@@ -35,8 +37,8 @@ int main(int argc, char** argv) {
             threw = false;
             try {
                 task.run(trtmc::TextToVideoRequest{argv[3]}, bad_cfg);
-            } catch (const std::exception&) {
-                threw = true;
+            } catch (const trtmc::Error& error) {
+                threw = error.code() == TRTMC_INVALID_CONFIG;
             }
             if (!threw)
                 throw std::runtime_error("expected unknown config to fail");
@@ -44,12 +46,8 @@ int main(int argc, char** argv) {
             return task.run(trtmc::TextToVideoRequest{argv[3]});
         }();
         const auto frames = result.frames();
-        if (frames.empty())
-            throw std::runtime_error("expected non-empty video frames after model release");
-        const auto& first = frames[0];
-        std::cout << "{\"task\":\"text_to_video\",\"frame_count\":" << frames.size()
-                  << ",\"height\":" << first.height << ",\"width\":" << first.width << "}\n";
-        return 0;
+        const auto times = result.timestamps_seconds();
+        return report_video(frames.data(), frames.size(), times.data(), times.size());
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -512,7 +512,7 @@ ImageResult Cosmos3Pipeline::decode_video(const std::vector<float>& latents) {
 }
 
 std::vector<internal::TaskInstance> Cosmos3Pipeline::task_bindings() {
-    return {internal::bind<internal::ITextToVideo>(*this, fields_)};
+    return {internal::bind<internal::ITextToVideo>(*this, {fields_.data(), fields_.size()})};
 }
 
 internal::VideoResult Cosmos3Pipeline::run(const internal::TextToVideoRequest& input,

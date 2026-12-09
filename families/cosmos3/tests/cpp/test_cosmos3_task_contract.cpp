@@ -52,6 +52,17 @@ int main() {
                     omitted.seed == explicit_req.seed,
                 "omitted config must match explicit defaults");
 
+        const trtmc::internal::ConfigEntry sentinels[] = {
+            {"num_steps", std::int64_t{-1}}, {"guidance_scale", -1.0},
+            {"seed", std::int64_t{-1}},      {"width", std::int64_t{0}},
+            {"height", std::int64_t{0}},
+        };
+        const auto defaults = trtmc::cosmos3::resolve_request(runtime, sentinels, field_span);
+        require(defaults.seed == omitted.seed &&
+                    defaults.num_inference_steps == omitted.num_inference_steps &&
+                    defaults.guidance_scale == omitted.guidance_scale,
+                "legacy default sentinels must match omission");
+
         const trtmc::internal::ConfigEntry max_seed{
             "seed", static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())};
         const auto max_res = trtmc::cosmos3::resolve_request(runtime, {&max_seed, 1}, field_span);
