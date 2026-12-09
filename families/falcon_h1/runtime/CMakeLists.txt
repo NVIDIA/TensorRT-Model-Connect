@@ -19,13 +19,23 @@ if(TRTMC_BUILD_TESTS)
   add_executable(falcon_h1_tokenizer
     ${PROJECT_SOURCE_DIR}/families/falcon_h1/tests/cpp/tokenizer_consumer.cpp bpe_tokenizer.cpp)
   target_include_directories(falcon_h1_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
-  target_link_libraries(falcon_h1_tokenizer PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
+  target_link_libraries(falcon_h1_tokenizer PRIVATE trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
   set_target_properties(falcon_h1_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-  add_executable(falcon_h1_e2e
-    ${PROJECT_SOURCE_DIR}/families/falcon_h1/tests/cpp/e2e_consumer.cpp bpe_tokenizer.cpp)
-  target_include_directories(falcon_h1_e2e PRIVATE
+  add_executable(test_falcon_h1_task_contract ../tests/cpp/test_task_contract.cpp)
+  target_include_directories(test_falcon_h1_task_contract PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(falcon_h1_e2e PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
+  target_include_directories(test_falcon_h1_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_falcon_h1_task_contract PRIVATE trtmc_model_falcon_h1 trtmc_core)
+  target_compile_options(test_falcon_h1_task_contract PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME falcon_h1_task_contract COMMAND test_falcon_h1_task_contract)
+  set_tests_properties(falcon_h1_task_contract PROPERTIES LABELS cpu)
+  add_executable(falcon_h1_e2e ../tests/cpp/e2e_consumer.cpp)
+  target_link_libraries(falcon_h1_e2e PRIVATE trtmc_c nlohmann_json::nlohmann_json)
   set_target_properties(falcon_h1_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(falcon_h1_sdk_c ../tests/cpp/sdk_consumer.c)
+  target_link_libraries(falcon_h1_sdk_c PRIVATE trtmc_c)
+  target_compile_options(falcon_h1_sdk_c PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(falcon_h1_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(falcon_h1_e2e falcon_h1_sdk_c falcon_h1_tokenizer)
 endif()

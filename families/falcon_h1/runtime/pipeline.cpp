@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -46,6 +47,24 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
         throw std::runtime_error("falcon_h1 nonfinite engine output: " + name);
     return result;
 }
+Span<const internal::ConfigField> continuation_fields() {
+    using internal::ConfigKind;
+    static const std::vector<internal::ConfigField> fields = {
+        {"max_new_tokens", ConfigKind::I64, std::int64_t{16}, "Maximum generated tokens"},
+        {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+         "EOS override, or -1 for the bundle EOS"},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Raw text continuation (auto or raw)"},
+        {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy decoding is independent of the seed"},
+        {"top_k", ConfigKind::I64, std::int64_t{1}, "Requires greedy top-k 1"},
+        {"temperature", ConfigKind::F64, 1.0, "Greedy temperature: 0 or 1"},
+        {"top_p", ConfigKind::F64, 1.0, "Requires top-p 1"},
+        {"min_p", ConfigKind::F64, 0.0, "Requires min-p 0"},
+        {"use_chat_template", ConfigKind::Bool, false, "Requires a raw prefix"},
+        {"repetition_penalty", ConfigKind::F64, 1.0, "Requires the neutral repetition penalty"},
+    };
+    return {fields.data(), fields.size()};
+}
 } // namespace
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
@@ -67,25 +86,59 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
     }
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
-        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
-        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("falcon_h1 supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    auto ids = tokenizer_->encode(prompt);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, continuation_fields())};
+}
+
+TextResult Pipeline::run(const internal::TextContinuationRequest& request,
+                         internal::ConfigView options) {
+    if (!decoder_->ok())
+        throw std::runtime_error("falcon_h1 decoder is unusable; reload the task before retrying");
+    const auto fields = continuation_fields();
+    internal::validate_config(fields, options);
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto temperature = *internal::config_get<double>(options, fields, "temperature");
+    if ((mode != "raw" && mode != "auto") || (temperature != 0.0 && temperature != 1.0) ||
+        *internal::config_get<double>(options, fields, "top_p") != 1.0 ||
+        *internal::config_get<double>(options, fields, "min_p") != 0.0 ||
+        *internal::config_get<bool>(options, fields, "use_chat_template") ||
+        *internal::config_get<std::int64_t>(options, fields, "top_k") != 1 ||
+        *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("falcon_h1 supports raw greedy generation");
+    const auto seed = *internal::config_get<std::int64_t>(options, fields, "seed");
+    if (seed < std::numeric_limits<std::int32_t>::min() ||
+        seed > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("falcon_h1 seed must fit a signed 32-bit integer");
+    const auto limit = *internal::config_get<std::int64_t>(options, fields, "max_new_tokens");
+    const auto override_id = *internal::config_get<std::int64_t>(options, fields, "eos_token_id");
+    if (limit < 1 || limit >= config_.max_sequence_length)
+        throw internal::ConfigError("falcon_h1 generation limit is outside the bundle capacity");
+    if (override_id < -1 || override_id >= config_.vocab_size)
+        throw internal::ConfigError("falcon_h1 invalid EOS override");
+    const auto capacity = static_cast<std::size_t>(config_.max_sequence_length - limit);
+    std::vector<std::int32_t> ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("falcon_h1 text storage is missing");
+        ids = tokenizer_->encode(std::string(*text));
+    } else {
+        const auto span = std::get<Span<const std::int32_t>>(request.prefix);
+        if (span.size() > capacity)
+            throw std::invalid_argument("falcon_h1 request exceeds bundle sequence capacity");
+        if (!span.empty()) {
+            if (!span.data() ||
+                reinterpret_cast<std::uintptr_t>(span.data()) % alignof(std::int32_t) != 0)
+                throw std::invalid_argument("falcon_h1 token IDs require aligned storage");
+            ids.assign(span.begin(), span.end());
+        }
+    }
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
-        throw std::invalid_argument("falcon_h1 request exceeds the bundle sequence capacity");
+    if (ids.size() > capacity)
+        throw std::invalid_argument("falcon_h1 request exceeds bundle sequence capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("falcon_h1 tokenizer emitted invalid IDs");
-    if (request.eos_token_id >= config_.vocab_size)
-        throw std::invalid_argument("falcon_h1 invalid EOS override");
+        throw std::invalid_argument("falcon_h1 token ID is outside the vocabulary");
     std::vector<std::vector<float>> states;
     for (const auto& spec : config_.states)
         states.emplace_back(elements(spec.shape), 0.0F);
@@ -109,10 +162,9 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         const auto next = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                                     logits.begin());
         result.token_ids.push_back(next);
-        if (request.eos_token_id >= 0
-                ? next == request.eos_token_id
-                : std::find(config_.eos_token_ids.begin(), config_.eos_token_ids.end(), next) !=
-                      config_.eos_token_ids.end())
+        if (override_id >= 0 ? next == override_id
+                             : std::find(config_.eos_token_ids.begin(), config_.eos_token_ids.end(),
+                                         next) != config_.eos_token_ids.end())
             break;
         if (i + 1 < limit)
             logits = step(next);
