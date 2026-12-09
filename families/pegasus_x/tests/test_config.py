@@ -154,3 +154,102 @@ def test_tokenizer_unknown_id_is_required(tmp_path):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="tokenizer"):
         load_tokenizer(path, Config.parse(metadata(), None))
+
+
+@pytest.mark.parametrize("encoded", ["AAAA", "%%%%", "AAAAAA==", None])
+def test_tokenizer_rejects_invalid_precompiled_charsmap(encoded):
+    import base64
+    import struct
+
+    from families.pegasus_x.model import validate_tokenizer
+
+    config = Config.parse(metadata(vocab_size=3, forced_eos_token_id=1), None)
+    metaspace = {"type": "Metaspace", "replacement": "▁"}
+    data = {
+        "model": {
+            "type": "Unigram",
+            "vocab": [["<pad>", 0], ["</s>", 0], ["<unk>", 0]],
+            "unk_id": 2,
+        },
+        "normalizer": {
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "Precompiled", "precompiled_charsmap": encoded},
+                {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+            ],
+        },
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [{"type": "WhitespaceSplit"}, metaspace],
+        },
+        "decoder": metaspace,
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "</s>", "type_id": 0}},
+            ],
+            "special_tokens": {"</s>": {"ids": [1]}},
+        },
+        "added_tokens": [
+            {"id": 0, "content": "<pad>", "special": True, "normalized": False},
+            {"id": 1, "content": "</s>", "special": True, "normalized": False},
+        ],
+    }
+    if encoded is None:
+        data["normalizer"]["normalizers"][0]["precompiled_charsmap"] = base64.b64encode(
+            struct.pack("<II", 1024, 1024) + bytes(1021)
+        ).decode("ascii")
+        validate_tokenizer(data, config)
+        data["model"]["vocab"][-1][0] = "<pad>"
+        with pytest.raises(ValueError, match="added token"):
+            validate_tokenizer(data, config)
+    else:
+        with pytest.raises(ValueError, match="charsmap"):
+            validate_tokenizer(data, config)
+
+
+def test_foreign_testcase_only_selection_does_not_create_a_local_failure():
+    from types import SimpleNamespace
+
+    from families.pegasus_x.tests.test_e2e import pytest_generate_tests
+
+    options = {
+        "--e2e-model": [],
+        "--e2e-models-file": None,
+        "--e2e-testcase": ["other-family-case"],
+    }
+    selections = []
+
+    def parametrize(name, values):
+        assert name == "case_name"
+        selections.extend(values)
+
+    metafunc = SimpleNamespace(
+        fixturenames=["case_name"],
+        config=SimpleNamespace(getoption=options.__getitem__),
+        parametrize=parametrize,
+    )
+    pytest_generate_tests(metafunc)
+    assert selections == []
+    options["--e2e-model"] = ["pegasus_x"]
+    with pytest.raises(pytest.UsageError, match="No PEGASUS-X case"):
+        pytest_generate_tests(metafunc)
+    options["--e2e-model"] = []
+    options["--e2e-testcase"] = ["pegasus-x-large-riverside-librar"]
+    with pytest.raises(pytest.UsageError, match="No PEGASUS-X case"):
+        pytest_generate_tests(metafunc)
+
+
+@pytest.mark.parametrize(
+    "unit, pool", [(0, b"x"), (0x80000001, b"\0"), (1 << 20, b"\0"), (256 | 1024, b"\0")]
+)
+def test_precompiled_charsmap_rejects_invalid_trie_or_pool(unit, pool):
+    import base64
+    import struct
+
+    from families.pegasus_x.model import validate_charsmap
+
+    payload = struct.pack("<III", 1024, 1024, unit) + bytes(1016) + pool
+    with pytest.raises(ValueError, match="charsmap"):
+        validate_charsmap(base64.b64encode(payload).decode("ascii"))

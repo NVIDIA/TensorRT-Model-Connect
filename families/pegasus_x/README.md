@@ -3,8 +3,9 @@
 The [google/pegasus-x-large](https://huggingface.co/google/pegasus-x-large)
 checkpoint provides `conditional_text_generation` with the TensorRT backend.
 It accepts source text or token IDs and generates a target using FP32 greedy
-decoding. Token ID inputs must include any desired source EOS framing. The
-source text path adds EOS and truncates to the source capacity. Generation
+decoding. Every supplied token ID is attended, including PAD IDs. Token ID inputs
+must include any desired source EOS framing. Source text over 256 KiB is rejected
+before tokenization. The tokenizer adds EOS and truncates to the source capacity. Generation
 returns token IDs including EOS when emitted and decoded text with special
 tokens removed.
 

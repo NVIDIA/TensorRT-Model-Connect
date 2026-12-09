@@ -3,8 +3,11 @@
 
 """Build a native PEGASUS-X conditional text generation bundle."""
 
+import base64
+import binascii
 import json
 import math
+import struct
 from pathlib import Path
 
 from .config import Config
@@ -130,6 +133,37 @@ def metaspace(spec):
     )
 
 
+def validate_charsmap(encoded):
+    message = "Invalid PEGASUS-X precompiled charsmap"
+    if not isinstance(encoded, str):
+        raise ValueError(message)
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError(message) from error
+    if len(decoded) <= 4 or base64.b64encode(decoded).decode("ascii") != encoded:
+        raise ValueError(message)
+    trie_size = int.from_bytes(decoded[:4], "little")
+    if trie_size < 1024 or trie_size % 1024 or trie_size >= len(decoded) - 4:
+        raise ValueError(message)
+    units = struct.unpack_from(f"<{trie_size // 4}I", decoded, 4)
+    pool_size = len(decoded) - 4 - trie_size
+
+    def offset(unit):
+        return (unit >> 10) << ((unit & 512) >> 6)
+
+    if decoded[-1] != 0 or units[0] & 0x800001FF or not offset(units[0]):
+        raise ValueError(message)
+    for index, unit in enumerate(units):
+        if unit & 0x80000000:
+            if (unit & 0x7FFFFFFF) >= pool_size:
+                raise ValueError(message)
+            continue
+        child = index ^ offset(unit)
+        if (child | 255) >= len(units) or (unit & 256 and not units[child] & 0x80000000):
+            raise ValueError(message)
+
+
 def validate_tokenizer(data, config: Config):
     model = data["model"]
     vocab = model["vocab"]
@@ -162,7 +196,6 @@ def validate_tokenizer(data, config: Config):
         normalizer["type"] != "Sequence"
         or len(norm_steps) != 2
         or norm_steps[0]["type"] != "Precompiled"
-        or not norm_steps[0]["precompiled_charsmap"]
         or norm_steps[1] != {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "}
         or pre["type"] != "Sequence"
         or len(pre_steps) != 2
@@ -177,7 +210,9 @@ def validate_tokenizer(data, config: Config):
         ]
     ):
         raise ValueError("Unsupported PEGASUS-X tokenizer stages")
+    validate_charsmap(norm_steps[0]["precompiled_charsmap"])
 
+    last_piece_id = {piece: index for index, (piece, _) in enumerate(vocab)}
     added = {}
     for token in data["added_tokens"]:
         index = token["id"]
@@ -188,7 +223,7 @@ def validate_tokenizer(data, config: Config):
             or index in added
             or not isinstance(content, str)
             or not content.startswith("<")
-            or vocab[index][0] != content
+            or last_piece_id.get(content) != index
             or token.get("special") is not True
             or token.get("normalized") is not False
             or any(

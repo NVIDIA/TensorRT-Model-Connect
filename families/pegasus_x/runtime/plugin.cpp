@@ -170,11 +170,7 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
 
         const auto source_rows = config_.source_rows;
         std::vector<float> mask(source_rows, kMasked);
-        const bool is_text = std::holds_alternative<std::string_view>(request.source);
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            if (is_text || ids[i] != config_.pad_id)
-                mask[i] = 0.0F;
-        }
+        std::fill_n(mask.begin(), ids.size(), 0.0F);
         ids.resize(source_rows, config_.pad_id);
         const std::lock_guard lock(mutex_);
         const auto encoded = encoder_->forward({
@@ -202,9 +198,7 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
             }
         } else {
             const auto tokens = std::get<Span<const std::int32_t>>(source);
-            if (tokens.empty() || tokens.size() > capacity ||
-                std::all_of(tokens.begin(), tokens.end(),
-                            [&](auto id) { return id == config_.pad_id; }))
+            if (tokens.empty() || tokens.size() > capacity)
                 throw std::invalid_argument("Invalid PEGASUS-X source token sequence");
             ids.assign(tokens.begin(), tokens.end());
         }

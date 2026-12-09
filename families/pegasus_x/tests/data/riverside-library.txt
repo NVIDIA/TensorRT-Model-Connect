@@ -10,7 +10,7 @@ The library will lend laptops as well as printed books. Students can reserve a s
 
 The former station had been empty for eighteen years. The new reading room opens onto a small garden planted with native flowers. Staff said the renovation gives Riverside a public gathering space and restores an important piece of its history.
 
-City council approved funding for the project after three public hearings. The budget includes a lift, ramps, and automatic doors. The library's director said each floor would remain open to everyone during normal hours.
+<pad> City council approved funding for the project after three public hearings. The budget includes a lift, ramps, and automatic doors. The library's director said each floor would remain open to everyone during normal hours.
 
 A mobile service will carry books to people unable to visit the new building. Staff will visit four neighborhoods each week and accept returns at each stop. The mobile van was paid for by donations from local businesses.
 

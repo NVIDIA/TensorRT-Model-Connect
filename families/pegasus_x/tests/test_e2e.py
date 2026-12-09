@@ -41,10 +41,12 @@ def pytest_generate_tests(metafunc):
             continue
         if not case_filters or name in case_filters:
             parameters.append(pytest.param(name, marks=marks))
-    if not parameters and model_filters.intersection({"pegasus_x", MANIFEST["name"], *CASES}):
+    explicit_family = model_filters.intersection({"pegasus_x", MANIFEST["name"], *CASES})
+    unknown_local_case = any(
+        name.startswith(f"{MANIFEST['name']}-") and name not in CASES for name in case_filters
+    )
+    if (explicit_family and not parameters) or (not model_filters and unknown_local_case):
         raise pytest.UsageError("No PEGASUS-X case matches the requested filters")
-    if not parameters and case_filters and not model_filters:
-        parameters = [pytest.param(None, id="unmatched-case")]
     metafunc.parametrize("case_name", parameters)
 
 
@@ -79,6 +81,7 @@ def reference_outputs(directory, prompt, limit):
     )
     source = tokenizer.encode(prompt).ids
     assert model.config.block_size // 2 < len(source)
+    assert model.config.pad_token_id in source
     reference_input = torch.tensor([source], device="cuda")
     attention_mask = torch.ones_like(reference_input)
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -184,22 +187,7 @@ def record_comparison(directory, label, native, reference):
 
 
 @covers_variant(precision="fp32")
-def test_pegasus_x_e2e(case_name, tmp_path, request):
-    if case_name is None:
-        requested = {
-            name
-            for value in request.config.getoption("--e2e-testcase")
-            for name in value.split(",")
-        }
-        collected = {
-            params["case_name"]
-            for item in request.session.items
-            if (getattr(item, "originalname", "") or "").endswith("e2e")
-            and "case_name" in (params := getattr(getattr(item, "callspec", None), "params", {}))
-        }
-        if not requested.intersection(collected):
-            pytest.fail("Requested testcase does not match any collected E2E case")
-        pytest.skip("Different family selected")
+def test_pegasus_x_e2e(case_name, tmp_path):
     case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     source = ROOT / "data" / case["input"]
@@ -264,6 +252,18 @@ def test_pegasus_x_e2e(case_name, tmp_path, request):
             token_command, capture_output=True, text=True, check=True, timeout=900
         )
         token_native = json.loads(result.stdout.strip().splitlines()[-1])
+        pad_id = load_model_metadata(directory).config["pad_token_id"]
+        pad_only_command = [*command[:-1], "1", "--token-ids", json.dumps([pad_id])]
+        record_evidence("commands", {"argv": pad_only_command})
+        result = subprocess.run(
+            pad_only_command, capture_output=True, text=True, check=True, timeout=900
+        )
+        pad_only_native = json.loads(result.stdout.strip().splitlines()[-1])
+        record_evidence(
+            "pad_only_acceptance",
+            {"source_ids": [pad_id], "token_ids": pad_only_native["token_ids"]},
+        )
+        assert pad_only_native["token_ids"] == [reference_ids[-1]]
     native_ids = native["token_ids"]
     native_text = native["text"]
     record_evidence(
