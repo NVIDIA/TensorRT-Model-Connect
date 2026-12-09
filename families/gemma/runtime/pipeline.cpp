@@ -242,7 +242,10 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
         if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
             throw internal::ConfigError(std::string("Gemma option outside finite FP32 range: ") +
                                         name);
-        return static_cast<float>(value);
+        const auto narrowed = static_cast<float>(value);
+        if (value != 0.0 && narrowed == 0.0F)
+            throw internal::ConfigError(std::string("Gemma option underflows FP32: ") + name);
+        return narrowed;
     };
     config.temperature = number("temperature");
     config.top_p = number("top_p");
@@ -252,6 +255,8 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
         throw internal::ConfigError("Gemma EOS override is outside the vocabulary");
     config.text_generation_mode =
         *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    if (resolve_generation_mode(config) != "ar")
+        throw internal::ConfigError("Gemma native generation requires autoregressive mode");
     config.use_chat_template = *internal::config_get<bool>(supplied, fields, "use_chat_template");
     config.enable_thinking = *internal::config_get<bool>(supplied, fields, "enable_thinking");
     config.system_prompt =
