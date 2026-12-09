@@ -1,0 +1,36 @@
+[
+  {
+    "model": "depth-anything-v2-small",
+    "task": "image_to_relative_depth",
+    "task_absolute": [],
+    "expected": {
+      "absolute": [
+        {
+          "metric": "depth_parity",
+          "suite": "depth-parity",
+          "gate": {
+            "min_correlation": 0.998,
+            "max_relative_error": 0.01
+          }
+        }
+      ]
+    }
+  },
+  {
+    "model": "depth-anything-v2-base-nvfp4",
+    "task": "image_to_relative_depth",
+    "task_absolute": [],
+    "expected": {
+      "absolute": [
+        {
+          "metric": "depth_parity",
+          "suite": "depth-parity",
+          "gate": {
+            "min_correlation": 0.989,
+            "max_relative_error": 0.035
+          }
+        }
+      ]
+    }
+  }
+]
