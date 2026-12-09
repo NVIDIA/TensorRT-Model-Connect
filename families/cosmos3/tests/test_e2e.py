@@ -164,8 +164,17 @@ def _rank_command(command, runtime_root, cp_size, rendezvous):
         mpirun = shutil.which("mpirun")
         assert mpirun, "selected Cosmos3 CP2 E2E requires mpirun"
         env["TRTMC_NCCL_RENDEZVOUS"] = str(rendezvous)
-        command = [mpirun, "--tag-output", "-x", "LD_LIBRARY_PATH", "-x", "TRTMC_NCCL_RENDEZVOUS",
-                   "-np", str(cp_size), *command]
+        command = [
+            mpirun,
+            "--tag-output",
+            "-x",
+            "LD_LIBRARY_PATH",
+            "-x",
+            "TRTMC_NCCL_RENDEZVOUS",
+            "-np",
+            str(cp_size),
+            *command,
+        ]
     return command, env
 
 
