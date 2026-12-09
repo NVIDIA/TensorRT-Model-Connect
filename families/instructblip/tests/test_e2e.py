@@ -132,13 +132,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
     helper_build = ["cmake", "--build", str(native_build), "--target", "instructblip_e2e"]
+    explicit_cli = os.environ.get("TRTMC_BINARY")
+    cli = Path(explicit_cli or native_build / "trtmc").resolve()
+    if not explicit_cli:
+        helper_build.append("trtmc")
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
             subprocess.run(helper_build, check=True, timeout=1800)
     consumer = native_build / "instructblip_e2e"
     sdk_consumer = native_build / "test_instructblip_sdk_public"
-    for helper in (consumer, sdk_consumer):
+    for helper in (consumer, sdk_consumer, cli):
         assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
     _check_tokenizers(root, consumer, tmp_path)
     images = _images()
@@ -177,7 +181,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                                     check=True, capture_output=True, text=True, timeout=600)
         public = json.loads(sdk_result.stdout.strip().splitlines()[-1])
         assert public == [{key: row[key] for key in ("text", "token_ids")} for row in expected]
-        cli = Path(os.environ.get("TRTMC_BINARY") or native_build / "trtmc").resolve()
         command = [str(cli), "run", str(bundle), "--runtime-root", str(runtime),
                    "--image", str(asset), "--prompt", case["test_prompt"],
                    "--max-new-tokens", str(case["max_new_tokens"])]
