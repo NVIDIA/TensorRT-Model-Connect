@@ -18,12 +18,14 @@
 #include "families/marian/runtime/plugin_helpers.h"
 #include "families/marian/runtime/runtime_config.h"
 #include "families/marian/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <cuda_runtime_api.h>
 #include <limits>
@@ -37,6 +39,30 @@
 namespace trtmc {
 
 namespace {
+
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Maximum target tokens; nonpositive uses 128"},
+    {"eos_token_id", ConfigKind::I64, std::nullopt,
+     "Stop token; omitted or negative uses checkpoint EOS"},
+    {"temperature", ConfigKind::F64, 1.0, "Nonnegative temperature; Marian selects argmax"},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Nonnegative cutoff; decoding remains greedy"},
+    {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]; decoding remains greedy"},
+    {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]; decoding remains greedy"},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed int32 seed; greedy decoding does not sample"},
+    {"repetition_penalty", ConfigKind::F64, 1.0, "Marian uses unpenalized logits"},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Raw encoder-decoder translation (auto or raw)"},
+};
+
+std::int32_t integer_option(internal::ConfigView config, std::string_view name) {
+    const auto v = *internal::config_get<std::int64_t>(config, fields, name);
+    if (v < INT32_MIN || v > INT32_MAX)
+        throw internal::ConfigError(std::string(name) + " must fit signed int32");
+    return static_cast<std::int32_t>(v);
+}
 
 struct MarianRuntimeConfig {
     int32_t hidden_size;
@@ -137,6 +163,11 @@ MarianRuntimeConfig parse_runtime_config(const std::string& text) {
         (config.precision != "fp16" && config.precision != "fp32")) {
         throw std::runtime_error("marian runtime.json contains invalid dimensions");
     }
+    for (const auto id :
+         {config.pad_token_id, config.eos_token_id, config.decoder_start_token_id}) {
+        if (id < 0 || id >= config.vocab_size)
+            throw std::runtime_error("marian runtime token ID outside vocabulary");
+    }
     return config;
 }
 
@@ -144,18 +175,34 @@ std::string tp_engine_section_name(int32_t rank) {
     return "engine.rank" + std::to_string(rank) + ".plan";
 }
 
-int32_t dim_at(const std::vector<int64_t>& shape, int32_t dim) {
-    if (dim < 0 || static_cast<std::size_t>(dim) >= shape.size())
-        return -1;
-    const auto value = shape[static_cast<std::size_t>(dim)];
-    if (value <= 0 || value > std::numeric_limits<int32_t>::max())
-        return -1;
-    return static_cast<int32_t>(value);
+void check_bound_tensor(const ITrtModule& module, const std::string& name,
+                        const std::vector<std::int64_t>& shape, bool input) {
+    if (!(input ? module.has_input(name) : module.has_output(name)) ||
+        module.tensor_dtype(name) != DType::kFloat32 || module.tensor_shape(name) != shape)
+        throw std::runtime_error("marian incompatible external buffer: " + name);
 }
 
-int32_t decoder_cache_row_width(const ITrtModule& module, const MarianRuntimeConfig& config) {
-    const int32_t from_engine = dim_at(module.tensor_shape("cache_k_0"), 1);
-    return from_engine > 0 ? from_engine : config.hidden_size;
+int32_t decoder_cache_row_width(const ITrtModule& decoder, const MarianRuntimeConfig& config) {
+    if (config.hidden_size % config.tensor_parallel_size != 0)
+        throw std::runtime_error("marian KV width is not divisible by tensor parallel size");
+    const auto width = config.hidden_size / config.tensor_parallel_size;
+    check_bound_tensor(decoder, "encoder_mask", {config.max_source_positions}, true);
+    for (int i = 0; i < config.decoder_layers; ++i) {
+        for (const char* kv : {"k", "v"}) {
+            const auto key = std::string(kv) + "_" + std::to_string(i);
+            check_bound_tensor(decoder, "cross_" + key,
+                               {config.max_source_positions, config.hidden_size}, true);
+            check_bound_tensor(decoder, "cache_" + key, {config.max_cache_length, width}, true);
+            check_bound_tensor(decoder, "present_" + key, {1, width}, false);
+        }
+    }
+    return width;
+}
+
+void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("marian cross-attention upload failed: ") +
+                                 cudaGetErrorString(status));
 }
 
 } // namespace
@@ -172,7 +219,7 @@ void validate_runtime_config_json(std::string_view json) {
 // MarianPipeline: encoder-decoder machine translation
 // ---------------------------------------------------------------------------
 
-class MarianPipeline final : public ITextGeneration {
+class MarianPipeline final : public internal::IModel, public internal::IConditionalTextGeneration {
   public:
     MarianPipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<MarianKvCache> cache, int32_t hidden_size,
@@ -192,27 +239,62 @@ class MarianPipeline final : public ITextGeneration {
                                   cross_kv_bytes_);
     }
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
-        if (!tokenizer_)
-            throw std::runtime_error("MarianPipeline: no tokenizer configured");
+    const char* task() const noexcept override { return kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IConditionalTextGeneration>(*this, fields)};
+    }
 
-        auto input_ids = tokenizer_->encode(prompt);
-        // Append EOS token if not already present (Marian convention)
-        if (input_ids.empty() || input_ids.back() != eos_token_id_)
+    TextResult run(const internal::ConditionalTextGenerationRequest& request,
+                   internal::ConfigView config) override {
+        using internal::config_get;
+        internal::validate_config(fields, config);
+        const auto requested = integer_option(config, "max_new_tokens");
+        const auto max_new = requested > 0 ? requested : 128;
+        const auto requested_eos =
+            config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1);
+        if (requested_eos < INT32_MIN || requested_eos >= vocab_size_)
+            throw internal::ConfigError("marian EOS token is outside the configured vocabulary");
+        const auto eos =
+            requested_eos < 0 ? eos_token_id_ : static_cast<std::int32_t>(requested_eos);
+        (void)integer_option(config, "seed");
+        const auto temperature = *config_get<double>(config, fields, "temperature");
+        const auto top_p = *config_get<double>(config, fields, "top_p");
+        const auto min_p = *config_get<double>(config, fields, "min_p");
+        const auto penalty = *config_get<double>(config, fields, "repetition_penalty");
+        const auto mode = *config_get<std::string_view>(config, fields, "generation_mode");
+        if (!std::isfinite(temperature) || temperature < 0 || integer_option(config, "top_k") < 0 ||
+            !(top_p >= 0 && top_p <= 1) || !(min_p >= 0 && min_p <= 1) || !std::isfinite(penalty) ||
+            penalty <= 0 || (mode != "auto" && mode != "raw"))
+            throw internal::ConfigError("marian requires valid raw greedy generation controls");
+
+        std::vector<std::int32_t> input_ids;
+        if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+            input_ids = tokenizer_->encode(std::string(*text));
+        } else {
+            const auto ids = std::get<Span<const std::int32_t>>(request.source);
+            if (!ids.empty() && (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) %
+                                                    alignof(std::int32_t)))
+                throw std::invalid_argument("marian source token storage must be aligned");
+            // The fixed encoder consumes the same source prefix as the text path.
+            const auto count = std::min(ids.size(), static_cast<std::size_t>(max_enc_seq_len_));
+            if (count)
+                input_ids.assign(ids.data(), ids.data() + count);
+        }
+        if (input_ids.size() > static_cast<std::size_t>(max_enc_seq_len_))
+            input_ids.resize(max_enc_seq_len_);
+        if (std::any_of(input_ids.begin(), input_ids.end(),
+                        [this](auto id) { return id < 0 || id >= vocab_size_; }))
+            throw std::invalid_argument("marian source token is outside the vocabulary");
+        if (input_ids.size() < static_cast<std::size_t>(max_enc_seq_len_) &&
+            (input_ids.empty() || input_ids.back() != eos_token_id_))
             input_ids.push_back(eos_token_id_);
 
         run_encoder(input_ids);
         setup_cross_attention();
-
-        int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
-        int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : eos_token_id_;
         auto output_ids = run_decoder(max_new, eos);
-
-        std::string text = tokenizer_->decode(output_ids);
-        return TextResult{std::move(text), std::move(output_ids)};
+        auto text = tokenizer_->decode(output_ids);
+        return {std::move(text), std::move(output_ids)};
     }
-
-    int32_t default_max_new_tokens() const override { return 128; }
 
   private:
     void run_encoder(const std::vector<int32_t>& input_ids) {
@@ -246,30 +328,32 @@ class MarianPipeline final : public ITextGeneration {
             throw std::runtime_error("MarianPipeline: encoder has no 'encoder_output'");
 
         auto& enc_out = it->second;
-        size_t enc_bytes = static_cast<size_t>(enc_out.numel()) * sizeof(float);
-        encoder_output_host_.resize(enc_out.numel());
-        std::memcpy(encoder_output_host_.data(), enc_out.data, enc_bytes);
+        if (!enc_out.data || enc_out.dtype != DType::kFloat32 ||
+            enc_out.shape != std::vector<int64_t>{max_enc_seq_len_, hidden_size_})
+            throw std::runtime_error("MarianPipeline: malformed encoder hidden states");
+        encoder_output_host_.resize(cross_kv_bytes_ / sizeof(float));
+        std::memcpy(encoder_output_host_.data(), enc_out.data, cross_kv_bytes_);
     }
 
     void setup_cross_attention() {
         for (int32_t i = 0; i < num_decoder_layers_; ++i) {
-            cudaMemcpyAsync(cross_k_ptrs_[static_cast<size_t>(i)].get(),
-                            encoder_output_host_.data(), cross_kv_bytes_, cudaMemcpyHostToDevice,
-                            stream_);
-            cudaMemcpyAsync(cross_v_ptrs_[static_cast<size_t>(i)].get(),
-                            encoder_output_host_.data(), cross_kv_bytes_, cudaMemcpyHostToDevice,
-                            stream_);
+            check_cuda(cudaMemcpyAsync(cross_k_ptrs_[static_cast<size_t>(i)].get(),
+                                       encoder_output_host_.data(), cross_kv_bytes_,
+                                       cudaMemcpyHostToDevice, stream_));
+            check_cuda(cudaMemcpyAsync(cross_v_ptrs_[static_cast<size_t>(i)].get(),
+                                       encoder_output_host_.data(), cross_kv_bytes_,
+                                       cudaMemcpyHostToDevice, stream_));
         }
-        cudaStreamSynchronize(stream_);
+        check_cuda(cudaStreamSynchronize(stream_));
 
         std::vector<float> enc_mask_host(static_cast<size_t>(max_enc_seq_len_), -1e9f);
         for (int32_t i = 0; i < actual_enc_len_; ++i)
             enc_mask_host[static_cast<size_t>(i)] = 0.0f;
         size_t mask_bytes = static_cast<size_t>(max_enc_seq_len_) * sizeof(float);
         marian::ensure_encoder_mask(enc_mask_device_, mask_bytes);
-        cudaMemcpyAsync(enc_mask_device_.get(), enc_mask_host.data(), mask_bytes,
-                        cudaMemcpyHostToDevice, stream_);
-        cudaStreamSynchronize(stream_);
+        check_cuda(cudaMemcpyAsync(enc_mask_device_.get(), enc_mask_host.data(), mask_bytes,
+                                   cudaMemcpyHostToDevice, stream_));
+        check_cuda(cudaStreamSynchronize(stream_));
 
         for (int32_t i = 0; i < num_decoder_layers_; ++i) {
             std::string ck_name = "cross_k_" + std::to_string(i);
@@ -324,10 +408,11 @@ class MarianPipeline final : public ITextGeneration {
             throw std::runtime_error("MarianPipeline: no 'logits' output");
 
         const auto& logits_tensor = it->second;
-        auto num_logits = logits_tensor.numel();
-        logits.resize(static_cast<size_t>(num_logits));
-        std::memcpy(logits.data(), logits_tensor.data,
-                    static_cast<size_t>(num_logits) * sizeof(float));
+        if (!logits_tensor.data || logits_tensor.dtype != DType::kFloat32 ||
+            logits_tensor.shape != std::vector<int64_t>{1, vocab_size_})
+            throw std::runtime_error("MarianPipeline: malformed decoder logits");
+        const auto* scores = static_cast<const float*>(logits_tensor.data);
+        logits.assign(scores, scores + vocab_size_);
 
         cache_->advance();
     }
