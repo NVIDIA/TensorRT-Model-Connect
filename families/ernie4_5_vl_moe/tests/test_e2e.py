@@ -161,7 +161,7 @@ def _video_cli(bundle, frame_paths, prompt, tokens):
 def _native(bundle, frames, prompt, directory, *, tokens):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    runner = build_dir / "families" / FAMILY / "ernie_vl_inference_test"
+    runner = build_dir / "families" / FAMILY / f"test_{FAMILY}_sdk_cpp"
     if not runner.is_file():
         raise FileNotFoundError(f"Build the family-owned Task runner: {runner}")
     frame_records = []
