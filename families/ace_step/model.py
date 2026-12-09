@@ -1,0 +1,152 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build the native ACE-Step v1.5 XL Turbo caption-to-music bundle."""
+
+import json
+from pathlib import Path
+
+from tensorrt_model_connect.model_support import load_model_metadata
+
+from .support import describe
+
+_TEXT_CONFIG = {
+    "model_type": "qwen3",
+    "hidden_size": 1024,
+    "num_hidden_layers": 28,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "intermediate_size": 3072,
+    "rope_theta": 1000000,
+    "rms_norm_eps": 1e-6,
+    "vocab_size": 151669,
+    "attention_bias": False,
+}
+_DIT_CONFIG = {
+    "_class_name": "AceStepTransformer1DModel",
+    "is_turbo": True,
+    "patch_size": 2,
+    "in_channels": 192,
+    "audio_acoustic_hidden_dim": 64,
+    "encoder_hidden_size": 2048,
+    "hidden_size": 2560,
+    "num_hidden_layers": 32,
+    "layer_types": ["sliding_attention", "full_attention"] * 16,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "rope_theta": 1000000,
+    "rms_norm_eps": 1e-6,
+    "sliding_window": 128,
+    "attention_bias": False,
+    "intermediate_size": 9728,
+}
+_CONDITION_CONFIG = {
+    "_class_name": "AceStepConditionEncoder",
+    "hidden_size": 2048,
+    "text_hidden_dim": 1024,
+    "timbre_hidden_dim": 64,
+    "intermediate_size": 6144,
+    "num_lyric_encoder_hidden_layers": 8,
+    "num_timbre_encoder_hidden_layers": 4,
+    "layer_types": None,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "sliding_window": 128,
+    "rope_theta": 1000000,
+    "rms_norm_eps": 1e-6,
+    "attention_bias": False,
+}
+_VAE_CONFIG = {
+    "_class_name": "AutoencoderOobleck",
+    "audio_channels": 2,
+    "decoder_channels": 128,
+    "decoder_input_channels": 64,
+    "downsampling_ratios": [2, 4, 4, 6, 10],
+    "channel_multiples": [1, 2, 4, 8, 16],
+    "sampling_rate": 48000,
+}
+_SCHEDULER_CONFIG = {
+    "_class_name": "FlowMatchEulerDiscreteScheduler",
+    "invert_sigmas": False,
+    "num_train_timesteps": 1,
+    "shift": 1.0,
+    "shift_terminal": None,
+    "stochastic_sampling": False,
+    "use_beta_sigmas": False,
+    "use_dynamic_shifting": False,
+    "use_exponential_sigmas": False,
+    "use_karras_sigmas": False,
+}
+_EMPTY_LYRIC = "# Languages\nen\n\n# Lyric\n<|endoftext|>"
+
+
+def _validate_snapshot(root: Path) -> None:
+    if describe(load_model_metadata(root)) is None:
+        raise ValueError("expected the ACE-Step v1.5 XL Turbo Diffusers checkpoint")
+    configs = {
+        "text_encoder/config.json": _TEXT_CONFIG,
+        "transformer/config.json": _DIT_CONFIG,
+        "condition_encoder/config.json": _CONDITION_CONFIG,
+        "vae/config.json": _VAE_CONFIG,
+        "scheduler/scheduler_config.json": _SCHEDULER_CONFIG,
+    }
+    for file, expected in configs.items():
+        actual = json.loads((root / file).read_text(encoding="utf-8"))
+        for name, value in expected.items():
+            if name not in actual or actual[name] != value:
+                raise ValueError(f"unsupported ACE-Step checkpoint setting {file}:{name}")
+
+
+def _validate_request(request) -> None:
+    if (request.task, request.backend, request.precision) != ("text_to_audio", "trt", "bf16"):
+        raise ValueError("ACE-Step XL Turbo requires text_to_audio, trt, and bf16")
+    if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
+        1,
+        1,
+        1,
+    ):
+        raise ValueError("ACE-Step XL Turbo supports single-device, single-request execution")
+    if request.max_sequence_length not in (None, 256):
+        raise ValueError("ACE-Step XL Turbo uses a 256-token caption profile")
+    if request.quantization not in (None, "none") or request.fp32_layers:
+        raise ValueError("ACE-Step XL Turbo has no quantized or per-layer precision variants")
+    if request.dynamic_kv_cache or any(
+        value is not None
+        for value in (
+            request.image_height,
+            request.image_width,
+            request.video_num_frames,
+            request.mtp_seq_len,
+            request.graph_transform,
+        )
+    ):
+        raise ValueError("unsupported ACE-Step XL Turbo build option")
+
+
+def build(request, writer) -> None:
+    """Serialize conditioner, one Euler step, and the stereo VAE decoder."""
+    _validate_request(request)
+    root = Path(request.model_dir)
+    _validate_snapshot(root)
+    from tokenizers import Tokenizer
+
+    from .engines import build_conditioner, build_decoder, build_flow
+
+    tokenizer_path = root / "tokenizer/tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    lyrics = tokenizer.encode(_EMPTY_LYRIC).ids
+    pad = tokenizer.token_to_id("<|endoftext|>")
+    if not lyrics or pad is None:
+        raise ValueError("ACE-Step tokenizer has no usable lyric sequence or pad token")
+    writer.set_header(family="ace_step", task=request.task, backend=request.backend)
+    writer.add_bytes("tokenizer.json", tokenizer_path.read_bytes())
+    writer.add_json("runtime.json", {"lyric_tokens": len(lyrics), "pad_token": pad})
+    with writer.open_section("conditioner.plan") as section:
+        build_conditioner(root, section, lyrics, request.verbose)
+    with writer.open_section("flow.plan") as section:
+        build_flow(root, section, len(lyrics), request.verbose)
+    with writer.open_section("decoder.plan") as section:
+        build_decoder(root, section, request.verbose)
