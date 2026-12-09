@@ -19,7 +19,7 @@ def test_intermediate_width_is_explicit():
 
 
 def test_reject_unsupported_profiles(tmp_path):
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "falcon_mamba", "text_generation", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "falcon_mamba", "text_continuation", "fp32")
     for update in ({"precision": "fp16"}, {"task": "encoding"}, {"max_batch_size": 2},
                    {"tensor_parallel_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):

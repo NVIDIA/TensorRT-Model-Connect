@@ -4,7 +4,7 @@
   "hf_revision": "32e6aa438302dfac0af01c357d268d631c3467ab",
   "bundle": "tiny-falcon-mamba.bundle",
   "family": "falcon_mamba",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 256,
@@ -14,8 +14,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
-      "prompts": [
-        "The capital of France is",
+      "prompt": "The capital of France is",
+      "additional_prompts": [
         "A quick brown fox jumps over the lazy dog."
       ]
     }
