@@ -95,7 +95,7 @@ def check_tokenizers(root, native_build, tmp_path):
         assert actual[name] == [tokenizer.encode(text) for text in texts]
 
 
-def reference(root, case, initial, tmp_path):
+def reference(root, case, inputs, initial, tmp_path):
     import torch
     import diffusers
     from diffusers import ModularPipeline
@@ -113,14 +113,14 @@ def reference(root, case, initial, tmp_path):
     pipe.to("cuda")
     results = []
     with torch.inference_mode(), sdpa_kernel(SDPBackend.MATH):
-        for i, prompt in enumerate(case["prompts"]):
+        for i, data in enumerate(inputs):
             output = pipe(
-                prompt=prompt,
-                negative_prompt=case["negative_prompts"][i],
+                prompt=data["prompt"],
+                negative_prompt=data["negative_prompt"],
                 height=MANIFEST["image_height"],
                 width=MANIFEST["image_width"],
                 max_sequence_length=MANIFEST["max_sequence_length"],
-                num_inference_steps=case["steps"][i],
+                num_inference_steps=data["num_steps"],
                 latents=torch.from_numpy(initial[i]).cuda(),
                 output_type="np",
             )
@@ -151,16 +151,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, checkpoint_identity = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "anima_e2e", "anima_tokenizer"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "anima"
     assert (runtime / "libtrtmc_model_anima.so").is_file()
     check_tokenizers(root, native_build, tmp_path)
+    inputs = [
+        {"prompt": case["test_prompt"], "negative_prompt": case["negative_prompt"],
+         "num_steps": case["num_steps"], "seed": case["seed"]},
+        *case["additional_inputs"],
+    ]
     initial = [
         np.random.default_rng(seed).standard_normal((1, 16, 1, 8, 8), dtype=np.float32)
-        for seed in case["seeds"]
+        for seed in (item["seed"] for item in inputs)
     ]
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
@@ -168,7 +169,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         dict(model_dir=str(root), **checkpoint_identity),
     )
     with evidence_stage("reference"):
-        expected = reference(root, case, initial, tmp_path)
+        expected = reference(root, case, inputs, initial, tmp_path)
     np.testing.assert_array_equal(
         np.fromfile(expected[0], np.float32), np.fromfile(expected[-1], np.float32)
     )
@@ -189,14 +190,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             )
         )
     requests = []
-    for i, prompt in enumerate(case["prompts"]):
+    for i, data in enumerate(inputs):
         path = tmp_path / f"initial-{i}.f32"
         initial[i].tofile(path)
         requests.append(
             dict(
-                prompt=prompt,
-                negative_prompt=case["negative_prompts"][i],
-                steps=case["steps"][i],
+                prompt=data["prompt"],
+                negative_prompt=data["negative_prompt"],
+                steps=data["num_steps"],
                 guidance_scale=case["guidance_scale"],
                 initial_file=str(path),
             )
@@ -205,7 +206,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
         command = [
-            str(native_build / "anima_e2e"),
+            str(native_build / "test_anima_sdk_cpp"),
             str(bundle),
             str(runtime),
             str(inputs),
@@ -238,11 +239,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--runtime-root",
             str(runtime),
             "--prompt",
-            case["prompts"][0],
+            case["test_prompt"],
             "--initial-latents-raw",
             requests[0]["initial_file"],
             "--num-steps",
-            str(case["steps"][0]),
+            str(case["num_steps"]),
             "--guidance-scale",
             str(case["guidance_scale"]),
             "--height",

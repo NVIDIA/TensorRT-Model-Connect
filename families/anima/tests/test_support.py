@@ -7,5 +7,5 @@ from families.anima.support import describe
 def test_anima_owner():
     metadata = ModelMetadata(config={}, model_index={"_class_name": "AnimaModularPipeline"})
     family, support = resolve_family(metadata)
-    assert family == "anima" and support.default_task == "image_generation"
+    assert family == "anima" and support.default_task == "text_to_image"
     assert describe(ModelMetadata(config={}, model_index={"_class_name": "OtherPipeline"})) is None
