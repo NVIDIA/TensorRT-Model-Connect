@@ -17,10 +17,13 @@ add_library(trtmc_model_kandinsky6 SHARED
 # Host RNG, PiFlow rollout, and image resampling mirror reference IEEE float rounding.
 set_source_files_properties(
   image_io.cpp
-  piflow_scheduler.cpp
   pipeline.cpp
   torch_random.cpp
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+)
+set_source_files_properties(
+  piflow_scheduler.cpp
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-frounding-math"
 )
 
 target_include_directories(trtmc_model_kandinsky6
@@ -64,7 +67,10 @@ if(TRTMC_BUILD_TESTS)
     tokenizer.cpp
     torch_random.cpp
   )
-  target_compile_definitions(test_kandinsky6_host PRIVATE TRTMC_KANDINSKY6_ENABLE_PNG_IO=1)
+  target_compile_definitions(test_kandinsky6_host PRIVATE
+    TRTMC_KANDINSKY6_ENABLE_PNG_IO=1
+    TRTMC_KANDINSKY6_TEST_WORK_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+  )
   target_include_directories(test_kandinsky6_host PRIVATE
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/core/runtime/include
@@ -76,7 +82,7 @@ if(TRTMC_BUILD_TESTS)
     ZLIB::ZLIB
   )
   target_compile_options(test_kandinsky6_host PRIVATE
-    -Wall -Wextra -Wpedantic -Werror -ffp-contract=off
+    -Wall -Wextra -Wpedantic -Werror -ffp-contract=off -frounding-math
   )
   set_target_properties(test_kandinsky6_host PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

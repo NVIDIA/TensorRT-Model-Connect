@@ -329,6 +329,21 @@ def test_safetensors_store_detects_truncated_and_mismatched_shards(tmp_path: Pat
     with pytest.raises(ValueError, match="Invalid tensor shape"):
         checkpoint.SafetensorsStore(bad_zero)
 
+    # Zero dimension AFTER an overflowing prefix `[2**32, 2**32, 0]` must fail left-to-right product!
+    bad_prefix_zero = tmp_path / "bad_prefix_zero"
+    bad_prefix_zero.mkdir()
+    bpz_hdr = json.dumps(
+        {
+            "empty": {"dtype": "F32", "shape": [1 << 32, 1 << 32, 0], "data_offsets": [0, 0]},
+            "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
+        }
+    ).encode("utf-8")
+    (bad_prefix_zero / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(bpz_hdr)) + bpz_hdr + b"\x00" * 8
+    )
+    with pytest.raises(ValueError, match="Invalid tensor shape"):
+        checkpoint.SafetensorsStore(bad_prefix_zero)
+
 
 def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merges(
     tmp_path: Path,
@@ -486,6 +501,79 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
     )
     with pytest.raises(ValueError, match="fast_tokenizer_files"):
         checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+
+    # Restore a valid non-duplicate merge list and verify the baseline passes first!
+    tok_doc["model"]["merges"] = [f"{a_sym} {a_sym}"]
+    (tok_dir / "tokenizer.json").write_text(json.dumps(tok_doc), encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+
+    # Explicit null `fast_tokenizer_files`, explicit `tokenizer_file`, null/string `added_tokens_decoder`,
+    # and legacy `added_tokens.json` sidecar must each fail with their specific metadata diagnostic!
+    for bad_cfg, expected_err in (
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "fast_tokenizer_files": None,
+            },
+            "fast_tokenizer_files",
+        ),
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "tokenizer_file": "tokenizer.json",
+            },
+            "tokenizer_file",
+        ),
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "added_tokens_decoder": None,
+            },
+            "added_tokens_decoder",
+        ),
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "added_tokens_decoder": {
+                    str(vocab_size - 1): "<|startoftext|>",
+                    str(vocab_size): "<|endoftext|>",
+                },
+            },
+            "special token must equal",
+        ),
+    ):
+        (tok_dir / "tokenizer_config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_err):
+            checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {"tokenizer_class": "CLIPTokenizer", "do_lower_case": True, "model_max_length": 77}
+        ),
+        encoding="utf-8",
+    )
+    (tok_dir / "added_tokens.json").write_text('{"extra": 1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="added_tokens.json"):
+        checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+    (tok_dir / "added_tokens.json").unlink()
 
 
 def test_bounded_json_read_qwen_base_vocab_and_fix_modulation_shapes(tmp_path: Path) -> None:

@@ -92,9 +92,10 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
         "temporal_patch_size",
     )
     q_rs_raw = q_raw["rope_scaling"]
-    q_theta_raw = (
-        q_rs_raw["rope_theta"] if "rope_theta" in q_rs_raw else q_raw.get("rope_theta", 1000000.0)
-    )
+    nested_theta = q_rs_raw.get("rope_theta")
+    q_theta_raw = nested_theta if nested_theta is not None else q_raw.get("rope_theta", 1000000.0)
+    nested_rtype = q_rs_raw.get("rope_type")
+    eff_rtype = str(nested_rtype if nested_rtype is not None else q_rs_raw.get("type", "mrope"))
     qwen_cfg = Qwen2_5_VLConfig(
         vocab_size=int(q_raw["vocab_size"]),
         hidden_size=int(q_raw["hidden_size"]),
@@ -105,7 +106,7 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
         rms_norm_eps=float(q_raw.get("rms_norm_eps", 1e-5)),
         rope_theta=float(q_theta_raw),
         rope_scaling={
-            "type": str(q_rs_raw.get("rope_type", q_rs_raw.get("type", "mrope"))),
+            "type": eff_rtype,
             "mrope_section": [int(v) for v in q_rs_raw["mrope_section"]],
         },
         hidden_act=str(q_raw.get("hidden_act", "silu")),

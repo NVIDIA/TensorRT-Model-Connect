@@ -792,15 +792,19 @@ def test_kandinsky6_e2e(case_name: str, request, tmp_path: Path, tmp_path_factor
         mid_f = (num_f + 1) // 2
         native_npz_0 = tmp_path / "native-frames-part0.npz"
         native_npz_1 = tmp_path / "native-frames-part1.npz"
+        native_npz_full = tmp_path / "native-frames-full.npz"
         ref_npz_0 = tmp_path / "reference-frames-part0.npz"
         ref_npz_1 = tmp_path / "reference-frames-part1.npz"
+        ref_npz_full = tmp_path / "reference-frames-full.npz"
         _write_wav_f32(ref_wav, expected_audio, ref_sr)
 
         sample_idx = sorted({0, num_f // 4, num_f // 2, (3 * num_f) // 4, num_f - 1})
         np.savez_compressed(native_npz_0, frames=np.asarray(actual_video[:mid_f], dtype=np.float32))
         np.savez_compressed(native_npz_1, frames=np.asarray(actual_video[mid_f:], dtype=np.float32))
+        np.savez_compressed(native_npz_full, frames=np.asarray(actual_video, dtype=np.float32))
         np.savez_compressed(ref_npz_0, frames=np.asarray(expected_video[:mid_f], dtype=np.float32))
         np.savez_compressed(ref_npz_1, frames=np.asarray(expected_video[mid_f:], dtype=np.float32))
+        np.savez_compressed(ref_npz_full, frames=np.asarray(expected_video, dtype=np.float32))
 
         if evidence_enabled():
             for out_gif, vid in ((native_gif, actual_video), (ref_gif, expected_video)):
@@ -892,8 +896,8 @@ def test_kandinsky6_e2e(case_name: str, request, tmp_path: Path, tmp_path_factor
                 "label": f"{case['name']} full_video",
                 "scope": "independent_reference",
                 "enforced": True,
-                "native": native_gif,
-                "reference": ref_gif,
+                "native": native_npz_full,
+                "reference": ref_npz_full,
                 "checks": [
                     {
                         "name": "full_video_psnr",

@@ -160,6 +160,8 @@ def populate_qwen_chunk(
 
 
 def populate_clip_encoder(g: Graph, cfg: ClipTextConfig, store: SafetensorsStore) -> None:
+    """Build `clip.plan` as an explicit FP32 precision component (see `families/kandinsky6/README.md`)
+    emitting BF16 `pooled_embeds` to match the DiT text-conditioning input contract."""
     trt = g.trt
     seq_len = cfg.max_position_embeddings
     pfx = "text_model." if "text_model.embeddings.token_embedding.weight" in store.headers else ""

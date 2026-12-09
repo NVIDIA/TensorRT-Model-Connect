@@ -479,15 +479,21 @@ class SafetensorsStore:
                     raise ValueError(f"Invalid data_offsets for {name!r} in {path}")
                 span_bytes = offsets[1] - offsets[0]
                 elem_bytes = _DTYPE_ELEMENT_BYTES[dtype]
-                if any(d == 0 for d in shape):
-                    numel = 0
-                else:
-                    max_elems = span_bytes // elem_bytes
-                    numel = 1
-                    for d in shape:
-                        if numel > max_elems // d:
-                            raise ValueError(f"Byte span mismatch for {name!r} in {path}")
-                        numel *= d
+                # Match safetensors 0.8.0 left-to-right checked `usize` product before any zero-dim
+                # shortcut so shapes like `[2**32, 2**32, 0]` fail header validation early.
+                i64_max = (1 << 63) - 1
+                max_elems = span_bytes // elem_bytes
+                has_zero = any(d == 0 for d in shape)
+                numel = 1
+                for d in shape:
+                    if d == 0:
+                        numel = 0
+                        break
+                    if numel > i64_max // d:
+                        raise ValueError(f"Invalid tensor shape {shape!r} for {name!r} in {path}")
+                    if not has_zero and numel > max_elems // d:
+                        raise ValueError(f"Byte span mismatch for {name!r} in {path}")
+                    numel *= d
                 expected_bytes = numel * elem_bytes
                 if span_bytes != expected_bytes:
                     raise ValueError(f"Byte span mismatch for {name!r} in {path}")
@@ -569,11 +575,14 @@ def _validate_qwen_tokenizer(root: Path, vocab_size: int) -> bytes:
         "right",
     ):
         raise ValueError("Qwen tokenizer must use right padding and right truncation")
-    if tok_cfg.get("fast_tokenizer_files") is not None or tok_cfg.get("tokenizer_file") not in (
-        None,
-        "tokenizer.json",
+    if (
+        "fast_tokenizer_files" in tok_cfg
+        or "tokenizer_file" in tok_cfg
+        or (tok_dir / "added_tokens.json").exists()
     ):
-        raise ValueError("Qwen tokenizer must not select alternate fast_tokenizer_files")
+        raise ValueError(
+            "Qwen tokenizer must not configure fast_tokenizer_files, tokenizer_file, or added_tokens.json"
+        )
     q_pad_tok = tok_cfg.get("pad_token")
     if q_pad_tok is not None and not (
         q_pad_tok == "<|endoftext|>"
@@ -754,16 +763,23 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
         or tok_cfg.get("truncation_side", "right") != "right"
     ):
         raise ValueError("CLIP tokenizer_2 must use right padding and right truncation")
-    if tok_cfg.get("fast_tokenizer_files") is not None or tok_cfg.get("tokenizer_file") not in (
-        None,
-        "tokenizer.json",
+    if (
+        "fast_tokenizer_files" in tok_cfg
+        or "tokenizer_file" in tok_cfg
+        or (tok_dir / "added_tokens.json").exists()
     ):
-        raise ValueError("CLIP tokenizer_2 must not select alternate fast_tokenizer_files")
+        raise ValueError(
+            "CLIP tokenizer_2 must not configure fast_tokenizer_files, tokenizer_file, or added_tokens.json"
+        )
 
     def _check_clip_tok_entry(
-        tok_v: Any, expected_tok: str, *, expected_norm: bool | None = None
+        tok_v: Any,
+        expected_tok: str,
+        *,
+        expected_norm: bool | None = None,
+        require_added_token_obj: bool = False,
     ) -> None:
-        if tok_v is None or tok_v == expected_tok:
+        if not require_added_token_obj and (tok_v is None or tok_v == expected_tok):
             return
         if not isinstance(tok_v, dict) or tok_v.get("content") != expected_tok:
             raise ValueError(f"CLIP tokenizer_2 special token must equal {expected_tok!r}")
@@ -806,15 +822,25 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
             _check_clip_tok_entry(sp_map.get(ek), "<|endoftext|>", expected_norm=False)
     if tok_cfg.get("split_special_tokens", False) is not False:
         raise ValueError("CLIP tokenizer_2 split_special_tokens=true is not supported")
-    at_dec = tok_cfg.get("added_tokens_decoder")
-    if at_dec is not None:
+    if "added_tokens_decoder" in tok_cfg:
+        at_dec = tok_cfg["added_tokens_decoder"]
         if not isinstance(at_dec, dict) or set(at_dec.keys()) != {
             str(vocab_size - 2),
             str(vocab_size - 1),
         }:
             raise ValueError("CLIP tokenizer_2 added_tokens_decoder disagrees with BOS/EOS IDs")
-        _check_clip_tok_entry(at_dec[str(vocab_size - 2)], "<|startoftext|>", expected_norm=True)
-        _check_clip_tok_entry(at_dec[str(vocab_size - 1)], "<|endoftext|>", expected_norm=False)
+        _check_clip_tok_entry(
+            at_dec[str(vocab_size - 2)],
+            "<|startoftext|>",
+            expected_norm=True,
+            require_added_token_obj=True,
+        )
+        _check_clip_tok_entry(
+            at_dec[str(vocab_size - 1)],
+            "<|endoftext|>",
+            expected_norm=False,
+            require_added_token_obj=True,
+        )
     if require_int(tok_cfg, "model_max_length", default=CLIP_SEQ_LEN) != max_pos:
         raise ValueError(
             "CLIP tokenizer_config.json model_max_length disagrees with text_encoder_2"

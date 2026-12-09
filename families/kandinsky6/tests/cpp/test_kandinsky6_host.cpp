@@ -13,10 +13,12 @@
 
 #include <cfenv>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
@@ -26,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -291,6 +294,43 @@ void test_piflow_and_image_contracts() {
     check(s35 == s35_tz && s35 == s4 && s35 != s3,
           "FP32 substep product rounds eps=0.3 * 5 = 3.5F to 4 substeps under both FPU modes");
 
+    // PiFlow interval geometry (`segment_arg`, `policy_raw_dst`, `policy_seg`) must ALSO run under
+    // `FE_TONEAREST`: 1-step schedule with `shift=2`, `eps=0.2`, `substeps=5`, `sample=0.5`, and
+    // `vel={2.40625, -0.90625, -2.21875, 2.84375}` yields BF16 `0x3f33` under both caller modes!
+    PiflowScheduler intv_sched(1000, 2.0F, 4, 0.2F, 1.0F, 5);
+    const auto intv_s = intv_sched.make_schedule(1);
+    std::uint16_t iv_near = float_to_bf16(0.5F), iv_tz = iv_near;
+    const std::vector<float> iv_vel = {2.40625F, -0.90625F, -2.21875F, 2.84375F};
+    std::fesetround(FE_TONEAREST);
+    intv_sched.step_bf16(iv_vel.data(), &iv_near, 1, 1, intv_s, 0);
+    std::fesetround(FE_TOWARDZERO);
+    intv_sched.step_bf16(iv_vel.data(), &iv_tz, 1, 1, intv_s, 0);
+    std::fesetround(orig_rm);
+    check(iv_near == 0x3F33U && iv_tz == 0x3F33U,
+          "PiFlow interval + rollout matches BF16 0x3f33 independent of caller rounding mode");
+
+    // `make_schedule` must also run under `FE_TONEAREST` so caller rounding mode never changes
+    // `raw_timesteps` or `sigmas`, AND zero-weight unused `x0_grid` overflow (`0 * Inf`) must not
+    // turn a finite 1-substep rollout into NaN!
+    std::fesetround(FE_TONEAREST);
+    const auto sched_near = sched.make_schedule(10);
+    std::fesetround(FE_TOWARDZERO);
+    const auto sched_tz = sched.make_schedule(10);
+    std::fesetround(orig_rm);
+    check(sched_near.raw_timesteps == sched_tz.raw_timesteps &&
+              sched_near.sigmas == sched_tz.sigmas && sched_near.timesteps == sched_tz.timesteps,
+          "make_schedule is invariant under caller FPU rounding mode");
+
+    PiflowScheduler zero_wt_sched(1000, 1.0F, 2, 1.0e-6F, 1.0F, 1);
+    const auto zw_s = zero_wt_sched.make_schedule(1);
+    std::uint16_t zw_samp = float_to_bf16(-3.0e38F);
+    // At s=0 (1 substep), rel=1 -> w0=0.0, w1=1.0: unused v[0]=+3e38 would overflow
+    // `x_src - sigma * v[0]` to -Inf while active v[1]=0 keeps x0_grid[1]=-3e38 finite!
+    const std::vector<float> zw_vel = {3.0e38F, 0.0F};
+    zero_wt_sched.step_bf16(zw_vel.data(), &zw_samp, 1, 1, zw_s, 0);
+    check(std::isfinite(bf16_to_float(zw_samp)),
+          "Zero-weight unused grid point overflow does not poison finite PiFlow rollout");
+
     // Near-FLT_MAX FP32 rollout (`x_t ~ 3.395e38F`: strictly finite in FP32 `< FLT_MAX`, yet above
     // BF16 rounding midpoint `3.38953139e38F`) must fail with BF16-specific overflow diagnostic!
     PiflowScheduler one_sub_sched(1000, 1.0F, 2, 1.0e-6F, 1.0F, 1);
@@ -425,8 +465,7 @@ void test_piflow_and_image_contracts() {
               std::fabs(tall_out[2U * 512U * 512U + 116U * 512U + 294U] - exp_tall_px) < 1e-6F,
           "640x1600 -> 512x512 Lanczos matches Pillow 13 V-then-H byte 9 (vs H-then-V 39)");
 
-    // Nonblocking `read_rgb_image_file` must reject non-regular paths (`/dev/null` char device and
-    // `.` directory) immediately with a not-a-regular-file diagnostic and zero filesystem writes!
+    // 1. File-type rejection on character device (`/dev/null`) and directory (`.`):
     for (const char* non_reg : {"/dev/null", "."}) {
         bool rejected_non_regular = false;
         try {
@@ -438,6 +477,64 @@ void test_piflow_and_image_contracts() {
         check(rejected_non_regular,
               "Non-regular path must be rejected nonblocking with not-a-regular-file diagnostic");
     }
+
+#ifdef TRTMC_KANDINSKY6_TEST_WORK_DIR
+    // 2. Separate nonblocking named-pipe test rooted in the configured CMake build directory
+    // (`TRTMC_KANDINSKY6_TEST_WORK_DIR`), letting cleanup run before `check()` reports failure!
+    {
+        std::string dir_tpl = std::string(TRTMC_KANDINSKY6_TEST_WORK_DIR) + "/k6_fifo_XXXXXX";
+        char* created_dir = ::mkdtemp(dir_tpl.data());
+        check(created_dir != nullptr, "mkdtemp in CMake build dir succeeded");
+        bool child_exited = false;
+        int wstatus = 0;
+        {
+            const std::string fifo_dir(created_dir);
+            const std::string fifo_path = fifo_dir + "/writerless.png";
+            struct WorkDirFifoCleanup {
+                std::string fifo;
+                std::string dir;
+                ~WorkDirFifoCleanup() noexcept {
+                    (void)::unlink(fifo.c_str());
+                    (void)::rmdir(dir.c_str());
+                }
+            } cleanup_fifo{fifo_path, fifo_dir};
+            if (::mkfifo(fifo_path.c_str(), 0600) == 0) {
+                const pid_t child = ::fork();
+                if (child == 0) {
+                    try {
+                        (void)read_rgb_image_file(fifo_path);
+                    } catch (const std::invalid_argument& ex) {
+                        if (std::string_view(ex.what()).find("not a regular file") !=
+                            std::string_view::npos) {
+                            _exit(0);
+                        }
+                        _exit(3);
+                    } catch (...) {
+                        _exit(4);
+                    }
+                    _exit(2);
+                } else if (child > 0) {
+                    for (int poll_i = 0; poll_i < 150; ++poll_i) {
+                        const pid_t wr = ::waitpid(child, &wstatus, WNOHANG);
+                        if (wr == child) {
+                            child_exited = true;
+                            break;
+                        }
+                        const timespec req_ts{0, 10'000'000L}; // 10 ms
+                        (void)::nanosleep(&req_ts, nullptr);
+                    }
+                    if (!child_exited) {
+                        (void)::kill(child, SIGKILL);
+                        (void)::waitpid(child, &wstatus, 0);
+                    }
+                }
+            }
+        }
+        check(child_exited, "read_rgb_image_file blocked on writerless FIFO (O_NONBLOCK missing)");
+        check(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+              "Child rejected writerless FIFO nonblocking with not-a-regular-file diagnostic");
+    }
+#endif
 
     // In-memory lossless PNG encode/decode round-trip (zero temporary files!)
     std::vector<float> grad(8 * 12 * 3, 0.0F);

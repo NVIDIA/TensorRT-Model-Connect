@@ -620,6 +620,7 @@ def test_qwen_rmsnorm_rounds_before_weight_and_causal_replicate_pad_matches_f_pa
             intermediate_size=64,
             num_hidden_layers=2,
             num_attention_heads=4,
+            head_dim=8,
             max_position_embeddings=77,
             layer_norm_eps=1e-5,
             bos_token_id=62,
