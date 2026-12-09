@@ -43,15 +43,9 @@ void validate_target(const nlohmann::json& target) {
     if (uname(&host) != 0)
         throw std::runtime_error("Cannot identify Qwen4-MoE Edge runtime host");
     std::ifstream release("/etc/os-release");
-    std::string line, os_version;
-    while (std::getline(release, line)) {
-        if (line.rfind("VERSION_ID=", 0) == 0) {
-            os_version = line.substr(11);
-            if (os_version.size() >= 2 && os_version.front() == char(34) &&
-                os_version.back() == char(34))
-                os_version = os_version.substr(1, os_version.size() - 2);
-        }
-    }
+    if (!release)
+        release.open("/usr/lib/os-release");
+    const auto version = os_version(release, host.release);
     int device = 0, cuda_version = 0;
     check_cuda(cudaGetDevice(&device));
     check_cuda(cudaRuntimeGetVersion(&cuda_version));
@@ -63,7 +57,7 @@ void validate_target(const nlohmann::json& target) {
         "." + std::to_string(trt_version % 100) + "." + std::to_string(getInferLibBuildVersion());
     const std::string cuda =
         std::to_string(cuda_version / 1000) + "." + std::to_string((cuda_version % 1000) / 10);
-    if (target.at("os") != "linux" || target.at("os_version") != os_version ||
+    if (target.at("os") != "linux" || target.at("os_version") != version ||
         target.at("arch") != host.machine || target.at("sm") != gpu.major * 10 + gpu.minor ||
         target.at("cuda_version") != cuda || target.at("tensorrt_version") != trt)
         throw std::runtime_error(
@@ -230,10 +224,8 @@ class Model final : public api::IModel,
   public:
     Model(const BundleReader& bundle, const nlohmann::json& marker)
         : task_(bundle.info().task), artifacts_(bundle, marker), plugin_(load_plugin()),
-          runtime_(make_runtime(artifacts_, marker, stream_.get())),
-          generation_capacity_(marker.at("max_sequence_length").get<int>() -
-                               decode_reserve(marker)),
-          input_limit_(marker.at("max_input_length")), vocab_(marker.at("vocab_size")) {}
+          runtime_(make_runtime(artifacts_, marker, stream_.get())), budgets_(marker),
+          vocab_(marker.at("vocab_size")) {}
     ~Model() { cudaStreamSynchronize(stream_.get()); }
     const char* task() const noexcept override { return task_.c_str(); }
     std::vector<api::TaskInstance> task_bindings() override {
@@ -253,11 +245,10 @@ class Model final : public api::IModel,
         } else {
             const auto ids = std::get<Span<const std::int32_t>>(input.prefix);
             if (opts.use_chat_template || ids.empty() ||
-                ids.size() > static_cast<size_t>(input_limit_) ||
+                ids.size() > static_cast<size_t>(budgets_.input_limit()) ||
                 std::any_of(ids.begin(), ids.end(),
                             [this](int id) { return id < 0 || id >= vocab_; }))
                 throw std::invalid_argument("Invalid Qwen4 pre-tokenized prefix");
-            req.maxGenerateLength = budget_for(static_cast<int>(ids.size()), opts);
             req.preTokenizedInputIds.emplace_back(ids.begin(), ids.end());
         }
         return execute(std::move(req), opts);
@@ -272,18 +263,12 @@ class Model final : public api::IModel,
     }
 
   private:
-    int budget_for(int prompt, const generation::RunOptions& opts) const {
-        if (prompt < 1 || prompt > input_limit_ || prompt >= generation_capacity_)
-            throw std::invalid_argument("Qwen4 prompt exceeds Edge generation capacity");
-        const int remaining = generation_capacity_ - prompt;
-        const int budget = opts.max_new_tokens.value_or(std::min(128, remaining));
-        if (budget > remaining)
-            throw std::invalid_argument(
-                "Qwen4 prompt and requested generation exceed Edge capacity");
-        return budget;
-    }
     TextResult execute(trt_edgellm::rt::LLMGenerationRequest req,
                        const generation::RunOptions& opts) {
+        const int capacity = budgets_.select(req);
+        if (!req.preTokenizedInputIds.empty())
+            req.maxGenerateLength = budgets_.for_prompt(
+                static_cast<int>(req.preTokenizedInputIds.front().size()), capacity, opts);
         std::lock_guard<std::mutex> lock(mutex_);
         trt_edgellm::rt::LLMGenerationResponse response{};
         try {
@@ -300,7 +285,7 @@ class Model final : public api::IModel,
         if (std::getenv("TRTMC_QWEN4_SPEC_STATS") && !response.specVerifyCounts.empty())
             std::clog << "[qwen4-edge] verify_rounds=" << response.specVerifyCounts.front() << '\n';
         const auto prompt = response.inputTokenCounts.front();
-        const int budget = budget_for(prompt, opts);
+        const int budget = budgets_.for_prompt(prompt, capacity, opts);
         const auto& ids = response.outputIds.front();
         const auto reason = response.finishReasons.front();
         if (ids.empty() || ids.size() > static_cast<size_t>(budget) ||
@@ -315,7 +300,8 @@ class Model final : public api::IModel,
     std::unique_ptr<void, CloseLibrary> plugin_;
     Stream stream_;
     std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> runtime_;
-    int generation_capacity_, input_limit_, vocab_;
+    RequestBudget budgets_;
+    int vocab_;
     std::mutex mutex_;
 };
 } // namespace

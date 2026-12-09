@@ -4,11 +4,13 @@
  */
 #pragma once
 
+#include "trtmc/bundle.h"
 #include "trtmc/task.h"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <istream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -25,6 +27,27 @@ inline int decode_reserve(const nlohmann::json& m) {
     if (m.at("execution_variant") == "dflash")
         return std::max(8, m.value("verify_nodes", 8));
     return m.at("execution_variant") == "mtp" ? m.at("mtp_seq_len").get<int>() : 1;
+}
+
+// Older local bundles only recorded the engine limit. Keep their usable
+// prefix range without accepting a prompt that leaves zero output tokens.
+inline int usable_prompt_limit(const nlohmann::json& m) {
+    return std::min(m.at("max_input_length").get<int>(),
+                    m.at("max_sequence_length").get<int>() - decode_reserve(m) - 1);
+}
+
+inline std::string os_version(std::istream& release, std::string kernel_release) {
+    std::string line;
+    while (std::getline(release, line)) {
+        if (line.compare(0, 11, "VERSION_ID=") != 0)
+            continue;
+        kernel_release = line.substr(11);
+        if (kernel_release.size() >= 2 &&
+            (kernel_release.front() == '"' || kernel_release.front() == '\'') &&
+            kernel_release.back() == kernel_release.front())
+            kernel_release = kernel_release.substr(1, kernel_release.size() - 2);
+    }
+    return kernel_release;
 }
 
 inline void validate_marker(const nlohmann::json& m, const BundleInfo& info) {
@@ -57,6 +80,9 @@ inline void validate_marker(const nlohmann::json& m, const BundleInfo& info) {
             (k > 1 && m.at("weight_format") != "nvfp4"))
             throw std::runtime_error("Invalid Qwen4-MoE Edge DFlash2 profile limits");
     }
+    const int usable = usable_prompt_limit(m);
+    if (usable < 1 || (m.contains("engine_max_input_length") && input != usable))
+        throw std::runtime_error("Qwen4-MoE Edge prompt limit leaves no generation capacity");
 }
 
 /// Return whether an artifact is a normalized file below one of the two Edge roots.

@@ -101,6 +101,13 @@ and the larger of the eight-row draft block and verification width for DFlash2.
 A request also needs space for at least one output token. For a 4096-slot
 ordinary bundle, a 4094-token prefix therefore permits one output token.
 
+For non-greedy sampling on an MTP or DFlash2 tree bundle, the same Edge runtime
+uses its target decoder rather than a greedy verifier. DFlash2 chain can sample
+with its verifier for dense top-p or top-k up to 128; larger supported top-k
+uses the target decoder. The output budget reflects the decoder serving the
+request for both UTF-8 and token-ID prefixes. Greedy requests still use the
+selected speculative decoder.
+
 Native supports full-vocabulary temperature sampling. The Edge 0.12.1
 sampler treats `temperature=1`, `top_k=0` and `top_p=1` as greedy. That
 full-vocabulary sampling request is rejected rather than silently changed to greedy or
