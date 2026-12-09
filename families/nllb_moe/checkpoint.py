@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 _INT32_MAX = 2**31 - 1
+_MAX_STACK_DEPTH = 24
 _SHARD_NAME = re.compile(r"pytorch_model-[0-9]{5}-of-[0-9]{5}\.bin")
 
 
@@ -30,6 +31,8 @@ class Stack:
     @classmethod
     def from_dict(cls, config, name, width):
         depth = _positive_int(config, f"{name}_layers")
+        if depth > _MAX_STACK_DEPTH:
+            raise ValueError(f"NLLB-MoE {name} depth exceeds {_MAX_STACK_DEPTH} layers")
         heads = _positive_int(config, f"{name}_attention_heads")
         ffn_width = _positive_int(config, f"{name}_ffn_dim")
         step = _positive_int(config, f"{name}_sparse_step", 4)

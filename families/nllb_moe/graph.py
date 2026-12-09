@@ -97,10 +97,15 @@ class Graph:
         k = projection(memory, "k")
         v = projection(memory, "v")
         scores = self.matmul(q, k, transpose=True)
-        scores = self.add(self.mul(scores, self.scalar(head_width**-0.5, 4)), mask)
+        scores = self.mul(scores, self.scalar(head_width**-0.5, 4))
+        zero = self.scalar(0, 4)
+        legal = self.ew(mask, zero, trt.ElementWiseOperation.EQUAL)
+        scores = self.select(legal, scores, mask)
         probabilities = self.network.add_softmax(scores)
         probabilities.axes = 1 << 3
-        combined = self.matmul(probabilities.get_output(0), v)
+        # A fully masked row has no keys to normalize over.
+        weights = self.select(legal, probabilities.get_output(0), zero)
+        combined = self.matmul(weights, v)
         hidden = self.shape(combined, (0, 0, width), before=(0, 2, 1, 3))
         return self.linear(hidden, f"{name}.out_proj", width, width)
 

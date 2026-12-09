@@ -89,7 +89,7 @@ def test_stages_cover_each_layer_once():
     assert list(stage_ranges(settings.decoder)) == [(0, 3)]
 
 
-def test_weight_archive_retains_fp32_mapped_tensor(tmp_path):
+def test_weight_archive_retains_fp32_mapped_tensor(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from families.nllb_moe.checkpoint import Weights
 
@@ -101,12 +101,21 @@ def test_weight_archive_retains_fp32_mapped_tensor(tmp_path):
         },
         tmp_path / shard,
     )
+    load = torch.load
+    calls = []
+
+    def record_load(*args, **kwargs):
+        calls.append(kwargs)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", record_load)
     weights = Weights(tmp_path, {"valid": shard, "wrong": shard})
     assert weights.get("valid", (4,)).tolist() == [0.0, 1.0, 2.0, 3.0]
     with pytest.raises(ValueError, match="FP32"):
         weights.get("wrong", (4,))
     with pytest.raises(ValueError, match="shape"):
         weights.get("valid", (2, 2))
+    assert calls == [{"map_location": "cpu", "weights_only": True, "mmap": True}]
 
 
 def test_omitted_reference_defaults_preserve_scaling_and_routing():
@@ -171,3 +180,9 @@ def test_index_rejects_duplicate_tensor_names(tmp_path):
 def test_build_rejects_dimensions_the_runtime_cannot_load(updates, limit, message):
     with pytest.raises(ValueError, match=message):
         Config.from_dict(config(**updates), max_sequence_length=limit)
+
+
+@pytest.mark.parametrize("stack", ["encoder", "decoder"])
+def test_stack_depth_is_bounded_before_allocating_sparse_layers(stack):
+    with pytest.raises(ValueError, match=f"{stack} depth"):
+        Config.from_dict(config(**{f"{stack}_layers": 25000, f"{stack}_sparse_step": 1}), 9)

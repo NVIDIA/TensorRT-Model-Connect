@@ -53,12 +53,14 @@ def _selected(config, case_name, items=()):
         missing = cases - (own_cases | collected)
         if missing:
             raise pytest.UsageError(f"Uncollected E2E testcases: {sorted(missing)}")
+    manifest_selectors = {FAMILY, MANIFEST["name"]}
     selected = {
         name
         for name in own_cases
-        if (not models or bool(models & {FAMILY, name})) and (not cases or name in cases)
+        if (not models or bool(models & (manifest_selectors | {name})))
+        and (not cases or name in cases)
     }
-    explicitly_selected = bool(models & (own_cases | {FAMILY}) or cases & own_cases)
+    explicitly_selected = bool(models & (own_cases | manifest_selectors) or cases & own_cases)
     if explicitly_selected and not selected:
         raise pytest.UsageError("NLLB-MoE E2E selectors do not select a case from this family")
     return bool(models or cases) and case_name in selected
