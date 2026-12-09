@@ -336,8 +336,11 @@ def test_partial_non_interleaved_rope_matches_transformers():
     assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
     torch.cuda.synchronize()
 
-    cos = torch.from_numpy(cos_f32[17]).to(device="cuda", dtype=torch.bfloat16)
-    sin = torch.from_numpy(sin_f32[17]).to(device="cuda", dtype=torch.bfloat16)
+    # Compute position-17 RoPE frequencies independently of rope_tables (theta=1_000_000, rotary_dim=8).
+    inv_freq = 1.0 / (1_000_000.0 ** (torch.arange(0, 8, 2, dtype=torch.float64) / 8.0))
+    angles = 17.0 * inv_freq
+    cos = torch.cos(angles).to(device="cuda", dtype=torch.bfloat16)
+    sin = torch.sin(angles).to(device="cuda", dtype=torch.bfloat16)
     cos_full = torch.cat((cos, cos), dim=-1).view(1, 1, 1, 8)
     sin_full = torch.cat((sin, sin), dim=-1).view(1, 1, 1, 8)
     x_rot, x_pass = x[..., :8], x[..., 8:]
@@ -526,9 +529,14 @@ def test_causal_mask_and_kv_cache_match_fp32_every_row_and_reject_shifts():
     def rms_f32(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return w * (t * torch.rsqrt(t.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps))
 
+    ref_inv_freq = 1.0 / (
+        cfg.rope_theta ** (torch.arange(0, cfg.rotary_dim, 2, dtype=torch.float64) / cfg.rotary_dim)
+    )
+
     def rope_f32(t: torch.Tensor, pos: int) -> torch.Tensor:
-        c = torch.from_numpy(cos_bf16[pos].astype(np.float32)).cuda()
-        s = torch.from_numpy(sin_bf16[pos].astype(np.float32)).cuda()
+        angles = float(pos) * ref_inv_freq
+        c = torch.cos(angles).to(device="cuda", dtype=torch.float32)
+        s = torch.sin(angles).to(device="cuda", dtype=torch.float32)
         cf = torch.cat((c, c), dim=-1).view(1, 1, 1, 4)
         sf = torch.cat((s, s), dim=-1).view(1, 1, 1, 4)
         rot, pas = t[..., :4], t[..., 4:]
@@ -885,6 +893,85 @@ def test_swiglu_and_down_projection_stay_in_fp32_and_scale_large_activations():
         expected_mid = torch.tensor(0.125, dtype=torch.bfloat16)
         torch.testing.assert_close(
             ym5[0, 0].cpu(), expected_mid, rtol=2e-2, atol=0, msg=f"{label} mid-small activation"
+        )
+
+    # 6. Small branch with large down weight: gate=up=2^-51, down=2^100 -> 0.5*2^-102*2^100 = 2^-3
+    # without overflowing the scaled down projection (2^37 * 2^100 would overflow without down prescale).
+    small_big_down_mlp = MlpWeights(
+        gate_proj=np.array([[2.0**-51, 0.0]], dtype=np.float32).astype(BF16),
+        up_proj=np.array([[2.0**-51, 0.0]], dtype=np.float32).astype(BF16),
+        down_proj=np.array([[2.0**100], [0.0]], dtype=np.float32).astype(BF16),
+    )
+    small_big_down_moe = MoeWeights(
+        gate_weight=np.array([[0.0, 0.0]], dtype=np.float32).astype(BF16),
+        e_score_correction_bias=np.array([0.0], dtype=np.float32),
+        experts_gate_up=np.array([[[2.0**-51, 0.0], [2.0**-51, 0.0]]], dtype=np.float32).astype(
+            BF16
+        ),
+        experts_down=np.array([[[2.0**100], [0.0]]], dtype=np.float32).astype(BF16),
+        shared_experts=None,
+    )
+    for label, build_fn in (
+        ("dense", lambda n, i: _dense_mlp(n, i, small_big_down_mlp)),
+        ("moe", lambda n, i: _moe_mlp(n, cfg, i, small_big_down_moe)),
+    ):
+        net6 = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+        g6 = _Network(net6)
+        in6 = net6.add_input("normed", trt.bfloat16, (1, 2))
+        o6 = build_fn(g6, in6)
+        o6.name = "out"
+        net6.mark_output(o6)
+        p6 = builder.build_serialized_network(net6, config)
+        assert p6 is not None
+        ctx6 = trt.Runtime(logger).deserialize_cuda_engine(p6).create_execution_context()
+        x6 = torch.tensor([[1.0, 0.0]], device="cuda", dtype=torch.bfloat16)
+        y6 = torch.empty_like(x6)
+        assert ctx6.set_tensor_address("normed", x6.data_ptr())
+        assert ctx6.set_tensor_address("out", y6.data_ptr())
+        assert ctx6.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        expected_sbd = torch.tensor(2.0**-3, dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            y6[0, 0].cpu(), expected_sbd, rtol=2e-2, atol=0, msg=f"{label} small-act big-down"
+        )
+
+    # 7. Asymmetric tiny operand: gate=2^-110, up=2^-45, down=2^100 -> 0.5*2^-155*2^100 = 2^-56.
+    asym_mlp = MlpWeights(
+        gate_proj=np.array([[2.0**-110, 0.0]], dtype=np.float32).astype(BF16),
+        up_proj=np.array([[2.0**-45, 0.0]], dtype=np.float32).astype(BF16),
+        down_proj=np.array([[2.0**100], [0.0]], dtype=np.float32).astype(BF16),
+    )
+    asym_moe = MoeWeights(
+        gate_weight=np.array([[0.0, 0.0]], dtype=np.float32).astype(BF16),
+        e_score_correction_bias=np.array([0.0], dtype=np.float32),
+        experts_gate_up=np.array([[[2.0**-110, 0.0], [2.0**-45, 0.0]]], dtype=np.float32).astype(
+            BF16
+        ),
+        experts_down=np.array([[[2.0**100], [0.0]]], dtype=np.float32).astype(BF16),
+        shared_experts=None,
+    )
+    for label, build_fn in (
+        ("dense", lambda n, i: _dense_mlp(n, i, asym_mlp)),
+        ("moe", lambda n, i: _moe_mlp(n, cfg, i, asym_moe)),
+    ):
+        net7 = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+        g7 = _Network(net7)
+        in7 = net7.add_input("normed", trt.bfloat16, (1, 2))
+        o7 = build_fn(g7, in7)
+        o7.name = "out"
+        net7.mark_output(o7)
+        p7 = builder.build_serialized_network(net7, config)
+        assert p7 is not None
+        ctx7 = trt.Runtime(logger).deserialize_cuda_engine(p7).create_execution_context()
+        x7 = torch.tensor([[1.0, 0.0]], device="cuda", dtype=torch.bfloat16)
+        y7 = torch.empty_like(x7)
+        assert ctx7.set_tensor_address("normed", x7.data_ptr())
+        assert ctx7.set_tensor_address("out", y7.data_ptr())
+        assert ctx7.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        expected_asym = torch.tensor(2.0**-56, dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            y7[0, 0].cpu(), expected_asym, rtol=2e-2, atol=0, msg=f"{label} asymmetric tiny"
         )
 
 

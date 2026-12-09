@@ -125,14 +125,19 @@ class _Network:
         )
 
         small_thresh = self.scalar(2.0**-50, rank)
-        small_mask = self.binary(
-            self.binary(g_abs, small_thresh, _EW.LESS),
-            self.binary(u_abs, small_thresh, _EW.LESS),
+        g_tiny = self.binary(g_abs, small_thresh, _EW.LESS)
+        u_tiny = self.binary(u_abs, small_thresh, _EW.LESS)
+        small2_mask = self.binary(g_tiny, u_tiny, _EW.AND)
+        any_tiny = self.binary(g_tiny, u_tiny, _EW.OR)
+        small1_mask = self.binary(
+            self.binary(any_tiny, self.binary(large_mask, small2_mask, _EW.OR), _EW.XOR),
+            any_tiny,
             _EW.AND,
         )
-        normal_mask = self.binary(large_mask, small_mask, _EW.OR)
+        special_mask = self.binary(large_mask, any_tiny, _EW.OR)
 
         down_f32 = self.cast(down_weight, trt.float32)
+        small_down = self.mul(down_f32, self.scalar(2.0**-70, len(down_f32.shape)))
 
         big_input = self.network.add_select(large_mask, large_prod_val, zero).get_output(0)
         big_out = self.network.add_matrix_multiply(
@@ -140,19 +145,31 @@ class _Network:
         ).get_output(0)
         big_out = self.mul(self.mul(big_out, up_scale), up_scale)
 
-        small_g = self.mul(self.network.add_select(small_mask, g_sig, zero).get_output(0), up_scale)
-        small_u = self.mul(self.network.add_select(small_mask, u, zero).get_output(0), up_scale)
-        small_out = self.network.add_matrix_multiply(
-            self.mul(small_g, small_u), _MM.NONE, down_f32, _MM.TRANSPOSE
+        small2_g = self.mul(
+            self.network.add_select(small2_mask, g_sig, zero).get_output(0), up_scale
+        )
+        small2_u = self.mul(self.network.add_select(small2_mask, u, zero).get_output(0), up_scale)
+        small2_out = self.network.add_matrix_multiply(
+            self.mul(small2_g, small2_u), _MM.NONE, small_down, _MM.TRANSPOSE
         ).get_output(0)
-        small_out = self.mul(self.mul(small_out, down_scale), down_scale)
+        small2_out = self.mul(small2_out, down_scale)
 
-        normal_g = self.network.add_select(normal_mask, zero, g_sig).get_output(0)
-        normal_u = self.network.add_select(normal_mask, zero, u).get_output(0)
+        s1_g_scaled = self.network.add_select(g_tiny, self.mul(g_sig, up_scale), g_sig).get_output(
+            0
+        )
+        s1_u_scaled = self.network.add_select(u_tiny, self.mul(u, up_scale), u).get_output(0)
+        small1_g = self.network.add_select(small1_mask, s1_g_scaled, zero).get_output(0)
+        small1_u = self.network.add_select(small1_mask, s1_u_scaled, zero).get_output(0)
+        small1_out = self.network.add_matrix_multiply(
+            self.mul(small1_g, small1_u), _MM.NONE, small_down, _MM.TRANSPOSE
+        ).get_output(0)
+
+        normal_g = self.network.add_select(special_mask, zero, g_sig).get_output(0)
+        normal_u = self.network.add_select(special_mask, zero, u).get_output(0)
         normal_out = self.network.add_matrix_multiply(
             self.mul(normal_g, normal_u), _MM.NONE, down_f32, _MM.TRANSPOSE
         ).get_output(0)
-        return self.add(self.add(big_out, normal_out), small_out)
+        return self.add(self.add(big_out, normal_out), self.add(small1_out, small2_out))
 
 
 def _split_magnitude_bands(

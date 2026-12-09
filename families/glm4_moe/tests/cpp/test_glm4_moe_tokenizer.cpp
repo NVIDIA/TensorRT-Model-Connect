@@ -177,6 +177,9 @@ void contracts() {
     bad_post_opt["post_processor"] = {
         {"type", "ByteLevel"}, {"add_prefix_space", "false"}, {"trim_offsets", true}};
     rejects([&] { Tokenizer invalid(bad_post_opt.dump()); }, "must be a boolean");
+    auto swapped_added = fixture;
+    std::swap(swapped_added["added_tokens"][0], swapped_added["added_tokens"][1]);
+    rejects([&] { Tokenizer invalid(swapped_added.dump()); }, "strictly ascending");
     fixture["model"]["merges"][0] = json::array({"a", "b"});
     rejects([&] { Tokenizer invalid(fixture.dump()); }, "merge");
 }

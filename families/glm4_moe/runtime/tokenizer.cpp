@@ -192,6 +192,7 @@ struct Tokenizer::Impl {
             throw std::invalid_argument("invalid GLM-4 MoE ignore_merges flag");
         ignore_merges = model.value("ignore_merges", false);
         std::unordered_set<std::string> added_strings;
+        std::size_t expected_added_id = vocab.size();
         for (const auto& item : added_tokens) {
             if (!item.is_object() || item.at("single_word") != false ||
                 item.at("lstrip") != false || item.at("rstrip") != false ||
@@ -199,6 +200,9 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument("unsupported GLM-4 MoE added-token matching flags");
             auto text = item.at("content").get<std::string>();
             const auto id = token_id(item.at("id"), vocab.size() + added_tokens.size());
+            if (static_cast<std::size_t>(id) != expected_added_id++)
+                throw std::invalid_argument(
+                    "GLM-4 MoE added token IDs must be strictly ascending from base vocabulary");
             if (text.empty() || vocab.find(text) != vocab.end() ||
                 !added_strings.insert(text).second || !inverse.emplace(id, text).second)
                 throw std::invalid_argument("invalid or duplicate GLM-4 MoE added token");

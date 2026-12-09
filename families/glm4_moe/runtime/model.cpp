@@ -155,7 +155,7 @@ void Glm4MoeModel::step(std::int32_t token_id, std::int32_t position, bool need_
             void* logits_ptr = head_->device_ptr("logits");
             if (logits_ptr == nullptr)
                 throw std::runtime_error("GLM-4 MoE head missing logits device buffer");
-            logits.resize(static_cast<std::size_t>(tokenizer_->vocab_size()));
+            logits.resize(static_cast<std::size_t>(config_.vocab_size));
             check_cuda(cudaMemcpyAsync(logits.data(), logits_ptr, logits.size() * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream_.get()),
                        "logits download failed");
@@ -233,7 +233,14 @@ TextResult Glm4MoeModel::run(const internal::TextContinuationRequest& request,
         step(token, position++, true, logits);
     }
     const auto decode_end = Clock::now();
-    TextResult result(tokenizer_->decode(generated), generated,
+    std::vector<std::int32_t> decodable;
+    decodable.reserve(generated.size());
+    const auto tok_vocab = tokenizer_->vocab_size();
+    for (const auto id : generated) {
+        if (id >= 0 && id < tok_vocab)
+            decodable.push_back(id);
+    }
+    TextResult result(tokenizer_->decode(decodable), generated,
                       elapsed_ms(prefill_start, decode_start),
                       elapsed_ms(decode_start, decode_end));
     result.setup_ms = elapsed_ms(setup_start, prefill_start);

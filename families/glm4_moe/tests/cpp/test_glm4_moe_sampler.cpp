@@ -62,5 +62,15 @@ int main() {
     }
     if (!nucleus_sampled_other)
         return 1;
+    // A tight nucleus threshold (top_p=0.2 < 1/3) must exclude tokens 1 and 2 on equal logits.
+    SamplingParams tight_nucleus;
+    tight_nucleus.top_k = 0;
+    tight_nucleus.top_p = 0.2;
+    tight_nucleus.seed = 11;
+    Sampler tight(tight_nucleus);
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        if (tight.sample({3.0F, 3.0F, 3.0F}) != 0)
+            return 1;
+    }
     return 0;
 }

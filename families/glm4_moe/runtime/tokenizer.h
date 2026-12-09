@@ -13,9 +13,9 @@
 
 namespace trtmc::glm4_moe {
 
-// Byte-level BPE for GLM-4 MoE tokenizer.json: added tokens are matched
-// literally before base BPE; decode() skips special tokens and emits
-// non-special added tokens literally.
+// Byte-level BPE for GLM-4 MoE tokenizer.json: encode() matches added tokens
+// literally before base BPE; decode() skips special tokens and applies
+// ByteLevel conversion to non-special added tokens.
 class Tokenizer {
   public:
     explicit Tokenizer(std::string_view serialized);

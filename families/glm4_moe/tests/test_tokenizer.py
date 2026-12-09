@@ -83,6 +83,32 @@ def test_builder_rejects_empty_base_token(byte_tokenizer):
         validate_tokenizer(json.dumps(byte_tokenizer))
 
 
+def test_builder_rejects_out_of_order_added_token_ids(byte_tokenizer):
+    base = len(byte_tokenizer["model"]["vocab"])
+    byte_tokenizer["added_tokens"] = [
+        {
+            "id": base + 1,
+            "content": "<|b|>",
+            "special": True,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+        },
+        {
+            "id": base,
+            "content": "<|a|>",
+            "special": True,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+        },
+    ]
+    with pytest.raises(ValueError, match="Tokenizer.from_str assignment order"):
+        validate_tokenizer(json.dumps(byte_tokenizer))
+
+
 @pytest.mark.trt
 def test_glm4_moe_native_tokenizer_matches_the_pinned_snapshot():
     from huggingface_hub import snapshot_download

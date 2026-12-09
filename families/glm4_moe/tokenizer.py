@@ -147,4 +147,10 @@ def validate_tokenizer(serialized: str) -> Tokenizer:
     ):
         raise ValueError("GLM-4 MoE tokenizer requires literal added tokens")
     _validate_vocabulary(model, added)
-    return Tokenizer.from_str(serialized)
+    tokenizer = Tokenizer.from_str(serialized)
+    for item in added:
+        if tokenizer.token_to_id(item["content"]) != item["id"]:
+            raise ValueError(
+                "GLM-4 MoE added token IDs must match Tokenizer.from_str assignment order"
+            )
+    return tokenizer
