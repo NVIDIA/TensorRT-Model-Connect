@@ -3,7 +3,7 @@
   "hf_id": "naver-clova-ocr/bros-base-uncased",
   "hf_revision": "0f0e83a58cde75af72e331e6a018cd5bc7ccab31",
   "family": "bros",
-  "task": "document_encoding",
+  "task": "document_tokens_to_token_and_pooled_features",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "trust_remote_code": false,
@@ -12,6 +12,10 @@
     "name": "bros-base-uncased-fp32",
     "premerge": true,
     "reference_precision": "fp32",
+    "inputs": {
+      "token_ids": [101, 7592, 102],
+      "boxes": [[0, 0, 0, 0], [0.1, 0.1, 0.3, 0.2], [0, 0, 0, 0]]
+    },
     "features_atol": 0.0003,
     "features_rtol": 0.00005,
     "pooled_atol": 0.0001

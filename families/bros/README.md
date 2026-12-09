@@ -2,7 +2,7 @@
 
 This family builds `naver-clova-ocr/bros-base-uncased` at revision
 `0f0e83a58cde75af72e331e6a018cd5bc7ccab31` as an FP32 TensorRT document encoder.
-The native `IDocumentEncoding` Task accepts 1 to 128 token IDs, one normalized
+The public `document_tokens_to_token_and_pooled_features` v1.0 Task accepts 1 to 128 token IDs, one normalized
 `[left, top, right, bottom]` page rectangle per token, and optional binary
 attention masks and segment IDs. It returns each token's 768 features and the
 768-element pooled vector. This base checkpoint has no entity-classification head.
@@ -11,7 +11,9 @@ Callers tokenize using the checkpoint's BERT vocabulary and repeat each word's
 box for its WordPiece tokens. Special-token boxes may be zero rectangles. No
 special tokens are inserted by the runtime. The family pads internally with
 masked tokens, validates the complete request before execution, and removes
-padding rows from returned features.
+padding rows from returned features. Rebuild older `document_encoding` bundles
+for the new Task. The token matrix and pooled vector come from the same engine
+call and borrow their result handle. The Task exposes no runtime config keys.
 
 ```bash
 trtmc encode-document model.bundle --input page.json

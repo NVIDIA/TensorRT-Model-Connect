@@ -9,7 +9,7 @@ from families.bros.model import Graph, build, validate_config
 def test_profile_rejections(tmp_path):
     with pytest.raises(ValueError, match="FP32"):
         build(
-            BuildRequest(tmp_path, tmp_path / "test.bundle", "bros", "document_encoding", "fp16"),
+            BuildRequest(tmp_path, tmp_path / "test.bundle", "bros", "document_tokens_to_token_and_pooled_features", "fp16"),
             None,
         )
     with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):
@@ -18,7 +18,7 @@ def test_profile_rejections(tmp_path):
                 tmp_path,
                 tmp_path / "test.bundle",
                 "bros",
-                "document_encoding",
+                "document_tokens_to_token_and_pooled_features",
                 "fp32",
                 dynamic_kv_cache=True,
             ),
@@ -30,7 +30,7 @@ def test_profile_rejections(tmp_path):
                 tmp_path,
                 tmp_path / "test.bundle",
                 "bros",
-                "document_encoding",
+                "document_tokens_to_token_and_pooled_features",
                 "fp32",
                 max_sequence_length=512,
             ),
@@ -57,6 +57,6 @@ def test_rejects_checkpoint_geometry_that_runtime_cannot_load(tmp_path, field, v
     profile = dict(hidden_size=768, vocab_size=30522, type_vocab_size=2, pad_token_id=0)
     profile[field] = value
     BrosConfig(**profile).save_pretrained(tmp_path)
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "bros", "document_encoding", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "bros", "document_tokens_to_token_and_pooled_features", "fp32")
     with pytest.raises(ValueError, match="runtime requires"):
         build(request, None)

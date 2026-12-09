@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """BROS's Transformers document-encoding reference for ``encode_document_tokens``
-(``document_encoding``), matching families/bros/tests/test_e2e.py."""
+(``document_tokens_to_token_and_pooled_features``), matching families/bros/tests/test_e2e.py."""
 
 from pathlib import Path
 from typing import Any, Mapping

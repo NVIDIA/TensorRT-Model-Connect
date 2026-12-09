@@ -299,7 +299,7 @@ tasks:
   document_words_to_token_features:
     absolute: [document_feature_parity]
     performance: {output_grader: parity_vector}
-  document_encoding:
+  document_tokens_to_token_and_pooled_features:
     performance: {output_grader: parity_vector}
   embedding: &embed
     absolute: [sts, retrieval]

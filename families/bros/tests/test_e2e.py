@@ -187,7 +187,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, revision = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    command = ["cmake", "--build", str(native_build), "--target", "bros_e2e"]
+    command = ["cmake", "--build", str(native_build), "--target", "test_bros_sdk_cpp"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": command})
         subprocess.run(command, check=True, timeout=1800)
@@ -221,12 +221,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     path = tmp_path / "requests.json"
     path.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "bros_e2e"), str(bundle), str(runtime), str(path)]
+        command = [str(native_build / "test_bros_sdk_cpp"), str(bundle), str(runtime), str(path)]
         native_env = os.environ.copy()
         native_env["LD_LIBRARY_PATH"] = os.pathsep.join(
             part for part in (str(runtime), native_env.get("LD_LIBRARY_PATH")) if part
         )
-        libraries = ("libtrtmc_runtime.so", "libtrtmc_core.so")
+        libraries = ("libtrtmc_c.so.1", "libtrtmc_runtime.so", "libtrtmc_core.so")
         linkage = subprocess.run(
             ["ldd", command[0]], check=True, capture_output=True, text=True, env=native_env, timeout=30
         ).stdout
