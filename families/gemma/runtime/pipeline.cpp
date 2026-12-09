@@ -228,13 +228,13 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
             internal::config_get<std::int64_t>(supplied, fields, name).value_or(fallback);
         if (value < std::numeric_limits<std::int32_t>::min() ||
             value > std::numeric_limits<std::int32_t>::max())
-            throw std::invalid_argument(std::string("Gemma option outside int32 range: ") + name);
+            throw internal::ConfigError(std::string("Gemma option outside int32 range: ") + name);
         return static_cast<std::int32_t>(value);
     };
     TextGenerationConfig config;
     config.max_new_tokens = integer("max_new_tokens", default_max_new_tokens());
     if (config.max_new_tokens <= 0)
-        throw std::invalid_argument("Gemma max_new_tokens must be positive");
+        throw internal::ConfigError("Gemma max_new_tokens must be positive");
     config.top_k = integer("top_k", 1);
     config.seed = integer("seed", -1);
     const auto number = [&](const char* name) {

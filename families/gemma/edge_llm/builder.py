@@ -170,7 +170,7 @@ def validate_pair(request, execution) -> tuple[dict, Path, int]:
     """Match the declared target and draft, including the two Gemma JetSpec layouts."""
     if execution.variant not in {"mtp", "dspark", "eagle3", "dflash", "jetspec"} or tuple(c.role for c in execution.checkpoints) != ("draft",):
         raise ValueError("Gemma4 pairs require variant=mtp, dspark, eagle3, dflash or jetspec and one named draft checkpoint")
-    if (request.backend != "trt" or request.task != "text_generation"
+    if (request.backend != "trt" or request.task not in {"text_generation", "text_continuation"}
             or request.precision != "fp16" or request.quantization not in {None, "none"}
             or request.max_batch_size != 1 or request.tensor_parallel_size != 1
             or request.context_parallel_size != 1 or request.dynamic_kv_cache
@@ -503,4 +503,4 @@ def build(request, writer, execution) -> None:
         for name, path in files.items():
             with path.open("rb") as source, writer.open_section(name) as destination:
                 shutil.copyfileobj(source, destination, length=1024 * 1024)
-        writer.add_json("edge_llm.json", marker)
+        writer.add_json("edge_llm.json", {**marker, "task": request.task})
