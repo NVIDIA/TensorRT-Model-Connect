@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -176,6 +177,14 @@ class Config:
             if unknown:
                 names = ", ".join(sorted(unknown))
                 raise ValueError(f"Unsupported BlenderBot Small generation option(s): {names}")
+        beams = policy.get("num_beams", 1)
+        if type(beams) is not int or beams < 1:
+            raise ValueError("BlenderBot Small num_beams must be a positive integer")
+        penalty = policy.get("length_penalty", 1.0)
+        if type(penalty) not in (int, float) or (
+            type(penalty) is float and not math.isfinite(penalty)
+        ):
+            raise ValueError("BlenderBot Small length_penalty must be a finite number")
         for name, default in neutral_options.items():
             if name not in policy:
                 continue

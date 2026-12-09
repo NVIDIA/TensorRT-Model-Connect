@@ -161,3 +161,19 @@ def test_checkpoint_beam_defaults_are_compatible_with_explicit_greedy_policy():
 def test_legacy_model_config_rejects_unsupported_or_mistyped_generation_options(option, value):
     with pytest.raises(ValueError, match=option):
         Config.parse({**_config(), option: value}, None, 8)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("num_beams", "10"),
+        ("num_beams", None),
+        ("num_beams", -1),
+        ("num_beams", True),
+        ("length_penalty", float("nan")),
+        ("length_penalty", True),
+    ],
+)
+def test_invalid_beam_defaults_are_rejected(option, value):
+    with pytest.raises(ValueError, match=option):
+        Config.parse(_config(), {"bos_token_id": 1, "eos_token_id": 2, option: value}, 8)
