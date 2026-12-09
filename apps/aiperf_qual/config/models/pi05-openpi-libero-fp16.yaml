@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/lerobot_pi05/tests/requirements.txt
+  prepare: families/lerobot_pi05/reference/prepare_openpi_libero.py
+  prepare_inputs:
+    - families/lerobot_pi05/openpi.py
+    - families/lerobot_pi05/tokenizer.py
+    - families/lerobot_pi05/reference/prepare.py
+    - families/lerobot_pi05/reference/prepare_openpi.py
+  adapter: families/lerobot_pi05/reference/openpi_adapter.py
+  options: {openpi_policy: pi05_libero}
+  precision: fp32
+  timing_precision: fp32
+  mode: eager
+benchmarks:
+  action_chunk_parity:
+    suite_definition:
+      suite: openpi-libero-observations-50
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/lerobot_pi05/reference/openpi_libero_inputs.py
+      selection: {method: first, count: 50}
+    gate: {max_abs_error: 0.005}
+performance:
+  suite: {from_benchmark: action-chunk-parity}

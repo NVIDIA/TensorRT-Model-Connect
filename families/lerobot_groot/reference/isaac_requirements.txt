@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Runtime dependencies for the pinned NVIDIA/Isaac-GR00T N1.7 reference on Python 3.12 + PyTorch (no flash-attn/torchcodec).
+transformers==4.57.3
+diffusers==0.35.1
+peft==0.17.1
+albumentations==1.4.18
+opencv-python-headless>=4.5,<4.13
+dm-tree
+einops==0.8.1
+omegaconf==2.3.0
+tyro==0.9.17
+pydantic
+termcolor==3.2.0
+pandas==2.2.3
+msgpack==1.1.0
+msgpack-numpy==0.4.8
+lmdb==1.7.5
+pyarrow
+av
+scipy==1.15.3
+gymnasium==1.2.2
+ml_dtypes>=0.4.0

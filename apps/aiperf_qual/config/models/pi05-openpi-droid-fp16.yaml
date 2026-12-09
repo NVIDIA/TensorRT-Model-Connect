@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/lerobot_pi05/tests/requirements.txt
+  prepare: families/lerobot_pi05/reference/prepare_openpi_droid.py
+  prepare_inputs:
+    - families/lerobot_pi05/openpi.py
+    - families/lerobot_pi05/tokenizer.py
+    - families/lerobot_pi05/reference/prepare.py
+    - families/lerobot_pi05/reference/prepare_openpi.py
+  adapter: families/lerobot_pi05/reference/openpi_adapter.py
+  options: {openpi_policy: pi05_droid}
+  precision: fp32
+  timing_precision: fp32
+  mode: eager
+benchmarks:
+  action_chunk_parity:
+    suite_definition:
+      suite: openpi-droid-observations-24
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/lerobot_pi05/reference/openpi_droid_inputs.py
+      selection: {method: first, count: 24}
+    # FP16 bundle against FP32 reference across 24 frames of the 6 labeled aractingi/droid_100_test episodes:
+    # primary limit keeps the E2E 0.005 bound (21/24 frames pass <= 0.005, including ep0000_f000); up to 15%
+    # (3 frames) may reach 0.015 (observed max 0.00912, cosine >= 0.99993).
+    gate: {max_abs_error: 0.005,
+           outliers: {max_fraction: 0.15, gate: {max_abs_error: 0.015}}}
+performance:
+  suite: {from_benchmark: action-chunk-parity}
