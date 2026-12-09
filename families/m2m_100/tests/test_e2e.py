@@ -23,7 +23,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "m2m_100"
-TASKS = frozenset({"text_generation"})
+TASKS = frozenset({"text_translation"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -96,7 +96,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -450,6 +450,57 @@ def _native(
     )
 
 
+def _sdk_helpers(runtime_root: Path):
+    directory = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    targets = ("test_m2m_100_sdk_c", "test_m2m_100_sdk_cpp")
+    if (directory / "CMakeCache.txt").is_file() and os.access(directory, os.W_OK):
+        subprocess.run(
+            ["cmake", "--build", str(directory), "--target", *targets], check=True, timeout=600
+        )
+    paths = tuple(directory / name for name in targets)
+    for path in paths:
+        assert path.is_file() and os.access(path, os.X_OK), f"SDK consumer unavailable: {path}"
+    return paths
+
+
+def _verify_named_sdk(helpers, bundle, runtime_root, case, actual, tmp_path):
+    import numpy as np
+
+    ids = tmp_path / "expected-target.i32"
+    np.asarray(actual["token_ids"], dtype=np.int32).tofile(ids)
+    assert actual["token_ids"][0] == case["forced_bos_token_id"]
+    fixture = tmp_path / "translation-sdk.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "prompt": _case_text(case),
+                "source": case["source_language"],
+                "target": case["target_language"],
+                "limit": case["max_new_tokens"],
+                "ids": actual["token_ids"],
+                "text": actual["text"],
+            }
+        )
+    )
+    for command in (
+        [
+            helpers[0],
+            bundle,
+            runtime_root,
+            _case_text(case),
+            str(case["max_new_tokens"]),
+            ids,
+            actual["text"],
+            case["source_language"],
+            case["target_language"],
+        ],
+        [helpers[1], bundle, runtime_root, fixture],
+    ):
+        argv = list(map(str, command))
+        subprocess.run(argv, check=True, timeout=300)
+        record_evidence("commands", {"argv": argv})
+
+
 def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: Path):
     manifest["task"]
     import torch
@@ -517,6 +568,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     binary, runtime_root = _runtime(manifest)
+    helpers = _sdk_helpers(runtime_root)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -533,6 +585,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         with evidence_stage("native"):
             actual = _native(binary, runtime_root, bundle, model_dir, manifest, translation_case, tmp_path)
         record_evidence("native", actual)
+        _verify_named_sdk(helpers, bundle, runtime_root, translation_case, actual, tmp_path)
         with evidence_stage("reference"):
             expected = _official_reference(model_dir, manifest, translation_case, tmp_path)
         record_evidence("reference", expected)
