@@ -110,6 +110,8 @@ Span<const ConfigField> continuation_fields() {
         {"min_p", ConfigKind::F64, 0.0, "Minimum relative probability"},
         {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed; -1 is unspecified"},
         {"eos_token_id", ConfigKind::I64, std::int64_t{-1}, "EOS token ID; -1 default"},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Autoregressive decoding mode"},
         {"use_chat_template", ConfigKind::Bool, false, "Apply the checkpoint chat template"},
         {"enable_thinking", ConfigKind::Bool, true, "Checkpoint thinking control"},
         {"stop_on_boxed_answer", ConfigKind::Bool, false, "Stop when boxed answer appears"},
@@ -137,10 +139,9 @@ Gpt2TextGenerationPipeline::request_config(internal::ConfigView supplied) const 
         }
         return static_cast<std::int32_t>(value);
     };
-    const auto number = [&](std::string_view name) {
+    const auto number = [&](std::string_view name, double maximum) {
         const auto value = *internal::config_get<double>(supplied, fields, name);
-        if (!std::isfinite(value) || value < 0.0 ||
-            value > static_cast<double>(std::numeric_limits<float>::max())) {
+        if (!std::isfinite(value) || value < 0.0 || value > maximum) {
             throw internal::ConfigError(std::string("gpt2 sampling value out of range: ") +
                                         std::string(name));
         }
@@ -162,13 +163,13 @@ Gpt2TextGenerationPipeline::request_config(internal::ConfigView supplied) const 
     result.stop_check_interval = integer("stop_check_interval");
     if (result.stop_check_interval < 1)
         throw internal::ConfigError("gpt2 stop_check_interval must be at least 1");
-    result.temperature = number("temperature");
-    result.top_p = number("top_p");
-    if (result.top_p > 1.0F)
-        throw internal::ConfigError("gpt2 top_p must be between 0 and 1");
-    result.min_p = number("min_p");
-    if (result.min_p > 1.0F)
-        throw internal::ConfigError("gpt2 min_p must be between 0 and 1");
+    result.temperature = number("temperature", std::numeric_limits<float>::max());
+    result.top_p = number("top_p", 1.0);
+    result.min_p = number("min_p", 1.0);
+    result.text_generation_mode =
+        *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    if (resolve_generation_mode(result) != "ar")
+        throw internal::ConfigError("gpt2 supports only autoregressive generation");
     result.use_chat_template = *internal::config_get<bool>(supplied, fields, "use_chat_template");
     if (result.use_chat_template && config_.chat_template_format.empty()) {
         throw internal::ConfigError("gpt2 chat template requested but none configured");
@@ -189,6 +190,8 @@ TextResult Gpt2TextGenerationPipeline::run(const internal::TextContinuationReque
         if (cfg.use_chat_template)
             throw std::invalid_argument("gpt2 token-ID input cannot apply a chat template");
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
+        if (tokens.empty() || tokens.size() > static_cast<std::size_t>(config_.prefill_max_length))
+            throw std::invalid_argument("gpt2 prefix length is outside the prefill profile");
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const auto id = tokens[i];
             if (id < 0 || id >= config_.vocab_size)
@@ -200,14 +203,14 @@ TextResult Gpt2TextGenerationPipeline::run(const internal::TextContinuationReque
         throw std::invalid_argument("gpt2 prompt cannot be empty");
     if (input_ids.size() > static_cast<std::size_t>(config_.prefill_max_length))
         throw std::invalid_argument("gpt2 prompt exceeds the prefill profile");
-    if (input_ids.size() + static_cast<std::size_t>(cfg.max_new_tokens) >
-        static_cast<std::size_t>(config_.prefill_max_length))
-        throw std::invalid_argument("gpt2 generation exceeds maximum sequence capacity");
+    // Prefill supplies the first output even when the prefix fills the cache.
+    const auto remaining = config_.prefill_max_length - static_cast<int32_t>(input_ids.size());
+    const auto max_new = std::min(cfg.max_new_tokens, remaining + 1);
 
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
     auto sp = gpt2_sampling_params_from_config(cfg, eos);
     last_setup_ms_ = 0.0;
-    auto timed = generate_from_ids(input_ids, cfg.max_new_tokens, sp, cfg);
+    auto timed = generate_from_ids(input_ids, max_new, sp, cfg);
 
     std::vector<int32_t> new_tokens(timed.token_ids.begin() +
                                         static_cast<std::ptrdiff_t>(input_ids.size()),
@@ -432,7 +435,7 @@ int32_t Gpt2TextGenerationPipeline::run_decode_loop(
         if (should_stop_on_answer(output, prompt_token_count, cfg, steps, stop_interval,
                                   result.is_eos))
             break;
-        if (result.is_eos)
+        if (result.is_eos || steps == max_new_tokens)
             break;
         run_step(result.token_id, logits);
     }

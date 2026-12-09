@@ -2,124 +2,78 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "sdk_expected.h"
 
-/*
- * Minimal C SDK consumer for the gpt2 family.
- * Exercises text_continuation through the public C API (trtmc/trtmc.h).
- *
- * Usage:
- *   sdk_consumer_gpt2_c <bundle_path> <runtime_root>
- *
- * Environment:
- *   TRTMC_GPT2_PROMPT   text prompt (default: "The quick brown fox jumps over the lazy dog")
- */
-
-#include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <trtmc/trtmc.h>
 
-/* ── helpers ─────────────────────────────────────────────────────────────── */
-
-static void check(trtmc_status status, const trtmc_core_api_v1* api, trtmc_error** err,
-                  const char* label) {
-    if (status != TRTMC_OK) {
-        if (api && *err) {
-            trtmc_string_view msg = api->error_message(*err);
-            fprintf(stderr, "%s failed: %.*s\n", label, (int)msg.size, msg.data ? msg.data : "");
-            api->error_release(*err);
-        } else {
-            fprintf(stderr, "%s failed: (no api or error)\n", label);
-        }
-        exit(1);
-    }
-}
-
-static trtmc_string_view sv(const char* s) {
-    trtmc_string_view v;
-    v.data = s;
-    v.size = strlen(s);
-    return v;
+static trtmc_string_view text(const char* value) {
+    return (trtmc_string_view){value, strlen(value)};
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <bundle_path> <runtime_root>\n", argv[0]);
-        return 1;
-    }
-    const char* bundle_path = argv[1];
-    const char* runtime_root = argv[2];
-
-    const char* env_prompt = getenv("TRTMC_GPT2_PROMPT");
-    const char* prompt = env_prompt ? env_prompt : "The quick brown fox jumps over the lazy dog";
-
-    /* ── load API ─────────────────────────────────────────────────────────── */
+    if (argc != 7)
+        return 2;
+    char* end = NULL;
+    errno = 0;
+    const long limit = strtol(argv[4], &end, 10);
+    if (errno || end == argv[4] || *end || limit <= 0 || limit > INT32_MAX)
+        return 2;
     const trtmc_core_api_v1* api = NULL;
-    trtmc_error* err = NULL;
-    check(trtmc_get_api(1, 0, &api), NULL, &err, "trtmc_get_api");
-
-    /* ── load model ───────────────────────────────────────────────────────── */
-    trtmc_load_options_v1 opts;
-    memset(&opts, 0, sizeof(opts));
+    if (trtmc_get_api(1, 0, &api) != TRTMC_OK || !api || api->header.byte_size < sizeof(*api))
+        return 1;
+    trtmc_load_options_v1 opts = {0};
     opts.struct_size = sizeof(opts);
-    opts.runtime_root = sv(runtime_root);
-
+    opts.runtime_root = text(argv[2]);
     trtmc_model* model = NULL;
-    check(api->model_load(sv(bundle_path), &opts, &model, &err), api, &err, "model_load");
-
-    /* ── text_continuation ────────────────────────────────────────────────── */
-    {
-        const trtmc_api_header* task_header = NULL;
-        check(api->model_get_task_api(model, sv(TRTMC_TASK_TEXT_CONTINUATION), 1, 0,
-                                      &task_header, &err),
-              api, &err, "get text_continuation");
-
-        const trtmc_text_continuation_api_v1* task =
-            (const trtmc_text_continuation_api_v1*)task_header;
-
-        trtmc_text_continuation_request_v1 req;
-        memset(&req, 0, sizeof(req));
-        req.prefix.kind = TRTMC_TEXT_UTF8;
-        req.prefix.as.text = sv(prompt);
-
-        trtmc_config_view_v1 cfg;
-        memset(&cfg, 0, sizeof(cfg));
-
-        trtmc_result* result = NULL;
-        check(task->run(model, &req, &cfg, &result, &err), api, &err, "text_continuation run");
-
-        trtmc_text_result_view_v1 view;
-        memset(&view, 0, sizeof(view));
-        check(task->result_view(result, &view, &err), api, &err, "text_continuation result_view");
-
-        if (view.text.size == 0 && view.token_ids.size == 0) {
-            fprintf(stderr, "text_continuation: expected non-empty text or token_ids\n");
-            api->result_release(result);
-            api->model_release(model);
-            return 1;
-        }
-
-        printf("text_continuation: text=%.*s token_ids_count=%llu\n", (int)view.text.size,
-               view.text.data ? view.text.data : "", (unsigned long long)view.token_ids.size);
-        api->result_release(result);
-
-        /* ── invalid prompt rejection test ────────────────────────────────── */
-        req.prefix.as.text = sv("");
-        trtmc_result* bad_res = NULL;
-        trtmc_error* bad_err = NULL;
-        trtmc_status status = task->run(model, &req, &cfg, &bad_res, &bad_err);
-        if (status == TRTMC_OK) {
-            fprintf(stderr, "expected empty prompt to be rejected\n");
-            api->result_release(bad_res);
-            api->model_release(model);
-            return 1;
-        }
-        if (bad_err) {
-            api->error_release(bad_err);
-        }
-    }
-
+    trtmc_error* err = NULL;
+    trtmc_result* result = NULL;
+    int status = 1;
+    if (api->model_load(text(argv[1]), &opts, &model, &err) != TRTMC_OK)
+        goto done;
+    const trtmc_api_header* header = NULL;
+    const trtmc_text_continuation_api_v1* task = NULL;
+    if (api->model_get_task_api(model, text(TRTMC_TASK_TEXT_CONTINUATION), 1, 0, &header, &err) !=
+            TRTMC_OK ||
+        !header || header->byte_size < sizeof(*task))
+        goto done;
+    task = (const trtmc_text_continuation_api_v1*)header;
+    trtmc_text_continuation_request_v1 req = {0};
+    req.prefix.kind = TRTMC_TEXT_UTF8;
+    req.prefix.as.text = text("");
+    if (task->run(model, &req, NULL, &result, &err) != TRTMC_INVALID_ARGUMENT || result)
+        goto done;
+    api->error_release(err);
+    err = NULL;
+    req.prefix.as.text = text(argv[3]);
+    trtmc_config_entry_v1 option = {0};
+    option.name = text("max_new_tokens");
+    option.value.kind = TRTMC_CONFIG_I64;
+    option.value.as.i64 = limit;
+    const trtmc_config_view_v1 config = {&option, 1};
+    if (task->run(model, &req, &config, &result, &err) != TRTMC_OK)
+        goto done;
     api->model_release(model);
-    printf("gpt2 C SDK consumer: all tasks passed.\n");
-    return 0;
+    model = NULL;
+    trtmc_text_result_view_v1 view = {0};
+    if (task->result_view(result, &view, &err) != TRTMC_OK || view.token_ids.size > (size_t)limit ||
+        !view.token_ids.data || !view.text.data)
+        goto done;
+    if (gpt2_matches_file(argv[5], view.token_ids.data,
+                          (size_t)view.token_ids.size * sizeof(int32_t)) &&
+        gpt2_matches_file(argv[6], view.text.data, (size_t)view.text.size))
+        status = 0;
+done:
+    if (err) {
+        trtmc_string_view message = api->error_message(err);
+        if (message.size)
+            fwrite(message.data, 1, (size_t)message.size, stderr);
+        fputc('\n', stderr);
+    }
+    api->error_release(err);
+    api->result_release(result);
+    api->model_release(model);
+    return status;
 }

@@ -3,15 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "families/gpt2/runtime/inference_state.h"
+#include "families/gpt2/runtime/kv_cache.h"
 #include "families/gpt2/runtime/pipeline.h"
 #include "families/gpt2/runtime/tokenizer.h"
 #include "trtmc/internal/config.h"
 #include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 
-#include <cassert>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -43,7 +47,19 @@ class FakeTokenizer final : public trtmc::ITokenizer {
 
 class FakeTrtModule final : public trtmc::ITrtModule {
   public:
-    trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
+    trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
+        const auto& tokens = inputs.at("token_id");
+        const auto* ids = static_cast<const int32_t*>(tokens.data);
+        const auto next = (ids[tokens.numel() - 1] + 1) % 256;
+        std::fill(logits_.begin(), logits_.end(), -1000.0F);
+        logits_[next] = 2.0F;
+        logits_[(next + 1) % 256] = 1.5F;
+        trtmc::Tensor result;
+        result.data = logits_.data();
+        result.shape = {256};
+        result.dtype = trtmc::DType::kFloat32;
+        return {{"logits", result}};
+    }
     trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
     void forward_device_async(const trtmc::DeviceTensorMap&) override {}
     void forward_async(const trtmc::TensorMap&) override {}
@@ -55,16 +71,26 @@ class FakeTrtModule final : public trtmc::ITrtModule {
     int32_t profile_idx() const override { return 0; }
     std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
     std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
-    bool has_input(const std::string&) const override { return false; }
-    bool has_output(const std::string&) const override { return false; }
+    bool has_input(const std::string& name) const override {
+        return name == "attention_mask" || name == "cache_k_0" || name == "cache_v_0";
+    }
+    bool has_output(const std::string& name) const override {
+        return name == "present_k_0" || name == "present_v_0";
+    }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
-    std::vector<int64_t> tensor_shape(const std::string&) const override { return {}; }
+    std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (name == "attention_mask")
+            return {1, 1025};
+        if (name == "cache_k_0" || name == "cache_v_0")
+            return {1024, 1};
+        return {1, 1};
+    }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
                                              trtmc::ProfileShapeSelector) const override {
         return {};
     }
     int32_t optimization_profile_count() const override { return 1; }
-    void* device_ptr(const std::string&) const override { return nullptr; }
+    void* device_ptr(const std::string&) const override { return rows_.data(); }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
     int32_t input_rank(const std::string&) const override { return 1; }
@@ -73,33 +99,22 @@ class FakeTrtModule final : public trtmc::ITrtModule {
     void set_timing_label(std::string) override {}
     bool ok() const override { return true; }
     void keep_alive(std::shared_ptr<void>) override {}
-};
 
-class FakeInferenceState final : public trtmc::Gpt2InferenceState {
-  public:
-    void reset() override {}
-    void bind_to(trtmc::ITrtModule&) override {}
-    void prepare_step(trtmc::TensorMap&, int32_t) override {}
-    void advance(int32_t) override {}
-    int32_t position() const override { return 0; }
-    int32_t max_length() const override { return 1024; }
-    int32_t num_layers() const override { return 12; }
-    bool needs_attention_mask() const override { return true; }
-    std::size_t device_memory_bytes() const override { return 0; }
-    const char* state_type() const override { return "fake"; }
-    bool ok() const override { return true; }
+  private:
+    mutable std::array<float, 1024> rows_{};
+    std::array<float, 256> logits_{};
 };
 
 std::unique_ptr<trtmc::Gpt2TextGenerationPipeline> make_pipeline() {
     trtmc::Gpt2TextGenConfig config;
-    config.vocab_size = 50257;
-    config.id_bos = 50256;
-    config.id_eos = 50256;
-    config.num_layers = 12;
+    config.vocab_size = 256;
+    config.id_bos = 255;
+    config.id_eos = 255;
+    config.num_layers = 1;
     config.prefill_max_length = 1024;
 
     auto decoder = std::make_unique<FakeTrtModule>();
-    auto state = std::make_unique<FakeInferenceState>();
+    auto state = std::make_unique<trtmc::Gpt2KvCache>(1, 1024, 1, nullptr);
     auto tokenizer = std::make_shared<FakeTokenizer>();
     auto prefill = std::make_unique<FakeTrtModule>();
 
@@ -140,6 +155,7 @@ void test_task_bindings_and_metadata() {
         "min_p",
         "seed",
         "eos_token_id",
+        "generation_mode",
         "use_chat_template",
         "enable_thinking",
         "stop_on_boxed_answer",
@@ -204,7 +220,8 @@ void test_invalid_config_values_rejected() {
     check_rejected("top_p", trtmc::internal::ConfigValue{-0.1});
     check_rejected("top_p", trtmc::internal::ConfigValue{1.5});
     check_rejected("min_p", trtmc::internal::ConfigValue{-0.01});
-    check_rejected("min_p", trtmc::internal::ConfigValue{1.01});
+    check_rejected("min_p", trtmc::internal::ConfigValue{std::nextafter(1.0, 2.0)});
+    check_rejected("generation_mode", std::string_view{"unsupported"});
     check_rejected("eos_token_id", trtmc::internal::ConfigValue{static_cast<std::int64_t>(-2)});
     check_rejected("eos_token_id", trtmc::internal::ConfigValue{static_cast<std::int64_t>(60000)});
     check_rejected("use_chat_template", trtmc::internal::ConfigValue{true});
@@ -231,7 +248,7 @@ void test_invalid_inputs_rejected() {
 
     // 2. Empty token IDs
     {
-        trtmc::internal::Span<const std::int32_t> empty_span{nullptr, 0};
+        trtmc::Span<const std::int32_t> empty_span{nullptr, 0};
         trtmc::internal::TextContinuationRequest req{empty_span};
         bool caught = false;
         try {
@@ -247,7 +264,7 @@ void test_invalid_inputs_rejected() {
     // 3. Token ID out of bounds
     {
         const std::int32_t bad_tokens[] = {60000};
-        trtmc::internal::Span<const std::int32_t> span{bad_tokens, 1};
+        trtmc::Span<const std::int32_t> span{bad_tokens, 1};
         trtmc::internal::TextContinuationRequest req{span};
         bool caught = false;
         try {
@@ -267,7 +284,7 @@ void test_invalid_inputs_rejected() {
         };
         trtmc::internal::ConfigView cfg{entries, 1};
         const std::int32_t tokens[] = {1, 2, 3};
-        trtmc::internal::Span<const std::int32_t> span{tokens, 3};
+        trtmc::Span<const std::int32_t> span{tokens, 3};
         trtmc::internal::TextContinuationRequest req{span};
         bool caught = false;
         try {
@@ -284,7 +301,7 @@ void test_invalid_inputs_rejected() {
     // 5. Sequence length exceeding capacity
     {
         std::vector<std::int32_t> long_tokens(2048, 10);
-        trtmc::internal::Span<const std::int32_t> span{long_tokens.data(), long_tokens.size()};
+        trtmc::Span<const std::int32_t> span{long_tokens.data(), long_tokens.size()};
         trtmc::internal::TextContinuationRequest req{span};
         bool caught = false;
         try {
@@ -299,7 +316,54 @@ void test_invalid_inputs_rejected() {
     }
 }
 
+void test_successful_continuation_after_rejection() {
+    auto pipeline = make_pipeline();
+    auto bindings = pipeline->task_bindings();
+    auto* task = static_cast<trtmc::internal::ITextContinuation*>(bindings.front().implementation);
+    const std::int32_t ids[] = {'A'};
+    trtmc::internal::ConfigEntry config[] = {{"max_new_tokens", std::int64_t{3}},
+                                             {"eos_token_id", std::int64_t{'C'}}};
+    try {
+        (void)task->run({std::string_view{}}, {});
+        throw std::runtime_error("empty prefix was accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    for (const trtmc::internal::TextContinuationRequest req :
+         {trtmc::internal::TextContinuationRequest{std::string_view{"A"}},
+          trtmc::internal::TextContinuationRequest{trtmc::Span<const std::int32_t>{ids, 1}}}) {
+        const auto result = task->run(req, {config, 2});
+        if (result.text != "BC" || result.token_ids != std::vector<std::int32_t>{'B', 'C'})
+            throw std::runtime_error("UTF-8 or token prefix produced the wrong continuation");
+    }
+    const std::string full(1024, 'A');
+    if (task->run({std::string_view{full}}, {}).text != "B")
+        throw std::runtime_error("a full prefix must return the token predicted by prefill");
+    trtmc::internal::ConfigEntry sampling[] = {{"max_new_tokens", std::int64_t{8}},
+                                               {"top_k", std::int64_t{2}},
+                                               {"seed", std::int64_t{42}},
+                                               {"top_p", 1.0},
+                                               {"min_p", 0.1}};
+    const auto first = task->run({std::string_view{"A"}}, {sampling, 5});
+    if (first.token_ids.size() != 8 ||
+        first.token_ids != task->run({std::string_view{"A"}}, {sampling, 5}).token_ids)
+        throw std::runtime_error("seeded sampling did not reproduce all eight tokens");
+}
 } // namespace
+
+// The real KV cache can use host allocations in this CPU-only test executable.
+extern "C" cudaError_t CUDARTAPI cudaMalloc(void** ptr, std::size_t count) {
+    *ptr = std::calloc(1, count);
+    return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+extern "C" cudaError_t CUDARTAPI cudaFree(void* ptr) {
+    std::free(ptr);
+    return cudaSuccess;
+}
+extern "C" cudaError_t CUDARTAPI cudaMemcpyAsync(void* dst, const void* src, std::size_t count,
+                                                 cudaMemcpyKind, cudaStream_t) {
+    std::memcpy(dst, src, count);
+    return cudaSuccess;
+}
 
 int main() {
     try {
@@ -307,6 +371,7 @@ int main() {
         test_unknown_config_rejected();
         test_invalid_config_values_rejected();
         test_invalid_inputs_rejected();
+        test_successful_continuation_after_rejection();
         std::cout << "gpt2_task_contract: all tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

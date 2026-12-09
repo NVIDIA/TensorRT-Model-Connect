@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 from pathlib import Path
 
 import pytest
@@ -558,60 +559,41 @@ def _assert_correctness(
 
 
 def _assert_sdk_consumers(
-    runtime_root: Path,
-    bundle: Path,
-    manifest: dict,
-    case: dict,
-    prompt: str,
-    tmp_path: Path,
+    runtime_root: Path, bundle: Path, manifest: dict, case: dict, prompt: str,
+    tmp_path: Path, expected: dict, model_dir: Path,
 ) -> None:
-    native_build_str = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
-    if not native_build_str:
-        return
-    native_build = Path(native_build_str)
-    assert native_build.is_dir(), f"TRTMC_NATIVE_BUILD_DIR not found: {native_build}"
+    from transformers import AutoTokenizer
 
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        val for val in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if val
-    )
-    env["TRTMC_GPT2_PROMPT"] = prompt
-    tp_size = int(manifest.get("tensor_parallel_size", 1))
-    for language in ("c", "cpp"):
-        consumer = native_build / f"test_gpt2_sdk_{language}"
-        assert consumer.is_file(), f"missing family SDK consumer: {consumer.name}"
-        rendezvous_file = tmp_path / f"sdk-{language}-nccl-rendezvous"
-        if rendezvous_file.exists():
-            rendezvous_file.unlink()
-        run_env = env.copy()
-        run_env["TRTMC_NCCL_RENDEZVOUS"] = str(rendezvous_file)
-        cmd = [str(consumer), str(bundle), str(runtime_root)]
-        if tp_size > 1:
-            mpirun = shutil.which("mpirun")
-            assert mpirun, "selected multi-GPU E2E requires mpirun"
-            cmd = [
-                mpirun,
-                "--tag-output",
-                "-x",
-                "LD_LIBRARY_PATH",
-                "-x",
-                "TRTMC_GPT2_PROMPT",
-                "-x",
-                "TRTMC_NCCL_RENDEZVOUS",
-                "-np",
-                str(tp_size),
-                *cmd,
-            ]
-        completed = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=run_env,
-            timeout=int(case.get("runtime_timeout_s", 600)),
-        )
-        assert "all tasks passed" in completed.stdout
-        record_evidence(f"sdk_{language}", {"stdout": completed.stdout})
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime_root))
+    languages = ("c", "cpp")
+    targets = [f"test_gpt2_sdk_{language}" for language in languages]
+    if any(not (native_build / target).is_file() for target in targets):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets],
+                       check=True, timeout=600)
+    ids = tmp_path / "expected-token-ids.bin"
+    ids.write_bytes(b"".join(struct.pack("=i", token) for token in expected["token_ids"]))
+    text = tmp_path / "expected-text.txt"
+    text.write_bytes(expected["text"].encode("utf-8"))
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+    prefix_ids = tmp_path / "prefix-ids.txt"
+    prefix = _render_prompt(tokenizer, prompt, case)["input_ids"][0].tolist()
+    prefix_ids.write_text(" ".join(map(str, prefix)), encoding="ascii")
+    tp = int(manifest["tensor_parallel_size"])
+    for language, target in zip(languages, targets):
+        command = [str(native_build / target), str(bundle), str(runtime_root), prompt,
+                   str(case["max_new_tokens"]), str(ids), str(text)]
+        if language == "cpp":
+            command.append(str(prefix_ids))
+        env = os.environ.copy()
+        if tp > 1:
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / f"sdk-{language}-nccl-rendezvous")
+            command = ["mpirun", "--tag-output", "-np", str(tp), "-x", "TRTMC_NCCL_RENDEZVOUS",
+                       *command]
+        completed = subprocess.run(command, capture_output=True, text=True, env=env,
+                                   timeout=int(case.get("runtime_timeout_s", 600)))
+        assert completed.returncode == 0, completed.stderr
+        record_evidence(f"sdk_{language}", {"token_ids": expected["token_ids"],
+                                            "text": expected["text"]})
 
 
 @pytest.mark.parametrize("case_name", sorted(_CASES))
@@ -671,6 +653,5 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
         _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
-    if os.environ.get("TRTMC_NATIVE_BUILD_DIR"):
-        with evidence_stage("sdk"):
-            _assert_sdk_consumers(runtime_root, bundle, manifest, case, prompt, tmp_path)
+    with evidence_stage("sdk"):
+        _assert_sdk_consumers(runtime_root, bundle, manifest, case, prompt, tmp_path, payload, model_dir)
