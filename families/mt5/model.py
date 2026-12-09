@@ -646,8 +646,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build the gated encoder and cached decoder with the published mT5 weights."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("mt5 does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.backend != "trt":
-        raise ValueError("mt5 requires task=text_generation and backend=trt")
+    if request.task != "conditional_text_generation" or request.backend != "trt":
+        raise ValueError("mt5 requires task=conditional_text_generation and backend=trt")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
