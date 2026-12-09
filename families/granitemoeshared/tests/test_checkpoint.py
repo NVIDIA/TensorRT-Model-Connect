@@ -148,3 +148,32 @@ def test_config_uses_reference_defaults_for_omitted_fields(tmp_path):
 def test_config_does_not_treat_explicit_null_as_omitted(tmp_path, field):
     with pytest.raises(ValueError, match=field):
         _write_config(tmp_path, **{field: None})
+
+
+def test_config_uses_reference_dimension_defaults(tmp_path):
+    from families.granitemoeshared.config import load_config
+
+    expected = {
+        "hidden_size": 4096,
+        "intermediate_size": 11008,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 32,
+        "num_hidden_layers": 32,
+        "num_local_experts": 8,
+        "num_experts_per_tok": 2,
+        "vocab_size": 32000,
+        "max_position_embeddings": 2048,
+    }
+    values = {key: value for key, value in CONFIG.items() if key not in expected}
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+    cfg = load_config(tmp_path)
+    assert {key: getattr(cfg, key) for key in expected} == expected
+
+
+def test_config_requires_a_shared_branch(tmp_path):
+    from families.granitemoeshared.config import load_config
+
+    values = {key: value for key, value in CONFIG.items() if key != "shared_intermediate_size"}
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared_intermediate_size"):
+        load_config(tmp_path)

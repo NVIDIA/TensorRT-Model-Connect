@@ -58,3 +58,23 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_granitemoeshared_native_contract PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME test_granitemoeshared_native_contract COMMAND test_granitemoeshared_native_contract)
 endif()
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_granitemoeshared_stream_recovery
+    ${PROJECT_SOURCE_DIR}/families/granitemoeshared/tests/cpp/test_granitemoeshared_stream_recovery.cpp
+    kv_cache.cpp
+    pipeline.cpp
+    sampler.cpp
+    tokenizer.cpp
+  )
+  target_include_directories(test_granitemoeshared_stream_recovery PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  target_include_directories(test_granitemoeshared_stream_recovery SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_granitemoeshared_stream_recovery PRIVATE
+    trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY}
+  )
+  target_compile_options(test_granitemoeshared_stream_recovery PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME test_granitemoeshared_stream_recovery COMMAND test_granitemoeshared_stream_recovery)
+endif()

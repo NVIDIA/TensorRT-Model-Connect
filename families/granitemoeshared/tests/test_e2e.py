@@ -219,8 +219,12 @@ def test_e2e(case_name, request, _bundles, tmp_path):
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), "TRTMC_RUNTIME_ROOT"
     assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), "TRTMC_RUNTIME_ROOT"
 
-    input_file = _TEST_DIR / "data" / case["prompt_file"]
-    prompt = input_file.read_bytes().decode("utf-8")
+    prompt_source = _TEST_DIR / "data" / case["prompt_file"]
+    input_file = tmp_path / prompt_source.name
+    # The repository stores a final newline, while the model completes the return expression.
+    input_file.write_bytes(prompt_source.read_bytes().removesuffix(b"\n"))
+    prompt = input_file.read_text(encoding="utf-8")
+    assert prompt.endswith("return")
     record_evidence("inputs", {"prompt": prompt, "prompt_file": input_file})
     model_dir = _checkpoint(manifest)
     native_prompt_ids = _native_prompt_ids(model_dir, prompt)
