@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
 import pytest
 
 
@@ -14,7 +16,8 @@ def pytest_collection_modifyitems(config, items):
         for name in str(group).split(",")
         if name.strip()
     }
-    if not requested:
+    # Mixed-family runs can use selectors with their own parameter names.
+    if not requested or any(not item.path.is_relative_to(Path(__file__).parent) for item in items):
         return
     collected = set()
     for item in items:

@@ -30,6 +30,7 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_prophetnet_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(test_prophetnet_tokenizer PRIVATE nlohmann_json::nlohmann_json ICU::uc)
   target_compile_options(test_prophetnet_tokenizer PRIVATE -Wall -Wextra -Wpedantic)
+  add_dependencies(test_prophetnet_search test_prophetnet_tokenizer)
 
   add_executable(test_prophetnet_sdk_c ../tests/sdk_consumer.c)
   target_link_libraries(test_prophetnet_sdk_c PRIVATE trtmc_c)

@@ -235,6 +235,7 @@ def checkpoint(tmp_path_factory):
         "a\u00a0b\u200bc",
         "hi[SEP]there [MASK]",
         "[X_SEP] between [X_SEP] sentences",
+        "[SEP][MASK][X_SEP]" * capacity + "discarded suffix",
         "🚀 test",
         "word " * 140,
         "Z" * 101,

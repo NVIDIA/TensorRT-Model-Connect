@@ -110,6 +110,8 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view source, std::size_t
     if (capacity == 0 ||
         source.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
         throw std::invalid_argument("Invalid ProphetNet input capacity or byte length");
+    if (capacity == 1)
+        return {sep_};
     std::vector<std::int32_t> ids;
     UErrorCode error = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(error);
@@ -163,21 +165,25 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view source, std::size_t
             flush();
     };
 
-    while (!source.empty() && ids.size() < capacity - 1) {
-        auto first = std::string_view::npos;
-        std::string_view selected;
-        for (auto token : kSpecials) {
-            const auto offset = source.find(token);
-            if (offset < first) {
-                first = offset;
-                selected = token;
-            }
-        }
-        append_text(source.substr(0, first));
-        if (selected.empty() || ids.size() >= capacity - 1)
+    std::array<std::size_t, kSpecials.size()> offsets;
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+        offsets[i] = source.find(kSpecials[i]);
+
+    std::size_t begin = 0;
+    while (begin < source.size() && ids.size() < capacity - 1) {
+        const auto next = std::min_element(offsets.begin(), offsets.end());
+        if (*next == std::string_view::npos) {
+            append_text(source.substr(begin));
             break;
-        ids.push_back(ids_.at(std::string(selected)));
-        source.remove_prefix(first + selected.size());
+        }
+        append_text(source.substr(begin, *next - begin));
+        if (ids.size() >= capacity - 1)
+            break;
+        const auto selected = static_cast<std::size_t>(next - offsets.begin());
+        ids.push_back(specials_[selected]);
+        begin = *next + kSpecials[selected].size();
+        if (ids.size() < capacity - 1)
+            *next = source.find(kSpecials[selected], begin);
     }
     if (ids.size() >= capacity)
         ids.resize(capacity - 1);
