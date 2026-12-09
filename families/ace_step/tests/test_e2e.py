@@ -19,10 +19,11 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _ROOT = Path(__file__).parent
 _NAME = "acestep-xl-turbo-bf16"
 _MANIFEST = json.loads((_ROOT / "manifests" / f"{_NAME}.json").read_text(encoding="utf-8"))
+_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
-    if "case" not in metafunc.fixturenames:
+    if "case_name" not in metafunc.fixturenames:
         return
     cfg = metafunc.config
 
@@ -43,29 +44,27 @@ def pytest_generate_tests(metafunc):
             if (value := line.strip()) and not value.startswith("#")
         )
     cases = selections("--e2e-testcase")
-    own_cases = {case["name"] for case in _MANIFEST["testcases"]}
-    named_family = bool(families & ({"ace_step", _NAME} | own_cases))
+    named_family = bool(families & {"ace_step", _NAME, *_CASES})
     direct_test_path = any(
         Path(argument.split("::", 1)[0]).resolve() in {Path(__file__).resolve(), _ROOT.resolve()}
         for argument in cfg.args
     )
     params = []
-    for case in _MANIFEST["testcases"]:
-        name = case["name"]
+    for name in _CASES:
         selected = (not families or bool(families & {"ace_step", _NAME, name})) and (
             not cases or name in cases
         )
         if selected and (families or cases or os.environ.get("TRTMC_E2E") == "1"):
-            params.append(pytest.param(case, id=name))
+            params.append(pytest.param(name, id=name))
         elif not (families or cases):
             params.append(
                 pytest.param(
-                    case, id=name, marks=pytest.mark.skip(reason="select ACE-Step E2E explicitly")
+                    name, id=name, marks=pytest.mark.skip(reason="select ACE-Step E2E explicitly")
                 )
             )
     if not params and (named_family or (direct_test_path and cases and not families)):
         raise pytest.UsageError(f"ACE-Step E2E selection matched no cases: {sorted(cases)}")
-    metafunc.parametrize("case", params)
+    metafunc.parametrize("case_name", params)
 
 
 def _noise(seed: int) -> np.ndarray:
@@ -110,7 +109,7 @@ def _reference(checkpoint, prompt, seed, source):
     from diffusers import AceStepPipeline
 
     pipeline = AceStepPipeline.from_pretrained(
-        checkpoint, local_files_only=True, torch_dtype=torch.bfloat16
+        checkpoint, local_files_only=True, dtype=torch.bfloat16
     ).to("cuda")
     pipeline.set_progress_bar_config(disable=True)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -142,11 +141,12 @@ def _reference(checkpoint, prompt, seed, source):
     return waveform, token_differences
 
 
-def test_e2e(case, checkpoint_and_bundle, tmp_path, monkeypatch):
+def test_e2e(case_name, checkpoint_and_bundle, tmp_path, monkeypatch):
     import soundfile as sf
     import torch
 
     checkpoint, bundle = checkpoint_and_bundle
+    case = _CASES[case_name]
     source = _ROOT / "data" / case["prompt_file"]
     prompt = source.read_text(encoding="utf-8").removesuffix("\n")
     seed = case["seed"]
