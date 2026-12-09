@@ -1395,6 +1395,8 @@ def build(request, writer) -> None:
     """Build one native MoGe-2 bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("MoGe does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("moge does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("moge does not support dynamic_kv_cache")
 

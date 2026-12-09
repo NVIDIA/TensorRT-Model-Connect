@@ -224,6 +224,8 @@ def _tokenizer_json(model_dir: Path, vocab_size: int) -> bytes:
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("tapas does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("tapas does not support max_prefill_tokens")
     if request.task != "context_question_answering" or request.precision != "fp32":
         raise ValueError("TAPAS requires context_question_answering with fp32 precision")
     if request.backend != "trt" or (

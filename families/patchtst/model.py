@@ -601,6 +601,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one PatchTST bundle without shared model orchestration."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("PatchTST does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("patchtst does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("patchtst does not support dynamic_kv_cache")
 

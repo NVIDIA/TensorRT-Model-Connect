@@ -256,6 +256,8 @@ def compile_engine(config, weights, verbose=False, samples=96000, debug=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("pe_audio does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pe_audio does not support max_prefill_tokens")
     if request.task != "audio_features" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("pe_audio requires audio_features, FP32 and backend=trt")
     for field, value, default in (

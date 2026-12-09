@@ -9,6 +9,8 @@ from .support import TASKS, is_flash_next
 
 
 def build(request, writer):
+    if getattr(request, "max_prefill_tokens", None) is not None:
+        raise NotImplementedError("qwen3_8_flash_next does not support max_prefill_tokens")
     if (
         request.family != "qwen3_8_flash_next"
         or request.task not in TASKS

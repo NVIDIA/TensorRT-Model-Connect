@@ -55,6 +55,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("minicpmv4_6 does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise ValueError("minicpmv4_6 has no multi-token prediction head")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("minicpmv4_6 does not support max_prefill_tokens")
     if request.image_height is not None or request.image_width is not None:
         raise ValueError("minicpmv4_6 sizes every image slice at runtime; image dimensions are not build options")
     if request.video_num_frames is not None:

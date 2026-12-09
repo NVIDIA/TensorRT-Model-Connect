@@ -115,6 +115,8 @@ def build(request, writer) -> None:
         )
     ):
         raise ValueError("Seed-OSS requires a single BF16 sequence with a fixed KV profile")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("seed_oss does not support max_prefill_tokens")
 
     from tokenizers import Tokenizer
 

@@ -286,6 +286,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Nemotron text embedding supports a single fp32 or bf16 sequence")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron_embed does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     raw = json.loads((directory / "config.json").read_text())
     cfg = raw["text_config"]

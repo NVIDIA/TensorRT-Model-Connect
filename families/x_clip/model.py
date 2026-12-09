@@ -31,6 +31,8 @@ def build(request, writer):
             or request.mtp_seq_len is not None
             or request.graph_transform is not None):
         raise ValueError("X-CLIP does not support precision overrides, quantization or decoder options")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("x_clip does not support max_prefill_tokens")
 
     root = request.model_dir
     c.validate_config(c.read_json(root / "config.json"), c.read_json(root / "preprocessor_config.json"))

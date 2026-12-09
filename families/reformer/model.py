@@ -58,6 +58,8 @@ def build(request, writer: "BundleWriter") -> None:
         raise NotImplementedError(f"{FAMILY} does not support per-layer precision overrides")
     if request.dynamic_kv_cache:
         raise NotImplementedError("reformer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("reformer does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = load_config(model_dir)

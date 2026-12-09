@@ -471,6 +471,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Wan text-to-video bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Wan T2V does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("wan_t2v does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("wan_t2v does not support dynamic_kv_cache")
 

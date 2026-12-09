@@ -28,6 +28,8 @@ def build(request, writer):
         or request.graph_transform is not None
     ):
         raise ValueError("T5Gemma requires unquantized batch-one, single-GPU text execution")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("t5gemma does not support max_prefill_tokens")
 
     directory = request.model_dir
     raw = parse_json_object((directory / "config.json").read_bytes())

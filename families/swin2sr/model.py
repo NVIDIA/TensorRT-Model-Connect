@@ -199,6 +199,8 @@ def build(request, writer) -> None:
         or request.graph_transform is not None
     ):
         raise ValueError("swin2sr does not support the requested non-image build options")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("swin2sr does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     geometry = resolve(model_dir, request.image_height, request.image_width)

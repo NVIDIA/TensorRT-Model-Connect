@@ -142,6 +142,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("xlm_roberta_xl does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("xlm_roberta_xl does not support max_prefill_tokens")
     if request.task != "encoding" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("xlm_roberta_xl requires encoding, precision=fp32, backend=trt")
     for field, value, default in (

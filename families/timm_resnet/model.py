@@ -512,6 +512,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_resnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("timm_resnet does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("timm_resnet does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)

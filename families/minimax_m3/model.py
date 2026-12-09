@@ -116,6 +116,8 @@ def build(request, writer):
         raise ValueError(
             "minimax_m3 does not support KV, mixed-precision, MTP or requantization options"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("minimax_m3 does not support max_prefill_tokens")
     if any(
         x is not None for x in [request.image_height, request.image_width, request.video_num_frames]
     ):

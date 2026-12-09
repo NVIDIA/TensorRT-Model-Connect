@@ -10,6 +10,8 @@ from .support import TASKS
 
 
 def build(request, writer):
+    if getattr(request, "max_prefill_tokens", None) is not None:
+        raise NotImplementedError("nemotron_bolt does not support max_prefill_tokens")
     if request.family != "nemotron_bolt" or request.task not in TASKS:
         raise ValueError("Unsupported Bolt build task")
     if (
