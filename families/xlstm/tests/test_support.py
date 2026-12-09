@@ -37,6 +37,7 @@ def test_owns_xlstm_checkpoint():
     family, support = resolve_family(ModelMetadata(config=checkpoint_config(), model_index={}))
     assert family == "xlstm"
     assert support.tasks == ("text_continuation",)
+    assert support.default_task == "text_continuation"
     assert support.default_precision == "fp32"
 
 
