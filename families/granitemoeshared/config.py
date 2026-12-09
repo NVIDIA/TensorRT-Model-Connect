@@ -76,24 +76,29 @@ def load_config(model_dir: Path) -> GraniteMoeSharedConfig:
         raise ValueError("GraniteMoEShared requires the checkpoint's original default RoPE schema")
 
     dimensions = {}
-    for key, limit in (
-        ("hidden_size", 65536),
-        ("intermediate_size", 65536),
-        ("shared_intermediate_size", 65536),
-        ("num_attention_heads", 1024),
-        ("num_key_value_heads", 1024),
-        ("num_hidden_layers", 256),
-        ("num_local_experts", 1024),
-        ("num_experts_per_tok", 1024),
-        ("vocab_size", 1048576),
-        ("max_position_embeddings", 131072),
+    for key, default, limit in (
+        ("hidden_size", 4096, 65536),
+        ("intermediate_size", 11008, 65536),
+        ("shared_intermediate_size", 0, 65536),
+        ("num_attention_heads", 32, 1024),
+        ("num_hidden_layers", 32, 256),
+        ("num_local_experts", 8, 1024),
+        ("num_experts_per_tok", 2, 1024),
+        ("vocab_size", 32000, 1048576),
+        ("max_position_embeddings", 2048, 131072),
     ):
-        value = values.get(key)
+        value = values.get(key, default)
         if type(value) is not int or not 1 <= value <= limit:
             raise ValueError(f"{key} must be an integer in [1, {limit}]")
         dimensions[key] = value
     hidden = dimensions["hidden_size"]
     heads = dimensions["num_attention_heads"]
+    kv_heads = values.get("num_key_value_heads", heads)
+    if type(kv_heads) is not int or not 1 <= kv_heads <= heads:
+        raise ValueError(
+            "num_key_value_heads must be an integer between 1 and the query head count"
+        )
+    dimensions["num_key_value_heads"] = kv_heads
     if hidden % (heads * 2) != 0 or heads % dimensions["num_key_value_heads"] != 0:
         raise ValueError("Attention requires even head width and evenly grouped KV heads")
     if "head_dim" in values and (
@@ -104,15 +109,15 @@ def load_config(model_dir: Path) -> GraniteMoeSharedConfig:
         raise ValueError("GraniteMoEShared top-k exceeds the expert count")
 
     scales = {}
-    for key in (
-        "rms_norm_eps",
-        "rope_theta",
-        "attention_multiplier",
-        "embedding_multiplier",
-        "residual_multiplier",
-        "logits_scaling",
+    for key, default in (
+        ("rms_norm_eps", 1e-6),
+        ("rope_theta", 10000.0),
+        ("attention_multiplier", 1.0),
+        ("embedding_multiplier", 1.0),
+        ("residual_multiplier", 1.0),
+        ("logits_scaling", 1.0),
     ):
-        value = values.get(key)
+        value = values.get(key, default)
         if (
             type(value) not in (int, float)
             or not np.finfo(np.float32).tiny <= value <= np.finfo(np.float32).max
@@ -122,8 +127,8 @@ def load_config(model_dir: Path) -> GraniteMoeSharedConfig:
     if scales["rope_theta"] < 1 or not math.isfinite(1 / scales["logits_scaling"]):
         raise ValueError("Invalid RoPE base or logits divisor")
 
-    tied = values.get("tie_word_embeddings")
-    eos = values.get("eos_token_id")
+    tied = values.get("tie_word_embeddings", False)
+    eos = values.get("eos_token_id", 2)
     if type(tied) is not bool:
         raise ValueError("tie_word_embeddings must be a boolean")
     if type(eos) is not int or not 0 <= eos < dimensions["vocab_size"]:

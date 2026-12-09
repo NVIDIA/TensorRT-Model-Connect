@@ -4,6 +4,7 @@
  */
 
 #include "families/granitemoeshared/runtime/sampler.h"
+#include "families/granitemoeshared/runtime/stream_work.h"
 #include "families/granitemoeshared/runtime/tokenizer.h"
 
 #include <array>
@@ -44,6 +45,13 @@ void test_tokenizer() {
         throw std::runtime_error("numeric characters were merged across Digits boundaries");
     if (tokenizer->decode({0, 50000, 1}) != "ab")
         throw std::runtime_error("an embedding-only ID changed the decoded continuation");
+    try {
+        tokenizer->encode(std::string(100000, 'a'), 2);
+        throw std::logic_error("oversized BPE word was accepted");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("BPE piece cannot fit") == std::string_view::npos)
+            throw std::runtime_error("oversized word was rejected too late during BPE");
+    }
     auto nul = document.dump();
     nul.append(1, '\0');
     nul += "{}";
@@ -71,6 +79,20 @@ void test_tokenizer() {
         throw std::runtime_error("literal added token did not match");
     if (with_added->encode("é", 2) != std::vector<std::int32_t>{1})
         throw std::runtime_error("added token changed the base ByteLevel vocabulary");
+}
+
+void test_stream_recovery() {
+    require_live_profiles(true, true);
+    expect_failure<std::runtime_error>([] { require_live_profiles(true, false); });
+    expect_failure<std::runtime_error>([] { require_live_profiles(false, true); });
+    int drains = 0;
+    const auto drain = [&] { ++drains; };
+    if (drain_on_error([] { return 42; }, drain) != 42 || drains != 0)
+        throw std::runtime_error("a successful request drained the shared stream");
+    expect_failure<std::invalid_argument>(
+        [&] { drain_on_error([] { throw std::invalid_argument("enqueue failed"); }, drain); });
+    if (drains != 1)
+        throw std::runtime_error("a failed request did not drain the shared stream");
 }
 
 void test_seed_mixing() {
@@ -114,6 +136,7 @@ void test_unlimited_top_k() {
 int main() {
     try {
         test_tokenizer();
+        test_stream_recovery();
         test_seed_mixing();
         test_unlimited_top_k();
         return 0;

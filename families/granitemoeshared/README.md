@@ -15,3 +15,6 @@ result and skips them when constructing the text, matching the reference decoder
 The validation manifest pins the checkpoint revision. Its test compares the
 native CLI's greedy tokens and text with an offline FP32 Transformers reference.
 See [UNICODE_LICENSE.txt](UNICODE_LICENSE.txt) for the tokenizer's Unicode data.
+
+The tokenizer's category tables use [Unicode 16.0.0 UnicodeData.txt](https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt).
+Regenerate them with `python families/granitemoeshared/tools/generate_unicode_tables.py UnicodeData.txt families/granitemoeshared/runtime/unicode_tables.h`.

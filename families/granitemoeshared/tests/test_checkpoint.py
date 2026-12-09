@@ -118,3 +118,33 @@ def test_shard_index_cannot_reference_arbitrary_paths(tmp_path):
     )
     with pytest.raises(ValueError, match="invalid shard filename"):
         GraniteMoeSharedWeights(tmp_path, cfg)
+
+
+def test_config_uses_reference_defaults_for_omitted_fields(tmp_path):
+    import numpy as np
+
+    from families.granitemoeshared.config import load_config
+
+    values = dict(CONFIG)
+    expected = {
+        "num_key_value_heads": CONFIG["num_attention_heads"],
+        "rms_norm_eps": float(np.float32(1e-6)),
+        "rope_theta": 10000.0,
+        "embedding_multiplier": 1.0,
+        "attention_multiplier": 1.0,
+        "residual_multiplier": 1.0,
+        "logits_scaling": 1.0,
+        "tie_word_embeddings": False,
+        "eos_token_id": 2,
+    }
+    for key in expected:
+        del values[key]
+    (tmp_path / "config.json").write_text(json.dumps(values), encoding="utf-8")
+    cfg = load_config(tmp_path)
+    assert {key: getattr(cfg, key) for key in expected} == expected
+
+
+@pytest.mark.parametrize("field", ["num_key_value_heads", "rms_norm_eps", "tie_word_embeddings"])
+def test_config_does_not_treat_explicit_null_as_omitted(tmp_path, field):
+    with pytest.raises(ValueError, match=field):
+        _write_config(tmp_path, **{field: None})

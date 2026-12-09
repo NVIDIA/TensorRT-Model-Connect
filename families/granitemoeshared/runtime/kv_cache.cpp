@@ -5,6 +5,7 @@
 
 #include "families/granitemoeshared/runtime/kv_cache.h"
 
+#include "families/granitemoeshared/runtime/stream_work.h"
 #include "families/granitemoeshared/runtime/tensor_names.h"
 #include "trtmc/runtime/trt_module.h"
 
@@ -40,15 +41,19 @@ KvCache::KvCache(std::int32_t num_layers, std::int32_t max_length, std::int32_t 
     }
     // Masked keys get zero attention weight, but a NaN or Inf bit pattern left
     // in a never-written row would still poison the weighted value sum.
-    for (auto* tensors : {&cache_k_, &cache_v_, &present_k_, &present_v_}) {
-        for (auto& tensor : *tensors) {
-            if (tensor.ok() &&
-                cudaMemsetAsync(tensor.data(), 0, tensor.nbytes(), stream) != cudaSuccess)
+    drain_on_error(
+        [&] {
+            for (auto* tensors : {&cache_k_, &cache_v_, &present_k_, &present_v_}) {
+                for (auto& tensor : *tensors) {
+                    if (tensor.ok() &&
+                        cudaMemsetAsync(tensor.data(), 0, tensor.nbytes(), stream) != cudaSuccess)
+                        throw std::runtime_error("granitemoeshared KV cache initialisation failed");
+                }
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess)
                 throw std::runtime_error("granitemoeshared KV cache initialisation failed");
-        }
-    }
-    if (cudaStreamSynchronize(stream) != cudaSuccess)
-        throw std::runtime_error("granitemoeshared KV cache initialisation failed");
+        },
+        [&] { (void)cudaStreamSynchronize(stream); });
 }
 
 bool KvCache::ok() const {

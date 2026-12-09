@@ -5,6 +5,7 @@
 
 #include "families/granitemoeshared/runtime/pipeline.h"
 
+#include "families/granitemoeshared/runtime/stream_work.h"
 #include "families/granitemoeshared/runtime/tensor_names.h"
 
 #include <algorithm>
@@ -148,6 +149,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto cfg = text_config(config);
     reject_unsupported(cfg);
     Lease lease(active_);
+    require_live_profiles(prefill_->ok(), decode_->ok());
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (cfg.max_new_tokens >= cache_->max_length())
             throw std::invalid_argument(
@@ -260,28 +262,31 @@ TextResult Pipeline::generate_tokens(const std::vector<std::int32_t>& input_ids,
     require_fits(input_ids.size(), max_new, cache_->max_length());
     const SamplingParams params = sampling_params(cfg);
     auto sampler = create_sampler(params);
-    reset();
+    return drain_on_error(
+        [&] {
+            reset();
 
-    const auto prefill_start = std::chrono::steady_clock::now();
-    std::vector<float> logits;
-    prefill(input_ids, logits);
-    if (max_new > 1)
-        prime_decoder(input_ids.back());
-    const double prefill_ms = elapsed_ms(prefill_start);
+            const auto prefill_start = std::chrono::steady_clock::now();
+            std::vector<float> logits;
+            prefill(input_ids, logits);
+            if (max_new > 1)
+                prime_decoder(input_ids.back());
+            const double prefill_ms = elapsed_ms(prefill_start);
 
-    const auto decode_start = std::chrono::steady_clock::now();
-    std::vector<std::int32_t> generated;
-    for (std::int32_t step = 0; step < max_new; ++step) {
-        const SampleResult next =
-            sampler->sample(logits.data(), static_cast<std::int32_t>(logits.size()), params);
-        generated.push_back(next.token_id);
-        if (next.is_eos || step + 1 >= max_new)
-            break;
-        decode_step(next.token_id, logits);
-    }
-    const double decode_ms = elapsed_ms(decode_start);
-    TextResult result(tokenizer_->decode(generated), generated, prefill_ms, decode_ms);
-    return result;
+            const auto decode_start = std::chrono::steady_clock::now();
+            std::vector<std::int32_t> generated;
+            for (std::int32_t step = 0; step < max_new; ++step) {
+                const SampleResult next = sampler->sample(
+                    logits.data(), static_cast<std::int32_t>(logits.size()), params);
+                generated.push_back(next.token_id);
+                if (next.is_eos || step + 1 >= max_new)
+                    break;
+                decode_step(next.token_id, logits);
+            }
+            const double decode_ms = elapsed_ms(decode_start);
+            return TextResult(tokenizer_->decode(generated), generated, prefill_ms, decode_ms);
+        },
+        [&] { (void)cudaStreamSynchronize(decode_->stream()); });
 }
 
 } // namespace trtmc::granitemoeshared

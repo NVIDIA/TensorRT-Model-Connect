@@ -266,6 +266,7 @@ struct Tokenizer::State {
     std::vector<std::pair<std::string, std::int32_t>> added;
     std::unordered_set<std::int32_t> special;
     std::int32_t largest_id = -1;
+    std::size_t max_token_bytes = 1;
 
     void parse(const nlohmann::json& json);
     void encode_word(std::string_view word, std::vector<std::int32_t>& out,
@@ -320,6 +321,8 @@ void Tokenizer::State::parse(const nlohmann::json& json) {
             throw std::runtime_error("granitemoeshared tokenizer.json repeats vocab id " +
                                      std::to_string(value));
         vocab[token] = value;
+        // UTF-8 ByteLevel glyphs occupy at least one byte per input byte.
+        max_token_bytes = std::max(max_token_bytes, token.size());
         largest_id = std::max(largest_id, value);
     }
     const auto& merges = require(model, "merges");
@@ -393,8 +396,14 @@ void Tokenizer::State::encode_word(std::string_view word, std::vector<std::int32
         std::ptrdiff_t next;
     };
     const auto& tables = byte_tables();
+    const auto remaining = max_tokens - out.size();
+    std::size_t count = 0;
+    for (const unsigned char byte : word) {
+        if (vocab.count(tables.encode[byte]) != 0 && count++ / max_token_bytes >= remaining)
+            throw std::invalid_argument("GraniteMoEShared BPE piece cannot fit the token budget");
+    }
     std::vector<Symbol> symbols;
-    symbols.reserve(word.size());
+    symbols.reserve(count);
     for (const unsigned char byte : word) {
         const auto& encoded = tables.encode[byte];
         // The published vocabulary omits some bytes. With no unknown token or

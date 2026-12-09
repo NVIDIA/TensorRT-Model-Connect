@@ -210,7 +210,7 @@ def _reference(model_dir, prompt, max_new_tokens):
 
 
 @pytest.mark.parametrize("case_name", sorted(_CASES))
-def test_e2e(case_name, request, _bundles):
+def test_e2e(case_name, request, _bundles, tmp_path):
     manifest, case = _CASES[case_name]
     _require_selected(case_name, manifest, request.config, _collected_cases(request.session.items))
     binary = Path(os.environ.get("TRTMC_BINARY", ""))
@@ -249,6 +249,42 @@ def test_e2e(case_name, request, _bundles):
         model_dir, prompt, case["max_new_tokens"]
     )
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    native_path = tmp_path / "native.json"
+    reference_path = tmp_path / "reference.json"
+    native_path.write_text(
+        json.dumps({"prompt_ids": native_prompt_ids, "token_ids": native_ids, "text": native_text}),
+        encoding="utf-8",
+    )
+    reference_path.write_text(
+        json.dumps({"prompt_ids": prompt_ids, "token_ids": reference_ids, "text": reference_text}),
+        encoding="utf-8",
+    )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Greedy continuation",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": [
+                {
+                    "name": name,
+                    "label": label,
+                    "scope": "independent_reference",
+                    "actual": int(matches),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": matches,
+                }
+                for name, label, matches in (
+                    ("prompt_ids", "Prompt IDs match", native_prompt_ids == prompt_ids),
+                    ("token_ids", "Generated IDs match", native_ids == reference_ids),
+                    ("text", "Decoded text matches", native_text == reference_text),
+                )
+            ],
+        },
+    )
 
     assert native_prompt_ids == prompt_ids
     assert native_ids == reference_ids
