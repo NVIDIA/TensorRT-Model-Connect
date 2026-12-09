@@ -13,11 +13,6 @@ from .tokenizer_layout import validate_layout
 
 _TEXT_CONFIG = {
     "model_type": "qwen3",
-    "hidden_act": "silu",
-    "rope_scaling": None,
-    "use_sliding_window": False,
-    "max_window_layers": 28,
-    "layer_types": ["full_attention"] * 28,
     "hidden_size": 1024,
     "num_hidden_layers": 28,
     "num_attention_heads": 16,
@@ -28,6 +23,13 @@ _TEXT_CONFIG = {
     "rms_norm_eps": 1e-6,
     "vocab_size": 151669,
     "attention_bias": False,
+}
+_TEXT_DEFAULTS = {
+    "hidden_act": "silu",
+    "rope_scaling": None,
+    "use_sliding_window": False,
+    "max_window_layers": 28,
+    "layer_types": ["full_attention"] * 28,
 }
 _DIT_CONFIG = {
     "_class_name": "AceStepTransformer1DModel",
@@ -112,6 +114,9 @@ def _validate_snapshot(root: Path) -> None:
         actual = json.loads(
             (root / file).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
         )
+        if file == "text_encoder/config.json":
+            actual = {**_TEXT_DEFAULTS, **actual}
+            expected = {**_TEXT_DEFAULTS, **expected}
         for name, value in expected.items():
             if name not in actual or type(actual[name]) is not type(value) or actual[name] != value:
                 raise ValueError(f"unsupported ACE-Step checkpoint setting {file}:{name}")

@@ -64,14 +64,11 @@ def test_transformer_load_ignores_backup_shards(tmp_path):
     assert transformer_shards(tmp_path) == (first, second)
 
 
-@pytest.mark.parametrize("value", [None, {"rope_type": "linear", "factor": 2.0}])
-def test_text_settings_reject_missing_or_alternate_rope(snapshot, value):
+def test_text_settings_accept_reference_defaults_and_reject_alternate_rope(snapshot):
     path = snapshot / "text_encoder/config.json"
+    _validate_snapshot(snapshot)
     config = json.loads(path.read_text())
-    if value is None:
-        del config["rope_scaling"]
-    else:
-        config["rope_scaling"] = value
+    config["rope_scaling"] = {"rope_type": "linear", "factor": 2.0}
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="rope_scaling"):
         _validate_snapshot(snapshot)
