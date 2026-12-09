@@ -5,6 +5,7 @@
 
 from pathlib import Path
 
+import ml_dtypes  # noqa: F401 - registers safetensors NumPy dtypes
 import numpy as np
 from safetensors import safe_open
 

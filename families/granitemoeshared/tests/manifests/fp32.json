@@ -4,7 +4,6 @@
   "hf_revision": "6194d7218c3e792b939b535f5640f9c32be9b442",
   "family": "granitemoeshared",
   "task": "text_continuation",
-  "reference_precision": "fp32",
   "max_sequence_length": 4096,
   "tensor_parallel_size": 1,
   "bundle": "moe-7b-1b-active-shared-experts-fp32.bundle",
