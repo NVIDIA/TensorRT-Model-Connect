@@ -20,6 +20,9 @@
 
 _Static_assert(sizeof(float) == 4, "input uses float32");
 
+int verify_deformable_detr_cpp(const char* bundle, const char* runtime, const float* pixels,
+                               uint32_t height, uint32_t width);
+
 static trtmc_string_view text(const char* value) {
     const trtmc_string_view result = {value, (uint64_t)strlen(value)};
     return result;
@@ -103,6 +106,25 @@ int main(int argc, char** argv) {
 
     request.image =
         (trtmc_image_input_v1){input, count * sizeof(float), height, width, 3, TRTMC_IMAGE_FLOAT32};
+    const float original = input[0];
+    input[0] = NAN;
+    trtmc_status status_code = task->run(model, &request, NULL, &result, &error);
+    input[0] = original;
+    if (status_code != TRTMC_INVALID_ARGUMENT || result || !error ||
+        core->error_code(error) != status_code)
+        goto cleanup;
+    core->error_release(error);
+    error = NULL;
+    trtmc_config_entry_v1 unknown = {text("unknown"), {.kind = TRTMC_CONFIG_I64, .as.i64 = 1}};
+    trtmc_config_view_v1 overrides = {&unknown, 1};
+    status_code = task->run(model, &request, &overrides, &result, &error);
+    if (status_code != TRTMC_INVALID_CONFIG || result || !error ||
+        core->error_code(error) != status_code)
+        goto cleanup;
+    core->error_release(error);
+    error = NULL;
+    if (!verify_deformable_detr_cpp(argv[1], argv[2], input, height, width))
+        goto cleanup;
     if (task->run(model, &request, NULL, &result, &error) != TRTMC_OK)
         goto cleanup;
     /* The result must stay readable after its input and model are gone. */
