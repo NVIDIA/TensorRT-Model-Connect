@@ -198,11 +198,17 @@ class _Options:
         return self.values.get(name)
 
 
+_ALL_CASES = sorted(f"videomae-base-{variant}{kind}-mask" for variant in ("", "fp16-")
+                    for kind in ("box", "tube"))
+
+
 @pytest.mark.parametrize(
     ("options", "expected"),
     [
-        ({}, (["videomae-base-box-mask", "videomae-base-tube-mask"], False)),
-        ({"--e2e-model": ["videomae"]}, (["videomae-base-box-mask", "videomae-base-tube-mask"], True)),
+        ({}, (_ALL_CASES, False)),
+        ({"--e2e-model": ["videomae"]}, (_ALL_CASES, True)),
+        ({"--e2e-model": ["videomae-base-fp16"]},
+         (["videomae-base-fp16-box-mask", "videomae-base-fp16-tube-mask"], True)),
         ({"--e2e-model": ["videomae"], "--e2e-testcase": ["videomae-base-box-mask"]},
          (["videomae-base-box-mask"], True)),
         ({"--e2e-testcase": ["videomae-base-tube-mask"]}, (["videomae-base-tube-mask"], True)),
@@ -263,7 +269,7 @@ class _Writer:
     [
         ({"task": "text_to_video"}, ValueError),
         ({"backend": "trt_rtx"}, ValueError),
-        ({"precision": "fp16"}, NotImplementedError),
+        ({"precision": "bf16"}, NotImplementedError),
         ({"quantization": "fp8"}, NotImplementedError),
         ({"fp32_layers": (1,)}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),
@@ -440,6 +446,32 @@ def _run_plan(plan: bytes, feeds: dict) -> np.ndarray:
     assert context.execute_async_v3(stream.cuda_stream)
     stream.synchronize()
     return logits.cpu().numpy()
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_fp16_engine_tracks_transformers_float32(tmp_path):
+    """The fp16 engine keeps float32 I/O and follows the float32 reference on every split."""
+    import torch
+
+    reference = _tiny_checkpoint(tmp_path, use_mean_pooling=False, seed=7)
+    cfg = config_module.resolve(tmp_path)
+    plan = model.build_engine(model._open_checkpoint(tmp_path, cfg), cfg, precision="fp16")
+    rng = np.random.default_rng(11)
+    pixel_values = rng.standard_normal((1, 4, 3, 32, 32)).astype(np.float32)
+    for name, masked in _selections(cfg["tubes"], rng).items():
+        with torch.no_grad():
+            expected = reference(torch.from_numpy(pixel_values),
+                                 bool_masked_pos=torch.from_numpy(masked)[None]).logits.numpy()
+        actual = _run_plan(plan, {
+            "pixel_values": pixel_values,
+            "visible_index": np.flatnonzero(~masked).astype(np.int32),
+            "masked_index": np.flatnonzero(masked).astype(np.int32),
+        })
+        assert np.isfinite(actual).all(), name
+        cosine = float(np.dot(actual.ravel(), expected.ravel())
+                       / (np.linalg.norm(actual) * np.linalg.norm(expected)))
+        assert cosine > 0.999, (name, cosine)
 
 
 @pytest.mark.gpu

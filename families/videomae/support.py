@@ -12,4 +12,5 @@ describe = family_support(
     architectures=("VideoMAEForPreTraining",),
     tasks=("masked_video_text_to_video",),
     default_task="masked_video_text_to_video",
+    default_precision="fp16",
 )
