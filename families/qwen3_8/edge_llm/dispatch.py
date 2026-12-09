@@ -122,7 +122,7 @@ def build(request, writer, native, *, draft_dir: Path | None = None,
     config = raw.get("text_config", raw)
     if not isinstance(config, dict):
         raise ValueError("checkpoint text_config must contain an object")
-    current = edge_llm.selected_release() == "0.12.0"
+    current = edge_llm.selected_release() in {"0.12.0", "0.12.1"}
     admitted = (candidate(request, raw, execution_variant, include_current=current) if draft_dir is not None else
                 ordinary_candidate(request, raw, embedded_mtp=execution_variant == "mtp", current=current))
     if (current and admitted and draft_dir is not None and execution_variant in {"dflash", "dflash_tree"}

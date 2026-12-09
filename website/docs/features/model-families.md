@@ -97,7 +97,8 @@ and do not imply that CI executes the paired cases.
 
 ### Qwen3.6 / Qwen3.8 Edge-LLM execution
 
-Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default. Its family-owned
+Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default;
+to select 0.12.1 during migration, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The family-owned
 routes include original and prepared dense 27B checkpoints. Use the
 [family CLI](../extend/family-cli.md) to select a companion explicitly:
 `--execution-variant dspark|dflash|dflash_tree|domino|domino_tree` and
