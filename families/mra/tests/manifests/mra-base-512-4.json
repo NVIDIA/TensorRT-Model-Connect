@@ -1,0 +1,37 @@
+{
+  "name": "mra-base-512-4",
+  "hf_id": "uw-madison/mra-base-512-4",
+  "hf_revision": "48d9b4b087bff439ab901301ca3325799b8d8423",
+  "hf_dependencies": [
+    {
+      "repo_id": "FacebookAI/roberta-base",
+      "revision": "e2da8e2f811d1448a5b465c236feacd80ffbac7b",
+      "allow_patterns": ["tokenizer.json"]
+    }
+  ],
+  "bundle": "mra-base-512-4.bundle",
+  "family": "mra",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "mra-base-512-4-fill-mask",
+      "premerge": true,
+      "text": "The capital of France is <mask>."
+    },
+    {
+      "name": "mra-base-512-4-multiresolution",
+      "premerge": true,
+      "context": "The narrator describes a tour of historic landmarks, including a visit to a museum and a famous bridge. ",
+      "repeat": 18,
+      "text": "The capital of Japan is <mask>, and <mask> is the largest city in Japan."
+    },
+    {
+      "name": "mra-base-512-4-unmasked",
+      "premerge": true,
+      "text": "Café in Zürich. It's warm\u000b!\u0085 <unk>"
+    }
+  ]
+}
