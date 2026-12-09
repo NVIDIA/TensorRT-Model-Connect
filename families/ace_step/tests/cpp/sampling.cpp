@@ -5,6 +5,8 @@
 
 #include "families/ace_step/runtime/sampling.h"
 
+#include "families/ace_step/runtime/tensor_contract.h"
+
 #include <limits>
 
 int main() {
@@ -24,6 +26,20 @@ int main() {
     for (std::size_t i = 0; i < pcm.size(); ++i) {
         if (!std::isfinite(pcm[i]) || std::abs(pcm[i] - expected[i]) > 1e-6F)
             return 3;
+    }
+    using trtmc::DType;
+    using trtmc::TensorInfo;
+    const TensorInfo expected_tensor{"latents", {1, 750, 64}, DType::kFloat32, true};
+    require_tensors({expected_tensor}, {expected_tensor});
+    for (auto altered : {TensorInfo{"x", {1, 750, 64}, DType::kFloat32, true},
+                         TensorInfo{"latents", {1, 749, 64}, DType::kFloat32, true},
+                         TensorInfo{"latents", {1, 750, 64}, DType::kBFloat16, true},
+                         TensorInfo{"latents", {1, 750, 64}, DType::kFloat32, false}}) {
+        try {
+            require_tensors({altered}, {expected_tensor});
+            return 5;
+        } catch (const std::runtime_error&) {
+        }
     }
     const float bad[] = {0.0F, std::numeric_limits<float>::infinity()};
     try {

@@ -83,6 +83,15 @@ _SCHEDULER_CONFIG = {
 _EMPTY_LYRIC = "# Languages\nen\n\n# Lyric\n<|endoftext|>"
 
 
+def _reject_duplicate_keys(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate ACE-Step config key: {key}")
+        result[key] = value
+    return result
+
+
 def _validate_snapshot(root: Path) -> None:
     if describe(load_model_metadata(root)) is None:
         raise ValueError("expected the ACE-Step v1.5 XL Turbo Diffusers checkpoint")
@@ -94,9 +103,11 @@ def _validate_snapshot(root: Path) -> None:
         "scheduler/scheduler_config.json": _SCHEDULER_CONFIG,
     }
     for file, expected in configs.items():
-        actual = json.loads((root / file).read_text(encoding="utf-8"))
+        actual = json.loads(
+            (root / file).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
         for name, value in expected.items():
-            if name not in actual or actual[name] != value:
+            if name not in actual or type(actual[name]) is not type(value) or actual[name] != value:
                 raise ValueError(f"unsupported ACE-Step checkpoint setting {file}:{name}")
 
 
@@ -135,14 +146,29 @@ def build(request, writer) -> None:
     from .engines import build_conditioner, build_decoder, build_flow
 
     tokenizer_path = root / "tokenizer/tokenizer.json"
-    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+    layout = json.loads(tokenizer_text, object_pairs_hook=_reject_duplicate_keys)
+    processors = layout.get("post_processor", {}).get("processors", [])
+    if (
+        layout.get("version") != "1.0"
+        or layout.get("normalizer") != {"type": "NFC"}
+        or len(processors) != 2
+        or processors[0].get("type") != "ByteLevel"
+        or processors[1].get("single")
+        != [
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
+        ]
+        or processors[1].get("special_tokens", {}).get("<|endoftext|>", {}).get("ids") != [151643]
+    ):
+        raise ValueError("ACE-Step tokenizer does not match the native tokenizer layout")
+    tokenizer = Tokenizer.from_str(tokenizer_text)
     lyrics = tokenizer.encode(_EMPTY_LYRIC).ids
     pad = tokenizer.token_to_id("<|endoftext|>")
-    if not lyrics or pad is None:
-        raise ValueError("ACE-Step tokenizer has no usable lyric sequence or pad token")
+    if len(lyrics) != 11 or pad != 151643 or tokenizer.get_vocab_size() != 151669:
+        raise ValueError("ACE-Step tokenizer does not match the native text profile")
     writer.set_header(family="ace_step", task=request.task, backend=request.backend)
-    writer.add_bytes("tokenizer.json", tokenizer_path.read_bytes())
-    writer.add_json("runtime.json", {"lyric_tokens": len(lyrics), "pad_token": pad})
+    writer.add_bytes("tokenizer.json", tokenizer_text.encode("utf-8"))
     with writer.open_section("conditioner.plan") as section:
         build_conditioner(root, section, lyrics, request.verbose)
     with writer.open_section("flow.plan") as section:

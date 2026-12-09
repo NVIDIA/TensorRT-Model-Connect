@@ -19,19 +19,18 @@ EW = trt.ElementWiseOperation
 
 
 def read_weights(*paths: Path) -> dict[str, np.ndarray]:
+    import torch
+
     weights: dict[str, np.ndarray] = {}
     for path in paths:
         with safe_open(path, framework="pt", device="cpu") as source:
             for key in source.keys():
                 if key in weights:
                     raise ValueError(f"duplicate checkpoint tensor: {key}")
+                if source.get_slice(key).get_dtype() != "BF16":
+                    raise ValueError(f"ACE-Step checkpoint tensor {key} must be BF16")
                 value = source.get_tensor(key)
-                if str(value.dtype) == "torch.bfloat16":
-                    import torch
-
-                    weights[key] = value.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
-                else:
-                    weights[key] = value.numpy()
+                weights[key] = value.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
     return weights
 
 
@@ -109,10 +108,16 @@ class Graph:
     def linear(self, x, name, bias=False):
         rank = len(x.shape)
         weight = self.weights[name + ".weight"]
+        if weight.ndim != 2 or weight.shape[1] != x.shape[-1]:
+            raise ValueError(f"invalid ACE-Step linear weight shape: {name}")
+        width = weight.shape[0]
         weight = self.const(weight.reshape((1,) * (rank - 2) + weight.shape), x.dtype)
         y = self.mm(x, weight, transpose_b=True)
         if bias:
-            value = self.weights[name + ".bias"].reshape((1,) * (rank - 1) + (-1,))
+            value = self.weights[name + ".bias"]
+            if value.shape != (width,):
+                raise ValueError(f"invalid ACE-Step linear bias shape: {name}")
+            value = value.reshape((1,) * (rank - 1) + (width,))
             y = self.add(y, self.const(value, x.dtype))
         return y
 
@@ -131,7 +136,10 @@ class Graph:
         )
         inverse = self.unary(inverse, trt.UnaryOperation.RECIP)
         normalized = self.mul(wide, inverse)
-        gamma = self.weights[name + ".weight"].reshape((1,) * (len(x.shape) - 1) + (-1,))
+        gamma = self.weights[name + ".weight"]
+        if gamma.shape != (x.shape[-1],):
+            raise ValueError(f"invalid ACE-Step RMSNorm shape: {name}")
+        gamma = gamma.reshape((1,) * (len(x.shape) - 1) + gamma.shape)
         return self.mul(self.cast(normalized, x.dtype), self.const(gamma, x.dtype))
 
     def swiglu(self, x, name):

@@ -14,7 +14,8 @@ install(TARGETS trtmc_model_ace_step LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_ace_step_sampling ../tests/cpp/sampling.cpp)
-  target_include_directories(test_ace_step_sampling PRIVATE "${PROJECT_SOURCE_DIR}")
+  target_include_directories(test_ace_step_sampling PRIVATE
+    "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/core/runtime/include")
   target_compile_options(test_ace_step_sampling PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME ace_step_sampling COMMAND test_ace_step_sampling)
   set_tests_properties(ace_step_sampling PROPERTIES LABELS "cpu")

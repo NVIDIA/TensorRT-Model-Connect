@@ -7,7 +7,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-from families.ace_step.precision import normalized_kernel
+from families.ace_step.precision import blocked_attention, normalized_kernel
 
 
 @pytest.mark.parametrize("dtype", [np.float16, ml_dtypes.bfloat16])
@@ -19,6 +19,14 @@ def test_weight_norm_uses_fp32_products_and_reduction(dtype):
     result = normalized_kernel(gain, direction)
     assert result.dtype == np.float32
     np.testing.assert_allclose(result, reference, rtol=2e-7, atol=0)
+
+
+def test_sliding_attention_keeps_the_separation_boundary():
+    blocked = blocked_attention(260, causal=False, window=128)
+    assert not blocked[128, 0]
+    assert not blocked[0, 128]
+    assert blocked[129, 0]
+    assert blocked[0, 129]
 
 
 def _run(g, x, input_tensor):

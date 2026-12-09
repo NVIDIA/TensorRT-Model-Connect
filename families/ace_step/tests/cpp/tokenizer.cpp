@@ -18,7 +18,7 @@ std::string read(const char* path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if (argc != 3)
         return 1;
     auto tokenizer_json = read(argv[1]);
@@ -31,4 +31,7 @@ int main(int argc, char** argv) {
     ids.push_back(tokenizer->id_for_token("<|endoftext|>"));
     for (int32_t id : ids)
         std::cout << id << '\n';
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 2;
 }

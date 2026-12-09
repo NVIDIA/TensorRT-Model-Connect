@@ -43,6 +43,12 @@ def pytest_generate_tests(metafunc):
             if (value := line.strip()) and not value.startswith("#")
         )
     cases = selections("--e2e-testcase")
+    own_cases = {case["name"] for case in _MANIFEST["testcases"]}
+    named_family = bool(families & ({"ace_step", _NAME} | own_cases))
+    direct_test_path = any(
+        Path(argument.split("::", 1)[0]).resolve() in {Path(__file__).resolve(), _ROOT.resolve()}
+        for argument in cfg.args
+    )
     params = []
     for case in _MANIFEST["testcases"]:
         name = case["name"]
@@ -57,6 +63,8 @@ def pytest_generate_tests(metafunc):
                     case, id=name, marks=pytest.mark.skip(reason="select ACE-Step E2E explicitly")
                 )
             )
+    if not params and (named_family or (direct_test_path and cases and not families)):
+        raise pytest.UsageError(f"ACE-Step E2E selection matched no cases: {sorted(cases)}")
     metafunc.parametrize("case", params)
 
 
@@ -101,8 +109,6 @@ def _reference(checkpoint, prompt, seed, source):
     import torch
     from diffusers import AceStepPipeline
 
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
     pipeline = AceStepPipeline.from_pretrained(
         checkpoint, local_files_only=True, torch_dtype=torch.bfloat16
     ).to("cuda")
@@ -116,8 +122,11 @@ def _reference(checkpoint, prompt, seed, source):
     formatted, _ = pipeline._format_prompt(prompt, audio_duration=30.0)
     native_ids = [int(value) for value in tokenizer.splitlines()]
     reference_ids = pipeline.tokenizer(formatted, truncation=True, max_length=256).input_ids
-    assert native_ids == reference_ids
-    record_evidence("caption_token_count", len(native_ids))
+    record_evidence("caption_tokens", {"native": native_ids, "reference": reference_ids})
+    token_differences = abs(len(native_ids) - len(reference_ids)) + sum(
+        native != expected for native, expected in zip(native_ids, reference_ids)
+    )
+    assert token_differences == 0
     inputs = torch.from_numpy(_noise(seed)).to("cuda", dtype=torch.bfloat16)
     with torch.inference_mode():
         result = pipeline(
@@ -129,10 +138,11 @@ def _reference(checkpoint, prompt, seed, source):
             shift=3.0,
             latents=inputs,
         )
-        return result.audios[0].transpose(0, 1).float().cpu().numpy()
+        waveform = result.audios[0].transpose(0, 1).float().cpu().numpy()
+    return waveform, token_differences
 
 
-def test_e2e(case, checkpoint_and_bundle, tmp_path):
+def test_e2e(case, checkpoint_and_bundle, tmp_path, monkeypatch):
     import soundfile as sf
     import torch
 
@@ -171,7 +181,9 @@ def test_e2e(case, checkpoint_and_bundle, tmp_path):
 
     with evidence_stage("reference"):
         torch.cuda.empty_cache()
-        reference = _reference(checkpoint, prompt, seed, source)
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+        reference, token_differences = _reference(checkpoint, prompt, seed, source)
         sf.write(reference_path, reference, 48000, subtype="FLOAT")
         record_evidence(
             "reference", {"audio": reference_path, "sample_rate": 48000, "mode": "diffusers"}
@@ -189,6 +201,7 @@ def test_e2e(case, checkpoint_and_bundle, tmp_path):
         )
         relative_l2 = float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
         measurements = (
+            ("caption_token_differences", token_differences, "==", 0, token_differences == 0),
             (
                 "cosine",
                 cosine,

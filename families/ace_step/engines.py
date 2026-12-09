@@ -9,7 +9,7 @@ import numpy as np
 import tensorrt as trt
 
 from .graph import BF16, FP32, Graph, read_weights
-from .precision import normalized_kernel
+from .precision import blocked_attention, normalized_kernel
 
 ACOUSTIC_CHANNELS = 64
 LATENT_FRAMES = 750
@@ -29,9 +29,7 @@ def _rotary(g, length, *, qwen=False):
 
 
 def _mask(g, length, *, causal=False, window=None):
-    position = np.arange(length)
-    delta = position[:, None] - position[None, :]
-    blocked = delta < 0 if causal else np.abs(delta) > window
+    blocked = blocked_attention(length, causal=causal, window=window)
     return g.const(np.where(blocked, -1e30, 0)[None, None, None, :, :])
 
 

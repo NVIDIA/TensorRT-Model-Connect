@@ -4,6 +4,7 @@
  */
 
 #include "families/ace_step/runtime/sampling.h"
+#include "families/ace_step/runtime/tensor_contract.h"
 #include "families/ace_step/runtime/tokenizer.h"
 #include "trtmc/internal/audio.h"
 #include "trtmc/internal/model.h"
@@ -14,7 +15,6 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <nlohmann/json.hpp>
 
 namespace trtmc::ace_step {
 using namespace trtmc::internal;
@@ -25,6 +25,9 @@ constexpr int32_t kPcmFrames = kLatentFrames * 1920;
 constexpr int32_t kMaxCaptionTokens = 256;
 constexpr int32_t kVocabulary = 151669;
 constexpr int32_t kConditionWidth = 2048;
+constexpr int32_t kLyricTokens = 11;
+constexpr int32_t kPadToken = 151643;
+constexpr int32_t kConditionLength = kLyricTokens + 1 + kMaxCaptionTokens;
 constexpr ConfigField kConfig[] = {
     {"seed", ConfigKind::I64, ConfigValue{std::int64_t{0}}, "Nonnegative noise seed."},
 };
@@ -32,20 +35,33 @@ constexpr ConfigField kConfig[] = {
 class Pipeline final : public IModel, public ITextToAudio {
   public:
     Pipeline(std::unique_ptr<ITrtModule> condition, std::unique_ptr<ITrtModule> flow,
-             std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
-             int32_t lyric_tokens, int32_t pad_token)
+             std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer)
         : condition_(std::move(condition)), flow_(std::move(flow)), decoder_(std::move(decoder)),
-          tokenizer_(std::move(tokenizer)), lyric_tokens_(lyric_tokens), pad_token_(pad_token) {
-        if (lyric_tokens_ < 1 || lyric_tokens_ > 64 || pad_token_ < 0 ||
-            pad_token_ != tokenizer_->id_for_token("<|endoftext|>"))
-            throw std::runtime_error("Invalid ACE-Step prompt configuration");
-        const std::vector<int64_t> latent_shape{1, kLatentFrames, kAcousticChannels};
-        if (condition_->tensor_shape("prompt_ids") != std::vector<int64_t>{1, kMaxCaptionTokens} ||
-            flow_->tensor_shape("condition") !=
-                std::vector<int64_t>{1, lyric_tokens_ + 1 + kMaxCaptionTokens, kConditionWidth} ||
-            flow_->tensor_shape("latents") != latent_shape ||
-            decoder_->tensor_shape("latents") != latent_shape)
-            throw std::runtime_error("ACE-Step engine inputs disagree with the bundle contract");
+          tokenizer_(std::move(tokenizer)) {
+        if (tokenizer_->id_for_token("<|endoftext|>") != kPadToken)
+            throw std::runtime_error("Invalid ACE-Step end-of-text token");
+
+        constexpr auto fp32 = DType::kFloat32;
+        const std::vector<int64_t> latents{1, kLatentFrames, kAcousticChannels};
+        const std::vector<int64_t> condition_shape{1, kConditionLength, kConditionWidth};
+        require_tensors(condition_->input_info(),
+                        {
+                            {"prompt_ids", {1, kMaxCaptionTokens}, DType::kInt32, true},
+                        });
+        require_tensors(condition_->output_info(), {
+                                                       {"condition", condition_shape, fp32, false},
+                                                   });
+        require_tensors(flow_->input_info(),
+                        {
+                            {"latents", latents, fp32, true},
+                            {"condition", condition_shape, fp32, true},
+                            {"condition_mask", {1, 1, 1, 1, kConditionLength}, fp32, true},
+                            {"sigma", {1, 1}, fp32, true},
+                            {"delta", {1, 1, 1}, fp32, true},
+                        });
+        require_tensors(flow_->output_info(), {{"next_latents", latents, fp32, false}});
+        require_tensors(decoder_->input_info(), {{"latents", latents, fp32, true}});
+        require_tensors(decoder_->output_info(), {{"pcm", {2, kPcmFrames}, fp32, false}});
     }
 
     const char* task() const noexcept override { return "text_to_audio"; }
@@ -61,12 +77,11 @@ class Pipeline final : public IModel, public ITextToAudio {
 
         const auto started = std::chrono::steady_clock::now();
         auto ids = tokenizer_->encode(format_caption(request.prompt), kMaxCaptionTokens - 1);
-        ids.push_back(pad_token_);
+        ids.push_back(kPadToken);
         const auto prompt_length = ids.size();
-        ids.resize(kMaxCaptionTokens, pad_token_);
-        const int32_t condition_length = lyric_tokens_ + 1 + kMaxCaptionTokens;
-        std::vector<float> mask(condition_length, -1e30F);
-        std::fill_n(mask.begin(), lyric_tokens_ + 1 + prompt_length, 0.0F);
+        ids.resize(kMaxCaptionTokens, kPadToken);
+        std::vector<float> mask(kConditionLength, -1e30F);
+        std::fill_n(mask.begin(), kLyricTokens + 1 + prompt_length, 0.0F);
         auto latents = sample_latents(seed, kLatentFrames * kAcousticChannels);
 
         const std::lock_guard lock(mutex_);
@@ -74,7 +89,7 @@ class Pipeline final : public IModel, public ITextToAudio {
             {"prompt_ids", {ids.data(), {1, kMaxCaptionTokens}, DType::kInt32}},
         });
         const auto& condition = encoded.at("condition");
-        check_output(condition, static_cast<std::size_t>(condition_length) * kConditionWidth);
+        check_output(condition, static_cast<std::size_t>(kConditionLength) * kConditionWidth);
         constexpr auto sigmas = turbo_sigmas();
         for (std::size_t step = 0; step + 1 < sigmas.size(); ++step) {
             float sigma = sigmas[step];
@@ -83,7 +98,7 @@ class Pipeline final : public IModel, public ITextToAudio {
                 {"latents",
                  {latents.data(), {1, kLatentFrames, kAcousticChannels}, DType::kFloat32}},
                 {"condition", condition},
-                {"condition_mask", {mask.data(), {1, 1, 1, 1, condition_length}, DType::kFloat32}},
+                {"condition_mask", {mask.data(), {1, 1, 1, 1, kConditionLength}, DType::kFloat32}},
                 {"sigma", {&sigma, {1, 1}, DType::kFloat32}},
                 {"delta", {&delta, {1, 1, 1}, DType::kFloat32}},
             });
@@ -116,7 +131,6 @@ class Pipeline final : public IModel, public ITextToAudio {
 
     std::unique_ptr<ITrtModule> condition_, flow_, decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
-    int32_t lyric_tokens_, pad_token_;
     std::mutex mutex_;
 };
 
@@ -134,8 +148,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
             throw std::runtime_error(std::string("Missing ACE-Step bundle section: ") + name);
         return context.reader.read_section(name);
     };
-    const auto runtime = require("runtime.json");
-    const auto config = nlohmann::json::parse(runtime.begin(), runtime.end());
     const auto token_data = require("tokenizer.json");
     auto tokenizer =
         ace_step::CreateBpeTokenizer(token_data.data(), token_data.size(), ace_step::kVocabulary);
@@ -149,6 +161,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         return module;
     };
     return new ace_step::Pipeline(load("conditioner.plan"), load("flow.plan"), load("decoder.plan"),
-                                  std::move(tokenizer), config.at("lyric_tokens"),
-                                  config.at("pad_token"));
+                                  std::move(tokenizer));
 }
