@@ -9,12 +9,12 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, f
 _IDENTIFIED = family_support(
     model_types=("moge", "moge2", "moge-2", "MoGeModelV2"),
     architectures=("MoGeModelV2",),
-    tasks=("monocular_geometry",),
-    default_task="monocular_geometry",
+    tasks=("image_to_metric_geometry",),
+    default_task="image_to_metric_geometry",
 )
 _SUPPORT = FamilySupport(
-    tasks=("monocular_geometry",),
-    default_task="monocular_geometry",
+    tasks=("image_to_metric_geometry",),
+    default_task="image_to_metric_geometry",
 )
 
 

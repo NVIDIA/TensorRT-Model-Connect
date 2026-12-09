@@ -133,7 +133,7 @@ def test_abstract_build_entrypoint_preserves_both_supported_profiles(
             self.sections = {name: payload}
 
     request = SimpleNamespace(
-        task="monocular_geometry",
+        task="image_to_metric_geometry",
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
@@ -157,7 +157,7 @@ def test_abstract_build_entrypoint_preserves_both_supported_profiles(
     assert calls == [(str(tmp_path.resolve()), {"precision": precision, "verbose": False})]
     assert writer.header == {
         "family": "moge",
-        "task": "monocular_geometry",
+        "task": "image_to_metric_geometry",
         "backend": "trt",
     }
     assert writer.sections == {"engine.plan": b"plan"}
