@@ -3496,11 +3496,9 @@ Json run_segment(const trtmc::Model& model, const Json& request, const Timing& t
                 const auto map = result.view().probabilities;
                 if (++measured_requests == timing.iterations)
                     final_values = json_values(map.data, map.count);
-                return Json{{"segmented_images", 1},
-                            {"num_masks", 1},
-                            {"height", map.rows},
-                            {"width", map.columns},
-                            {"mask_pixels", map.count}};
+                return Json{{"segmented_images", 1}, {"generated_masks", 1},
+                            {"num_masks", 1},        {"height", map.rows},
+                            {"width", map.columns},  {"mask_pixels", map.count}};
             });
         measured["output_summary"]["masks"] = std::move(final_values);
         return measured;

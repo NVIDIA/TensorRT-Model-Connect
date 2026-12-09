@@ -1029,7 +1029,8 @@ int main(int argc, char** argv) {
                {{"image_path", left.string()}, {"prompt", "bird"}});
         const auto foreground = run();
         for (const auto& observation : foreground.at("observations"))
-            check(!observation.contains("masks") && observation.at("mask_pixels") == 4,
+            check(!observation.contains("masks") && observation.at("mask_pixels") == 4 &&
+                      observation.at("generated_masks") == 1,
                   "foreground observations retain counts and timing");
         summary = foreground.at("output_summary");
         check(summary.at("num_masks") == 1 && summary.at("mask_pixels") == 4 &&
