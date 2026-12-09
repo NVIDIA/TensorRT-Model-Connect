@@ -187,16 +187,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "llava_next_video_e2e", "llava_next_video_preprocess", "llava_next_video_tokenizer"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    helpers = ("llava_next_video_e2e", "llava_next_video_preprocess", "llava_next_video_tokenizer")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        helper_build = ["cmake", "--build", str(native_build), "--target", "llava_next_video_e2e"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": helper_build})
+            subprocess.run(helper_build, check=True, timeout=1800)
+    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
+    for helper in (binary, *(native_build / target for target in helpers)):
+        assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
     assert resolve_family(load_model_metadata(root))[0] == "llava_next_video"
     assert (runtime / "libtrtmc_model_llava_next_video.so").is_file()
     processor = LlavaNextVideoProcessor.from_pretrained(root, trust_remote_code=False)
     videos = fixtures()
+    assert case["prompt"] == case["prompts"][2]
+    for frame, relative in zip(videos[2], case["frame_paths"], strict=True):
+        with Image.open(Path(__file__).parent / relative) as sample:
+            np.testing.assert_array_equal(frame, np.asarray(sample.convert("RGB")))
     check_inputs(root, native_build, tmp_path, processor, videos)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
@@ -253,7 +262,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         paths.extend(["--frame", str(path)])
     with evidence_stage("cli"):
         command = [
-            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+            str(binary),
             "describe-video",
             str(bundle),
             "--runtime-root",
