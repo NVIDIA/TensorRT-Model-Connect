@@ -15,7 +15,10 @@ from families.nemotron_omni.edge_llm import dispatch
 from families.nemotron_omni.support import SUPPORTED_TASKS
 
 
-@pytest.mark.parametrize("release,onnx", [("0.11.0", True), ("0.12.0", False), ("0.12.0", True)])
+@pytest.mark.parametrize(
+    "release,onnx",
+    [("0.11.0", True), ("0.12.0", False), ("0.12.0", True), ("0.12.1", False), ("0.12.1", True)],
+)
 @pytest.mark.parametrize("task", SUPPORTED_TASKS)
 def test_tasks_select_only_available_edge_commands(task, release, onnx, tmp_path, monkeypatch):
     calls = []
@@ -38,7 +41,7 @@ def test_tasks_select_only_available_edge_commands(task, release, onnx, tmp_path
         "vision_language_generation",
         "images_text_to_text",
     }
-    if release == "0.12.0" and onnx:
+    if release in {"0.12.0", "0.12.1"} and onnx:
         edge |= {"audio_text_to_text", "image_audio_text_to_text"}
     assert calls == ["edge" if task in edge else "native"]
     assert not list(tmp_path.iterdir())
@@ -64,7 +67,8 @@ def test_builder_error_preserved_and_native_called_once(tmp_path, monkeypatch, c
 
 
 @pytest.mark.parametrize(
-    "release,acoustic", [("0.11.0", False), ("0.12.0", False), ("0.12.0", True)]
+    "release,acoustic",
+    [("0.11.0", False), ("0.12.0", False), ("0.12.0", True), ("0.12.1", False), ("0.12.1", True)],
 )
 def test_edge_checkpoint_metadata_and_hf_cache_links(tmp_path, monkeypatch, release, acoustic):
     """A normal linked HF snapshot must not fall back or publish private notes."""
@@ -93,7 +97,7 @@ def test_edge_checkpoint_metadata_and_hf_cache_links(tmp_path, monkeypatch, rele
             "onnx": acoustic,
             "plugin": "fixture.so",
             "version": release,
-            "release_revision": builder._RELEASE_012,
+            "release_revision": builder.RELEASE_REVISIONS.get(release),
         },
     )
     monkeypatch.setattr(builder, "builder_python", lambda *_, **kwargs: "fixture-python")
@@ -136,7 +140,7 @@ def test_edge_checkpoint_metadata_and_hf_cache_links(tmp_path, monkeypatch, rele
         assert not stages
         stages.append("direct")
         engine = Path(command[command.index("--engine-dir") + 1])
-        current = release == "0.12.0"
+        current = release in {"0.12.0", "0.12.1"}
         assert command[command.index("--components") + 1] == "llm,visual"
         assert "--min-time-steps" not in command
         assert ("tensorrt_edgellm.builder.cli" in command[3]) is current
@@ -158,7 +162,9 @@ def test_edge_checkpoint_metadata_and_hf_cache_links(tmp_path, monkeypatch, rele
     assert stages == (["direct", "export", "audio build"] if acoustic else ["direct"])
     assert ("edge_llm/engine/audio/audio_encoder.engine" in files) == acoustic
     assert not any(name.startswith("onnx/") for name in files)
-    if release == "0.12.0":
+    if release in {"0.12.0", "0.12.1"}:
+        assert marker["edge_release"] == release
+        assert marker["edge_revision"] == builder.RELEASE_REVISIONS[release]
         assert marker["builder_flow"] == ("direct_with_onnx_audio" if acoustic else "direct")
     assert files["edge_llm/checkpoint/" + shard.name].read_bytes() == blob.read_bytes()
     assert "edge_llm/checkpoint/config.json" in files
@@ -241,6 +247,38 @@ def test_edge_disk_admission_reports_required_space(edge_contract_probe):
     assert result.returncode == 1
     assert "1024 bytes" in result.stderr and "1023" in result.stderr and "TMPDIR" in result.stderr
 
+
+@pytest.mark.parametrize("release", ["0.12.0", "0.12.1"])
+def test_installed_sdk_cannot_claim_a_different_patch(tmp_path, monkeypatch, release):
+    builder = dispatch.builder
+    monkeypatch.setattr(builder, "_prefixes", lambda **_: [tmp_path])
+    manifest = tmp_path / "share/trtmc/edge-llm.json"
+    manifest.parent.mkdir(parents=True)
+    (tmp_path / "plugin.so").touch()
+    target = {
+        "arch": "aarch64",
+        "sm": 100,
+        "cuda_version": "13.4",
+        "tensorrt_version": "11.4.0.106",
+    }
+    package = {
+        **target,
+        "architectures": [100],
+        "schema_version": 2,
+        "version": release,
+        "plugin": "plugin.so",
+    }
+    for revision in (builder.RELEASE_REVISIONS[release], None):
+        manifest.write_text(json.dumps({**package, "release_revision": revision}))
+        assert builder.installed_package(target)["release_revision"] == revision
+    other = "0.12.0" if release == "0.12.1" else "0.12.1"
+    manifest.write_text(
+        json.dumps({**package, "release_revision": builder.RELEASE_REVISIONS[other]})
+    )
+    with pytest.raises(ValueError, match="revision/schema"):
+        builder.installed_package(target)
+
+
 def test_native_only_runner_cannot_borrow_standalone_sdk(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from families.nemotron_omni.edge_llm import builder
@@ -253,7 +291,9 @@ def test_native_only_runner_cannot_borrow_standalone_sdk(tmp_path, monkeypatch):
     receipt = standalone / "share/trtmc/edge-llm.json"
     receipt.parent.mkdir(parents=True)
     receipt.write_text("{}")
-    monkeypatch.setattr(builder, "find_spec", lambda _: SimpleNamespace(origin=str(package / "__init__.py")))
+    monkeypatch.setattr(
+        builder, "find_spec", lambda _: SimpleNamespace(origin=str(package / "__init__.py"))
+    )
     monkeypatch.setattr(builder, "cmake_prefixes", lambda: [standalone])
     assert builder._prefixes() == [package] and not builder.package_present()
     runner.unlink()
