@@ -15,9 +15,10 @@ token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
   outputs  logits                        float32 [1, vocab], last position only
            present_k_<i>, present_v_<i>  alias cache_k_<i>, cache_v_<i>
 
-The FP32 graph uses learned absolute positions, pre-normalized residual blocks,
-a single K/V head, a final LayerNorm and the tied token embedding head.
-TF32 is disabled.
+The graph uses learned absolute positions, pre-normalized residual blocks, a
+single K/V head, a final LayerNorm and the tied token embedding head. It runs in
+fp16 (default) or float32; the KV cache, the attention, the layer-norm
+statistics and the logits are float32 in both. TF32 is disabled.
 """
 
 from __future__ import annotations
@@ -40,15 +41,25 @@ _GELU_SCALE = math.sqrt(2.0 / math.pi)
 _GELU_CUBIC = 0.044715
 
 
-class _Network:
-    """Float32 network-building helpers; keeps every host constant alive until serialization."""
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+
+class _Network:
+    """Network-building helpers; keeps every host constant alive until serialization.
+
+    Floating-point constants are stored in the graph precision (``work``).
+    """
+
+    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp32") -> None:
         self.network = network
         self._arrays: list[np.ndarray] = []
+        self.dtype, self.work = _WORK_TYPES[precision]
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         array = np.asarray(values)
+        if array.dtype == np.float32:
+            array = array.astype(self.dtype)
         if shape is not None:
             array = array.reshape(shape)
         if not array.flags.c_contiguous:
@@ -56,8 +67,18 @@ class _Network:
         self._arrays.append(array)
         return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
 
+    def constant_fp32(self, values: np.ndarray) -> trt.ITensor:
+        array = np.ascontiguousarray(values, dtype=np.float32)
+        self._arrays.append(array)
+        return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
+
     def scalar(self, value: float, rank: int) -> trt.ITensor:
         return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
 
     def binary(self, a: trt.ITensor, b: trt.ITensor, op: trt.ElementWiseOperation) -> trt.ITensor:
         return self.network.add_elementwise(a, b, op).get_output(0)
@@ -83,12 +104,19 @@ class _Network:
     def layer_norm(
         self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray, eps: float
     ) -> trt.ITensor:
-        """``nn.LayerNorm`` over the last axis of ``[Sq, n_embd]`` (biased variance)."""
+        """``nn.LayerNorm`` over the last axis of ``[Sq, n_embd]`` (biased variance).
+
+        The statistics are float32 in every precision: the square of a large residual
+        value overflows fp16.
+        """
         layer = self.network.add_normalization(
-            tensor, self.constant(weight, (1, -1)), self.constant(bias, (1, -1)), 1 << 1
+            self.cast(tensor, trt.float32),
+            self.constant_fp32(np.reshape(weight, (1, -1))),
+            self.constant_fp32(np.reshape(bias, (1, -1))),
+            1 << 1,
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work)
 
 
 def _gelu_new(net: _Network, x: trt.ITensor) -> trt.ITensor:
@@ -188,16 +216,17 @@ def _attention(
 ) -> trt.ITensor:
     """Causal attention of ``[1, H, Sq, D]`` queries over ``[1, H, R, D]`` cache rows."""
     mask, valid_rows = masks
-    zero = net.scalar(0.0, 4)
+    zero = net.constant_fp32(np.zeros((1, 1, 1, 1)))
     # Rows past the valid length may hold stale or never-written data; zero them so
     # that a masked row cannot carry NaN into the probability-weighted sum.
     keys = net.network.add_select(valid_rows, keys, zero).get_output(0)
     values = net.network.add_select(valid_rows, values, zero).get_output(0)
-    query = net.mul(query, net.scalar(config.head_dim**-0.5, 4))
+    query = net.mul(query, net.constant_fp32(np.full((1, 1, 1, 1), config.head_dim**-0.5)))
     scores = net.network.add_matrix_multiply(
         query, trt.MatrixOperation.NONE, keys, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
-    scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 4)).get_output(0)
+    floor = net.constant_fp32(np.full((1, 1, 1, 1), _MASKED_SCORE))
+    scores = net.network.add_select(mask, scores, floor).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 3
     return net.network.add_matrix_multiply(
@@ -216,7 +245,9 @@ def _block(
     embd, heads, head_dim = config.n_embd, config.n_head, config.head_dim
     eps = config.layer_norm_epsilon
     attn_input = net.layer_norm(hidden, layer.ln_1_weight, layer.ln_1_bias, eps)
-    qkv = net.linear(attn_input, layer.attn_weight, layer.attn_bias)
+    # Attention runs in float32, the type of the cache, in every precision; the
+    # projection is cast once, before the query, key and value are split off.
+    qkv = net.cast(net.linear(attn_input, layer.attn_weight, layer.attn_bias), trt.float32)
     query = _rows_to_heads(net, _columns(net, qkv, 0, embd), heads, head_dim)
     key = _rows_to_heads(net, _columns(net, qkv, embd, head_dim), 1, head_dim)
     value = _rows_to_heads(net, _columns(net, qkv, embd + head_dim, head_dim), 1, head_dim)
@@ -229,7 +260,8 @@ def _block(
             raise RuntimeError("TensorRT could not create the GPTBigCode KV-cache update")
         updates.append(update.get_output(0))
     active = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
-    context = _attention(net, config, query, active[0], active[1], io["masks"])
+    # fp16 products and softmax gave wrong logits in the same graph of openai_gpt.
+    context = net.cast(_attention(net, config, query, active[0], active[1], io["masks"]), net.work)
     attended = net.linear(
         _heads_to_rows(net, context, embd), layer.attn_proj_weight, layer.attn_proj_bias
     )
@@ -257,10 +289,16 @@ def build_engine(
     *,
     max_cache_length: int,
     verbose: bool,
+    precision: str = "fp32",
 ) -> bytes:
-    """Serialize the float32 prefill / decode engine for a cache of ``max_cache_length`` rows."""
+    """Serialize the prefill / decode engine for a cache of ``max_cache_length`` rows.
+
+    ``precision`` is the graph precision; the cache, attention and logits stay float32.
+    """
     if not 1 <= max_cache_length <= config.n_positions:
         raise ValueError("GPTBigCode cache capacity must be within n_positions")
+    if precision not in _WORK_TYPES:
+        raise ValueError(f"GPTBigCode graph precision must be fp32 or fp16, got {precision}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -268,7 +306,7 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     # The checkpoint and the reference are float32; TF32 would round every matrix product.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    net = _Network(network, precision)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -321,6 +359,7 @@ def build_engine(
         tokens_embed,
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
+    logits = net.cast(logits, trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
     for index, (present_k, present_v) in enumerate(presents):
@@ -331,7 +370,7 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] gpt_bigcode fp32 engine: layers={config.n_layer} "
+            f"[trtmc build] gpt_bigcode {precision} engine: layers={config.n_layer} "
             f"n_embd={config.n_embd} cache={max_cache_length}",
             file=sys.stderr,
         )
