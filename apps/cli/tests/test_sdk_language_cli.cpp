@@ -21,11 +21,11 @@ void check(bool ok, const char* message) {
         ++failures;
     }
 }
-void bundle(const std::filesystem::path& path) {
+void bundle(const std::filesystem::path& path, const std::string& primary = "images_text_to_text") {
     const auto header = json{
         {"format", 1},
         {"family", "language_fixture"},
-        {"task", "images_text_to_text"},
+        {"task", primary},
         {"backend", "fake"},
         {"sections",
          json::object()}}.dump();
@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
         return 2;
     const std::filesystem::path root(argv[1]);
     const auto model = root / "language-cli.bundle", image = root / "language-cli-image.png";
+    const auto red = root / "language-cli-red.png", video = root / "language-cli-video.bundle";
     try {
         bundle(model);
         trtmc::cli::io::save_png(image.string(), std::vector<float>{0.25F, 0, 0}, 1, 1);
@@ -81,6 +82,38 @@ int main(int argc, char** argv) {
         check(two.status == 0, "ordered multi-image input uses the same semantic Task");
         const auto unknown = invoke({"--image", image.string(), "--set", "unknown=1"});
         check(unknown.status != 0 && unknown.output.empty(), "VLM config is not silently ignored");
+        bundle(video, "video_text_to_text");
+        trtmc::cli::io::save_png(red.string(), {1.0F, 0, 0}, 1, 1);
+        const auto describe = [&](const std::filesystem::path& source,
+                                  std::initializer_list<std::string> extra) {
+            std::vector<std::string> args{"trtmc",          "describe-video", source.string(),
+                                          "--runtime-root", root.string(),    "--prompt",
+                                          "Describe"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            return run(std::move(args));
+        };
+        for (const auto& source : {video, model}) {
+            const auto call = describe(source, {"--frame", red.string(), "--frame", image.string(),
+                                                "--set", "suffix=done"});
+            check(call.status == 0, "describe-video reaches a primary or secondary video Task");
+            if (call.status != 0)
+                throw std::runtime_error(call.error);
+            const auto response = json::parse(call.output);
+            const auto answer = response.at("text").get<std::string>();
+            check(answer.find("V:2:I:1;I:0;untimed;") != std::string::npos &&
+                      answer.find("Describe") != std::string::npos &&
+                      answer.find("done") != std::string::npos,
+                  "ordered RGB frames, untimed video, instruction and config reach the provider");
+            check(!response.at("token_ids").empty() && response.contains("decode_ms"),
+                  "video text result is complete");
+        }
+        const auto empty_video = describe(video, {});
+        check(empty_video.status != 0 && empty_video.output.empty(),
+              "missing video frames are rejected");
+        const auto wrong_video =
+            describe(video, {"--frame", red.string(), "--task", "text_continuation"});
+        check(wrong_video.status != 0 && wrong_video.output.empty(),
+              "wrong explicit video task rejected");
         const auto missing = invoke({});
         check(missing.status != 0 && missing.output.empty(),
               "media-required bundle does not fabricate an image");
@@ -93,6 +126,8 @@ int main(int argc, char** argv) {
     }
     std::filesystem::remove(model);
     std::filesystem::remove(image);
+    std::filesystem::remove(red);
+    std::filesystem::remove(video);
     std::cerr << (failures ? "SOME FAILED\n" : "ALL PASSED\n");
     return failures ? 1 : 0;
 }
