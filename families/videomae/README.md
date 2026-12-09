@@ -2,10 +2,17 @@
 
 This family builds the transformers VideoMAE pre-training model
 (`VideoMAEForPreTraining`, `MCG-NJU/videomae-base` in the manifest) as one
-float32 TensorRT engine for the `masked_video_text_to_video` Task: it
-reconstructs the masked tubes of a clip from the visible ones. Batch is 1.
-Precision is fp32, the checkpoint's own; other precisions and quantization are
-refused.
+TensorRT engine for the `masked_video_text_to_video` Task: it reconstructs the
+masked tubes of a clip from the visible ones. Batch is 1.
+
+The default precision is fp16: the encoder and decoder layers, the
+encoder-to-decoder projection and the pixel head run in fp16, while the tubelet
+embedding, the position tables, the mask token, the layer-norm statistics and
+the engine I/O stay float32. `--precision fp32` builds the checkpoint's own
+float32 engine (TF32 off). B200 / B300, TensorRT 11.4, one 16-frame clip with
+the pre-training mask: the fp16 engine takes 0.92 / 0.91 ms against 3.70 / 3.53
+ms for fp32 (4.0x / 3.9x) and its plan is 193 MiB against 369 MiB; on 75 held-out
+UCF101 clips its reconstruction loss is the fp32 engine's (0.6138).
 
 The engine runs the model as the reference does: the tubelet embedding of the
 whole clip, the encoder on the visible tubes only, then the decoder on the
@@ -57,7 +64,7 @@ The shared CLI has no command for this Task. Use the C or C++ SDK
   or with another activation, without the q and v biases, or with other than
   three channels.
 - Other clip lengths or frame sizes than the checkpoint's, batches, and
-  precisions other than fp32.
+  precisions other than fp16 and fp32.
 
 ## Checkpoint license and sources
 

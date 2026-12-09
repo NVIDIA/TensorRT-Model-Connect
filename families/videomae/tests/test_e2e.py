@@ -53,6 +53,10 @@ PIXEL_TOLERANCE = 1e-4
 # and 0.20 (box), native and reference equal to 2e-7.
 QUALITY_CEILING = 0.8
 QUALITY_AGREEMENT = 1e-3
+# A case may widen the pixel bound and the quality agreement (``max_pixel_error``,
+# ``max_quality_gap``). Measured on B200 and B300 (TensorRT 11.4), box / tube:
+# - fp16 (bounds 0.06, 0.002): pixel error 8.4e-3 / 1.3e-2, quality gap 8.5e-5 / 1.4e-4.
+# The quality ceiling holds for every case.
 
 # The clip: crops of the model's frame size from the test photograph, the
 # window moving 2 pixels down and 8 right per frame.
@@ -367,9 +371,11 @@ def _animation(frames: np.ndarray, path: Path) -> Path:
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factory) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
-    record_evidence("thresholds", {"pixel_tolerance": PIXEL_TOLERANCE,
+    pixel_tolerance = float(case.get("max_pixel_error", PIXEL_TOLERANCE))
+    quality_agreement = float(case.get("max_quality_gap", QUALITY_AGREEMENT))
+    record_evidence("thresholds", {"pixel_tolerance": pixel_tolerance,
                                    "quality_ceiling": QUALITY_CEILING,
-                                   "quality_agreement": QUALITY_AGREEMENT})
+                                   "quality_agreement": quality_agreement})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"),
                                    "hf_revision": manifest.get("hf_revision")})
@@ -433,10 +439,10 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
             "checks": [
                 {"name": "max_abs_pixel_error", "label": "Largest |native - reference| pixel",
                  "scope": "independent_reference", "actual": error, "operator": "<=",
-                 "expected": PIXEL_TOLERANCE, "passed": error <= PIXEL_TOLERANCE},
+                 "expected": pixel_tolerance, "passed": error <= pixel_tolerance},
                 {"name": "quality_gap", "label": "|native - reference| error relative to tube means",
                  "scope": "independent_reference", "actual": quality_gap, "operator": "<=",
-                 "expected": QUALITY_AGREEMENT, "passed": quality_gap <= QUALITY_AGREEMENT},
+                 "expected": quality_agreement, "passed": quality_gap <= quality_agreement},
                 {"name": "quality", "label": "Native error relative to filling tubes with their mean",
                  "scope": "contract", "actual": native_quality, "operator": "<=",
                  "expected": QUALITY_CEILING, "passed": native_quality <= QUALITY_CEILING},
@@ -448,8 +454,10 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
                  "expected": True, "passed": consumers_agree},
             ],
         })
+        print(f"{FAMILY} {case_name}: largest pixel error {error:.3e}, quality native "
+              f"{native_quality:.4f} reference {reference_quality:.4f} (gap {quality_gap:.2e})")
         assert consumers_agree, "C and C++ consumers disagree"
         assert conditioning_kept, "conditioning tubes must keep their source pixels"
-        assert error <= PIXEL_TOLERANCE, error
+        assert error <= pixel_tolerance, error
         assert native_quality <= QUALITY_CEILING, native_quality
-        assert quality_gap <= QUALITY_AGREEMENT, quality_gap
+        assert quality_gap <= quality_agreement, quality_gap
