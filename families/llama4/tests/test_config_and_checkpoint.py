@@ -369,6 +369,33 @@ def test_rope_and_nope_tables_match_transformers():
     np.testing.assert_allclose(close_cos, close_ref.real.numpy(), atol=1e-6, rtol=0)
     np.testing.assert_allclose(close_sin, close_ref.imag.numpy(), atol=1e-6, rtol=0)
 
+    # Equal factors hitting the exact cutoff wavelength preserve step behavior (unscaled at cutoff).
+    eq_f = _sample_config_dict()
+    eq_f["text_config"]["rope_scaling"] = {
+        "rope_type": "llama3",
+        "factor": 8.0,
+        "low_freq_factor": 0.15915493667125702,
+        "high_freq_factor": 0.15915493667125702,
+        "original_max_position_embeddings": 1,
+    }
+    eq_cos, eq_sin = text_rope_tables(Llama4Config.from_dict(eq_f).text, 8)
+    assert np.all(np.isfinite(eq_cos)) and np.all(np.isfinite(eq_sin))
+    assert eq_cos[1, 0] == pytest.approx(float(np.cos(np.float32(1.0))), abs=1e-6)
+    assert eq_sin[1, 0] == pytest.approx(float(np.sin(np.float32(1.0))), abs=1e-6)
+
+    # Overflowing derived FP32 wavelengths/cutoffs must be rejected rather than skipping scaling.
+    ovf = _sample_config_dict()
+    ovf["text_config"]["rope_theta"] = 1e38
+    ovf["text_config"]["rope_scaling"] = {
+        "rope_type": "llama3",
+        "factor": 8.0,
+        "low_freq_factor": 1e-39,
+        "high_freq_factor": 1e-39,
+        "original_max_position_embeddings": 1,
+    }
+    with pytest.raises(ValueError, match="FP32|overflowed"):
+        text_rope_tables(Llama4Config.from_dict(ovf).text, 8)
+
 
 def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch):
     from families.llama4.model import O200K_SPLIT_PATTERN, _validate_processor, _validate_tokenizer
@@ -683,3 +710,27 @@ def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch
         "    raise SystemExit('BF16 bit pattern mismatch')\n"
     )
     subprocess.run([sys.executable, "-c", probe_script, str(probe_dir)], check=True)
+
+
+def test_conftest_accepts_sibling_e2e_id_and_rejects_unknown_typo():
+    from types import SimpleNamespace
+
+    from families.llama4.tests.conftest import pytest_collection_modifyitems
+
+    sibling_item = SimpleNamespace(
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="clef-invoice"),
+    )
+
+    def _cfg(testcase: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            getoption=lambda name: [testcase] if name == "--e2e-testcase" else []
+        )
+
+    # Valid sibling E2E testcase ID is accepted during mixed collection.
+    pytest_collection_modifyitems(_cfg("clef-invoice"), [sibling_item])
+    # Unknown typo is rejected even when a sibling E2E item is collected.
+    with pytest.raises(pytest.UsageError, match="clef-typo"):
+        pytest_collection_modifyitems(_cfg("clef-typo"), [sibling_item])
+    # Known llama4 manifest testcase passes before -k/-m deselection.
+    pytest_collection_modifyitems(_cfg("llama-4-scout-17b-16e-instruct-bf16-ocr"), [])

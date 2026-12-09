@@ -17,6 +17,8 @@ from .config import TextConfig, VisionConfig
 
 def vision_rope_tables(vcfg: VisionConfig) -> tuple[np.ndarray, np.ndarray]:
     """2D complex rotary cos/sin tables ``[num_patches + 1, 1, head_dim // 2]`` in FP32."""
+    if vcfg.num_patches > 16384:
+        raise ValueError("Vision patch count exceeds rotary table budget")
     theta32 = np.float32(vcfg.rope_theta)
     if not np.isfinite(theta32) or theta32 <= np.float32(0.0):
         raise ValueError("Vision rope_theta must be positive and finite in FP32")
@@ -77,6 +79,12 @@ def text_rope_tables(tcfg: TextConfig, capacity: int) -> tuple[np.ndarray, np.nd
             high_wavelen = np.float32(old_ctx / high_f)
             # Match Transformers FP32 tensor ops with Python-float difference (high_f - low_f).
             wavelen = (np.float32(2.0 * math.pi) / inv_freq).astype(np.float32)
+            if not (
+                np.isfinite(low_wavelen)
+                and np.isfinite(high_wavelen)
+                and np.all(np.isfinite(wavelen))
+            ):
+                raise ValueError("Llama 4 RoPE wavelengths or cutoffs overflowed in FP32")
             inv_freq_llama = np.where(
                 wavelen > low_wavelen,
                 (inv_freq / np.float32(factor)).astype(np.float32),
@@ -97,12 +105,6 @@ def text_rope_tables(tcfg: TextConfig, capacity: int) -> tuple[np.ndarray, np.nd
                 ).astype(np.float32)
                 is_med = (~(wavelen < high_wavelen)) & (~(wavelen > low_wavelen))
                 inv_freq_llama = np.where(is_med, smoothed, inv_freq_llama)
-            else:
-                is_boundary = (~(wavelen < high_wavelen)) & (~(wavelen > low_wavelen))
-                if np.any(is_boundary):
-                    raise ValueError(
-                        "Llama 4 equal rope_scaling factors hit exact cutoff wavelength boundary"
-                    )
         inv_freq = inv_freq_llama.astype(np.float32)
         if not np.all(np.isfinite(inv_freq)) or np.any(inv_freq <= np.float32(0.0)):
             raise ValueError(

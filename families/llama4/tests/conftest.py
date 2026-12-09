@@ -28,19 +28,21 @@ def _selection(config: pytest.Config, name: str) -> set[str]:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Validate --e2e-testcase before -k/-m deselection without reading sibling schemas."""
+    """Validate --e2e-testcase before -k/-m deselection using standard pytest item IDs."""
     cases = _selection(config, "--e2e-testcase")
     models = _selection(config, "--e2e-model")
     if not cases or models:
         return
-    missing = cases - _LLAMA4_CASES
-    if not missing:
-        return
-    has_other_e2e = any(
-        item.originalname.startswith("test_")
-        and "e2e" in item.originalname
-        and item.path.parent != Path(__file__).parent
-        for item in items
-    )
-    if not has_other_e2e:
+    known_ids = set(_LLAMA4_CASES)
+    for item in items:
+        if (
+            item.originalname.startswith("test_")
+            and "e2e" in item.originalname
+            and hasattr(item, "callspec")
+            and item.callspec.id
+            and item.callspec.id != "NOTSET"
+        ):
+            known_ids.add(item.callspec.id)
+    missing = cases - known_ids
+    if missing:
         raise pytest.UsageError(f"Unknown --e2e-testcase selection: {sorted(missing)}")
