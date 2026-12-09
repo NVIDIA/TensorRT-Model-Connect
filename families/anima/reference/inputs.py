@@ -15,14 +15,17 @@ def records(count: int) -> list[dict]:
     manifest = Path(__file__).resolve().parents[1] / "tests/manifests/anima-base-v1.0.json"
     case = json.loads(manifest.read_text())["testcases"][0]
     result = []
-    for index, (prompt, negative, steps, seed) in enumerate(zip(
-        case["prompts"], case["negative_prompts"], case["steps"], case["seeds"], strict=True,
-    )):
-        if index >= count:
-            break
+    inputs = [
+        {"prompt": case["test_prompt"], "negative_prompt": case["negative_prompt"],
+         "num_steps": case["num_steps"], "seed": case["seed"]},
+        *case["additional_inputs"],
+    ]
+    for index, item in enumerate(inputs[:max(0, count)]):
+        seed = item["seed"]
         noise = np.random.default_rng(seed).standard_normal((1, 16, 1, 8, 8), dtype=np.float32)
         result.append({"id": str(index), "request": {
-            "prompt": prompt, "negative_prompt": negative, "num_steps": steps, "seed": seed,
+            "prompt": item["prompt"], "negative_prompt": item["negative_prompt"],
+            "num_steps": item["num_steps"], "seed": seed,
             "initial_latents_path": {"$file": {
                 "suffix": ".f32", "b64": base64.b64encode(noise.astype("<f4").tobytes()).decode(),
             }},
