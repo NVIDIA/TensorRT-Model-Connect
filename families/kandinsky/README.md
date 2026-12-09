@@ -11,7 +11,9 @@ The builder uses the decoder's safetensors files and the pinned
 snapshot. For offline builds, cache both snapshots at the revisions named in
 `tests/manifests/kandinsky-2-1.json` and set `HF_HUB_OFFLINE=1`.
 
-The runtime takes a text prompt and optionally an FP32 decoder latent in
+The runtime accepts up to 4096 UTF-8 bytes each for the prompt and optional
+`negative_prompt`. Each tokenizer then truncates to its 77-token input window.
+The runtime also accepts an optional FP32 decoder latent in
 `[4, height / 8, width / 8]` layout. The seed drives the prior and, when no
 decoder latent is provided, the decoder's initial sample. The prior defaults
 to 25 UnCLIP steps and the decoder to 50 DDIM steps.

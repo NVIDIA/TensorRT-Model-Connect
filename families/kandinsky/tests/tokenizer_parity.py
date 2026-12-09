@@ -34,9 +34,11 @@ def compare_tokenizers(probe: Path, decoder: Path, prior: Path, tmp_path: Path) 
         input="".join(json.dumps(prompt) + "\n" for prompt in PROMPTS),
         text=True, capture_output=True, timeout=30, check=False,
     )
-    assert completed.returncode == 0, completed.stderr
+    if completed.returncode != 0:
+        raise AssertionError(completed.stderr)
     results = [json.loads(line) for line in completed.stdout.splitlines()]
-    assert len(results) == len(PROMPTS)
+    if len(results) != len(PROMPTS):
+        raise AssertionError(f"Tokenizer probe returned {len(results)} rows for {len(PROMPTS)} prompts")
     for prompt, actual in zip(PROMPTS, results, strict=True):
         clip = prior_ref(prompt, max_length=77, padding="max_length", truncation=True)
         xlm = decoder_ref(prompt, max_length=77, padding="max_length", truncation=True)
@@ -54,5 +56,6 @@ def compare_tokenizers(probe: Path, decoder: Path, prior: Path, tmp_path: Path) 
             "decoder_positions": positions,
         }
         for key, value in expected.items():
-            assert actual[key] == value, (key, prompt[:80], str(actual[key])[:180], str(value)[:180])
+            if actual.get(key) != value:
+                raise AssertionError((key, prompt[:80], str(actual.get(key))[:180], str(value)[:180]))
     return len(PROMPTS)

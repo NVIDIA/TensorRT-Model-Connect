@@ -7,18 +7,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::kandinsky {
 namespace {
 constexpr int kTrainingSteps = 1000;
 
-int nearest_even(int numerator, int denominator) {
-    const int quotient = numerator / denominator;
-    const int twice_remainder = 2 * (numerator % denominator);
-    const bool adjust =
-        twice_remainder > denominator || (twice_remainder == denominator && (quotient & 1));
-    return quotient + static_cast<int>(adjust);
+int nearest_even(double value) {
+    const auto lower = static_cast<int>(std::floor(value));
+    const double fraction = value - lower;
+    return lower + static_cast<int>(fraction > 0.5 || (fraction == 0.5 && (lower & 1)));
+}
+
+float checked_sample(double value) {
+    constexpr double limit = std::numeric_limits<float>::max();
+    if (!std::isfinite(value) || std::abs(value) > limit)
+        throw std::overflow_error("Kandinsky sampling result is outside the finite FP32 range");
+    return static_cast<float>(value);
 }
 } // namespace
 
@@ -27,8 +33,10 @@ std::vector<int> prior_timesteps(int count) {
         throw std::invalid_argument("Kandinsky prior step count must be in [2, 1000]");
     std::vector<int> result;
     result.reserve(static_cast<std::size_t>(count));
+    // Diffusers rounds the product of each index and the binary64 ratio.
+    const double ratio = static_cast<double>(kTrainingSteps - 1) / (count - 1);
     for (int index = count - 1; index >= 0; --index)
-        result.push_back(nearest_even(index * (kTrainingSteps - 1), count - 1));
+        result.push_back(nearest_even(index * ratio));
     return result;
 }
 
@@ -44,7 +52,7 @@ std::vector<int> decoder_timesteps(int count) {
 
 float guided_prediction(float negative, float positive, float guidance) {
     const auto difference = static_cast<double>(positive) - static_cast<double>(negative);
-    return static_cast<float>(static_cast<double>(negative) + guidance * difference);
+    return checked_sample(static_cast<double>(negative) + guidance * difference);
 }
 
 float prior_step(float sample, float prediction, float noise, double alpha, double previous) {
@@ -53,12 +61,12 @@ float prior_step(float sample, float prediction, float noise, double alpha, doub
     const double orig = std::clamp(static_cast<double>(prediction), -10.0, 10.0);
     const double mean = std::sqrt(previous) * beta / (1.0 - alpha) * orig +
                         std::sqrt(alpha / previous) * ratio * sample;
-    return static_cast<float>(mean + std::sqrt(ratio * beta) * noise);
+    return checked_sample(mean + std::sqrt(ratio * beta) * noise);
 }
 
 float decoder_step(float sample, float epsilon, double alpha, double previous) {
     const double original = (sample - std::sqrt(1.0 - alpha) * epsilon) / std::sqrt(alpha);
-    return static_cast<float>(std::sqrt(previous) * original + std::sqrt(1.0 - previous) * epsilon);
+    return checked_sample(std::sqrt(previous) * original + std::sqrt(1.0 - previous) * epsilon);
 }
 
 double Noise::uniform_open() {
