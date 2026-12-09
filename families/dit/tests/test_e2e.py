@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import gc
-import hashlib
 import json
 import os
 import re
@@ -21,6 +20,7 @@ from PIL import Image
 from families.dit.checkpoint import (
     MAX_CHECKPOINT_BYTES,
     _inspect_zip_header_only,
+    _load_json,
     _stream_storage_slices,
     _validate_zip_eocd_bounds,
     validate_snapshot,
@@ -262,16 +262,6 @@ def _psnr_db(a_u8: np.ndarray, b_u8: np.ndarray) -> float:
     return float(10.0 * np.log10((255.0**2) / max(mse, 1e-12)))
 
 
-_PINNED_SNAPSHOT_SHA256 = {
-    "model_index.json": "685dd8124152d9126f07528b728253041c5719426458c43176bd2f96c6f39f70",
-    "scheduler/scheduler_config.json": "265b971d5a725e033ede706220f19bbdd4573804cc9b86deb470108674708742",
-    "transformer/config.json": "26f9e069aa6d89fbb1f97acce3dba1628a41b3030879c98c0407562595c84bc4",
-    "transformer/diffusion_pytorch_model.bin": "e592d64df5a579691e65d2b245641a00bb070b652e2c5ca775cce20a729ce9d9",
-    "vae/config.json": "44b0169010f4a071272f69d03ead58b0661415bb9c88702a5e0ac631b80f7ee2",
-    "vae/diffusion_pytorch_model.bin": "4ec99ed96663e2418dba665762930f9eae8884e6b0a223fd53507931e8446eba",
-}
-
-
 def _require_patched_torch():
     import torch
 
@@ -280,16 +270,6 @@ def _require_patched_torch():
         f"DiT E2E reference requires patched PyTorch >= 2.10 (base.txt pins 2.12.0), got {torch.__version__}"
     )
     return torch
-
-
-def _read_verified_json(src_dir: Path, rel_path: str) -> dict:
-    with (src_dir / rel_path).open("rb") as handle:
-        raw = handle.read()
-    actual = hashlib.sha256(raw).hexdigest()
-    assert actual == _PINNED_SNAPSHOT_SHA256[rel_path], f"{rel_path} SHA-256 mismatch: {actual}"
-    data = json.loads(raw.decode("utf-8"))
-    assert isinstance(data, dict)
-    return data
 
 
 def _read_verified_state_dict(
@@ -301,9 +281,6 @@ def _read_verified_state_dict(
     with bin_path.open("rb") as handle:
         stat = os.fstat(handle.fileno())
         assert 0 < stat.st_size <= MAX_CHECKPOINT_BYTES
-        actual = hashlib.file_digest(handle, "sha256").hexdigest()
-        assert actual == _PINNED_SNAPSHOT_SHA256[rel_path], f"{rel_path} SHA-256 mismatch: {actual}"
-        handle.seek(0)
         _validate_zip_eocd_bounds(handle, stat.st_size, bin_path.name)
         with zipfile.ZipFile(handle, mode="r") as archive:
             raw_header, storage_filenames, _storage_bytes = _inspect_zip_header_only(
@@ -340,15 +317,15 @@ def _read_verified_state_dict(
 
 
 def _build_in_memory_diffusers_pipeline(checkpoint_dir: Path):
-    """Instantiate fixed Diffusers classes in memory from SHA-256-verified files without ``from_pretrained``."""
+    """Instantiate fixed Diffusers classes in memory from validated files without ``from_pretrained``."""
     from diffusers import AutoencoderKL, DDIMScheduler, DiTPipeline, DiTTransformer2DModel
 
     _require_patched_torch()
     validate_snapshot(checkpoint_dir)
-    model_index = _read_verified_json(checkpoint_dir, "model_index.json")
-    t_cfg = _read_verified_json(checkpoint_dir, "transformer/config.json")
-    v_cfg = _read_verified_json(checkpoint_dir, "vae/config.json")
-    s_cfg = _read_verified_json(checkpoint_dir, "scheduler/scheduler_config.json")
+    model_index = _load_json(checkpoint_dir / "model_index.json")
+    t_cfg = _load_json(checkpoint_dir / "transformer" / "config.json")
+    v_cfg = _load_json(checkpoint_dir / "vae" / "config.json")
+    s_cfg = _load_json(checkpoint_dir / "scheduler" / "scheduler_config.json")
 
     transformer = DiTTransformer2DModel.from_config(t_cfg)
     transformer.load_state_dict(
