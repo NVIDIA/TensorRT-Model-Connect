@@ -114,17 +114,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "hyperclovax"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "hyperclovax_tokenizer", "hyperclovax_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     _check_native_tokenizer(model_dir, native_build, tmp_path)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_hyperclovax.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = native_build / "hyperclovax_e2e"
+    consumer = native_build / "test_hyperclovax_sdk_cpp"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["test_prompt"], *case["additional_prompts"], case["test_prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_HYPERCLOVAX_MODEL_DIR"):
@@ -142,8 +138,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                            MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
                            tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
-    requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
-                                   for text in prompts]))
+    requests.write_text(json.dumps([{"prompt": text, "source_ids": source["source_ids"],
+                                     "max_new_tokens": case["max_new_tokens"]}
+                                    for text, source in zip(prompts, expected, strict=True)]))
     with evidence_stage("native"):
         command = [str(consumer), str(bundle), str(runtime), str(requests)]
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
@@ -156,6 +153,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert reference["token_ids"]
             assert native == {"text": reference["text"], "token_ids": reference["token_ids"]}
         assert actual[0] == actual[-1]
+        c_command = [str(native_build / "test_hyperclovax_sdk_c"), str(bundle), str(runtime),
+                     prompts[0], str(case["max_new_tokens"])]
+        c_result = subprocess.run(c_command, check=True, capture_output=True, timeout=600)
+        id_line, text = c_result.stdout.split(b"\n", 1)
+        assert [int(value) for value in id_line.split()] == expected[0]["token_ids"]
+        assert text.decode("utf-8") == expected[0]["text"]
+        record_evidence("commands", {"argv": c_command})
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]

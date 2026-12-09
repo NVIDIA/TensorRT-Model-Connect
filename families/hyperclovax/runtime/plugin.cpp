@@ -11,7 +11,9 @@
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    namespace ernie = trtmc::hyperclovax;
+    namespace hyperclovax = trtmc::hyperclovax;
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("hyperclovax requires a text_continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("hyperclovax does not support --kv-cache-size");
     auto section = [&](const char* name) {
@@ -24,7 +26,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto json = nlohmann::json::parse(data.begin(), data.end());
     if (json.at("schema_version").get<int>() != 1)
         throw std::invalid_argument("hyperclovax unsupported runtime schema");
-    ernie::Config config;
+    hyperclovax::Config config;
     config.vocab_size = json.at("vocab_size");
     config.num_layers = json.at("num_layers");
     config.kv_width = json.at("kv_width");
@@ -34,7 +36,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.stop_token_ids = json.at("stop_token_ids").get<std::vector<std::int32_t>>();
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
-    return new ernie::Pipeline(context.backend.create_module(plan.data(), plan.size(), {}),
-                               ernie::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true),
-                               config);
+    return new hyperclovax::Pipeline(
+        context.backend.create_module(plan.data(), plan.size(), {}),
+        hyperclovax::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }

@@ -1,0 +1,103 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// A deterministic single-layer decoder for the public SDK integration test.
+#include "trtmc/runtime/trt_backend.h"
+
+#include <array>
+#include <stdexcept>
+
+namespace {
+class Engine final : public trtmc::ITrtModule {
+  public:
+    trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
+        const auto token = *static_cast<const int32_t*>(inputs.at("input_ids").data);
+        const auto pos = *static_cast<const int32_t*>(inputs.at("position").data);
+        const auto& k = inputs.at("past_k_0");
+        const auto& v = inputs.at("past_v_0");
+        if (k.shape != std::vector<int64_t>{24, 1} || v.shape != k.shape || pos < 0 || pos >= 24)
+            throw std::runtime_error("invalid cache profile");
+        const auto* past_k = static_cast<const float*>(k.data);
+        const auto* past_v = static_cast<const float*>(v.data);
+        for (int i = 0; i < 24; ++i) {
+            const auto expected = static_cast<float>(i < pos ? i + 1 : 0);
+            if (past_k[i] != expected || past_v[i] != -expected)
+                throw std::runtime_error("cache reset or state propagation failed");
+            keys_[i] = past_k[i];
+            values_[i] = past_v[i];
+        }
+        keys_[pos] = static_cast<float>(pos + 1);
+        values_[pos] = -keys_[pos];
+        constexpr std::array<int, 8> next = {2, 3, 2, 4, 6, 2, 2, 7};
+        logits_.fill(0);
+        logits_.at(next.at(static_cast<std::size_t>(token))) = 1;
+        return {{"logits", {logits_.data(), {1, 8}, trtmc::DType::kFloat32}},
+                {"present_k_0", {keys_.data(), {24, 1}, trtmc::DType::kFloat32}},
+                {"present_v_0", {values_.data(), {24, 1}, trtmc::DType::kFloat32}}};
+    }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
+    void forward_device_async(const trtmc::DeviceTensorMap&) override {}
+    void forward_async(const trtmc::TensorMap&) override {}
+    void sync() override {}
+    cudaStream_t stream() const override { return nullptr; }
+    void enable_cuda_graph() override {}
+    bool cuda_graph_active() const override { return false; }
+    bool cuda_graph_captured() const override { return false; }
+    int32_t profile_idx() const override { return 0; }
+    std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
+    std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
+    bool has_input(const std::string&) const override { return true; }
+    bool has_output(const std::string&) const override { return true; }
+    trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
+    std::vector<int64_t> tensor_shape(const std::string&) const override { return {4, 1}; }
+    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
+                                             trtmc::ProfileShapeSelector) const override {
+        return {};
+    }
+    int32_t optimization_profile_count() const override { return 1; }
+    void* device_ptr(const std::string&) const override { return nullptr; }
+    void bind_external(const std::string&, void*) override {}
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
+    int32_t input_rank(const std::string&) const override { return 2; }
+    bool input_is_dynamic(const std::string&) const override { return false; }
+    void reset_execution_context() override {}
+    void set_timing_label(std::string) override {}
+    bool ok() const override { return true; }
+    void keep_alive(std::shared_ptr<void>) override {}
+
+  private:
+    std::array<float, 24> keys_{}, values_{};
+    std::array<float, 8> logits_{};
+};
+
+class Backend final : public trtmc::IBackend {
+  public:
+    const char* name() const override { return "hyperclovax_test"; }
+    std::unique_ptr<trtmc::ITrtModule> create_module(const void* data, std::size_t size,
+                                                     const trtmc::ModuleCreateOptions&) override {
+        std::string_view plan(static_cast<const char*>(data), size);
+        if (plan != "decoder")
+            throw std::runtime_error("unexpected HyperCLOVAX fixture plan");
+        return std::make_unique<Engine>();
+    }
+    std::unique_ptr<trtmc::ITrtModule>
+    create_module_prebound(const void*, std::size_t, const trtmc::ModuleCreateOptions&,
+                           const std::vector<trtmc::ModuleExternalBinding>&) override {
+        return {};
+    }
+    trtmc::BackendDualProfileModules
+    create_dual_profile_modules(const void*, std::size_t,
+                                const trtmc::ModuleCreateOptions&) override {
+        return {};
+    }
+};
+} // namespace
+
+extern "C" trtmc::IBackend* trtmc_create_backend() {
+    return new Backend;
+}
+extern "C" void trtmc_destroy_backend(trtmc::IBackend* backend) {
+    delete backend;
+}

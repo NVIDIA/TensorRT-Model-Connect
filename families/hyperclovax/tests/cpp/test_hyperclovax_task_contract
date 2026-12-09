@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the family DSO and its two public clients using deterministic KV outputs."""
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+def main():
+    family, backend, consumer, c_client = map(Path, sys.argv[1:])
+    runtime = {
+        "schema_version": 1, "vocab_size": 8, "num_layers": 1, "kv_width": 1,
+        "max_sequence_length": 24, "bos_token_id": 1, "eos_token_id": 2, "stop_token_ids": [2, 6],
+    }
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": {"?": 0, "<bos>": 1, "<eos>": 2, "a": 3, "b": 4,
+                                           "c": 5, "<turn>": 6, "r": 7}, "merges": []},
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "use_regex": True},
+        "added_tokens": [{"id": i, "content": s, "special": True}
+                         for i, s in [(1, "<bos>"), (2, "<eos>"), (6, "<turn>")]],
+    }
+    header = {"format": 1, "family": "hyperclovax", "backend": "hyperclovax_test",
+              "task": "text_continuation", "sections": {}}
+    sections = {"runtime.json": json.dumps(runtime).encode(),
+                "tokenizer.json": json.dumps(tokenizer).encode(), "decoder.plan": b"decoder"}
+    payload = bytearray()
+    for name, data in sections.items():
+        header["sections"][name] = {"offset": len(payload), "length": len(data)}
+        payload.extend(data)
+    metadata = json.dumps(header).encode()
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "libtrtmc_model_hyperclovax.so").symlink_to(family)
+        (root / "libtrtmc_backend_hyperclovax_test.so").symlink_to(backend)
+        bundle = root / "tiny.bundle"
+        bundle.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(metadata)) + metadata + payload)
+        cases = [
+            ({"prompt": "a", "source_ids": [3], "max_new_tokens": 3}, [4, 6], "b"),
+            ({"prompt": "", "source_ids": []}, [3, 4, 6], "ab"),
+            ({"prompt": "a", "source_ids": [3], "max_new_tokens": 4, "eos_token_id": 2}, [4, 6, 2], "b"),
+            ({"prompt": "r", "source_ids": [7]}, [7] * 16, "r" * 16),
+            ({"prompt": "r", "source_ids": [7], "max_new_tokens": 0}, [7] * 16, "r" * 16),
+            ({"prompt": "c", "source_ids": [5], "max_new_tokens": 1}, [2], ""),
+        ]
+        for seed in (-2**31, 0, 42, 2**31 - 1):
+            cases.append(({"prompt": "a", "source_ids": [3], "max_new_tokens": 3,
+                           "temperature": 0, "seed": seed}, [4, 6], "b"))
+        inputs = root / "requests.json"
+        inputs.write_text(json.dumps([request for request, _, _ in cases]))
+        run = subprocess.run([consumer, bundle, root, inputs], check=True, capture_output=True,
+                             text=True, timeout=10)
+        c_run = subprocess.run([c_client, bundle, root, "a", "3"], check=True, capture_output=True,
+                               timeout=10)
+        assert c_run.stdout == b"4 6\nb"
+        assert json.loads(run.stdout) == [{"token_ids": ids, "text": text} for _, ids, text in cases]
+
+
+if __name__ == "__main__":
+    main()
