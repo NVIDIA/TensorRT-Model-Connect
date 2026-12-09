@@ -116,6 +116,30 @@ int main() {
             .size() != static_cast<std::size_t>(3) * scan.height * scan.width)
         throw std::runtime_error("Nougat rejected a strip within the resize work limit");
 
+    // The same off-corner content must crop identically across RGB8 and
+    // Float32 RGBA. Alpha is ignored and the three RGB levels are distinct.
+    std::array<std::uint8_t, 4 * 6 * 3> colored_page{};
+    colored_page.fill(255);
+    for (std::size_t y = 1; y < 3; ++y) {
+        for (std::size_t x = 3; x < 6; ++x) {
+            const auto index = (y * 6 + x) * 3;
+            colored_page[index] = 20;
+            colored_page[index + 1] = 80;
+            colored_page[index + 2] = 140;
+        }
+    }
+    std::array<float, 4 * 6 * 4> float_page{};
+    for (std::size_t i = 0; i < 4 * 6; ++i) {
+        for (std::size_t c = 0; c < 3; ++c)
+            float_page[4 * i + c] = static_cast<float>(colored_page[3 * i + c]) / 255.0F;
+    }
+    const auto colored_pixels = preprocess(
+        ImageView{colored_page.data(), colored_page.size(), 4, 6, 3, ImageFormat::UInt8}, config);
+    const auto rgba_pixels = preprocess(
+        ImageView{float_page.data(), sizeof(float_page), 4, 6, 4, ImageFormat::Float32}, config);
+    if (rgba_pixels != colored_pixels || colored_pixels[2 * 6] == colored_pixels[48 + 2 * 6])
+        throw std::runtime_error("Nougat did not preserve the cropped RGB channels");
+
     const float logits[] = {0.1F, 0.2F, 0.3F, 20.0F, 0.3F};
     if (greedy_token(logits, 5) != 2)
         throw std::runtime_error("Nougat must ban UNK and choose the first maximum");

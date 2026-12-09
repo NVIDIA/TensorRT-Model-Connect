@@ -138,7 +138,13 @@ std::size_t checked_pixels(std::uint32_t height, std::uint32_t width) {
     return pixels;
 }
 
-std::vector<std::uint8_t> to_rgb8(const internal::ImageView& image) {
+struct Page {
+    std::vector<std::uint8_t> rgb;
+    std::int32_t height;
+    std::int32_t width;
+};
+
+Page crop_margin(const internal::ImageView& image) {
     const auto pixels = checked_pixels(image.height, image.width);
     const auto channels = static_cast<std::size_t>(image.channels);
     if (channels != 1 && channels != 3 && channels != 4)
@@ -156,53 +162,54 @@ std::vector<std::uint8_t> to_rgb8(const internal::ImageView& image) {
         const float value = static_cast<const float*>(image.data)[index];
         if (!std::isfinite(value) || value < 0.0F || value > 1.0F)
             throw std::invalid_argument("nougat float32 pixels must be finite and in [0, 1]");
-        const auto level = static_cast<float>(static_cast<double>(value) * 255.0);
-        return static_cast<std::uint8_t>(level);
+        return static_cast<std::uint8_t>(static_cast<float>(static_cast<double>(value) * 255.0));
     };
-    std::vector<std::uint8_t> rgb(pixels * 3);
-    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-        for (std::size_t c = 0; c < 3; ++c)
-            rgb[pixel * 3 + c] = level(pixel * channels + (channels == 1 ? 0 : c));
+    const auto rgb = [&](std::size_t index) {
+        const auto start = index * channels;
+        const auto first = level(start);
+        if (channels == 1)
+            return std::array{first, first, first};
+        return std::array{first, level(start + 1), level(start + 2)};
+    };
+    const auto gray = [&](std::size_t index) {
+        const auto [red, green, blue] = rgb(index);
+        return (19595 * red + 38470 * green + 7471 * blue + 32768) >> 16;
+    };
+    // Scan the caller's view. Only the final crop needs an RGB buffer.
+    int minimum = 255, maximum = 0;
+    for (std::size_t i = 0; i < pixels; ++i) {
+        const int luminance = gray(i);
+        minimum = std::min(minimum, luminance);
+        maximum = std::max(maximum, luminance);
     }
-    return rgb;
-}
-
-struct Page {
-    std::vector<std::uint8_t> rgb;
-    std::int32_t height;
-    std::int32_t width;
-};
-
-Page crop_margin(const internal::ImageView& image) {
-    auto rgb = to_rgb8(image);
     const auto height = static_cast<std::int32_t>(image.height);
     const auto width = static_cast<std::int32_t>(image.width);
-    std::vector<std::uint8_t> gray(rgb.size() / 3);
-    for (std::size_t i = 0; i < gray.size(); ++i) {
-        const auto* pixel = rgb.data() + 3 * i;
-        gray[i] = static_cast<std::uint8_t>(
-            (19595 * pixel[0] + 38470 * pixel[1] + 7471 * pixel[2] + 32768) >> 16);
-    }
-    const auto [minimum, maximum] = std::minmax_element(gray.begin(), gray.end());
-    if (*minimum == *maximum)
-        return {std::move(rgb), height, width};
-    std::int32_t top = height, bottom = 0, left = width, right = 0;
-    for (std::int32_t y = 0; y < height; ++y) {
-        for (std::int32_t x = 0; x < width; ++x) {
-            const auto level = gray[static_cast<std::size_t>(y) * width + x];
-            if (255 * (level - *minimum) < 200 * (*maximum - *minimum)) {
-                top = std::min(top, y);
-                bottom = std::max(bottom, y + 1);
-                left = std::min(left, x);
-                right = std::max(right, x + 1);
+    std::int32_t top = 0, bottom = height, left = 0, right = width;
+    if (minimum != maximum) {
+        top = height;
+        bottom = 0;
+        left = width;
+        right = 0;
+        for (std::int32_t y = 0; y < height; ++y) {
+            for (std::int32_t x = 0; x < width; ++x) {
+                const auto luminance = gray(static_cast<std::size_t>(y) * width + x);
+                if (255 * (luminance - minimum) < 200 * (maximum - minimum)) {
+                    top = std::min(top, y);
+                    bottom = std::max(bottom, y + 1);
+                    left = std::min(left, x);
+                    right = std::max(right, x + 1);
+                }
             }
         }
     }
+
     Page cropped{{}, bottom - top, right - left};
     cropped.rgb.reserve(static_cast<std::size_t>(cropped.height) * cropped.width * 3);
     for (std::int32_t y = top; y < bottom; ++y) {
-        const auto* row = rgb.data() + (static_cast<std::size_t>(y) * width + left) * 3;
-        cropped.rgb.insert(cropped.rgb.end(), row, row + cropped.width * 3);
+        for (std::int32_t x = left; x < right; ++x) {
+            const auto pixel = rgb(static_cast<std::size_t>(y) * width + x);
+            cropped.rgb.insert(cropped.rgb.end(), pixel.begin(), pixel.end());
+        }
     }
     return cropped;
 }
