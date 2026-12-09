@@ -139,8 +139,9 @@ against torch, with goldens from `tests/cpp/generate_image_ops_goldens.py`.
 malformed `runtime.json`, an engine whose inputs or outputs differ from it, and
 a non-finite depth map. The checkpoint E2E also runs both standalone SDK consumers.
 The C11 consumer sends UInt8 RGB, and the C++17 consumer sends normalized Float32
-RGB. Each releases the model before reading the depth map and compares the full
-raster against the same official reference and thresholds as the CLI.
+RGB. The C11 consumer releases its model handle before reading the result. The
+C++17 result retains its model after the caller’s model wrapper goes out of scope.
+Both compare the full raster against the same official reference and thresholds as the CLI.
 `tests/test_support.py` covers identity, the default
 task, the resolved geometry, every refused configuration value and the E2E case
 selection. `tests/test_graph.py` checks on the GPU that the attention scales Q
