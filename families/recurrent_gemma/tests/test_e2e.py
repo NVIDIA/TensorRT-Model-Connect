@@ -82,6 +82,7 @@ def artifacts(tmp_path_factory):
             family=_FAMILY,
             task=_MANIFEST["task"],
             precision=_MANIFEST["precision"],
+            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
             max_sequence_length=_MANIFEST["max_sequence_length"],
         )
     )

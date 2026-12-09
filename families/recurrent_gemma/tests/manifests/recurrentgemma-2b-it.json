@@ -6,6 +6,7 @@
   "family": "recurrent_gemma",
   "task": "text_continuation",
   "precision": "bf16",
+  "tensor_parallel_size": 1,
   "max_sequence_length": 256,
   "testcases": [
     {
