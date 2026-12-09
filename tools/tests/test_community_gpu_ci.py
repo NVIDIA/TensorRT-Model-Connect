@@ -228,11 +228,15 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
-@pytest.mark.parametrize(("allow_missing_config", "should_stage"), [(False, False), (True, True)])
+@pytest.mark.parametrize(
+    ("allow_missing_config", "add_strict_consumer", "should_stage"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
 def test_checkpoint_staging_requires_config_unless_manifest_opts_out(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     allow_missing_config: bool,
+    add_strict_consumer: bool,
     should_stage: bool,
 ) -> None:
     """Only an explicit family manifest may omit the default config requirement."""
@@ -264,17 +268,20 @@ def test_checkpoint_staging_requires_config_unless_manifest_opts_out(
         (("example/alpha", None),),
         allow_missing_config_json=allow_missing_config,
     )
+    plans = (plan,)
+    if add_strict_consumer:
+        plans += (community_gpu_ci.FamilyPlan("beta", ("beta-smoke",), plan.checkpoints),)
 
     if should_stage:
-        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+        community_gpu_ci._stage_checkpoints(plans, tmp_path / "cache")
         assert calls == [("example/alpha", None, tmp_path / "cache")]
     else:
         with pytest.raises(CiError, match="missing config.json"):
-            community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+            community_gpu_ci._stage_checkpoints(plans, tmp_path / "cache")
 
         revision_value = "b" * 40
         with pytest.raises(CiError, match="revision changed"):
-            community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+            community_gpu_ci._stage_checkpoints(plans, tmp_path / "cache")
 
 
 @pytest.mark.parametrize("executor", [None, "python", "native"])
