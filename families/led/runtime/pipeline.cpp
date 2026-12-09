@@ -14,6 +14,29 @@
 namespace trtmc::led {
 namespace {
 
+using internal::ConfigField;
+using internal::ConfigKind;
+const ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::nullopt,
+     "Target token budget; omitted or nonpositive uses min(16, decoder capacity)."},
+    {"eos_token_id", ConfigKind::I64, std::nullopt,
+     "Optional EOS override; negative selects the checkpoint EOS."},
+    {"forced_bos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Optional forced first target token; negative disables forcing."},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Raw generation, auto or raw."},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy generation requires top-k 1."},
+    {"top_p", ConfigKind::F64, 1.0, "Greedy generation requires top-p 1."},
+    {"temperature", ConfigKind::F64, 1.0,
+     "Nonnegative temperature. Greedy decoding selects argmax."},
+    {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]. Greedy decoding selects argmax."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed 32-bit seed. Greedy decoding is deterministic."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "The checkpoint profile uses a neutral repetition penalty."},
+    {"use_chat_template", ConfigKind::Bool, false, "The encoder consumes raw source text."},
+};
+
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
     value.data = data;
@@ -52,32 +75,56 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
     }
 }
 
-std::int32_t Pipeline::default_max_new_tokens() const {
-    return std::min(16, config_.max_decode_length);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IConditionalTextGeneration>(*this, fields)};
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    if (request.top_k != 1 || request.top_p != 1.0F || request.repetition_penalty != 1.0F ||
-        request.use_chat_template || !request.system_prompt.empty() ||
-        !request.lora_adapter_id.empty() || request.source_language_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("led supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    if (limit > config_.max_decode_length)
-        throw std::invalid_argument("led requested tokens exceed cache capacity");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
-    if (eos >= config_.vocab_size || request.forced_bos_token_id >= config_.vocab_size)
-        throw std::invalid_argument("led generation token ID exceeds vocabulary");
+TextResult Pipeline::run(const internal::ConditionalTextGenerationRequest& request,
+                         internal::ConfigView options) {
+    using internal::config_get;
+    internal::validate_config(fields, options);
+    const auto mode = *config_get<std::string_view>(options, fields, "generation_mode");
+    const auto temperature = *config_get<double>(options, fields, "temperature");
+    const auto cutoff = *config_get<double>(options, fields, "min_p");
+    const auto seed = *config_get<std::int64_t>(options, fields, "seed");
+    if (seed < INT32_MIN || seed > INT32_MAX || !(temperature >= 0 && std::isfinite(temperature)) ||
+        !(cutoff >= 0 && cutoff <= 1) || *config_get<std::int64_t>(options, fields, "top_k") != 1 ||
+        *config_get<double>(options, fields, "top_p") != 1.0 ||
+        *config_get<double>(options, fields, "repetition_penalty") != 1.0 ||
+        *config_get<bool>(options, fields, "use_chat_template") ||
+        (mode != "auto" && mode != "raw"))
+        throw internal::ConfigError("led supports raw greedy generation");
+    const auto default_limit = std::min(16, config_.max_decode_length);
+    const auto requested =
+        config_get<std::int64_t>(options, fields, "max_new_tokens").value_or(default_limit);
+    if (requested < INT32_MIN || requested > config_.max_decode_length)
+        throw internal::ConfigError("led requested tokens exceed decoder capacity");
+    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : default_limit;
+    const auto requested_eos =
+        config_get<std::int64_t>(options, fields, "eos_token_id").value_or(config_.eos_token_id);
+    const auto forced_bos = *config_get<std::int64_t>(options, fields, "forced_bos_token_id");
+    if (requested_eos < INT32_MIN || forced_bos < INT32_MIN ||
+        requested_eos >= config_.vocab_size || forced_bos >= config_.vocab_size)
+        throw internal::ConfigError("led invalid generation token ID");
+    const auto eos =
+        requested_eos < 0 ? config_.eos_token_id : static_cast<std::int32_t>(requested_eos);
     const auto length = config_.max_source_length;
     const auto cache_length = config_.max_decode_length;
     const auto hidden = config_.hidden_size;
-    auto ids = tokenizer_->encode(prompt);
+    std::vector<std::int32_t> ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+        ids = tokenizer_->encode(std::string(*text));
+    } else {
+        const auto tokens = std::get<Span<const std::int32_t>>(request.source);
+        if (tokens.empty() || !tokens.data() || tokens.size() > static_cast<std::size_t>(length))
+            throw std::invalid_argument("led invalid source token span or length");
+        ids.assign(tokens.begin(), tokens.end());
+    }
     if (ids.empty() || ids.size() > static_cast<std::size_t>(length))
-        throw std::invalid_argument("led source text exceeds the bundle source capacity");
+        throw std::invalid_argument("led source exceeds the bundle source capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::runtime_error("led tokenizer emitted an invalid ID");
+        throw std::invalid_argument("led source token ID outside vocabulary");
     std::vector<float> mask(length, -1e9F);
     std::fill_n(mask.begin(), ids.size(), 0.0F);
     ids.resize(length, config_.pad_token_id);
@@ -115,8 +162,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
             values[layer] =
                 copy_output(outputs, "present_v_" + std::to_string(layer), {cache_length, hidden});
         }
-        current = position == 0 && request.forced_bos_token_id >= 0
-                      ? request.forced_bos_token_id
+        current = position == 0 && forced_bos >= 0
+                      ? static_cast<std::int32_t>(forced_bos)
                       : static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                                   logits.begin());
         result.token_ids.push_back(current);
