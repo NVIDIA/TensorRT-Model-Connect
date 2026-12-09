@@ -55,6 +55,11 @@ def processor():
         ("decoder_depths", [3, 3, 3, 3, 3, 3, 8]),
         ("hidden_act", "gelu_new"),
         ("channels", True),
+        ("channels", 1.0),
+        ("num_filters", 32.0),
+        ("downsampling_ratios", [2.0, 2, 4, 5, 5, 8]),
+        ("upsampling_ratios", [8.0, 5, 5, 4, 2, 2]),
+        ("decoder_depths", [8.0, 3, 3, 3, 3, 3, 3]),
     ],
 )
 def test_rejects_unsupported_model_geometry(config, processor, field, value):
@@ -67,6 +72,15 @@ def test_rejects_unsupported_model_geometry(config, processor, field, value):
 def test_rejects_mismatched_normalization(config, processor):
     processor["normalize_audio"] = False
     with pytest.raises(ValueError, match="normalize_audio"):
+        model.validate_config(config, processor)
+
+
+def test_processor_preserves_real_numbers_and_rejects_noninteger_rate(config, processor):
+    processor["target_dB_FS"] = -25.0
+    processor["padding_value"] = 0
+    model.validate_config(config, processor)
+    processor["sampling_rate"] = 24000.0
+    with pytest.raises(ValueError, match="sampling_rate"):
         model.validate_config(config, processor)
 
 

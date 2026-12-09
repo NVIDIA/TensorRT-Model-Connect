@@ -196,6 +196,10 @@ def test_e2e(tmp_path, case_name, selected_case, request, monkeypatch):
     reference, unnormalized = _reference(extractor, model, waveform, monkeypatch)
     assert native.size == reference.size == waveform.size
     error = _errors(native, reference)
+    # Calibration on GB300 with TensorRT 11.5 and Transformers 5.2:
+    # 2 independent builds x 2 input clips, worst relative L2 8.82e-6 and
+    # worst absolute error 1.74e-5. Across the same clips, bypassing
+    # normalization or shifting alignment gave relative L2 >= 0.466.
     assert error[0] <= selected_case["relative_l2_max"], error
     assert error[1] <= selected_case["max_abs_max"], error
     controls = {

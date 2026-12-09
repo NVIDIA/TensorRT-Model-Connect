@@ -38,17 +38,30 @@ _MODEL = {
     "hidden_act": "gelu",
     "downsampling_ratios": list(RATIOS),
     "depths": list(DEPTHS),
+    "upsampling_ratios": list(RATIOS[::-1]),
+    "decoder_depths": list(DEPTHS[::-1]),
 }
 _PROCESSOR = {
     "feature_extractor_type": "VibeVoiceAcousticTokenizerFeatureExtractor",
     "feature_size": CHANNELS,
     "sampling_rate": 24000,
     "normalize_audio": True,
-    "target_dB_FS": -25,
+    "target_dB_FS": -25.0,
     "eps": 1e-6,
     "padding_side": "right",
     "padding_value": 0.0,
 }
+
+
+def _matches_config_value(stored, expected):
+    if isinstance(expected, list):
+        return isinstance(stored, list) and len(stored) == len(expected) and all(
+            _matches_config_value(item, required)
+            for item, required in zip(stored, expected, strict=True)
+        )
+    if isinstance(expected, float):
+        return type(stored) in (int, float) and stored == expected
+    return type(stored) is type(expected) and stored == expected
 
 
 def validate_config(config, processor):
@@ -62,14 +75,8 @@ def validate_config(config, processor):
             raise ValueError(f"{FAMILY} {source} must contain a JSON object")
         for key, value in expected.items():
             stored = actual.get(key, value)
-            if stored != value or isinstance(stored, bool) != isinstance(value, bool):
+            if not _matches_config_value(stored, value):
                 raise ValueError(f"{FAMILY} {source} requires {key}={value!r}, got {stored!r}")
-    for key, value in (
-        ("upsampling_ratios", list(RATIOS[::-1])),
-        ("decoder_depths", list(DEPTHS[::-1])),
-    ):
-        if config.get(key, value) != value:
-            raise ValueError(f"{FAMILY} config.json requires {key}={value!r}")
 
 
 def _stages(tower):
