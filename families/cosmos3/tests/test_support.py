@@ -4,7 +4,7 @@
 """Dependency-free semantic Task discovery for cosmos3."""
 
 from families.cosmos3.support import describe
-from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
+from tensorrt_model_connect.model_support import ModelMetadata
 
 
 def test_primary_task_matches_the_semantic_runtime():
@@ -26,10 +26,13 @@ def test_cosmos3_edge_is_not_claimed():
     )
 
 
-def test_nano_checkpoint_resolves_to_video_generation():
-    name, support = resolve_family(ModelMetadata(
-        config={"model_type": "cosmos3_nano"},
-        model_index={"_class_name": "Cosmos3OmniDiffusersPipeline"},
-    ))
-    assert name == "cosmos3"
+def test_nano_checkpoint_supports_video_generation():
+    support = describe(
+        ModelMetadata(
+            config={"model_type": "cosmos3_nano"},
+            model_index={"_class_name": "Cosmos3OmniDiffusersPipeline"},
+        )
+    )
+    assert support is not None
+    assert support.default_task == "text_to_video"
     assert support.tasks == ("text_to_video",)
