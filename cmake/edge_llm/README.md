@@ -5,33 +5,20 @@ nor builds it. Enable it once while installing Model Connect; ordinary model
 builds only use the installed package and never fetch or install dependencies.
 Cross compilation is rejected. Configure and build on the inference GPU host.
 
-## Opt-in SDK: 0.12.1
+## Default SDK for Edge-enabled builds: 0.12.1
 
-Use a fresh build directory with `TRTMC_ENABLE_EDGELLM=ON` and
-`TRTMC_EDGELLM_RELEASE=0.12.1` to select an exact installed native CMake
-package or provision the [official v0.12.1 source](https://github.com/NVIDIA/TensorRT-Edge-LLM/releases/tag/v0.12.1).
-Use a matching builder environment; a 0.12.0 wheel is not a 0.12.1 builder.
-The SDK option alone does not enable a family or qualify a checkpoint.
-An unported family rejects a 0.12.1 SDK receipt even with the matching Python
-builder. Wait for the family adapter to accept 0.12.1 before rebuilding its
-engines through Model Connect. For NVFP4 MoE, rebuild rather than reusing
-engines built with 0.12.0.
+Enable Edge in a fresh build directory to select the
+[official v0.12.1 release](https://github.com/NVIDIA/TensorRT-Edge-LLM/releases/tag/v0.12.1).
+No release argument is needed. Reconfigure and rebuild in a new directory
+when upgrading: an old 0.12.0 cache or engine is not compatible. In
+particular, rebuild NVFP4 MoE engines for the target GPU. The explicit
+0.11.0 legacy build remains separate. Selecting an SDK does not qualify a model.
 
 The optional weightless/refit workflow requires an Edge SDK built from source
 with upstream `ENABLE_EXPERIMENTAL_WEIGHTLESS=ON`. Install that SDK and select
 its prefix with `CMAKE_PREFIX_PATH`. Model Connect reads the capability from
 the exported CMake target and records it in its 0.12.1 SDK receipt. Neither
 the ordinary source build nor a prebuilt Edge wheel enables it by default.
-
-## Default SDK for Edge-enabled builds: 0.12.0
-
-In a fresh build directory, enabling Edge selects **0.12.0** unless a release is explicitly requested.
-A build links **one** release; an engine from a different release
-is not interchangeable. Native-only builds do not provision either SDK.
-
-An existing build directory keeps its cached SDK release, including an old
-0.11.0 default. To upgrade, configure a new Edge-enabled build directory and
-rebuild Model Connect there. This leaves intentional 0.11.0 builds unchanged.
 
 For 0.12, point CMake at a native installation exporting
 `TensorRTEdgeLLMConfig.cmake`, or let CMake build the official pinned GitHub
@@ -41,7 +28,7 @@ projects and the compatible nlohmann JSON headers described below.
 
 ```bash
 cmake -S . -B build-edge012 -DTRTMC_ENABLE_EDGELLM=ON \
-  -DTRTMC_EDGELLM_RELEASE=0.12.0 -DTRTMC_EDGELLM_CUDA_ARCHITECTURE=80 \
+  -DTRTMC_EDGELLM_CUDA_ARCHITECTURE=80 \
   -DTRTMC_EDGELLM_TRT_ROOT="$TRT_ROOT" -DTRTMC_TRT_INCLUDE_DIR="$TRT_ROOT/include" \
   -DTRTMC_TRT_LIBRARY="$TRT_ROOT/lib/libnvinfer.so"
 cmake --build build-edge012
@@ -69,16 +56,27 @@ the same prefix as the core. An explicitly selected external SDK must already
 contain both components. The option is off by default and does not select a
 model backend or install Python, models, or policy examples.
 
-Keep the **0.12 Python builder separate from the MC environment**. For
-example, when the native SDK uses TensorRT 11.4.0.106:
+When installing an Edge-enabled Model Connect wheel, its `edgellm` extra
+selects the matching base Edge Python package without a release argument:
+
+```bash
+python -m pip install "${MC_WHEEL}[edgellm]"
+```
+
+Set `MC_WHEEL` to the path of the Model Connect wheel built for your host.
+The extra does not enable an SDK in a native-only wheel or install Edge's
+builder dependencies. Keep the **0.12.1 Python builder in a separate
+environment**: its Transformers pin differs from Model Connect's. For example,
+when the native SDK uses TensorRT 11.5.0.63:
 
 ```bash
 python3 -m venv "$HOME/.venvs/edge012"
-"$HOME/.venvs/edge012/bin/python" -m pip install 'tensorrt==11.4.0.106' 'tensorrt-edgellm[builder]==0.12.0'
+"$HOME/.venvs/edge012/bin/python" -m pip install 'tensorrt==11.5.0.63' 'tensorrt-edgellm[builder]==0.12.1'
 ```
 
 The same interpreter can instead install `.[builder]` from the official
-0.12.0 checkout. Ensure its TensorRT Python version matches the C++ SDK. A
+0.12.1 checkout. For ONNX export use `[builder,onnx]`: the builder extra alone does not
+install the exporter dependencies. Match TensorRT to the C++ SDK. A
 ported family can use the installed interpreter regardless of pip provenance.
 It discovers the native receipt via `CMAKE_PREFIX_PATH` or inside the installed
 MC wheel. Neither installing the Python tools nor selecting the CMake release

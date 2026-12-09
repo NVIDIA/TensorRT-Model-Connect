@@ -1,9 +1,8 @@
 # Muse-Glimmer with Edge-LLM
 
 The `muse_glimmer` family owns complete-network offload, argument mapping,
-engine assets, runtime orchestration, and validation. During the patch
-migration, Edge-enabled builds use 0.12.0 by default.
-For 0.12.1, configure `-DTRTMC_EDGELLM_RELEASE=0.12.1` and rebuild the bundle.
+engine assets, runtime orchestration, and validation. Edge-enabled builds use 0.12.1 by default.
+Rebuild bundles created with an older release.
 To select the earlier SDK, set `-DTRTMC_EDGELLM_RELEASE=0.11.0`.
 
 ## Edge 0.12

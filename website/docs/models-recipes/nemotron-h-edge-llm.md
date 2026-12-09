@@ -16,8 +16,7 @@ trtmc nemotron_h build /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 ```
 
 To enable the Edge SDK, configure with `-DTRTMC_ENABLE_EDGELLM=ON`.
-During migration this selects 0.12.0 by default; add
-`-DTRTMC_EDGELLM_RELEASE=0.12.1` for 0.12.1. If the matching builder is in a separate
+This selects the default 0.12.1 SDK. If the matching builder is in a separate
 wheel or source environment, add `--edge-builder-python /absolute/path/to/python`
 to the family build command. This selects the Python tools, not a different
 C++ runtime. Model Connect keeps its existing Transformers pin. An installed MC wheel

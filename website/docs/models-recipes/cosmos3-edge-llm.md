@@ -16,8 +16,7 @@ The family owns optional Edge-LLM offload and a native TensorRT Python-graph /
 Model Connect C++ fallback without ONNX. Compatible wheel-installed Python tools
 and source-installed tools use the same native SDK discovery contract.
 
-Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK.
-During migration, add `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch.
+Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK.
 Build on the target GPU and use a runtime built for the same SDK patch:
 
 ```sh
