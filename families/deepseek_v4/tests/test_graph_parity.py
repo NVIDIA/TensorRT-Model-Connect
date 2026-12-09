@@ -228,8 +228,6 @@ def test_tiny_all_layer_types_exact_parity_with_transformers(tmp_path: Path) -> 
             "text_continuation",
             "--prompt",
             prompt,
-            "--eos-token-id",
-            "0",
             "--top-k",
             "1",
             "--temperature",
@@ -242,8 +240,14 @@ def test_tiny_all_layer_types_exact_parity_with_transformers(tmp_path: Path) -> 
     )
     assert res_default.returncode == 0, res_default.stderr + res_default.stdout
     default_out = json.loads(res_default.stdout)
+    default_ids = default_out["token_ids"]
     expected_default_cap = min(128, 32 - len(prompt_ids))
-    assert len(default_out["token_ids"]) == expected_default_cap or 0 in default_out["token_ids"]
+    # Bundle EOS ID is 259 (from _write_tokenizer_files).
+    if 259 in default_ids:
+        assert default_ids.index(259) == len(default_ids) - 1
+        assert len(default_ids) <= expected_default_cap
+    else:
+        assert len(default_ids) == expected_default_cap
 
 
 @pytest.mark.gpu

@@ -49,6 +49,8 @@ class GreedySampler final : public Sampler {
     }
 };
 
+// SplitMix64 seed mixer adapted from Sebastiano Vigna's public-domain (CC0 1.0) implementation;
+// see families/deepseek_v4/NOTICE.
 std::uint64_t mix_seed(std::uint64_t seed) {
     seed += 0x9E3779B97F4A7C15ULL;
     seed = (seed ^ (seed >> 30)) * 0xBF58476D1CE4E5B9ULL;

@@ -504,8 +504,10 @@ def _csa_branch(
     q_idx = _apply_interleaved_trailing_rope(
         g, g.reshape(q_idx, (iheads, idim)), comp_tables[0], comp_tables[1], position_id, cfg.qk_rope_head_dim
     )
-    # Pre-scale indexer Q by idim^-0.5 before the matmul so large finite Q/K cannot overflow FP32.
-    q_idx_scaled = g.ew(g.cast(q_idx, trt.float32), g.scalar(idim**-0.5, 2), _EW.PROD)
+    # Pre-scale indexer Q by idim^-0.5 (runtime-gated so TensorRT does not hoist the scalar into a
+    # post-GEMM alpha) before the matmul so large finite Q/K cannot overflow FP32.
+    idx_scale = g.ew(g.scalar(idim**-0.5, 2), g.reshape(runtime_one, (1, 1)), _EW.PROD)
+    q_idx_scaled = g.ew(g.cast(q_idx, trt.float32), idx_scale, _EW.PROD)
     scores = g.net.add_matrix_multiply(
         q_idx_scaled, _NONE, g.cast(idx_all, trt.float32), _TRANS
     ).get_output(0)  # [iheads, max_csa + 1]
@@ -613,9 +615,11 @@ def _attention(
         mask_all = g.concat([mask_all, comp_bias], 1)
 
     # Explicit FP32 attention with learnable per-head sinks (avoids FP16 score accumulation at d=512).
-    # Pre-scale Q by d^-0.5 before the matmul so 512-wide dot products cannot overflow FP32
-    # when the scaled score is representable; select-mask scores and KV rows to avoid 0 * inf.
-    qf = g.ew(g.cast(q, trt.float32), g.scalar(d**-0.5, 2), _EW.PROD)
+    # Pre-scale Q by d^-0.5 (runtime-gated so TensorRT does not hoist the scalar into a post-GEMM
+    # alpha) before the matmul so 512-wide dot products cannot overflow FP32; select-mask scores
+    # and KV rows to avoid 0 * inf.
+    q_scale = g.ew(g.scalar(d**-0.5, 2), g.reshape(runtime_one, (1, 1)), _EW.PROD)
+    qf = g.ew(g.cast(q, trt.float32), q_scale, _EW.PROD)
     kvf = g.cast(kv_all, trt.float32)
     zero_2 = g.scalar(0.0, 2)
     valid_kv = g.ew(mask_all, g.scalar(-1.0, 2), _EW.GREATER)  # [1, kv_len]
