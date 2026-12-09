@@ -16,17 +16,27 @@ def test_mixed_collection_preserves_sibling_selectors_and_rejects_typos():
         SimpleNamespace(
             path=own,
             originalname="test_reference_e2e",
-            callspec=SimpleNamespace(params={"case_name": "prophetnet-museum"}),
+            callspec=SimpleNamespace(
+                params={"case_name": "prophetnet-museum"}, id="prophetnet-museum"
+            ),
+            get_closest_marker=lambda _: None,
         ),
         SimpleNamespace(
             path=sibling,
             originalname="test_sibling_e2e",
             callspec=SimpleNamespace(
-                params={"dlrm_case": "sibling-example", "precision": "bridge"}
+                params={"dlrm_case": "sibling-example", "precision": "bridge"}, id="sibling-example"
             ),
+            get_closest_marker=lambda _: None,
+        ),
+        SimpleNamespace(
+            path=sibling,
+            originalname="test_e2e",
+            callspec=SimpleNamespace(params={"case": {"name": "clef-invoice"}}, id="clef-invoice"),
+            get_closest_marker=lambda _: None,
         ),
     ]
-    requested = ["prophetnet-museum", "sibling-example"]
+    requested = ["prophetnet-museum", "sibling-example", "clef-invoice"]
     config = SimpleNamespace(getoption=lambda name: requested if name == "--e2e-testcase" else None)
     pytest_collection_modifyitems(config, items)
     requested.append("bridge")

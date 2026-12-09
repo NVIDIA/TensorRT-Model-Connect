@@ -20,12 +20,15 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         name = getattr(item, "originalname", "") or ""
         spec = getattr(item, "callspec", None)
-        if name.startswith("test_") and name.endswith("_e2e") and spec is not None:
-            collected.update(
-                value
-                for key, value in spec.params.items()
-                if (key == "case_name" or key.endswith("_case")) and isinstance(value, str)
-            )
+        if not (name.startswith("test_") and name.endswith("_e2e") and spec is not None):
+            continue
+        if item.get_closest_marker("skip") is not None:
+            continue
+        case = spec.params.get("case_name")
+        if isinstance(case, str):
+            collected.add(case)
+        elif spec.id and spec.id != "NOTSET":
+            collected.add(spec.id)
     if requested - collected:
         raise pytest.UsageError(
             f"E2E testcases match no collected case: {sorted(requested - collected)}"
