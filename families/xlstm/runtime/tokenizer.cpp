@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
 #include <unicode/normalizer2.h>
+#include <unordered_set>
 
 namespace trtmc::xlstm {
 namespace {
@@ -62,19 +64,35 @@ std::unordered_map<UChar32, char> byte_alphabet() {
     return alphabet;
 }
 
-std::string decode_symbol(std::string_view encoded,
-                          const std::unordered_map<UChar32, char>& alphabet) {
+std::optional<std::string> decode_symbol(std::string_view encoded,
+                                         const std::unordered_map<UChar32, char>& alphabet) {
     std::string decoded;
     const auto unicode = from_utf8(encoded);
     for (std::int32_t i = 0; i < unicode.length();) {
         const auto code = unicode.char32At(i);
         const auto byte = alphabet.find(code);
         if (byte == alphabet.end())
-            throw std::invalid_argument("xlstm tokenizer has an invalid byte symbol");
+            return std::nullopt;
         decoded += byte->second;
         i += U16_LENGTH(code);
     }
     return decoded;
+}
+
+nlohmann::json parse_tokenizer(std::string_view serialized) {
+    if (serialized.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("xlstm tokenizer JSON contains a raw NUL");
+    using Event = nlohmann::json::parse_event_t;
+    std::vector<std::unordered_set<std::string>> objects;
+    return nlohmann::json::parse(serialized, [&](int, Event event, nlohmann::json& value) {
+        if (event == Event::object_start)
+            objects.emplace_back();
+        if (event == Event::key && !objects.back().insert(value.get<std::string>()).second)
+            throw std::invalid_argument("xlstm tokenizer JSON contains a duplicate object key");
+        if (event == Event::object_end)
+            objects.pop_back();
+        return true;
+    });
 }
 
 std::int32_t token_id(const nlohmann::json& field, std::int32_t vocab_size) {
@@ -93,9 +111,7 @@ bool is_added_supported(const nlohmann::json& token) {
 
 Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
     : decoded_(vocab_size), defined_(vocab_size) {
-    if (serialized.find('\0') != std::string_view::npos)
-        throw std::invalid_argument("xlstm tokenizer JSON contains a raw NUL");
-    const auto json = nlohmann::json::parse(serialized);
+    const auto json = parse_tokenizer(serialized);
     const auto& model = json.at("model");
     if (model.at("type") != "BPE" || json.at("normalizer").at("type") != "NFC" ||
         json.at("pre_tokenizer").at("type") != "ByteLevel" ||
@@ -106,36 +122,40 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
 
     validate_bpe(model);
     const auto& vocab_json = model.at("vocab");
+    if (!vocab_json.is_object() || vocab_json.empty() || vocab_json.size() > decoded_.size())
+        throw std::invalid_argument("xlstm tokenizer has an invalid BPE vocabulary");
     std::unordered_map<std::string, std::int32_t> vocab;
     vocab.reserve(vocab_json.size());
-    std::unordered_map<std::int32_t, std::string> added_by_id;
+    const auto alphabet = byte_alphabet();
+    for (const auto& [encoded, value] : vocab_json.items()) {
+        const auto id = token_id(value, static_cast<std::int32_t>(vocab_json.size()));
+        auto decoded = decode_symbol(encoded, alphabet);
+        if (defined_[id] || !decoded)
+            throw std::invalid_argument(
+                "xlstm tokenizer has an invalid BPE symbol or duplicate ID");
+        vocab.emplace(encoded, id);
+        decoded_[id] = std::move(*decoded);
+        defined_[id] = true;
+    }
+
+    auto next_added_id = static_cast<std::int32_t>(vocab.size());
+    std::unordered_set<std::string> added_text;
     for (const auto& token : json.at("added_tokens")) {
         auto text = token.at("content").get<std::string>();
         const auto id = token_id(token.at("id"), vocab_size);
-        if (text.empty() || !is_added_supported(token) || !added_by_id.emplace(id, text).second)
+        const auto base = vocab.find(text);
+        const auto expected = base == vocab.end() ? next_added_id++ : base->second;
+        if (text.empty() || id != expected || !is_added_supported(token) ||
+            !added_text.insert(text).second)
             throw std::invalid_argument("xlstm unsupported added token");
-        const bool special = token.at("special").get<bool>();
-        decoded_[id] = special ? "" : text;
+        // TextContinuation decodes generated IDs without special tokens.
+        decoded_[id] =
+            token.at("special").get<bool>() ? "" : decode_symbol(text, alphabet).value_or(text);
         defined_[id] = true;
         if (token.at("normalized").get<bool>())
             normalized_added_.push_back({normalize_nfc(text), id});
         else
             raw_added_.push_back({std::move(text), id});
-    }
-    const auto alphabet = byte_alphabet();
-    for (const auto& [encoded, value] : vocab_json.items()) {
-        const auto id = token_id(value, vocab_size);
-        vocab.emplace(encoded, id);
-        const auto added = added_by_id.find(id);
-        if (added != added_by_id.end()) {
-            if (encoded != added->second && decode_symbol(encoded, alphabet) != added->second)
-                throw std::invalid_argument("xlstm added token conflicts with the BPE vocabulary");
-            continue;
-        }
-        if (defined_[id])
-            throw std::invalid_argument("xlstm tokenizer has duplicate vocabulary IDs");
-        decoded_[id] = decode_symbol(encoded, alphabet);
-        defined_[id] = true;
     }
     for (const auto& [code, byte] : alphabet) {
         std::string encoded;
