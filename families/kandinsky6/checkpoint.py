@@ -466,7 +466,7 @@ class SafetensorsStore:
                 if dtype not in _DTYPE_ELEMENT_BYTES:
                     raise ValueError(f"Unsupported tensor dtype {dtype!r} for {name!r} in {path}")
                 if not isinstance(shape, list) or any(
-                    type(d) is not int or d < 0 or d >= (1 << 63) for d in shape
+                    type(d) is not int or d < 0 or d >= (1 << 64) for d in shape
                 ):
                     raise ValueError(f"Invalid tensor shape {shape!r} for {name!r} in {path}")
                 if (
@@ -479,9 +479,9 @@ class SafetensorsStore:
                     raise ValueError(f"Invalid data_offsets for {name!r} in {path}")
                 span_bytes = offsets[1] - offsets[0]
                 elem_bytes = _DTYPE_ELEMENT_BYTES[dtype]
-                # Match safetensors 0.8.0 left-to-right checked `usize` product before any zero-dim
-                # shortcut so shapes like `[2**32, 2**32, 0]` fail header validation early.
-                i64_max = (1 << 63) - 1
+                # Match safetensors 0.8.0 left-to-right checked 64-bit `usize` product before any
+                # zero-dim shortcut so `[2**32, 2**31, 0]` (`2**63`) passes while `[2**32, 2**32, 0]` fails.
+                usize_max = (1 << 64) - 1
                 max_elems = span_bytes // elem_bytes
                 has_zero = any(d == 0 for d in shape)
                 numel = 1
@@ -489,7 +489,7 @@ class SafetensorsStore:
                     if d == 0:
                         numel = 0
                         break
-                    if numel > i64_max // d:
+                    if numel > usize_max // d:
                         raise ValueError(f"Invalid tensor shape {shape!r} for {name!r} in {path}")
                     if not has_zero and numel > max_elems // d:
                         raise ValueError(f"Byte span mismatch for {name!r} in {path}")
@@ -578,10 +578,11 @@ def _validate_qwen_tokenizer(root: Path, vocab_size: int) -> bytes:
     if (
         "fast_tokenizer_files" in tok_cfg
         or "tokenizer_file" in tok_cfg
+        or "tokenizer_object" in tok_cfg
         or (tok_dir / "added_tokens.json").exists()
     ):
         raise ValueError(
-            "Qwen tokenizer must not configure fast_tokenizer_files, tokenizer_file, or added_tokens.json"
+            "Qwen tokenizer must not configure fast_tokenizer_files, tokenizer_file, tokenizer_object, or added_tokens.json"
         )
     q_pad_tok = tok_cfg.get("pad_token")
     if q_pad_tok is not None and not (
@@ -766,10 +767,11 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
     if (
         "fast_tokenizer_files" in tok_cfg
         or "tokenizer_file" in tok_cfg
+        or "tokenizer_object" in tok_cfg
         or (tok_dir / "added_tokens.json").exists()
     ):
         raise ValueError(
-            "CLIP tokenizer_2 must not configure fast_tokenizer_files, tokenizer_file, or added_tokens.json"
+            "CLIP tokenizer_2 must not configure fast_tokenizer_files, tokenizer_file, tokenizer_object, or added_tokens.json"
         )
 
     def _check_clip_tok_entry(
@@ -805,12 +807,18 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
     for extra_sp_key in (
         "additional_special_tokens",
         "extra_special_tokens",
+        "model_specific_special_tokens",
         "cls_token",
         "sep_token",
         "mask_token",
     ):
-        if tok_cfg.get(extra_sp_key) not in (None, []):
+        if tok_cfg.get(extra_sp_key) not in (None, [], {}):
             raise ValueError(f"Unsupported extra CLIP special token field {extra_sp_key!r}")
+    allowed_tok_suffix_keys = {"bos_token", "eos_token", "unk_token", "pad_token"}
+    for cfg_k in tok_cfg:
+        if cfg_k.endswith("_token") and cfg_k not in allowed_tok_suffix_keys:
+            if tok_cfg[cfg_k] is not None:
+                raise ValueError(f"Unsupported custom CLIP special token field {cfg_k!r}")
     sp_map_path = tok_dir / "special_tokens_map.json"
     if sp_map_path.is_file():
         sp_map = read_strict_json(sp_map_path)
@@ -1188,14 +1196,14 @@ def load_and_validate_checkpoint(
             raise ValueError("Qwen2.5-VL layer_types must be full_attention across all layers")
     q_hidden = require_int(q_raw, "hidden_size", minimum=16, maximum=16384)
     q_heads = require_int(q_raw, "num_attention_heads", minimum=1, maximum=256)
-    q_kv_heads = require_int(
-        q_raw, "num_key_value_heads", default=q_heads, minimum=1, maximum=q_heads
-    )
+    q_kv_heads = require_int(q_raw, "num_key_value_heads", default=8, minimum=1, maximum=q_heads)
     if q_hidden % q_heads != 0 or q_heads % q_kv_heads != 0:
         raise ValueError("Qwen2.5-VL hidden_size and head counts must divide evenly")
     q_head_dim = q_hidden // q_heads
     if q_head_dim % 2 != 0:
         raise ValueError("Qwen2.5-VL head_dim must be even")
+    if "rope_parameters" in q_raw and q_raw["rope_parameters"] is not None:
+        raise ValueError("Unsupported top-level rope_parameters in Qwen2.5-VL config.json")
     rope_scaling = q_raw.get("rope_scaling")
     if (
         not isinstance(rope_scaling, dict)

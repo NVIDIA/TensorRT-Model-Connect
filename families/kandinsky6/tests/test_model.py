@@ -344,6 +344,21 @@ def test_safetensors_store_detects_truncated_and_mismatched_shards(tmp_path: Pat
     with pytest.raises(ValueError, match="Invalid tensor shape"):
         checkpoint.SafetensorsStore(bad_prefix_zero)
 
+    # `[2**32, 2**31, 0]` (`2**63 <= usize::MAX`) with `[0, 0]` offsets must be accepted!
+    ok_u64_zero = tmp_path / "ok_u64_zero"
+    ok_u64_zero.mkdir()
+    ouz_hdr = json.dumps(
+        {
+            "empty": {"dtype": "F32", "shape": [1 << 32, 1 << 31, 0], "data_offsets": [0, 0]},
+            "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
+        }
+    ).encode("utf-8")
+    (ok_u64_zero / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(ouz_hdr)) + ouz_hdr + b"\x00" * 8
+    )
+    ouz_store = checkpoint.SafetensorsStore(ok_u64_zero)
+    assert ouz_store.headers["empty"][2] == (1 << 32, 1 << 31, 0)
+
 
 def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merges(
     tmp_path: Path,
@@ -517,8 +532,27 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
     )
     assert checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
 
-    # Explicit null `fast_tokenizer_files`, explicit `tokenizer_file`, null/string `added_tokens_decoder`,
-    # and legacy `added_tokens.json` sidecar must each fail with their specific metadata diagnostic!
+    # Valid serialized `AddedToken` entries in `added_tokens_decoder` (without `id`) must ALSO pass!
+    bos_entry = {k: v for k, v in tok_doc["added_tokens"][0].items() if k != "id"}
+    eos_entry = {k: v for k, v in tok_doc["added_tokens"][1].items() if k != "id"}
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "added_tokens_decoder": {
+                    str(vocab_size - 1): bos_entry,
+                    str(vocab_size): eos_entry,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+
+    # Explicit null `fast_tokenizer_files`, explicit `tokenizer_file`, `tokenizer_object`,
+    # null/string `added_tokens_decoder`, and legacy `added_tokens.json` sidecar must each fail!
     for bad_cfg, expected_err in (
         (
             {
@@ -543,6 +577,15 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
                 "tokenizer_class": "CLIPTokenizer",
                 "do_lower_case": True,
                 "model_max_length": 77,
+                "tokenizer_object": {},
+            },
+            "tokenizer_object",
+        ),
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
                 "added_tokens_decoder": None,
             },
             "added_tokens_decoder",
@@ -559,6 +602,15 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
             },
             "special token must equal",
         ),
+        (
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "custom_extra_token": "<|custom|>",
+            },
+            "custom_extra_token",
+        ),
     ):
         (tok_dir / "tokenizer_config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
         with pytest.raises(ValueError, match=expected_err):
@@ -574,6 +626,32 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
     with pytest.raises(ValueError, match="added_tokens.json"):
         checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
     (tok_dir / "added_tokens.json").unlink()
+
+
+def test_qwen_reference_config_validation() -> None:
+    pytest.importorskip("transformers")
+    from families.kandinsky6.tests.reference import _build_validated_qwen_vl_config
+
+    q_raw_test = {
+        "vocab_size": 152064,
+        "hidden_size": 4096,
+        "intermediate_size": 18944,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 32,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "rope_scaling": {"type": "mrope", "mrope_section": [16, 24, 24], "rope_theta": None},
+        "tie_word_embeddings": False,
+        "eos_token_id": 151645,
+    }
+    q_ckpt_default_kv = checkpoint.QwenTextConfig(
+        152064, 4096, 18944, 28, 32, 8, 128, 1e-6, 1000000.0, (16, 24, 24), False, 151643, 151645
+    )
+    built_qcfg = _build_validated_qwen_vl_config(q_raw_test, q_ckpt_default_kv)
+    assert built_qcfg.text_config.vocab_size == 152064
+    assert built_qcfg.text_config.num_key_value_heads == 8
+    with pytest.raises(ValueError, match="Production QwenTextConfig disagrees"):
+        _build_validated_qwen_vl_config({**q_raw_test, "rms_norm_eps": 1e-5}, q_ckpt_default_kv)
 
 
 def test_bounded_json_read_qwen_base_vocab_and_fix_modulation_shapes(tmp_path: Path) -> None:

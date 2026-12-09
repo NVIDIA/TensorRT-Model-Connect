@@ -323,13 +323,18 @@ void test_piflow_and_image_contracts() {
 
     PiflowScheduler zero_wt_sched(1000, 1.0F, 2, 1.0e-6F, 1.0F, 1);
     const auto zw_s = zero_wt_sched.make_schedule(1);
-    std::uint16_t zw_samp = float_to_bf16(-3.0e38F);
+    const std::uint16_t orig_zw = float_to_bf16(-3.0e38F);
+    std::uint16_t zw_samp = orig_zw, zw_ctrl = orig_zw;
     // At s=0 (1 substep), rel=1 -> w0=0.0, w1=1.0: unused v[0]=+3e38 would overflow
-    // `x_src - sigma * v[0]` to -Inf while active v[1]=0 keeps x0_grid[1]=-3e38 finite!
-    const std::vector<float> zw_vel = {3.0e38F, 0.0F};
+    // `x_src - sigma * v[0]` to -Inf while active v[1]=-1e38 moves the sample to a non-zero finite
+    // value matching the non-overflowing control `{0.0F, -1.0e38F}` bit-for-bit!
+    const std::vector<float> zw_vel = {3.0e38F, -1.0e38F};
+    const std::vector<float> zw_ctrl_vel = {0.0F, -1.0e38F};
     zero_wt_sched.step_bf16(zw_vel.data(), &zw_samp, 1, 1, zw_s, 0);
-    check(std::isfinite(bf16_to_float(zw_samp)),
-          "Zero-weight unused grid point overflow does not poison finite PiFlow rollout");
+    zero_wt_sched.step_bf16(zw_ctrl_vel.data(), &zw_ctrl, 1, 1, zw_s, 0);
+    check(std::isfinite(bf16_to_float(zw_samp)) && zw_samp == zw_ctrl && zw_ctrl != orig_zw &&
+              bf16_to_float(zw_ctrl) != 0.0F,
+          "Zero-weight unused grid point overflow matches non-overflowing nonzero rollout bits");
 
     // Near-FLT_MAX FP32 rollout (`x_t ~ 3.395e38F`: strictly finite in FP32 `< FLT_MAX`, yet above
     // BF16 rounding midpoint `3.38953139e38F`) must fail with BF16-specific overflow diagnostic!
@@ -346,12 +351,21 @@ void test_piflow_and_image_contracts() {
     check(got_bf16_overflow,
           "Rollout finite in FP32 but overflowing BF16 must throw BF16 overflow");
 
-    // Truncated PiflowSchedule vector must be rejected before indexing
+    // Truncated PiflowSchedule vector must be rejected before indexing on otherwise valid inputs!
+    std::vector<std::uint16_t> ok_samp{float_to_bf16(0.25F), float_to_bf16(-0.25F)};
+    const std::vector<float> ok_vel{0.0F, 0.0F, 0.0F, 0.0F};
+    one_sub_sched.step_bf16(ok_vel.data(), ok_samp.data(), 1, 2, os, 0);
     auto bad_sched = os;
     bad_sched.sigmas.pop_back();
-    expect_throws(
-        [&] { one_sub_sched.step_bf16(huge_vel.data(), huge_samp.data(), 1, 2, bad_sched, 0); },
-        "Truncated schedule sigmas vector must be rejected");
+    bool got_malformed_sched = false;
+    try {
+        one_sub_sched.step_bf16(ok_vel.data(), ok_samp.data(), 1, 2, bad_sched, 0);
+    } catch (const std::invalid_argument& ex) {
+        got_malformed_sched =
+            std::string_view(ex.what()).find("Malformed PiflowSchedule") != std::string_view::npos;
+    }
+    check(got_malformed_sched,
+          "Truncated schedule sigmas vector must throw Malformed PiflowSchedule");
 
     // Patterned extreme aspect ratio (128 x 8 -> 8 x 8) center-crop matches cropping the exact
     // center [0..8, 60..68] of a full 128 x 8 identity-scale resize!

@@ -48,31 +48,9 @@ def build_local_qwen_processor(directory: Path) -> Any:
     )
 
 
-def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
-    """Construct `Kandinsky6TI2VAPipeline` offline from validated configs and safetensors shards."""
-    from diffusers import (
-        AutoencoderKLHunyuanVideo,
-        Kandinsky6TI2VAPipeline,
-        Kandinsky6Transformer3DModel,
-        MMAudioVAE,
-        MMAudioVocoder,
-        PiflowScheduler,
-    )
-    from safetensors.torch import load_file
-    import torch
-    from transformers import (
-        CLIPTextConfig,
-        CLIPTextModel,
-        CLIPTokenizer,
-        Qwen2_5_VLConfig,
-        Qwen2_5_VLForConditionalGeneration,
-    )
+def _build_validated_qwen_vl_config(q_raw: dict[str, Any], ckpt_qwen: Any) -> Any:
+    from transformers import Qwen2_5_VLConfig
 
-    from families.kandinsky6.checkpoint import load_and_validate_checkpoint, read_strict_json
-
-    ckpt, stores, _, _ = load_and_validate_checkpoint(directory)
-    q_raw = read_strict_json(directory / "text_encoder" / "config.json")
-    c_raw = read_strict_json(directory / "text_encoder_2" / "config.json")
     vc_raw = q_raw.get("vision_config") if isinstance(q_raw.get("vision_config"), dict) else {}
     allowed_vc_keys = (
         "depth",
@@ -102,7 +80,7 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
         intermediate_size=int(q_raw["intermediate_size"]),
         num_hidden_layers=int(q_raw["num_hidden_layers"]),
         num_attention_heads=int(q_raw["num_attention_heads"]),
-        num_key_value_heads=int(q_raw.get("num_key_value_heads", q_raw["num_attention_heads"])),
+        num_key_value_heads=int(q_raw.get("num_key_value_heads", 8)),
         rms_norm_eps=float(q_raw.get("rms_norm_eps", 1e-5)),
         rope_theta=float(q_theta_raw),
         rope_scaling={
@@ -116,20 +94,50 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
         vision_config={k: vc_raw[k] for k in allowed_vc_keys if k in vc_raw},
         attn_implementation="sdpa",
     )
+    q_tc = qwen_cfg.text_config
+    q_rp = getattr(q_tc, "rope_parameters", None) or getattr(q_tc, "rope_scaling", {})
     if (
-        ckpt.qwen.vocab_size != qwen_cfg.vocab_size
-        or ckpt.qwen.hidden_size != qwen_cfg.hidden_size
-        or ckpt.qwen.intermediate_size != qwen_cfg.intermediate_size
-        or ckpt.qwen.num_hidden_layers != qwen_cfg.num_hidden_layers
-        or ckpt.qwen.num_attention_heads != qwen_cfg.num_attention_heads
-        or ckpt.qwen.num_key_value_heads != qwen_cfg.num_key_value_heads
-        or ckpt.qwen.rms_norm_eps != qwen_cfg.rms_norm_eps
-        or ckpt.qwen.rope_theta != qwen_cfg.rope_theta
-        or list(ckpt.qwen.mrope_section) != list(qwen_cfg.rope_scaling["mrope_section"])
-        or ckpt.qwen.tie_word_embeddings != qwen_cfg.tie_word_embeddings
-        or ckpt.qwen.eos_token_id != qwen_cfg.eos_token_id
+        ckpt_qwen.vocab_size != q_tc.vocab_size
+        or ckpt_qwen.hidden_size != q_tc.hidden_size
+        or ckpt_qwen.intermediate_size != q_tc.intermediate_size
+        or ckpt_qwen.num_hidden_layers != q_tc.num_hidden_layers
+        or ckpt_qwen.num_attention_heads != q_tc.num_attention_heads
+        or ckpt_qwen.num_key_value_heads != q_tc.num_key_value_heads
+        or ckpt_qwen.rms_norm_eps != q_tc.rms_norm_eps
+        or ckpt_qwen.rope_theta != float(q_rp["rope_theta"])
+        or list(ckpt_qwen.mrope_section) != list(q_rp["mrope_section"])
+        or ckpt_qwen.tie_word_embeddings != qwen_cfg.tie_word_embeddings
+        or ckpt_qwen.eos_token_id != q_tc.eos_token_id
     ):
         raise ValueError("Production QwenTextConfig disagrees with raw text_encoder/config.json")
+    return qwen_cfg
+
+
+def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
+    """Construct `Kandinsky6TI2VAPipeline` offline from validated configs and safetensors shards."""
+    from diffusers import (
+        AutoencoderKLHunyuanVideo,
+        Kandinsky6TI2VAPipeline,
+        Kandinsky6Transformer3DModel,
+        MMAudioVAE,
+        MMAudioVocoder,
+        PiflowScheduler,
+    )
+    from safetensors.torch import load_file
+    import torch
+    from transformers import (
+        CLIPTextConfig,
+        CLIPTextModel,
+        CLIPTokenizer,
+        Qwen2_5_VLForConditionalGeneration,
+    )
+
+    from families.kandinsky6.checkpoint import load_and_validate_checkpoint, read_strict_json
+
+    ckpt, stores, _, _ = load_and_validate_checkpoint(directory)
+    q_raw = read_strict_json(directory / "text_encoder" / "config.json")
+    c_raw = read_strict_json(directory / "text_encoder_2" / "config.json")
+    qwen_cfg = _build_validated_qwen_vl_config(q_raw, ckpt.qwen)
     text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         str(directory / "text_encoder"),
         config=qwen_cfg,
@@ -270,14 +278,16 @@ def _run_case(model_dir: Path, manifest: dict, case: dict, test_root: Path) -> N
             output_type="np",
         )
 
-    raw_frames = np.asarray(result.frames[0])
+    raw_video_batch = np.asarray(result.frames)
     raw_audio_batch = np.asarray(result.audio)
-    assert raw_frames.shape == (
+    assert raw_video_batch.shape == (
+        1,
         int(manifest["video_num_frames"]),
         int(manifest["image_height"]),
         int(manifest["image_width"]),
         3,
     )
+    raw_frames = raw_video_batch[0]
     assert raw_audio_batch.ndim in (2, 3) and raw_audio_batch.shape[0] == 1
     raw_audio_0 = raw_audio_batch[0]
     if raw_audio_0.ndim == 2:
