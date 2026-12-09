@@ -75,7 +75,7 @@ def _embed(network, weights, input_ids, token_type_ids, position_ids, prefix, dt
         weights[f"{prefix}.embeddings.LayerNorm.bias"], _LAYER_NORM_EPS, dtype=dtype)
 
 
-def _self_attention(network, hidden, mask, weights, prefix, heads, dtype):
+def _self_attention(network, hidden, mask, weights, prefix, heads, dtype, quant=None):
     shape = tuple(int(v) for v in hidden.shape)
     length, width = shape[1], shape[2]
     head_dim = width // heads
@@ -83,7 +83,8 @@ def _self_attention(network, hidden, mask, weights, prefix, heads, dtype):
     def project(name):
         out = g.add_linear(network, hidden,
                            weights[f"{prefix}.attention.self.{name}.weight"],
-                           weights[f"{prefix}.attention.self.{name}.bias"], dtype=dtype)
+                           weights[f"{prefix}.attention.self.{name}.bias"], dtype=dtype,
+                           quant=quant, module=f"{prefix}.attention.self.{name}")
         shuffle = network.add_shuffle(out)
         shuffle.reshape_dims = (length, heads, head_dim)
         shuffle.second_transpose = (1, 0, 2)
@@ -110,11 +111,12 @@ def _self_attention(network, hidden, mask, weights, prefix, heads, dtype):
     merged.reshape_dims = (1, length, width)
     return g.add_linear(network, merged.get_output(0),
                         weights[f"{prefix}.attention.output.dense.weight"],
-                        weights[f"{prefix}.attention.output.dense.bias"], dtype=dtype)
+                        weights[f"{prefix}.attention.output.dense.bias"], dtype=dtype,
+                        quant=quant, module=f"{prefix}.attention.output.dense")
 
 
-def _layer(network, hidden, mask, weights, prefix, heads, dtype):
-    attended = _self_attention(network, hidden, mask, weights, prefix, heads, dtype)
+def _layer(network, hidden, mask, weights, prefix, heads, dtype, quant=None):
+    attended = _self_attention(network, hidden, mask, weights, prefix, heads, dtype, quant)
     # Post-norm: add first, normalise second.
     hidden = g.add_layer_norm(
         network, g.add_sum(network, hidden, attended),
@@ -123,9 +125,11 @@ def _layer(network, hidden, mask, weights, prefix, heads, dtype):
 
     inner = g.add_gelu(network, g.add_linear(
         network, hidden, weights[f"{prefix}.intermediate.dense.weight"],
-        weights[f"{prefix}.intermediate.dense.bias"], dtype=dtype))
+        weights[f"{prefix}.intermediate.dense.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.intermediate.dense"))
     inner = g.add_linear(network, inner, weights[f"{prefix}.output.dense.weight"],
-                         weights[f"{prefix}.output.dense.bias"], dtype=dtype)
+                         weights[f"{prefix}.output.dense.bias"], dtype=dtype, quant=quant,
+                         module=f"{prefix}.output.dense")
     return g.add_layer_norm(
         network, g.add_sum(network, hidden, inner),
         weights[f"{prefix}.output.LayerNorm.weight"],
@@ -133,7 +137,7 @@ def _layer(network, hidden, mask, weights, prefix, heads, dtype):
 
 
 def build_text_encoder(network, weights, cfg, input_ids, token_type_ids, position_ids,
-                       mask, prefix=TEXT_PREFIX, dtype=np.float32, debug=None):
+                       mask, prefix=TEXT_PREFIX, dtype=np.float32, debug=None, quant=None):
     """Return the BERT hidden states, before the projection to the model width.
 
     ``mask`` is the additive ``(1, length, length)`` self-attention term the
@@ -145,7 +149,7 @@ def build_text_encoder(network, weights, cfg, input_ids, token_type_ids, positio
     for layer in range(cfg["num_hidden_layers"]):
         hidden = _layer(network, hidden, mask, weights,
                         f"{prefix}.encoder.layer.{layer}",
-                        cfg["num_attention_heads"], dtype)
+                        cfg["num_attention_heads"], dtype, quant)
         if debug is not None:
             debug[f"text_layer_{layer}"] = hidden
     return hidden

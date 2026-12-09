@@ -28,7 +28,7 @@ import tensorrt as trt
 from safetensors import safe_open
 
 from . import config as config_module, decoder_builder, encoder_builder
-from . import graph as g, position_builder, projection_builder
+from . import graph as g, position_builder, projection_builder, quantization
 from . import query_selection_builder, swin_builder, text_builder
 from .tokenizer import build_wordpiece_tokenizer, validate_phrase_tokens
 
@@ -109,7 +109,8 @@ def _validate_checkpoint_weights(weights, cfg):
             raise ValueError(f"{prefix} layer count disagrees with MM Grounding DINO config")
 
 
-def build_detector_engine(weights, cfg, *, precision="fp32", verbose=False) -> bytes:
+def build_detector_engine(weights, cfg, *, precision="fp32", quant_ctx=None,
+                          verbose=False) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(
@@ -148,7 +149,7 @@ def build_detector_engine(weights, cfg, *, precision="fp32", verbose=False) -> b
 
     text = text_builder.build_text_encoder(
         network, weights, cfg["text"], input_ids, token_type_ids, position_ids,
-        work(self_mask), dtype=work_np)
+        work(self_mask), dtype=work_np, quant=quant_ctx)
     text = text_builder.project_text(network, text, weights, dtype=work_np)
 
     vision, text = encoder_builder.build_encoder(
@@ -178,6 +179,7 @@ def build_detector_engine(weights, cfg, *, precision="fp32", verbose=False) -> b
         # Conv-heavy fp32 parity caps near 0.99998 with TF32 left on, which
         # hides real graph error behind a plausible-looking number.
         config.clear_flag(trt.BuilderFlag.TF32)
+    quantization.configure_fp8_build(config, quant_ctx)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("mm_grounding_dino engine build failed")
@@ -200,8 +202,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("mm_grounding_dino does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("mm_grounding_dino does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("mm_grounding_dino does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError("mm_grounding_dino supports quantization fp8 or none")
     if request.fp32_layers:
         raise NotImplementedError("mm_grounding_dino does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -227,14 +229,22 @@ def build(request, writer) -> None:
     if sum(h * w for h, w in cfg["shapes"]) < cfg["num_queries"]:
         raise ValueError("MM Grounding DINO input size has fewer feature tokens than queries")
     weights = _load_weights(model_dir)
+    if request.quantization == "fp8":
+        # Before the dtype check below, which would reject the FP8 tensors with a less
+        # useful message.
+        quantization.reject_quantized_checkpoint(weights)
     _validate_checkpoint_weights(weights, cfg)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        quant_ctx = quantization.calibrate_mm_grounding_dino(
+            weights, cfg, "fp8", precision=precision)
     embedding_rows = weights["model.text_backbone.embeddings.word_embeddings.weight"].shape[0]
     tokenizer_json = build_wordpiece_tokenizer(model_dir, embedding_rows=embedding_rows)
     validate_phrase_tokens(tokenizer_json)
 
     writer.set_header(family="mm_grounding_dino", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", build_detector_engine(
-        weights, cfg, precision=precision, verbose=bool(request.verbose)))
+        weights, cfg, precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose)))
     writer.add_bytes("tokenizer.json", tokenizer_json)
     writer.add_json(
         "runtime.json",
