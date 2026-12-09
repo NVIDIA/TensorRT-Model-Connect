@@ -1,8 +1,14 @@
 # LLaVA 1.5
 
 This family builds `llava-hf/llava-1.5-7b-hf` into native TensorRT engines for
-`vision_language_generation`. The checked testcase pins Hugging Face revision
+`images_text_to_text` v1.0, with a secondary `text_continuation` v1.0 binding. The checked testcase pins Hugging Face revision
 `b234b804b114d9e37bb655e11cbbb5f5e971b7a9`.
+
+The image Task takes one user message with an image followed by its question.
+The family renders the checkpoint's image prefix internally. Pass packed RGB
+bytes or normalized floats. The text Task accepts raw UTF-8 or checkpoint
+token IDs and bypasses the vision encoder. Both return only generated IDs and
+decoded text. Rebuild older `vision_language_generation` bundles.
 
 The supported path uses FP16, one GPU, one image per request, and the
 checkpoint's 336×336 CLIP input. `--quantization fp8` quantizes the Llama

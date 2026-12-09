@@ -13,6 +13,9 @@
 #include "families/llava/runtime/kv_cache.h"
 #include "families/llava/runtime/sampler.h"
 #include "families/llava/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -42,10 +45,14 @@ struct LlavaConfig {
     std::string present_v_pattern{"present_v_{i}"};
 };
 
-class LlavaPipeline final : public ITextGeneration, public IVisionLanguageGeneration {
+class LlavaPipeline final : public internal::IModel,
+                            public internal::IImagesTextToText,
+                            public internal::ITextContinuation {
   public:
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
-    std::int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::IImagesTextToText::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
 
     LlavaPipeline(std::unique_ptr<ITrtModule> text_decoder,
                   std::unique_ptr<ITrtModule> vision_encoder,
@@ -53,11 +60,6 @@ class LlavaPipeline final : public ITextGeneration, public IVisionLanguageGenera
                   LlavaPreprocessConfig vl_preprocess, cudaStream_t stream,
                   std::shared_ptr<ITokenizer> tokenizer = nullptr, std::string model_id_str = "",
                   std::unique_ptr<ITrtModule> prefill = nullptr);
-
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-
-    TextResult generate(const std::string& prompt, const float* image_pixels, int32_t image_height,
-                        int32_t image_width, const TextGenerationConfig& cfg = {}) override;
 
     // Token-ID-based generation (for unit tests and internal callers).
     struct GenerationResult {

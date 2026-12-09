@@ -29,6 +29,17 @@ def main():
     ).eval().to("cuda")
     processor = AutoProcessor.from_pretrained(args.model_dir, use_fast=False)
     results = {}
+    if any("native_token_ids" not in case for case in cases):
+        prompt = "The capital of France is"
+        tokens = processor.tokenizer(prompt, return_tensors="pt").to("cuda")
+        with torch.inference_mode():
+            sequence = model.generate(**tokens, do_sample=False, max_new_tokens=8)
+        target_ids = sequence[0, tokens["input_ids"].shape[1]:].tolist()
+        (args.output / "text-reference.json").write_text(json.dumps({
+            "prompt": prompt, "max_new_tokens": 8, "source_ids": tokens["input_ids"][0].tolist(),
+            "token_ids": target_ids,
+            "text": processor.tokenizer.decode(target_ids, skip_special_tokens=True),
+        }))
     for case in cases:
         image_path = Path(case["image"])
         image = Image.open(image_path).convert("RGB")
