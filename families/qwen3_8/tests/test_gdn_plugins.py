@@ -16,11 +16,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 trt = pytest.importorskip("tensorrt")
-pytest.importorskip("cuda.tile")
-if not torch.cuda.is_available():
-    pytest.skip("CUDA GPU required", allow_module_level=True)
-if shutil.which("cmake") is None or shutil.which("c++") is None:
-    pytest.skip("cmake and a C++ compiler are required to build the plugin", allow_module_level=True)
+
+pytestmark = pytest.mark.gpu
+
+
+@pytest.fixture(autouse=True)
+def _need_plugin_toolchain():
+    """Skip at run time (not at import) so a CPU-only unit run deselects these tests instead."""
+    pytest.importorskip("cuda.tile")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU required")
+    if shutil.which("cmake") is None or shutil.which("c++") is None:
+        pytest.skip("cmake and a C++ compiler are required to build the plugin")
+
 
 from families.qwen3_8.native_plugins.gdn_plugin_builder import add_gdn_prefill_plugin  # noqa: E402
 

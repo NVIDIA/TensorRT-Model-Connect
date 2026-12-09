@@ -60,11 +60,16 @@ def test_prefill_engine_accepts_known_values(engine) -> None:
     assert _request(prefill_engine=engine).prefill_engine == engine
 
 
-@pytest.mark.parametrize("chunk", [None, 64, 1024])
-@pytest.mark.parametrize("opt", [None, 1, 256, 1024])
+@pytest.mark.parametrize(
+    ("chunk", "opt"),
+    [
+        (chunk, opt)
+        for chunk in (None, 64, 1024)
+        for opt in (None, 1, 256, 1024)
+        if opt is None or chunk is None or opt <= chunk
+    ],
+)
 def test_prefill_opt_len_up_to_chunk(chunk, opt) -> None:
-    if opt is not None and chunk is not None and opt > chunk:
-        pytest.skip("opt above the chunk is rejected, see the next test")
     request = _request(prefill_engine="dynamic", prefill_chunk_len=chunk, prefill_opt_len=opt)
     assert request.prefill_opt_len == opt
 
