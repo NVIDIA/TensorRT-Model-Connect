@@ -9,14 +9,16 @@ import numpy as np
 import tensorrt as trt
 
 from .builders import Graph
+from .quantization import calibrate_clap
 
 
-def build_engine(weights, cfg, length, *, precision="fp32", verbose=False) -> bytes:
+def build_engine(weights, cfg, length, *, precision="fp32", quant=None, verbose=False) -> bytes:
     """The text engine: token ids, mask and position ids to one L2-normalised embedding.
 
-    ``cfg`` is the text config.
+    ``cfg`` is the text config; ``quant`` routes the projections it holds scales for
+    through FP8 Q/DQ.
     """
-    graph = Graph(weights, verbose, precision)
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     width = cfg["hidden_size"]
     ids = net.add_input("input_ids", trt.int32, (length,))
@@ -91,14 +93,16 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.image_height is not None
         or request.image_width is not None
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("CLAP supports one unquantized fp16 or fp32 text embedding")
+        raise NotImplementedError(
+            "CLAP supports one fp16 or fp32 text embedding, quantization fp8 or none"
+        )
     from transformers import AutoTokenizer, ClapConfig
     from safetensors import safe_open
 
@@ -132,7 +136,14 @@ def build(request, writer):
             for key in handle.keys()
             if key.startswith(("text_model.", "text_projection."))
         }
-    plan = build_engine(weights, cfg, length, precision=request.precision, verbose=request.verbose)
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
+    quant = None
+    if request.quantization == "fp8":
+        quant = calibrate_clap(weights, cfg, "fp8", precision=request.precision)
+    plan = build_engine(
+        weights, cfg, length, precision=request.precision, quant=quant, verbose=request.verbose
+    )
     writer.set_header(family="clap", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer_bytes)
