@@ -46,13 +46,14 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, size_t budget) con
     }
 
     std::vector<int32_t> result{bos_};
-    while (!text.empty()) {
-        const size_t unknown = text.find(kUnknown);
-        const size_t end = text.find(kEnd);
+    size_t offset = 0;
+    size_t unknown = text.find(kUnknown);
+    size_t end = text.find(kEnd);
+    while (offset < text.size()) {
         const size_t boundary = std::min(unknown, end);
-        if (boundary != 0) {
+        if (boundary != offset) {
             std::vector<int> ids;
-            check(processor_.Encode(text.substr(0, boundary), &ids));
+            check(processor_.Encode(text.substr(offset, boundary - offset), &ids));
             if (ids.size() > budget - result.size())
                 throw std::invalid_argument("Persimmon prefix exceeds the token budget");
             result.insert(result.end(), ids.begin(), ids.end());
@@ -61,9 +62,15 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, size_t budget) con
             break;
         if (result.size() == budget)
             throw std::invalid_argument("Persimmon prefix exceeds the token budget");
-        const bool is_unknown = unknown < end;
-        result.push_back(is_unknown ? 0 : bos_);
-        text.remove_prefix(boundary + (is_unknown ? kUnknown.size() : kEnd.size()));
+        if (unknown < end) {
+            result.push_back(0);
+            offset = unknown + kUnknown.size();
+            unknown = text.find(kUnknown, offset);
+        } else {
+            result.push_back(bos_);
+            offset = end + kEnd.size();
+            end = text.find(kEnd, offset);
+        }
     }
     return result;
 }

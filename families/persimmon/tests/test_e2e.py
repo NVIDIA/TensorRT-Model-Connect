@@ -11,7 +11,7 @@ import subprocess
 import pytest
 
 from tools.e2e_evidence import evidence_stage, record_evidence
-from families.persimmon.tests.test_tokenizer import tokenizer_parity
+from families.persimmon.tests.test_tokenizer import reference_prompt_ids, tokenizer_parity
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/persimmon-8b-base.json").read_text(encoding="utf-8"))
@@ -124,7 +124,7 @@ def _reference_answer(reference, prompt_path, maximum):
     try:
         model.to("cuda")
         prompt = prompt_path.read_bytes().decode("utf-8")
-        ids = [config.bos_token_id, *tokenizer.encode(prompt)]
+        ids = reference_prompt_ids(tokenizer, prompt, config.bos_token_id)
         source = torch.tensor([ids], device="cuda")
         with torch.inference_mode():
             result = model.generate(

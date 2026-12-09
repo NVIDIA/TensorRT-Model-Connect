@@ -16,6 +16,20 @@ def test_rejects_oversized_tokenizer_before_reading(tmp_path):
         read_tokenizer(path, SimpleNamespace(vocab=262144, bos=71013, eos=71013))
 
 
+def reference_prompt_ids(tokenizer, prompt, bos):
+    """Apply the checkpoint's literal special-token handling to SentencePiece."""
+    import re
+
+    ids = [bos]
+    specials = {"<unk>": tokenizer.unk_id(), "|ENDOFTEXT|": bos}
+    for chunk in re.split(r"(<unk>|\|ENDOFTEXT\|)", prompt):
+        if chunk in specials:
+            ids.append(specials[chunk])
+        elif chunk:
+            ids.extend(tokenizer.encode(chunk))
+    return ids
+
+
 def tokenizer_parity(executable, tokenizer_path):
     import json
     import subprocess
@@ -28,14 +42,19 @@ def tokenizer_parity(executable, tokenizer_path):
     # the next word. SentencePiece 0.2.0 selects the latter path.
     assert reference.encode("Two  spaces") == [73384, 71374, 78405]
     prompts = ("", "Two  spaces", " a\tline\n", "café 東京", "🚀", "▁word", "a\x00b")
-    cases = [list(prompts) + ["a|ENDOFTEXT|b", "x<unk>y"]]
-
-    expected = [[bos, *reference.encode(prompt)] for prompt in prompts]
-    expected += [
-        [bos, *reference.encode("a"), bos, *reference.encode("b")],
-        [bos, *reference.encode("x"), 0, *reference.encode("y")],
+    repeated = 1000
+    cases = [
+        list(prompts)
+        + [
+            "a|ENDOFTEXT|b",
+            "x<unk>y",
+            "<unk>" * repeated + "a",
+            "|ENDOFTEXT|" * repeated + "b",
+            "<unk>|ENDOFTEXT|<unk>b",
+        ]
     ]
-    wanted = [expected]
+
+    wanted = [[reference_prompt_ids(reference, prompt, bos) for prompt in cases[0]]]
     for offset in range(0, reference.get_piece_size(), 4096):
         ids = range(offset, min(reference.get_piece_size(), offset + 4096))
         cases.append([[token] for token in ids])

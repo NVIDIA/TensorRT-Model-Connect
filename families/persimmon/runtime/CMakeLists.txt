@@ -5,8 +5,9 @@ find_package(ICU REQUIRED COMPONENTS uc)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PERSIMMON_SENTENCEPIECE REQUIRED sentencepiece=0.2.0)
 pkg_get_variable(PERSIMMON_SENTENCEPIECE_INCLUDE_DIR sentencepiece includedir)
+pkg_get_variable(PERSIMMON_SENTENCEPIECE_LIBDIR sentencepiece libdir)
 find_library(PERSIMMON_SENTENCEPIECE_LIBRARY NAMES sentencepiece
-  HINTS ${PERSIMMON_SENTENCEPIECE_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+  HINTS "${PERSIMMON_SENTENCEPIECE_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
 
 add_library(trtmc_model_persimmon SHARED plugin.cpp tokenizer.cpp)
 target_include_directories(trtmc_model_persimmon PRIVATE
