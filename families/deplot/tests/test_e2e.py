@@ -206,12 +206,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     from families.deplot.tests.graph_check import check_graph
 
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc"))
+    assert binary.is_file(), f"build trtmc or set TRTMC_BINARY to the CLI executable: {binary}"
     assert case["reference_precision"] == "fp32"
     check_graph()
     root, checkpoint_evidence = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
     helper_build = ["cmake", "--build", str(native_build), "--target", "test_deplot_sdk_cpp", "deplot_preprocess"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
@@ -268,7 +270,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     fixture = ROOT / case["test_image"]
     with Image.open(fixture) as chart:
         assert chart.convert("RGB").tobytes() == images[0].tobytes()
-    command = [os.environ["TRTMC_BINARY"], "run", str(bundle), "--runtime-root", str(runtime),
+    command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--image", str(fixture), "--prompt", case["test_prompt"],
                "--max-new-tokens", str(case["max_new_tokens"])]
     with evidence_stage("cli"):
