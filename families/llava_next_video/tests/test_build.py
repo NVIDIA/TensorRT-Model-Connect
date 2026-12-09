@@ -10,7 +10,7 @@ def test_dynamic_cache_is_rejected(tmp_path):
         tmp_path,
         tmp_path / "video.bundle",
         "llava_next_video",
-        "video_language_generation",
+        "video_text_to_text",
         "fp32",
         dynamic_kv_cache=True,
     )
@@ -23,7 +23,7 @@ def test_frame_count_is_rejected(tmp_path):
         tmp_path,
         tmp_path / "video.bundle",
         "llava_next_video",
-        "video_language_generation",
+        "video_text_to_text",
         "fp32",
         video_num_frames=3,
     )
