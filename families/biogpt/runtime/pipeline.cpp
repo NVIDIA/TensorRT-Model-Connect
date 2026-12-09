@@ -66,7 +66,61 @@ Pipeline::~Pipeline() {
         cudaFreeHost(host_io_);
 }
 
+namespace {
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{16},
+     "Maximum generated tokens. Nonpositive budgets use the family default of 16."},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Override the checkpoint stop ID; a negative value selects the bundle EOS."},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Raw greedy continuation (auto or raw)."},
+    {"use_chat_template", ConfigKind::Bool, false, "Requires a raw prefix."},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires top-k 1."},
+    {"temperature", ConfigKind::F64, 1.0, "Greedy temperature is 0 or 1."},
+    {"top_p", ConfigKind::F64, 1.0, "The raw greedy decoder requires top-p 1."},
+    {"min_p", ConfigKind::F64, 0.0, "The raw greedy decoder requires min-p 0."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "The raw greedy decoder requires a neutral repetition penalty."},
+    {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy results are independent of the seed."},
+};
+std::int32_t integer_option(internal::ConfigView config, std::string_view name) {
+    const auto n = *internal::config_get<std::int64_t>(config, fields, name);
+    if (n < INT32_MIN || n > INT32_MAX)
+        throw internal::ConfigError(std::string(name) + " exceeds the BioGPT int32 range");
+    return static_cast<std::int32_t>(n);
+}
+} // namespace
+
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+TextResult Pipeline::run(const internal::TextContinuationRequest& input,
+                         internal::ConfigView options) {
+    internal::validate_config(fields, options);
+    const auto temp = *internal::config_get<double>(options, fields, "temperature");
+    if ((temp != 0.0 && temp != 1.0) ||
+        *internal::config_get<double>(options, fields, "top_p") != 1.0 ||
+        *internal::config_get<double>(options, fields, "min_p") != 0.0 ||
+        *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("BioGPT supports only raw greedy continuation");
+    TextGenerationConfig cfg;
+    cfg.max_new_tokens = integer_option(options, "max_new_tokens");
+    cfg.top_k = integer_option(options, "top_k");
+    cfg.eos_token_id = integer_option(options, "eos_token_id");
+    cfg.seed = integer_option(options, "seed");
+    cfg.text_generation_mode =
+        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    return continuation(input.prefix, cfg);
+}
+
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
+    return continuation(std::string_view{prompt}, request);
+}
+
+TextResult Pipeline::continuation(const internal::TextSource& source,
+                                  const TextGenerationConfig& request) {
     if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
         !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
         request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
@@ -77,16 +131,31 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     const auto capacity = config_.max_sequence_length;
     if (limit >= capacity)
         throw internal::ConfigError("biogpt request exceeds the bundle cache capacity");
-    if (prompt.size() > kMaxPromptBytes)
-        throw internal::ConfigError("biogpt prompt exceeds the 64 KiB preprocessing limit");
-    auto ids = tokenizer_->encode(prompt);
+    std::vector<std::int32_t> ids;
+    if (const auto* prompt = std::get_if<std::string_view>(&source)) {
+        if (prompt->size() > kMaxPromptBytes)
+            throw internal::ConfigError("biogpt prompt exceeds the 64 KiB preprocessing limit");
+        if (!prompt->empty() && !prompt->data())
+            throw std::invalid_argument("BioGPT text prefix storage is missing");
+        ids = tokenizer_->encode(std::string(*prompt));
+    } else {
+        const auto prefix = std::get<Span<const std::int32_t>>(source);
+        if (prefix.size() > static_cast<std::size_t>(capacity - limit))
+            throw internal::ConfigError("biogpt request exceeds the bundle cache capacity");
+        if (!prefix.empty()) {
+            if (!prefix.data() ||
+                reinterpret_cast<std::uintptr_t>(prefix.data()) % alignof(std::int32_t))
+                throw std::invalid_argument("BioGPT token prefix requires aligned storage");
+            ids.assign(prefix.begin(), prefix.end());
+        }
+    }
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
     if (ids.size() > static_cast<std::size_t>(capacity - limit))
         throw internal::ConfigError("biogpt request exceeds the bundle cache capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("biogpt tokenizer emitted invalid token IDs");
+        throw std::invalid_argument("biogpt prefix contains an invalid token ID");
     const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
     if (eos >= config_.vocab_size)
         throw internal::ConfigError("biogpt invalid EOS override");

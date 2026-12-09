@@ -3,7 +3,7 @@
   "hf_id": "microsoft/biogpt",
   "hf_revision": "eb0d815e95434dc9e3b78f464e52b899bee7d923",
   "family": "biogpt",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "biogpt.bundle",
@@ -13,8 +13,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
-      "prompts": [
-        "The patient was diagnosed with",
+      "prompt": "The patient was diagnosed with",
+      "additional_prompts": [
         "Aspirin inhibits",
         "Tumor necrosis factor alpha is"
       ]
