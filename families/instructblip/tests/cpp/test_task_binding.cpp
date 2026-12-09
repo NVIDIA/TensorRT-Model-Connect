@@ -8,6 +8,7 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <limits>
 
 extern "C" cudaError_t CUDARTAPI cudaMemsetAsync(void* dest, int value, size_t count,
                                                  cudaStream_t stream) {
@@ -134,16 +135,40 @@ int main() {
         auto& task = *static_cast<IImagesTextToText*>(bindings[0].implementation);
         std::array<float, 12> rgb{};
         const ImageView image{rgb.data(), sizeof(rgb), 2, 2, 3, ImageFormat::Float32};
-        const std::array<ImagesTextPart, 2> parts{image, TextPartView{"color"}};
-        const ImagesTextMessage message{MessageRole::User, {parts.data(), parts.size()}};
+        std::array<ImagesTextPart, 2> parts{image, TextPartView{"color"}};
+        ImagesTextMessage message{MessageRole::User, {parts.data(), parts.size()}};
         const ImagesTextToTextRequest input{{&message, 1}, {}};
-        const ConfigEntry too_long{"max_new_tokens", std::int64_t{5}};
-        try {
-            (void)task.run(input, {&too_long, 1});
-            return 1;
-        } catch (const ConfigError&) {
+        const auto expect_rejection = [&](ConfigView options) {
+            bool rejected = false;
+            try {
+                (void)task.run(input, options);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            check(rejected && counter->encodes == 0, "invalid request reached the encoder");
+        };
+        // At capacity four the explicit legacy fallback of 32 must fail;
+        // the omitted budget below uses the capacity and succeeds.
+        for (const std::int64_t limit : {5, 0, -1}) {
+            const ConfigEntry budget{"max_new_tokens", limit};
+            expect_rejection({&budget, 1});
         }
-        check(counter->encodes == 0, "invalid budget reached encoder");
+        std::swap(parts[0], parts[1]);
+        expect_rejection({});
+        std::swap(parts[0], parts[1]);
+        message.role = MessageRole::Assistant;
+        expect_rejection({});
+        message.role = MessageRole::User;
+        auto unaligned = image;
+        unaligned.data = reinterpret_cast<const unsigned char*>(rgb.data()) + 1;
+        parts[0] = unaligned;
+        expect_rejection({});
+        parts[0] = image;
+        rgb[0] = std::numeric_limits<float>::quiet_NaN();
+        expect_rejection({});
+        rgb[0] = 1.01F;
+        expect_rejection({});
+        rgb[0] = 0.5F;
         const auto result = task.run(input, {});
         check(counter->encodes == 1 && result.text == "blue" &&
                   result.token_ids == std::vector<int32_t>{2, 1},
