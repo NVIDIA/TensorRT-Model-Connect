@@ -123,6 +123,14 @@ void exercise() {
     const auto text = task.run({std::string_view{"prefix"}}, {options, 2});
     check(text.token_ids == std::vector<std::int32_t>{6} && text.text == "6",
           "recurrent prefix or EOS changed");
+    const trtmc::internal::TextContinuationRequest empty{trtmc::Span<const std::int32_t>{}};
+    const auto default_ids = task.run(empty, {}).token_ids;
+    check(!default_ids.empty(), "default budget produced no tokens");
+    for (const std::int64_t budget : {std::int64_t{0}, std::int64_t{-2}, std::int64_t{INT32_MIN}}) {
+        const trtmc::internal::ConfigEntry fallback{"max_new_tokens", budget};
+        check(task.run(empty, {&fallback, 1}).token_ids == default_ids,
+              "nonpositive budget must select the default");
+    }
     const auto before = decoder->calls;
     alignas(std::int32_t) unsigned char bytes[sizeof(std::int32_t) + 1]{};
     const std::int32_t invalid[] = {-1};
@@ -140,6 +148,8 @@ void exercise() {
          {trtmc::internal::ConfigEntry{"top_k", std::int64_t{2}},
           {"eos_token_id", std::int64_t{8}},
           {"seed", std::numeric_limits<std::int64_t>::max()},
+          {"max_new_tokens", std::int64_t{INT32_MIN} - 1},
+          {"max_new_tokens", std::int64_t{INT32_MAX} + 1},
           {"generation_mode", std::string_view{"chat"}},
           {"max_new_tokens", std::int64_t{8}}}) {
         try {
