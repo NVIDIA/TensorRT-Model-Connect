@@ -2544,20 +2544,25 @@ def _literal_loop_fields(loop):
     ):
         return set()
 
+    rebound = set()
     for statement in loop.body:
         # A continue or rebinding before the call can skip or change this role.
         for node in ast.walk(statement):
             if isinstance(node, ast.Continue):
                 return set()
-            if isinstance(node, ast.Name) and node.id == role.id and not isinstance(node.ctx, ast.Load):
-                return set()
-            if getattr(node, "name", None) == role.id or getattr(node, "asname", None) == role.id:
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                rebound.add(node.id)
+            if isinstance(getattr(node, "name", None), str):
+                rebound.add(getattr(node, "asname", None) or node.name)
+            if role.id in rebound:
                 return set()
         if isinstance(statement, ast.Expr) and isinstance(call := statement.value, ast.Call):
             if (isinstance(call.func, ast.Name) and call.func.id == "record_evidence" and len(call.args) >= 2
                     and isinstance(call.args[0], ast.Name) and call.args[0].id == role.id):
                 value = call.args[1]
                 names = [part.id for part in loop.target.elts]
+                if isinstance(value, ast.Name) and value.id in rebound:
+                    return set()
                 column = names.index(value.id) if isinstance(value, ast.Name) and value.id in names else None
                 return {
                     row.elts[0].value for row in loop.iter.elts
@@ -2730,6 +2735,7 @@ def test_contract_e2e(case_name):
     ("record_evidence(role, value)", {"native", "reference"}),
     ("record_evidence(value, role)", set()),
     ("role = 'other'\n        record_evidence(role, value)", set()),
+    ("value = None\n        record_evidence(role, value)", set()),
     ("continue\n        record_evidence(role, value)", set()),
     ("record_evidence(role, value)\n        break", set()),
     ("record_evidence(role, value)\n        return", set()),
