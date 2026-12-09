@@ -4,7 +4,7 @@
   "hf_revision": "04c3b9ad9361b824064a1f25ea60a8be9599b127",
   "bundle": "bitnet-2b-4t.bundle",
   "family": "bitnet",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "reference_environment": "isolated",
@@ -15,8 +15,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
-      "prompts": [
-        "The capital of France is",
+      "test_prompt": "The capital of France is",
+      "additional_prompts": [
         "The sum of two and three is",
         "User: Reply with Yes.<|eot_id|>Assistant: "
       ]

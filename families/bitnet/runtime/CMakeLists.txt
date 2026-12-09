@@ -22,10 +22,17 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(bitnet_tokenizer PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
   set_target_properties(bitnet_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-  add_executable(bitnet_e2e
-    ${PROJECT_SOURCE_DIR}/families/bitnet/tests/cpp/e2e_consumer.cpp bpe_tokenizer.cpp)
-  target_include_directories(bitnet_e2e PRIVATE
-    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(bitnet_e2e PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
-  set_target_properties(bitnet_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(test_bitnet_task_contract ../tests/cpp/test_task_contract.cpp)
+  target_include_directories(test_bitnet_task_contract PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_bitnet_task_contract PRIVATE trtmc_model_bitnet trtmc_core)
+  add_test(NAME bitnet_task_contract COMMAND test_bitnet_task_contract)
+  set_tests_properties(bitnet_task_contract PROPERTIES LABELS cpu)
+
+  foreach(_language IN ITEMS c cpp)
+    add_executable(test_bitnet_sdk_${_language}
+      ${PROJECT_SOURCE_DIR}/families/bitnet/tests/sdk_consumer.${_language})
+    target_link_libraries(test_bitnet_sdk_${_language} PRIVATE trtmc_c)
+    set_target_properties(test_bitnet_sdk_${_language} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endforeach()
+  target_link_libraries(test_bitnet_sdk_cpp PRIVATE nlohmann_json::nlohmann_json)
 endif()
