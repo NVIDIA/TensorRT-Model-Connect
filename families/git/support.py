@@ -4,6 +4,6 @@
 from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
-    model_types=("git",), tasks=("vision_language_generation",),
-    default_task="vision_language_generation", default_precision="fp32",
+    model_types=("git",), tasks=("images_text_to_text",),
+    default_task="images_text_to_text", default_precision="fp32",
 )

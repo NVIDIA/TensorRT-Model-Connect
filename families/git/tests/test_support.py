@@ -9,5 +9,5 @@ def test_git_owner():
     metadata = ModelMetadata(config={"model_type": "git", "architectures": ["GitForCausalLM"]}, model_index={})
     family, support = resolve_family(metadata)
     assert family == "git"
-    assert support.default_task == "vision_language_generation"
+    assert support.default_task == "images_text_to_text"
     assert describe(ModelMetadata(config={"model_type": "clip"}, model_index={})) is None

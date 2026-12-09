@@ -36,7 +36,7 @@ def test_checkpoint_requires_visual_projection(tmp_path):
 
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "git", "vision_language_generation", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "git", "images_text_to_text", "fp32")
     for update in ({"precision": "bf16"}, {"task": "text_generation"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}, {"video_num_frames": 6}):
         with pytest.raises((ValueError, NotImplementedError)):
