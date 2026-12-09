@@ -12,10 +12,11 @@ layers outside the causal-LM path are ignored during build.
 The Task accepts a raw text prefix or token IDs. For chat prompts, apply the
 checkpoint's chat template before calling the Task. Set the build's
 `max_sequence_length` to cover prompt plus generation length (the manifest
-uses 2,048 tokens). Sampling considers the full model vocabulary before
-filtering: `temperature <= 0`, `top_p <= 0`, or an explicit `top_k=1` selects
-greedy decoding; when `0 < top_p < 1` or `min_p > 0`, omitting `top_k` or
-setting `top_k=0` samples across the full model vocabulary.
+uses 2,048 tokens). Sampling follows the shared sampling guide over the full
+model vocabulary: `temperature <= 0`, `top_p <= 0`, or default sampling
+parameters (`top_k=1`, `top_p=1`, `min_p=0`) select greedy decoding; when
+`top_k <= 1` and `0 < top_p < 1` (or `min_p > 0`), nucleus/min-p filtering uses
+the full model vocabulary.
 
 TensorRT engine plan sections inside a bundle are executable artifacts; load
 only locally built or trusted bundles through the CLI and C/C++ SDK. See

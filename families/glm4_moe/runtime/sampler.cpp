@@ -23,8 +23,8 @@ std::int32_t argmax(const std::vector<float>& logits) {
 } // namespace
 
 Sampler::Sampler(const SamplingParams& params)
-    : params_(params),
-      greedy_(params.temperature <= 0.0 || params.top_p <= 0.0 || params.top_k == 1),
+    : params_(params), greedy_(params.temperature <= 0.0 || params.top_p <= 0.0 ||
+                               (params.top_k == 1 && params.top_p >= 1.0 && params.min_p <= 0.0)),
       state_(params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : kDefaultSeed) {}
 
 // SplitMix64 generator (Sebastiano Vigna, public domain; see families/glm4_moe/NOTICE).
@@ -44,7 +44,9 @@ std::int32_t Sampler::sample(const std::vector<float>& logits) {
     if (greedy_)
         return argmax(logits);
     const auto vocab = static_cast<std::int32_t>(logits.size());
-    const std::int32_t k = params_.top_k <= 0 ? vocab : std::min(params_.top_k, vocab);
+    const bool use_full_vocab =
+        params_.top_k <= 0 || (params_.top_k == 1 && (params_.top_p < 1.0 || params_.min_p > 0.0));
+    const std::int32_t k = use_full_vocab ? vocab : std::min(params_.top_k, vocab);
     std::vector<std::int32_t> order(logits.size());
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + k, order.end(),

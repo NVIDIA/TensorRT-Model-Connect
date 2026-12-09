@@ -23,9 +23,9 @@ using internal::ConfigKind;
 const ConfigField kTextFields[] = {
     {"max_new_tokens", ConfigKind::I64, std::int64_t{128}, "Maximum number of generated tokens"},
     {"temperature", ConfigKind::F64, 1.0, "Sampling temperature; 0 selects greedy decoding"},
-    {"top_k", ConfigKind::I64, std::nullopt,
-     "Top-k candidates; 1 is greedy, 0 is unlimited, omitted defaults to greedy unless top_p/min_p "
-     "is set"},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Top-k candidates: 0 samples all tokens; 1 is greedy unless top_p < 1 or min_p > 0 (which "
+     "uses all tokens); > 1 limits candidates to top-k"},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus probability mass; 1 disables nucleus filtering"},
     {"min_p", ConfigKind::F64, 0.0, "Minimum probability relative to the most likely token"},
     {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed; negative selects a fixed default"},
@@ -177,20 +177,17 @@ TextResult Glm4MoeModel::run(const internal::TextContinuationRequest& request,
                              internal::ConfigView supplied) {
     internal::validate_config(kTextFields, supplied);
     const auto max_new_tokens = integer(supplied, "max_new_tokens");
-    const auto top_k_opt = internal::config_get<std::int64_t>(supplied, kTextFields, "top_k");
+    const auto top_k = integer(supplied, "top_k");
     if (max_new_tokens <= 0 || max_new_tokens > std::numeric_limits<std::int32_t>::max() ||
-        (top_k_opt && (*top_k_opt < 0 || *top_k_opt > std::numeric_limits<std::int32_t>::max())))
+        top_k < 0 || top_k > std::numeric_limits<std::int32_t>::max())
         throw internal::ConfigError("GLM-4 MoE max_new_tokens or top_k is out of range");
 
     SamplingParams params;
     params.temperature = number(supplied, "temperature", 0.0, std::numeric_limits<double>::max());
+    params.top_k = static_cast<std::int32_t>(top_k);
     params.top_p = number(supplied, "top_p", 0.0, 1.0);
     params.min_p = number(supplied, "min_p", 0.0, 1.0);
     params.seed = integer(supplied, "seed");
-    if (top_k_opt)
-        params.top_k = static_cast<std::int32_t>(*top_k_opt);
-    else
-        params.top_k = (params.top_p < 1.0 || params.min_p > 0.0) ? 0 : 1;
 
     std::unique_lock<std::mutex> lock(generation_, std::try_to_lock);
     if (!lock.owns_lock())
