@@ -25,8 +25,7 @@ const internal::ConfigField fields[] = {
     {"repetition_penalty", ConfigKind::F64, 1.0,
      "Raw decoding requires a neutral repetition penalty."},
     {"use_chat_template", ConfigKind::Bool, false, "Raw input requires false."},
-    {"stop_on_boxed_answer", ConfigKind::Bool, false,
-     "Legacy setting; raw greedy decoding stops at EOS or the token limit."},
+    {"stop_on_boxed_answer", ConfigKind::Bool, false, "Raw greedy decoding requires false."},
     {"temperature", ConfigKind::F64, 1.0,
      "Nonnegative temperature. Greedy decoding selects argmax."},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]. Greedy decoding selects argmax."},
@@ -84,7 +83,8 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     if ((mode != "auto" && mode != "raw") ||
         internal::config_get<std::int64_t>(config, fields, "top_k") != 1 ||
         internal::config_get<double>(config, fields, "repetition_penalty") != 1.0 ||
-        internal::config_get<bool>(config, fields, "use_chat_template") != false)
+        internal::config_get<bool>(config, fields, "use_chat_template") != false ||
+        internal::config_get<bool>(config, fields, "stop_on_boxed_answer") != false)
         throw internal::ConfigError("minicpm3 supports raw greedy generation");
     const auto seed = internal::config_get<std::int64_t>(config, fields, "seed").value();
     if (seed < INT32_MIN || seed > INT32_MAX)
