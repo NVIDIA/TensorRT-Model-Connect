@@ -13,7 +13,7 @@ checkpoint's thinking toggle. Nonempty system prompts, quantized checkpoints,
 tensor parallelism, dynamic caches, batching and speculative decoding are rejected.
 
 Use the public Python `BuildRequest` with `family="lfm3"`,
-`task="text_generation"`, and `precision="bf16"` or `"fp16"`. Build and runtime
+`task="text_continuation"`, and `precision="bf16"` or `"fp16"`. Build and runtime
 interfaces follow the repository's public Task API. The native family DSO is
 `libtrtmc_model_lfm3.so`. Rebuild both the bundle and this DSO when changing
 family topology or runtime metadata.
@@ -45,6 +45,17 @@ python families/lfm3/tools/generate_unicode_data.py \
 The categories
 match the pinned tokenizer regex for every Unicode scalar. The notice is installed
 with this family.
+
+## Public generation API
+
+New bundles expose `text_continuation` v1.0 through the C11 and C++17 SDKs.
+Rebuild earlier `text_generation` bundles. Supply raw UTF-8 text or a nonempty
+prefix of checkpoint token IDs. Single-user chat templating and the thinking
+prefix apply to text input. Pretokenized callers supply the already-rendered
+prefix. Each request starts with fresh convolution and attention state, and
+the result owns only generated token IDs and decoded text. The native sampler
+supports repetition penalty, top-k, top-p, min-p, temperature and a seed.
+Query the loaded bundle for its configuration fields.
 
 ## Optional Edge build
 

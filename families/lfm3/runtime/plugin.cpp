@@ -183,6 +183,8 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::lfm3
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("lfm3 requires a text_continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("lfm3 does not support --kv-cache-size");
     return trtmc::lfm3::create(context);

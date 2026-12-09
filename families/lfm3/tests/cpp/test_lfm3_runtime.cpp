@@ -73,6 +73,8 @@ class FakeLfm3Module final : public trtmc::ITrtModule {
                              scalar(inputs, "key_value_lengths")});
         std::vector<float> logits(static_cast<std::size_t>(vocab_size_), -10.0F);
         logits[2] = 10.0F;
+        if (two_choices)
+            logits[3] = 10.0F;
         device_logits_.copy_from_host(logits.data());
         const auto present = bindings_.find("present_conv_0");
         if (present != bindings_.end()) {
@@ -136,6 +138,7 @@ class FakeLfm3Module final : public trtmc::ITrtModule {
     }
 
     std::vector<Call> calls;
+    bool two_choices{false};
 
   private:
     struct Entry {
@@ -319,21 +322,82 @@ void test_pipeline_preserves_tokenizer_framing(cudaStream_t stream) {
     trtmc::Lfm3TextGenerationPipeline pipeline(std::move(module), std::move(state), config, stream,
                                                tokenizer);
 
-    trtmc::TextGenerationConfig request;
-    request.max_new_tokens = 1;
-    request.temperature = 0.0F;
-    request.use_chat_template = true;
-    (void)pipeline.generate("Who are you?", request);
+    const auto bindings = pipeline.task_bindings();
+    using Task = trtmc::internal::ITextContinuation;
+    check(bindings.size() == 1 && bindings.front().key.id == Task::kTask &&
+              bindings.front().key.major == 1 && bindings.front().key.minor == 0 &&
+              bindings.front().implementation == static_cast<Task*>(&pipeline),
+          "loaded LFM3 exposes text_continuation v1.0");
+    auto& task = *static_cast<Task*>(bindings.front().implementation);
+    trtmc::internal::ConfigEntry config_fields[] = {
+        {"max_new_tokens", std::int64_t{1}}, {"temperature", 0.0}, {"use_chat_template", true}};
+    (void)task.run({std::string_view{"Who are you?"}}, config_fields);
     const std::string expected = "<|startoftext|><|im_start|>user\nWho are you?<|im_end|>\n"
                                  "<|im_start|>assistant\n<think>";
     check(tokenizer->last_text == expected, "pipeline renders exact LFM3 ChatML text");
     check(trace->calls.size() == 2 && trace->calls[0].token == 1 && trace->calls[1].token == 4,
           "chat path preserves tokenizer framing before prefill");
 
-    request.use_chat_template = false;
-    (void)pipeline.generate("<|startoftext|><|im_start|>user\nraw tool prompt", request);
+    config_fields[2].value = false;
+    (void)task.run({std::string_view{"<|startoftext|><|im_start|>user\nraw tool prompt"}},
+                   config_fields);
     check(trace->calls.size() == 4 && trace->calls[2].token == 1 && trace->calls[3].token == 4,
           "already-rendered raw prompt preserves tokenizer framing");
+    const auto before = trace->calls.size();
+    const int32_t invalid[] = {6};
+    bool rejected = false;
+    try {
+        (void)task.run({trtmc::Span<const int32_t>{invalid}}, config_fields);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected && trace->calls.size() == before,
+          "invalid vocabulary ID is rejected before inference");
+    const int32_t source[] = {1, 4};
+    const auto output = task.run({trtmc::Span<const int32_t>{source}}, config_fields);
+    check(output.token_ids.size() == 1 && trace->calls[before].position == 0 &&
+              trace->calls[before + 1].position == 1,
+          "raw token input starts fresh hybrid state");
+    trace->two_choices = true;
+    const trtmc::internal::ConfigEntry sampling[] = {
+        {"max_new_tokens", int64_t{6}}, {"top_k", int64_t{2}}, {"seed", int64_t{42}},
+        {"temperature", 0.8},           {"top_p", 0.0},        {"min_p", 0.1},
+        {"repetition_penalty", 1.01}};
+    const auto sampled = task.run({trtmc::Span<const int32_t>{source}}, sampling);
+    check(sampled.token_ids.size() == 6 &&
+              std::find(sampled.token_ids.begin(), sampled.token_ids.end(), 2) !=
+                  sampled.token_ids.end() &&
+              std::find(sampled.token_ids.begin(), sampled.token_ids.end(), 3) !=
+                  sampled.token_ids.end() &&
+              sampled.token_ids ==
+                  task.run({trtmc::Span<const int32_t>{source}}, sampling).token_ids,
+          "seeded sampling honors the native zero top-p sentinel and resets each request");
+    const auto sampled_calls = trace->calls.size();
+    for (auto invalid_config : {trtmc::internal::ConfigEntry{"top_p", 1.0000000001},
+                                trtmc::internal::ConfigEntry{"repetition_penalty", 1.0e-100},
+                                trtmc::internal::ConfigEntry{"seed", int64_t{INT64_MAX}},
+                                trtmc::internal::ConfigEntry{"use_chat_template", true}}) {
+        const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", int64_t{1}},
+                                                        invalid_config};
+        try {
+            (void)task.run({trtmc::Span<const int32_t>{source}}, options);
+            check(false, "invalid token-prefix configuration accepted");
+        } catch (const trtmc::internal::ConfigError&) {
+        }
+    }
+    alignas(int32_t) unsigned char invalid_storage[sizeof(int32_t) + 1]{};
+    const auto* unaligned = reinterpret_cast<const int32_t*>(invalid_storage + 1);
+    try {
+        (void)task.run({trtmc::Span<const int32_t>{unaligned, 1}}, config_fields);
+        check(false, "misaligned token prefix accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    check(trace->calls.size() == sampled_calls, "invalid configurations must not execute decoder");
+    trace->two_choices = false;
+    const trtmc::internal::ConfigEntry stop[] = {{"max_new_tokens", int64_t{4}},
+                                                 {"eos_token_id", int64_t{2}}};
+    check(task.run({trtmc::Span<const int32_t>{source}}, stop).token_ids == std::vector<int32_t>{2},
+          "EOS override ends on its emitted token after rejected requests");
 }
 
 void test_pipeline_rejects_logits_contract_mismatch(cudaStream_t stream) {
@@ -385,10 +449,12 @@ void test_pipeline_rejects_logits_contract_mismatch(cudaStream_t stream) {
 } // namespace
 
 int main() {
+#ifndef TRTMC_LFM3_HOST_BUFFER_TEST
     if (!std::filesystem::exists("/dev/nvidiactl")) {
         std::cout << "SKIP: CUDA device is unavailable\n";
         return 77;
     }
+#endif
     cudaStream_t stream = nullptr;
     if (cudaStreamCreate(&stream) != cudaSuccess) {
         std::cerr << "FAIL: unable to create CUDA stream\n";

@@ -35,9 +35,9 @@
           ],
           "type": "string",
           "choices": [
-            "text_generation"
+            "text_continuation"
           ],
-          "default": "text_generation"
+          "default": "text_continuation"
         },
         {
           "name": "precision",
