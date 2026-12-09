@@ -20,6 +20,8 @@ def test_offline_manifest_selects_its_pinned_checkpoint():
 def test_unverified_model_directory_is_removed_from_checkpoint_environment():
     environment = {
         "HF_HUB_CACHE": "/cache/hub",
+        "HF_TOKEN": "staging-token",
+        "HUGGING_FACE_HUB_TOKEN": "legacy-staging-token",
         "TRTMC_VOICE_ISOLATOR_MODEL_DIR": "/unverified-local-checkpoint",
     }
 
@@ -27,3 +29,5 @@ def test_unverified_model_directory_is_removed_from_checkpoint_environment():
 
     assert result == {"HF_HUB_CACHE": "/cache/hub"}
     assert environment["TRTMC_VOICE_ISOLATOR_MODEL_DIR"] == "/unverified-local-checkpoint"
+    assert environment["HF_TOKEN"] == "staging-token"
+    assert environment["HUGGING_FACE_HUB_TOKEN"] == "legacy-staging-token"

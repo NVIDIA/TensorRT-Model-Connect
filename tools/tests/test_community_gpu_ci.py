@@ -118,6 +118,8 @@ def test_family_plan_requires_a_boolean_missing_config_policy(tmp_path: Path) ->
 def test_checkpoint_environment_removes_only_the_selected_model_directory() -> None:
     environment = {
         "HF_HOME": "/cache",
+        "HF_TOKEN": "staging-token",
+        "HUGGING_FACE_HUB_TOKEN": "legacy-staging-token",
         "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
         "TRTMC_BETA_MODEL_DIR": "/beta",
     }
@@ -132,6 +134,8 @@ def test_checkpoint_environment_removes_only_the_selected_model_directory() -> N
         "TRTMC_BETA_MODEL_DIR": "/beta",
     }
     assert environment["TRTMC_ALPHA_MODEL_DIR"] == "/unverified-alpha"
+    assert environment["HF_TOKEN"] == "staging-token"
+    assert environment["HUGGING_FACE_HUB_TOKEN"] == "legacy-staging-token"
 
 
 @pytest.mark.parametrize(

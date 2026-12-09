@@ -219,6 +219,8 @@ def _checkpoint_environment(
     result = dict(environment)
     result.pop(f"TRTMC_{family.upper()}_MODEL_DIR", None)
     result.update(staged_environment)
+    result.pop("HF_TOKEN", None)
+    result.pop("HUGGING_FACE_HUB_TOKEN", None)
     return result
 
 
