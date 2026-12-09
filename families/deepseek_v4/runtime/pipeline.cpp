@@ -26,7 +26,8 @@ using internal::ConfigKind;
 constexpr std::int32_t kDefaultMaxNewTokens = 128;
 
 const ConfigField kTextFields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::int64_t{kDefaultMaxNewTokens}, "Generation token cap"},
+    {"max_new_tokens", ConfigKind::I64, std::nullopt,
+     "Generation token cap (omitted uses remaining sequence capacity up to 128)"},
     {"temperature", ConfigKind::F64, 1.0, "Sampling temperature; zero selects greedy"},
     {"top_k", ConfigKind::I64, std::int64_t{1}, "Top-k sampling"},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus probability"},
@@ -35,7 +36,7 @@ const ConfigField kTextFields[] = {
     {"eos_token_id", ConfigKind::I64, std::int64_t{-1}, "Stop token override"},
 };
 
-TextGenerationConfig parse_text_config(internal::ConfigView supplied) {
+TextGenerationConfig parse_text_config(internal::ConfigView supplied, bool& explicit_max_new) {
     internal::validate_config(kTextFields, supplied);
     const auto get_int = [&](std::string_view name) {
         const auto value = *internal::config_get<std::int64_t>(supplied, kTextFields, name);
@@ -44,22 +45,36 @@ TextGenerationConfig parse_text_config(internal::ConfigView supplied) {
             throw internal::ConfigError("DeepSeek-V4 config integer is out of range");
         return static_cast<std::int32_t>(value);
     };
-    const auto get_float = [&](std::string_view name) {
+    const auto get_double = [&](std::string_view name) {
         const auto value = *internal::config_get<double>(supplied, kTextFields, name);
         if (!std::isfinite(value) || value < 0.0 || value > std::numeric_limits<float>::max())
             throw internal::ConfigError("DeepSeek-V4 sampling value is out of range");
-        return static_cast<float>(value);
+        return value;
     };
     TextGenerationConfig cfg;
-    cfg.max_new_tokens = get_int("max_new_tokens");
+    const auto opt_max_new =
+        internal::config_get<std::int64_t>(supplied, kTextFields, "max_new_tokens");
+    explicit_max_new = opt_max_new.has_value();
+    if (explicit_max_new) {
+        if (*opt_max_new <= 0 || *opt_max_new > std::numeric_limits<std::int32_t>::max())
+            throw internal::ConfigError("DeepSeek-V4 max_new_tokens is out of range");
+        cfg.max_new_tokens = static_cast<std::int32_t>(*opt_max_new);
+    } else {
+        cfg.max_new_tokens = 0;
+    }
     cfg.top_k = get_int("top_k");
     cfg.seed = get_int("seed");
     cfg.eos_token_id = get_int("eos_token_id");
-    cfg.temperature = get_float("temperature");
-    cfg.top_p = get_float("top_p");
-    cfg.min_p = get_float("min_p");
-    if (cfg.max_new_tokens <= 0 || cfg.top_k < 0 || cfg.top_p > 1.0F || cfg.min_p > 1.0F)
+    const double temp_d = get_double("temperature");
+    const double top_p_d = get_double("top_p");
+    const double min_p_d = get_double("min_p");
+    if (cfg.top_k < 0 || top_p_d > 1.0 || min_p_d > 1.0)
         throw internal::ConfigError("DeepSeek-V4 generation config is out of range");
+    if (temp_d > 0.0 && static_cast<float>(temp_d) == 0.0F)
+        throw internal::ConfigError("DeepSeek-V4 positive temperature underflows float32");
+    cfg.temperature = static_cast<float>(temp_d);
+    cfg.top_p = static_cast<float>(top_p_d);
+    cfg.min_p = static_cast<float>(min_p_d);
     return cfg;
 }
 
@@ -146,21 +161,41 @@ SamplingParams Pipeline::sampling_params(const TextGenerationConfig& cfg) const 
 
 TextResult Pipeline::run(const internal::TextContinuationRequest& request,
                          internal::ConfigView config) {
-    const auto cfg = parse_text_config(config);
+    bool explicit_max_new = false;
+    auto cfg = parse_text_config(config, explicit_max_new);
     if (cfg.eos_token_id < -1 || cfg.eos_token_id > tokenizer_->max_id())
         throw std::invalid_argument("DeepSeek-V4 eos_token_id is outside the tokenizer vocabulary");
     reject_unsupported(cfg);
     Lease lease(active_);
     if (poisoned_.load())
         throw std::runtime_error("DeepSeek-V4 pipeline stream failed in a previous request");
-    const auto max_new = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : kDefaultMaxNewTokens;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
-        require_fits(0, max_new, config_.max_sequence_length);
-        const auto max_prompt = static_cast<std::size_t>(config_.max_sequence_length - max_new);
-        return generate_tokens(tokenizer_->encode(*text, true, max_prompt), cfg);
+        if (explicit_max_new) {
+            require_fits(0, cfg.max_new_tokens, config_.max_sequence_length);
+            const auto max_prompt =
+                static_cast<std::size_t>(config_.max_sequence_length - cfg.max_new_tokens);
+            return generate_tokens(tokenizer_->encode(*text, true, max_prompt), cfg);
+        }
+        if (config_.max_sequence_length < 2)
+            throw std::invalid_argument("DeepSeek-V4 max_sequence_length must be at least 2");
+        const auto max_prompt = static_cast<std::size_t>(config_.max_sequence_length - 1);
+        const auto ids = tokenizer_->encode(*text, true, max_prompt);
+        const auto remaining = config_.max_sequence_length - static_cast<std::int32_t>(ids.size());
+        cfg.max_new_tokens = std::min(kDefaultMaxNewTokens, remaining);
+        return generate_tokens(ids, cfg);
     }
     const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
-    require_fits(tokens.size(), max_new, config_.max_sequence_length);
+    if (explicit_max_new) {
+        require_fits(tokens.size(), cfg.max_new_tokens, config_.max_sequence_length);
+    } else {
+        if (tokens.size() >= static_cast<std::size_t>(config_.max_sequence_length)) {
+            throw std::invalid_argument("DeepSeek-V4 prompt leaves no capacity for generation (" +
+                                        std::to_string(config_.max_sequence_length) + ")");
+        }
+        const auto remaining =
+            config_.max_sequence_length - static_cast<std::int32_t>(tokens.size());
+        cfg.max_new_tokens = std::min(kDefaultMaxNewTokens, remaining);
+    }
     return generate_tokens({tokens.begin(), tokens.end()}, cfg);
 }
 

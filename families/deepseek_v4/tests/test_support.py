@@ -26,6 +26,7 @@ def test_matches_deepseek_v4_causal_lm() -> None:
 
 def test_matches_by_model_type_or_architecture_only() -> None:
     assert describe(_meta({"model_type": "deepseek_v4"})) is not None
+    assert describe(_meta({"model_type": "deepseek_v4", "architectures": []})) is not None
     assert describe(_meta({"architectures": ["DeepseekV4ForCausalLM"]})) is not None
 
 
@@ -34,5 +35,18 @@ def test_rejects_unrelated_or_base_only_identities() -> None:
     assert describe(_meta({"model_type": "deepseek_v3"})) is None
     assert (
         describe(_meta({"model_type": "deepseek_v4", "architectures": ["DeepseekV4Model"]})) is None
+    )
+    assert describe(_meta({"model_type": False, "architectures": ["DeepseekV4ForCausalLM"]})) is None
+    assert describe(_meta({"model_type": "deepseek_v4", "architectures": None})) is None
+    assert (
+        describe(
+            _meta(
+                {
+                    "model_type": "deepseek_v4",
+                    "architectures": ["DeepseekV4ForCausalLM", "LlamaForCausalLM"],
+                }
+            )
+        )
+        is None
     )
     assert describe(_meta({})) is None

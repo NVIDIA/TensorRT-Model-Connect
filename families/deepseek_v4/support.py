@@ -15,13 +15,22 @@ _describe = family_support(
 
 
 def matches_identity(config: dict) -> bool:
-    architecture = ["DeepseekV4ForCausalLM"]
-    if "model_type" not in config:
-        return config.get("architectures") == architecture
-    return (
-        config["model_type"] == "deepseek_v4"
-        and config.get("architectures", architecture) == architecture
-    )
+    if "model_type" in config:
+        mt = config["model_type"]
+        if not isinstance(mt, str) or mt.strip().lower() != "deepseek_v4":
+            return False
+        has_mt = True
+    else:
+        has_mt = False
+    if "architectures" in config:
+        archs = config["architectures"]
+        if not isinstance(archs, list) or any(not isinstance(a, str) for a in archs):
+            return False
+    else:
+        archs = []
+    if not has_mt and archs != ["DeepseekV4ForCausalLM"]:
+        return False
+    return not archs or archs == ["DeepseekV4ForCausalLM"]
 
 
 def describe(metadata):

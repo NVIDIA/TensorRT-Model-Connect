@@ -98,10 +98,10 @@ def _validate_tokenizer_layout(raw: dict, vocab: dict[str, int], alphabet: list[
     for rule in merges:
         if isinstance(rule, str):
             parts = rule.split(" ")
-            if len(parts) != 2:
+            if len(parts) != 2 or not parts[0] or not parts[1]:
                 raise ValueError(f"DeepSeek-V4 tokenizer.json has malformed merge: {rule!r}")
             pair = (parts[0], parts[1])
-        elif isinstance(rule, list) and len(rule) == 2 and all(isinstance(p, str) for p in rule):
+        elif isinstance(rule, list) and len(rule) == 2 and all(isinstance(p, str) and p for p in rule):
             pair = (rule[0], rule[1])
         else:
             raise ValueError("DeepSeek-V4 tokenizer.json merges must be string or pair rules")
@@ -130,12 +130,26 @@ def _validate_tokenizer_layout(raw: dict, vocab: dict[str, int], alphabet: list[
 
 
 def _tokenizer_assets(model_dir: Path, vocab_size: int) -> tuple[bytes, list[int]]:
+    import json
+
     from tokenizers import Tokenizer, pre_tokenizers
 
     tokenizer_path = model_dir / "tokenizer.json"
-    raw = read_json(tokenizer_path)
     source = tokenizer_path.read_bytes()
-    tokenizer = Tokenizer.from_str(source.decode("utf-8"))
+    text = source.decode("utf-8")
+
+    def _no_dups(pairs):
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r} in {tokenizer_path.name}")
+            out[k] = v
+        return out
+
+    raw = json.loads(text, object_pairs_hook=_no_dups)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in {tokenizer_path.name}")
+    tokenizer = Tokenizer.from_str(text)
     vocab = tokenizer.get_vocab()
     if not vocab or max(vocab.values()) >= vocab_size:
         raise ValueError("tokenizer.json contains a token ID outside the embedding table")
@@ -322,6 +336,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_v4 does not support dynamic_kv_cache")
+    if request.graph_transform is not None:
+        raise ValueError("DeepSeek-V4 does not support custom graph_transform")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

@@ -181,6 +181,23 @@ def test_bundled_notice_carries_mit_license() -> None:
     assert "DeepSeek-V4-Flash-0731" in notice
 
 
+def test_build_rejects_custom_graph_transform(tmp_path: Path) -> None:
+    from tensorrt_model_connect import BuildRequest
+
+    from families.deepseek_v4.model import build as family_build
+
+    req = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "out.bundle",
+        family="deepseek_v4",
+        task="text_continuation",
+        precision="bf16",
+        graph_transform=lambda net, cfg: None,
+    )
+    with pytest.raises(ValueError, match="graph_transform"):
+        family_build(req, None)  # type: ignore[arg-type]
+
+
 @pytest.mark.trt
 def test_native_tokenizer_matches_tokenizers_library(tmp_path: Path) -> None:
     from tokenizers import Tokenizer

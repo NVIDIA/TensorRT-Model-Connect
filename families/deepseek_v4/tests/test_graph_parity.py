@@ -214,6 +214,37 @@ def test_tiny_all_layer_types_exact_parity_with_transformers(tmp_path: Path) -> 
     native = _run_native_cli(bundle, prompt, max_new)
     assert native["token_ids"] == ref_ids
 
+    # Omitting --max-new-tokens on a small (max_sequence_length=32) bundle must clamp to remaining capacity.
+    binary = os.environ["TRTMC_BINARY"]
+    runtime = os.environ["TRTMC_RUNTIME_ROOT"]
+    res_default = subprocess.run(
+        [
+            binary,
+            "run",
+            str(bundle),
+            "--runtime-root",
+            runtime,
+            "--task",
+            "text_continuation",
+            "--prompt",
+            prompt,
+            "--eos-token-id",
+            "0",
+            "--top-k",
+            "1",
+            "--temperature",
+            "0.0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=600,
+    )
+    assert res_default.returncode == 0, res_default.stderr + res_default.stdout
+    default_out = json.loads(res_default.stdout)
+    expected_default_cap = min(128, 32 - len(prompt_ids))
+    assert len(default_out["token_ids"]) == expected_default_cap or 0 in default_out["token_ids"]
+
 
 @pytest.mark.gpu
 @pytest.mark.trt
@@ -292,6 +323,32 @@ def test_packed_mxfp4_and_block_fp8_engine_stays_compact_and_accurate(tmp_path: 
     ref_fp8 = torch.matmul(x_t, w_fp8_ref.T).float()
     torch.testing.assert_close(y_fp8_out, ref_fp8, atol=1e-1, rtol=1e-2)
 
+    # Independent packed-FP8 size check (2048x2048: 4 MiB FP8 vs 8 MiB dense BF16) + BF16 negative control.
+    fp8_big_w = rng.standard_normal((2048, 2048)).astype(np.float32).astype(ml_dtypes.float8_e4m3fn).view(np.uint8)
+    fp8_big_s = rng.integers(124, 130, size=(16, 16), dtype=np.uint8)
+    blk_big = BlockFP8Weight(weight=fp8_big_w, scale=fp8_big_s, block_size=(128, 128))
+    bf16_big_bytes = 2048 * 2048 * 2
+
+    def _build_linear_plan(weight_obj) -> int:
+        n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+        c = builder.create_builder_config()
+        c.builder_optimization_level = 1
+        c.clear_flag(trt.BuilderFlag.TF32)
+        gg = _Graph(n)
+        xx = n.add_input("x", trt.bfloat16, (1, 2048))
+        ii = n.add_input("pos", trt.int32, (1,))
+        yy = linear_bf16_or_fp8(gg, xx, weight_obj, make_runtime_one(gg, ii), trt.bfloat16)
+        gg.output(yy, "y")
+        p = builder.build_serialized_network(n, c)
+        del gg
+        assert p is not None
+        return len(bytes(p))
+
+    packed_fp8_size = _build_linear_plan(blk_big)
+    dense_bf16_size = _build_linear_plan(dequantize_block_fp8_numpy(blk_big).astype(ml_dtypes.bfloat16))
+    assert packed_fp8_size < bf16_big_bytes
+    assert dense_bf16_size >= bf16_big_bytes
+
 
 @pytest.mark.gpu
 @pytest.mark.trt
@@ -313,7 +370,8 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
     )
     from families.deepseek_v4.quantization import make_runtime_one
 
-    # 1. Production _stable_sqrt_softplus (-20 vs -30) and _clamped_swiglu(limit=0.0)
+    # 1. Production _stable_sqrt_softplus across branch boundaries (-14.99/-14.95/-15.01/-7.99/-8.01/-20/-30)
+    #    and _clamped_swiglu(limit=0.0).
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -321,7 +379,7 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
     bcfg.builder_optimization_level = 1
     bcfg.clear_flag(trt.BuilderFlag.TF32)
     g = _Graph(net)
-    r_in = net.add_input("router_logits", trt.float32, (1, 4))
+    r_in = net.add_input("router_logits", trt.float32, (1, 8))
     g.output(_stable_sqrt_softplus(g, r_in), "router_scores")
     sw_g = net.add_input("sw_g", trt.bfloat16, (1, 4))
     sw_u = net.add_input("sw_u", trt.bfloat16, (1, 4))
@@ -330,16 +388,21 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
     assert plan is not None
     eng = trt.Runtime(logger).deserialize_cuda_engine(plan)
     ctx = eng.create_execution_context()
-    r_t = torch.tensor([[-20.0, -30.0, 0.0, 20.0]], dtype=torch.float32, device="cuda")
+    r_vals = [-30.0, -20.0, -15.01, -14.99, -14.95, -8.01, -7.99, 20.0]
+    r_t = torch.tensor([r_vals], dtype=torch.float32, device="cuda")
     sw_gt = torch.tensor([[5.0, -2.0, 1.0, 3.0]], dtype=torch.bfloat16, device="cuda")
     sw_ut = torch.tensor([[4.0, -3.0, 2.0, 1.0]], dtype=torch.bfloat16, device="cuda")
-    r_out = torch.empty((1, 4), dtype=torch.float32, device="cuda")
+    r_out = torch.empty((1, 8), dtype=torch.float32, device="cuda")
     sw_out = torch.empty((1, 4), dtype=torch.bfloat16, device="cuda")
     for k, t in [("router_logits", r_t), ("sw_g", sw_gt), ("sw_u", sw_ut), ("router_scores", r_out), ("sw_zero", sw_out)]:
         ctx.set_tensor_address(k, t.data_ptr())
     assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
     torch.cuda.synchronize()
-    assert r_out[0, 0].item() > r_out[0, 1].item() > 0.0
+    got_r = r_out[0].cpu().numpy()
+    r64 = np.array(r_vals, dtype=np.float64)
+    ref_r = np.sqrt(np.where(r64 > 0, r64 + np.log1p(np.exp(-r64)), np.log1p(np.exp(r64))))
+    assert np.all(np.diff(got_r) > 0.0) and got_r[0] > 0.0
+    assert float(np.max(np.abs(got_r - ref_r) / ref_r)) < 1e-5
     assert torch.equal(sw_out, torch.zeros_like(sw_out))
 
     # 2. Production define_stage() FP32 LM head executes and resolves sub-BF16-ULP differences
@@ -398,8 +461,9 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
         torch.cuda.synchronize()
         assert logits2[0, 1].item() > logits2[0, 0].item()
 
-        # 3. Production _attention at head_dim=512 with Inf in masked KV slot AND finite large
-        #    active KV slot whose unscaled 512-wide dot product would overflow FP32 without Q prescaling.
+        # 3. Production _attention at head_dim=512 with aligned Q=[1..1] (RMSNorm=1) and
+        #    active KV=1e36: unscaled 512-wide dot product is 5.12e38 > FP32_MAX (overflows to
+        #    Inf -> NaN in softmax), while pre-scaled Q*512^-0.5 @ KV^T = 2.26e37 stays finite.
         raw512 = _tiny_hf_config()
         raw512.update({"head_dim": 512, "num_hidden_layers": 1, "layer_types": ["sliding_attention"], "mlp_layer_types": ["moe"]})
         d512 = tmp_path / "d512"
@@ -408,7 +472,14 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
         from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
         m512 = DeepseekV4ForCausalLM(DeepseekV4Config(**raw512)).to(torch.bfloat16).eval()
-        save_file({k: v.detach().cpu().contiguous() for k, v in m512.state_dict().items()}, d512 / "model.safetensors")
+        sd512 = {k: v.detach().cpu().contiguous() for k, v in m512.state_dict().items()}
+        # Force Q after RMSNorm to be all +1.0 across all 512 channels at pos=0 (RoPE(0)=identity).
+        sd512["model.layers.0.self_attn.q_a_proj.weight"].fill_(1.0)
+        sd512["model.layers.0.self_attn.q_a_norm.weight"].fill_(1.0)
+        sd512["model.layers.0.self_attn.q_b_proj.weight"].fill_(1.0)
+        sd512["model.layers.0.self_attn.o_a_proj.weight"].fill_(1.0e-36)
+        sd512["model.layers.0.self_attn.o_b_proj.weight"].fill_(1.0)
+        save_file(sd512, d512 / "model.safetensors")
         cfg512 = load_config(d512)
         with DeepseekV4Checkpoint(d512, cfg512) as ckpt512:
             net3 = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -434,11 +505,11 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
             ctx3 = eng3.create_execution_context()
             x3_t = torch.ones((1, cfg512.hidden_size), dtype=torch.bfloat16, device="cuda")
             p3_t = torch.zeros((1,), dtype=torch.int32, device="cuda")
-            # Slot 0: masked Inf KV; Slot 1: large finite KV; Slot 3: current token.
+            # Slot 0: masked Inf KV; Slot 1: 1e36 aligned KV (unscaled dot = 5.12e38 > FP32_MAX); Slot 3: current token.
             sm3_t = torch.tensor([[float("-inf"), 0.0, float("-inf"), 0.0]], dtype=torch.float32, device="cuda")
             skv3_t = torch.zeros((cfg512.sliding_window - 1, 512), dtype=torch.bfloat16, device="cuda")
             skv3_t[0].fill_(float("inf"))
-            skv3_t[1].fill_(1.0e20)
+            skv3_t[1].fill_(1.0e36)
             pkv3_t = torch.empty((1, 512), dtype=torch.bfloat16, device="cuda")
             y3_t = torch.empty((1, cfg512.hidden_size), dtype=torch.bfloat16, device="cuda")
             for k, t in [
@@ -449,6 +520,13 @@ def test_numerical_guards_production_attention_swiglu_softplus_and_fp32_head(tmp
             assert ctx3.execute_async_v3(torch.cuda.current_stream().cuda_stream)
             torch.cuda.synchronize()
             assert torch.isfinite(y3_t.float()).all()
+            # Negative control: post-scaling (Q @ KV^T) * 512^-0.5 overflows FP32 to +Inf -> NaN softmax.
+            q_ones = torch.ones((4, 512), dtype=torch.float32, device="cuda")
+            kv_ovf = torch.zeros((2, 512), dtype=torch.float32, device="cuda")
+            kv_ovf[0].fill_(1.0e36)
+            post_scaled = torch.matmul(q_ones, kv_ovf.T) * (512.0**-0.5)
+            assert torch.isinf(post_scaled[:, 0]).all()
+            assert torch.isnan(torch.softmax(post_scaled, dim=-1)).any()
 
 
 @pytest.mark.gpu

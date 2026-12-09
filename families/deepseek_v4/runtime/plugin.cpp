@@ -295,10 +295,27 @@ ITask* create(const FamilyContext& context) {
 
     const std::size_t embed_elems =
         static_cast<std::size_t>(cfg.vocab) * static_cast<std::size_t>(cfg.hidden);
-    const auto embed_raw = require_exact_section(context.reader, "embeddings.bf16",
-                                                 embed_elems * sizeof(std::uint16_t));
+    const std::size_t embed_bytes = embed_elems * sizeof(std::uint16_t);
+    constexpr std::size_t kMaxEmbedBytes = 4ULL << 30;
+    if (embed_bytes > kMaxEmbedBytes) {
+        throw std::runtime_error("DeepSeek-V4 embeddings.bf16 exceeds host memory budget");
+    }
+    const auto* embed_sec = context.reader.find_section("embeddings.bf16");
+    if (embed_sec == nullptr || embed_sec->length != embed_bytes) {
+        throw std::runtime_error(
+            "DeepSeek-V4 bundle section missing or size mismatch: embeddings.bf16");
+    }
     std::vector<std::uint16_t> embeddings(embed_elems);
-    std::memcpy(embeddings.data(), embed_raw.data(), embed_raw.size());
+    constexpr std::size_t kChunkBytes = 16U
+                                        << 20; // 16 MiB bounded chunk to avoid duplicating ~1 GiB
+    auto* embed_dst = reinterpret_cast<char*>(embeddings.data());
+    for (std::size_t off = 0; off < embed_bytes; off += kChunkBytes) {
+        const std::size_t take = std::min(kChunkBytes, embed_bytes - off);
+        const auto chunk = context.reader.read_section_range("embeddings.bf16", off, take);
+        if (chunk.size() != take)
+            throw std::runtime_error("DeepSeek-V4 short read on embeddings.bf16");
+        std::memcpy(embed_dst + off, chunk.data(), take);
+    }
     for (const std::uint16_t bits : embeddings) {
         if ((bits & 0x7F80U) == 0x7F80U)
             throw std::runtime_error("DeepSeek-V4 embeddings.bf16 contains NaN or Inf");

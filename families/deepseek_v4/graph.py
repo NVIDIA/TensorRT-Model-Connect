@@ -46,7 +46,11 @@ def compute_rope_tables(
         orig = float(rope.original_max_position_embeddings)
 
         def _corr_dim(rot: float) -> float:
-            return rope_dim * math.log(orig / (rot * 2.0 * math.pi)) / (2.0 * math.log(rope.rope_theta))
+            return (
+                rope_dim
+                * (math.log(orig) - math.log(rot) - math.log(2.0 * math.pi))
+                / (2.0 * math.log(rope.rope_theta))
+            )
 
         low = max(math.floor(_corr_dim(rope.beta_fast)), 0)
         high = min(math.ceil(_corr_dim(rope.beta_slow)), rope_dim - 1)
@@ -500,10 +504,12 @@ def _csa_branch(
     q_idx = _apply_interleaved_trailing_rope(
         g, g.reshape(q_idx, (iheads, idim)), comp_tables[0], comp_tables[1], position_id, cfg.qk_rope_head_dim
     )
+    # Pre-scale indexer Q by idim^-0.5 before the matmul so large finite Q/K cannot overflow FP32.
+    q_idx_scaled = g.ew(g.cast(q_idx, trt.float32), g.scalar(idim**-0.5, 2), _EW.PROD)
     scores = g.net.add_matrix_multiply(
-        g.cast(q_idx, trt.float32), _NONE, g.cast(idx_all, trt.float32), _TRANS
+        q_idx_scaled, _NONE, g.cast(idx_all, trt.float32), _TRANS
     ).get_output(0)  # [iheads, max_csa + 1]
-    scores = g.ew(g.relu(scores), g.scalar(idim**-0.5, 2), _EW.PROD)
+    scores = g.relu(scores)
     w_idx = linear_bf16_or_fp8(
         g,
         normed,
@@ -636,24 +642,36 @@ def _attention(
 
 
 def _stable_sqrt_softplus(g: _Graph, logits: trt.ITensor) -> trt.ITensor:
-    """Overflow- and underflow-safe ``sqrt(log(1 + exp(x)))`` in FP32.
+    """Overflow- and cancellation-safe ``sqrt(log(1 + exp(x)))`` in FP32.
 
-    For ``x < -15``, ``1 + exp(x)`` rounds to ``1.0`` in FP32 so ``log(1 + exp(x))`` collapses
-    to zero; using the asymptotic tail ``sqrt(exp(x)) = exp(0.5 * x)`` preserves strict ordering
-    and non-zero normalized router weights down to FP32 underflow.
+    For ``x <= -8``, ``1 + exp(x)`` loses mantissa precision in FP32 (and collapses near ``-15``).
+    Using ``exp(0.5 * x) * sqrt(1 - 0.5 * exp(x))`` for ``x <= -8`` (error < 1.3e-11) and
+    Higham's compensated ``log1p(u) = log(1+u) * u / ((1+u) - 1)`` above ``-8`` preserves
+    full FP32 precision and strict monotonicity across the entire range.
     """
     zero = g.scalar(0.0, 2)
     one = g.scalar(1.0, 2)
-    thresh = g.scalar(-15.0, 2)
+    half = g.scalar(0.5, 2)
+    thresh = g.scalar(-8.0, 2)
     pos = g.ew(logits, zero, _EW.MAX)
     neg_abs = g.unary(g.unary(logits, trt.UnaryOperation.ABS), trt.UnaryOperation.NEG)
-    sp = g.ew(
-        pos,
-        g.unary(g.ew(one, g.unary(neg_abs, trt.UnaryOperation.EXP), _EW.SUM), trt.UnaryOperation.LOG),
-        _EW.SUM,
+    u = g.unary(neg_abs, trt.UnaryOperation.EXP)
+    w = g.ew(one, u, _EW.SUM)
+    w_minus_1 = g.ew(w, one, _EW.SUB)
+    # Compensated log1p(u): exact to FP32 ULP where w > 1 (guaranteed for x > -8).
+    log1p_u = g.ew(
+        g.unary(w, trt.UnaryOperation.LOG),
+        g.ew(u, g.ew(w_minus_1, g.scalar(1e-30, 2), _EW.MAX), _EW.DIV),
+        _EW.PROD,
     )
-    main = g.unary(sp, trt.UnaryOperation.SQRT)
-    tail = g.unary(g.ew(logits, g.scalar(0.5, 2), _EW.PROD), trt.UnaryOperation.EXP)
+    main = g.unary(g.ew(pos, log1p_u, _EW.SUM), trt.UnaryOperation.SQRT)
+    # Negative tail (x <= -8): sqrt(u * (1 - 0.5*u)) = exp(0.5*x) * sqrt(1 - 0.5*exp(x)).
+    u_tail = g.unary(g.ew(logits, thresh, _EW.MIN), trt.UnaryOperation.EXP)
+    corr = g.unary(
+        g.ew(g.ew(one, g.ew(half, u_tail, _EW.PROD), _EW.SUB), half, _EW.MAX),
+        trt.UnaryOperation.SQRT,
+    )
+    tail = g.ew(g.unary(g.ew(logits, half, _EW.PROD), trt.UnaryOperation.EXP), corr, _EW.PROD)
     is_tail = g.ew(logits, thresh, _EW.LESS)
     return g.net.add_select(is_tail, tail, main).get_output(0)
 
@@ -733,18 +751,14 @@ def _moe(
     x_exp = g.reshape(normed, (1, 1, h))
     e_gate = g.net.add_matrix_multiply(x_exp, _NONE, w1_sel, _TRANS).get_output(0)
     e_up = g.net.add_matrix_multiply(x_exp, _NONE, w3_sel, _TRANS).get_output(0)
-    # Keep routed SwiGLU activation, down projection, and routing weight scaling in FP32 so an
-    # unscaled expert output cannot overflow BF16 before weighting (preventing 0 * Inf = NaN).
+    # Keep routed SwiGLU activation, routing weight scaling, and down projection in FP32 and apply
+    # routing weights BEFORE down_proj so a zero-weighted expert cannot inject 0 * Inf = NaN.
     e_act_f32 = _clamped_swiglu(g, e_gate, e_up, cfg.swiglu_limit, fp32_out=True)
+    e_weighted_act = g.ew(e_act_f32, g.reshape(weights, (top_k, 1, 1)), _EW.PROD)
     e_down_f32 = g.net.add_matrix_multiply(
-        e_act_f32, _NONE, g.cast(w2_sel, trt.float32), _TRANS
+        e_weighted_act, _NONE, g.cast(w2_sel, trt.float32), _TRANS
     ).get_output(0)  # [top_k, 1, h] FP32
-    routed = g.reduce(
-        g.ew(e_down_f32, g.reshape(weights, (top_k, 1, 1)), _EW.PROD),
-        trt.ReduceOperation.SUM,
-        0,
-        False,
-    )
+    routed = g.reduce(e_down_f32, trt.ReduceOperation.SUM, 0, False)
 
     # Shared expert
     s_gate = linear_bf16_or_fp8(
