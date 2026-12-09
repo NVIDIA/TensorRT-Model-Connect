@@ -88,6 +88,13 @@ struct ImageMaskToMasksRequest {
 struct ImageToMaskProposalsRequest {
     ImageView image;
 };
+struct ImageTextToForegroundProbabilityMapRequest {
+    ImageView image;
+    std::string_view text;
+};
+struct ForegroundProbabilityMapResult {
+    FloatMatrix probabilities; // Model output grid [height,width], row-major.
+};
 struct ImageTextToInstanceMasksRequest {
     ImageView image;
     std::string_view text;
@@ -293,6 +300,9 @@ TRTMC_PERCEPTION_INTERFACE(ImagePointsToMasks, "image_points_to_masks", MasksRes
 TRTMC_PERCEPTION_INTERFACE(ImageBoxToMasks, "image_box_to_masks", MasksResult)
 TRTMC_PERCEPTION_INTERFACE(ImageMaskToMasks, "image_mask_to_masks", MasksResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToMaskProposals, "image_to_mask_proposals", MasksResult)
+TRTMC_PERCEPTION_INTERFACE(ImageTextToForegroundProbabilityMap,
+                           "image_text_to_foreground_probability_map",
+                           ForegroundProbabilityMapResult)
 TRTMC_PERCEPTION_INTERFACE(ImageTextToInstanceMasks, "image_text_to_instance_masks", MasksResult)
 TRTMC_PERCEPTION_INTERFACE(ImageBoxExemplarsToInstanceMasks,
                            "image_box_exemplars_to_instance_masks", MasksResult)

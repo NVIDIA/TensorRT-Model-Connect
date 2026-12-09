@@ -264,11 +264,27 @@ void point_masks(const Command& command, const Model& model, bool center_helper,
     detail::write_json(output, output_value);
 }
 
-void text_masks(const Command& command, const Model& model, std::ostream& output) {
+void text_masks(const Command& command, const Model& model, std::string_view id,
+                std::ostream& output) {
     if (has_option(command, "--point-x") || has_option(command, "--point-y") ||
         has_option(command, "--foreground"))
-        throw std::invalid_argument("text-instance masks do not accept point-prompt options");
+        throw std::invalid_argument("text-prompted masks do not accept point-prompt options");
     const auto image = detail::read_image(require_option(command, "--image"));
+    if (id == ImageTextToForegroundProbabilityMap::kTask) {
+        const auto task = model.task<ImageTextToForegroundProbabilityMap>();
+        const auto config =
+            detail::task_config(command, task.config_fields(), {"--image", "--prompt"});
+        const auto result =
+            task.run({image_view(image), require_option(command, "--prompt")}, config);
+        const auto map = result.view().probabilities;
+        detail::write_json(output, {{"masks", std::vector<float>(map.data, map.data + map.count)},
+                                    {"iou_scores", nlohmann::json::array()},
+                                    {"boxes", nlohmann::json::array()},
+                                    {"num_masks", 1},
+                                    {"height", map.rows},
+                                    {"width", map.columns}});
+        return;
+    }
     const auto task = model.task<ImageTextToInstanceMasks>();
     const auto config = detail::task_config(command, task.config_fields(), {"--image", "--prompt"});
     const auto result = task.run({image_view(image), require_option(command, "--prompt")}, config);
@@ -429,9 +445,12 @@ std::string_view perception_task_for_command(const Command& command, const Model
             return ImageToSemanticSegmentation::kTask;
         return ImagePointsToMasks::kTask;
     }
-    if (command.kind == CommandKind::kSegmentPrompted)
+    if (command.kind == CommandKind::kSegmentPrompted) {
+        if (model.info().bundle_task == ImageTextToForegroundProbabilityMap::kTask)
+            return ImageTextToForegroundProbabilityMap::kTask;
         return has_option(command, "--prompt") ? ImageTextToInstanceMasks::kTask
                                                : ImagePointsToMasks::kTask;
+    }
     if (command.kind == CommandKind::kDetect) {
         if (!has_option(command, "--prompt"))
             return ImageToBoxes::kTask;
@@ -472,8 +491,10 @@ bool dispatch_sdk_perception(const Command& command, const Model& model, std::st
         point_masks(command, model, command.kind == CommandKind::kSegment, output);
         return true;
     }
-    if (command.kind == CommandKind::kSegmentPrompted && id == ImageTextToInstanceMasks::kTask) {
-        text_masks(command, model, output);
+    if (command.kind == CommandKind::kSegmentPrompted &&
+        (id == ImageTextToInstanceMasks::kTask ||
+         id == ImageTextToForegroundProbabilityMap::kTask)) {
+        text_masks(command, model, id, output);
         return true;
     }
     if (command.kind == CommandKind::kSegment && id == ImageToMaskProposals::kTask) {

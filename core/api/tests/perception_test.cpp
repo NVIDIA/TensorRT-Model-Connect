@@ -224,6 +224,22 @@ void required_mask_outputs(const std::filesystem::path& root, const trtmc::LoadO
             TRTMC_INTERNAL_ERROR, "box masks cannot omit required predicted IoU");
     rejects([&] { (void)load("missing_prior_iou").task<trtmc::ImageMaskToMasks>().run(prior); },
             TRTMC_INTERNAL_ERROR, "prior masks cannot omit required predicted IoU");
+    const auto retained = load(TRTMC_TASK_IMAGE_TEXT_TO_FOREGROUND_PROBABILITY_MAP)
+                              .task<trtmc::ImageTextToForegroundProbabilityMap>()
+                              .run({image, "bird"});
+    const auto map = retained.view().probabilities;
+    check(map.rows == 2 && map.columns == 2 && map.count == 4 && map.data[1] == 0.25F &&
+              map.data[3] == 1,
+          "C++ foreground probabilities use model output grid and outlive the model");
+    for (const char* mode : {"foreground_bad_shape", "foreground_bad_empty", "foreground_bad_value",
+                             "foreground_bad_nan"}) {
+        rejects(
+            [&] {
+                (void)load(mode).task<trtmc::ImageTextToForegroundProbabilityMap>().run(
+                    {image, "bird"});
+            },
+            TRTMC_INTERNAL_ERROR, "malformed foreground probability output rejected");
+    }
     for (const char* mode : {"missing_instance_confidence", "missing_instance_boxes"}) {
         auto invalid = load(mode);
         rejects(

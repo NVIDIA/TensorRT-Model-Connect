@@ -23,6 +23,7 @@ class PerceptionModel final : public IModel,
                               public IImageBoxToMasks,
                               public IImageMaskToMasks,
                               public IImageToMaskProposals,
+                              public IImageTextToForegroundProbabilityMap,
                               public IImageTextToInstanceMasks,
                               public IImageBoxExemplarsToInstanceMasks,
                               public IStereoImagesToDisparity,
@@ -37,6 +38,9 @@ class PerceptionModel final : public IModel,
     explicit PerceptionModel(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == IImageTextToForegroundProbabilityMap::kTask ||
+            mode_.rfind("foreground_bad_", 0) == 0)
+            return {bind<IImageTextToForegroundProbabilityMap>(*this)};
         if (mode_ == "example_pose_unsupported")
             return {};
         if (mode_.rfind("batch", 0) == 0)
@@ -224,6 +228,21 @@ class PerceptionModel final : public IModel,
             result.confidence = {0.4F, 0.6F};
         }
         return result;
+    }
+    ForegroundProbabilityMapResult run(const ImageTextToForegroundProbabilityMapRequest& input,
+                                       ConfigView) override {
+        if (input.text != "bird" || input.image.width == 0)
+            throw ConfigError("fixture requires an image and the query bird");
+        FloatMatrix map{{0.0F, 0.25F, 0.75F, 1.0F}, 2, 2};
+        if (mode_ == "foreground_bad_shape")
+            map.columns = 3;
+        if (mode_ == "foreground_bad_empty")
+            map = {};
+        if (mode_ == "foreground_bad_value")
+            map.values[1] = 1.25F;
+        if (mode_ == "foreground_bad_nan")
+            map.values[0] = std::numeric_limits<float>::quiet_NaN();
+        return {std::move(map)};
     }
     MasksResult run(const ImageTextToInstanceMasksRequest& request, ConfigView config) override {
         (void)options(IImageTextToInstanceMasks::kTask, config);
