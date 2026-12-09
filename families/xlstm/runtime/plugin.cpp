@@ -13,7 +13,7 @@
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     namespace xlstm = trtmc::xlstm;
     if (context.kv_cache_size_bytes)
-        throw std::invalid_argument("xlstm uses fixed recurrent state");
+        throw std::invalid_argument("xlstm does not support --kv-cache-size");
     const auto runtime = context.reader.read_section("runtime.json");
     const auto json = nlohmann::json::parse(runtime);
     if (json.at("schema_version") != 1)

@@ -90,5 +90,6 @@ def test_build_rejects_unsupported_requests_before_reading_weights(tmp_path, opt
     request = BuildRequest(
         tmp_path, tmp_path / "model.bundle", "xlstm", "text_continuation", "fp32"
     )
-    with pytest.raises(ValueError, match="xlstm"):
+    error = NotImplementedError if option.get("dynamic_kv_cache") else ValueError
+    with pytest.raises(error, match="xlstm"):
         build(replace(request, **option), None)

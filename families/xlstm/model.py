@@ -32,9 +32,10 @@ def build(request, writer):
             )
         )
         or request.fp32_layers
-        or request.dynamic_kv_cache
     ):
         raise ValueError("xlstm does not support the supplied build options")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("xlstm does not support dynamic_kv_cache")
     limit = request.max_sequence_length if request.max_sequence_length is not None else 2048
     if not 2 <= limit < 2**31:
         raise ValueError("xlstm requires a sequence length from 2 to INT32_MAX")
