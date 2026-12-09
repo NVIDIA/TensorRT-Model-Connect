@@ -200,7 +200,8 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
         const auto config = nlohmann::json::parse(source);
         options.pleConfig.residency = trt_edgellm::rt::PleResidency::kCACHED;
         options.pleConfig.cacheSlots = lexical_cache_slots(
-            config.at("ple_pool"), marker.at("max_input_length").get<int32_t>());
+            config.at("ple_pool"),
+            marker.value("engine_max_input_length", marker.at("max_input_length").get<int32_t>()));
     }
     if (marker.at("task") != "text_continuation")
         options.multimodalEngineDir = (fs::path(artifacts.engine()) / "visual").string();
@@ -230,8 +231,9 @@ class Model final : public api::IModel,
     Model(const BundleReader& bundle, const nlohmann::json& marker)
         : task_(bundle.info().task), artifacts_(bundle, marker), plugin_(load_plugin()),
           runtime_(make_runtime(artifacts_, marker, stream_.get())),
-          capacity_(marker.at("max_sequence_length")), input_limit_(marker.at("max_input_length")),
-          vocab_(marker.at("vocab_size")) {}
+          generation_capacity_(marker.at("max_sequence_length").get<int>() -
+                               decode_reserve(marker)),
+          input_limit_(marker.at("max_input_length")), vocab_(marker.at("vocab_size")) {}
     ~Model() { cudaStreamSynchronize(stream_.get()); }
     const char* task() const noexcept override { return task_.c_str(); }
     std::vector<api::TaskInstance> task_bindings() override {
@@ -255,6 +257,7 @@ class Model final : public api::IModel,
                 std::any_of(ids.begin(), ids.end(),
                             [this](int id) { return id < 0 || id >= vocab_; }))
                 throw std::invalid_argument("Invalid Qwen4 pre-tokenized prefix");
+            req.maxGenerateLength = budget_for(static_cast<int>(ids.size()), opts);
             req.preTokenizedInputIds.emplace_back(ids.begin(), ids.end());
         }
         return execute(std::move(req), opts);
@@ -269,6 +272,16 @@ class Model final : public api::IModel,
     }
 
   private:
+    int budget_for(int prompt, const generation::RunOptions& opts) const {
+        if (prompt < 1 || prompt > input_limit_ || prompt >= generation_capacity_)
+            throw std::invalid_argument("Qwen4 prompt exceeds Edge generation capacity");
+        const int remaining = generation_capacity_ - prompt;
+        const int budget = opts.max_new_tokens.value_or(std::min(128, remaining));
+        if (budget > remaining)
+            throw std::invalid_argument(
+                "Qwen4 prompt and requested generation exceed Edge capacity");
+        return budget;
+    }
     TextResult execute(trt_edgellm::rt::LLMGenerationRequest req,
                        const generation::RunOptions& opts) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -287,12 +300,7 @@ class Model final : public api::IModel,
         if (std::getenv("TRTMC_QWEN4_SPEC_STATS") && !response.specVerifyCounts.empty())
             std::clog << "[qwen4-edge] verify_rounds=" << response.specVerifyCounts.front() << '\n';
         const auto prompt = response.inputTokenCounts.front();
-        if (prompt < 1 || prompt > input_limit_ || prompt >= capacity_)
-            throw std::invalid_argument("Qwen4 prompt exceeds bundle capacity");
-        const auto budget = opts.max_new_tokens.value_or(std::min(128, capacity_ - prompt));
-        if (budget > capacity_ - prompt)
-            throw std::invalid_argument(
-                "Qwen4 prompt and requested generation exceed bundle capacity");
+        const int budget = budget_for(prompt, opts);
         const auto& ids = response.outputIds.front();
         const auto reason = response.finishReasons.front();
         if (ids.empty() || ids.size() > static_cast<size_t>(budget) ||
@@ -307,7 +315,7 @@ class Model final : public api::IModel,
     std::unique_ptr<void, CloseLibrary> plugin_;
     Stream stream_;
     std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> runtime_;
-    int capacity_, input_limit_, vocab_;
+    int generation_capacity_, input_limit_, vocab_;
     std::mutex mutex_;
 };
 } // namespace

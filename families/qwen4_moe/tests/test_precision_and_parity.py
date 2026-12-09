@@ -201,6 +201,22 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
         )
     )
 
+    def check_precision(path):
+        with path.open("rb") as stream:
+            assert stream.read(8) == b"BUNDLE\x01\x00"
+            n = int.from_bytes(stream.read(8), "little")
+            section = json.loads(stream.read(n))["sections"]["runtime.json"]
+            stream.seek(16 + n + section["offset"])
+            assert json.loads(stream.read(section["length"]))["precision"] == precision
+
+    def references():
+        # Keep the pre-existing BF16 comparison as well as the requested FP16 one.
+        for dtype in dict.fromkeys(("bf16", precision)):
+            with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu",
+                                   precision=dtype) as reference:
+                yield reference
+
+    check_precision(bundle)
     # Create a deterministic 32x32 RGB image.
     img_arr = np.zeros((32, 32, 3), dtype=np.uint8)
     img_arr[:16, :16, 0] = 220
@@ -230,7 +246,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
     tok = HfTokenizer.from_file(str(ckpt / "tokenizer-compat" / "tokenizer.json"))
     text_ids = tok.encode(prompt, add_special_tokens=False).ids
     text_pos = [(i, i, i) for i in range(len(text_ids))]
-    with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu") as ref:
+    for ref in references():
         ref_text_ids = ref.greedy_generate(
             text_ids, text_pos, len(text_ids), max_new_tokens=6, sample_vocab_size=tok.get_vocab_size()
         )
@@ -245,7 +261,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
         logits_b4 = ref.forward_full(long_ids, long_pos)[-1]
         ref.cfg = orig_cfg
         assert float((logits_b8 - logits_b4).abs().max().item()) > 1e-4
-    assert native_text["token_ids"] == ref_text_ids
+        assert native_text["token_ids"] == ref_text_ids
 
     # 1b. Token-ID prefix + omitted max_new_tokens default budget must succeed and match text prefix.
     tok_out = tmp_path / "tok_out.json"
@@ -285,11 +301,11 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
     res_pad = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(pad_tok_out)],
                              capture_output=True, text=True, env=env, check=False)
     assert res_pad.returncode == 0, res_pad.stderr
-    with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu") as ref:
+    for ref in references():
         ref_pad_ids = ref.greedy_generate(
             pad_prefix, [(0, 0, 0), (1, 1, 1), (2, 2, 2)], 3, max_new_tokens=2, sample_vocab_size=tok.get_vocab_size()
         )
-    assert json.loads(pad_tok_out.read_text(encoding="utf-8"))["token_ids"] == ref_pad_ids
+        assert json.loads(pad_tok_out.read_text(encoding="utf-8"))["token_ids"] == ref_pad_ids
 
     # 2. Negative control: sampling error (top_p=0) rejected before running inference.
     bad_out = tmp_path / "bad_out.json"
@@ -347,8 +363,8 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
             cur += 1
             i += 1
 
-    with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu") as ref:
-        patches, grid = preprocess_frames_reference([img_arr], ref.cfg, video=False)
+    for ref in references():
+        patches, grid = preprocess_frames_reference([img_arr], ref.cfg, video=False, dtype=ref.compute_dtype)
         vis_feats = ref.encode_visual(patches, grid)
         ref_img_ids = ref.greedy_generate(
             prompt_ids,
@@ -359,7 +375,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
             media_features=vis_feats,
             sample_vocab_size=tok.get_vocab_size(),
         )
-    assert native_img["token_ids"] == ref_img_ids
+        assert native_img["token_ids"] == ref_img_ids
 
     # 4. Video task bundle build + execution check.
     vid_bundle = tmp_path / "tiny_video.bundle"
@@ -374,6 +390,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
             max_sequence_length=128,
         )
     )
+    check_precision(vid_bundle)
     vid_out = tmp_path / "vid_out.json"
     req_path.write_text(
         json.dumps({
@@ -417,8 +434,8 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, pre
             vid_mask.append(0)
             vcur += 1
             vi += 1
-    with Qwen4MoeReference(ckpt, device="cuda" if torch.cuda.is_available() else "cpu") as ref:
-        v_patches, v_grid = preprocess_frames_reference([img_arr, img_arr], ref.cfg, video=True)
+    for ref in references():
+        v_patches, v_grid = preprocess_frames_reference([img_arr, img_arr], ref.cfg, video=True, dtype=ref.compute_dtype)
         v_feats = ref.encode_visual(v_patches, v_grid)
         ref_vid_ids = ref.greedy_generate(
             vid_prompt_ids,

@@ -591,21 +591,28 @@ std::vector<DraftNode> NativeDecoder::external_tree(int32_t anchor, int count, i
     for (int i = 1; i < 8; ++i)
         embeds.insert(embeds.end(), mask_embed.begin(), mask_embed.end());
     std::iota(positions.begin(), positions.end(), seen);
-    const int stride = d.capacity + 8;
+    const int first = std::max(0, seen - d.window + 1);
+    const int context = seen - first;
+    std::vector<int32_t> context_positions(context);
+    std::iota(context_positions.begin(), context_positions.end(), first);
+    const int stride = context + 8;
     std::vector<float> mask(8 * stride, -std::numeric_limits<float>::infinity());
     for (int i = 0; i < 8; ++i) {
         float* row = mask.data() + i * stride;
         int start = std::max(0, positions[i] - d.window + 1);
         if (start < seen)
-            std::fill(row + start, row + seen, 0.F);
+            std::fill(row + (start - first), row + context, 0.F);
         // The Qwen4 external checkpoint has a causal (not bidirectional) proposal head.
-        std::fill(row + d.capacity, row + d.capacity + i + 1, 0.F);
+        std::fill(row + context, row + context + i + 1, 0.F);
     }
     auto draft = d.backbone->forward(
         {{"inputs_embeds", {embeds.data(), {8, d.hidden}, DType::kFloat16}},
          {"draft_positions", {positions.data(), {8}, DType::kInt32}},
+         {"context_positions", {context_positions.data(), {context}, DType::kInt32}},
          {"target_hidden",
-          {const_cast<uint16_t*>(features.data()), {d.capacity, width}, DType::kFloat16}},
+          {const_cast<uint16_t*>(features.data() + first * width),
+           {context, width},
+           DType::kFloat16}},
          {"draft_attention_mask", {mask.data(), {8, stride}, DType::kFloat32}}});
     auto hidden = draft.at("prediction_hidden"), proj = draft.at("projected_hidden");
     require_shape(hidden, DType::kFloat16, {7, d.hidden});

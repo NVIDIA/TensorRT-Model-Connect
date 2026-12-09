@@ -66,6 +66,7 @@ def write_predictor(checkpoint, writer, config, text_metadata, chunk, capacity, 
         checkpoint.weight_dtype != np.float16
         or text_metadata.get("mtp_use_dedicated_embeddings") is not False
         or text_metadata.get("mtp_num_hidden_layers") != 1
+        or not isinstance(mtp, dict)
         or mtp.get("num_hidden_layers") != 1
         or mtp.get("layer_types") != ["full_attention"]
         or mtp.get("mtp_use_hidden_state_from_layer") is not None

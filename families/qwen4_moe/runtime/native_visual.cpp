@@ -239,11 +239,11 @@ std::vector<std::uint16_t> resize_and_normalize(const NativeVisionConfig& cfg,
 void NativeVisionConfig::validate() const {
     const auto side =
         static_cast<std::int32_t>(std::lround(std::sqrt(static_cast<double>(positions))));
-    if (hidden <= 0 || patch <= 0 || temporal <= 0 || merge <= 0 || positions <= 0 ||
-        side * side != positions || head_dim <= 0 || head_dim % 4 != 0 || !std::isfinite(theta) ||
-        theta <= 0.0F || max_tokens <= 0 || image_min_pixels <= 0 ||
-        image_max_pixels < image_min_pixels || video_min_pixels <= 0 ||
-        video_max_pixels < video_min_pixels)
+    if ((dtype != DType::kFloat16 && dtype != DType::kBFloat16) || hidden <= 0 || patch <= 0 ||
+        temporal <= 0 || merge <= 0 || positions <= 0 || side * side != positions ||
+        head_dim <= 0 || head_dim % 4 != 0 || !std::isfinite(theta) || theta <= 0.0F ||
+        max_tokens <= 0 || image_min_pixels <= 0 || image_max_pixels < image_min_pixels ||
+        video_min_pixels <= 0 || video_max_pixels < video_min_pixels)
         throw std::invalid_argument("Invalid Qwen4-MoE native visual configuration");
     for (int c = 0; c < 3; ++c) {
         if (!std::isfinite(mean[c]) || !std::isfinite(stddev[c]) || stddev[c] <= 0.0F)

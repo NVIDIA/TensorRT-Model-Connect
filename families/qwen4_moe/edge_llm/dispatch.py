@@ -20,6 +20,9 @@ def try_build(request, writer, config, input_limit, capacity, *, verify_policy=(
             target = detect_local_platform()
             route = getattr(request, "edge_builder", "checkpoint")
             draft = getattr(request, "draft_dir", None)
+            reserve = max(8, verify_policy[1]) if draft is not None else (request.mtp_seq_len or 1)
+            if capacity - reserve < 2:
+                raise ValueError("Qwen4 Edge capacity cannot hold a prompt, an output token and decoder headroom")
             if route == "onnx" and draft is not None and not config.mixed_nvfp4:
                 raise ValueError(
                     "Edge 0.12.1 does not implement FP16 Qwen4 DFlash2 ONNX lexical embeddings"

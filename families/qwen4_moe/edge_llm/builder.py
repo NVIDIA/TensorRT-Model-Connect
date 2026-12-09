@@ -38,82 +38,108 @@ def sdk(target, explicit_python, *, route="checkpoint", visual=False):
     prefixes = (
         [active] if active is not None and (active / "bin/trtmc").is_file() else cmake_prefixes()
     )
+    failures = []
     for prefix in prefixes:
         receipt = prefix / "share/trtmc/edge-llm.json"
         if not receipt.is_file():
             continue
-        info = json.loads(receipt.read_text())
-        release = info.get("version")
-        if not (
-            release in REVISIONS
-            and info.get("schema_version") == 2
-            and "release_revision" in info
-            and info["release_revision"] in (None, REVISIONS[release])
-            and info.get("arch") == target["arch"]
-            and target["sm"] in info.get("architectures", [])
-            and info.get("tensorrt_version") == target["tensorrt_version"]
-            and ".".join(info.get("cuda_version", "").split(".")[:2]) == target["cuda_version"]
-        ):
-            raise ValueError("Qwen4-MoE needs a matching Edge 0.12.1 SDK")
-        relative = Path(info["plugin"])
-        plugin = (prefix / relative).resolve()
+        try:
+            return _sdk_at(prefix, receipt, target, explicit_python, route, visual)
+        except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+            failures.append(f"{receipt}: {error}")
+    if failures:
+        raise ValueError("No compatible Qwen4-MoE Edge SDK: " + "; ".join(failures))
+    raise FileNotFoundError("No installed Edge 0.12.1 SDK receipt")
+
+
+def _object(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected an object for Qwen4-MoE {label}")
+    return value
+
+
+def _relative_path(info, key):
+    value = info.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Missing Qwen4-MoE SDK path: {key}")
+    return Path(value)
+
+
+def _sdk_at(prefix, receipt, target, explicit_python, route, visual):
+    info = _object(json.loads(receipt.read_text()), "SDK receipt")
+    release = info.get("version")
+    if not (
+        isinstance(release, str)
+        and release in REVISIONS
+        and info.get("schema_version") == 2
+        and "release_revision" in info
+        and info["release_revision"] in (None, REVISIONS[release])
+        and info.get("arch") == target["arch"]
+        and isinstance(info.get("architectures"), list)
+        and target["sm"] in info["architectures"]
+        and info.get("tensorrt_version") == target["tensorrt_version"]
+        and isinstance(info.get("cuda_version"), str)
+        and ".".join(info["cuda_version"].split(".")[:2]) == target["cuda_version"]
+    ):
+        raise ValueError("Qwen4-MoE needs a matching Edge 0.12.1 SDK")
+    relative = _relative_path(info, "plugin")
+    plugin = (prefix / relative).resolve()
+    if (
+        relative.is_absolute()
+        or not plugin.is_relative_to(prefix.resolve())
+        or not plugin.is_file()
+    ):
+        raise ValueError("Qwen4-MoE Edge SDK plugin is absent or outside its install prefix")
+    python = Path(sys.executable if explicit_python is None else explicit_python)
+    if not python.is_absolute() or not python.is_file():
+        raise ValueError("Pass an absolute --edge-builder-python interpreter")
+    result = subprocess.run(
+        [
+            str(python),
+            "-I",
+            "-c",
+            "import ctypes,json,sys,tensorrt,tensorrt_edgellm; "
+            "from importlib.metadata import version; "
+            "ctypes.CDLL(sys.argv[1],mode=ctypes.RTLD_GLOBAL); "
+            "names={c.name for c in tensorrt.get_plugin_registry().all_creators}; "
+            "print(json.dumps([tensorrt_edgellm.__version__,tensorrt.__version__,version('transformers'),"
+            "'QsaAttentionPlugin' in names]))",
+            str(plugin),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if json.loads(result.stdout) != [release, target["tensorrt_version"], "5.17.0", True]:
+        raise ValueError(
+            "Qwen4-MoE builder must match the native SDK and use isolated Transformers 5.17"
+        )
+
+    def tool(key):
+        relative = _relative_path(info, key)
+        path = (prefix / relative).resolve()
         if (
             relative.is_absolute()
-            or not plugin.is_relative_to(prefix.resolve())
-            or not plugin.is_file()
+            or not path.is_relative_to(prefix.resolve())
+            or not path.is_file()
+            or not os.access(path, os.X_OK)
         ):
-            raise ValueError("Qwen4-MoE Edge SDK plugin is absent or outside its install prefix")
-        python = Path(sys.executable if explicit_python is None else explicit_python)
-        if not python.is_absolute() or not python.is_file():
-            raise ValueError("Pass an absolute --edge-builder-python interpreter")
-        result = subprocess.run(
-            [
-                str(python),
-                "-I",
-                "-c",
-                "import ctypes,json,sys,tensorrt,tensorrt_edgellm; "
-                "from importlib.metadata import version; "
-                "ctypes.CDLL(sys.argv[1],mode=ctypes.RTLD_GLOBAL); "
-                "names={c.name for c in tensorrt.get_plugin_registry().all_creators}; "
-                "print(json.dumps([tensorrt_edgellm.__version__,tensorrt.__version__,version('transformers'),"
-                "'QsaAttentionPlugin' in names]))",
-                str(plugin),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        if json.loads(result.stdout) != [release, target["tensorrt_version"], "5.17.0", True]:
-            raise ValueError(
-                "Qwen4-MoE builder must match the native SDK and use isolated Transformers 5.17"
-            )
+            raise ValueError(f"Invalid Qwen4-MoE SDK executable: {key}")
+        return path
 
-        def tool(key):
-            relative = Path(info[key])
-            path = (prefix / relative).resolve()
-            if (
-                relative.is_absolute()
-                or not path.is_relative_to(prefix.resolve())
-                or not path.is_file()
-                or not os.access(path, os.X_OK)
-            ):
-                raise ValueError(f"Invalid Qwen4-MoE SDK executable: {key}")
-            return path
-
-        if route == "checkpoint":
-            return Sdk(python, plugin, release, info["release_revision"])
-        if route != "onnx" or info.get("onnx") is not True:
-            raise ValueError("Qwen4-MoE requires an ONNX-enabled Edge SDK")
-        return Sdk(
-            python,
-            plugin,
-            release,
-            info["release_revision"],
-            tool("onnx_builder"),
-            tool("visual_builder") if visual else None,
-        )
-    raise FileNotFoundError("No installed Edge 0.12.1 SDK receipt")
+    if route == "checkpoint":
+        return Sdk(python, plugin, release, info["release_revision"])
+    if route != "onnx" or info.get("onnx") is not True:
+        raise ValueError("Qwen4-MoE requires an ONNX-enabled Edge SDK")
+    return Sdk(
+        python,
+        plugin,
+        release,
+        info["release_revision"],
+        tool("onnx_builder"),
+        tool("visual_builder") if visual else None,
+    )
 
 
 def prepare(
@@ -271,12 +297,12 @@ def _collect(
         if key not in assets:
             continue
         if onnx:
-            config = json.loads(assets[key].read_text())
+            config = _object(json.loads(assets[key].read_text()), name)
             config.pop("checkpoint_dir", None)  # Resolved by the runtime from the bundle.
         else:
             config = _relocate(assets[key])
         if name in language:
-            limits = config["builder_config"]
+            limits = _object(config.get("builder_config"), "builder_config")
             if onnx:
                 if (
                     config["edgellm_version"] != "0.12.1"
@@ -295,7 +321,14 @@ def _collect(
                 or config["spec_decode_type"] != method
                 or limits["max_input_len"] != input_limit
                 or limits["max_kv_cache_capacity"] != capacity
-                or (language[name] != "draft" and set(config["eos_token_id"]) != set(eos_ids))
+                or (
+                    language[name] != "draft"
+                    and (
+                        not isinstance(config.get("eos_token_id"), list)
+                        or not all(type(i) is int for i in config["eos_token_id"])
+                        or set(config["eos_token_id"]) != set(eos_ids)
+                    )
+                )
                 or (language[name] == "draft" and limits["max_spec_draft_tokens"] != width)
                 or (
                     language[name] == "base"
@@ -322,17 +355,26 @@ def _retain_onnx_checkpoint(assets, language):
         if cfg.get("checkpoint_weight_bindings"):
             raise ValueError("Unexpected checkpoint weight bindings in Qwen4 ONNX output")
         if pool := cfg.get("ple_pool"):
-            keys.update(pool["hash_constants"].values())
-            src = pool["source"]
-            for shard in src.get("shards") or [src]:
-                key = shard["tensor_key"]
+            pool = _object(pool, "ONNX lexical pool")
+            constants = _object(pool.get("hash_constants"), "ONNX lexical hash constants")
+            if not all(isinstance(k, str) and k for k in constants.values()):
+                raise ValueError("Invalid Qwen4 ONNX lexical hash constant names")
+            keys.update(constants.values())
+            src = _object(pool.get("source"), "ONNX lexical source")
+            shards = src.get("shards", [src])
+            if not isinstance(shards, list) or not shards:
+                raise ValueError("Invalid Qwen4 ONNX lexical source shards")
+            for shard in shards:
+                key = _object(shard, "ONNX lexical shard").get("tensor_key")
+                if not isinstance(key, str) or not key:
+                    raise ValueError("Invalid Qwen4 ONNX lexical tensor name")
                 keys.add(key)
                 if "file" in shard:
                     explicit_files[key] = shard["file"]
     if not keys:
         raise ValueError("Qwen4 ONNX lexical source metadata is absent")
     index = prefix + "model.safetensors.index.json"
-    mapping = json.loads(assets[index].read_text())["weight_map"]
+    mapping = _shard_mapping(assets[index])
     if any(not isinstance(k, str) or not k or k not in mapping for k in keys):
         raise ValueError("Qwen4 ONNX lexical tensors are missing from the checkpoint index")
     if any(file != mapping[key] for key, file in explicit_files.items()):
@@ -343,14 +385,20 @@ def _retain_onnx_checkpoint(assets, language):
     assets[index] = {"weight_map": {k: mapping[k] for k in sorted(keys)}}
 
 
-def _checkpoint_assets(root):
-    index = root / "model.safetensors.index.json"
-    shards = set(json.loads(index.read_text())["weight_map"].values())
-    if not shards or any(
+def _shard_mapping(index):
+    contents = _object(json.loads(index.read_text()), "checkpoint index")
+    mapping = _object(contents.get("weight_map"), "checkpoint weight map")
+    if not mapping or any(
         not isinstance(s, str) or Path(s).name != s or "\\" in s or not s.endswith(".safetensors")
-        for s in shards
+        for s in mapping.values()
     ):
         raise ValueError("Invalid Qwen4-MoE checkpoint shard map")
+    return mapping
+
+
+def _checkpoint_assets(root):
+    index = root / "model.safetensors.index.json"
+    shards = set(_shard_mapping(index).values())
     required = shards | {"config.json", index.name}
     required.update(
         name
@@ -366,9 +414,12 @@ def _checkpoint_assets(root):
 
 
 def _relocate(path):
-    config = json.loads(path.read_text())
-    sources = config["checkpoint_identity"]["sources"]
-    if not sources or any(not identity.get("tensors") for identity in sources.values()):
+    config = _object(json.loads(path.read_text()), path.name)
+    identity = _object(config.get("checkpoint_identity"), "checkpoint_identity")
+    sources = _object(identity.get("sources"), "checkpoint sources")
+    if not sources or any(
+        not _object(src, "checkpoint source").get("tensors") for src in sources.values()
+    ):
         raise ValueError("Released Qwen4-MoE checkpoint verification metadata is missing")
     config.pop("checkpoint_dir", None)
     for identity in sources.values():
@@ -419,7 +470,13 @@ def publish(
             ),
             "target": target,
             "max_batch_size": 1,
-            "max_input_length": input_limit,
+            "engine_max_input_length": input_limit,
+            "max_input_length": min(
+                input_limit,
+                capacity
+                - (max(8, verify_policy[1]) if draft is not None else (mtp_length or 1))
+                - 1,
+            ),
             "max_sequence_length": capacity,
             "vocab_size": vocab_size,
             "artifacts": sorted(assets),

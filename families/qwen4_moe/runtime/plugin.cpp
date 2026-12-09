@@ -81,8 +81,6 @@ class Pipeline final : public IModel,
           hidden_size_(require_int32(meta_, "hidden_size", 1, 32768)),
           input_limit_(require_int32(meta_, "max_input_length", 1, 262144)),
           tokenizer_(read_text(context.reader, "tokenizer.json"), vocab_size_) {
-        if (context.kv_cache_size_bytes != 0)
-            throw std::invalid_argument("qwen4_moe does not support --kv-cache-size");
         const auto precision = require_string(meta_, "precision");
         if (require_int32(meta_, "format", 1, 1) != 1 ||
             (precision != "bf16" && precision != "fp16") || require_string(meta_, "task") != task_)
@@ -456,6 +454,8 @@ class Pipeline final : public IModel,
 } // namespace trtmc::qwen4_moe
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("qwen4_moe does not support --kv-cache-size");
     if (context.reader.find_section("edge_llm.json")) {
 #ifdef TRTMC_QWEN4_EDGE
         return trtmc::qwen4_moe::edge_llm::create(context.reader);

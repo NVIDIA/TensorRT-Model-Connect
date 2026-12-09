@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import re
 import shutil
+import stat
 
 from .checkpoint import SafetensorsCheckpoint
 from .config import Qwen4MoeConfig, _load_json_strict, load_config
@@ -197,15 +200,50 @@ def _validate_tokenizer_and_specials(tokenizer_path: Path, cfg: Qwen4MoeConfig) 
     return ids
 
 
+def _notice_bytes(folder: Path, name: str) -> bytes | None:
+    # HF snapshots use relative links to immutable objects in this repo's blobs
+    # directory. Never package the contents of an arbitrary external link.
+    folder = folder.resolve(strict=True)
+    path = folder / name
+    if path.is_symlink():
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(folder):
+            cache_blobs = folder.parent.parent / "blobs"
+            if not (
+                folder.parent.name == "snapshots"
+                and folder.parent.parent.name.startswith("models--")
+                and re.fullmatch(r"[a-f0-9]{40}", folder.name)
+                and path.parent == cache_blobs
+                and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", path.name)
+            ):
+                raise ValueError(f"Checkpoint notice points outside its model directory: {name}")
+    elif not path.exists():
+        return None
+    expected = path.lstat()
+    if not stat.S_ISREG(expected.st_mode):
+        raise ValueError(f"Checkpoint notice must be a regular file: {name}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as source:
+        if not os.path.samestat(expected, os.fstat(source.fileno())):
+            raise ValueError(f"Checkpoint notice must be a regular file: {name}")
+        return source.read()
+
+
 def _write_notices(writer, model_dir: Path, draft_dir: Path | None) -> None:
     writer.add_bytes("notices/qwen4_moe.txt", Path(__file__).with_name("NOTICE").read_bytes())
     for folder, role in ((model_dir, "checkpoint"), (draft_dir, "draft")):
         if folder is None:
             continue
         for name in ("LICENSE", "NOTICE", "README.md"):
-            notice = folder / name
-            if notice.is_file():
-                writer.add_bytes(f"notices/{role}/{name}", notice.read_bytes())
+            contents = _notice_bytes(folder, name)
+            if contents is not None:
+                writer.add_bytes(f"notices/{role}/{name}", contents)
 
 
 def build(request, writer) -> None:
@@ -283,7 +321,11 @@ def build(request, writer) -> None:
             raise ValueError("Qwen4-MoE DFlash2 requires FP16 and an eight-row verification profile")
         draft = DFlash2Config.from_dict(
             _load_json_strict(Path(draft_dir) / "config.json"),
-            _load_json_strict(model_dir / "config.json")["text_config"],
+            {
+                "hidden_size": cfg.text.hidden_size,
+                "vocab_size": cfg.text.vocab_size,
+                "num_hidden_layers": cfg.text.num_hidden_layers,
+            },
         )
     verbose = bool(request.verbose)
 

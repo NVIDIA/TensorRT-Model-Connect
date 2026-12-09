@@ -35,7 +35,7 @@ class LexicalTable {
     std::size_t num_heads() const noexcept { return num_heads_; }
 
   private:
-    const BundleReader& bundle_;
+    BundleReader bundle_; // Copies retain the original validated file handle.
     std::vector<std::uint16_t> fp16_lut_;
     std::uint64_t bytes_{0};
     std::size_t head_dim_{0};

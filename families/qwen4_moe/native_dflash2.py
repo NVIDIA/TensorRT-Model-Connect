@@ -109,8 +109,20 @@ def build_draft_engine(config, weights, max_cache_length, *, verbose=False):
     feature_width = len(config.feature_layers) * h
     embeddings = network.add_input("inputs_embeds", trt.float16, (rows, h))
     positions = network.add_input("draft_positions", trt.int32, (rows,))
-    features = network.add_input("target_hidden", trt.float16, (capacity, feature_width))
-    mask = network.add_input("draft_attention_mask", trt.float32, (rows, capacity + rows))
+    features = network.add_input("target_hidden", trt.float16, (-1, feature_width))
+    context_positions = network.add_input("context_positions", trt.int32, (-1,))
+    mask = network.add_input("draft_attention_mask", trt.float32, (rows, -1))
+    # Only committed rows visible to the earliest proposal can affect a draft.
+    max_context = min(capacity, config.window - 1)
+    typical = min(128, max_context)
+    profile = builder.create_optimization_profile()
+    for name, shape in (
+        ("target_hidden", lambda n: (n, feature_width)),
+        ("context_positions", lambda n: (n,)),
+        ("draft_attention_mask", lambda n: (rows, n + rows)),
+    ):
+        profile.set_shape(name, shape(1), shape(typical), shape(max_context))
+    build_config.add_optimization_profile(profile)
 
     def constant(value, dtype=np.float32):
         value = np.asarray(value, dtype=dtype)
@@ -145,14 +157,11 @@ def build_draft_engine(config, weights, max_cache_length, *, verbose=False):
 
     cos, sin = rotary_tables(config.raw, dim, capacity + rows)
     cosine, sine = constant(cos), constant(sin)
-    context_positions = constant(np.arange(capacity), np.int32)
 
     def rotate(value, nrows, nheads, pos):
         x = reshape(cast(value, trt.float32), (nrows, nheads, dim))
-        left = network.add_slice(x, (0, 0, 0), (nrows, nheads, dim // 2), (1, 1, 1)).get_output(0)
-        right = network.add_slice(
-            x, (0, 0, dim // 2), (nrows, nheads, dim // 2), (1, 1, 1)
-        ).get_output(0)
+        left = network.add_gather(x, constant(np.arange(dim // 2), np.int32), 2).get_output(0)
+        right = network.add_gather(x, constant(np.arange(dim // 2, dim), np.int32), 2).get_output(0)
         c = reshape(network.add_gather(cosine, pos, 0).get_output(0), (nrows, 1, dim // 2))
         s = reshape(network.add_gather(sine, pos, 0).get_output(0), (nrows, 1, dim // 2))
         a = binary(
@@ -171,7 +180,7 @@ def build_draft_engine(config, weights, max_cache_length, *, verbose=False):
 
     def head_norm(value, weight, nrows, nheads):
         return reshape(
-            norm(reshape(value, (nrows * nheads, dim)), weight, dim), (nrows, nheads * dim)
+            norm(reshape(value, (-1, dim)), weight, dim), (nrows, nheads * dim)
         )
 
     def head_rows(value, nrows, nheads):
@@ -257,20 +266,20 @@ def build_draft_engine(config, weights, max_cache_length, *, verbose=False):
         )
         v = project(normalized, "v_proj", kv * dim)
         context_k = head_norm(
-            project(fused, "k_proj", kv * dim, capacity),
+            project(fused, "k_proj", kv * dim, -1),
             weights[f"{attn}.k_norm.weight"],
-            capacity,
+            -1,
             kv,
         )
-        context_v = project(fused, "v_proj", kv * dim, capacity)
+        context_v = project(fused, "v_proj", kv * dim, -1)
         q = rotate(q, rows, heads, positions)
         k = rotate(k, rows, kv, positions)
-        context_k = rotate(context_k, capacity, kv, context_positions)
+        context_k = rotate(context_k, -1, kv, context_positions)
         keys = network.add_concatenation([context_k, k])
         keys.axis = 0
         values = network.add_concatenation([context_v, v])
         values.axis = 0
-        group, total = heads // kv, capacity + rows
+        group, total = heads // kv, -1
         q = reshape(cast(head_rows(q, rows, heads), trt.float32), (kv, group, rows, dim))
         k = reshape(
             cast(head_rows(keys.get_output(0), total, kv), trt.float32), (kv, 1, total, dim)

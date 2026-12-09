@@ -11,7 +11,7 @@
   "testcases": [
     {
       "name": "qwen4-35b-a3b-fp16-image",
-      "premerge": false,
+      "premerge": true,
       "test_image": "data/test_img.jpeg",
       "prompt": "What color is the car? Answer with one word.",
       "expected_answer": "white",
@@ -21,7 +21,7 @@
     },
     {
       "name": "qwen4-35b-a3b-fp16-mtp-image",
-      "premerge": false,
+      "premerge": true,
       "test_image": "data/test_img.jpeg",
       "prompt": "What color is the car? Answer with one word.",
       "expected_answer": "white",
@@ -34,7 +34,7 @@
     },
     {
       "name": "qwen4-35b-a3b-fp16-dflash2-chain-image",
-      "premerge": false,
+      "premerge": true,
       "test_image": "data/test_img.jpeg",
       "prompt": "What color is the car? Answer with one word.",
       "expected_answer": "white",

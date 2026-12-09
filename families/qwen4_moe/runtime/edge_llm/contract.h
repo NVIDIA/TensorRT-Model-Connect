@@ -21,8 +21,16 @@ namespace trtmc::qwen4_moe::edge_llm {
 inline constexpr const char* kRelease = "0.12.1";
 inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
 
+inline int decode_reserve(const nlohmann::json& m) {
+    if (m.at("execution_variant") == "dflash")
+        return std::max(8, m.value("verify_nodes", 8));
+    return m.at("execution_variant") == "mtp" ? m.at("mtp_seq_len").get<int>() : 1;
+}
+
 inline void validate_marker(const nlohmann::json& m, const BundleInfo& info) {
     const auto& task = info.task;
+    const int input = m.at("max_input_length").get<int>();
+    const int engine_input = m.value("engine_max_input_length", input);
     if (info.family != "qwen4_moe" || info.backend != "trt" ||
         (task != "text_continuation" && task != "images_text_to_text" &&
          task != "video_text_to_text") ||
@@ -35,18 +43,18 @@ inline void validate_marker(const nlohmann::json& m, const BundleInfo& info) {
          m.at("execution_variant") != "dflash") ||
         (m.at("execution_variant") == "mtp" &&
          (!m.at("mtp_seq_len").is_number_integer() || m.at("mtp_seq_len") < 2 ||
-          m.at("mtp_seq_len") > 16 || m.at("mtp_seq_len") > m.at("max_input_length"))) ||
+          m.at("mtp_seq_len") > 16 || m.at("mtp_seq_len") > engine_input)) ||
         m.at("max_batch_size") != 1 || !m.at("artifacts").is_array() ||
         m.at("vocab_size").get<int>() < 1 || m.at("max_input_length").get<int>() < 1 ||
-        m.at("max_sequence_length").get<int>() <= m.at("max_input_length").get<int>())
+        engine_input < input || m.at("max_sequence_length").get<int>() <= engine_input)
         throw std::runtime_error("Invalid Qwen4-MoE Edge bundle contract");
     if (m.at("execution_variant") == "dflash") {
         if ((m.contains("draft_top_k") && !m.at("draft_top_k").is_number_integer()) ||
             (m.contains("verify_nodes") && !m.at("verify_nodes").is_number_integer()))
             throw std::runtime_error("Invalid Qwen4-MoE Edge DFlash2 profile types");
         int k = m.value("draft_top_k", 1), n = m.value("verify_nodes", 8);
-        if (k < 1 || k > 16 || n <= k || n > 64 || n > m.at("max_input_length").get<int>() ||
-            (k == 1 && n != 8) || (k > 1 && m.at("weight_format") != "nvfp4"))
+        if (k < 1 || k > 16 || n <= k || n > 64 || n > engine_input || (k == 1 && n != 8) ||
+            (k > 1 && m.at("weight_format") != "nvfp4"))
             throw std::runtime_error("Invalid Qwen4-MoE Edge DFlash2 profile limits");
     }
 }

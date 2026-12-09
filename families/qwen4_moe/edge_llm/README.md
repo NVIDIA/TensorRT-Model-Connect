@@ -2,17 +2,28 @@
 
 Use the family command for single-GPU Qwen4-35B-A3B. A matching Edge 0.12.1
 C++ SDK, plugin and Python builder enable checkpoint-direct offload. The Python
-builder can be installed from the published package or the tagged source. If
-it is in a separate environment, pass its interpreter using
-`--edge-builder-python /path/to/env/bin/python`. Installing Python alone does
-not install the Model Connect family runtime or a matching native SDK.
+uses Transformers 5.17.0, while Model Connect uses 5.2.0. Install the
+[matching native SDK](../../../cmake/edge_llm/README.md) for your runner
+and use a separate Python environment for the Edge tools. For example:
+
+```sh
+python3 -m venv "$HOME/.venvs/edge0121"
+EDGE_PYTHON="$HOME/.venvs/edge0121/bin/python"
+"$EDGE_PYTHON" -m pip install 'tensorrt-edgellm[builder]==0.12.1'
+```
+
+Install TensorRT in that environment at the version used by the native SDK.
+For ONNX, install the matching `tensorrt-edgellm[onnx]==0.12.1` extra there
+as well. A builder installed from the official v0.12.1 source can be used
+instead of the wheel. Installing Python packages alone does not supply the
+Model Connect runtime.
 
 ```sh
 trtmc qwen4_moe build "$FP16_MODEL" --task images_text_to_text \
-  --precision fp16 --max-sequence-length 4096 -o model.bundle
+  --edge-builder-python "$EDGE_PYTHON" --precision fp16 --max-sequence-length 4096 -o model.bundle
 
 trtmc qwen4_moe build "$NVFP4_MODEL" --task images_text_to_text \
-  --precision fp16 --quantization nvfp4 --max-sequence-length 4096 -o mixed.bundle
+  --edge-builder-python "$EDGE_PYTHON" --precision fp16 --quantization nvfp4 --max-sequence-length 4096 -o mixed.bundle
 ```
 
 Use the original `Qwen/Qwen4-35B-A3B` for the first command and
@@ -83,3 +94,14 @@ two animals in the correct order for both the forward and reversed clips.
 Only checkpoint-direct DFlash2 chain matched the stored reference token IDs
 for both clips, and none matched the raw-text control token-for-token. These
 video profiles are runnable but not accuracy-qualified.
+
+The engine input profile and the usable prompt limit are not identical. Edge
+reserves one KV slot for ordinary decoding, the verification width for MTP,
+and the larger of the eight-row draft block and verification width for DFlash2.
+A request also needs space for at least one output token. For a 4096-slot
+ordinary bundle, a 4094-token prefix therefore permits one output token.
+
+Native supports full-vocabulary temperature sampling. The Edge 0.12.1
+sampler treats `temperature=1`, `top_k=0` and `top_p=1` as greedy. That
+full-vocabulary sampling request is rejected rather than silently changed to greedy or
+truncated to a fixed top-k distribution.

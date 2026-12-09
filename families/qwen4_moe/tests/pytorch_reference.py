@@ -110,6 +110,7 @@ def preprocess_frames_reference(
     cfg: Qwen4MoeConfig,
     *,
     video: bool,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, tuple[int, int, int]]:
     """Preprocess RGB uint8 HWC frames into Qwen4 visual patches ``[N_patches, patch_width]``."""
     vis = cfg.vision
@@ -135,12 +136,14 @@ def preprocess_frames_reference(
 
     from PIL import Image
 
+    if dtype is None:
+        dtype = torch.float16 if cfg.mixed_nvfp4 else torch.bfloat16
     resized: list[torch.Tensor] = []
     for frame in frames_rgb:
         pil_img = Image.fromarray(np.array(frame, dtype=np.uint8, copy=True), mode="RGB")
         pil_res = pil_img.resize((dst_w, dst_h), Image.Resampling.BICUBIC)
         t = torch.from_numpy(np.array(pil_res, dtype=np.float32, copy=True)).permute(2, 0, 1) / 255.0
-        r = ((t - mean) / std).to(torch.float16 if cfg.mixed_nvfp4 else torch.bfloat16)
+        r = ((t - mean) / std).to(dtype)
         resized.append(r)
     while len(resized) % vis.temporal_patch_size != 0:
         resized.append(resized[-1])
@@ -160,10 +163,13 @@ def preprocess_frames_reference(
 class Qwen4MoeReference:
     """Layer-lazy PyTorch reference for Qwen4MoeForConditionalGeneration."""
 
-    def __init__(self, model_dir: Path, device: str | torch.device = "cuda") -> None:
+    def __init__(self, model_dir: Path, device: str | torch.device = "cuda", *,
+                 precision: str | None = None) -> None:
         self.model_dir = Path(model_dir)
         self.cfg = load_config(self.model_dir)
-        self.compute_dtype = torch.float16 if self.cfg.mixed_nvfp4 else torch.bfloat16
+        if precision is None:
+            precision = "fp16" if self.cfg.mixed_nvfp4 else "bf16"
+        self.compute_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[precision]
         self.device = torch.device(device)
         self._ckpt = SafetensorsCheckpoint(self.model_dir)
         self._ckpt.__enter__()
@@ -279,7 +285,7 @@ class Qwen4MoeReference:
             prefix = f"model.language_model.layers.{self.cfg.text.ple_layer_ids[0] - 1}.ple.ple_embedding."
             scale = float(self._ckpt.array(prefix + "ngram_embedding.weight_scale").item())
             return rows.half() * torch.tensor(scale, dtype=torch.float16, device=self.device)
-        return _bf16_tensor(shaped, self.device)
+        return _bf16_tensor(shaped, self.device).to(self.compute_dtype)
 
     @torch.no_grad()
     def encode_visual(self, patches: torch.Tensor, grid_thw: tuple[int, int, int]) -> torch.Tensor:
@@ -570,8 +576,8 @@ class Qwen4MoeReference:
                     act = F.silu(gate.float()).half() * up
                     e_out = self._mixed_projection(act, prefix + "down_proj.").float()
                 else:
-                    gu_w = _bf16_tensor(gu_mmap[eid], self.device).float()
-                    dn_w = _bf16_tensor(dn_mmap[eid], self.device).float()
+                    gu_w = _bf16_tensor(gu_mmap[eid], self.device).to(self.compute_dtype).float()
+                    dn_w = _bf16_tensor(dn_mmap[eid], self.device).to(self.compute_dtype).float()
                     g_val, u_val = F.linear(tok_x, gu_w).chunk(2, dim=-1)
                     act = (F.silu(g_val) * u_val).to(self.compute_dtype).float()
                     e_out = F.linear(act, dn_w).to(self.compute_dtype).float()

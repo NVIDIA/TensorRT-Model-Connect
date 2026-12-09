@@ -41,9 +41,9 @@ std::vector<std::uint16_t> run_experts(ITrtModule& module, const ExpertGeometry&
     const auto n_experts = static_cast<std::size_t>(geom.num_experts);
     const std::int64_t inter = geom.moe_intermediate_size;
 
-    if (!tokens.data || !selected.data || tokens.dtype != geom.dtype ||
-        selected.dtype != DType::kInt32 || tokens.shape.size() != 2 || tokens.shape[0] < 1 ||
-        tokens.shape[1] != geom.hidden_size ||
+    if ((geom.dtype != DType::kFloat16 && geom.dtype != DType::kBFloat16) || !tokens.data ||
+        !selected.data || tokens.dtype != geom.dtype || selected.dtype != DType::kInt32 ||
+        tokens.shape.size() != 2 || tokens.shape[0] < 1 || tokens.shape[1] != geom.hidden_size ||
         selected.shape != std::vector<std::int64_t>{tokens.shape[0], geom.num_experts_per_tok})
         throw std::invalid_argument("Invalid Qwen4-MoE expert routing tensors");
 
