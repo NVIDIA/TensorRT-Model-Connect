@@ -3,7 +3,7 @@
   "hf_id": "FunAudioLLM/Fun-ASR-Nano-2512-hf",
   "hf_revision": "7ef6cafdc445b5beff0b730cbeb51952c793ca6e",
   "family": "fun_asr_nano",
-  "task": "transcription",
+  "task": "speech_transcription",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "trust_remote_code": false,
@@ -11,6 +11,8 @@
   "testcases": [{
     "name": "fun-asr-nano-2512-fp32",
     "premerge": true,
+    "test_input_audio": "data/utterance.wav",
+    "language": "auto",
     "reference_precision": "fp32",
     "feature_capacity": 67,
     "max_new_tokens": 32,

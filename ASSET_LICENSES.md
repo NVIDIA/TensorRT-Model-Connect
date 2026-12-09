@@ -297,6 +297,9 @@ stored at:
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
 - `families/xcodec/tests/data/speech_16k_mono.wav`
 
+`families/fun_asr_nano/tests/data/utterance.wav` contains frames 24000 through
+55999 of the same 16 kHz recording and uses the same license.
+
 The PersonaPlex fixture contains the same maintainer-owned spoken recording,
 converted to mono 24 kHz float32 for official-reference regression tests:
 

@@ -52,23 +52,27 @@ def checkpoint():
     )
 
 
-def fixtures():
+def fixtures(case):
     with wave.open(str(Path(__file__).parent / "data/speech_16k_mono.wav")) as f:
         assert f.getframerate() == 16000 and f.getnchannels() == 1 and f.getsampwidth() == 2
         voice = np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.float32) / 32768
+    with wave.open(str(Path(__file__).parent / case["test_input_audio"])) as f:
+        assert (f.getframerate(), f.getnchannels(), f.getsampwidth()) == (16000, 1, 2)
+        utterance = np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.float32) / 32768
+    np.testing.assert_array_equal(utterance, voice[24000:56000])
     tone = (np.sin(np.arange(64000, dtype=np.float64) * 2 * np.pi * 220 / 16000) * 0.2).astype(
         np.float32
     )
     values = [
-        voice[24000:56000],
+        utterance,
         voice[32000:48000],
-        voice[24000:56000],
+        utterance,
         np.zeros(400, np.float32),
         tone,
         voice[32000:48000],
-        voice[24000:56000],
+        utterance,
     ]
-    languages = ["", "", "en", "", "zh", "ja", ""]
+    languages = [case["language"], "", "en", "", "zh", "ja", case["language"]]
     audio = [
         np.rint(np.clip(x, -1, 1) * 32767).astype("<i2").astype(np.float32) / np.float32(32768)
         for x in values
@@ -81,6 +85,7 @@ def reference(root, audio, languages, case, tmp_path):
     import torch
     from transformers import FunAsrNanoForConditionalGeneration, FunAsrNanoProcessor
     from families.fun_asr_nano.model import tokenizer_contract
+    from families.fun_asr_nano.reference.adapter import processor_language
 
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -99,16 +104,17 @@ def reference(root, audio, languages, case, tmp_path):
     results = []
     with torch.inference_mode():
         for i, (values, language) in enumerate(zip(audio, languages)):
+            language = processor_language(language)
             inputs = processor.apply_transcription_request(
                 values,
-                language=language or None,
+                language=language,
                 audio_kwargs={"padding": "max_length", "max_length": case["feature_capacity"]},
                 return_tensors="pt",
             )
             inputs.pop("num_audio_tokens", None)
             assert inputs["input_features"].shape == (1, case["feature_capacity"], 560)
             frames = int(inputs["input_features_mask"].sum())
-            prompt = contract["prefixes"][language] + [151646] * frames + contract["suffix"]
+            prompt = contract["prefixes"][language or ""] + [151646] * frames + contract["suffix"]
             assert inputs["input_ids"][0].tolist() == prompt
             np.savez(
                 tmp_path / f"reference-{i}.npz",
@@ -144,13 +150,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "fun_asr_nano_e2e", "fun_asr_nano_frontend"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_fun_asr_nano.so").is_file()
-    audio, languages = fixtures()
+    audio, languages = fixtures(case)
     record_evidence(
         "inputs",
         dict(
@@ -215,7 +217,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "fun_asr_nano_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(native_build / "test_fun_asr_nano_sdk_cpp"), str(bundle), str(runtime), str(inputs)]
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
