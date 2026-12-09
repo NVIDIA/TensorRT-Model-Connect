@@ -40,6 +40,19 @@ install(TARGETS trtmc_model_mamba
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_mamba_sdk ../tests/cpp/sdk_consumer.c ../tests/cpp/sdk_consumer.cpp)
+  target_link_libraries(test_mamba_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_mamba_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_mamba test_mamba_sdk)
+
+  add_executable(test_mamba_task_contract ../tests/cpp/test_task_contract.cpp)
+  target_include_directories(test_mamba_task_contract PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_mamba_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_mamba_task_contract PRIVATE trtmc_model_mamba trtmc_core)
+  set_target_properties(test_mamba_task_contract PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME mamba_task_contract COMMAND test_mamba_task_contract)
+  set_tests_properties(mamba_task_contract PROPERTIES LABELS cpu)
+
   set(test_name test_mamba_recurrent_output_initializers)
   add_executable(${test_name}
     ${PROJECT_SOURCE_DIR}/families/mamba/tests/cpp/${test_name}.cpp
