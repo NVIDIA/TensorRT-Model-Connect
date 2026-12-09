@@ -344,8 +344,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build a GLM-ASR bundle using the family-owned encoder and decoder."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("GLM-ASR does not support MTP speculative decoding")
-    if request.task != "transcription":
-        raise ValueError("glmasr supports only task=transcription")
+    if request.task != "speech_transcription":
+        raise ValueError("glmasr supports only task=speech_transcription")
     if request.max_batch_size != 1 or request.context_parallel_size != 1:
         raise ValueError("glmasr supports only batch=1 and context_parallel_size=1")
     if request.quantization not in {None, "none", "fp8"}:

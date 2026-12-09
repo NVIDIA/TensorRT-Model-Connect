@@ -1,11 +1,18 @@
 # GLM-ASR
 
 This family builds GLM-ASR (`zai-org/GLM-ASR-Nano-2512` in the manifests) for
-the `transcription` task. GLM-ASR pairs a Whisper-style audio encoder with a
+the `speech_transcription` task. GLM-ASR pairs a Whisper-style audio encoder with a
 Llama decoder: a two-layer projector maps stacked encoder frames into the
 decoder embedding space, and those embeddings replace the audio token positions
 in the prompt. The bundle holds an audio encoder engine and a decoder engine.
 The manifests build fp16 with a maximum sequence length of 1024.
+
+The public C11 and C++17 clients request `speech_transcription` version 1.
+Pass interleaved mono FP32 audio and its sample rate. An omitted rate uses the
+bundle's mel sample rate (16 kHz for GLM-ASR-Nano). The checkpoint infers
+the language from the audio. Omit the source-language hint. The greedy
+`max_output_tokens` defaults to 224. The result owns the transcript and token
+IDs. Rebuild older `transcription` bundles for this Task.
 
 ## Quantization
 

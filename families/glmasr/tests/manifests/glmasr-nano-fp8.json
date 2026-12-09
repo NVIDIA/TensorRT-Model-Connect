@@ -4,7 +4,7 @@
   "hf_revision": "61ba4e0b3309b6656edea3e93e419f7bd5c61957",
   "bundle": "glmasr-nano-fp8.bundle",
   "family": "glmasr",
-  "task": "transcription",
+  "task": "speech_transcription",
   "precision": "fp16",
   "quantization": "fp8",
   "max_sequence_length": 1024,

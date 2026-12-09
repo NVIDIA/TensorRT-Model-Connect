@@ -15,7 +15,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "glmasr"
-TASKS = frozenset({"transcription"})
+TASKS = frozenset({"speech_transcription"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -360,4 +360,20 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
-    _assert_contract(actual, expected, _thresholds(case_name))
+    thresholds = _thresholds(case_name)
+    _assert_contract(actual, expected, thresholds)
+    pcm, rate = _read_pcm16_wav(_asset(case["test_input_audio"]))
+    pcm_file = tmp_path / "samples.f32"
+    pcm.tofile(pcm_file)
+    consumer = (runtime_root / "test_glmasr_sdk_transcription").resolve()
+    if (runtime_root / "CMakeCache.txt").is_file() and os.access(runtime_root, os.W_OK):
+        subprocess.run(["cmake", "--build", str(runtime_root), "--target", consumer.name], check=True)
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native SDK consumer: {consumer}"
+    run = subprocess.run(
+        [str(consumer), str(bundle), str(runtime_root), str(pcm_file), str(rate), str(case["max_new_tokens"])],
+        check=True, capture_output=True, text=True, timeout=int(case.get("runtime_timeout_s", 3600)),
+    )
+    sdk = json.loads(run.stdout)
+    assert sdk["text"] == actual["text"]
+    assert sdk["token_ids"] == actual["token_ids"]
+    _assert_contract(sdk, expected, thresholds)
