@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("LayoutLMv2Model",),
     tasks=("document_words_to_token_features",),
     default_task="document_words_to_token_features",
-    default_precision="fp32",
+    default_precision="fp16",
 )

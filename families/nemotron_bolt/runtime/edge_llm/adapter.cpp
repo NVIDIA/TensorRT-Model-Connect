@@ -181,24 +181,23 @@ class Stream {
 std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime>
 make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStream_t stream) {
     using Runtime = trt_edgellm::rt::LLMInferenceRuntime;
-    const auto media = marker.at("task") == IVisionLanguageGeneration::kTask
-                           ? (fs::path(artifacts.engine()) / "visual").string()
-                           : "";
-    const auto variant = marker.value("execution_variant", "autoregressive");
-    if (variant == "lilicorr") {
-        trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
+    trt_edgellm::rt::DeploymentOptions options{};
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    options.engineDir = artifacts.engine();
+    options.checkpointDir = artifacts.checkpoint();
+    if (marker.at("task") == IVisionLanguageGeneration::kTask)
+        options.multimodalEngineDir = (fs::path(artifacts.engine()) / "visual").string();
+    if (marker.at("execution_variant") == "lilicorr") {
+        auto& drafting = options.draftingConfig.emplace();
         drafting.draftTopK = 1;
         drafting.draftingStep = 1;
         drafting.proposalTokens = 7;
         drafting.verifyTokens = 8;
-        return std::make_unique<Runtime>(
-            artifacts.engine(), media, std::unordered_map<std::string, std::string>{}, drafting,
-            stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(),
-            (fs::path(artifacts.checkpoint()) / "draft").string());
+        options.draftCheckpointDir = (fs::path(artifacts.checkpoint()) / "draft").string();
     }
-    return std::make_unique<Runtime>(artifacts.engine(), media,
-                                     std::unordered_map<std::string, std::string>{}, stream,
-                                     trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+    return std::make_unique<Runtime>(std::move(options), stream);
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.

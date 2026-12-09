@@ -574,12 +574,13 @@ def test_active_pi_runner_owns_sdk(tmp_path, monkeypatch):
     standalone = tmp_path / "standalone"
     receipt = Path("share/trtmc/edge-llm.json")
     (standalone / receipt).parent.mkdir(parents=True)
-    (standalone / receipt).write_text('{"version":"0.12.0"}')
+    (standalone / receipt).write_text('{"version":"0.12.1"}')
     monkeypatch.setattr(tensorrt_model_connect.__spec__, "origin", str(installed / "__init__.py"))
     monkeypatch.setattr(builder, "cmake_prefixes", lambda: [standalone])
 
     # A native-only packaged runner cannot load an Edge bundle for the standalone DSO.
     assert builder._sdk_prefix() == installed
+    # A newer standalone SDK must not override an older packaged runtime either.
     (installed / receipt).parent.mkdir(parents=True)
     (installed / receipt).write_text('{"version":"0.12.0"}')
     assert builder._sdk_prefix() == installed

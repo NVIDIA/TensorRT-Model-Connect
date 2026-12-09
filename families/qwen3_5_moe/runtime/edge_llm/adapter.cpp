@@ -216,6 +216,15 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     const auto media =
         marker.at("task") == IVisionLanguageGeneration::kTask ? artifacts.engine() : "";
     const auto variant = marker.value("execution_variant", "autoregressive");
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.multimodalEngineDir = media;
+    options.checkpointDir = artifacts.checkpoint();
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+#endif
     if (variant == "dflash" || variant == "dflash_ddtree" || variant == "jetspec" ||
         variant == "mtp") {
         trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
@@ -232,16 +241,25 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
         if (variant != "mtp")
             drafting.dflashBlockSize = 16;
 #endif
+        const auto draft = variant == "mtp" || artifacts.checkpoint().empty()
+                               ? ""
+                               : (fs::path(artifacts.checkpoint()) / "draft").string();
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+        options.draftingConfig = drafting;
+        options.draftCheckpointDir = draft;
+#else
         return std::make_unique<Runtime>(
             artifacts.engine(), media, std::unordered_map<std::string, std::string>{}, drafting,
-            stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(),
-            variant == "mtp" || artifacts.checkpoint().empty()
-                ? ""
-                : (fs::path(artifacts.checkpoint()) / "draft").string());
+            stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(), draft);
+#endif
     }
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+    return std::make_unique<Runtime>(std::move(options), stream);
+#else
     return std::make_unique<Runtime>(artifacts.engine(), media,
                                      std::unordered_map<std::string, std::string>{}, stream,
                                      trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.

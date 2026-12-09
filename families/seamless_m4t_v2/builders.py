@@ -7,9 +7,16 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Work dtype per build precision: (TensorRT type, NumPy type, attention mask value).
+# fp16 uses a mask value whose double (causal plus padding) still fits in float16.
+WORK_DTYPES = {
+    "fp32": (trt.float32, np.float32, -1e9),
+    "fp16": (trt.float16, np.float16, -3e4),
+}
+
 
 class Graph:
-    def __init__(self, weights, verbose, quant=None):
+    def __init__(self, weights, verbose, quant=None, precision="fp32"):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -20,12 +27,25 @@ class Graph:
         self.options.clear_flag(trt.BuilderFlag.TF32)
         self.weights = weights
         self.quant = quant
+        self.dtype, self.np_dtype, self.mask_value = WORK_DTYPES[precision]
+        # Converted constants must stay alive until the engine is built.
+        self.keep = []
         if quant is not None:
             quant.configure(self.options)
 
     def const(self, x):
-        x = np.ascontiguousarray(x, dtype=np.float32)
+        x = self._work(x)
         return self.net.add_constant(x.shape, x).get_output(0)
+
+    def _work(self, x):
+        x = np.ascontiguousarray(x, dtype=self.np_dtype)
+        self.keep.append(x)
+        return x
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape):
         layer = self.net.add_shuffle(x)
@@ -46,7 +66,12 @@ class Graph:
             def matmul(network, value):
                 return self.quant.matmul(network, value, name, weight)
 
-        return g.add_linear(self.net, x, weight, self.weights.get(name + ".bias"), matmul=matmul)
+        else:
+            weight = self._work(weight)
+        bias = self.weights.get(name + ".bias")
+        if bias is not None:
+            bias = self._work(bias.reshape(1, -1))
+        return g.add_linear(self.net, x, weight, bias, dtype=self.np_dtype, matmul=matmul)
 
     def norm(self, x, name, eps):
         return g.add_layer_norm(

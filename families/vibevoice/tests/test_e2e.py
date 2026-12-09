@@ -58,14 +58,17 @@ DEFAULT_THRESHOLDS = {
     # Length: the official bfloat16 length moves with the GPU's rounding as well
     # (dialogue: 52 and 43 frames on two GPU models, against 58 in float32; all
     # say the whole script), so the native length is compared with the span of
-    # the official bfloat16 and float32 lengths. Measured on 7 healthy runs on
-    # two GPU models: at most 1.07 (dialogue 61 against [43, 58]: 1.05, where
-    # native against official bfloat16 alone gives 1.42); a synthesis cut to half
-    # its length: 1.43.
+    # the official bfloat16 and float32 lengths. Measured on 18 healthy GB300
+    # single-speaker builds against [45, 47]: 45-59 frames (ratio up to 1.2553,
+    # all zero word errors and clean EOS); across 10 seeds on the same prompt,
+    # official bfloat16 vs float32 reaches 1.2885 (52 vs 67). Defective
+    # controls: late burst 1.3226 (41 vs [31, 31]), half-cut dialogue 1.4333,
+    # dropped second sentence 1.4516 (31 frames), half-cut single 1.8750 (24
+    # frames), broken guidance 5.6250 (8 frames).
     "bf16_prefix_frames": 4,
     "bf16_min_prefix_snr_db": 20.0,
     "bf16_max_drift_excess_db": 6.0,
-    "bf16_max_frame_count_ratio": 1.25,
+    "bf16_max_frame_count_ratio": 1.30,
     "max_asr_edit_distance": 0.2,
     "min_rms": 0.005,
 }
@@ -993,6 +996,24 @@ def test_bf16_length_is_judged_against_the_official_length_span(monkeypatch) -> 
     # fails the gate, and only that check.
     for native in (30, 150):
         checks, error = _contract(monkeypatch, "bf16", native=native, reference=43, fp32=58)
+        assert error is not None, native
+        assert [name for name, check in checks.items() if not check["passed"]] == [
+            "frame_count_ratio"
+        ], native
+
+
+def test_bf16_single_length_calibration_accepts_healthy_tail_and_rejects_defects(
+    monkeypatch,
+) -> None:
+    # Healthy unconditioned single-speaker tail (59 frames vs official [45, 47]: 1.2553)
+    # passes the calibrated 1.30 bound while truncation and runaway defects still fail.
+    checks, error = _contract(monkeypatch, "bf16", native=59, reference=45, fp32=47)
+    assert error is None
+    assert checks["frame_count_ratio"]["actual"] == pytest.approx(59 / 47)
+    # Truncation (half-cut 24, dropped second sentence 31, below lower bound 34) and
+    # runaway / non-stopping tails (above upper bound 62, runaway 120) fail only length.
+    for native in (24, 31, 34, 62, 120):
+        checks, error = _contract(monkeypatch, "bf16", native=native, reference=45, fp32=47)
         assert error is not None, native
         assert [name for name, check in checks.items() if not check["passed"]] == [
             "frame_count_ratio"

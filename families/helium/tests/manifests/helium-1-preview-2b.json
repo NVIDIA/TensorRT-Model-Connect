@@ -1,0 +1,20 @@
+{
+  "name": "helium-1-preview-2b",
+  "hf_id": "kyutai/helium-1-preview-2b",
+  "hf_revision": "645c94758493d06ba1b4706c5674d6510e3a84cb",
+  "trust_remote_code": false,
+  "family": "helium",
+  "task": "text_continuation",
+  "bundle": "helium-1-preview-2b.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "helium-1-preview-2b",
+      "premerge": true,
+      "input_fixture": "helium-1-preview-2b.json",
+      "max_new_tokens": 6
+    }
+  ]
+}

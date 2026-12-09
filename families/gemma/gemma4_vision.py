@@ -16,8 +16,9 @@ def spatial_rope_tables(raw: dict, capacity: int) -> tuple[np.ndarray, np.ndarra
     """Each spatial axis rotates its own half-head; row zero represents -1."""
     dim = int(raw["head_dim"])
     params = raw["rope_parameters"]
-    if dim % 4 or params.get("rope_type", "default") != "default":
-        raise NotImplementedError("Gemma4 vision requires independent default spatial RoPE")
+    # Newer Transformers serializes the original two-axis rotation as "axial".
+    if dim % 4 or params.get("rope_type", "default") not in {"default", "axial"}:
+        raise NotImplementedError("Gemma4 vision requires independent axial spatial RoPE")
     inv = float(params["rope_theta"]) ** (-np.arange(0, dim // 2, 2, dtype=np.float32) / (dim // 2))
     angles = np.arange(-1, capacity, dtype=np.float32)[:, None] * inv
     angles = np.concatenate((angles, angles), axis=-1)

@@ -70,7 +70,7 @@ def test_qwen2_logits_can_exceed_half_range():
     weights = {"head.weight": np.asarray([[10000.] * 8, [0.5] * 8], dtype=np.float16)}
     result = _execute(
         [[[1.] * 8]], (1, 2),
-        lambda graph, x: graph.linear(graph.cast(x, trt.float32), weights, "head"),
+        lambda graph, x: graph.linear(graph.cast(x, trt.float32), weights, "head", fp32=True),
     )
     np.testing.assert_allclose(result, [[80000., 4.]], rtol=2e-6)
 
@@ -107,7 +107,7 @@ def test_fp32_projection_keeps_norm_output_precision(norm):
 
     def projection(graph, x):
         normalized = getattr(graph, norm)(x, weights, "norm", epsilon, trt.float32)
-        return graph.linear(normalized, weights, "projection")
+        return graph.linear(normalized, weights, "projection", fp32=True)
 
     output = _execute([source.tolist()], source.shape, projection, fp32_input=True)
     rounded = expected.astype(np.float16).astype(np.float32)
@@ -115,16 +115,32 @@ def test_fp32_projection_keeps_norm_output_precision(norm):
     np.testing.assert_allclose(output, expected, rtol=1e-6, atol=1e-6)
 
 
-def test_half_projection_applies_bias_before_rounding():
+def test_half_projection_adds_bias_in_fp32():
     import numpy as np
 
     weights = {
-        "projection.weight": np.asarray([[40000., 40000.]], dtype=np.float16),
-        "projection.bias": np.asarray([-40000.], dtype=np.float16),
+        "projection.weight": np.asarray([[3000., 3000.]], dtype=np.float16),
+        "projection.bias": np.asarray([0.5], dtype=np.float16),
     }
     result = _execute(
         [[[1., 1.]]], (1, 1),
         lambda graph, x: graph.linear(x, weights, "projection", bias=True),
+        fp32_input=True,
     )
-    # The uncorrected dot product exceeds the half range. Its biased result fits.
-    np.testing.assert_array_equal(result, [[40000.]])
+    # The FP16 GEMM gives exactly 6000; 6000.5 has no FP16 value, so the bias is added in FP32.
+    np.testing.assert_array_equal(result, [[6000.5]])
+
+
+def test_projection_is_fp16_gemm_by_default():
+    import numpy as np
+
+    weights = {"projection.weight": np.ones((1, 1), dtype=np.float16)}
+    data = 1. + 2**-13
+    run = [
+        _execute([[[data]]], (1, 1), lambda graph, x: graph.linear(x, weights, "projection", fp32=fp32),
+                 fp32_input=True)
+        for fp32 in (False, True)
+    ]
+    # The FP16 GEMM rounds the input to 1.0; the FP32 GEMM keeps it.
+    np.testing.assert_array_equal(run[0], [[1.]])
+    np.testing.assert_array_equal(run[1], [[np.float32(data)]])

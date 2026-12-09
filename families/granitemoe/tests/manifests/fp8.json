@@ -1,0 +1,35 @@
+{
+  "name": "granite-3.1-3b-a800m-instruct-fp8",
+  "hf_id": "ibm-granite/granite-3.1-3b-a800m-instruct",
+  "hf_revision": "a02780686e08a03fe0d2679a293b5c74a90efa89",
+  "family": "granitemoe",
+  "task": "text_continuation",
+  "reference_precision": "bf16",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "bundle": "granite-3.1-3b-a800m-instruct-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "granite-3.1-3b-a800m-instruct-fp8-capital",
+      "premerge": true,
+      "prompt_file": "capital.txt",
+      "max_new_tokens": 8,
+      "answer_word": "paris",
+      "min_prompt_tokens": 2,
+      "teacher_forced_prompt_file": "lighthouse.txt",
+      "teacher_forced_tokens": 96
+    },
+    {
+      "name": "granite-3.1-3b-a800m-instruct-fp8-chunked-archive",
+      "premerge": true,
+      "prompt_file": "archive.txt",
+      "max_new_tokens": 8,
+      "answer_word": "green",
+      "min_prompt_tokens": 129,
+      "teacher_forced_prompt_file": "lighthouse.txt",
+      "teacher_forced_tokens": 96
+    }
+  ]
+}

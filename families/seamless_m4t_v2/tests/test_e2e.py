@@ -3,16 +3,20 @@
 
 """Pinned SeamlessM4T v2 native multilingual text translation parity.
 
-The FP32 bundle must reproduce the Hugging Face FP32 greedy tokens exactly. An
-FP8 bundle (``quantization`` in the manifest) must start with the reference's
-first ``min_equal_prefix_tokens`` tokens, end with the end-of-sequence token
-and contain the expected word of each input.
+The FP16 (default) and FP32 bundles must reproduce the Hugging Face FP32 greedy
+tokens exactly. An FP8 bundle (``quantization`` in the manifest) must start with
+the reference's first ``min_equal_prefix_tokens`` tokens, end with the
+end-of-sequence token and contain the expected word of each input; and,
+teacher-forced on the reference translation, the bundle's encoder and decoder
+plans must keep the mean KL(reference || bundle) of each input at most
+``max_guided_kl``.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -241,6 +245,85 @@ def _run_json(
         return payloads[0]
 
 
+def _bundle_sections(bundle: Path, names: tuple[str, ...]) -> dict[str, bytes]:
+    """Raw bytes of named bundle sections (magic, u64 header size, JSON section table)."""
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    with bundle.open("rb") as handle:
+        assert handle.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        (size,) = struct.unpack("<Q", handle.read(8))
+        table = json.loads(handle.read(size))["sections"]
+        start = len(BUNDLE_MAGIC) + 8 + size
+        result = {}
+        for name in names:
+            handle.seek(start + table[name]["offset"])
+            result[name] = handle.read(table[name]["length"])
+    return result
+
+
+class _GuidedEngines:
+    """The bundle's encoder and decoder plans, run teacher-forced on given decoder tokens."""
+
+    def __init__(self, bundle: Path):
+        import tensorrt as trt
+        import torch
+
+        sections = _bundle_sections(bundle, ("encoder.plan", "decoder.plan", "runtime.json"))
+        info = json.loads(sections["runtime.json"])
+        self.length, self.pad = info["sequence_length"], info["pad_id"]
+        runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+        self.engines = [
+            runtime.deserialize_cuda_engine(sections[name])
+            for name in ("encoder.plan", "decoder.plan")
+        ]
+        self.contexts = [engine.create_execution_context() for engine in self.engines]
+        self.memory = torch.zeros(self.length, info["source_width"], device="cuda")
+        self.logits = torch.zeros(1, info["vocab_size"], device="cuda")
+        self.last = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    def _ids(self, tokens):
+        import torch
+
+        count = len(tokens)
+        assert count <= self.length
+        ids = list(tokens) + [self.pad] * (self.length - count)
+        mask = [1] * count + [0] * (self.length - count)
+        positions = [
+            self.pad + 1 + index if index < count else self.pad for index in range(self.length)
+        ]
+        return [torch.tensor(v, dtype=torch.int32, device="cuda") for v in (ids, mask, positions)]
+
+    def logits_rows(self, source, decoder_tokens, rows):
+        """Logits of decoder rows ``rows`` (each sees the tokens up to that row)."""
+        import torch
+
+        stream = torch.cuda.current_stream().cuda_stream
+        ids, mask, positions = self._ids(source)
+        bound = {"input_ids": ids, "attention_mask": mask, "position_ids": positions}
+        for name, tensor in {**bound, "encoder_hidden": self.memory}.items():
+            self.contexts[0].set_tensor_address(name, tensor.data_ptr())
+        assert self.contexts[0].execute_async_v3(stream)
+        target, target_mask, target_positions = self._ids(decoder_tokens)
+        decoder = {
+            "input_ids": target,
+            "attention_mask": target_mask,
+            "position_ids": target_positions,
+            "encoder_hidden": self.memory,
+            "encoder_mask": mask,
+            "last_index": self.last,
+            "logits": self.logits,
+        }
+        for name, tensor in decoder.items():
+            self.contexts[1].set_tensor_address(name, tensor.data_ptr())
+        result = []
+        for row in rows:
+            self.last.fill_(row)
+            assert self.contexts[1].execute_async_v3(stream)
+            result.append(self.logits[0].clone())
+        torch.cuda.synchronize()
+        return torch.stack(result)
+
+
 def _equal_prefix(token_ids, expected_ids) -> int:
     count = 0
     for left, right in zip(token_ids, expected_ids):
@@ -315,6 +398,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             .eval()
             .to("cuda")
         )
+    quantized = manifest.get("quantization") not in (None, "none")
+    guided = _GuidedEngines(bundle) if quantized else None
     for item in case["inputs"]:
         tokenizer.src_lang = item["source"]
         inputs = tokenizer(item["text"], return_tensors="pt").to("cuda")
@@ -351,7 +436,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             str(case["max_new_tokens"]),
         )
         record_evidence("inputs", item)
-        quantized = manifest.get("quantization") not in (None, "none")
         if quantized:
             record_evidence(
                 "thresholds",
@@ -359,8 +443,27 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                     "token_ids": f"first {case['min_equal_prefix_tokens']} tokens equal, "
                     "ends with the end-of-sequence token",
                     "text": "contains the expected word",
+                    "guided_kl": f"mean KL(reference || bundle) <= {case['max_guided_kl']}",
                 },
             )
+            # Teacher-forced on the reference translation: the bundle's engines must give
+            # nearly the reference distribution at every step, which catches wrong
+            # activation scales in both directions (clipping and lost resolution).
+            sequence = generated[0].tolist()
+            rows = range(1, len(sequence) - 1)
+            with evidence_stage("reference"), torch.no_grad():
+                expected_logits = (
+                    reference(**inputs, decoder_input_ids=generated[:, : len(sequence)])
+                    .logits[0, 1 : len(sequence) - 1]
+                    .float()
+                )
+            with evidence_stage("comparison"):
+                native_logits = guided.logits_rows(
+                    inputs.input_ids[0].tolist(), sequence, rows
+                ).float()
+                expected_log = torch.log_softmax(expected_logits, -1)
+                native_log = torch.log_softmax(native_logits, -1)
+                guided_kl = float((expected_log.exp() * (expected_log - native_log)).sum(-1).mean())
         else:
             record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
         record_evidence("native", payload)
@@ -395,6 +498,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                         "passed": ends == 1,
                     },
                     {
+                        "name": "guided_kl_mean",
+                        "actual": guided_kl,
+                        "operator": "<=",
+                        "expected": case["max_guided_kl"],
+                        "passed": guided_kl <= case["max_guided_kl"],
+                    },
+                    {
                         "name": "expected_word_missing",
                         "actual": int(word not in payload["text"]),
                         "operator": "==",
@@ -413,8 +523,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 }
                 assert ends == 1, payload
                 assert word in payload["text"], payload
+                assert guided_kl <= case["max_guided_kl"], guided_kl
             print(
                 f"SeamlessM4T FP8 {item['source']}->{item['target']}: prefix={prefix}, "
+                f"guided_kl={guided_kl:.5f}, "
                 f"text={payload['text']!r} (reference {expected_text!r})"
             )
             continue

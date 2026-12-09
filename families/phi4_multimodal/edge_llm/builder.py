@@ -24,6 +24,7 @@ from tensorrt_model_connect.build import (
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -87,7 +88,7 @@ def installed_package(target: dict, *, onnx: bool = False) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if release[0] == 2 else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -100,7 +101,7 @@ def installed_package(target: dict, *, onnx: bool = False) -> dict:
             or package.get("tensorrt_version") != target["tensorrt_version"]
         ):
             raise ValueError("Edge package CUDA/TensorRT differs from executing worker")
-        if onnx and package["version"] == "0.12.0":
+        if onnx and release[0] == 2:
             raise ValueError("Phi4 Edge 0.12 accepts the documented original checkpoint; "
                              "prepared checkpoints retain their native precision")
         if onnx and not package.get("onnx"):
@@ -134,7 +135,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, *
         module = "tensorrt_edgellm.scripts.export"
     interpreter = sys.executable if requested is None else str(requested)
     pin_check = ("import transformers; assert transformers.__version__ == '5.17.0'; "
-                 if version == "0.12.0" else "")
+                 if _RELEASES[version][0] == 2 else "")
     if onnx:
         pin_check += "from tensorrt_edgellm.quantization.quantization_configs import _VISUAL_PREFIXES; "
     try:
@@ -425,7 +426,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
         "version": 1,
         "edge_release": version,
         "edge_revision": package[_RELEASES[version][1]],
-        "builder_flow": "onnx" if onnx_flow else ("direct" if version == "0.12.0" else "experimental"),
+        "builder_flow": "onnx" if onnx_flow else ("direct" if _RELEASES[version][0] == 2 else "experimental"),
         "target": target,
         "precision": "fp16",
         "weight_format": weight_format,

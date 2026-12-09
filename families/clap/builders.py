@@ -8,8 +8,14 @@ import tensorrt as trt
 from . import graph as g
 
 
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 class Graph:
-    def __init__(self, weights, verbose):
+    """One strongly typed network whose matmuls, attention and activations run in
+    ``precision`` (fp16 or fp32); the layer norms take their statistics in fp32."""
+
+    def __init__(self, weights, verbose, precision="fp32", quant=None):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -17,12 +23,27 @@ class Graph:
         )
         self.options = self.builder.create_builder_config()
         self.options.builder_optimization_level = 3
-        self.options.clear_flag(trt.BuilderFlag.TF32)
+        if precision == "fp32":
+            self.options.clear_flag(trt.BuilderFlag.TF32)
+        self.dtype = np.float16 if precision == "fp16" else np.float32
+        self.trt_dtype = trt.float16 if precision == "fp16" else trt.float32
+        self.quant = quant
+        if quant is not None:
+            # Keep layer names so the plan inspector shows which kernels run.
+            self.options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+            routes = getattr(self.options, "all_build_routes", "")
+            if quant.has_fp8_weights and _DUAL_GEMM_KNOB in routes:
+                # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+                # The route is set only when this TensorRT build lists the knob.
+                self.options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
         self.weights = weights
 
-    def const(self, x):
-        x = np.ascontiguousarray(x, dtype=np.float32)
+    def const(self, x, dtype=None):
+        x = np.ascontiguousarray(x, dtype=self.dtype if dtype is None else dtype)
         return self.net.add_constant(x.shape, x).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape):
         layer = self.net.add_shuffle(x)
@@ -36,8 +57,14 @@ class Graph:
         return self.net.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(self, x, name):
+        matmul = self.quant.matmul(name) if self.quant is not None else None
         return g.add_linear(
-            self.net, x, self.weights[name + ".weight"], self.weights.get(name + ".bias")
+            self.net,
+            x,
+            self.weights[name + ".weight"],
+            self.weights.get(name + ".bias"),
+            dtype=self.dtype,
+            matmul=matmul,
         )
 
     def norm(self, x, name, eps):

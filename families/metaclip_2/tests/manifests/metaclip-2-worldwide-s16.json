@@ -1,0 +1,18 @@
+{
+  "name": "metaclip-2-worldwide-s16",
+  "hf_id": "facebook/metaclip-2-worldwide-s16",
+  "hf_revision": "c7828ce5cc142a4cb332a20ccee2725ca202bbae",
+  "bundle": "metaclip-2-worldwide-s16.bundle",
+  "family": "metaclip_2",
+  "task": "text_image_to_relevance",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "metaclip-2-worldwide-s16",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "queries": ["一辆汽车", "一只猫"]
+    }
+  ]
+}

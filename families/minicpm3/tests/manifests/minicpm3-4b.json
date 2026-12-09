@@ -1,0 +1,28 @@
+{
+  "name": "minicpm3-4b",
+  "hf_id": "openbmb/MiniCPM3-4B",
+  "hf_revision": "d6b14ddaefdb11c624dd75c3c779549bc90b08cb",
+  "bundle": "minicpm3-4b.bundle",
+  "family": "minicpm3",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "reference_environment": "isolated",
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "minicpm3-4b-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of France is",
+        "The sum of two and three is",
+        "用中文介绍北京。",
+        "<|im_start|>user\nRespond with only the word Yes.<|im_end|>\n<|im_start|>assistant\n"
+      ],
+      "eos_stop_prompt_index": 3,
+      "expected_eos_token_id": 73440
+    }
+  ]
+}

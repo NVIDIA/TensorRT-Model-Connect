@@ -475,6 +475,16 @@ def test_image_only_edge_package_does_not_require_audio_builder(tmp_path, monkey
     resolved = builder.installed_package(target, vision=True, audio=False)
     assert resolved["visual_builder"] == str((wheel if wheel_active else standalone) / "bin/visual_build")
     assert "audio_builder" not in resolved
+    manifest = (wheel if wheel_active else standalone) / "share/trtmc/edge-llm.json"
+    for release, revision in builder.RELEASE_REVISIONS.items():
+        current = {**package, "version": release, "schema_version": 2, "release_revision": revision}
+        manifest.write_text(json.dumps(current))
+        assert builder.installed_package(target, vision=True)["version"] == release
+        other = next(v for v in builder.RELEASE_REVISIONS.values() if v != revision)
+        manifest.write_text(json.dumps({**current, "release_revision": other}))
+        with pytest.raises(ValueError, match="unsupported revision/schema"):
+            builder.installed_package(target, vision=True)
+    manifest.write_text(json.dumps(package))
     # A checkpoint with an audio tower must still require its actual builder.
     with pytest.raises(KeyError, match="audio_builder"):
         builder.installed_package(target, vision=True, audio=True)
@@ -652,10 +662,28 @@ def test_original_and_unified_gemma_pair_geometry(tmp_path, monkeypatch, model_t
         sdk = {"version": "0.12.0", "onnx": True, "plugin": "/unused/plugin"}
         monkeypatch.setattr(builder, "installed_package", lambda *_: sdk)
         assert standalone.checkpoint_quantization(raw, target, sdk_target, "0.11.0") is None
-        with pytest.raises(ValueError, match="fused floating-point experts"):
-            standalone.checkpoint_quantization(raw, target, sdk_target, "0.12.0")
-        with pytest.raises(ValueError, match="fused floating-point experts"):
-            builder.prepare(request, raw, draft, limit, sdk_target, tmp_path / "stage",
+        for release in ("0.12.0", "0.12.1"):
+            sdk["version"] = release
+            with pytest.raises(ValueError, match="fused floating-point experts"):
+                standalone.checkpoint_quantization(raw, target, sdk_target, release)
+            with pytest.raises(ValueError, match="fused floating-point experts"):
+                builder.prepare(request, raw, draft, limit, sdk_target, tmp_path / "stage",
+                                tmp_path / "unused.log", variant)
+    if variant == "mtp" and not moe:
+        from families.gemma.edge_llm import builder
+
+        # Compare effective IDs, not tokenizer serialization, filenames or model names.
+        tokenizer = {"model": {"vocab": {"Paris": 7}}, "added_tokens": []}
+        (target / "tokenizer.json").write_text(json.dumps(tokenizer))
+        tokenizer["added_tokens"] = [{"content": "Paris", "id": 7}]
+        (draft / "tokenizer.json").write_text(json.dumps(tokenizer))
+        assert builder._mtp_token_ids(target) == builder._mtp_token_ids(draft)
+        tokenizer["added_tokens"][0]["id"] = 8
+        (draft / "tokenizer.json").write_text(json.dumps(tokenizer))
+        monkeypatch.setattr(builder, "installed_package", lambda *_: {
+            "version": "0.12.1", "onnx": True, "plugin": "/unused/plugin"})
+        with pytest.raises(ValueError, match="identical target and assistant token-ID maps"):
+            builder.prepare(request, raw, draft, limit, {"os": "linux"}, tmp_path / "stage",
                             tmp_path / "unused.log", variant)
     if variant == "jetspec":
         # The verification tree reserves 128 tokens before prompt and generation.
@@ -745,3 +773,37 @@ def test_dense_nvfp4_does_not_inherit_moe_plugin_target_restriction(tmp_path, sm
     # Metadata admission is not a GPU qualification claim: the installed
     # backend reports any missing FP4 implementation, with native fallback.
     assert checkpoint_quantization(raw, tmp_path, {"sm": sm}) == "nvfp4"
+
+
+def test_paired_physical_kv_capacity(tmp_path):
+    from families.gemma.edge_llm.builder import _physical_kv_capacity
+
+    base, draft = tmp_path / "llm", tmp_path / "draft"
+    for graph in (base, draft):
+        graph.mkdir()
+        (graph / "config.json").write_text("{}")
+    assert _physical_kv_capacity(1024, base, draft) == 1024
+    (base / "config.json").write_text(json.dumps({
+        "kv_layer_configs": [None, {}, {"kv_cache_capacity": 0}, {"kv_cache_capacity": 1024}]}))
+    assert _physical_kv_capacity(1024, base, draft) == 1025
+    assert _physical_kv_capacity(2048, base, draft) == 2048
+    (draft / "config.json").write_text(json.dumps({"kv_layer_configs": [{"kv_cache_capacity": 2048}]}))
+    assert _physical_kv_capacity(1024, base, draft) == 2049
+
+
+def test_mtp_readonly_tokenizer_does_not_mutate_assistant_or_copy_weights(tmp_path):
+    from families.gemma.edge_llm.builder import _mtp_assistant_input
+
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    tokenizer, weights = draft / "tokenizer.json", draft / "model.safetensors"
+    tokenizer.write_bytes(b'{"model":{"vocab":{}}}')
+    weights.touch()
+    assert _mtp_assistant_input(draft, tmp_path) == draft
+    tokenizer.chmod(0o444)
+    view = _mtp_assistant_input(draft, tmp_path)
+    assert (view / weights.name).is_symlink() and (view / weights.name).samefile(weights)
+    assert (view / tokenizer.name).read_bytes() == tokenizer.read_bytes()
+    assert not (view / tokenizer.name).is_symlink()
+    assert (view / tokenizer.name).stat().st_mode & 0o200
+    assert not (tokenizer.stat().st_mode & 0o200)

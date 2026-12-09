@@ -330,6 +330,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert completed.returncode == 0, completed.stderr + completed.stdout
         with np.load(reference_output, allow_pickle=False) as archive:
             reference_values = {name: archive[name] for name in archive.files}
+    # A case may relax the float32 bounds (16-bit and quantized engines).
+    cosine_min = case.get("cosine_min", 0.99999)
+    atol = case.get("embedding_atol", 1e-4)
     roles = {}
     for index, item in enumerate(case["inputs"]):
         expected = reference_values[f"embedding_{index}"]
@@ -356,7 +359,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
         record_evidence(
             "thresholds",
-            {"cosine_min": 0.99999, "embedding_atol": 1e-4, "embedding_rtol": 0, "norm_atol": 1e-5},
+            {
+                "cosine_min": cosine_min,
+                "embedding_atol": atol,
+                "embedding_rtol": 0,
+                "norm_atol": 1e-5,
+            },
         )
         record_evidence("native", {"role": item["role"], "text": item["text"], "values": actual})
         record_evidence(
@@ -376,10 +384,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert abs(np.linalg.norm(actual) - 1) <= 1e-5
         cosine = np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected))
         with evidence_stage("comparison"):
-            assert cosine >= 0.99999
+            assert cosine >= cosine_min
         with evidence_stage("comparison"):
-            np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
-        mismatch = int(np.count_nonzero(~np.isclose(actual, expected, atol=1e-4, rtol=0)))
+            np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)
+        mismatch = int(np.count_nonzero(~np.isclose(actual, expected, atol=atol, rtol=0)))
         record_evidence(
             "metrics",
             {
@@ -398,8 +406,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                     "name": "cosine",
                     "actual": float(cosine),
                     "operator": ">=",
-                    "expected": 0.99999,
-                    "passed": bool(cosine >= 0.99999),
+                    "expected": cosine_min,
+                    "passed": bool(cosine >= cosine_min),
                 },
                 {
                     "name": "values_outside_tolerance",

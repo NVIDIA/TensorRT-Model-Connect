@@ -16,6 +16,7 @@
 #include "trtmc/numeric.hpp"
 #include "trtmc/perception.hpp"
 #include "trtmc/point_cloud.hpp"
+#include "trtmc/ranking.hpp"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/speech.hpp"
 #include "trtmc/structure.hpp"
@@ -226,7 +227,7 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     if (request.contains("token_ids"))
         throw std::invalid_argument("token_ids requires a semantic TextSource Task");
     const std::string prompt = request.at("prompt").get<std::string>();
-    const auto config = text_config(request);
+    auto config = text_config(request);
     if (!request.contains("image_path")) {
         auto& interface = require_interface<trtmc::ITextGeneration>(task, "ITextGeneration");
         return measure(
@@ -241,6 +242,8 @@ Json run_generate(trtmc::ITask& task, const Json& request, const Timing& timing)
     }
     auto& interface =
         require_interface<trtmc::IVisionLanguageGeneration>(task, "IVisionLanguageGeneration");
+    if (!request.contains("max_new_tokens"))
+        config.max_new_tokens = interface.default_vision_max_new_tokens(config.max_new_tokens);
     const std::string path = request.at("image_path").get<std::string>();
     std::optional<Image> cached;
     if (!timing.asset_loading_included)
@@ -460,7 +463,8 @@ Json run_transcribe(trtmc::ITask& task, const Json& request, const Timing& timin
     if (!streaming) {
         auto& interface = require_interface<trtmc::ITranscription>(task, "ITranscription");
         trtmc::TranscriptionConfig config;
-        config.max_output_tokens = optional_value<std::int32_t>(request, "max_new_tokens", 224);
+        config.max_output_tokens = optional_value<std::int32_t>(
+            request, "max_new_tokens", interface.default_max_output_tokens());
         config.source_language = optional_value<std::string>(request, "language", "en");
         return measure(
             timing,
@@ -1044,6 +1048,266 @@ Json run_refine_pose_hypotheses(trtmc::ITask& task, const Json& request, const T
 
 // A bundle with the existing structure_prediction runtime (Boltz-2): the document is the bundle's
 // embedded request or a family-prepared one; the structure and its metadata are written as files.
+Json run_analyze_layout(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& layout = require_interface<trtmc::IDocumentLayout>(task, "IDocumentLayout");
+    const auto path = request.at("image_path").get<std::string>();
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            if (!cached)
+                loaded = read_image(path);
+            const Image& image = cached ? *cached : *loaded;
+            return layout.analyze_layout(image.pixels.data(), image.height, image.width);
+        },
+        [](const trtmc::DocumentLayoutResult& result) {
+            Json boxes = Json::array(), scores = Json::array(), class_ids = Json::array();
+            for (const auto& region : result.regions) {
+                for (const float c :
+                     {region.box.x_min, region.box.y_min, region.box.x_max, region.box.y_max})
+                    boxes.push_back(c);
+                scores.push_back(region.box.score);
+                class_ids.push_back(region.box.class_id);
+            }
+            return Json{{"detected_images", 1},
+                        {"detections", result.regions.size()},
+                        {"boxes", std::move(boxes)},
+                        {"scores", std::move(scores)},
+                        {"class_ids", std::move(class_ids)},
+                        {"coordinates", "xyxy"},
+                        {"units", "pixels"},
+                        {"image_height", result.image_height},
+                        {"image_width", result.image_width}};
+        });
+}
+
+Json run_encode_document_tokens(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& encoder = require_interface<trtmc::IDocumentEncoding>(task, "IDocumentEncoding");
+    trtmc::DocumentEncodingRequest req;
+    req.token_ids = request.at("token_ids").get<std::vector<std::int32_t>>();
+    const auto& raw_boxes = request.at("boxes");
+    if (!raw_boxes.is_array() || raw_boxes.size() != req.token_ids.size())
+        throw std::invalid_argument("document_encoding boxes must match token_ids length");
+    req.boxes.reserve(raw_boxes.size());
+    for (const auto& box : raw_boxes) {
+        if (!box.is_array() || box.size() != 4)
+            throw std::invalid_argument("document_encoding box must have 4 coordinates");
+        req.boxes.push_back({box.at(0).get<float>(), box.at(1).get<float>(), box.at(2).get<float>(),
+                             box.at(3).get<float>()});
+    }
+    if (request.contains("attention_mask"))
+        req.attention_mask = request.at("attention_mask").get<std::vector<std::int32_t>>();
+    if (request.contains("token_type_ids"))
+        req.token_type_ids = request.at("token_type_ids").get<std::vector<std::int32_t>>();
+    return measure(
+        timing, [&]() { return encoder.encode(req); },
+        [](const trtmc::DocumentEncodingResult& result) {
+            return Json{{"encoded_documents", 1},
+                        {"values", result.token_features},
+                        {"pooled_features", result.pooled_features},
+                        {"shape", {result.tokens, result.dim}}};
+        });
+}
+
+Json run_codec_audio(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& codec = require_interface<trtmc::IAudioCodec>(task, "IAudioCodec");
+    const std::string path = request.at("audio_path").get<std::string>();
+    const auto num_codebooks = optional_value<std::int32_t>(request, "num_codebooks", 0);
+    std::optional<Audio> cached;
+    if (!timing.asset_loading_included)
+        cached = read_wav(path);
+    auto write_audio = [prefix = request.at("_artifact_prefix").get<std::string>(),
+                        iteration = std::uint64_t{0}](const trtmc::AudioResult& result) mutable {
+        const auto out = prefix + "." + std::to_string(++iteration) + ".wav";
+        trtmc::cli::io::write_wav(result, out);
+        return std::filesystem::path(out).filename().string();
+    };
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Audio> loaded;
+            if (!cached)
+                loaded = read_wav(path);
+            const Audio& audio = cached ? *cached : *loaded;
+            trtmc::AudioCodecRequest req;
+            req.samples = {audio.samples.data(), audio.samples.size()};
+            req.sample_rate = audio.sample_rate;
+            req.channels = 1;
+            req.num_codebooks = num_codebooks;
+            auto tokens = codec.encode(req);
+            auto decoded = codec.decode(tokens);
+            return std::tuple<trtmc::AudioResult, std::int32_t, std::int64_t, double>{
+                std::move(decoded), tokens.codebooks, tokens.frames,
+                static_cast<double>(audio.samples.size()) / audio.sample_rate};
+        },
+        [&](const auto& value) {
+            const auto& [audio_out, codebooks, frames, input_seconds] = value;
+            auto output = audio_observation(audio_out);
+            output["input_audio_seconds"] = input_seconds;
+            output["codebooks"] = codebooks;
+            output["frames"] = frames;
+            if (!audio_out.samples.empty() && audio_out.sample_rate > 0)
+                output["audio_artifact"] = write_audio(audio_out);
+            return output;
+        });
+}
+
+Json run_classify_video(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& cls = require_interface<trtmc::IVideoClassification>(task, "IVideoClassification");
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{32});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoClassificationRequest req;
+            req.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                req.frames.push_back({frame.pixels.data(), frame.pixels.size(), frame.height,
+                                      frame.width, trtmc::VideoFrameFormat::kRgbFloat32});
+            return cls.classify(req);
+        },
+        [](const trtmc::ClassificationResult& result) {
+            return Json{{"classified_videos", 1},
+                        {"top_class", result.top_class},
+                        {"top_score", result.top_score},
+                        {"logits", result.logits}};
+        });
+}
+
+Json run_speech_session(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& provider =
+        require_interface<trtmc::ISpeechSessionProvider>(task, "ISpeechSessionProvider");
+    const std::string path = request.at("audio_path").get<std::string>();
+    std::optional<Audio> cached;
+    if (!timing.asset_loading_included)
+        cached = read_wav(path);
+    auto write_audio = [prefix = request.at("_artifact_prefix").get<std::string>(),
+                        iteration = std::uint64_t{0}](const trtmc::AudioResult& result) mutable {
+        const auto out = prefix + "." + std::to_string(++iteration) + ".wav";
+        trtmc::cli::io::write_wav(result, out);
+        return std::filesystem::path(out).filename().string();
+    };
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Audio> loaded;
+            if (!cached)
+                loaded = read_wav(path);
+            const Audio& audio = cached ? *cached : *loaded;
+            trtmc::SpeechSessionConfig config;
+            config.input_sample_rate = audio.sample_rate;
+            config.seed = optional_value<std::int32_t>(request, "seed", 0);
+            config.finish_tail_frames = optional_value<std::int32_t>(request, "tail_frames", -1);
+            auto session = provider.create_speech_session(config);
+            session->append_audio(audio.samples.data(),
+                                  static_cast<std::int32_t>(audio.samples.size()));
+            session->finish_input();
+            trtmc::AudioResult output;
+            std::string agent_text;
+            for (int poll = 0; poll < 10000; ++poll) {
+                const auto events = session->wait_events(60000);
+                if (events.empty())
+                    break;
+                bool done = false;
+                for (const auto& event : events) {
+                    if (event.kind == trtmc::SpeechSessionEventKind::kAgentAudio) {
+                        if (event.sample_rate > 0)
+                            output.sample_rate = event.sample_rate;
+                        output.samples.insert(output.samples.end(), event.audio_samples.begin(),
+                                              event.audio_samples.end());
+                    } else if (event.kind == trtmc::SpeechSessionEventKind::kAgentText) {
+                        agent_text += event.text;
+                    } else if (event.kind == trtmc::SpeechSessionEventKind::kTurnFinished ||
+                               event.kind == trtmc::SpeechSessionEventKind::kCancelled) {
+                        done = true;
+                    } else if (event.kind == trtmc::SpeechSessionEventKind::kError) {
+                        throw std::runtime_error("speech session error: " + event.text);
+                    }
+                }
+                if (done)
+                    break;
+            }
+            return std::tuple<trtmc::AudioResult, std::string, double>{
+                std::move(output), std::move(agent_text),
+                static_cast<double>(audio.samples.size()) / audio.sample_rate};
+        },
+        [&](const auto& value) {
+            const auto& [audio_out, text_out, input_seconds] = value;
+            auto output = audio_observation(audio_out);
+            output["input_audio_seconds"] = input_seconds;
+            output["text"] = text_out;
+            if (!audio_out.samples.empty() && audio_out.sample_rate > 0)
+                output["audio_artifact"] = write_audio(audio_out);
+            return output;
+        });
+}
+
+Json run_segment_video(trtmc::ITask& task, const Json& request, const Timing& timing) {
+    auto& seg = require_interface<trtmc::IVideoSegmentation>(task, "IVideoSegmentation");
+    const std::string prompt = optional_value<std::string>(request, "prompt", "");
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{2});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            auto session = seg.create_video_segmentation_session();
+            trtmc::VideoSegmentationRequest seg_req;
+            seg_req.text_prompt = prompt;
+            seg_req.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                seg_req.frames.push_back({frame.pixels.data(), frame.pixels.size(), frame.height,
+                                          frame.width, trtmc::VideoFrameFormat::kRgbFloat32});
+            return session->segment(seg_req);
+        },
+        [](const trtmc::VideoSegmentationResult& result) {
+            std::size_t total_objects = 0;
+            for (const auto& frame : result.frames)
+                total_objects += static_cast<std::size_t>(std::max(frame.num_objects, 0));
+            return Json{{"segmented_videos", 1},
+                        {"segmented_frames", result.frames.size()},
+                        {"tracked_objects", total_objects}};
+        });
+}
+
 Json run_predict_structure(trtmc::ITask& task, const Json& request, const Timing& timing) {
     auto& predictor = require_interface<trtmc::IStructurePrediction>(task, "IStructurePrediction");
     static const std::unordered_set<std::string> known = {
@@ -1697,9 +1961,10 @@ Json run_speech_dialogue(const trtmc::Model& model, const Json& request, const T
                                 const auto& reply = replies[result.replies];
                                 if (reply.name != event.tool_call->name)
                                     throw std::invalid_argument(
-                                        "preset reply does not match the emitted tool name");
-                                // Reply text is input data. No tool, command or network action is
-                                // executed.
+                                        "preset reply does not match the emitted tool "
+                                        "name");
+                                // Reply text is input data. No tool, command or network
+                                // action is executed.
                                 session.tools().submit_tool_result(
                                     event.epoch,
                                     {event.tool_call->call_id, reply.content, reply.is_error});
@@ -1735,7 +2000,8 @@ Json run_speech_dialogue(const trtmc::Model& model, const Json& request, const T
                         std::min(chunk, audio.samples.size() - offset)};
                     ++result.append_attempts;
                     while (!session.append_audio(samples)) {
-                        read(); // Backpressure accepts nothing: retry the same unchanged chunk.
+                        read(); // Backpressure accepts nothing: retry the same unchanged
+                                // chunk.
                         ++result.append_attempts;
                     }
                     ++result.input_chunks;
@@ -1907,6 +2173,350 @@ void check_batch_size(const Json& request, std::size_t count) {
         throw std::invalid_argument("batch_size must equal the actual request count");
 }
 
+Json run_encode_document(const trtmc::Model& model, const Json& request, const Timing& timing,
+                         const std::string& task_id) {
+    if (task_id != trtmc::DocumentWordsToTokenFeatures::kTask)
+        throw std::invalid_argument("encode_document requires DocumentWordsToTokenFeatures");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::DocumentWordsToTokenFeatures>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"image_path", "words", "normalized_boxes", "batch_size"});
+    const auto path = request.at("image_path").get<std::string>();
+    const bool normalized = request.value("normalized_boxes", false);
+    const auto& raw_words = request.at("words");
+    if (!raw_words.is_array() || raw_words.empty())
+        throw std::invalid_argument("encode_document requires a nonempty words array");
+    auto build_words = [&](float width, float height) {
+        std::vector<trtmc::DocumentWord> words;
+        words.reserve(raw_words.size());
+        for (const auto& item : raw_words) {
+            const auto& box = item.at("box");
+            if (!box.is_array() || box.size() != 4)
+                throw std::invalid_argument("document word box must have 4 coordinates");
+            const float sx = normalized ? width : 1.0F;
+            const float sy = normalized ? height : 1.0F;
+            words.push_back({item.at("text").get<std::string>(),
+                             {box.at(0).get<float>() * sx, box.at(1).get<float>() * sy,
+                              box.at(2).get<float>() * sx, box.at(3).get<float>() * sy}});
+        }
+        return words;
+    };
+    std::optional<Image> cached;
+    std::vector<trtmc::DocumentWord> cached_words;
+    if (!timing.asset_loading_included) {
+        cached = read_image(path);
+        cached_words =
+            build_words(static_cast<float>(cached->width), static_cast<float>(cached->height));
+    }
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            std::vector<trtmc::DocumentWord> loaded_words;
+            if (!cached) {
+                loaded = read_image(path);
+                loaded_words = build_words(static_cast<float>(loaded->width),
+                                           static_cast<float>(loaded->height));
+            }
+            const Image& image = cached ? *cached : *loaded;
+            const auto& words = cached ? cached_words : loaded_words;
+            return task.run({sdk_image_view(image), words}, config);
+        },
+        [](const trtmc::DocumentTokenFeaturesResult& result) {
+            const auto matrix = result.features();
+            return Json{{"encoded_documents", 1},
+                        {"values", json_values(matrix.values)},
+                        {"shape", {matrix.rows, matrix.columns}}};
+        });
+}
+
+Json run_encode_video(const trtmc::Model& model, const Json& request, const Timing& timing,
+                      const std::string& task_id) {
+    if (task_id != trtmc::VideoToTokenFeatures::kTask)
+        throw std::invalid_argument("encode_video requires VideoToTokenFeatures");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::VideoToTokenFeatures>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"image_path", "frame_paths", "num_frames", "batch_size"});
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{64});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    auto invoke = [&]() {
+        std::optional<std::vector<Image>> loaded;
+        if (!cached)
+            loaded = load_frames();
+        const auto& frames = cached ? *cached : *loaded;
+        trtmc::VideoInput video;
+        video.frames.reserve(frames.size());
+        for (const auto& frame : frames)
+            video.frames.push_back(sdk_image_view(frame));
+        return task.run({std::move(video)}, config);
+    };
+    for (int i = 0; i < timing.warmup; ++i)
+        invoke();
+    std::optional<trtmc::VideoTokenFeaturesResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        auto result = invoke();
+        const auto wall_ms = elapsed_ms(started);
+        last.emplace(std::move(result));
+        observations.push_back({{"runtime_e2e_wall_ms", wall_ms}, {"encoded_videos", 1}});
+    }
+    const auto matrix = last->features();
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"encoded_videos", 1},
+              {"values", json_values(matrix.values)},
+              {"shape", {matrix.rows, matrix.columns}}}}};
+}
+
+Json run_video_relevance(const trtmc::Model& model, const Json& request, const Timing& timing,
+                         const std::string& task_id) {
+    if (task_id != trtmc::TextVideoToRelevance::kTask)
+        throw std::invalid_argument("video_relevance requires TextVideoToRelevance");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::TextVideoToRelevance>(model, task_id);
+    const auto config = sdk_config(
+        request, task.config_fields(),
+        {"image_path", "frame_paths", "num_frames", "queries", "candidates", "batch_size"});
+    const auto queries = request.contains("queries")
+                             ? request.at("queries").get<std::vector<std::string>>()
+                             : request.at("candidates").get<std::vector<std::string>>();
+    const auto load_frames = [&]() -> std::vector<Image> {
+        std::vector<Image> frames;
+        if (request.contains("frame_paths")) {
+            for (const auto& entry : request.at("frame_paths"))
+                frames.push_back(read_image(entry.get<std::string>()));
+        } else {
+            const auto path = request.at("image_path").get<std::string>();
+            const auto count = request.value("num_frames", std::size_t{32});
+            frames.push_back(read_image(path));
+            frames.resize(count, frames.front());
+        }
+        return frames;
+    };
+    std::optional<std::vector<Image>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_frames();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<Image>> loaded;
+            if (!cached)
+                loaded = load_frames();
+            const auto& frames = cached ? *cached : *loaded;
+            trtmc::VideoInput video;
+            video.frames.reserve(frames.size());
+            for (const auto& frame : frames)
+                video.frames.push_back(sdk_image_view(frame));
+            return task.run({std::move(video), queries}, config);
+        },
+        [&](const trtmc::VideoRelevanceResult& result) {
+            const auto scores = result.scores();
+            Json output{{"scored_pairs", scores.size()},
+                        {"scores", json_values(scores)},
+                        {"queries", queries},
+                        {"top_class", -1}};
+            if (!scores.empty())
+                output["top_class"] =
+                    std::max_element(scores.begin(), scores.end()) - scores.begin();
+            return output;
+        });
+}
+
+Json run_masked_positions(const trtmc::Model& model, const Json& request, const Timing& timing,
+                          const std::string& task_id) {
+    if (task_id != trtmc::TextPredictionPositionsToTokenScores::kTask)
+        throw std::invalid_argument(
+            "masked_positions requires TextPredictionPositionsToTokenScores");
+    check_batch_size(request, 1);
+    const auto task =
+        task_for_operation<trtmc::TextPredictionPositionsToTokenScores>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"token_ids", "attention_mask", "segment_ids",
+                                    "blocked_attention", "prediction_positions", "batch_size"});
+    trtmc::TextPredictionPositionsToTokenScoresRequest input{
+        request.at("token_ids").get<std::vector<std::int64_t>>(),
+        request.at("attention_mask").get<std::vector<std::uint8_t>>(),
+        request.at("segment_ids").get<std::vector<std::int64_t>>(),
+        request.value("blocked_attention", std::vector<std::uint8_t>{}),
+        request.at("prediction_positions").get<std::vector<std::uint64_t>>()};
+    return measure(
+        timing, [&]() { return task.run(input, config); },
+        [](const trtmc::VocabularyScoresResult& result) {
+            const auto matrix = result.logits();
+            return Json{{"scored_sequences", 1},
+                        {"logits", json_values(matrix.values)},
+                        {"logits_shape", {matrix.rows, matrix.columns}}};
+        });
+}
+
+Json run_embed_points(const trtmc::Model& model, const Json& request, const Timing& timing,
+                      const std::string& task_id) {
+    if (task_id != trtmc::PointsToEmbedding::kTask)
+        throw std::invalid_argument("embed_points requires PointsToEmbedding");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::PointsToEmbedding>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"points_path", "num_points", "input_dim", "batch_size"});
+    const auto path = request.at("points_path").get<std::string>();
+    const auto num_points = request.at("num_points").get<std::uint32_t>();
+    const auto input_dim = request.at("input_dim").get<std::uint32_t>();
+    std::optional<std::vector<float>> cached;
+    if (!timing.asset_loading_included)
+        cached = read_float32(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<float>> loaded;
+            if (!cached)
+                loaded = read_float32(path);
+            const auto& points = cached ? *cached : *loaded;
+            return task.run({{points.data(), points.size()}, num_points, input_dim}, config);
+        },
+        [](const trtmc::SemanticEmbeddingResult& result) {
+            const auto values = result.values();
+            return Json{{"embedded_clouds", 1},
+                        {"values", json_values(values)},
+                        {"dimensions", values.size()}};
+        });
+}
+
+Json run_spatial_scores(const trtmc::Model& model, const Json& request, const Timing& timing,
+                        const std::string& task_id) {
+    if (task_id != trtmc::SpatialFeaturesToClassScores::kTask)
+        throw std::invalid_argument("spatial_scores requires SpatialFeaturesToClassScores");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::SpatialFeaturesToClassScores>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"feature_maps", "batch_size"});
+    const auto& specs = request.at("feature_maps");
+    if (!specs.is_array() || specs.empty())
+        throw std::invalid_argument("spatial_scores requires nonempty feature_maps");
+    struct LoadedMap {
+        std::string name;
+        std::uint64_t channels{0}, height{0}, width{0};
+        std::vector<float> values;
+    };
+    const auto load_maps = [&]() -> std::vector<LoadedMap> {
+        std::vector<LoadedMap> maps;
+        maps.reserve(specs.size());
+        for (const auto& item : specs)
+            maps.push_back(
+                {item.at("name").get<std::string>(), item.at("channels").get<std::uint64_t>(),
+                 item.at("height").get<std::uint64_t>(), item.at("width").get<std::uint64_t>(),
+                 read_float32(item.at("values_path").get<std::string>())});
+        return maps;
+    };
+    std::optional<std::vector<LoadedMap>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_maps();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<LoadedMap>> loaded;
+            if (!cached)
+                loaded = load_maps();
+            const auto& maps = cached ? *cached : *loaded;
+            std::vector<trtmc::SpatialFeatureInput> inputs;
+            inputs.reserve(maps.size());
+            for (const auto& m : maps)
+                inputs.push_back(
+                    {m.name, {m.values.data(), m.values.size()}, m.channels, m.height, m.width});
+            return task.run({std::move(inputs)}, config);
+        },
+        [](const trtmc::SpatialClassScoresResult& result) {
+            const auto& view = result.view();
+            return Json{
+                {"scored_maps", 1},
+                {"values", json_values(trtmc::Span<const float>{
+                               view.values.data, static_cast<std::size_t>(view.values.size)})},
+                {"shape", {view.classes, view.height, view.width}}};
+        });
+}
+
+Json run_rank_structured(const trtmc::Model& model, const Json& request, const Timing& timing,
+                         const std::string& task_id) {
+    if (task_id != trtmc::StructuredRanking::kTask)
+        throw std::invalid_argument("rank_structured requires StructuredRanking");
+    const auto task = task_for_operation<trtmc::StructuredRanking>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"features", "batch_size"});
+    const auto& specs = request.at("features");
+    if (!specs.is_array() || specs.empty())
+        throw std::invalid_argument("rank_structured requires nonempty features");
+    struct LoadedFeature {
+        std::string name;
+        trtmc::RankingFeatureType type{trtmc::RankingFeatureType::Float32};
+        std::vector<std::int64_t> shape;
+        std::vector<std::uint8_t> bytes;
+    };
+    const auto parse_type = [](const std::string& name) {
+        if (name == "float32")
+            return trtmc::RankingFeatureType::Float32;
+        if (name == "int32")
+            return trtmc::RankingFeatureType::Int32;
+        if (name == "int64")
+            return trtmc::RankingFeatureType::Int64;
+        throw std::invalid_argument("unsupported ranking feature type: " + name);
+    };
+    const auto load_features = [&]() -> std::vector<LoadedFeature> {
+        std::vector<LoadedFeature> features;
+        features.reserve(specs.size());
+        for (const auto& item : specs) {
+            std::ifstream in(item.at("values_path").get<std::string>(), std::ios::binary);
+            if (!in)
+                throw std::runtime_error("cannot read ranking feature: " +
+                                         item.at("values_path").get<std::string>());
+            std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                            std::istreambuf_iterator<char>());
+            features.push_back(
+                {item.at("name").get<std::string>(), parse_type(item.at("type").get<std::string>()),
+                 item.at("shape").get<std::vector<std::int64_t>>(), std::move(bytes)});
+        }
+        return features;
+    };
+    std::optional<std::vector<LoadedFeature>> cached;
+    if (!timing.asset_loading_included)
+        cached = load_features();
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<LoadedFeature>> loaded;
+            if (!cached)
+                loaded = load_features();
+            const auto& features = cached ? *cached : *loaded;
+            std::vector<trtmc::RankingFeatureView> views;
+            views.reserve(features.size());
+            for (const auto& f : features)
+                views.push_back({f.name,
+                                 f.type,
+                                 {f.shape.data(), f.shape.size()},
+                                 {f.bytes.data(), f.bytes.size()}});
+            return task.run({{views.data(), views.size()}}, config);
+        },
+        [](const trtmc::CandidateScoresResult& result) {
+            const auto scores = result.scores();
+            return Json{{"ranked_batches", 1},
+                        {"values", json_values(trtmc::Span<const float>{
+                                       scores.data, static_cast<std::size_t>(scores.count)})},
+                        {"shape", {scores.rows, scores.columns}}};
+        });
+}
+
 Json run_classify(const trtmc::Model& model, const Json& request, const Timing& timing,
                   const std::string& task_id) {
     if (task_id != trtmc::ImageToClassScores::kTask)
@@ -1944,6 +2554,227 @@ Json run_classify(const trtmc::Model& model, const Json& request, const Timing& 
                 output["top_score"] = *best;
             }
             return output;
+        });
+}
+
+Json run_diarize(const trtmc::Model& model, const Json& request, const Timing& timing,
+                 const std::string& task_id) {
+    if (task_id != trtmc::AudioToTimedLabels::kTask)
+        throw std::invalid_argument("diarize requires AudioToTimedLabels");
+    const auto task = task_for_operation<trtmc::AudioToTimedLabels>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"audio_path"});
+    const auto path = request.at("audio_path").get<std::string>();
+    std::optional<trtmc::cli::io::LoadedAudio> cached;
+    if (!timing.asset_loading_included)
+        cached = trtmc::cli::io::read_wav_interleaved(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<trtmc::cli::io::LoadedAudio> loaded;
+            if (!cached)
+                loaded = trtmc::cli::io::read_wav_interleaved(path);
+            return task.run({audio_view(cached ? *cached : *loaded)}, config);
+        },
+        [](const trtmc::TimedLabelsResult& result) {
+            auto labels = Json::array();
+            for (auto label : result.labels())
+                labels.push_back(std::string(label));
+            auto intervals = Json::array();
+            for (const auto& item : result.intervals())
+                intervals.push_back({{"start_seconds", item.start_seconds},
+                                     {"end_seconds", item.end_seconds},
+                                     {"label", item.label}});
+            const auto scores = result.frame_scores();
+            return Json{{"diarized_clips", 1},
+                        {"labels", std::move(labels)},
+                        {"intervals", std::move(intervals)},
+                        {"values", json_values(scores.values)},
+                        {"shape", {scores.rows, scores.columns}}};
+        });
+}
+
+Json run_vocode(const trtmc::Model& model, const Json& request, const Timing& timing,
+                const std::string& task_id) {
+    if (task_id != trtmc::SpectrogramToAudio::kTask)
+        throw std::invalid_argument("vocode requires SpectrogramToAudio");
+    const auto task = task_for_operation<trtmc::SpectrogramToAudio>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"spectrogram_path", "frames", "mel_bins", "_artifact_prefix"});
+    const auto path = request.at("spectrogram_path").get<std::string>();
+    const auto frames = request.at("frames").get<std::uint64_t>();
+    const auto mel_bins = request.value("mel_bins", std::uint64_t{80});
+    auto write_audio = audio_artifact_writer(request);
+    std::optional<std::vector<float>> cached;
+    if (!timing.asset_loading_included)
+        cached = read_float32(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<float>> loaded;
+            if (!cached)
+                loaded = read_float32(path);
+            const auto& values = cached ? *cached : *loaded;
+            if (values.size() != frames * mel_bins)
+                throw std::invalid_argument(
+                    "spectrogram_path length does not match frames*mel_bins");
+            return task.run({{{values.data(), values.size()}, frames, mel_bins}}, config);
+        },
+        [&](const trtmc::AudioGenerationResult& result) {
+            auto output = audio_observation(result);
+            output["audio_artifact"] =
+                write_audio(result.samples(), result.sample_rate(), result.channels());
+            return output;
+        });
+}
+
+std::vector<std::int32_t> read_int32(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("cannot read int32 binary file " + path);
+    const std::string bytes{std::istreambuf_iterator<char>(input),
+                            std::istreambuf_iterator<char>()};
+    if (input.bad() || bytes.size() % sizeof(std::int32_t) != 0)
+        throw std::runtime_error("invalid int32 binary file " + path);
+    std::vector<std::int32_t> values(bytes.size() / sizeof(std::int32_t));
+    if (!values.empty())
+        std::memcpy(values.data(), bytes.data(), bytes.size());
+    return values;
+}
+
+Json run_decode_audio_codes(const trtmc::Model& model, const Json& request, const Timing& timing,
+                            const std::string& task_id) {
+    if (task_id != trtmc::AudioCodebookTokensToAudio::kTask)
+        throw std::invalid_argument("decode_audio_codes requires AudioCodebookTokensToAudio");
+    const auto task = task_for_operation<trtmc::AudioCodebookTokensToAudio>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"codes_path", "codebooks", "frames", "_artifact_prefix"});
+    const auto path = request.at("codes_path").get<std::string>();
+    const auto codebooks = request.at("codebooks").get<std::uint64_t>();
+    const auto frames = request.at("frames").get<std::uint64_t>();
+    auto write_audio = audio_artifact_writer(request);
+    std::optional<std::vector<std::int32_t>> cached;
+    if (!timing.asset_loading_included)
+        cached = read_int32(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<std::int32_t>> loaded;
+            if (!cached)
+                loaded = read_int32(path);
+            const auto& codes = cached ? *cached : *loaded;
+            if (codes.size() != codebooks * frames)
+                throw std::invalid_argument("codes_path length does not match codebooks*frames");
+            return task.run({{{codes.data(), codes.size()}, codebooks, frames}}, config);
+        },
+        [&](const trtmc::AudioGenerationResult& result) {
+            auto output = audio_observation(result);
+            output["audio_artifact"] =
+                write_audio(result.samples(), result.sample_rate(), result.channels());
+            return output;
+        });
+}
+
+Json run_encode_spectrogram(const trtmc::Model& model, const Json& request, const Timing& timing,
+                            const std::string& task_id) {
+    if (task_id != trtmc::SpectrogramToFrameFeatures::kTask)
+        throw std::invalid_argument("encode_spectrogram requires SpectrogramToFrameFeatures");
+    const auto task = task_for_operation<trtmc::SpectrogramToFrameFeatures>(model, task_id);
+    const auto config =
+        sdk_config(request, task.config_fields(), {"spectrogram_path", "frames", "mel_bins"});
+    const auto path = request.at("spectrogram_path").get<std::string>();
+    const auto frames = request.at("frames").get<std::uint64_t>();
+    const auto mel_bins = request.value("mel_bins", std::uint64_t{160});
+    std::optional<std::vector<float>> cached;
+    if (!timing.asset_loading_included)
+        cached = read_float32(path);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<std::vector<float>> loaded;
+            if (!cached)
+                loaded = read_float32(path);
+            const auto& values = cached ? *cached : *loaded;
+            if (values.size() != frames * mel_bins)
+                throw std::invalid_argument(
+                    "spectrogram_path length does not match frames*mel_bins");
+            return task.run({{{values.data(), values.size()}, frames, mel_bins}}, config);
+        },
+        [](const trtmc::SpectrogramFrameFeaturesResult& result) {
+            const auto matrix = result.features();
+            return Json{{"encoded_spectrograms", 1},
+                        {"values", json_values(matrix.values)},
+                        {"shape", {matrix.rows, matrix.columns}}};
+        });
+}
+
+Json run_matte(const trtmc::Model& model, const Json& request, const Timing& timing,
+               const std::string& task_id) {
+    if (task_id != trtmc::ImageTrimapToAlpha::kTask)
+        throw std::invalid_argument("matte requires ImageTrimapToAlpha");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::ImageTrimapToAlpha>(model, task_id);
+    const auto config =
+        sdk_config(request, task.config_fields(), {"image_path", "trimap_path", "batch_size"});
+    const auto path = request.at("image_path").get<std::string>();
+    auto make_trimap = [&](std::uint32_t height, std::uint32_t width) -> std::vector<std::uint8_t> {
+        if (request.contains("trimap_path")) {
+            const auto trimap_img = read_image(request.at("trimap_path").get<std::string>());
+            if (static_cast<std::uint32_t>(trimap_img.height) != height ||
+                static_cast<std::uint32_t>(trimap_img.width) != width)
+                throw std::invalid_argument("trimap dimensions must match image dimensions");
+            std::vector<std::uint8_t> states(static_cast<std::size_t>(height) * width, 1U);
+            for (std::size_t i = 0; i < states.size(); ++i) {
+                const float px = trimap_img.pixels[i * 3U];
+                states[i] = px < 0.25F ? 0U : (px > 0.75F ? 2U : 1U);
+            }
+            return states;
+        }
+        // Deterministic default trimap matching
+        // families/vitmatte/tests/test_e2e.py: top band background (0),
+        // central foreground box (2), unknown border (1).
+        std::vector<std::uint8_t> states(static_cast<std::size_t>(height) * width, 1U);
+        const auto bg_rows = height / 8U;
+        for (std::uint32_t r = 0; r < bg_rows; ++r)
+            std::fill_n(states.data() + static_cast<std::size_t>(r) * width, width,
+                        std::uint8_t{0});
+        const auto fg_r0 = (height * 3U) / 8U, fg_r1 = (height * 5U) / 8U;
+        const auto fg_c0 = (width * 3U) / 8U, fg_c1 = (width * 5U) / 8U;
+        for (std::uint32_t r = fg_r0; r < fg_r1; ++r)
+            std::fill_n(states.data() + static_cast<std::size_t>(r) * width + fg_c0, fg_c1 - fg_c0,
+                        std::uint8_t{2});
+        return states;
+    };
+    std::optional<Image> cached;
+    std::vector<std::uint8_t> cached_trimap;
+    if (!timing.asset_loading_included) {
+        cached = read_image(path);
+        cached_trimap = make_trimap(static_cast<std::uint32_t>(cached->height),
+                                    static_cast<std::uint32_t>(cached->width));
+    }
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            std::vector<std::uint8_t> loaded_trimap;
+            if (!cached) {
+                loaded = read_image(path);
+                loaded_trimap = make_trimap(static_cast<std::uint32_t>(loaded->height),
+                                            static_cast<std::uint32_t>(loaded->width));
+            }
+            const Image& image = cached ? *cached : *loaded;
+            const auto& trimap = cached ? cached_trimap : loaded_trimap;
+            return task.run({sdk_image_view(image),
+                             {{trimap.data(), trimap.size()},
+                              static_cast<std::uint32_t>(image.height),
+                              static_cast<std::uint32_t>(image.width)}},
+                            config);
+        },
+        [](const trtmc::AlphaMatteResult& result) {
+            const auto& view = result.view().alpha;
+            return Json{{"matted_images", 1},
+                        {"height", view.rows},
+                        {"width", view.columns},
+                        {"values", json_values(view.data, view.count)}};
         });
 }
 
@@ -2013,7 +2844,8 @@ Json run_relevance(const trtmc::Model& model, const Json& request, const Timing&
         [&queries](const std::vector<float>& scores) {
             for (const float score : scores)
                 if (!std::isfinite(score))
-                    throw std::runtime_error("benchmark output contains a non-finite value");
+                    throw std::runtime_error("benchmark output contains a non-finite "
+                                             "value");
             return Json{
                 {"scored_pairs", scores.size()},
                 {"scores", scores},
@@ -2182,7 +3014,8 @@ Json run_extract_features(const trtmc::Model& model, const Json& request, const 
 
 trtmc::TextSource read_text_source(const Json& request) {
     if (request.contains("prompt") == request.contains("token_ids"))
-        throw std::invalid_argument("text source requires exactly one prompt or token_ids input");
+        throw std::invalid_argument("text source requires exactly one prompt or token_ids "
+                                    "input");
     trtmc::TextSource source;
     if (request.contains("prompt")) {
         source = request.at("prompt").get<std::string>();
@@ -2306,7 +3139,8 @@ Json run_embed(const trtmc::Model& model, const Json& request, const Timing& tim
 Json run_rerank(const trtmc::Model& model, const Json& request, const Timing& timing,
                 const std::string& task_id) {
     if (task_id != trtmc::TextQueryDocumentsToRelevance::kTask)
-        throw std::invalid_argument("document-list rerank requires TextQueryDocumentsToRelevance");
+        throw std::invalid_argument("document-list rerank requires "
+                                    "TextQueryDocumentsToRelevance");
     const auto task = task_for_operation<trtmc::TextQueryDocumentsToRelevance>(model, task_id);
     const auto config = sdk_config(request, task.config_fields(), {"query", "documents"});
     const auto query = request.at("query").get<std::string>();
@@ -2386,7 +3220,8 @@ Json run_control_queue(const trtmc::Model& model, const Json& request, const Tim
                 loaded_views = views(*loaded);
             }
             const auto& input = cached ? cached_views : loaded_views;
-            // One observation sequence is one fresh session lifecycle, including release.
+            // One observation sequence is one fresh session
+            // lifecycle, including release.
             auto session = task.create(config);
             std::vector<trtmc::ActionStepResult> results;
             results.reserve(input.size());
@@ -2413,7 +3248,8 @@ Json run_control_queue(const trtmc::Model& model, const Json& request, const Tim
 Json run_control(const trtmc::Model& model, const Json& request, const Timing& timing,
                  const std::string& task_id) {
     if (task_id != trtmc::ImageStateToActionChunk::kTask)
-        throw std::invalid_argument("control requires a stateless ImageStateToActionChunk Task");
+        throw std::invalid_argument("control requires a stateless "
+                                    "ImageStateToActionChunk Task");
     const auto task = task_for_operation<trtmc::ImageStateToActionChunk>(model, task_id);
     const auto config = sdk_config(request, task.config_fields(), {"image_path", "state_path"});
     const auto image_path = request.at("image_path").get<std::string>();
@@ -2604,7 +3440,8 @@ Json run_segment(const trtmc::Model& model, const Json& request, const Timing& t
         const auto config =
             sdk_config(request, task.config_fields(),
                        {"image_path", "batch_size", "point_x", "point_y", "is_foreground"});
-        // This point lives through each synchronous call, including its borrowed Span.
+        // This point lives through each synchronous call, including
+        // its borrowed Span.
         trtmc::PointPrompt point{};
         return with_image(
             task, config,
@@ -2654,7 +3491,8 @@ Json run_segment(const trtmc::Model& model, const Json& request, const Timing& t
 
 Json generated_image_observation(const trtmc::ImageResultView& image) {
     if (image.is_worker())
-        throw std::runtime_error("worker-only completion has no produced image to benchmark");
+        throw std::runtime_error("worker-only completion has no "
+                                 "produced image to benchmark");
     return {{"height", image.height},     {"width", image.width},
             {"channels", image.channels}, {"num_frames", 1},
             {"media_type", "image"},      {"output_elements", image.pixels.size()}};
@@ -2670,7 +3508,8 @@ Json generated_image_observation(const trtmc::ImageGenerationResult& image) {
 Json generated_video_observation(const trtmc::VideoGenerationResult& video) {
     const auto frames = video.frames();
     if (frames.empty())
-        throw std::runtime_error("worker-only completion has no produced video to benchmark");
+        throw std::runtime_error("worker-only completion has no "
+                                 "produced video to benchmark");
     auto shapes = Json::array();
     std::uint64_t elements = 0;
     for (const auto& frame : frames) {
@@ -2716,8 +3555,12 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
     auto write_inputs =
         image_artifact_writer(request.at("_artifact_prefix").get<std::string>() + ".input");
     const bool initial = primary == trtmc::InitialImageTextToVideo::kTask;
+    const bool video_edit = primary == trtmc::VideoTextToVideoEdit::kTask;
+    const bool masked_video = primary == trtmc::MaskedVideoTextToVideo::kTask;
+    const bool audio_video = primary == trtmc::TextToAudioVideo::kTask;
     const bool video = primary == trtmc::TextToVideo::kTask ||
-                       primary == trtmc::ImageTextActionToVideo::kTask || initial;
+                       primary == trtmc::ImageTextActionToVideo::kTask || initial || video_edit ||
+                       masked_video || audio_video;
     if (request.contains("media_type") &&
         (!request.at("media_type").is_string() ||
          request.at("media_type").get<std::string>() != (video ? "video" : "image")))
@@ -2728,7 +3571,8 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             throw std::invalid_argument("image benchmark requires a nonempty prompt batch");
         check_batch_size(request, prompts.size());
         if (request.contains("initial_latents_path"))
-            throw std::invalid_argument("a scalar replay path does not define batch replay inputs");
+            throw std::invalid_argument("a scalar replay path does not define batch replay "
+                                        "inputs");
         const auto task = task_for_operation<trtmc::BatchTextToImage>(model, task_id);
         const auto fields = task.config_fields();
         const auto shared = sdk_config(
@@ -2783,7 +3627,9 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             });
     }
     check_batch_size(request, 1);
-    const auto prompt = request.at("prompt").get<std::string>();
+    const auto prompt = request.value("prompt", std::string{});
+    if (!masked_video && !request.contains("prompt"))
+        throw std::invalid_argument("generate_image requires prompt");
     std::vector<std::string> paths;
     if (request.contains("image_path") && request.contains("image_paths"))
         throw std::invalid_argument("use image_path or image_paths, not both");
@@ -2791,11 +3637,15 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
         paths.push_back(request.at("image_path").get<std::string>());
     else if (request.contains("image_paths"))
         paths = request.at("image_paths").get<std::vector<std::string>>();
+    else if (request.contains("frame_paths"))
+        paths = request.at("frame_paths").get<std::vector<std::string>>();
     const bool edit = primary == trtmc::ImagesTextToImageEdit::kTask;
     const bool world = primary == trtmc::ImageTextActionToVideo::kTask;
-    if ((!edit && !world && !initial && !paths.empty()) || (edit && paths.empty()) ||
+    if ((!edit && !world && !initial && !video_edit && !masked_video && !paths.empty()) ||
+        ((edit || video_edit || masked_video) && paths.empty()) ||
         ((world || initial) && paths.size() != 1))
-        throw std::invalid_argument("conditioning image count does not match the selected Task");
+        throw std::invalid_argument("conditioning image count does "
+                                    "not match the selected Task");
     const auto replay_path = request.value("initial_latents_path", std::string{});
     if (request.contains("initial_latents_path") && replay_path.empty())
         throw std::invalid_argument("initial_latents_path must name a raw float32 file");
@@ -2896,8 +3746,10 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             observe_video);
     }
     if (initial) {
-        // The frame count is fixed by the bundle; a stated one must be what it produced. So is the
-        // frame size of a Task that declares no height or width config (Stable Video Diffusion).
+        // The frame count is fixed by the bundle; a stated one must
+        // be what it produced. So is the frame size of a Task that
+        // declares no height or width config (Stable Video
+        // Diffusion).
         const auto task = task_for_operation<trtmc::InitialImageTextToVideo>(model, task_id);
         const auto fields = task.config_fields();
         const auto declares = [&](std::string_view name) {
@@ -2927,14 +3779,130 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
                 auto output = observe_video(result);
                 for (const auto& [name, value] : expected)
                     if (value > 0 && output.at(name).get<std::int64_t>() != value)
-                        throw std::runtime_error("generated video does not have the stated " +
+                        throw std::runtime_error("generated video does not have the "
+                                                 "stated " +
                                                  name);
                 return output;
             });
     }
+    if (audio_video) {
+        const auto task = task_for_operation<trtmc::TextToAudioVideo>(model, task_id);
+        const auto config = sdk_config(
+            request, task.config_fields(),
+            {"prompt", "batch_size", "media_type", "initial_latents_path", "_artifact_prefix"});
+        return run(
+            task, config, [&](const auto&) { return trtmc::TextToAudioVideoRequest{prompt}; },
+            [&](const trtmc::AudioVideoGenerationResult& result) {
+                const auto frames = result.frames();
+                if (frames.empty())
+                    throw std::runtime_error("audio-video completion produced no "
+                                             "frames");
+                auto shapes = Json::array();
+                std::uint64_t elements = 0;
+                std::vector<trtmc::ImageResultView> views;
+                views.reserve(frames.size());
+                for (const auto& frame : frames) {
+                    elements += frame.pixel_count;
+                    shapes.push_back({frame.height, frame.width, frame.channels});
+                    views.push_back({{frame.pixels, static_cast<std::size_t>(frame.pixel_count)},
+                                     frame.height,
+                                     frame.width,
+                                     frame.channels});
+                }
+                const auto audio = result.audio();
+                const auto sample_rate = audio.sample_rate.value_or(0U);
+                const double audio_seconds =
+                    sample_rate > 0
+                        ? static_cast<double>(audio.samples.size()) /
+                              static_cast<double>(sample_rate *
+                                                  std::max<std::uint32_t>(audio.channels, 1U))
+                        : 0.0;
+                return Json{{"generated_images", 1},
+                            {"batch_size", 1},
+                            {"generated_frames", frames.size()},
+                            {"num_frames", frames.size()},
+                            {"output_elements", elements},
+                            {"media_type", "video"},
+                            {"height", frames[0].height},
+                            {"width", frames[0].width},
+                            {"channels", frames[0].channels},
+                            {"frame_shapes", std::move(shapes)},
+                            {"timestamps_seconds", json_values(result.timestamps_seconds())},
+                            {"frame_artifacts", write_images(views)},
+                            {"audio_sample_rate", sample_rate},
+                            {"audio_channels", audio.channels},
+                            {"audio_seconds", audio_seconds}};
+            });
+    }
+    if (video_edit) {
+        const auto task = task_for_operation<trtmc::VideoTextToVideoEdit>(model, task_id);
+        const auto config =
+            sdk_config(request, task.config_fields(),
+                       {"prompt", "image_path", "image_paths", "frame_paths", "num_frames",
+                        "batch_size", "media_type", "_artifact_prefix"});
+        const auto count = request.value("num_frames", std::size_t{9});
+        return run(
+            task, config,
+            [&](const auto& assets) {
+                trtmc::VideoInput source;
+                if (assets.first.size() > 1) {
+                    source.frames.reserve(assets.first.size());
+                    for (const auto& image : assets.first)
+                        source.frames.push_back(sdk_image_view(image));
+                } else {
+                    source.frames.resize(count, sdk_image_view(assets.first[0]));
+                }
+                return trtmc::VideoTextToVideoEditRequest{std::move(source), prompt};
+            },
+            observe_video);
+    }
+    if (masked_video) {
+        const auto task = task_for_operation<trtmc::MaskedVideoTextToVideo>(model, task_id);
+        const auto config = sdk_config(request, task.config_fields(),
+                                       {"prompt", "image_path", "image_paths", "frame_paths",
+                                        "num_frames", "height", "width", "mask", "mask_path",
+                                        "batch_size", "media_type", "_artifact_prefix"});
+        const auto count = request.value("num_frames", std::size_t{16});
+        std::vector<float> mask_values;
+        return run(
+            task, config,
+            [&](const auto& assets) {
+                trtmc::VideoInput source;
+                if (assets.first.size() > 1) {
+                    source.frames.reserve(assets.first.size());
+                    for (const auto& image : assets.first)
+                        source.frames.push_back(sdk_image_view(image));
+                } else {
+                    source.frames.resize(count, sdk_image_view(assets.first[0]));
+                }
+                const auto f = static_cast<std::uint64_t>(source.frames.size());
+                const auto h = static_cast<std::uint64_t>(assets.first[0].height);
+                const auto w = static_cast<std::uint64_t>(assets.first[0].width);
+                if (request.contains("mask_path")) {
+                    mask_values = read_float32(request.at("mask_path").get<std::string>());
+                } else {
+                    mask_values.assign(f * h * w, 0.0F);
+                    std::uint64_t top = h / 4, left = w / 4, bh = h / 2, bw = w / 2;
+                    if (request.contains("mask") && request.at("mask").is_object()) {
+                        const auto& m = request.at("mask");
+                        top = m.value("top", top);
+                        left = m.value("left", left);
+                        bh = m.value("height", bh);
+                        bw = m.value("width", bw);
+                    }
+                    for (std::uint64_t t = 0; t < f; ++t)
+                        for (std::uint64_t y = top; y < std::min(h, top + bh); ++y)
+                            for (std::uint64_t x = left; x < std::min(w, left + bw); ++x)
+                                mask_values[(t * h + y) * w + x] = 1.0F;
+                }
+                return trtmc::MaskedVideoTextToVideoRequest{
+                    std::move(source), {{mask_values.data(), mask_values.size()}, f, h, w}, prompt};
+            },
+            observe_video);
+    }
     if (!world)
-        throw std::invalid_argument(
-            "generate_image inputs do not match an implemented image/video Task");
+        throw std::invalid_argument("generate_image inputs do not match an implemented "
+                                    "image/video Task");
     const auto action = request.at("action").get<std::string>();
     const auto& raw = request.at("camera_intrinsics");
     if (!raw.is_array() || raw.empty())
@@ -2947,8 +3915,8 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
                                                       calibration[2], calibration[3]);
         calibration.assign(matrix.begin(), matrix.end());
     } else if (calibration.size() % 9 != 0)
-        throw std::invalid_argument(
-            "camera_intrinsics requires fx,fy,cx,cy or row-major 3x3 matrices");
+        throw std::invalid_argument("camera_intrinsics requires fx,fy,cx,cy or row-major "
+                                    "3x3 matrices");
     const auto task = task_for_operation<trtmc::ImageTextActionToVideo>(model, task_id);
     const auto config =
         sdk_config(request, task.config_fields(),
@@ -3051,12 +4019,14 @@ void copy_track_mask(void* destination, const trtmc_track_frame_view_v1& frame) 
     checked(cudaPointerGetAttributes(&attributes, frame.masks), "pointer query");
     if ((attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged) ||
         attributes.device != frame.device_ordinal)
-        throw std::runtime_error("CUDA mask pointer does not match its declared device memory");
+        throw std::runtime_error("CUDA mask pointer does not match "
+                                 "its declared device memory");
     int previous = 0;
     checked(cudaGetDevice(&previous), "get device");
     checked(cudaSetDevice(frame.device_ordinal), "set device");
     try {
-        // The producer is ready at return; this synchronous copy finishes before close/reuse.
+        // The producer is ready at return; this synchronous copy
+        // finishes before close/reuse.
         checked(cudaMemcpy(destination, frame.masks, static_cast<std::size_t>(frame.mask_byte_size),
                            cudaMemcpyDeviceToHost),
                 "copy to host");
@@ -3095,8 +4065,8 @@ TrackSnapshot snapshot_tracks(trtmc::TrackClipResult result) {
     return snapshot;
 }
 Json track_observation(const TrackSnapshot& snapshot, const std::vector<double>& timestamps) {
-    const auto& clip =
-        snapshot.metadata; // Metadata is owned by the retained result, even after close.
+    const auto& clip = snapshot.metadata; // Metadata is owned by the retained
+                                          // result, even after close.
     Json frames = Json::array(), detections = Json::array();
     std::uint64_t elements = 0;
     bool device_copy = false;
@@ -3218,12 +4188,14 @@ Json run_track_masks(const trtmc::Model& model, const Json& request, const Timin
                 const auto& input = cached ? cached_clip : clip;
                 auto result = device ? session.device_masks().segment_device(input, segment)
                                      : session.segment(input, segment);
-                // Copy every mask before the next call invalidates borrowed device storage.
+                // Copy every mask before the next call invalidates
+                // borrowed device storage.
                 return snapshot_tracks(std::move(result));
             },
             [&](const TrackSnapshot& result) {
                 auto output = track_observation(result, timestamps);
-                output["lifecycle_scope"] = "reused_session_segment_snapshot_create_close_excluded";
+                output["lifecycle_scope"] = "reused_session_segment_snapshot_create_close_"
+                                            "excluded";
                 return output;
             });
         session.close();
@@ -3257,10 +4229,9 @@ Json run_track_masks(const trtmc::Model& model, const Json& request, const Timin
                 auto output = track_observation(result.final, timestamps);
                 if (result.prompt)
                     output["prompt_snapshot"] = track_observation(*result.prompt, timestamps);
-                output["lifecycle_scope"] =
-                    prompt_frame
-                        ? "fresh_create_accept_first_frame_continue_complete_clip_snapshot_close"
-                        : "fresh_create_segment_snapshot_close";
+                output["lifecycle_scope"] = prompt_frame ? "fresh_create_accept_first_frame_"
+                                                           "continue_complete_clip_snapshot_close"
+                                                         : "fresh_create_segment_snapshot_close";
                 return output;
             });
     };
@@ -3308,8 +4279,8 @@ std::vector<PreparedCrop> read_crop_batches(const Json& input) {
             if (!axis.is_number_integer() || axis <= 0)
                 throw std::invalid_argument("crop axes must be positive integers");
         if (shape[3] != 6 || shape[1] > UINT32_MAX || shape[2] > UINT32_MAX)
-            throw std::invalid_argument(
-                "crop shape must use positive uint32 spatial axes and six channels");
+            throw std::invalid_argument("crop shape must use positive uint32 spatial axes "
+                                        "and six channels");
         PreparedCrop crop{stage == "refinement" ? trtmc::PoseCropPhase::Refinement
                                                 : trtmc::PoseCropPhase::Scoring,
                           iteration.get<std::uint64_t>(),
@@ -3356,8 +4327,8 @@ trtmc::PoseCrops consume_crop(const std::vector<PreparedCrop>& batches, std::siz
         query.poses.values.size() != batch.query_poses.size() ||
         !std::equal(query.poses.values.begin(), query.poses.values.end(),
                     batch.query_poses.begin()))
-        throw std::invalid_argument(
-            "preprocessed crop query does not match stage, iteration or actual poses");
+        throw std::invalid_argument("preprocessed crop query does not match stage, "
+                                    "iteration or actual poses");
     queries.push_back({query.stage,
                        query.iteration,
                        query.poses.count,
@@ -3606,8 +4577,9 @@ Json run_ground_boxes(const trtmc::Model& model, const Json& request, const Timi
     std::optional<Image> cached;
     if (!timing.asset_loading_included)
         cached = read_image(path);
-    // The grounded view carries no image size, so the observation reports the
-    // size of the image whose pixels the boxes are stated in.
+    // The grounded view carries no image size, so the observation
+    // reports the size of the image whose pixels the boxes are
+    // stated in.
     std::uint32_t height = 0, width = 0;
     return measure(
         timing,
@@ -3647,6 +4619,97 @@ Json run_ground_boxes(const trtmc::Model& model, const Json& request, const Timi
         });
 }
 
+Json run_relation_scores(const trtmc::Model& model, const Json& request, const Timing& timing,
+                         const std::string& task_id) {
+    if (task_id != trtmc::TextEntityPairToRelationScores::kTask)
+        throw std::invalid_argument("relation_scores requires "
+                                    "TextEntityPairToRelationScores");
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::TextEntityPairToRelationScores>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(),
+                                   {"prompt", "text", "subject_span", "object_span", "batch_size"});
+    const std::string text = request.contains("prompt") ? request.at("prompt").get<std::string>()
+                                                        : request.at("text").get<std::string>();
+    auto parse_span = [&](const char* key) -> trtmc::EntityByteSpan {
+        const auto& span = request.at(key);
+        if (!span.is_array() || span.size() != 2)
+            throw std::invalid_argument(std::string(key) + " must be a [begin, end] byte span");
+        return {span.at(0).get<std::uint64_t>(), span.at(1).get<std::uint64_t>()};
+    };
+    const trtmc::TextEntityPairToRelationScoresRequest input{text, parse_span("subject_span"),
+                                                             parse_span("object_span")};
+    return measure(
+        timing, [&]() { return task.run(input, config); },
+        [](const trtmc::LabelScoresResult& result) {
+            const auto scores = result.scores();
+            auto labels = Json::array();
+            for (auto label : result.labels())
+                labels.push_back(std::string(label));
+            Json output{{"scored_relations", 1},
+                        {"scores", json_values(scores)},
+                        {"score_kind", score_kind(result.kind())},
+                        {"labels", std::move(labels)},
+                        {"vocabulary_id", std::string(result.vocabulary_id())},
+                        {"top_class", -1},
+                        {"top_score", nullptr}};
+            if (!scores.empty()) {
+                const auto best = std::max_element(scores.begin(), scores.end());
+                output["top_class"] = best - scores.begin();
+                output["top_score"] = *best;
+            }
+            return output;
+        });
+}
+
+Json run_detect_points(const trtmc::Model& model, const Json& request, const Timing& timing,
+                       const std::string& task_id) {
+    check_batch_size(request, 1);
+    const auto task = task_for_operation<trtmc::ImageTextToPoints>(model, task_id);
+    const auto config =
+        sdk_config(request, task.config_fields(), {"image_path", "prompt", "batch_size"});
+    const auto path = request.at("image_path").get<std::string>();
+    const auto prompt = request.value("prompt", std::string{});
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path);
+    std::uint32_t height = 0, width = 0;
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            if (!cached)
+                loaded = read_image(path);
+            const Image& image = cached ? *cached : *loaded;
+            height = static_cast<std::uint32_t>(image.height);
+            width = static_cast<std::uint32_t>(image.width);
+            return task.run({sdk_image_view(image), prompt}, config);
+        },
+        [&](const auto& result) {
+            const auto& view = result.view();
+            Json points = Json::array(), scores = Json::array(), labels = Json::array();
+            for (std::uint64_t i = 0; i < view.count; ++i) {
+                const auto& item = view.points[i];
+                points.push_back(item.point.x);
+                points.push_back(item.point.y);
+                scores.push_back(item.has_confidence ? Json(item.confidence) : Json(nullptr));
+                labels.push_back(std::string(trtmc::detail::string_view(item.label)));
+            }
+            return Json{
+                {"detected_images", 1},
+                {"keypoints", view.count},
+                {"image_height", height},
+                {"image_width", width},
+                {"points", std::move(points)},
+                {"scores", std::move(scores)},
+                {"labels", std::move(labels)},
+                {"shape", {view.count, 2}},
+                {"coordinates", "xy"},
+                {"units", "pixels"},
+                {"raw_response", std::string(trtmc::detail::string_view(view.raw_response))},
+                {"parse_complete", view.parse_complete != 0}};
+        });
+}
+
 Json run_structure(const trtmc::Model& model, const Json& request, const Timing& timing,
                    const std::string& task_id) {
     const auto task = task_for_operation<trtmc::MolecularDocumentToStructure>(model, task_id);
@@ -3667,8 +4730,8 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
         else if (extension == ".b2rq")
             encoding = "b2rq";
         else
-            throw std::invalid_argument(
-                "unknown structure request extension; specify input_encoding");
+            throw std::invalid_argument("unknown structure request extension; specify "
+                                        "input_encoding");
     }
     auto read = [&]() {
         std::ifstream input(path, std::ios::binary);
@@ -3720,7 +4783,8 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
     const auto prefix = request.at("_artifact_prefix").get<std::string>();
     const auto structure_path = prefix + (pdb ? ".pdb" : ".cif");
     const auto metadata_path = prefix + ".metadata.json";
-    // Both result views are written by byte count, including any embedded NUL.
+    // Both result views are written by byte count, including any
+    // embedded NUL.
     write_binary_artifact(structure_path, last->structure().data(), last->structure().size());
     write_binary_artifact(metadata_path, last->metadata_json().data(),
                           last->metadata_json().size());
@@ -3769,11 +4833,12 @@ Json run_latent_generate(const trtmc::Model& model, const Json& request, const T
     const bool conditioned = task_id == trtmc::LatentConditionedTextGeneration::kTask;
     if (conditioned &&
         (!request.contains("condition_latents_path") || !request.contains("condition_mask_path")))
-        throw std::invalid_argument(
-            "conditioned generation requires raw condition latents and mask");
+        throw std::invalid_argument("conditioned generation requires raw condition latents "
+                                    "and mask");
     if (!conditioned &&
         (request.contains("condition_latents_path") || request.contains("condition_mask_path")))
-        throw std::invalid_argument("raw condition inputs require the conditioned latent Task");
+        throw std::invalid_argument("raw condition inputs require "
+                                    "the conditioned latent Task");
     const auto prompt = request.value("prompt", std::string{});
     struct Inputs {
         std::vector<float> condition, mask, initial, noise, steps;
@@ -3795,8 +4860,8 @@ Json run_latent_generate(const trtmc::Model& model, const Json& request, const T
         if (explicit_steps && std::none_of(fields.begin(), fields.end(), [](const auto& field) {
                 return field.name == "sampling_steps" && field.kind == trtmc::ConfigKind::F64List;
             }))
-            throw std::invalid_argument(
-                "selected Task does not declare sampling_steps as a float list");
+            throw std::invalid_argument("selected Task does not declare sampling_steps as "
+                                        "a float list");
         auto options_for = [&](const Inputs& input) {
             auto options = config;
             if (explicit_steps)
@@ -3843,11 +4908,12 @@ Json run_latent_step(const trtmc::Model& model, const Json& request, const Timin
     const bool packed = request.contains("branch_path") || request.contains("trunk_path");
     if (packed) {
         if (!request.contains("branch_path") || !request.contains("trunk_path"))
-            throw std::invalid_argument("native-packed input requires branch_path and trunk_path");
+            throw std::invalid_argument("native-packed input requires branch_path and "
+                                        "trunk_path");
         for (const auto* key : {"latents_path", "shape", "timestep", "self_condition_path"})
             if (request.contains(key))
-                throw std::invalid_argument(
-                    "native-packed input cannot include logical latent operands");
+                throw std::invalid_argument("native-packed input cannot include logical "
+                                            "latent operands");
     }
     struct Inputs {
         std::vector<float> latent, self;
@@ -3870,11 +4936,11 @@ Json run_latent_step(const trtmc::Model& model, const Json& request, const Timin
             if (controls.size() != 3 ||
                 !std::all_of(controls.begin(), controls.end(),
                              [](float value) { return std::isfinite(value); }))
-                throw std::invalid_argument(
-                    "trunk must contain finite timestep, guidance and decoder selector");
+                throw std::invalid_argument("trunk must contain finite timestep, guidance "
+                                            "and decoder selector");
             if ((controls[2] >= 0.5F) != decoder)
-                throw std::invalid_argument(
-                    "trunk decoder selector conflicts with the requested latent Task");
+                throw std::invalid_argument("trunk decoder selector conflicts with the "
+                                            "requested latent Task");
             input.timestep = controls[0];
             input.guidance = controls[1];
         } else {
@@ -3883,8 +4949,8 @@ Json run_latent_step(const trtmc::Model& model, const Json& request, const Timin
             const auto& shape = request.at("shape");
             if (!shape.is_array() || shape.size() != 2 || !shape[0].is_number_integer() ||
                 !shape[1].is_number_integer() || shape[0] <= 0 || shape[1] <= 0)
-                throw std::invalid_argument(
-                    "latent shape must be positive [position,latent_channel]");
+                throw std::invalid_argument("latent shape must be positive "
+                                            "[position,latent_channel]");
             input.rows = shape[0].get<std::uint64_t>();
             input.columns = shape[1].get<std::uint64_t>();
             const auto& time = request.at("timestep");
@@ -3902,8 +4968,8 @@ Json run_latent_step(const trtmc::Model& model, const Json& request, const Timin
         if (packed && std::none_of(fields.begin(), fields.end(), [](const auto& field) {
                 return field.name == "self_cond_cfg_scale" && field.kind == trtmc::ConfigKind::F64;
             }))
-            throw std::invalid_argument(
-                "selected Task does not declare self_cond_cfg_scale as a float");
+            throw std::invalid_argument("selected Task does not declare "
+                                        "self_cond_cfg_scale as a float");
         auto options_for = [&](const Inputs& input) {
             auto options = config;
             if (input.guidance)
@@ -3964,8 +5030,9 @@ Json run_latent_step(const trtmc::Model& model, const Json& request, const Timin
 
 Json run_generate(const trtmc::Model& model, const Json& request, const Timing& timing,
                   const std::string& task_id) {
-    // An image-video-text bundle (Cosmos3-Edge) asked without a video, decided per request: the
-    // same bundle's image-text Task, or its text continuation without an image (the SDK
+    // An image-video-text bundle (Cosmos3-Edge) asked without a
+    // video, decided per request: the same bundle's image-text
+    // Task, or its text continuation without an image (the SDK
     // image-video Task requires every modality in one request).
     if (task_id == trtmc::ImageVideoTextToText::kTask) {
         const bool image = request.contains("image_path");
@@ -3984,8 +5051,9 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
         const auto source = read_text_source(request);
         auto run = [&](const auto& task, const auto& input) {
             const auto fields = task.config_fields();
-            // The completions route sends false for a raw prompt. For a Task with no
-            // template option this already matches the plain source input contract.
+            // The completions route sends false for a raw prompt.
+            // For a Task with no template option this already
+            // matches the plain source input contract.
             const bool raw_source =
                 request.contains("use_chat_template") && request.at("use_chat_template") == false &&
                 std::none_of(fields.begin(), fields.end(),
@@ -4006,7 +5074,8 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
         throw std::invalid_argument("token_ids is not accepted by this Task input");
     if (primary == trtmc::UnconditionalTextGeneration::kTask) {
         if (request.contains("prompt"))
-            throw std::invalid_argument("unconditional text generation has no prompt input");
+            throw std::invalid_argument("unconditional text generation has no prompt "
+                                        "input");
         const auto task = task_for_operation<trtmc::UnconditionalTextGeneration>(model, task_id);
         const auto config = sdk_config(request, task.config_fields(), {});
         return measure(timing, [&]() { return task.run(config); }, text_observation);
@@ -4015,12 +5084,144 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
         primary == trtmc::LatentReplayToText::kTask)
         return run_latent_generate(model, request, timing, task_id);
     const std::string prompt = request.at("prompt").get<std::string>();
+    if (primary == trtmc::AudioTextToText::kTask) {
+        const auto task = task_for_operation<trtmc::AudioTextToText>(model, task_id);
+        const auto fields = task.config_fields();
+        const bool templated = std::none_of(fields.begin(), fields.end(), [](const auto& field) {
+            return field.name == "use_chat_template";
+        });
+        if (templated && request.contains("use_chat_template") &&
+            !request.at("use_chat_template").get<bool>())
+            throw std::invalid_argument(
+                "the selected audio-text Task always applies its chat template; "
+                "use_chat_template false is not supported");
+        const auto config =
+            templated ? sdk_config(request, fields, {"prompt", "audio_path", "use_chat_template"})
+                      : sdk_config(request, fields, {"prompt", "audio_path"});
+        const auto path = request.at("audio_path").get<std::string>();
+        std::optional<trtmc::cli::io::LoadedAudio> cached;
+        if (!timing.asset_loading_included)
+            cached = trtmc::cli::io::read_wav_interleaved(path);
+        return measure(
+            timing,
+            [&]() {
+                std::optional<trtmc::cli::io::LoadedAudio> loaded;
+                if (!cached)
+                    loaded = trtmc::cli::io::read_wav_interleaved(path);
+                return task.run(
+                    trtmc::AudioTextToTextRequest::from_parts(
+                        {audio_view(cached ? *cached : *loaded), trtmc::TextPart{prompt}}),
+                    config);
+            },
+            text_observation);
+    }
+    if (primary == trtmc::VideoTextToText::kTask) {
+        const auto task = task_for_operation<trtmc::VideoTextToText>(model, task_id);
+        const auto fields = task.config_fields();
+        const bool templated = std::none_of(fields.begin(), fields.end(), [](const auto& field) {
+            return field.name == "use_chat_template";
+        });
+        if (templated && request.contains("use_chat_template") &&
+            !request.at("use_chat_template").get<bool>())
+            throw std::invalid_argument(
+                "the selected video-text Task always applies its chat template; "
+                "use_chat_template false is not supported");
+        const auto config = templated
+                                ? sdk_config(request, fields,
+                                             {"prompt", "image_path", "frame_paths", "num_frames",
+                                              "use_chat_template"})
+                                : sdk_config(request, fields,
+                                             {"prompt", "image_path", "frame_paths", "num_frames"});
+        const auto load_frames = [&]() -> std::vector<Image> {
+            std::vector<Image> frames;
+            if (request.contains("frame_paths")) {
+                for (const auto& entry : request.at("frame_paths"))
+                    frames.push_back(read_image(entry.get<std::string>()));
+            } else {
+                const auto path = request.at("image_path").get<std::string>();
+                const auto count = request.value("num_frames", std::size_t{4});
+                frames.push_back(read_image(path));
+                frames.resize(count, frames.front());
+            }
+            return frames;
+        };
+        std::optional<std::vector<Image>> cached;
+        if (!timing.asset_loading_included)
+            cached = load_frames();
+        return measure(
+            timing,
+            [&]() {
+                std::optional<std::vector<Image>> loaded;
+                if (!cached)
+                    loaded = load_frames();
+                const auto& frames = cached ? *cached : *loaded;
+                trtmc::VideoInput video;
+                video.frames.reserve(frames.size());
+                for (const auto& frame : frames)
+                    video.frames.push_back(sdk_image_view(frame));
+                return task.run(trtmc::VideoTextToTextRequest::from_parts(
+                                    {std::move(video), trtmc::TextPart{prompt}}),
+                                config);
+            },
+            text_observation);
+    }
+    if (primary == trtmc::AudioVideoTextToText::kTask) {
+        const auto task = task_for_operation<trtmc::AudioVideoTextToText>(model, task_id);
+        const auto fields = task.config_fields();
+        const bool templated = std::none_of(fields.begin(), fields.end(), [](const auto& field) {
+            return field.name == "use_chat_template";
+        });
+        const auto config =
+            templated
+                ? sdk_config(request, fields,
+                             {"prompt", "image_path", "frame_paths", "audio_path", "num_frames",
+                              "use_chat_template"})
+                : sdk_config(request, fields,
+                             {"prompt", "image_path", "frame_paths", "audio_path", "num_frames"});
+        const auto load_media = [&]() -> std::pair<std::vector<Image>, Audio> {
+            std::vector<Image> frames;
+            if (request.contains("frame_paths")) {
+                for (const auto& entry : request.at("frame_paths"))
+                    frames.push_back(read_image(entry.get<std::string>()));
+            } else {
+                const auto path = request.at("image_path").get<std::string>();
+                const auto count = request.value("num_frames", std::size_t{4});
+                frames.push_back(read_image(path));
+                frames.resize(count, frames.front());
+            }
+            return {std::move(frames), read_wav(request.at("audio_path").get<std::string>())};
+        };
+        std::optional<std::pair<std::vector<Image>, Audio>> cached;
+        if (!timing.asset_loading_included)
+            cached = load_media();
+        return measure(
+            timing,
+            [&]() {
+                std::optional<std::pair<std::vector<Image>, Audio>> loaded;
+                if (!cached)
+                    loaded = load_media();
+                const auto& media = cached ? *cached : *loaded;
+                trtmc::VideoInput video;
+                video.frames.reserve(media.first.size());
+                for (const auto& frame : media.first)
+                    video.frames.push_back(sdk_image_view(frame));
+                const trtmc::AudioView audio{
+                    {media.second.samples.data(), media.second.samples.size()},
+                    static_cast<std::uint32_t>(media.second.sample_rate),
+                    1};
+                return task.run(trtmc::AudioVideoTextToTextRequest::from_parts(
+                                    {trtmc::AlignedAudioVideoInput{std::move(video), audio},
+                                     trtmc::TextPart{prompt}}),
+                                config);
+            },
+            text_observation);
+    }
     if (request.contains("image_path")) {
         const auto task = task_for_operation<trtmc::ImagesTextToText>(model, task_id);
         const auto fields = task.config_fields();
         // An image-text runtime that always applies its own chat template declares no
-        // use_chat_template. The serving chat route states it as true, which such a runtime
-        // honours by construction; false asks for a raw prompt it cannot take.
+        // use_chat_template. The serving chat route states it as true, which such a
+        // runtime honours by construction; false asks for a raw prompt it cannot take.
         const bool templated = std::none_of(fields.begin(), fields.end(), [](const auto& field) {
             return field.name == "use_chat_template";
         });
@@ -4083,24 +5284,29 @@ ForecastHistory forecast_history(const Json& request, bool shaped) {
     if (request.contains("observed_mask")) {
         const auto& source = request.at("observed_mask");
         if (!source.is_array() || source.size() != values.size())
-            throw std::invalid_argument("observed_mask length must match past_values");
+            throw std::invalid_argument("observed_mask length must match "
+                                        "past_values");
         for (const auto& value : source) {
             if (!value.is_number() || (value != 0 && value != 1))
-                throw std::invalid_argument("observed_mask must contain zero or one");
+                throw std::invalid_argument("observed_mask must contain "
+                                            "zero or one");
             history.mask.push_back(value == 0 ? 0 : 1);
         }
     }
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (values[i].is_null()) {
             if (history.mask.empty() || history.mask[i] != 0)
-                throw std::invalid_argument("a null past value requires observed_mask zero");
+                throw std::invalid_argument("a null past value requires "
+                                            "observed_mask zero");
             history.values.push_back(std::numeric_limits<float>::quiet_NaN());
         } else {
             if (!values[i].is_number())
-                throw std::invalid_argument("past_values must contain numbers or masked nulls");
+                throw std::invalid_argument("past_values must contain "
+                                            "numbers or masked nulls");
             const auto value = values[i].get<float>();
             if (!std::isfinite(value))
-                throw std::invalid_argument("past_values must be finite or masked nulls");
+                throw std::invalid_argument("past_values must be finite or "
+                                            "masked nulls");
             history.values.push_back(value);
         }
     }
@@ -4108,13 +5314,15 @@ ForecastHistory forecast_history(const Json& request, bool shaped) {
         const auto& shape = request.at("shape");
         if (!shape.is_array() || shape.size() != 2 || !shape[0].is_number_integer() ||
             !shape[1].is_number_integer() || shape[0] <= 0 || shape[1] <= 0)
-            throw std::invalid_argument("shape must be positive [time,channel]");
+            throw std::invalid_argument("shape must be positive "
+                                        "[time,channel]");
         history.rows = shape[0].get<std::uint64_t>();
         history.columns = shape[1].get<std::uint64_t>();
         if (history.rows > history.values.size() ||
             history.columns > history.values.size() / history.rows ||
             history.rows * history.columns != history.values.size())
-            throw std::invalid_argument("shape does not match past_values length");
+            throw std::invalid_argument("shape does not match past_values "
+                                        "length");
     }
     return history;
 }
@@ -4161,7 +5369,8 @@ Json run_regress(const trtmc::Model& model, const Json& request, const Timing& t
                 distribution = "negative_binomial";
                 break;
             default:
-                throw std::runtime_error("unknown regression distribution");
+                throw std::runtime_error("unknown regression "
+                                         "distribution");
             }
             Json parameters = Json::array();
             std::uint64_t elements = 0;
@@ -4223,7 +5432,8 @@ Json run_solve(const trtmc::Model& model, const Json& request, const Timing& tim
     auto batch = [&](const auto& task, auto input, auto observe) {
         if (!request.is_object() || request.size() != 1 || !request.contains("items") ||
             !request["items"].is_array() || request["items"].empty())
-            throw std::invalid_argument("batch forecast requires only a nonempty items array");
+            throw std::invalid_argument("batch forecast requires only a "
+                                        "nonempty items array");
         const auto& items = request["items"];
         std::vector<ForecastHistory> histories;
         histories.reserve(items.size());
@@ -4269,7 +5479,8 @@ Json run_solve(const trtmc::Model& model, const Json& request, const Timing& tim
             task_for_operation<trtmc::BatchSeriesToPointAndQuantileForecast>(model, task_id),
             trtmc::BatchSeriesToPointAndQuantileForecastRequest{}, joint);
     if (request.contains("items"))
-        throw std::invalid_argument("a forecast items array requires a native batch Task");
+        throw std::invalid_argument("a forecast items array requires a "
+                                    "native batch Task");
     const auto owned = forecast_history(request, request.contains("shape"));
     const auto history = owned.view();
     auto run = [&](const auto& task, const auto& input, auto observe) {
@@ -4289,14 +5500,17 @@ Json run_solve(const trtmc::Model& model, const Json& request, const Timing& tim
         return run(task_for_operation<trtmc::SeriesToPointAndQuantileForecast>(model, task_id),
                    trtmc::SeriesToPointAndQuantileForecastRequest{history},
                    [&](const auto& result) { return joint(result.view()); });
-    throw std::invalid_argument("forecast history is not a complete solve input for Task '" +
+    throw std::invalid_argument("forecast history is not a complete solve "
+                                "input for Task '" +
                                 primary + "'");
 }
 
 void inject_artifact_paths(const std::string& operation, Json& operation_request,
                            const std::string& output_path) {
     if (operation == "generate_audio" || operation == "speak" || operation == "generate_image" ||
-        operation == "speech_dialogue") {
+        operation == "speech_dialogue" || operation == "vocode" ||
+        operation == "decode_audio_codes" || operation == "speech_session" ||
+        operation == "codec_audio") {
         std::filesystem::path artifact(output_path);
         artifact.replace_extension(operation == "generate_image" ? ".image" : ".audio");
         operation_request["_artifact_prefix"] = artifact.string();
@@ -4326,6 +5540,7 @@ struct Session {
     std::string selected;
     std::string runtime_root;
     double load_ms{0};
+    bool generate_with_optional_image{false};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
 };
@@ -4371,14 +5586,16 @@ Session open_session(const Json& request) {
         const auto& model = session.model.emplace(trtmc::Model::load(bundle, options));
         session.load_ms = elapsed_ms(load_started);
         if (!explicit_task) {
-            // Preserve the established implicit choices once, before dispatch.
-            // Explicit selectors never enter this default-selection branch.
+            // Serve requests may differ from the startup payload in whether they carry an image.
+            // Keep the default for one-shot reports and select from the live request in dispatch.
+            session.generate_with_optional_image = operation == "generate" &&
+                                                   primary == trtmc::ImagesTextToText::kTask &&
+                                                   model.supports<trtmc::TextContinuation>();
             if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
                 model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
-            else if (operation == "generate" && primary == trtmc::ImagesTextToText::kTask &&
-                     !operation_request.contains("image_path") &&
-                     model.supports<trtmc::TextContinuation>())
+            else if (session.generate_with_optional_image &&
+                     !operation_request.contains("image_path"))
                 selected = trtmc::TextContinuation::kTask;
             // These existing operations already selected a single typed contract
             // independently of the bundle primary; retain that behavior.
@@ -4392,6 +5609,34 @@ Session open_session(const Json& request) {
                 selected = trtmc::ImageToBoxes::kTask;
             else if (operation == "detect_prompted")
                 selected = trtmc::ImageTextToBoxes::kTask;
+            else if (operation == "detect_points")
+                selected = trtmc::ImageTextToPoints::kTask;
+            else if (operation == "relation_scores")
+                selected = trtmc::TextEntityPairToRelationScores::kTask;
+            else if (operation == "diarize")
+                selected = trtmc::AudioToTimedLabels::kTask;
+            else if (operation == "vocode")
+                selected = trtmc::SpectrogramToAudio::kTask;
+            else if (operation == "matte")
+                selected = trtmc::ImageTrimapToAlpha::kTask;
+            else if (operation == "decode_audio_codes")
+                selected = trtmc::AudioCodebookTokensToAudio::kTask;
+            else if (operation == "encode_spectrogram")
+                selected = trtmc::SpectrogramToFrameFeatures::kTask;
+            else if (operation == "encode_document")
+                selected = trtmc::DocumentWordsToTokenFeatures::kTask;
+            else if (operation == "encode_video")
+                selected = trtmc::VideoToTokenFeatures::kTask;
+            else if (operation == "video_relevance")
+                selected = trtmc::TextVideoToRelevance::kTask;
+            else if (operation == "masked_positions")
+                selected = trtmc::TextPredictionPositionsToTokenScores::kTask;
+            else if (operation == "embed_points")
+                selected = trtmc::PointsToEmbedding::kTask;
+            else if (operation == "spatial_scores")
+                selected = trtmc::SpatialFeaturesToClassScores::kTask;
+            else if (operation == "rank_structured")
+                selected = trtmc::StructuredRanking::kTask;
             else if (operation == "predict_structure")
                 selected = trtmc::MolecularDocumentToStructure::kTask;
             else if (operation == "control_queue")
@@ -4430,9 +5675,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
     Json measured;
     if (session.model) {
         const trtmc::Model& model = *session.model;
-        if (operation == "generate")
-            measured = run_generate(model, operation_request, timing, selected);
-        else if (operation == "translate")
+        if (operation == "generate") {
+            const auto generation_task =
+                session.generate_with_optional_image
+                    ? (operation_request.contains("image_path") ? trtmc::ImagesTextToText::kTask
+                                                                : trtmc::TextContinuation::kTask)
+                    : std::string_view(selected);
+            measured = run_generate(model, operation_request, timing, std::string(generation_task));
+        } else if (operation == "translate")
             measured = run_translate(model, operation_request, timing, selected);
         else if (operation == "geometry")
             measured = run_geometry(model, operation_request, timing, selected);
@@ -4455,8 +5705,32 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_disparity(model, operation_request, timing, selected);
         else if (operation == "classify")
             measured = run_classify(model, operation_request, timing, selected);
+        else if (operation == "encode_document")
+            measured = run_encode_document(model, operation_request, timing, selected);
+        else if (operation == "encode_video")
+            measured = run_encode_video(model, operation_request, timing, selected);
+        else if (operation == "video_relevance")
+            measured = run_video_relevance(model, operation_request, timing, selected);
+        else if (operation == "masked_positions")
+            measured = run_masked_positions(model, operation_request, timing, selected);
+        else if (operation == "embed_points")
+            measured = run_embed_points(model, operation_request, timing, selected);
+        else if (operation == "spatial_scores")
+            measured = run_spatial_scores(model, operation_request, timing, selected);
+        else if (operation == "rank_structured")
+            measured = run_rank_structured(model, operation_request, timing, selected);
         else if (operation == "classify_audio")
             measured = run_classify_audio(model, operation_request, timing, selected);
+        else if (operation == "diarize")
+            measured = run_diarize(model, operation_request, timing, selected);
+        else if (operation == "vocode")
+            measured = run_vocode(model, operation_request, timing, selected);
+        else if (operation == "matte")
+            measured = run_matte(model, operation_request, timing, selected);
+        else if (operation == "decode_audio_codes")
+            measured = run_decode_audio_codes(model, operation_request, timing, selected);
+        else if (operation == "encode_spectrogram")
+            measured = run_encode_spectrogram(model, operation_request, timing, selected);
         else if (operation == "relevance")
             measured = run_relevance(model, operation_request, timing, selected);
         else if (operation == "token_scores")
@@ -4467,6 +5741,10 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_detect(model, operation_request, timing, selected);
         else if (operation == "detect_prompted")
             measured = run_ground_boxes(model, operation_request, timing, selected);
+        else if (operation == "detect_points")
+            measured = run_detect_points(model, operation_request, timing, selected);
+        else if (operation == "relation_scores")
+            measured = run_relation_scores(model, operation_request, timing, selected);
         else if (operation == "predict_structure")
             measured = run_structure(model, operation_request, timing, selected);
         else if (operation == "extract_features")
@@ -4500,7 +5778,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             throw std::invalid_argument("semantic benchmark operation is not implemented: " +
                                         operation);
     } else {
-        if (operation_request.contains("token_ids"))
+        if (operation_request.contains("token_ids") && operation != "encode_document_tokens")
             throw std::invalid_argument("token_ids requires a semantic TextSource Task");
 
         using Runner = Json (*)(trtmc::ITask&, const Json&, const Timing&);
@@ -4509,11 +5787,16 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"generate_image", run_generate_image},
             {"generate_audio", run_generate_audio},
             {"speak", run_speak},
+            {"codec_audio", run_codec_audio},
+            {"speech_session", run_speech_session},
             {"transcribe", run_transcribe},
             {"segment", run_segment},
+            {"segment_video", run_segment_video},
             {"segment_prompted", run_segment_prompted},
             {"classify", run_classify},
+            {"classify_video", run_classify_video},
             {"detect", run_detect},
+            {"analyze_layout", run_analyze_layout},
             {"extract_features", run_extract_features},
             {"geometry", run_geometry},
             {"depth", run_depth},
@@ -4521,6 +5804,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"rerank", run_rerank},
             {"decide", run_decide},
             {"encode", run_encode},
+            {"encode_document_tokens", run_encode_document_tokens},
             {"embed", run_embed},
             {"solve", run_solve},
             {"control", run_control},
@@ -4679,7 +5963,8 @@ int main(int argc, char** argv) {
         std::cerr << "trtmc_benchmark_worker: " << error.what() << '\n';
         if (!output_path.empty()) {
             try {
-                write_json(output_path, {{"schema_version", "trtmc.benchmark-worker-result/v2"},
+                write_json(output_path, {{"schema_version", "trtmc.benchmark-worker-"
+                                                            "result/v2"},
                                          {"status", "failed"},
                                          {"error", error.what()}});
             } catch (...) {

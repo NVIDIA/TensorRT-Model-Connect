@@ -117,14 +117,50 @@ matched.
 
 Precisions:
 
-- **fp32** is the default and the pre-merge case. Its gate is
+- **fp16** is the default (both manifests' cases are pre-merge). Its gate is
+  `_FP16_LOGIT_TOLERANCE`, with the caveat above. On 500 held-out UniRef50
+  sequences (window 256, 15% `<mask>`, 13,583 masked residues; B300, TensorRT
+  11.4) the 300M fp16 engine has masked-residue accuracy 34.82% and perplexity
+  8.000, the same as the float32 Transformers model, KL 4e-5. A 256-token
+  window takes 1.28 ms instead of 6.80 ms in fp32 on B300 (B200: 1.48 ms
+  instead of 7.05 ms) and the plan is 639 MiB instead of 1,272 MiB.
+- **fp32** is built with `--precision fp32` and pre-merge as well. Its gate is
   `_LOGIT_TOLERANCE` in `tests/test_e2e.py`.
-- **fp16** is built and measured, with the separate tolerance and the caveat
-  above.
 - **bf16** is not built. The checkpoints were trained in bf16, but this family
   builds the two precisions above only.
-- **fp8** is not implemented. There is no `quantization.py` and the builder
-  refuses any quantization other than none.
+- **fp8** is not implemented; see "FP8 quantization study (not shipped)".
+  The builder refuses any quantization other than none.
+
+## FP8 quantization study (not shipped)
+
+An FP8 (W8A8) engine was built from the original checkpoint with the recipe
+of the small-encoder guideline (ModelOpt and Edge-LLM public recipes):
+q/k/v (one shared input scale), the attention output, gate/up (one shared
+input scale) and down of all layers in FP8 e4m3; weights quantized at build
+time with one scale per output row (`amax / 448`); static per-tensor input
+scales calibrated with forward pre-hooks (`max(abs(input)) / 448`, the
+ModelOpt max statistic) on the float32 Transformers model over the first 512
+sequences of a fixed shuffle of `agemagician/uniref50` (revision
+`cc382ac6`, `data/test/test_00.csv`) with 15% `<mask>`. The embedding, norms,
+rotation, attention and head stayed fp16. Quality was measured on the next
+500 sequences of the same shuffle (13,583 masked residues), against the
+float32 Transformers model. ESMC-300M, 256-token window, B300:
+
+| TensorRT | fp16 | FP8 | FP8 result |
+|---|---|---|---|
+| 11.4.0.106 | 1.28 ms | 1.22 ms | every output non-finite |
+| 11.1.0.106 | 1.30 ms | 1.42 ms | finite: masked-residue accuracy 34.65% (fp16 34.91%, float32 reference 34.82%), perplexity 8.056 (fp16 8.001), KL 0.008 |
+
+On TensorRT 11.4 the engine returns non-finite logits for every input. This
+stays the same with only one projection kind in FP8 (only q/k/v, only the
+attention output, only gate/up or only down), with a float32 Dequantize,
+with a float32 input to the Quantize, with one weight scale per tensor and
+with the weight transposed before the MatMul. The same graph is finite on
+TensorRT 11.1, but there it runs at 0.92x the speed of fp16. The plan would
+shrink from 639 MiB to 323 MiB (325 MiB on TensorRT 11.1).
+
+FP8 is not shipped because TensorRT 11.4, the target, returns non-finite
+logits. Retry it with the next TensorRT release.
 
 ## Known limitations
 

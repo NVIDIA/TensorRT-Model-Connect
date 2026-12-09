@@ -17,7 +17,7 @@ def test_pretraining_checkpoint_selects_masked_video_reconstruction():
     assert support is not None
     assert support.tasks == ("masked_video_text_to_video",)
     assert support.default_task == "masked_video_text_to_video"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_heads_without_the_pixel_decoder_are_not_claimed():

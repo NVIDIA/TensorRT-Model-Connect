@@ -32,7 +32,9 @@ enum class CommandKind {
     kClassify,
     kDetect,
     kLayout,
+    kDetectKeypoints,
     kExtractFeatures,
+    kExtractAudioFeatures,
     kPredictStructure,
     kDisparity,
     kDepth,
@@ -40,6 +42,7 @@ enum class CommandKind {
     kSegment,
     kSegmentPrompted,
     kVideoSegment,
+    kDescribeVideo,
     kGenerateAudio,
     kTranscribe,
     kTranscribeBatch,
@@ -51,8 +54,14 @@ enum class CommandKind {
     kGenerateVideo,
     kSolve,
     kForecast,
+    kForecastConditioned,
     kControl,
     kGenerateWorld,
+    kEncodeAudio,
+    kDecodeAudio,
+    kClassifyVideo,
+    kEncodeDocument,
+    kRetrieveEmbeddings,
 };
 
 struct Command {

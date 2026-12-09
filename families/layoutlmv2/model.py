@@ -10,6 +10,9 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def build(request, writer):
     if request.task != "document_words_to_token_features" or request.backend != "trt":
@@ -17,7 +20,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("layoutlmv2 does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in _WORK_TYPES
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -30,7 +33,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "LayoutLMv2 supports one fp32 document at its 224-pixel visual profile"
+            "LayoutLMv2 supports one fp16 or fp32 document at its 224-pixel visual profile"
         )
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
@@ -69,6 +72,7 @@ def build(request, writer):
         for name, tensor in state.items()
         if name.startswith("layoutlmv2.")
     }
+    work_np, work = _WORK_TYPES[request.precision]
     width, heads = cfg["hidden_size"], cfg["num_attention_heads"]
     dim = width // heads
     visual = 49
@@ -111,8 +115,11 @@ def build(request, writer):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
 
-    def const(value, dtype=np.float32):
+    keep = []
+
+    def const(value, dtype=work_np):
         value = np.ascontiguousarray(value, dtype=dtype)
+        keep.append(value)
         return net.add_constant(value.shape, value).get_output(0)
 
     def shuf(x, shape=None, perm=None):
@@ -138,7 +145,7 @@ def build(request, writer):
         return layer.get_output(0)
 
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights.get(name + ".bias"))
+        return g.add_linear(net, x, weights[name + ".weight"], weights.get(name + ".bias"), work_np)
 
     def norm(x, name):
         return g.add_layer_norm(
@@ -152,14 +159,11 @@ def build(request, writer):
         return net.add_activation(x, trt.ActivationType.RELU).get_output(0)
 
     def conv(x, name, stride=1, padding=0, groups=1):
-        weight = weights[name + ".weight"]
-        layer = net.add_convolution_nd(
-            x,
-            weight.shape[0],
-            weight.shape[2:],
-            weight,
-            weights.get(name + ".bias", trt.Weights(trt.float32)),
-        )
+        weight = np.ascontiguousarray(weights[name + ".weight"], dtype=work_np)
+        bias = weights.get(name + ".bias")
+        bias = trt.Weights(work) if bias is None else np.ascontiguousarray(bias, dtype=work_np)
+        keep.extend((weight, bias))
+        layer = net.add_convolution_nd(x, weight.shape[0], weight.shape[2:], weight, bias)
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)
         layer.num_groups = groups
@@ -212,10 +216,12 @@ def build(request, writer):
         overrides.get("MODEL.PIXEL_STD", [57.375, 57.12, 58.395]), dtype=np.float32
     ).reshape(1, 3, 1, 1)
     image = op(
-        op(pixels, const(mean), trt.ElementWiseOperation.SUB),
-        const(deviation),
+        op(pixels, const(mean, np.float32), trt.ElementWiseOperation.SUB),
+        const(deviation, np.float32),
         trt.ElementWiseOperation.DIV,
     )
+    if work != trt.float32:
+        image = net.add_cast(image, work).get_output(0)
     prefix = "visual.backbone.bottom_up"
     image = relu(cnn_conv(image, prefix + ".stem.conv1", 2, 3))
     pool = net.add_pooling_nd(image, trt.PoolingType.MAX, (3, 3))
@@ -299,7 +305,7 @@ def build(request, writer):
         scores = add(add(scores, const(base_bias)), add(*rel))
         scores = net.add_select(
             shuf(blocked, (1, 1, 1, total)),
-            const(np.full((1, heads, total, total), np.finfo(np.float32).min)),
+            const(np.full((1, heads, total, total), np.finfo(work_np).min)),
             scores,
         ).get_output(0)
         softmax = net.add_softmax(scores)
@@ -319,6 +325,8 @@ def build(request, writer):
             add(hidden, linear(inner, prefix + ".output.dense")), prefix + ".output.LayerNorm"
         )
     features = net.add_slice(hidden, (0, 0), (length, width), (1, 1)).get_output(0)
+    if features.dtype != trt.float32:
+        features = net.add_cast(features, trt.float32).get_output(0)
     features.name = "features"
     net.mark_output(features)
     plan = builder.build_serialized_network(net, options)

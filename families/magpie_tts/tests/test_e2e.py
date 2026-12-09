@@ -506,6 +506,11 @@ def _assert_contract(actual, expected, manifest: dict, case: dict, thresholds: d
     )
     prompt = _case_text(case)
     limit = float(thresholds.get("contract_asr_ned_threshold", 0.15))
+    print(
+        f"magpie_tts ASR edit distance native {_normalized_edit_distance(native_transcript, prompt):.4f}"
+        f" ({native_transcript!r}), reference "
+        f"{_normalized_edit_distance(reference_transcript, prompt):.4f}, limit {limit}"
+    )
     assert _normalized_edit_distance(native_transcript, prompt) <= limit
     assert _normalized_edit_distance(reference_transcript, prompt) <= float(limit)
 
@@ -552,6 +557,159 @@ def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:
     assert call["local_files_only"] is True
 
 
+def _bundle_sections(bundle: Path, names: tuple[str, ...]) -> dict[str, bytes]:
+    """Raw bytes of the named sections of a bundle (magic, header size, JSON header, data)."""
+    import struct
+
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    data = bundle.read_bytes()
+    assert data[: len(BUNDLE_MAGIC)] == BUNDLE_MAGIC
+    (header_size,) = struct.unpack("<Q", data[len(BUNDLE_MAGIC) : len(BUNDLE_MAGIC) + 8])
+    start = len(BUNDLE_MAGIC) + 8
+    header = json.loads(data[start : start + header_size])
+    base = start + header_size
+    out = {}
+    for name in names:
+        entry = header["sections"][name]
+        out[name] = data[base + entry["offset"] : base + entry["offset"] + entry["length"]]
+    return out
+
+
+class _PlanSet:
+    """Encoder, cross K/V and decoder plans driven step by step from Python."""
+
+    def __init__(self, encoder: bytes, cross_kv: bytes, decoder: bytes) -> None:
+        from families.magpie_tts.calibrate_fp8_scales import _Engine
+
+        self.encoder = _Engine(encoder)
+        self.cross_kv = _Engine(cross_kv)
+        self.decoder = _Engine(decoder)
+
+    def start(self, text_ids: list[int], max_src: int, layers: int, hidden: int) -> None:
+        import torch
+
+        padded = torch.zeros(max_src, dtype=torch.int32)
+        padded[: len(text_ids)] = torch.tensor(text_ids, dtype=torch.int32)
+        memory = self.encoder.run({"input_ids": padded.cuda()})["encoder_output"].float().clone()
+        memory[len(text_ids) :] = 0
+        assert torch.isfinite(memory).all(), "non-finite encoder output"
+        projected = self.cross_kv.run({"encoder_output": memory})
+        cache_len = int(self.decoder.engine.get_tensor_shape("cache_k_0")[0])
+        cache_dtype = self.decoder.dtype("cache_k_0")
+        self.cache_len, self.layers, self.hidden, self.max_src = cache_len, layers, hidden, max_src
+        self.feeds = {}
+        for i in range(layers):
+            for kind in ("k", "v"):
+                self.feeds[f"cache_{kind}_{i}"] = torch.zeros(
+                    cache_len, hidden, dtype=cache_dtype, device="cuda"
+                )
+                self.feeds[f"cross_{kind}_{i}"] = projected[f"cross_{kind}_{i}"].clone()
+        self.pos = 0
+
+    def step(self, embed):
+        """One decode step on ``embed``; returns the fp32 logits row."""
+        import torch
+
+        mask = torch.full((1, 1, self.cache_len + 1), -1.0e4)
+        mask[..., : self.pos] = 0
+        mask[..., self.cache_len] = 0
+        feeds = dict(self.feeds)
+        feeds["input_embed"] = embed.reshape(1, self.hidden).float().contiguous()
+        feeds["position_id"] = torch.tensor([self.pos], dtype=torch.int32, device="cuda")
+        feeds["attention_mask"] = mask.cuda()
+        feeds["cross_attn_prior"] = torch.ones(1, 1, self.max_src, device="cuda")
+        out = self.decoder.run(feeds)
+        for i in range(self.layers):
+            self.feeds[f"cache_k_{i}"][self.pos] = out[f"present_k_{i}"].reshape(-1)
+            self.feeds[f"cache_v_{i}"][self.pos] = out[f"present_v_{i}"].reshape(-1)
+        self.pos += 1
+        return out["logits"].reshape(-1).float().clone()
+
+
+def _teacher_forced_agreement(model_dir: Path, bundle: Path, manifest: dict, case: dict) -> dict:
+    """Decoder agreement of the bundle with the original-precision (fp32) engines.
+
+    The fp32 encoder, cross K/V and decoder are built from the checkpoint here. Both plan
+    sets read the case prompt and speaker 0's context; the fp32 decoder picks the greedy
+    codes of every frame and both decoders are fed those same codes (teacher forcing). The
+    result is the per-codebook top-1 agreement and the mean KL divergence (fp32 || bundle)
+    over the audio codes of ``teacher_forced_frames`` frames.
+    """
+    import torch
+
+    from families.magpie_tts import magpie_tokenizer
+    from families.magpie_tts.config import ModelConfig
+    from families.magpie_tts.model import _MagpieTTSModel, build_cross_kv_engine
+
+    archive = model_dir if model_dir.is_file() else sorted(model_dir.glob("*.nemo"))[0]
+    config = ModelConfig(model_type="magpie_tts")
+    config.raw["_model_dir"] = str(model_dir)
+    config.raw["_fp32_layers"] = ()
+    model = _MagpieTTSModel()
+    weights = model.load_weights(str(model_dir), config)
+    max_length = int(manifest.get("max_sequence_length") or 512)
+    reference = _PlanSet(
+        model.build_vision_engine(str(model_dir), config, weights, precision="fp32"),
+        build_cross_kv_engine(config, weights, precision="fp32"),
+        model.build_engine(config, weights, max_length, precision="fp32", cross_kv_projected=True),
+    )
+    sections = _bundle_sections(bundle, ("encoder.plan", "cross_kv.plan", "decoder.cross_kv.plan"))
+    candidate = _PlanSet(
+        sections["encoder.plan"], sections["cross_kv.plan"], sections["decoder.cross_kv.plan"]
+    )
+
+    tokenizer, vocab_size = magpie_tokenizer.load_tokenizer(archive)
+    text_ids = list(tokenizer.encode(_case_text(case))) + [vocab_size + 1]
+    hidden, layers = int(weights["_hidden_size"]), int(weights["_dec_layers"])
+    num_cb, cb_size = int(weights["_num_codebooks"]), int(weights["_codebook_size"])
+    max_src = int(weights["_max_source_positions"])
+    for plans in (reference, candidate):
+        plans.start(text_ids, max_src, layers, hidden)
+
+    audio_embed = torch.tensor(
+        np.stack([weights[f"audio_embedding_{i}"] for i in range(num_cb)]), device="cuda"
+    )
+    context_frames = int(np.asarray(weights["baked_context_lengths"])[0])
+    context = torch.tensor(weights["baked_context_embedding"][0], device="cuda").reshape(-1, hidden)
+    for frame in range(context_frames):
+        for plans in (reference, candidate):
+            plans.step(context[frame])
+
+    audio_codes = 2016  # codes 2016 and up are BOS, EOS and other special tokens
+    previous = torch.full((num_cb,), 2016, dtype=torch.long, device="cuda")  # BOS
+    agree, kl, steps, finite = 0, 0.0, 0, True
+    for _ in range(int(case["teacher_forced_frames"])):
+        embed = audio_embed[torch.arange(num_cb), previous].mean(0)
+        ref = reference.step(embed).reshape(num_cb, cb_size)[:, :audio_codes]
+        got = candidate.step(embed).reshape(num_cb, cb_size)[:, :audio_codes]
+        finite = finite and bool(torch.isfinite(got).all())
+        ref_log = torch.log_softmax(ref.double(), dim=-1)
+        got_log = torch.log_softmax(got.double(), dim=-1)
+        kl += float((ref_log.exp() * (ref_log - got_log)).sum(-1).mean())
+        agree += int((ref.argmax(-1) == got.argmax(-1)).sum())
+        steps += 1
+        previous = ref.argmax(-1)
+    return {
+        "frames": steps,
+        "top1_agreement": agree / (steps * num_cb),
+        "mean_kl": kl / steps,
+        "finite": finite,
+    }
+
+
+def _assert_teacher_forced(model_dir: Path, bundle: Path, manifest: dict, case: dict) -> None:
+    result = _teacher_forced_agreement(model_dir, bundle, manifest, case)
+    print(
+        f"magpie_tts teacher-forced vs fp32 over {result['frames']} frames: codebook top-1 "
+        f"{result['top1_agreement']:.4f} (min {case['teacher_forced_min_top1']}), mean KL "
+        f"{result['mean_kl']:.4f} (max {case['teacher_forced_max_kl']})"
+    )
+    assert result["finite"], "the bundle's decoder produced non-finite logits"
+    assert result["top1_agreement"] >= float(case["teacher_forced_min_top1"])
+    assert result["mean_kl"] <= float(case["teacher_forced_max_kl"])
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
@@ -572,3 +730,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", expected)
     with evidence_stage("compare"):
         _assert_contract(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    if "teacher_forced_frames" in case:
+        with evidence_stage("teacher_forced"):
+            _assert_teacher_forced(model_dir, bundle, manifest, case)

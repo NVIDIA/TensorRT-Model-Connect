@@ -8,6 +8,12 @@ float32 WAV so every reader sees the same samples). The oracle is the official
 GraniteSpeechForConditionalGeneration in FP32, prompted and decoded as the model card does
 (greedy, the case's max_new_tokens): the generated ids, EOS included, and the decoded transcript
 must be identical. The bundle's prompt ids are checked against the official processor's.
+
+A quantized bundle (``quantization`` in the manifest) is not held to identical ids. The official
+FP32 model is run once more on the prompt followed by the native ids (teacher forcing): every
+native id must lie within ``near_tie_logit_tolerance`` of the reference's top logit at its
+position, and the mean of those gaps must stay within ``mean_logit_gap_tolerance``
+(``thresholds/<case>.json``). FP8 may take another token at a near tie, not a clearly worse one.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ FAMILY = "granite_speech"
 TASKS = frozenset({"speech_transcription"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
+THRESHOLD_ROOT = TEST_ROOT / "thresholds"
 SAMPLE_RATE = 16000
 
 
@@ -176,8 +183,22 @@ def _native_sdk(consumer: Path, runtime_root: Path, bundle: Path, samples: np.nd
     return _json_line(completed.stdout, consumer.name)
 
 
-def _official_reference(model_dir: Path, samples: np.ndarray, case: dict) -> dict:
-    """The model card's usage in FP32 on the GPU, TF32 off, features computed on the CPU."""
+def _quantized(manifest: dict) -> bool:
+    return manifest.get("quantization") not in (None, "none")
+
+
+def _thresholds(case_name: str) -> dict:
+    path = THRESHOLD_ROOT / f"{case_name}.json"
+    assert path.is_file(), f"quantized case {case_name} needs {path}"
+    return json.loads(path.read_text(encoding="utf-8"))["threshold_overrides"]
+
+
+def _official_reference(model_dir: Path, samples: np.ndarray, case: dict, forced_ids=None) -> dict:
+    """The model card's usage in FP32 on the GPU, TF32 off, features computed on the CPU.
+
+    With ``forced_ids`` it also runs the prompt followed by those ids and returns, for each of them,
+    how far its logit lies below the top logit at its position (``forced_gaps``).
+    """
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
@@ -201,9 +222,23 @@ def _official_reference(model_dir: Path, samples: np.ndarray, case: dict) -> dic
                              do_sample=False, num_beams=1)
     new = out[0, len(ids):].tolist()
     text = tokenizer.batch_decode(out[:, len(ids):], add_special_tokens=False, skip_special_tokens=True)[0]
+    gaps = None
+    if forced_ids is not None:
+        forced = torch.tensor([forced_ids], dtype=inputs["input_ids"].dtype, device="cuda")
+        extended = dict(inputs)
+        extended["input_ids"] = torch.cat([inputs["input_ids"], forced], 1)
+        if "attention_mask" in inputs:
+            extended["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(forced)], 1)
+        with torch.no_grad():
+            logits = model(**extended).logits[0, len(ids) - 1:len(ids) - 1 + len(forced_ids)].float()
+        chosen = logits.gather(1, forced[0][:, None])[:, 0]
+        gaps = (logits.max(dim=1).values - chosen).tolist()
     del model
     torch.cuda.empty_cache()
-    return {"text": text, "token_ids": new, "prompt_tokens": len(ids), "audio_tokens": ids.count(audio_id)}
+    result = {"text": text, "token_ids": new, "prompt_tokens": len(ids), "audio_tokens": ids.count(audio_id)}
+    if gaps is not None:
+        result["forced_gaps"] = gaps
+    return result
 
 
 def _assert_parity(native: dict, reference: dict, label: str) -> None:
@@ -213,6 +248,16 @@ def _assert_parity(native: dict, reference: dict, label: str) -> None:
     first = next((i for i, (a, b) in enumerate(zip(ids, expected)) if a != b), min(len(ids), len(expected)))
     assert ids == expected, f"{label}: ids differ from position {first} ({len(ids)} native, {len(expected)} reference)"
     assert native["text"] == reference["text"], f"{label}: {native['text']!r} != {reference['text']!r}"
+
+
+def _assert_near_reference(native: dict, gaps: list[float], thresholds: dict, label: str) -> None:
+    """A quantized bundle: every native id is the reference's choice or a near tie of it."""
+    assert native["text"].strip() and gaps, f"{label}: empty transcript"
+    worst, mean = max(gaps), sum(gaps) / len(gaps)
+    assert worst <= float(thresholds["near_tie_logit_tolerance"]), \
+        f"{label}: native id {gaps.index(worst)} lies {worst:.3f} below the reference's top logit: {native['text']!r}"
+    assert mean <= float(thresholds["mean_logit_gap_tolerance"]), \
+        f"{label}: mean gap {mean:.4f} over {len(gaps)} ids: {native['text']!r}"
 
 
 @pytest.fixture(scope="module")
@@ -228,6 +273,7 @@ def _bundle(bundles: dict, model_dir: Path, manifest: dict) -> Path:
             build(BuildRequest(model_dir=model_dir, output_path=bundle, family=FAMILY, task=manifest["task"],
                                precision=manifest["precision"],
                                max_sequence_length=manifest.get("max_sequence_length"),
+                               quantization=manifest.get("quantization"),
                                tensor_parallel_size=int(manifest["tensor_parallel_size"])))
         bundles[manifest["name"]] = bundle
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
@@ -312,6 +358,19 @@ def test_e2e(tmp_path: Path, bundles: dict, case_name: str) -> None:
         with evidence_stage("refusals"):
             _assert_refusals(binary, runtime_root, bundle, manifest, samples, tmp_path / "refusals")
         refused.add(manifest["name"])
+    if _quantized(manifest):
+        thresholds = record_evidence("thresholds", _thresholds(case_name))
+        for label, result in native.items():  # the CLI and both SDKs run the same bundle and loop
+            assert result["token_ids"] == native["cli"]["token_ids"], f"{label} differs from the CLI"
+        with evidence_stage("reference"):
+            reference = _official_reference(model_dir, samples, case, native["cli"]["token_ids"])
+        record_evidence("results", {"native": native, "reference": reference})
+        _assert_near_reference(native["cli"], reference["forced_gaps"], thresholds, "cli")
+        gaps = reference["forced_gaps"]
+        print(f"{FAMILY} {manifest['quantization']}: largest gap {max(gaps):.3f}, mean {sum(gaps) / len(gaps):.4f} "
+              f"over {len(gaps)} ids (reference ids equal: {native['cli']['token_ids'] == reference['token_ids']}), "
+              f"transcript {native['cli']['text']!r}")
+        return
     with evidence_stage("reference"):
         reference = _official_reference(model_dir, samples, case)
     record_evidence("results", {"native": native, "reference": reference})
@@ -322,7 +381,10 @@ def test_e2e(tmp_path: Path, bundles: dict, case_name: str) -> None:
 
 
 def test_manifest_cases_read_checkpoint_audio_only():
-    for _, manifest, case in CASES.values():
+    for name, (_, manifest, case) in CASES.items():
+        if _quantized(manifest):
+            thresholds = _thresholds(name)
+            assert 0 < float(thresholds["mean_logit_gap_tolerance"]) <= float(thresholds["near_tie_logit_tolerance"])
         assert manifest["hf_revision"] and case["checkpoint_audio"].endswith(".wav")
         assert int(case["max_new_tokens"]) > 0 and int(manifest.get("max_sequence_length") or 4096) > 0
         assert float(case.get("end_seconds", 1.0)) > 0 and int(case.get("repeat", 1)) >= 1

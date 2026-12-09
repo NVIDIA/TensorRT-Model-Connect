@@ -96,7 +96,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
         )
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    artifacts = Path(os.environ.get("TRTMC_E2E_ARTIFACT_DIR", tmp_path)) / FAMILY / case_name
+    artifacts = tmp_path / FAMILY / case_name
     artifacts.mkdir(parents=True, exist_ok=True)
     # Large bundles use local scratch selected by the caller; reports stay small.
     bundle = Path(os.environ.get("TRTMC_MINIMAX_M2_BUNDLE", str(tmp_path / MANIFEST["bundle"])))

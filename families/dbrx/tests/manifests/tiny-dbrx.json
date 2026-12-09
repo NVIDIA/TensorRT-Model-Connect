@@ -1,0 +1,20 @@
+{
+  "name": "tiny-dbrx",
+  "hf_id": "hf-internal-testing/tiny-DbrxForCausalLM",
+  "hf_revision": "9b8efa12d99cf8c94c6b2afc7026c18d32b95104",
+  "trust_remote_code": false,
+  "family": "dbrx",
+  "task": "text_continuation",
+  "bundle": "tiny-dbrx.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "tiny-dbrx-bf16",
+      "premerge": true,
+      "input_fixture": "tiny-dbrx.json",
+      "max_new_tokens": 16
+    }
+  ]
+}

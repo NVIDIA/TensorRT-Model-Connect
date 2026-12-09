@@ -1,0 +1,20 @@
+{
+  "name": "afm-4.5b",
+  "hf_id": "arcee-ai/AFM-4.5B",
+  "hf_revision": "e84d19711eca5817c1608cb344d931bf05c966dd",
+  "trust_remote_code": false,
+  "family": "arcee",
+  "task": "text_continuation",
+  "bundle": "afm-4.5b.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "afm-4.5b",
+      "premerge": true,
+      "input_fixture": "afm-4.5b.json",
+      "max_new_tokens": 6
+    }
+  ]
+}

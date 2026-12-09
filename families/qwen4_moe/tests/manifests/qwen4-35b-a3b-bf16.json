@@ -1,0 +1,23 @@
+{
+  "name": "qwen4-35b-a3b-bf16",
+  "family": "qwen4_moe",
+  "hf_id": "Qwen/Qwen4-35B-A3B",
+  "hf_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "bundle": "qwen4-35b-a3b-bf16.bundle",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "qwen4-35b-a3b-bf16-image",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "prompt": "What color is the car? Answer with one word.",
+      "expected_answer": "white",
+      "max_new_tokens": 8,
+      "text_prompt": "List the first five prime numbers separated by commas:",
+      "text_max_new_tokens": 16
+    }
+  ]
+}

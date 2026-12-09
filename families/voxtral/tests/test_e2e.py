@@ -15,7 +15,11 @@ loaded by Transformers from the same checkpoint and run in float32
   text equality is not a reduced-precision contract. The allowance is the
   reduced-precision engines' own logit error against float32, rounded up: a token
   that trails the argmax by less is a rounding-level near tie, a larger gap is a
-  defect (calibration and negative controls beside the constant).
+  defect (calibration and negative controls beside the constant);
+- FP8 bundles (``quantization`` in the manifest) are checked the same way with the
+  ``near_tie_logit_tolerance`` of ``thresholds/<case>.json``, and the bundle's
+  decoder, teacher-forced along the float32 transcript on the reference's own
+  decoder input rows, must stay within its ``teacher_forced_kl_mean``.
 
 The CLI and both SDK consumers must return identical ids and text. Every case
 records its input audio, the native and reference transcripts and token ids,
@@ -28,6 +32,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import wave
 from pathlib import Path
@@ -171,6 +176,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
         family=FAMILY,
         task=manifest["task"],
         precision=manifest["precision"],
+        quantization=manifest.get("quantization"),
         max_sequence_length=manifest.get("max_sequence_length"),
         tensor_parallel_size=int(manifest["tensor_parallel_size"]),
     ))
@@ -313,9 +319,81 @@ def _check(name: str, label: str, scope: str, actual, operator: str, expected) -
             "expected": expected, "passed": bool(passed)}
 
 
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_kl(bundle: Path, rows, prompt_rows: int, expected) -> float:
+    """Mean KL(float32 reference || decoder engine) along the teacher-forced reference transcript.
+
+    The bundle's decoder runs like the native runtime (prompt in chunks on profile 0, one row per step on
+    profile 1, new rows copied behind the cache) on the reference's decoder input rows, so only the language
+    model is compared.
+    """
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[config["precision"]]
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_read_section(bundle, "decoder.plan"))
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    capacity, width, chunk = config["max_cache_length"], config["kv_width"], config["prefill_max_rows"]
+    caches = {f"cache_{kind}_{layer}": torch.zeros(capacity, width, dtype=dtype, device="cuda")
+              for layer in range(config["num_hidden_layers"]) for kind in ("k", "v")}
+    position = 0
+
+    def step(block):
+        nonlocal position
+        count = block.shape[0]
+        context = contexts[0 if count > 1 else 1]
+        keys = torch.arange(capacity, device="cuda")[None]
+        queries = torch.arange(position, position + count, device="cuda")[:, None]
+        tensors = {"inputs_embeds": block.to(dtype).contiguous(),
+                   "position_id": torch.arange(position, position + count, dtype=torch.int32, device="cuda"),
+                   "attention_mask": torch.where(keys <= queries, 0.0, float("-inf")), **caches}
+        for name, tensor in tensors.items():
+            context.set_input_shape(name, tuple(tensor.shape))
+            context.set_tensor_address(name, tensor.data_ptr())
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                kind = torch.float32 if name == "logits" else dtype
+                outputs[name] = torch.empty(tuple(context.get_tensor_shape(name)), dtype=kind, device="cuda")
+                context.set_tensor_address(name, outputs[name].data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        for name in caches:
+            caches[name][position : position + count] = outputs[name.replace("cache_", "present_")]
+        position += count
+        return torch.log_softmax(outputs["logits"].reshape(-1).float(), -1)
+
+    rows = rows.cuda()
+    for start in range(0, prompt_rows, chunk):
+        log_probs = [step(rows[start : min(start + chunk, prompt_rows)])]
+    for index in range(prompt_rows, prompt_rows + expected.shape[0] - 1):
+        log_probs.append(step(rows[index : index + 1]))
+    actual = torch.stack(log_probs)
+    expected = expected.cuda()
+    assert torch.isfinite(actual).all()
+    return float((expected.exp() * (expected - actual)).sum(-1).mean())
+
+
 def _comparison_checks(precision: str, native_ids: list[int], native_text: str, reference_ids: list[int],
                        reference_text: str, gaps: list[float] | None, sdk_differences: int,
-                       official_text: str) -> list[dict]:
+                       official_text: str, allowance: float = NEAR_TIE_LOGIT_GAP) -> list[dict]:
     """The enforced checks; ``official_text`` is the official processor's decoding of the native ids."""
     reference = "independent_reference"
     checks = [
@@ -337,7 +415,7 @@ def _comparison_checks(precision: str, native_ids: list[int], native_text: str, 
         assert gaps is not None
         checks.append(_check(
             "largest_teacher_forced_gap", "Largest float32 logit gap below the reference argmax of a native token, "
-            "teacher-forced", reference, float(_largest_gap(gaps)), "<=", NEAR_TIE_LOGIT_GAP))
+            "teacher-forced", reference, float(_largest_gap(gaps)), "<=", allowance))
     return checks
 
 
@@ -370,6 +448,11 @@ def test_e2e(case_name: str, request, tmp_path: Path, bundle_dir: Path) -> None:
     _require_selected(case_name, request.config, _collected_cases(request.session.items))
     assert manifest_path.is_file()
     precision = manifest["precision"]
+    quantized = manifest.get("quantization") not in (None, "none")
+    thresholds = {"near_tie_logit_tolerance": NEAR_TIE_LOGIT_GAP}
+    if quantized:
+        thresholds = json.loads((TEST_ROOT / "thresholds" / f"{case_name}.json").read_text())["threshold_overrides"]
+    allowance = thresholds["near_tie_logit_tolerance"]
     binary, runtime_root, native = _runtime()
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest["hf_id"],
@@ -386,7 +469,8 @@ def test_e2e(case_name: str, request, tmp_path: Path, bundle_dir: Path) -> None:
         "max_new_tokens": int(case["max_new_tokens"]),
     })
     record_evidence("thresholds", {"exact_token_ids": precision == "fp32",
-                                   "near_tie_logit_gap": None if precision == "fp32" else NEAR_TIE_LOGIT_GAP})
+                                   "near_tie_logit_gap": None if precision == "fp32" else allowance,
+                                   "teacher_forced_kl_mean": thresholds.get("teacher_forced_kl_mean")})
     with evidence_stage("native"):
         cli = _native_cli(binary, runtime_root, bundle, wav, case)
         native_ids = [int(value) for value in cli["token_ids"]]
@@ -406,6 +490,9 @@ def test_e2e(case_name: str, request, tmp_path: Path, bundle_dir: Path) -> None:
             wav, case.get("source_language"), int(case["max_new_tokens"]))
         gaps = None if precision == "fp32" else _teacher_forced_gaps(reference, wav, case, native_ids)
         official_text = reference.decode(native_ids)
+        if quantized:
+            rows, expected = reference.teacher_forced_rows(wav, case.get("source_language"), reference_ids)
+            prompt_rows = rows.shape[0] - len(reference_ids)
     import transformers
 
     reference_record = {"reference_text": reference_text, "reference_ids": reference_ids,
@@ -419,7 +506,13 @@ def test_e2e(case_name: str, request, tmp_path: Path, bundle_dir: Path) -> None:
 
     with evidence_stage("compare"):
         checks = _comparison_checks(precision, native_ids, native_text, reference_ids, reference_text, gaps,
-                                    sdk_differences, official_text)
+                                    sdk_differences, official_text, allowance)
+        if quantized:
+            kl = _engine_kl(bundle, rows, prompt_rows, expected)
+            print(f"{FAMILY} {case_name} teacher-forced engine KL {kl:.6f}")
+            record_evidence("teacher_forced", {"kl_mean": kl})
+            checks.append(_check("teacher_forced_kl", "Decoder KL to the float32 reference along its transcript",
+                                 "independent_reference", kl, "<=", thresholds["teacher_forced_kl_mean"]))
         budget = int(case["max_new_tokens"])
         if case.get("stops_at_budget", False):
             checks.append(_check("tokens_short_of_budget", "Tokens short of the budget this case must fill",
@@ -438,8 +531,8 @@ def test_e2e(case_name: str, request, tmp_path: Path, bundle_dir: Path) -> None:
                 largest = _largest_gap(gaps)
                 exact = sum(1 for gap in gaps if gap == 0.0)
                 print(f"{FAMILY} {precision} teacher-forced: {exact}/{len(gaps)} reference argmax, "
-                      f"largest gap {largest:.4f} (allowance {NEAR_TIE_LOGIT_GAP})")
-                assert largest <= NEAR_TIE_LOGIT_GAP, (
+                      f"largest gap {largest:.4f} (allowance {allowance})")
+                assert largest <= allowance, (
                     f"native token at step {gaps.index(largest)} trails the float32 argmax by {largest:.4f} logit")
             assert all(check["passed"] for check in checks), checks
         finally:

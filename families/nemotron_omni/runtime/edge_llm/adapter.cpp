@@ -179,6 +179,20 @@ class Stream {
     cudaStream_t value_{nullptr};
 };
 
+#ifdef TRTMC_NEMOTRON_OMNI_EDGE_0121
+trt_edgellm::rt::DeploymentOptions deployment(const Artifacts& artifacts, cudaStream_t stream) {
+    trt_edgellm::rt::DeploymentOptions options{};
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    options.engineDir = artifacts.engine();
+    // Omni discovers its visual and optional acoustic subdirectories from the same root.
+    options.multimodalEngineDir = artifacts.engine();
+    options.checkpointDir = artifacts.checkpoint();
+    return options;
+}
+#endif
+
 /// Persistent complete-network runtime. All native task contracts stay family-owned.
 class EdgeTask final : public ITextGeneration,
                        public IVisionLanguageGeneration,
@@ -192,9 +206,13 @@ class EdgeTask final : public ITextGeneration,
   public:
     EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
+#ifdef TRTMC_NEMOTRON_OMNI_EDGE_0121
+          runtime_(deployment(artifacts_, stream_.get()), stream_.get()),
+#else
           runtime_(artifacts_.engine(), artifacts_.engine(),
                    std::unordered_map<std::string, std::string>{}, stream_.get(),
                    trt_edgellm::rt::ContextCacheConfig{}, artifacts_.checkpoint()),
+#endif
           task_(bundle.info().task), capacity_(marker.at("max_sequence_length")),
           input_limit_(marker.at("max_input_length"))
 #ifdef TRTMC_NEMOTRON_OMNI_EDGE_012
@@ -315,7 +333,7 @@ ITask* create(const BundleReader& bundle) {
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_NEMOTRON_OMNI_EDGE_012
-    const bool compatible = marker.at("edge_release") == "0.12.0" &&
+    const bool compatible = marker.at("edge_release") == kRelease &&
                             (marker.at("builder_flow") == "direct" ||
                              marker.at("builder_flow") == "direct_with_onnx_audio") &&
                             (revision.is_null() || revision == kRevision);

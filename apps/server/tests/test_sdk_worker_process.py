@@ -16,12 +16,19 @@ import sys
 import tempfile
 
 
-def write_bundle(path: Path, task: str, family: str = "api_fixture") -> None:
+def write_bundle(
+    path: Path, task: str, family: str = "api_fixture", *, log_on_load: bool = False
+) -> None:
+    sections = {"engine.plan": {"offset": 0, "length": 4}}
+    payload = b"PLAN"
+    if log_on_load:
+        sections["fixture.log_on_load"] = {"offset": len(payload), "length": 1}
+        payload += b"1"
     header = json.dumps({
         "format": 1, "family": family, "task": task, "backend": "fake",
-        "sections": {"engine.plan": {"offset": 0, "length": 4}},
+        "sections": sections,
     }).encode("utf-8")
-    path.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(header)) + header + b"PLAN")
+    path.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(header)) + header + payload)
 
 
 def invoke(binary: Path, runtime: Path, bundle: Path, requests: list[dict]):
@@ -140,7 +147,7 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="trtmc-server-sdk-") as temporary:
         bundle = Path(temporary) / "model.bundle"
-        write_bundle(bundle, "text_continuation")
+        write_bundle(bundle, "text_continuation", log_on_load=True)
         requests = [
             {"id": "first", "op": "generate", "prompt": "hello"},
             {"id": "bad", "op": "generate", "prompt": "hello", "config": {"unknown": 1}},
@@ -149,6 +156,7 @@ def main() -> None:
         ]
         completed, records = invoke(args.binary, args.runtime_root, bundle, requests)
         assert completed.returncode == 0, completed.stderr
+        assert "fixture: loading model" in completed.stderr
         assert len(records) == 5
         assert records[0] == {
             "event": "ready", "protocol_version": 2,

@@ -1,4 +1,77 @@
 {
   "schema_version": 1,
-  "waives": []
+  "waives": [
+    {
+      "family": "apertus",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3444",
+      "reason": "apertus-8b-fp8-text exceeds numerical error tolerance (11.54 > 3.0) after TensorRT 11.5.0.63 upgrade (#3247).",
+      "testcase": "apertus-8b-fp8-text"
+    },
+    {
+      "family": "exaone4_5",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3443",
+      "reason": "exaone4_5 hardware test test_attention_scales_large_queries_before_fp32_accumulation overflows to inf/-inf on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "exaone-4-5-33b-bf16-ocr-blue"
+    },
+    {
+      "family": "exaone4_5",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3443",
+      "reason": "exaone4_5 hardware test test_attention_scales_large_queries_before_fp32_accumulation overflows to inf/-inf on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "exaone-4-5-33b-bf16-ocr-park"
+    },
+    {
+      "family": "kimi_linear",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3077",
+      "reason": "kimi-linear-48b-fp16 intermittently splits at the final greedy token (a vs two) on GB300 (observed on e331320f8).",
+      "testcase": "kimi-linear-48b-fp16"
+    },
+    {
+      "family": "kolibri1",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2760",
+      "reason": "kolibri-1-fp16 failed near-tie check at step 1 in nightly CI (34 FP16 values > 16 after #2844; 11.8515625 < 12.1171875).",
+      "testcase": "kolibri-1-fp16"
+    },
+    {
+      "family": "longt5",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
+      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "longt5-sci-simplify-fp8-coral"
+    },
+    {
+      "family": "longt5",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
+      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "longt5-sci-simplify-fp8-near-capacity"
+    },
+    {
+      "family": "longt5",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
+      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "longt5-sci-simplify-fp8-urban-trees"
+    },
+    {
+      "family": "nemotron_embed",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
+      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "nemotron-3.5-embed-1b"
+    },
+    {
+      "family": "nemotron_embed",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
+      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "nemotron-3.5-embed-1b-bf16"
+    },
+    {
+      "family": "nemotron_embed",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
+      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "nemotron-3.5-embed-1b-fp8"
+    },
+    {
+      "family": "solar_open",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3442",
+      "reason": "solar_open unit test test_grouped_expert_reduction_stays_fp32 fails with Myelin MLIR nv_tileaa.mulf verification error on TensorRT 11.5.0.63 (#3247).",
+      "testcase": "solar-open-100b"
+    }
+  ]
 }

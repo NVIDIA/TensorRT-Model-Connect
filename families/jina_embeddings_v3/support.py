@@ -6,5 +6,5 @@ describe = family_support(
     model_types=("jina_embeddings_v3",),
     tasks=("text_to_embedding",),
     default_task="text_to_embedding",
-    default_precision="fp32",
+    default_precision="fp16",
 )

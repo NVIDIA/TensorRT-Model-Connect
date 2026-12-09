@@ -5,7 +5,7 @@
   "family": "qwen2_5_omni",
   "bundle": "qwen2.5-omni-7b-text-fp8.bundle",
   "task": "text_continuation",
-  "precision": "fp32",
+  "precision": "fp16",
   "quantization": "fp8",
   "max_sequence_length": 128,
   "tensor_parallel_size": 1,
@@ -18,7 +18,8 @@
         "<|im_start|>user\nName the capital of France.<|im_end|>\n<|im_start|>assistant\n"
       ],
       "expected_words": ["4", "Paris"],
-      "min_equal_prefix_tokens": 4,
+      "min_equal_prefix_tokens": 6,
+      "max_guided_kl": 0.03,
       "max_new_tokens": 16
     }
   ]
