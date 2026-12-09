@@ -3,8 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "chat_encoder.h"
+#include "generation_options.h"
+#ifdef TRTMC_QWEN4_EDGE
+#include "edge_llm/adapter.h"
+#endif
+#include "dflash_session.h"
 #include "json_util.h"
 #include "lexical_table.h"
+#include "mtp_session.h"
 #include "native_decoder.h"
 #include "native_visual.h"
 #include "positions.h"
@@ -44,71 +50,9 @@ std::string read_text(const BundleReader& reader, const char* name) {
     return {bytes.begin(), bytes.end()};
 }
 
-struct RunOptions {
-    std::optional<std::int32_t> max_new_tokens;
-    SamplingParams sampling{};
-    std::string reasoning_effort{"high"};
-    bool use_chat_template{false};
-};
-
-Span<const ConfigField> option_schema(bool multimodal) {
-    static const std::vector<ConfigField> text_fields{
-        {"max_new_tokens", ConfigKind::I64, std::nullopt, "Generated token budget"},
-        {"temperature", ConfigKind::F64, 0.0, "Sampling temperature (0 = greedy)"},
-        {"top_k", ConfigKind::I64, std::int64_t{0}, "Top-k sampling (0 = full vocabulary)"},
-        {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling cumulative probability"},
-        {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed (-1 = default)"},
-        {"use_chat_template", ConfigKind::Bool, false, "Wrap prompt with Qwen4 chat encoder"},
-        {"enable_thinking", ConfigKind::Bool, std::nullopt,
-         "Enable Qwen4 thinking mode (maps to reasoning_effort)"},
-        {"reasoning_effort", ConfigKind::String, std::nullopt,
-         "Qwen4 reasoning effort: off, low, high, xhigh"},
-    };
-    static const std::vector<ConfigField> mm_fields{
-        {"max_new_tokens", ConfigKind::I64, std::nullopt, "Generated token budget"},
-        {"temperature", ConfigKind::F64, 0.0, "Sampling temperature (0 = greedy)"},
-        {"top_k", ConfigKind::I64, std::int64_t{0}, "Top-k sampling (0 = full vocabulary)"},
-        {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling cumulative probability"},
-        {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed (-1 = default)"},
-        {"enable_thinking", ConfigKind::Bool, std::nullopt,
-         "Enable Qwen4 thinking mode (maps to reasoning_effort)"},
-        {"reasoning_effort", ConfigKind::String, std::nullopt,
-         "Qwen4 reasoning effort: off, low, high, xhigh"},
-    };
-    const auto& chosen = multimodal ? mm_fields : text_fields;
-    return {chosen.data(), chosen.size()};
-}
-
-RunOptions parse_options(ConfigView supplied, bool multimodal) {
-    const auto schema = option_schema(multimodal);
-    validate_config(schema, supplied);
-    auto bounded_i32 = [&](const char* name, std::int32_t fallback, std::int32_t low,
-                           std::int32_t high) -> std::int32_t {
-        const auto val = config_get<std::int64_t>(supplied, schema, name).value_or(fallback);
-        if (val < low || val > high)
-            throw std::invalid_argument(std::string("Qwen4-MoE option out of range: ") + name);
-        return static_cast<std::int32_t>(val);
-    };
-    RunOptions opts;
-    if (const auto max_tok = config_get<std::int64_t>(supplied, schema, "max_new_tokens")) {
-        if (*max_tok < 1 || *max_tok > 262144)
-            throw std::invalid_argument("Qwen4-MoE option out of range: max_new_tokens");
-        opts.max_new_tokens = static_cast<std::int32_t>(*max_tok);
-    }
-    opts.sampling.temperature = *config_get<double>(supplied, schema, "temperature");
-    opts.sampling.top_k = bounded_i32("top_k", 0, 0, std::numeric_limits<std::int32_t>::max());
-    opts.sampling.top_p = *config_get<double>(supplied, schema, "top_p");
-    opts.sampling.seed = config_get<std::int64_t>(supplied, schema, "seed").value_or(-1);
-    // Construct Sampler early to validate sampling parameters before running vision/decoder.
-    (void)Sampler(opts.sampling);
-
-    const auto enable_thinking = config_get<bool>(supplied, schema, "enable_thinking");
-    const auto effort_sv = config_get<std::string_view>(supplied, schema, "reasoning_effort");
-    opts.reasoning_effort = normalize_reasoning_effort(enable_thinking, effort_sv);
-    opts.use_chat_template =
-        multimodal ? true : *config_get<bool>(supplied, schema, "use_chat_template");
-    return opts;
-}
+using generation::option_schema;
+using generation::parse_options;
+using generation::RunOptions;
 
 ChatRole map_role(MessageRole role) {
     switch (role) {
@@ -139,8 +83,9 @@ class Pipeline final : public IModel,
           tokenizer_(read_text(context.reader, "tokenizer.json"), vocab_size_) {
         if (context.kv_cache_size_bytes != 0)
             throw std::invalid_argument("qwen4_moe does not support --kv-cache-size");
+        const auto precision = require_string(meta_, "precision");
         if (require_int32(meta_, "format", 1, 1) != 1 ||
-            require_string(meta_, "precision") != "bf16" || require_string(meta_, "task") != task_)
+            (precision != "bf16" && precision != "fp16") || require_string(meta_, "task") != task_)
             throw std::invalid_argument("Invalid Qwen4-MoE runtime.json header");
         if (task_ != IImagesTextToText::kTask && task_ != IVideoTextToText::kTask &&
             task_ != ITextContinuation::kTask)
@@ -168,18 +113,19 @@ class Pipeline final : public IModel,
         special_ids_.think_start = require_int32(sp, "think_start", 0, vocab_size_ - 1);
         special_ids_.think_end = require_int32(sp, "think_end", 0, vocab_size_ - 1);
 
-        if (reader_.find_section("ngram_bf16.bin") != nullptr)
+        if (reader_.find_section("ngram_bf16.bin") || reader_.find_section("ngram_e4m3.bin"))
             lexical_table_ = std::make_unique<LexicalTable>(reader_);
 
+        const auto dtype = precision == "fp16" ? DType::kFloat16 : DType::kBFloat16;
         NativeDecoder::ReadRows read_rows;
         if (lexical_table_) {
-            read_rows = [this](const std::vector<std::int64_t>& ids) {
-                return lexical_table_->rows(ids);
+            read_rows = [this, dtype](const std::vector<std::int64_t>& ids) {
+                return lexical_table_->rows(ids, dtype == DType::kFloat16);
             };
         }
         decoder_ = std::make_unique<NativeDecoder>(
             context.backend, [this](const std::string& name) { return reader_.read_section(name); },
-            std::move(read_rows));
+            std::move(read_rows), dtype);
         if (require_int32(meta_, "capacity", 1, 262144) != decoder_->capacity() ||
             input_limit_ >= decoder_->capacity() || hidden_size_ != decoder_->hidden_size() ||
             vocab_size_ != decoder_->vocab_size())
@@ -189,6 +135,7 @@ class Pipeline final : public IModel,
         if (task_ == IImagesTextToText::kTask || task_ == IVideoTextToText::kTask) {
             const auto& vis = meta_.at("visual");
             NativeVisionConfig vc;
+            vc.dtype = dtype;
             vc.hidden = require_int32(vis, "hidden", 1, 32768);
             if (vc.hidden != hidden_size_)
                 throw std::invalid_argument("Qwen4-MoE visual hidden disagrees with text hidden");
@@ -414,6 +361,13 @@ class Pipeline final : public IModel,
 
         const auto prefill_start = Clock::now();
         decoder_->reset();
+        Sampler sampler(opts.sampling);
+        std::optional<DFlashSession> external;
+        if (decoder_->has_dflash() && (decoder_->draft_top_k() == 1 || sampler.greedy()))
+            external.emplace(*decoder_);
+        std::optional<MtpSession> mtp;
+        if (decoder_->mtp_steps())
+            mtp.emplace(*decoder_);
         std::vector<float> logits;
         std::size_t gi = 0;
         std::size_t feature_offset = 0;
@@ -437,26 +391,41 @@ class Pipeline final : public IModel,
                     ++gi;
                 }
             }
+            std::vector<Position> positions(pos.prompt.begin() + off, pos.prompt.begin() + end);
+            NativeDecoder::Feedback feedback;
             logits = decoder_->forward({prompt_ids.begin() + static_cast<std::ptrdiff_t>(off),
                                         prompt_ids.begin() + static_cast<std::ptrdiff_t>(end)},
-                                       {pos.prompt.begin() + static_cast<std::ptrdiff_t>(off),
-                                        pos.prompt.begin() + static_cast<std::ptrdiff_t>(end)},
-                                       mask, chunk_media, end == prompt_ids.size());
+                                       positions, mask, chunk_media, end == prompt_ids.size(),
+                                       (mtp || external) ? &feedback : nullptr);
+            if (external)
+                external->observe(feedback);
+            if (mtp)
+                mtp->observe(feedback, positions);
             off = end;
         }
         const auto prefill_end = Clock::now();
 
-        Sampler sampler(opts.sampling);
         std::vector<std::int32_t> generated;
         generated.reserve(static_cast<std::size_t>(max_new));
         const auto decode_start = Clock::now();
-        for (std::int32_t step = 0; step < max_new; ++step) {
-            const std::int32_t next_id = sampler.next(logits.data(), tokenizer_.vocab_size());
-            generated.push_back(next_id);
-            if (eos_ids_.count(next_id) != 0 || step + 1 == max_new)
-                break;
-            const std::int32_t next_pos = pos.next + step;
-            logits = decoder_->forward({next_id}, {{next_pos, next_pos, next_pos}}, {}, {}, true);
+        auto select = [&](const float* row) {
+            auto id = sampler.next(row, tokenizer_.vocab_size());
+            return std::make_pair(id, eos_ids_.count(id) != 0);
+        };
+        if (mtp) {
+            generated = mtp->generate(logits, max_new, tokenizer_.vocab_size(), pos.next, select);
+        } else if (external) {
+            generated = external->generate(logits, max_new, pos.next, select);
+        } else {
+            for (std::int32_t step = 0; step < max_new; ++step) {
+                const std::int32_t next_id = sampler.next(logits.data(), tokenizer_.vocab_size());
+                generated.push_back(next_id);
+                if (eos_ids_.count(next_id) != 0 || step + 1 == max_new)
+                    break;
+                const std::int32_t next_pos = pos.next + step;
+                logits =
+                    decoder_->forward({next_id}, {{next_pos, next_pos, next_pos}}, {}, {}, true);
+            }
         }
         const auto decode_end = Clock::now();
 
@@ -487,5 +456,12 @@ class Pipeline final : public IModel,
 } // namespace trtmc::qwen4_moe
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.find_section("edge_llm.json")) {
+#ifdef TRTMC_QWEN4_EDGE
+        return trtmc::qwen4_moe::edge_llm::create(context.reader);
+#else
+        throw std::runtime_error("This Qwen4 bundle requires a matching Edge 0.12.1 runtime");
+#endif
+    }
     return new trtmc::qwen4_moe::Pipeline(context);
 }

@@ -9,6 +9,8 @@ add_library(trtmc_model_qwen4_moe SHARED
   chat_encoder.cpp
   experts.cpp
   lexical_table.cpp
+  dflash_session.cpp
+  mtp_session.cpp
   native_decoder.cpp
   native_visual.cpp
   ngram.cpp
@@ -17,6 +19,7 @@ add_library(trtmc_model_qwen4_moe SHARED
   sampler.cpp
   tokenizer.cpp
 )
+target_include_directories(trtmc_model_qwen4_moe SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 target_include_directories(trtmc_model_qwen4_moe PRIVATE
   ${PROJECT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/core/runtime/include
@@ -59,6 +62,7 @@ if(TRTMC_BUILD_TESTS)
     sampler.cpp
     tokenizer.cpp
   )
+  target_include_directories(test_qwen4_moe_host SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   target_include_directories(test_qwen4_moe_host PRIVATE
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/core/runtime/include
@@ -84,6 +88,7 @@ if(TRTMC_BUILD_TESTS)
     sampler.cpp
     tokenizer.cpp
   )
+  target_include_directories(test_qwen4_moe_host_fma SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   target_include_directories(test_qwen4_moe_host_fma PRIVATE
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/core/runtime/include
@@ -104,3 +109,5 @@ if(TRTMC_BUILD_TESTS)
   add_dependencies(trtmc_model_qwen4_moe qwen4_moe_sdk_runner)
   add_dependencies(test_qwen4_moe_host qwen4_moe_sdk_runner)
 endif()
+
+include(${CMAKE_CURRENT_LIST_DIR}/edge_llm/Adapter.cmake)

@@ -1,0 +1,68 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "trtmc/task.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <tensorrt_edgellm/sampler/sampling.h>
+#include <vector>
+
+namespace trtmc::qwen4_moe::edge_llm {
+
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+
+inline void validate_marker(const nlohmann::json& m, const BundleInfo& info) {
+    const auto& task = info.task;
+    if (info.family != "qwen4_moe" || info.backend != "trt" ||
+        (task != "text_continuation" && task != "images_text_to_text" &&
+         task != "video_text_to_text") ||
+        m.at("version") != 1 || m.at("task") != task || m.at("edge_release") != kRelease ||
+        (!m.at("edge_revision").is_null() && m.at("edge_revision") != kRevision) ||
+        (m.value("builder_route", "checkpoint") != "checkpoint" &&
+         m.value("builder_route", "checkpoint") != "onnx") ||
+        (m.at("weight_format") != "fp16" && m.at("weight_format") != "nvfp4") ||
+        (m.at("execution_variant") != "autoregressive" && m.at("execution_variant") != "mtp" &&
+         m.at("execution_variant") != "dflash") ||
+        (m.at("execution_variant") == "mtp" &&
+         (!m.at("mtp_seq_len").is_number_integer() || m.at("mtp_seq_len") < 2 ||
+          m.at("mtp_seq_len") > 16 || m.at("mtp_seq_len") > m.at("max_input_length"))) ||
+        m.at("max_batch_size") != 1 || !m.at("artifacts").is_array() ||
+        m.at("vocab_size").get<int>() < 1 || m.at("max_input_length").get<int>() < 1 ||
+        m.at("max_sequence_length").get<int>() <= m.at("max_input_length").get<int>())
+        throw std::runtime_error("Invalid Qwen4-MoE Edge bundle contract");
+    if (m.at("execution_variant") == "dflash") {
+        if ((m.contains("draft_top_k") && !m.at("draft_top_k").is_number_integer()) ||
+            (m.contains("verify_nodes") && !m.at("verify_nodes").is_number_integer()))
+            throw std::runtime_error("Invalid Qwen4-MoE Edge DFlash2 profile types");
+        int k = m.value("draft_top_k", 1), n = m.value("verify_nodes", 8);
+        if (k < 1 || k > 16 || n <= k || n > 64 || n > m.at("max_input_length").get<int>() ||
+            (k == 1 && n != 8) || (k > 1 && m.at("weight_format") != "nvfp4"))
+            throw std::runtime_error("Invalid Qwen4-MoE Edge DFlash2 profile limits");
+    }
+}
+
+/// Return whether an artifact is a normalized file below one of the two Edge roots.
+inline bool safe_artifact_path(const std::string& name) {
+    if (name.find('\\') != std::string::npos || name.find('\0') != std::string::npos)
+        return false;
+    const std::filesystem::path path(name);
+    if (path.is_absolute() || path.filename().empty())
+        return false;
+    for (const auto& part : path)
+        if (part == "." || part == "..")
+            return false;
+    return path.generic_string() == name &&
+           (name.rfind("edge_llm/engine/", 0) == 0 || name.rfind("edge_llm/checkpoint/", 0) == 0);
+}
+
+} // namespace trtmc::qwen4_moe::edge_llm

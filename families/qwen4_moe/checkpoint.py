@@ -15,6 +15,7 @@ import ml_dtypes
 import numpy as np
 
 _DTYPES = {
+    "F8_E4M3": ml_dtypes.float8_e4m3fn,
     "BF16": ml_dtypes.bfloat16,
     "F16": np.float16,
     "F32": np.float32,
@@ -28,7 +29,10 @@ _DTYPES = {
 class SafetensorsCheckpoint:
     """Open each safetensors shard at most once and return zero-copy NumPy views."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, precision: str = "bf16"):
+        if precision not in ("bf16", "fp16"):
+            raise ValueError(f"Unsupported native Qwen4 precision: {precision}")
+        self.weight_dtype = np.dtype(np.float16 if precision == "fp16" else ml_dtypes.bfloat16)
         self.directory = Path(directory)
         index_path = self.directory / "model.safetensors.index.json"
         single_path = self.directory / "model.safetensors"
@@ -143,4 +147,4 @@ class SafetensorsCheckpoint:
         param = self.tensor(key, ml_dtypes.bfloat16, shape)
         if fp32:
             return np.ascontiguousarray(param.astype(np.float32))
-        return np.ascontiguousarray(param)
+        return np.ascontiguousarray(param, dtype=self.weight_dtype)

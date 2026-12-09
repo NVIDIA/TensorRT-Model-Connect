@@ -128,9 +128,9 @@ std::uint8_t clip8_shift(std::int64_t acc, int shift) noexcept {
     return static_cast<std::uint8_t>(v);
 }
 
-std::vector<std::uint16_t> resize_and_normalize_bf16(const NativeVisionConfig& cfg,
-                                                     const internal::ImageView& image,
-                                                     std::int32_t dst_h, std::int32_t dst_w) {
+std::vector<std::uint16_t> resize_and_normalize(const NativeVisionConfig& cfg,
+                                                const internal::ImageView& image,
+                                                std::int32_t dst_h, std::int32_t dst_w) {
     validate_image(image);
     const auto src_h = static_cast<std::int32_t>(image.height);
     const auto src_w = static_cast<std::int32_t>(image.width);
@@ -226,7 +226,8 @@ std::vector<std::uint16_t> resize_and_normalize_bf16(const NativeVisionConfig& c
             for (int c = 0; c < 3; ++c) {
                 const float norm =
                     (static_cast<float>(px[c]) / 255.0F - cfg.mean[c]) / cfg.stddev[c];
-                out[out_base + static_cast<std::size_t>(c)] = float_to_bf16(norm);
+                out[out_base + static_cast<std::size_t>(c)] =
+                    cfg.dtype == DType::kFloat16 ? float_to_fp16(norm) : float_to_bf16(norm);
             }
         }
     }
@@ -297,7 +298,7 @@ std::array<std::int32_t, 2> native_visual_size(const NativeVisionConfig& config,
 
 TensorMap NativeVisualInputs::tensors() {
     const std::int64_t count = static_cast<std::int64_t>(height) * width;
-    return {{"patches", {patches.data(), {count, patch_width}, DType::kBFloat16}},
+    return {{"patches", {patches.data(), {count, patch_width}, dtype}},
             {"rotary_angles", {rotary_angles.data(), {count, rotary_width}, DType::kFloat32}},
             {"position_indices", {position_indices.data(), {4, count}, DType::kInt32}},
             {"position_weights", {position_weights.data(), {4, count}, DType::kFloat32}}};
@@ -318,10 +319,11 @@ NativeVisualInputs native_visual_inputs(const NativeVisionConfig& cfg,
     for (const auto& frame : frames) {
         if (frame.height != frames[0].height || frame.width != frames[0].width)
             throw std::invalid_argument("Qwen4-MoE video frames must have uniform dimensions");
-        pixels.push_back(resize_and_normalize_bf16(cfg, frame, height, width));
+        pixels.push_back(resize_and_normalize(cfg, frame, height, width));
     }
 
     NativeVisualInputs result;
+    result.dtype = cfg.dtype;
     result.height = height / cfg.patch;
     result.width = width / cfg.patch;
     result.patch_width = 3 * cfg.temporal * cfg.patch * cfg.patch;
@@ -421,13 +423,13 @@ NativeVisualEncoder::NativeVisualEncoder(std::unique_ptr<ITrtModule> module,
                 std::string("Qwen4-MoE visual engine input contract mismatch: ") + name);
         }
     };
-    check_in("patches", DType::kBFloat16, {unit, patch_dim}, {max_patches, patch_dim});
+    check_in("patches", config_.dtype, {unit, patch_dim}, {max_patches, patch_dim});
     check_in("rotary_angles", DType::kFloat32, {unit, config_.head_dim / 2},
              {max_patches, config_.head_dim / 2});
     check_in("position_indices", DType::kInt32, {4, unit}, {4, max_patches});
     check_in("position_weights", DType::kFloat32, {4, unit}, {4, max_patches});
     if (!module_->has_output("visual_features") ||
-        module_->tensor_dtype("visual_features") != DType::kBFloat16)
+        module_->tensor_dtype("visual_features") != config_.dtype)
         throw std::runtime_error("Invalid Qwen4-MoE native visual engine output");
     const auto out_shape = module_->tensor_shape("visual_features");
     if (out_shape.size() != 2 || out_shape[0] < 1 || out_shape[1] != config_.hidden)
@@ -493,7 +495,7 @@ NativeVisualEncoder::encode_frames(Span<const internal::ImageView> frames,
         const auto& features = output.at("visual_features");
         const std::int32_t h = prepared.height / config_.merge;
         const std::int32_t w = prepared.width / config_.merge;
-        if (!features.data || features.dtype != DType::kBFloat16 ||
+        if (!features.data || features.dtype != config_.dtype ||
             features.shape !=
                 std::vector<std::int64_t>{static_cast<std::int64_t>(h) * w, config_.hidden})
             throw std::runtime_error(

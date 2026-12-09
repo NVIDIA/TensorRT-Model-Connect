@@ -21,7 +21,7 @@ def test_qwen4_moe_support_matches_exact_identity():
     assert support.tasks == TASKS
     assert support.default_task == "images_text_to_text"
     assert support.default_precision == "bf16"
-    assert tuple(v.precision for v in support.variants) == ("bf16",)
+    assert tuple(v.precision for v in support.variants) == ("bf16", "fp16")
 
 
 def test_qwen4_moe_support_rejects_other_qwen_models():
@@ -35,7 +35,7 @@ def test_qwen4_moe_support_rejects_other_qwen_models():
         assert describe(ModelMetadata(config=cfg, model_index={})) is None
 
 
-def test_qwen4_moe_support_rejects_quantized_checkpoints():
+def test_qwen4_moe_support_requires_complete_mixed_mapping():
     meta = ModelMetadata(
         config={
             "model_type": "qwen4_moe",
@@ -45,3 +45,18 @@ def test_qwen4_moe_support_rejects_quantized_checkpoints():
         model_index={},
     )
     assert describe(meta) is None
+
+    config = dict(meta.config, text_config={"num_hidden_layers": 2, "ple_layer_ids": [2]})
+    prefix = "model.language_model.layers."
+    layers = {
+        prefix + f"{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16} for i in range(2)
+    }
+    layers[prefix + "1.ple.ple_embedding.ngram_embedding"] = {"quant_algo": "FP8"}
+    config["quantization_config"] = {
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": layers
+    }
+    matched = describe(ModelMetadata(config=config, model_index={}))
+    assert matched is not None
+    assert [(v.precision, v.quantization) for v in matched.variants] == [("fp16", "nvfp4")]
+    del layers[prefix + "0.mlp.experts"]
+    assert describe(ModelMetadata(config=config, model_index={})) is None

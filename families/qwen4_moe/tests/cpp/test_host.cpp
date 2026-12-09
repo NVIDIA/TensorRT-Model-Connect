@@ -4,6 +4,8 @@
  */
 #include "families/qwen4_moe/runtime/bf16.h"
 #include "families/qwen4_moe/runtime/chat_encoder.h"
+#include "families/qwen4_moe/runtime/draft_tree.h"
+#include "families/qwen4_moe/runtime/edge_llm/ple_cache.h"
 #include "families/qwen4_moe/runtime/json_util.h"
 #include "families/qwen4_moe/runtime/lexical_table.h"
 #include "families/qwen4_moe/runtime/native_visual.h"
@@ -241,6 +243,19 @@ void test_tokenizer_and_chat_encoder() {
 }
 
 void test_ngram_and_lexical_rows() {
+    const nlohmann::json pool = {{"row_count", 160003584}, {"heads", 16}};
+    check(edge_llm::lexical_cache_slots(pool, 4095) == 65521,
+          "full lexical working set plus padding");
+    check(edge_llm::lexical_cache_slots(pool, 1) == 17, "one token can gather all n-gram heads");
+    check(edge_llm::lexical_cache_slots(pool, std::numeric_limits<int32_t>::max()) == 160003585,
+          "cache cannot exceed the table even for a wide input");
+    expect_throw([&] { edge_llm::lexical_cache_slots(pool, 0); }, "empty input cache");
+    expect_throw([&] { edge_llm::lexical_cache_slots({{"row_count", 42}, {"heads", 0}}, 4); },
+                 "no lexical heads");
+    expect_throw(
+        [&] { edge_llm::lexical_cache_slots({{"row_count", 1ULL << 32}, {"heads", 16}}, 4); },
+        "oversized lexical table");
+
     NgramLayout layout{};
     layout.multipliers = {1315423911ULL, 2654435761ULL, 11400714819323198485ULL};
     layout.heads_per_ngram = 2;
@@ -376,6 +391,24 @@ void test_positions_and_visual() {
 }
 
 void test_sampler() {
+    // The greedy chain goes through token 10, but two prefixes through token 11
+    // have higher joint probability. Renormalizing just the retained top-2 would
+    // incorrectly move a child of 10 ahead of both children of 11.
+    auto branch = [](int depth, int parent) -> std::vector<std::pair<int, float>> {
+        if (depth == 0)
+            return {{10, std::log(.50F)}, {11, std::log(.47F)}, {12, std::log(.03F)}};
+        if (parent == 10)
+            return {{20, std::log(.45F)}, {21, std::log(.30F)}, {22, std::log(.25F)}};
+        return {{21, std::log(.50F)}, {22, std::log(.499F)}, {20, std::log(.001F)}};
+    };
+    const auto tree = trtmc::qwen4_moe::grow_draft_tree(3, 2, 2, 5, branch);
+    check(tree.size() == 5 && tree[0].parent == -1 && tree[1].token == 10 && tree[2].token == 11 &&
+              tree[3].token == 21 && tree[3].parent == 2 && tree[4].token == 22 &&
+              tree[4].parent == 2,
+          "DFlash2 tree ranks complete conditional prefixes, not a tiled greedy chain");
+    const auto chain = trtmc::qwen4_moe::grow_draft_tree(3, 2, 1, 8, branch);
+    check(chain.size() == 3 && chain.back().token == 20, "DFlash2 top-1 is a chain");
+
     const std::vector<float> logits{0.1F, 2.5F, 1.2F, -0.5F, 2.4F};
     Sampler greedy(SamplingParams{0.0, 0, 1.0, 42});
     check(greedy.next(logits.data(), 5) == 1, "greedy argmax");

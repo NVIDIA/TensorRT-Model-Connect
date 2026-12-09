@@ -140,7 +140,7 @@ def preprocess_frames_reference(
         pil_img = Image.fromarray(np.array(frame, dtype=np.uint8, copy=True), mode="RGB")
         pil_res = pil_img.resize((dst_w, dst_h), Image.Resampling.BICUBIC)
         t = torch.from_numpy(np.array(pil_res, dtype=np.float32, copy=True)).permute(2, 0, 1) / 255.0
-        r = ((t - mean) / std).to(torch.bfloat16)
+        r = ((t - mean) / std).to(torch.float16 if cfg.mixed_nvfp4 else torch.bfloat16)
         resized.append(r)
     while len(resized) % vis.temporal_patch_size != 0:
         resized.append(resized[-1])
@@ -163,6 +163,7 @@ class Qwen4MoeReference:
     def __init__(self, model_dir: Path, device: str | torch.device = "cuda") -> None:
         self.model_dir = Path(model_dir)
         self.cfg = load_config(self.model_dir)
+        self.compute_dtype = torch.float16 if self.cfg.mixed_nvfp4 else torch.bfloat16
         self.device = torch.device(device)
         self._ckpt = SafetensorsCheckpoint(self.model_dir)
         self._ckpt.__enter__()
@@ -180,7 +181,33 @@ class Qwen4MoeReference:
         self.close()
 
     def _w(self, key: str) -> torch.Tensor:
-        return _bf16_tensor(self._ckpt.array(key), self.device)
+        return _bf16_tensor(self._ckpt.array(key), self.device).to(self.compute_dtype)
+
+    def _mixed_projection(self, x: torch.Tensor, key: str) -> torch.Tensor:
+        """Independent W4A4 reference: unpack weight levels and round activations in Torch."""
+        def raw(name: str) -> torch.Tensor:
+            return torch.from_numpy(self._ckpt.array(key + name).view(np.uint8).copy()).to(self.device)
+
+        levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=self.device)
+        packed = raw("weight")
+        codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+        weights = levels[(codes & 7).long()] * torch.where(codes < 8, 1, -1)
+        block_scales = raw("weight_scale").view(torch.float8_e4m3fn).float()
+        alpha = float(self._ckpt.array(key + "weight_scale_2").item())
+        weights = (weights.unflatten(-1, (-1, 16)) * (block_scales * alpha).unsqueeze(-1)).flatten(-2).half()
+
+        beta = float(self._ckpt.array(key + "input_scale").item())
+        blocks = x.half().float().unflatten(-1, (-1, 16))
+        per_block = blocks.abs().amax(dim=-1, keepdim=True) / (6 * beta)
+        per_block = torch.where(per_block == 0, 1, per_block)
+        effective = per_block.clamp(2 ** -9, 448).to(torch.float8_e4m3fn).float() * beta
+        magnitude = (blocks / effective).abs()
+        mids = (levels[:-1] + levels[1:]) / 2
+        rounded = torch.bucketize(magnitude, mids)
+        # At a midpoint E2M1 round-to-nearest chooses the even code.
+        rounded += (magnitude.unsqueeze(-1) == mids[1::2]).any(dim=-1)
+        inputs = (levels[rounded] * blocks.sign() * effective).flatten(-2).half()
+        return F.linear(inputs.float(), weights.float()).half()
 
     def _load_ple_metadata(self) -> None:
         if not self.cfg.text.ple_layer_ids:
@@ -239,13 +266,20 @@ class Qwen4MoeReference:
             shard_bounds.append((base, base + rows, arr))
             base += rows
 
-        out = np.empty((len(row_ids), head_dim), dtype=ml_dtypes.bfloat16)
+        mixed = self.cfg.mixed_nvfp4
+        out = np.empty((len(row_ids), head_dim), dtype=ml_dtypes.float8_e4m3fn if mixed else ml_dtypes.bfloat16)
         for i, rid in enumerate(row_ids):
             for lo, hi, arr in shard_bounds:
                 if lo <= rid < hi:
                     out[i] = arr[rid - lo]
                     break
-        return _bf16_tensor(out.reshape(len(token_ids), self.cfg.text.ple_embed_dim), self.device)
+        shaped = out.reshape(len(token_ids), self.cfg.text.ple_embed_dim)
+        if mixed:
+            rows = torch.from_numpy(shaped.view(np.uint8)).to(self.device).view(torch.float8_e4m3fn)
+            prefix = f"model.language_model.layers.{self.cfg.text.ple_layer_ids[0] - 1}.ple.ple_embedding."
+            scale = float(self._ckpt.array(prefix + "ngram_embedding.weight_scale").item())
+            return rows.half() * torch.tensor(scale, dtype=torch.float16, device=self.device)
+        return _bf16_tensor(shaped, self.device)
 
     @torch.no_grad()
     def encode_visual(self, patches: torch.Tensor, grid_thw: tuple[int, int, int]) -> torch.Tensor:
@@ -256,10 +290,10 @@ class Qwen4MoeReference:
         m = vis.spatial_merge_size
         side = vis.grid_side
 
-        x = patches.to(device=self.device, dtype=torch.bfloat16)
+        x = patches.to(device=self.device, dtype=self.compute_dtype)
         proj_w = self._w(prefix + "patch_embed.proj.weight").reshape(vis.hidden_size, vis.patch_width)
         proj_b = self._w(prefix + "patch_embed.proj.bias")
-        hidden = F.linear(x.float(), proj_w.float(), proj_b.float()).to(torch.bfloat16)
+        hidden = F.linear(x.float(), proj_w.float(), proj_b.float()).to(self.compute_dtype)
 
         # Bilinear pos_embed interpolation + 2D axial RoPE per spatial grid.
         pos_w = self._w(prefix + "pos_embed.weight").float()
@@ -287,8 +321,8 @@ class Qwen4MoeReference:
 
         idx_t = torch.tensor(idx_list, dtype=torch.long, device=self.device)
         wt_t = torch.tensor(wt_list, dtype=torch.float32, device=self.device)
-        pos_emb = (pos_w[idx_t] * wt_t.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
-        hidden = (hidden.float() + pos_emb.float()).to(torch.bfloat16)
+        pos_emb = (pos_w[idx_t] * wt_t.unsqueeze(-1)).sum(dim=1).to(self.compute_dtype)
+        hidden = (hidden.float() + pos_emb.float()).to(self.compute_dtype)
 
         dim = vis.head_dim
         inv_freq = 1.0 / (vis.rope_theta ** (torch.arange(0, dim // 2, 2, dtype=torch.float32, device=self.device) / (dim // 2)))
@@ -303,8 +337,8 @@ class Qwen4MoeReference:
         approx = "tanh" if vis.hidden_act != "gelu" else "none"
         for i in range(vis.depth):
             bp = f"{prefix}blocks.{i}."
-            n1 = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(bp + "norm1.weight").float(), self._w(bp + "norm1.bias").float(), 1e-6).to(torch.bfloat16)
-            qkv = F.linear(n1.float(), self._w(bp + "attn.qkv.weight").float(), self._w(bp + "attn.qkv.bias").float()).to(torch.bfloat16)
+            n1 = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(bp + "norm1.weight").float(), self._w(bp + "norm1.bias").float(), 1e-6).to(self.compute_dtype)
+            qkv = F.linear(n1.float(), self._w(bp + "attn.qkv.weight").float(), self._w(bp + "attn.qkv.bias").float()).to(self.compute_dtype)
             qkv = qkv.reshape(-1, 3, vis.num_heads, dim)
             q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
             q = _apply_rotary(q, cos, sin)
@@ -319,40 +353,40 @@ class Qwen4MoeReference:
                 scores = torch.matmul(qf, kf.transpose(-1, -2)) * (dim**-0.5)
                 probs = F.softmax(scores, dim=-1)
                 ao = torch.matmul(probs, vf).transpose(0, 1).reshape(per_frame, vis.hidden_size)
-                frame_outs.append(ao.to(torch.bfloat16))
+                frame_outs.append(ao.to(self.compute_dtype))
             attn_out = torch.cat(frame_outs, dim=0)
             proj = F.linear(attn_out.float(), self._w(bp + "attn.proj.weight").float(), self._w(bp + "attn.proj.bias").float())
-            hidden = (hidden.float() + proj).to(torch.bfloat16)
+            hidden = (hidden.float() + proj).to(self.compute_dtype)
 
-            n2 = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(bp + "norm2.weight").float(), self._w(bp + "norm2.bias").float(), 1e-6).to(torch.bfloat16)
+            n2 = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(bp + "norm2.weight").float(), self._w(bp + "norm2.bias").float(), 1e-6).to(self.compute_dtype)
             fc1 = F.linear(n2.float(), self._w(bp + "mlp.linear_fc1.weight").float(), self._w(bp + "mlp.linear_fc1.bias").float())
-            fc1 = F.gelu(fc1, approximate=approx).to(torch.bfloat16)
+            fc1 = F.gelu(fc1, approximate=approx).to(self.compute_dtype)
             fc2 = F.linear(fc1.float(), self._w(bp + "mlp.linear_fc2.weight").float(), self._w(bp + "mlp.linear_fc2.bias").float())
-            hidden = (hidden.float() + fc2).to(torch.bfloat16)
+            hidden = (hidden.float() + fc2).to(self.compute_dtype)
 
-        mn = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(prefix + "merger.norm.weight").float(), self._w(prefix + "merger.norm.bias").float(), 1e-6).to(torch.bfloat16)
+        mn = F.layer_norm(hidden.float(), (vis.hidden_size,), self._w(prefix + "merger.norm.weight").float(), self._w(prefix + "merger.norm.bias").float(), 1e-6).to(self.compute_dtype)
         merged = mn.reshape(-1, vis.hidden_size * vis.merge_unit)
         m1 = F.linear(merged.float(), self._w(prefix + "merger.linear_fc1.weight").float(), self._w(prefix + "merger.linear_fc1.bias").float())
-        m1 = F.gelu(m1, approximate="none").to(torch.bfloat16)
+        m1 = F.gelu(m1, approximate="none").to(self.compute_dtype)
         m2 = F.linear(m1.float(), self._w(prefix + "merger.linear_fc2.weight").float(), self._w(prefix + "merger.linear_fc2.bias").float())
-        return m2.to(torch.bfloat16)
+        return m2.to(self.compute_dtype)
 
     def _hyper_read(self, hyper: torch.Tensor, prefix: str, *, inject: bool):
         tc = self.cfg.text
         normed = _rmsnorm_zero_centered(
             hyper, self._w(prefix + ".hc_norm.weight"), tc.rms_norm_eps, group_size=tc.hidden_size
         )
-        low = F.silu(F.linear(normed.float(), self._w(prefix + ".input_mix_weight_down.weight").float()) / tc.hc_count).to(torch.bfloat16)
-        mix = torch.sigmoid(F.linear(low.float(), self._w(prefix + ".input_mix_weight_up.weight").float())).to(torch.bfloat16)
-        mixed = (mix.unflatten(-1, (tc.hc_count, tc.hidden_size)).float() * normed.unflatten(-1, (tc.hc_count, tc.hidden_size)).float()).mean(dim=-2).to(torch.bfloat16)
+        low = F.silu(F.linear(normed.float(), self._w(prefix + ".input_mix_weight_down.weight").float()) / tc.hc_count).to(self.compute_dtype)
+        mix = torch.sigmoid(F.linear(low.float(), self._w(prefix + ".input_mix_weight_up.weight").float())).to(self.compute_dtype)
+        mixed = (mix.unflatten(-1, (tc.hc_count, tc.hidden_size)).float() * normed.unflatten(-1, (tc.hc_count, tc.hidden_size)).float()).mean(dim=-2).to(self.compute_dtype)
         if not inject:
             return mixed, None
         inj = 2.0 * torch.sigmoid(F.linear(normed.float(), self._w(prefix + ".block_inject_weight.weight").float()) / tc.hc_count)
-        return mixed, inj.to(torch.bfloat16)
+        return mixed, inj.to(self.compute_dtype)
 
     def _inject(self, hyper: torch.Tensor, block_out: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         delta = (block_out.float().unsqueeze(-2) * weights.float().unsqueeze(-1)).flatten(-2)
-        return (hyper.float() + delta).to(torch.bfloat16)
+        return (hyper.float() + delta).to(self.compute_dtype)
 
     @torch.no_grad()
     def forward_full(
@@ -371,7 +405,7 @@ class Qwen4MoeReference:
         if media_mask is not None and media_features is not None:
             mask_t = torch.tensor(media_mask, dtype=torch.bool, device=self.device)
             x = x.clone()
-            x[mask_t] = media_features.to(device=self.device, dtype=torch.bfloat16)
+            x[mask_t] = media_features.to(device=self.device, dtype=self.compute_dtype)
         hyper = x.repeat(1, tc.hc_count)
         cos, sin = compute_mrope_cos_sin(positions, tc.rope_theta, tc.mrope_section, self.device)
 
@@ -381,7 +415,7 @@ class Qwen4MoeReference:
                 pp = f"{lp}.ple."
                 ple_emb = self._gather_ple_rows(input_ids)
                 k = _rmsnorm_zero_centered(
-                    F.linear(ple_emb.float(), self._w(pp + "key_proj.weight").float()).to(torch.bfloat16),
+                    F.linear(ple_emb.float(), self._w(pp + "key_proj.weight").float()).to(self.compute_dtype),
                     self._w(pp + "norm_key.weight"),
                     tc.rms_norm_eps,
                     group_size=tc.hidden_size,
@@ -389,10 +423,10 @@ class Qwen4MoeReference:
                 q = _rmsnorm_zero_centered(
                     hyper, self._w(pp + "norm_query.weight"), tc.rms_norm_eps, group_size=tc.hidden_size
                 ).unflatten(-1, (tc.hc_count, tc.hidden_size))
-                v = F.linear(ple_emb.float(), self._w(pp + "value_proj.weight").float()).to(torch.bfloat16)
+                v = F.linear(ple_emb.float(), self._w(pp + "value_proj.weight").float()).to(self.compute_dtype)
                 gate = (k.float() * q.float()).sum(dim=-1, keepdim=True) / math.sqrt(tc.hidden_size)
                 gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-                shared = (torch.sigmoid(gate) * v.float().unsqueeze(-2)).to(torch.bfloat16).flatten(-2)
+                shared = (torch.sigmoid(gate) * v.float().unsqueeze(-2)).to(self.compute_dtype).flatten(-2)
                 norm_c = _rmsnorm_zero_centered(
                     shared, self._w(pp + "norm_conv.weight"), tc.rms_norm_eps, group_size=tc.hidden_size
                 )
@@ -405,21 +439,21 @@ class Qwen4MoeReference:
                     dilation=tc.ngram_size,
                     groups=tc.hc_hidden_size,
                 )[:, :, :seq_len]
-                conv = F.silu(conv).squeeze(0).T.to(torch.bfloat16)
-                hyper = (hyper.float() + shared.float() + conv.float()).to(torch.bfloat16)
+                conv = F.silu(conv).squeeze(0).T.to(self.compute_dtype)
+                hyper = (hyper.float() + shared.float() + conv.float()).to(self.compute_dtype)
 
             mixed, inj = self._hyper_read(hyper, f"{lp}.attn_hyper_connection", inject=True)
             if tc.layer_types[layer_idx] == "linear_attention":
                 ap = f"{lp}.linear_attn."
-                qkv = F.linear(mixed.float(), self._w(ap + "in_proj_qkv.weight").float()).to(torch.bfloat16)
+                qkv = F.linear(mixed.float(), self._w(ap + "in_proj_qkv.weight").float()).to(self.compute_dtype)
                 cw = self._w(ap + "conv1d.weight").float()
                 conv = F.conv1d(
                     qkv.float().T.unsqueeze(0),
                     cw,
                     padding=tc.linear_conv_kernel_dim - 1,
                     groups=tc.linear_conv_dim,
-                )[:, :, :seq_len].squeeze(0).T.to(torch.bfloat16)
-                conv = F.silu(conv.float()).to(torch.bfloat16)
+                )[:, :, :seq_len].squeeze(0).T.to(self.compute_dtype)
+                conv = F.silu(conv.float()).to(self.compute_dtype)
                 q_p, k_p, v_p = torch.split(conv, [tc.linear_key_dim, tc.linear_key_dim, tc.linear_value_dim], dim=-1)
                 rep = tc.linear_num_value_heads // tc.linear_num_key_heads
                 q_t = _l2norm(q_p.reshape(seq_len, tc.linear_num_key_heads, tc.linear_key_head_dim).float()).repeat_interleave(rep, dim=1) * (tc.linear_key_head_dim**-0.5)
@@ -436,15 +470,15 @@ class Qwen4MoeReference:
                     delta = (v_t[t_idx] - prev) * beta[t_idx, :, None]
                     state = state + k_t[t_idx, :, :, None] * delta[:, None, :]
                     outs.append((state * q_t[t_idx, :, :, None]).sum(dim=1))
-                y = torch.stack(outs, dim=0).to(torch.bfloat16).float()
+                y = torch.stack(outs, dim=0).to(self.compute_dtype).float()
                 y_norm = y * torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + tc.rms_norm_eps) * self._w(ap + "norm.weight").float()
                 z = F.linear(mixed.float(), self._w(ap + "in_proj_z.weight").float()).reshape(seq_len, tc.linear_num_value_heads, tc.linear_value_head_dim)
                 z_act = torch.sigmoid(z) if tc.output_gate_type == "sigmoid" else F.silu(z)
-                gated = (y_norm * z_act).to(torch.bfloat16).reshape(seq_len, tc.linear_value_dim)
-                attn_out = F.linear(gated.float(), self._w(ap + "out_proj.weight").float()).to(torch.bfloat16)
+                gated = (y_norm * z_act).to(self.compute_dtype).reshape(seq_len, tc.linear_value_dim)
+                attn_out = F.linear(gated.float(), self._w(ap + "out_proj.weight").float()).to(self.compute_dtype)
             else:
                 ap = f"{lp}.self_attn."
-                q_proj = F.linear(mixed.float(), self._w(ap + "q_proj.weight").float()).to(torch.bfloat16)
+                q_proj = F.linear(mixed.float(), self._w(ap + "q_proj.weight").float()).to(self.compute_dtype)
                 q_raw, gate = q_proj.reshape(seq_len, tc.num_attention_heads, tc.head_dim * 2).chunk(2, dim=-1)
                 gate = gate.reshape(seq_len, tc.num_attention_heads * tc.head_dim)
                 q_s = _apply_rotary(
@@ -452,17 +486,17 @@ class Qwen4MoeReference:
                     cos.unsqueeze(1),
                     sin.unsqueeze(1),
                 )
-                k_raw = F.linear(mixed.float(), self._w(ap + "k_proj.weight").float()).to(torch.bfloat16).reshape(seq_len, tc.num_key_value_heads, tc.head_dim)
+                k_raw = F.linear(mixed.float(), self._w(ap + "k_proj.weight").float()).to(self.compute_dtype).reshape(seq_len, tc.num_key_value_heads, tc.head_dim)
                 k_s = _apply_rotary(
                     _rmsnorm_zero_centered(k_raw, self._w(ap + "k_norm.weight"), tc.rms_norm_eps),
                     cos.unsqueeze(1),
                     sin.unsqueeze(1),
                 )
-                v_s = F.linear(mixed.float(), self._w(ap + "v_proj.weight").float()).to(torch.bfloat16).reshape(seq_len, tc.num_key_value_heads, tc.head_dim)
+                v_s = F.linear(mixed.float(), self._w(ap + "v_proj.weight").float()).to(self.compute_dtype).reshape(seq_len, tc.num_key_value_heads, tc.head_dim)
 
                 # QSA indexer selection
                 gs = tc.indexer_compress_ratio
-                idx_qk = F.linear(mixed.float(), self._w(ap + "indexer.index_qk_proj.weight").float()).to(torch.bfloat16)
+                idx_qk = F.linear(mixed.float(), self._w(ap + "indexer.index_qk_proj.weight").float()).to(self.compute_dtype)
                 iq_raw, ik_raw = idx_qk.split([tc.indexer_n_heads * tc.indexer_head_dim, tc.indexer_head_dim], dim=-1)
                 iq = _apply_rotary(
                     _rmsnorm_zero_centered(iq_raw.reshape(seq_len, tc.indexer_n_heads, tc.indexer_head_dim), self._w(ap + "indexer.q_layernorm.weight"), tc.rms_norm_eps),
@@ -472,7 +506,7 @@ class Qwen4MoeReference:
                 num_complete = seq_len // gs
                 mask = torch.zeros(seq_len, seq_len, dtype=torch.bool, device=self.device)
                 if num_complete > 0:
-                    pooled = ik_raw[: num_complete * gs].reshape(num_complete, gs, tc.indexer_head_dim).float().mean(dim=1).to(torch.bfloat16)
+                    pooled = ik_raw[: num_complete * gs].reshape(num_complete, gs, tc.indexer_head_dim).float().mean(dim=1).to(self.compute_dtype)
                     bk = _apply_rotary(
                         _rmsnorm_zero_centered(pooled, self._w(ap + "indexer.k_layernorm.weight"), tc.rms_norm_eps).unsqueeze(1),
                         cos[0 : num_complete * gs : gs].unsqueeze(1),
@@ -504,8 +538,8 @@ class Qwen4MoeReference:
                 att_logits = att_logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
                 att_probs = F.softmax(att_logits, dim=-1)
                 ctx = torch.matmul(att_probs, v_rep).transpose(0, 1).reshape(seq_len, tc.num_attention_heads * tc.head_dim)
-                gated = (ctx * torch.sigmoid(gate.float())).to(torch.bfloat16)
-                attn_out = F.linear(gated.float(), self._w(ap + "o_proj.weight").float()).to(torch.bfloat16)
+                gated = (ctx * torch.sigmoid(gate.float())).to(self.compute_dtype)
+                attn_out = F.linear(gated.float(), self._w(ap + "o_proj.weight").float()).to(self.compute_dtype)
 
             hyper = self._inject(hyper, attn_out, inj)
 
@@ -517,29 +551,37 @@ class Qwen4MoeReference:
             top_vals, top_ids = torch.topk(router_probs, tc.num_experts_per_tok, dim=-1)
             if tc.norm_topk_prob:
                 top_vals = top_vals / top_vals.sum(dim=-1, keepdim=True)
-            top_vals = top_vals.to(torch.bfloat16)
+            top_vals = top_vals.to(self.compute_dtype)
 
             routed_out = torch.zeros_like(mlp_in, dtype=torch.float32)
-            gu_mmap = self._ckpt.array(mp + "experts.gate_up_proj")
-            dn_mmap = self._ckpt.array(mp + "experts.down_proj")
+            if not self.cfg.mixed_nvfp4:
+                gu_mmap = self._ckpt.array(mp + "experts.gate_up_proj")
+                dn_mmap = self._ckpt.array(mp + "experts.down_proj")
             unique_ids = sorted(set(top_ids.reshape(-1).tolist()))
             for eid in unique_ids:
-                gu_w = _bf16_tensor(gu_mmap[eid], self.device).float()
-                dn_w = _bf16_tensor(dn_mmap[eid], self.device).float()
                 hits = (top_ids == eid).nonzero(as_tuple=False)
                 t_idx = hits[:, 0]
                 k_idx = hits[:, 1]
                 tok_x = mlp_in[t_idx].float()
-                g_val, u_val = F.linear(tok_x, gu_w).chunk(2, dim=-1)
-                act = (F.silu(g_val) * u_val).to(torch.bfloat16).float()
-                e_out = F.linear(act, dn_w).to(torch.bfloat16).float()
+                if self.cfg.mixed_nvfp4:
+                    prefix = mp + f"experts.{eid}."
+                    gate = self._mixed_projection(tok_x, prefix + "gate_proj.")
+                    up = self._mixed_projection(tok_x, prefix + "up_proj.")
+                    act = F.silu(gate.float()).half() * up
+                    e_out = self._mixed_projection(act, prefix + "down_proj.").float()
+                else:
+                    gu_w = _bf16_tensor(gu_mmap[eid], self.device).float()
+                    dn_w = _bf16_tensor(dn_mmap[eid], self.device).float()
+                    g_val, u_val = F.linear(tok_x, gu_w).chunk(2, dim=-1)
+                    act = (F.silu(g_val) * u_val).to(self.compute_dtype).float()
+                    e_out = F.linear(act, dn_w).to(self.compute_dtype).float()
                 routed_out.index_add_(0, t_idx, e_out * top_vals[t_idx, k_idx, None].float())
 
             sh_up = F.linear(mlp_in.float(), self._w(mp + "shared_expert.up_proj.weight").float())
             sh_gate = F.silu(F.linear(mlp_in.float(), self._w(mp + "shared_expert.gate_proj.weight").float()))
-            sh_out = F.linear((sh_gate * sh_up).to(torch.bfloat16).float(), self._w(mp + "shared_expert.down_proj.weight").float())
+            sh_out = F.linear((sh_gate * sh_up).to(self.compute_dtype).float(), self._w(mp + "shared_expert.down_proj.weight").float())
             sh_scale = torch.sigmoid(F.linear(mlp_in.float(), self._w(mp + "shared_expert_gate.weight").float()))
-            mlp_out = (routed_out + sh_out * sh_scale).to(torch.bfloat16)
+            mlp_out = (routed_out + sh_out * sh_scale).to(self.compute_dtype)
             hyper = self._inject(hyper, mlp_out, mlp_inj)
 
         final_h, _ = self._hyper_read(hyper, "model.language_model.hyper_connection_mixer", inject=False)

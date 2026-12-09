@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 def write_ngram_table(
     checkpoint: SafetensorsCheckpoint, config: Qwen4MoeTextConfig, writer
 ) -> dict:
-    """Stream the BF16 n-gram embedding shards into ``ngram_bf16.bin`` and write metadata."""
+    """Stream the original n-gram rows and preserve their checkpoint encoding."""
     if not config.ple_layer_ids:
         return {}
     layer_idx = config.ple_layer_ids[0] - 1
@@ -52,18 +52,30 @@ def write_ngram_table(
     vocab_sizes = checkpoint.tensor(prefix + "ngram_heads_vocab_sizes", np.int64, (ngram_heads,))
     offsets = checkpoint.tensor(prefix + "ngram_heads_offsets", np.int64, (ngram_heads,))
 
+    scale_key = prefix + "ngram_embedding.weight_scale"
+    scaled = checkpoint.has_key(scale_key)
+    if scaled:
+        if checkpoint.weight_dtype != np.float16:
+            raise ValueError("Qwen4-MoE E4M3 lexical lookup requires FP16 compute")
+        # The published gather casts the checkpoint scale to the hidden dtype before multiply.
+        scale = np.float16(checkpoint.tensor(scale_key, np.float32, (1,))[0])
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("Invalid Qwen4-MoE FP8 lexical table scale")
+        dtype = np.dtype(ml_dtypes.float8_e4m3fn)
+    else:
+        dtype = np.dtype(ml_dtypes.bfloat16)
     blocks: list[tuple[np.ndarray, int]] = []
     total_rows = 0
     for key in keys:
         tensor = checkpoint.array(key)
         if (
-            tensor.dtype != np.dtype(ml_dtypes.bfloat16).newbyteorder("<")
+            tensor.dtype != dtype.newbyteorder("<")
             or tensor.ndim != 2
             or tensor.shape[1] != head_dim
             or tensor.shape[0] < 1
         ):
             raise ValueError(
-                f"Invalid PLE BF16 shard {key}: expected BF16 [>=1, {head_dim}], "
+                f"Invalid PLE {dtype} shard {key}: expected {dtype} [>=1, {head_dim}], "
                 f"got {tensor.dtype} {tensor.shape}"
             )
         blocks.append((tensor, int(tensor.shape[0])))
@@ -78,8 +90,8 @@ def write_ngram_table(
         prev_end = offset + size
 
     # Stream in bounded ~8 MiB chunks without copying the entire table into RAM.
-    rows_per_chunk = max(1, (8 * 1024 * 1024) // (head_dim * 2))
-    with writer.open_section("ngram_bf16.bin") as output:
+    rows_per_chunk = max(1, (8 * 1024 * 1024) // (head_dim * dtype.itemsize))
+    with writer.open_section("ngram_e4m3.bin" if scaled else "ngram_bf16.bin") as output:
         for tensor, rows in blocks:
             for start in range(0, rows, rows_per_chunk):
                 part = np.ascontiguousarray(tensor[start : start + rows_per_chunk]).view(np.uint8)
@@ -95,6 +107,13 @@ def write_ngram_table(
         "ngram_heads_vocab_sizes": vocab_sizes.tolist(),
         "ngram_heads_offsets": offsets.tolist(),
     }
+    if scaled:
+        # Precompute the 256 possible scaled FP16 values, keeping the large table packed.
+        codes = np.arange(256, dtype=np.uint8).view(ml_dtypes.float8_e4m3fn)
+        lut = (codes.astype(np.float16) * scale).astype("<f2")
+        with writer.open_section("ngram_fp16_lut.bin") as output:
+            output.write(lut.tobytes())
+        metadata["fp16_scale"] = float(scale)
     writer.add_json("ngram_layout.json", metadata)
     return metadata
 
@@ -113,7 +132,7 @@ def combine_ple_residual(
             g.add(g.cast(hyper_states, trt.float32), g.cast(shared, trt.float32)),
             g.cast(conv_silu, trt.float32),
         ),
-        trt.bfloat16,
+        g.dtype,
     )
 
 
@@ -143,11 +162,11 @@ def lexical_injection(
     prefix = f"model.language_model.layers.{layer_idx}.ple."
 
     if (
-        embeddings.dtype != trt.bfloat16
+        embeddings.dtype != g.dtype
         or tuple(embeddings.shape)[1:] != (ple_dim,)
-        or hyper_states.dtype != trt.bfloat16
+        or hyper_states.dtype != g.dtype
         or tuple(hyper_states.shape)[1:] != (channels,)
-        or history.dtype != trt.bfloat16
+        or history.dtype != g.dtype
         or tuple(history.shape) != (hist_len, channels)
     ):
         raise ValueError("Invalid Qwen4-MoE PLE input tensor shapes or dtypes")
@@ -165,23 +184,23 @@ def lexical_injection(
     )
     conv_w = checkpoint.bf16(prefix + "conv1d.weight", (channels, 1, kernel_size), fp32=True)
 
-    key_proj = g.linear(embeddings, key_w, out_dtype=trt.bfloat16, fp32_accum=True)
+    key_proj = g.linear(embeddings, key_w, out_dtype=g.dtype, fp32_accum=True)
     key = g.rms_norm_zero_centered(
         g.reshape(key_proj, (0, streams, hidden)),
         norm_k_w,
         config.rms_norm_eps,
         axis=2,
-        out_dtype=trt.bfloat16,
+        out_dtype=g.dtype,
     )
     query = g.rms_norm_zero_centered(
         g.reshape(hyper_states, (0, streams, hidden)),
         norm_q_w,
         config.rms_norm_eps,
         axis=2,
-        out_dtype=trt.bfloat16,
+        out_dtype=g.dtype,
     )
     value = g.reshape(
-        g.linear(embeddings, val_w, out_dtype=trt.bfloat16, fp32_accum=True), (0, 1, hidden)
+        g.linear(embeddings, val_w, out_dtype=g.dtype, fp32_accum=True), (0, 1, hidden)
     )
 
     # Gate computed in FP32 to avoid BF16 rounding/underflow on dot product and sqrt.
@@ -203,7 +222,7 @@ def lexical_injection(
     )
     gate_act = g.sigmoid(signed_sqrt)
     shared_fp32 = g.mul(g.cast(value, trt.float32), gate_act)
-    shared = g.reshape(g.cast(shared_fp32, trt.bfloat16), (0, channels))
+    shared = g.reshape(g.cast(shared_fp32, g.dtype), (0, channels))
 
     current = g.reshape(
         g.rms_norm_zero_centered(
@@ -211,7 +230,7 @@ def lexical_injection(
             norm_c_w,
             config.rms_norm_eps,
             axis=2,
-            out_dtype=trt.bfloat16,
+            out_dtype=g.dtype,
         ),
         (0, channels),
     )
@@ -228,7 +247,7 @@ def lexical_injection(
         )
         acc = term if acc is None else g.add(acc, term)
     assert acc is not None
-    conv_silu = g.silu(acc, out_dtype=trt.bfloat16)
+    conv_silu = g.silu(acc, out_dtype=g.dtype)
 
     tokens = g.n.add_slice(size, (0,), (1,), (1,)).get_output(0)
     coord_dtype = np.int64 if size.dtype == trt.int64 else np.int32

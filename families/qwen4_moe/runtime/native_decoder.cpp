@@ -4,13 +4,16 @@
  */
 #include "native_decoder.h"
 
+#include "bf16.h"
 #include "experts.h"
 #include "json_util.h"
 #include "ngram.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -117,11 +120,74 @@ struct NativeDecoder::Impl {
     std::array<std::int32_t, 2> ngram_history{0, 0};
     std::vector<float> rotary;
     Module embed, head, expert, combine;
+    Module base_collapse, mtp_input, mtp_layer, mtp_expert, mtp_collapse;
+    Module backbone, selector, top;
+    std::vector<int> taps;
+    int mask_id{}, window{}, fanout{1}, verify_limit{8};
+    Cache draft_cache;
+    std::vector<float> draft_rotary;
+    std::int32_t steps{0}, draft_used{0};
+    std::optional<std::int32_t> draft_bookmark;
+    ExpertGeometry draft_geom;
+
+    Tensor readout(Tensor row, bool predictor) {
+        if (base_collapse) {
+            auto& collapse = predictor ? mtp_collapse : base_collapse;
+            auto mixed = collapse->forward({{"hyper", row}}).at("mixed");
+            if (!mixed.data || mixed.dtype != expert_geom.dtype ||
+                mixed.shape != std::vector<std::int64_t>{1, hidden})
+                throw std::runtime_error("Invalid Qwen4-MoE residual projection");
+            return head->forward({{"mixed", mixed}}).at("logits");
+        }
+        return head->forward({{"hyper", row}}).at("logits");
+    }
+
+    SavedTensor apply_experts(const TensorMap& routed, ITrtModule& module,
+                              const ExpertGeometry& geometry, const std::string& prefix,
+                              std::int64_t n) {
+        auto routed_rows = run_experts(
+            module, geometry, routed.at("tokens"), routed.at("selected"),
+            [&](std::int32_t id) { return read(prefix + std::to_string(id) + ".bin"); });
+        const TensorMap inputs{{"skip", routed.at("skip")},
+                               {"shared", routed.at("shared")},
+                               {"inject", routed.at("inject")},
+                               {"weights", routed.at("weights")},
+                               {"experts", Tensor{routed_rows.data(),
+                                                  {n, geometry.num_experts_per_tok, hidden},
+                                                  geometry.dtype}}};
+        return save_checked(combine->forward(inputs).at("hyper_out"), geometry.dtype,
+                            {n, hc_hidden});
+    }
+
     std::vector<Module> layers;
     std::vector<Cache> caches;
+    struct Update {
+        std::vector<Cache> layers;
+        std::array<std::int32_t, 2> ngram_history;
+        std::int32_t count;
+    };
+    std::optional<Update> pending;
+
+    void commit(Update& update) {
+        const auto offset = static_cast<std::size_t>(used);
+        for (std::size_t i = 0; i < caches.size(); ++i) {
+            for (auto& [name, next] : update.layers[i]) {
+                auto& dst = caches[i].at(name);
+                if (name == "key" || name == "value" || name == "index_key") {
+                    const auto stride = dst.bytes.size() / static_cast<std::size_t>(capacity);
+                    std::memcpy(dst.bytes.data() + offset * stride, next.bytes.data(),
+                                next.bytes.size());
+                } else {
+                    dst = std::move(next);
+                }
+            }
+        }
+        ngram_history = update.ngram_history;
+        used += update.count;
+    }
 
     Impl(IBackend& backend, const ReadSection& sections, ReadRows rows,
-         const nlohmann::json& layout)
+         const nlohmann::json& layout, DType dtype)
         : read(sections), read_rows(std::move(rows)) {
         if (require_int32(layout, "format", 1, 1) != 1)
             throw std::invalid_argument("Unsupported Qwen4-MoE decoder_layout format");
@@ -130,6 +196,8 @@ struct NativeDecoder::Impl {
         hc_count = require_int32(layout, "hc_count", 2, 16);
         hc_hidden = hc_count * hidden;
         expert_geom.hidden_size = hidden;
+        expert_geom.dtype = dtype;
+        expert_geom.mixed_nvfp4 = layout.value("mixed_nvfp4", false);
         expert_geom.num_experts = require_int32(layout, "num_experts", 1, 4096);
         expert_geom.num_experts_per_tok =
             require_int32(layout, "num_experts_per_tok", 1, expert_geom.num_experts);
@@ -243,37 +311,89 @@ struct NativeDecoder::Impl {
         embed = load_mod("embed");
         check_io(*embed, "embed", "ids", DType::kInt32, {-1}, true, {chunk});
         check_io(*embed, "embed", "media_mask", DType::kInt32, {-1, 1}, true, {chunk, 1});
-        check_io(*embed, "embed", "media_vectors", DType::kBFloat16, {-1, hidden}, true,
+        check_io(*embed, "embed", "media_vectors", expert_geom.dtype, {-1, hidden}, true,
                  {chunk, hidden});
-        check_io(*embed, "embed", "hyper", DType::kBFloat16, {-1, hc_hidden}, false);
+        check_io(*embed, "embed", "hyper", expert_geom.dtype, {-1, hc_hidden}, false);
 
         head = load_mod("head");
-        check_io(*head, "head", "hyper", DType::kBFloat16, {-1, hc_hidden}, true, {1, hc_hidden});
+        if (layout.contains("dflash")) {
+            const auto& ext = layout.at("dflash");
+            taps = ext.at("tap_layers").get<std::vector<int>>();
+            if (layout.contains("mtp_seq_len") || taps != std::vector<int>{19, 23, 27, 31, 35} ||
+                ext.at("query_rows") != 8 || ext.at("causal") != true ||
+                ext.at("tap_mode") != "next_mix" || dtype != DType::kFloat16 || hidden != 2048 ||
+                kinds.size() != 40 || chunk < 8)
+                throw std::invalid_argument("Invalid Qwen4-MoE DFlash2 layout");
+            mask_id = require_int32(ext, "mask_id", 0, vocab - 1);
+            window = require_int32(ext, "window", 1, 262144);
+            if (ext.contains("draft_top_k") || ext.contains("verify_nodes")) {
+                fanout = require_int32(ext, "draft_top_k", 1, 16);
+                verify_limit = require_int32(ext, "verify_nodes", fanout + 1, 64);
+                if ((fanout == 1 && verify_limit != 8) || (fanout > 1 && !expert_geom.mixed_nvfp4))
+                    throw std::invalid_argument("Invalid Qwen4-MoE DFlash2 tree profile");
+            }
+            backbone = load_mod("dflash.backbone");
+            selector = load_mod("dflash.selector");
+            top = load_mod("dflash.top");
+            base_collapse = load_mod("base.collapse");
+            check_io(*head, "head", "mixed", dtype, {-1, hidden}, true, {1, hidden});
+        } else if (layout.contains("mtp_seq_len")) {
+            steps = require_int32(layout, "mtp_seq_len", 2, chunk) - 1;
+            if (dtype != DType::kFloat16)
+                throw std::invalid_argument("Qwen4-MoE embedded MTP requires FP16 compute");
+            base_collapse = load_mod("base.collapse");
+            mtp_input = load_mod("mtp.input");
+            mtp_layer = load_mod("mtp.layer.0");
+            mtp_expert = load_mod("mtp.expert");
+            mtp_collapse = load_mod("mtp.collapse");
+            draft_geom = expert_geom;
+            draft_geom.mixed_nvfp4 = false;
+            check_io(*head, "head", "mixed", dtype, {-1, hidden}, true, {1, hidden});
+            check_io(*mtp_input, "mtp.input", "embedding", dtype, {-1, hidden}, true,
+                     {chunk, hidden});
+            check_io(*mtp_input, "mtp.input", "feedback", dtype, {-1, hc_hidden}, true,
+                     {chunk, hc_hidden});
+            check_io(*mtp_layer, "mtp.layer.0", "hyper", dtype, {-1, hc_hidden}, true,
+                     {chunk, hc_hidden});
+            check_io(*mtp_expert, "mtp.expert", "gate_up_proj", dtype,
+                     {2 * draft_geom.moe_intermediate_size, hidden}, true);
+            draft_cache.emplace("key", make_zeros(dtype, {capacity, kv_heads, head_dim}));
+            draft_cache.emplace("value", make_zeros(dtype, {capacity, kv_heads, head_dim}));
+            draft_cache.emplace("index_key", make_zeros(dtype, {capacity, idx_head_dim}));
+            draft_rotary.resize(static_cast<std::size_t>(capacity) * rotary_dim);
+        } else {
+            check_io(*head, "head", "hyper", dtype, {-1, hc_hidden}, true, {1, hc_hidden});
+        }
         check_io(*head, "head", "logits", DType::kFloat32, {-1, vocab}, false);
 
         expert = load_mod("expert");
-        check_io(*expert, "expert", "tokens", DType::kBFloat16, {-1, hidden}, true,
+        check_io(*expert, "expert", "tokens", expert_geom.dtype, {-1, hidden}, true,
                  {chunk, hidden});
-        check_io(*expert, "expert", "gate_up_proj", DType::kBFloat16,
-                 {2 * expert_geom.moe_intermediate_size, hidden}, true);
-        check_io(*expert, "expert", "down_proj", DType::kBFloat16,
-                 {hidden, expert_geom.moe_intermediate_size}, true);
-        check_io(*expert, "expert", "result", DType::kBFloat16, {-1, hidden}, false);
+        if (expert_geom.mixed_nvfp4) {
+            for (const auto& field : nvfp4_fields(expert_geom))
+                check_io(*expert, "expert", field.name, field.dtype, field.shape, true);
+        } else {
+            check_io(*expert, "expert", "gate_up_proj", expert_geom.dtype,
+                     {2 * expert_geom.moe_intermediate_size, hidden}, true);
+            check_io(*expert, "expert", "down_proj", expert_geom.dtype,
+                     {hidden, expert_geom.moe_intermediate_size}, true);
+        }
+        check_io(*expert, "expert", "result", expert_geom.dtype, {-1, hidden}, false);
 
         combine = load_mod("combine");
-        check_io(*combine, "combine", "skip", DType::kBFloat16, {-1, hc_hidden}, true,
+        check_io(*combine, "combine", "skip", expert_geom.dtype, {-1, hc_hidden}, true,
                  {chunk, hc_hidden});
-        check_io(*combine, "combine", "inject", DType::kBFloat16, {-1, hc_count}, true,
+        check_io(*combine, "combine", "inject", expert_geom.dtype, {-1, hc_count}, true,
                  {chunk, hc_count});
         check_io(*combine, "combine", "shared", DType::kFloat32, {-1, hidden}, true,
                  {chunk, hidden});
-        check_io(*combine, "combine", "weights", DType::kBFloat16,
+        check_io(*combine, "combine", "weights", expert_geom.dtype,
                  {-1, expert_geom.num_experts_per_tok}, true,
                  {chunk, expert_geom.num_experts_per_tok});
-        check_io(*combine, "combine", "experts", DType::kBFloat16,
+        check_io(*combine, "combine", "experts", expert_geom.dtype,
                  {-1, expert_geom.num_experts_per_tok, hidden}, true,
                  {chunk, expert_geom.num_experts_per_tok, hidden});
-        check_io(*combine, "combine", "hyper_out", DType::kBFloat16, {-1, hc_hidden}, false);
+        check_io(*combine, "combine", "hyper_out", expert_geom.dtype, {-1, hc_hidden}, false);
 
         rotary.resize(static_cast<std::size_t>(capacity) * static_cast<std::size_t>(rotary_dim));
 
@@ -282,34 +402,36 @@ struct NativeDecoder::Impl {
         for (std::size_t i = 0; i < kinds.size(); ++i) {
             const std::string lname = "layer." + std::to_string(i);
             auto mod = load_mod(lname);
-            check_io(*mod, lname, "hyper", DType::kBFloat16, {-1, hc_hidden}, true,
+            check_io(*mod, lname, "hyper", expert_geom.dtype, {-1, hc_hidden}, true,
                      {chunk, hc_hidden});
-            check_io(*mod, lname, "skip", DType::kBFloat16, {-1, hc_hidden}, false);
-            check_io(*mod, lname, "tokens", DType::kBFloat16, {-1, hidden}, false);
+            check_io(*mod, lname, "skip", expert_geom.dtype, {-1, hc_hidden}, false);
+            check_io(*mod, lname, "tokens", expert_geom.dtype, {-1, hidden}, false);
             check_io(*mod, lname, "selected", DType::kInt32, {-1, expert_geom.num_experts_per_tok},
                      false);
-            check_io(*mod, lname, "weights", DType::kBFloat16,
+            check_io(*mod, lname, "weights", expert_geom.dtype,
                      {-1, expert_geom.num_experts_per_tok}, false);
             check_io(*mod, lname, "shared", DType::kFloat32, {-1, hidden}, false);
-            check_io(*mod, lname, "inject", DType::kBFloat16, {-1, hc_count}, false);
+            check_io(*mod, lname, "inject", expert_geom.dtype, {-1, hc_count}, false);
 
+            if (std::find(taps.begin(), taps.end(), static_cast<int>(i) - 1) != taps.end())
+                check_io(*mod, lname, "next_mix", dtype, {-1, hidden}, false);
             Cache c;
             if (kinds[i] == "linear_attention") {
-                c.emplace("history", make_zeros(DType::kBFloat16, {lin_conv_hist, lin_conv_dim}));
+                c.emplace("history", make_zeros(expert_geom.dtype, {lin_conv_hist, lin_conv_dim}));
                 c.emplace("state",
                           make_zeros(DType::kFloat32, {lin_v_heads, lin_k_dim, lin_v_dim}));
             } else {
                 check_io(*mod, lname, "position", DType::kInt32, {-1}, true, {chunk});
                 check_io(*mod, lname, "rotary", DType::kFloat32, {capacity, rotary_dim}, true);
-                c.emplace("key", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
-                c.emplace("value", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
-                c.emplace("index_key", make_zeros(DType::kBFloat16, {capacity, idx_head_dim}));
+                c.emplace("key", make_zeros(expert_geom.dtype, {capacity, kv_heads, head_dim}));
+                c.emplace("value", make_zeros(expert_geom.dtype, {capacity, kv_heads, head_dim}));
+                c.emplace("index_key", make_zeros(expert_geom.dtype, {capacity, idx_head_dim}));
             }
             if (static_cast<std::int32_t>(i) == ple_layer_idx) {
-                check_io(*mod, lname, "lexical_embeddings", DType::kBFloat16, {-1, ple_embed_dim},
+                check_io(*mod, lname, "lexical_embeddings", expert_geom.dtype, {-1, ple_embed_dim},
                          true, {chunk, ple_embed_dim});
                 c.emplace("lexical_history",
-                          make_zeros(DType::kBFloat16, {ple_conv_state_len, hc_hidden}));
+                          make_zeros(expert_geom.dtype, {ple_conv_state_len, hc_hidden}));
             }
             for (const auto& [cname, saved] : c) {
                 check_io(*mod, lname, cname, saved.dtype, saved.shape, true);
@@ -327,9 +449,11 @@ struct NativeDecoder::Impl {
     }
 };
 
-NativeDecoder::NativeDecoder(IBackend& backend, const ReadSection& read_section, ReadRows read_rows)
+NativeDecoder::NativeDecoder(IBackend& backend, const ReadSection& read_section, ReadRows read_rows,
+                             DType dtype)
     : impl_(std::make_unique<Impl>(backend, read_section, std::move(read_rows),
-                                   read_json_section(read_section, "decoder_layout.json"))) {}
+                                   read_json_section(read_section, "decoder_layout.json"), dtype)) {
+}
 
 NativeDecoder::~NativeDecoder() = default;
 
@@ -348,6 +472,12 @@ std::int32_t NativeDecoder::hidden_size() const noexcept {
 
 void NativeDecoder::reset() {
     auto& d = *impl_;
+    d.pending.reset();
+    d.draft_used = 0;
+    d.draft_bookmark.reset();
+    for (auto& entry : d.draft_cache)
+        std::fill(entry.second.bytes.begin(), entry.second.bytes.end(), 0);
+    std::fill(d.draft_rotary.begin(), d.draft_rotary.end(), 0.F);
     d.used = 0;
     if (d.ngram.has_value())
         d.ngram_history = d.ngram->initial_history();
@@ -358,12 +488,200 @@ void NativeDecoder::reset() {
     }
 }
 
+std::int32_t NativeDecoder::mtp_steps() const noexcept {
+    return impl_->steps;
+}
+std::int32_t NativeDecoder::bus_size() const noexcept {
+    return impl_->hc_hidden;
+}
+
+NativeDecoder::Rows NativeDecoder::embed_text(std::int32_t id) {
+    auto& d = *impl_;
+    if ((!d.steps && !d.backbone) || id < 0 || id >= d.vocab)
+        throw std::invalid_argument("Invalid Qwen4-MoE predictor token");
+    Rows zero(d.hidden);
+    std::int32_t mask = 0;
+    const auto out =
+        d.embed->forward({{"ids", {&id, {1}, DType::kInt32}},
+                          {"media_mask", {&mask, {1, 1}, DType::kInt32}},
+                          {"media_vectors", {zero.data(), {1, d.hidden}, DType::kFloat16}}});
+    const auto bus = save_checked(out.at("hyper"), DType::kFloat16, {1, d.hc_hidden});
+    std::memcpy(zero.data(), bus.bytes.data(), zero.size() * sizeof(std::uint16_t));
+    return zero;
+}
+
+NativeDecoder::Prediction NativeDecoder::predict(const Rows& embeddings, const Rows& feedback,
+                                                 const std::vector<Position>& positions,
+                                                 bool want_logits, bool bookmark) {
+    auto& d = *impl_;
+    const auto n = static_cast<std::int64_t>(positions.size());
+    if (!d.steps || n < 1 || n > std::min(d.chunk, d.capacity - d.draft_used) ||
+        embeddings.size() != positions.size() * d.hidden ||
+        feedback.size() != positions.size() * d.hc_hidden || (bookmark && d.draft_bookmark))
+        throw std::invalid_argument("Invalid Qwen4-MoE predictor input or cache transaction");
+    const auto dtype = DType::kFloat16;
+    const auto projected = d.mtp_input->forward(
+        {{"embedding", {const_cast<std::uint16_t*>(embeddings.data()), {n, d.hidden}, dtype}},
+         {"feedback", {const_cast<std::uint16_t*>(feedback.data()), {n, d.hc_hidden}, dtype}}});
+    std::vector<std::int32_t> slots(positions.size());
+    std::iota(slots.begin(), slots.end(), d.draft_used);
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        const auto row = rotary_row(positions[i], d.theta, d.mrope_section);
+        std::copy(row.begin(), row.end(),
+                  d.draft_rotary.begin() + static_cast<std::size_t>(slots[i]) * d.rotary_dim);
+    }
+    TensorMap inputs{
+        {"hyper", projected.at("hyper")},
+        {"position", {slots.data(), {n}, DType::kInt32}},
+        {"rotary", {d.draft_rotary.data(), {d.capacity, d.rotary_dim}, DType::kFloat32}}};
+    for (auto& [name, cache] : d.draft_cache)
+        inputs.emplace(name, cache.view());
+    const auto routed = d.mtp_layer->forward(inputs);
+    auto hyper = d.apply_experts(routed, *d.mtp_expert, d.draft_geom, "mtp.expert.0.", n);
+    Prediction result;
+    if (want_logits) {
+        auto* last = hyper.bytes.data() + (n - 1) * d.hc_hidden * sizeof(std::uint16_t);
+        result.hidden.resize(d.hc_hidden);
+        std::memcpy(result.hidden.data(), last, result.hidden.size() * sizeof(std::uint16_t));
+        auto logits = save_checked(d.readout({last, {1, d.hc_hidden}, dtype}, true),
+                                   DType::kFloat32, {1, d.vocab});
+        result.logits.resize(d.vocab);
+        std::memcpy(result.logits.data(), logits.bytes.data(), logits.bytes.size());
+    }
+    Cache deltas;
+    for (auto& [name, cache] : d.draft_cache) {
+        auto shape = cache.shape;
+        shape[0] = n;
+        deltas.emplace(name, save_checked(routed.at("new_" + name), dtype, shape));
+    }
+    if (bookmark)
+        d.draft_bookmark = d.draft_used;
+    for (auto& [name, delta] : deltas) {
+        auto& buf = d.draft_cache.at(name).bytes;
+        const auto stride = buf.size() / static_cast<std::size_t>(d.capacity);
+        std::memcpy(buf.data() + d.draft_used * stride, delta.bytes.data(), delta.bytes.size());
+    }
+    d.draft_used += static_cast<std::int32_t>(n);
+    return result;
+}
+
+bool NativeDecoder::has_dflash() const noexcept {
+    return !impl_->taps.empty();
+}
+
+int NativeDecoder::draft_top_k() const noexcept {
+    return impl_->fanout;
+}
+
+std::vector<DraftNode> NativeDecoder::external_tree(int32_t anchor, int count, int seen,
+                                                    const Rows& features) {
+    auto& d = *impl_;
+    auto require_shape = [](const Tensor& t, DType dtype, const std::vector<std::int64_t>& shape) {
+        if (!t.data || t.dtype != dtype || t.shape != shape)
+            throw std::runtime_error("Invalid Qwen4-MoE DFlash2 engine output");
+    };
+    const auto width = static_cast<int64_t>(d.taps.size()) * d.hidden;
+    if (!d.backbone || count < 1 || count > 7 || anchor < 0 || anchor >= d.vocab || seen < 1 ||
+        seen >= d.capacity || features.size() != static_cast<size_t>(d.capacity * width))
+        throw std::invalid_argument("Invalid Qwen4-MoE DFlash2 conditioning block");
+    std::vector<int32_t> tokens(8, d.mask_id), positions(8);
+    tokens[0] = anchor;
+    Rows embeds = embed_text(anchor);
+    const auto mask_embed = embed_text(d.mask_id);
+    for (int i = 1; i < 8; ++i)
+        embeds.insert(embeds.end(), mask_embed.begin(), mask_embed.end());
+    std::iota(positions.begin(), positions.end(), seen);
+    const int stride = d.capacity + 8;
+    std::vector<float> mask(8 * stride, -std::numeric_limits<float>::infinity());
+    for (int i = 0; i < 8; ++i) {
+        float* row = mask.data() + i * stride;
+        int start = std::max(0, positions[i] - d.window + 1);
+        if (start < seen)
+            std::fill(row + start, row + seen, 0.F);
+        // The Qwen4 external checkpoint has a causal (not bidirectional) proposal head.
+        std::fill(row + d.capacity, row + d.capacity + i + 1, 0.F);
+    }
+    auto draft = d.backbone->forward(
+        {{"inputs_embeds", {embeds.data(), {8, d.hidden}, DType::kFloat16}},
+         {"draft_positions", {positions.data(), {8}, DType::kInt32}},
+         {"target_hidden",
+          {const_cast<uint16_t*>(features.data()), {d.capacity, width}, DType::kFloat16}},
+         {"draft_attention_mask", {mask.data(), {8, stride}, DType::kFloat32}}});
+    auto hidden = draft.at("prediction_hidden"), proj = draft.at("projected_hidden");
+    require_shape(hidden, DType::kFloat16, {7, d.hidden});
+    require_shape(proj, DType::kFloat16, {7, 256});
+    std::vector<float> rows(7 * static_cast<std::size_t>(d.vocab));
+    auto* values = static_cast<uint16_t*>(hidden.data);
+    for (int i = 0; i < 7; ++i) {
+        auto logits =
+            d.head->forward({{"mixed", {values + i * d.hidden, {1, d.hidden}, DType::kFloat16}}})
+                .at("logits");
+        require_shape(logits, DType::kFloat32, {1, d.vocab});
+        std::memcpy(rows.data() + static_cast<std::size_t>(i) * d.vocab, logits.data,
+                    logits.nbytes());
+    }
+    auto top = d.top->forward({{"logits", {rows.data(), {7, d.vocab}, DType::kFloat32}}});
+    auto ids = top.at("candidate_ids"), unary = top.at("unary_values");
+    require_shape(ids, DType::kInt32, {7, 16});
+    require_shape(unary, DType::kFloat32, {7, 16});
+    auto score = [&](int row, int prev) {
+        auto* candidates = static_cast<int32_t*>(ids.data) + row * 16;
+        for (int j = 0; j < 16; ++j)
+            if (candidates[j] < 0 || candidates[j] >= d.vocab)
+                throw std::runtime_error("Invalid Qwen4-MoE DFlash2 vocabulary candidate");
+        auto scored =
+            d.selector
+                ->forward(
+                    {{"previous_token", {&prev, {1}, DType::kInt32}},
+                     {"candidate_ids", {candidates, {16}, DType::kInt32}},
+                     {"unary_values",
+                      {static_cast<float*>(unary.data) + row * 16, {1, 16}, DType::kFloat32}},
+                     {"projected_hidden",
+                      {static_cast<uint16_t*>(proj.data) + row * 256, {1, 256}, DType::kFloat16}}})
+                .at("selector_scores");
+        require_shape(scored, DType::kFloat32, {1, 16});
+        auto* scores = static_cast<const float*>(scored.data);
+        if (!std::all_of(scores, scores + 16, [](float x) { return std::isfinite(x); }))
+            throw std::runtime_error("Non-finite Qwen4-MoE DFlash2 selector output");
+        std::vector<std::pair<int, float>> values;
+        for (int i = 0; i < 16; ++i)
+            values.emplace_back(candidates[i], scores[i]);
+        return values;
+    };
+    return grow_draft_tree(anchor, count, d.fanout, d.verify_limit, score);
+}
+
+void NativeDecoder::restore_predictor() {
+    auto& d = *impl_;
+    if (!d.draft_bookmark)
+        throw std::logic_error("No Qwen4-MoE predictor bookmark");
+    // QSA only appends deltas. Clear exactly the rejected suffix, not the full history.
+    for (auto& [_, cache] : d.draft_cache) {
+        const auto stride = cache.bytes.size() / static_cast<std::size_t>(d.capacity);
+        std::fill(cache.bytes.begin() + *d.draft_bookmark * stride,
+                  cache.bytes.begin() + d.draft_used * stride, 0);
+    }
+    d.draft_used = *d.draft_bookmark;
+    d.draft_bookmark.reset();
+}
+
+void NativeDecoder::finish_verification(bool commit) {
+    auto& d = *impl_;
+    if (!d.pending)
+        throw std::logic_error("Qwen4-MoE has no speculative verification to finish");
+    if (commit)
+        d.commit(*d.pending);
+    d.pending.reset();
+}
+
 std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
                                           const std::vector<Position>& positions,
                                           const std::vector<std::uint8_t>& media_mask,
                                           const std::vector<std::uint16_t>& media_bf16,
-                                          bool want_logits) {
+                                          bool want_logits, Feedback* feedback, bool verify_block) {
     auto& d = *impl_;
+    if (d.pending || (verify_block && !want_logits))
+        throw std::logic_error("Invalid Qwen4-MoE speculative verification lifecycle");
     if (ids.empty() ||
         ids.size() > static_cast<std::size_t>(std::min(d.chunk, d.capacity - d.used)) ||
         ids.size() != positions.size() || (!media_mask.empty() && ids.size() != media_mask.size()))
@@ -412,8 +730,21 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
     const auto emb_out = d.embed->forward(
         {{"ids", {const_cast<std::int32_t*>(ids.data()), {n}, DType::kInt32}},
          {"media_mask", {mask.data(), {n, 1}, DType::kInt32}},
-         {"media_vectors", {media_vectors.data(), {n, d.hidden}, DType::kBFloat16}}});
-    SavedTensor working = save_checked(emb_out.at("hyper"), DType::kBFloat16, {n, d.hc_hidden});
+         {"media_vectors", {media_vectors.data(), {n, d.hidden}, d.expert_geom.dtype}}});
+    SavedTensor working = save_checked(emb_out.at("hyper"), d.expert_geom.dtype, {n, d.hc_hidden});
+
+    Feedback collected;
+    if (feedback && d.backbone) {
+        collected.features.resize(ids.size() * d.taps.size() * h);
+    }
+    if (feedback && !d.backbone) {
+        collected.embeddings.resize(ids.size() * h);
+        // embed.plan broadcasts the resolved embedding to each residual stream.
+        for (std::size_t row = 0; row < ids.size(); ++row)
+            std::memcpy(collected.embeddings.data() + row * h,
+                        working.bytes.data() + row * d.hc_hidden * sizeof(std::uint16_t),
+                        h * sizeof(std::uint16_t));
+    }
 
     std::vector<Cache> next_caches;
     next_caches.reserve(d.layers.size());
@@ -421,7 +752,7 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         TensorMap inputs{{"hyper", working.view()}};
         if (static_cast<std::int32_t>(i) == d.ple_layer_idx) {
             inputs.emplace("lexical_embeddings",
-                           Tensor{lexical_rows.data(), {n, d.ple_embed_dim}, DType::kBFloat16});
+                           Tensor{lexical_rows.data(), {n, d.ple_embed_dim}, d.expert_geom.dtype});
         }
         if (d.kinds[i] == "full_attention") {
             inputs.emplace("position", Tensor{slots.data(), {n}, DType::kInt32});
@@ -432,22 +763,20 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
             inputs.emplace(name, saved.view());
 
         const auto routed = d.layers[i]->forward(inputs);
-        auto expert_out = run_experts(*d.expert, d.expert_geom, routed.at("tokens"),
-                                      routed.at("selected"), [&](std::int32_t expert_id) {
-                                          return d.read("expert." + std::to_string(i) + "." +
-                                                        std::to_string(expert_id) + ".bin");
-                                      });
-
-        const TensorMap combine_in{
-            {"skip", routed.at("skip")},
-            {"shared", routed.at("shared")},
-            {"inject", routed.at("inject")},
-            {"weights", routed.at("weights")},
-            {"experts", Tensor{expert_out.data(),
-                               {n, d.expert_geom.num_experts_per_tok, d.hidden},
-                               DType::kBFloat16}}};
-        const auto combined = d.combine->forward(combine_in);
-        working = save_checked(combined.at("hyper_out"), DType::kBFloat16, {n, d.hc_hidden});
+        if (feedback && d.backbone) {
+            const auto it = std::find(d.taps.begin(), d.taps.end(), static_cast<int>(i) - 1);
+            if (it != d.taps.end()) {
+                const auto slot = static_cast<std::size_t>(it - d.taps.begin());
+                const auto mixed =
+                    save_checked(routed.at("next_mix"), DType::kFloat16, {n, d.hidden});
+                for (std::size_t j = 0; j < ids.size(); ++j)
+                    std::memcpy(collected.features.data() + (j * d.taps.size() + slot) * h,
+                                mixed.bytes.data() + j * h * sizeof(std::uint16_t),
+                                h * sizeof(std::uint16_t));
+            }
+        }
+        working = d.apply_experts(routed, *d.expert, d.expert_geom,
+                                  "expert." + std::to_string(i) + ".", n);
 
         Cache layer_next;
         for (const auto& [name, prev] : d.caches[i]) {
@@ -464,39 +793,37 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         next_caches.push_back(std::move(layer_next));
     }
 
+    if (feedback && !d.backbone) {
+        collected.hidden.resize(working.bytes.size() / sizeof(std::uint16_t));
+        std::memcpy(collected.hidden.data(), working.bytes.data(), working.bytes.size());
+    }
     std::vector<float> result;
     if (want_logits) {
-        const std::size_t row_bytes = static_cast<std::size_t>(d.hc_hidden) * sizeof(std::uint16_t);
-        char* last_row = working.bytes.data() + static_cast<std::size_t>(n - 1) * row_bytes;
-        const auto head_out =
-            d.head->forward({{"hyper", Tensor{last_row, {1, d.hc_hidden}, DType::kBFloat16}}});
-        const auto& logits = head_out.at("logits");
-        if (!logits.data || logits.dtype != DType::kFloat32 ||
-            logits.shape != std::vector<std::int64_t>{1, d.vocab})
-            throw std::runtime_error("Unexpected Qwen4-MoE head logits output shape or dtype");
-        result.resize(static_cast<std::size_t>(d.vocab));
-        std::memcpy(result.data(), logits.data, logits.nbytes());
-    }
-
-    // Commit per-layer cache deltas and recurrent states only after the complete forward pass
-    // succeeds.
-    const auto commit_offset = static_cast<std::size_t>(d.used);
-    for (std::size_t i = 0; i < d.caches.size(); ++i) {
-        for (auto& [name, next_tensor] : next_caches[i]) {
-            auto& dst = d.caches[i].at(name);
-            if (name == "key" || name == "value" || name == "index_key") {
-                const std::size_t row_bytes =
-                    dst.bytes.size() / static_cast<std::size_t>(d.capacity);
-                std::memcpy(dst.bytes.data() + commit_offset * row_bytes, next_tensor.bytes.data(),
-                            next_tensor.bytes.size());
-            } else {
-                dst = std::move(next_tensor);
-            }
+        const auto first = verify_block ? 0 : ids.size() - 1;
+        const auto vocab = static_cast<std::size_t>(d.vocab);
+        result.resize((ids.size() - first) * vocab);
+        const auto row_bytes = static_cast<std::size_t>(d.hc_hidden) * sizeof(std::uint16_t);
+        // The primary backbone verifies all proposed rows in one forward. Its existing
+        // vocabulary head has a one-row profile; use it unchanged for each verified position.
+        for (auto i = first; i < ids.size(); ++i) {
+            char* row = working.bytes.data() + i * row_bytes;
+            const auto logits = d.readout({row, {1, d.hc_hidden}, d.expert_geom.dtype}, false);
+            if (!logits.data || logits.dtype != DType::kFloat32 ||
+                logits.shape != std::vector<std::int64_t>{1, d.vocab})
+                throw std::runtime_error("Unexpected Qwen4-MoE head logits output shape or dtype");
+            std::memcpy(result.data() + (i - first) * vocab, logits.data, logits.nbytes());
         }
     }
-    if (lexical_chunk.has_value())
-        d.ngram_history = lexical_chunk->history;
-    d.used += static_cast<std::int32_t>(n);
+    // Rotary slots at or beyond used are scratch: the next call always writes them before use.
+    Impl::Update update{std::move(next_caches),
+                        lexical_chunk ? lexical_chunk->history : d.ngram_history,
+                        static_cast<std::int32_t>(n)};
+    if (verify_block)
+        d.pending.emplace(std::move(update));
+    else
+        d.commit(update);
+    if (feedback)
+        *feedback = std::move(collected);
     return result;
 }
 

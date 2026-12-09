@@ -600,6 +600,7 @@ class Qwen4MoeConfig:
     vision_end_token_id: int
     eos_token_ids: tuple[int, ...]
     visual_processor: VisualProcessorConfig
+    mixed_nvfp4: bool = False
 
 
 def _parse_rgb_stats(raw: dict[str, Any], key: str, default: list[float]) -> tuple[float, float, float]:
@@ -665,8 +666,11 @@ def load_config(model_dir: Path) -> Qwen4MoeConfig:
         raise ValueError(f"Expected Qwen4MoeForConditionalGeneration in architectures, got {archs!r}")
     if raw.get("language_model_only", False) is not False:
         raise ValueError("qwen4_moe does not support language_model_only=True")
-    if raw.get("quantization_config") is not None:
-        raise ValueError("qwen4_moe supports unquantized BF16 checkpoints only")
+    from .support import is_mixed_checkpoint
+
+    mixed = is_mixed_checkpoint(raw)
+    if raw.get("quantization_config") is not None and not mixed:
+        raise ValueError("Expected an unquantized Qwen4-MoE checkpoint or the documented mixed NVFP4 mapping")
 
     text = Qwen4MoeTextConfig.from_dict(_require_mapping(raw.get("text_config"), "text_config"))
     vision = Qwen4MoeVisionConfig.from_dict(
@@ -736,6 +740,7 @@ def load_config(model_dir: Path) -> Qwen4MoeConfig:
         vid_min, vid_max = img_min, img_max
 
     return Qwen4MoeConfig(
+        mixed_nvfp4=mixed,
         text=text,
         vision=vision,
         image_token_id=image_token_id,

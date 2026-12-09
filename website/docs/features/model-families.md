@@ -95,6 +95,10 @@ chat-template handling are documented in the
 These local qualifications are separate from the registered manifest inventory
 and do not imply that CI executes the paired cases.
 
+### Qwen4-MoE execution
+
+The Qwen4-MoE family can build an FP16 or mixed NVFP4 bundle using the matching Edge 0.12.1 checkpoint builder or the native TensorRT fallback. A successful native fallback is not an Edge result. See the [family recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/qwen4_moe/edge_llm/README.md) for build commands, speculative modes, and validation scope.
+
 ### Qwen3.6 / Qwen3.8 Edge-LLM execution
 
 Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default;

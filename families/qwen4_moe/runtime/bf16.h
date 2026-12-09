@@ -6,8 +6,16 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cuda_fp16.h>
 
 namespace trtmc::qwen4_moe {
+
+inline std::uint16_t float_to_fp16(float value) noexcept {
+    const __half half = __float2half_rn(value);
+    std::uint16_t bits;
+    std::memcpy(&bits, &half, sizeof(bits));
+    return bits;
+}
 
 inline std::uint16_t float_to_bf16(float value) noexcept {
     std::uint32_t bits = 0;

@@ -31,6 +31,8 @@ struct NativeVisionConfig {
     std::array<float, 3> mean{0.5F, 0.5F, 0.5F};
     std::array<float, 3> stddev{0.5F, 0.5F, 0.5F};
 
+    DType dtype{DType::kBFloat16};
+
     void validate() const;
 };
 
@@ -39,10 +41,12 @@ struct NativeVisualInputs {
     std::int32_t width{0};
     std::int32_t patch_width{0};
     std::int32_t rotary_width{0};
-    std::vector<std::uint16_t> patches; // BF16 bits
+    std::vector<std::uint16_t> patches; // Model-precision bits
     std::vector<float> rotary_angles;
     std::vector<std::int32_t> position_indices;
     std::vector<float> position_weights;
+
+    DType dtype{DType::kBFloat16};
 
     TensorMap tensors();
 };
@@ -52,7 +56,7 @@ struct NativeVisualGroup {
     std::int32_t width{0};
     bool video{false};
     double timestamp{0.0};
-    std::vector<std::uint16_t> features; // BF16 bits [height * width * hidden]
+    std::vector<std::uint16_t> features; // Model-precision bits [height * width * hidden]
 };
 
 std::array<std::int32_t, 2> native_visual_size(const NativeVisionConfig& config,

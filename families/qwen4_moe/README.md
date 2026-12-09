@@ -10,6 +10,7 @@ Self-contained TensorRT-Model-Connect family for `Qwen4MoeForConditionalGenerati
 - Precision: `bf16` (native checkpoint precision with explicit FP32 accumulations
   for RMSNorm, LayerNorm, softmax, attention scoring, RoPE, Gated DeltaNet
   recurrent state, MoE router selection, PLE dilated convolution, and output logits)
+- The family command also accepts FP16 compute, with either the original checkpoint or the mixed NVFP4 checkpoint. See the [Edge and native build recipe](edge_llm/README.md) for dispatch and validation limits.
 - Parallelism: single GPU (`tensor_parallel_size=1`, `context_parallel_size=1`,
   `max_batch_size=1`)
 - Visual profile and scratch space: visual token budget matches `max_input_length`

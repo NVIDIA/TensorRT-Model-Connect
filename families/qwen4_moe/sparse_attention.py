@@ -60,7 +60,7 @@ def sparse_attention(
         parts = [left, right]
         if width > rotary_dim:
             parts.append(g.columns(fp, rotary_dim, width))
-        return g.cast(g.concat(parts, axis=2), trt.bfloat16)
+        return g.cast(g.concat(parts, axis=2), g.dtype)
 
     physical = g.reshape(positions, (-1, 1))
     current_rope = g.gather(rotary, positions, 0)
@@ -80,28 +80,28 @@ def sparse_attention(
     )
 
     q_proj = g.reshape(
-        g.linear(hidden, q_w, out_dtype=trt.bfloat16, fp32_accum=True), (0, n_heads, head_dim * 2)
+        g.linear(hidden, q_w, out_dtype=g.dtype, fp32_accum=True), (0, n_heads, head_dim * 2)
     )
     q_raw = g.columns(q_proj, 0, head_dim)
     gate = g.reshape(g.columns(q_proj, head_dim, head_dim * 2), (0, n_heads * head_dim))
     q = _rotate_fp32(
-        g.rms_norm_zero_centered(q_raw, q_norm_w, eps, axis=2, out_dtype=trt.bfloat16),
+        g.rms_norm_zero_centered(q_raw, q_norm_w, eps, axis=2, out_dtype=g.dtype),
         current_rope,
         head_dim,
     )
 
     k_raw = g.reshape(
-        g.linear(hidden, k_w, out_dtype=trt.bfloat16, fp32_accum=True), (0, kv_heads, head_dim)
+        g.linear(hidden, k_w, out_dtype=g.dtype, fp32_accum=True), (0, kv_heads, head_dim)
     )
     k_rot = _rotate_fp32(
-        g.rms_norm_zero_centered(k_raw, k_norm_w, eps, axis=2, out_dtype=trt.bfloat16),
+        g.rms_norm_zero_centered(k_raw, k_norm_w, eps, axis=2, out_dtype=g.dtype),
         current_rope,
         head_dim,
     )
     k_cache = _scatter_update(old_key, k_rot)
 
     v_raw = g.reshape(
-        g.linear(hidden, v_w, out_dtype=trt.bfloat16, fp32_accum=True), (0, kv_heads, head_dim)
+        g.linear(hidden, v_w, out_dtype=g.dtype, fp32_accum=True), (0, kv_heads, head_dim)
     )
     v_cache = _scatter_update(old_value, v_raw)
 
@@ -116,10 +116,10 @@ def sparse_attention(
         f"{prefix}.indexer.k_layernorm.weight", (idx_dim,), fp32=True
     ).reshape(1, 1, idx_dim)
 
-    idx_proj = g.linear(hidden, idx_w, out_dtype=trt.bfloat16, fp32_accum=True)
+    idx_proj = g.linear(hidden, idx_w, out_dtype=g.dtype, fp32_accum=True)
     iq_raw = g.reshape(g.columns(idx_proj, 0, idx_heads * idx_dim), (0, idx_heads, idx_dim))
     iq = _rotate_fp32(
-        g.rms_norm_zero_centered(iq_raw, idx_q_norm_w, eps, axis=2, out_dtype=trt.bfloat16),
+        g.rms_norm_zero_centered(iq_raw, idx_q_norm_w, eps, axis=2, out_dtype=g.dtype),
         current_rope,
         idx_dim,
     )
@@ -129,11 +129,11 @@ def sparse_attention(
     blocks = g.reshape(g.cast(ik_cache, trt.float32), (groups, group_size, idx_dim))
     pooled = g.cast(
         g.n.add_reduce(blocks, trt.ReduceOperation.AVG, 1 << 1, keep_dims=True).get_output(0),
-        trt.bfloat16,
+        g.dtype,
     )
     block_rope = g.gather(rotary, g.const(np.arange(0, capacity, group_size, dtype=np.int32)), 0)
     bk = _rotate_fp32(
-        g.rms_norm_zero_centered(pooled, idx_k_norm_w, eps, axis=2, out_dtype=trt.bfloat16),
+        g.rms_norm_zero_centered(pooled, idx_k_norm_w, eps, axis=2, out_dtype=g.dtype),
         block_rope,
         idx_dim,
     )
@@ -267,8 +267,8 @@ def sparse_attention(
             g.permute(g.reshape(context, (kv_heads, -1, gqa_group, head_dim)), (1, 0, 2, 3)),
             (-1, n_heads * head_dim),
         )
-    gated = g.cast(g.mul(context, g.sigmoid(g.cast(gate, trt.float32))), trt.bfloat16)
-    output = g.linear(gated, o_w, out_dtype=trt.bfloat16, fp32_accum=True)
+    gated = g.cast(g.mul(context, g.sigmoid(g.cast(gate, trt.float32))), g.dtype)
+    output = g.linear(gated, o_w, out_dtype=g.dtype, fp32_accum=True)
     # Return only the newly computed [T, ...] cache rows instead of full capacity snapshots.
     return output, (k_rot, v_raw, ik_new)
 
@@ -282,6 +282,7 @@ def sparse_attention_sublayer(
     checkpoint: SafetensorsCheckpoint,
     layer_idx: int,
     config: Qwen4MoeTextConfig,
+    outputs=None,
 ):
     prefix = f"model.language_model.layers.{layer_idx}"
 
@@ -291,5 +292,5 @@ def sparse_attention_sublayer(
         )
 
     return gated_sublayer(
-        g, hyper, checkpoint, prefix + ".attn_hyper_connection", config, _block
+        g, hyper, checkpoint, prefix + ".attn_hyper_connection", config, _block, outputs
     )

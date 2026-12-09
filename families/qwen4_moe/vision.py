@@ -80,7 +80,7 @@ def apply_vision_gelu(g: TrtGraph, x: trt.ITensor, *, approximate: bool) -> trt.
     import tensorrt as trt
 
     kind = trt.ActivationType.GELU_TANH if approximate else trt.ActivationType.GELU_ERF
-    return g.cast(g.n.add_activation(g.cast(x, trt.float32), kind).get_output(0), trt.bfloat16)
+    return g.cast(g.n.add_activation(g.cast(x, trt.float32), kind).get_output(0), g.dtype)
 
 
 def build_vision_engine(
@@ -89,6 +89,7 @@ def build_vision_engine(
     max_patches: int,
     *,
     verbose: bool = False,
+    dtype: trt.DataType = trt.bfloat16,
 ) -> bytes:
     """Build the strongly-typed BF16 TensorRT engine for one visual frame/temporal group."""
     unit = config.merge_unit
@@ -107,7 +108,7 @@ def build_vision_engine(
     build_cfg.builder_optimization_level = 3
     build_cfg.clear_flag(trt.BuilderFlag.TF32)
 
-    patches = network.add_input("patches", trt.bfloat16, (-1, config.patch_width))
+    patches = network.add_input("patches", dtype, (-1, config.patch_width))
     angles = network.add_input("rotary_angles", trt.float32, (-1, half_dim))
     indices = network.add_input("position_indices", trt.int32, (4, -1))
     factors = network.add_input("position_weights", trt.float32, (4, -1))
@@ -124,7 +125,7 @@ def build_vision_engine(
     profile.set_shape("position_weights", (4, unit), (4, optimum), (4, max_patches))
     build_cfg.add_optimization_profile(profile)
 
-    g = TrtGraph(network)
+    g = TrtGraph(network, dtype)
 
     def _gelu(x: trt.ITensor, *, approximate: bool) -> trt.ITensor:
         return apply_vision_gelu(g, x, approximate=approximate)
@@ -133,7 +134,7 @@ def build_vision_engine(
         patches,
         weights["patch_embed.proj.weight"],
         bias=weights["patch_embed.proj.bias"],
-        out_dtype=trt.bfloat16,
+        out_dtype=g.dtype,
         fp32_accum=True,
     )
     pos_table = g.const(weights["pos_embed.weight"])
@@ -141,9 +142,9 @@ def build_vision_engine(
     weighted_pos = g.mul(g.cast(embedded_pos, trt.float32), g.reshape(factors, (4, -1, 1)))
     position = g.cast(
         network.add_reduce(weighted_pos, trt.ReduceOperation.SUM, 1, keep_dims=False).get_output(0),
-        trt.bfloat16,
+        g.dtype,
     )
-    hidden = g.cast(g.add(g.cast(hidden, trt.float32), g.cast(position, trt.float32)), trt.bfloat16)
+    hidden = g.cast(g.add(g.cast(hidden, trt.float32), g.cast(position, trt.float32)), g.dtype)
 
     phase = g.concat([angles, angles], axis=1)
     cosine = g.reshape(g.unary(phase, trt.UnaryOperation.COS), (-1, 1, dim))
@@ -155,7 +156,7 @@ def build_vision_engine(
         a = g.gather(halves, g.const(np.array([0], dtype=np.int32)), 2)
         b = g.gather(halves, g.const(np.array([1], dtype=np.int32)), 2)
         rotated = g.reshape(g.concat([g.unary(b, trt.UnaryOperation.NEG), a], axis=2), (-1, heads, dim))
-        return g.cast(g.add(g.mul(fp, cosine), g.mul(rotated, sine)), trt.bfloat16)
+        return g.cast(g.add(g.mul(fp, cosine), g.mul(rotated, sine)), g.dtype)
 
     approx_block_gelu = config.hidden_act != "gelu"
     for i in range(config.depth):
@@ -166,7 +167,7 @@ def build_vision_engine(
                 norm1,
                 weights[bp + "attn.qkv.weight"],
                 bias=weights[bp + "attn.qkv.bias"],
-                out_dtype=trt.bfloat16,
+                out_dtype=g.dtype,
                 fp32_accum=True,
             ),
             (-1, 3, heads, dim),
@@ -188,7 +189,7 @@ def build_vision_engine(
         attn = network.add_matrix_multiply(
             sm.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
         ).get_output(0)
-        attn_bf16 = g.cast(g.reshape(g.permute(attn, (1, 0, 2)), (-1, h)), trt.bfloat16)
+        attn_bf16 = g.cast(g.reshape(g.permute(attn, (1, 0, 2)), (-1, h)), g.dtype)
         proj_out = g.linear(
             attn_bf16,
             weights[bp + "attn.proj.weight"],
@@ -196,7 +197,7 @@ def build_vision_engine(
             out_dtype=trt.float32,
             fp32_accum=True,
         )
-        hidden = g.cast(g.add(g.cast(hidden, trt.float32), proj_out), trt.bfloat16)
+        hidden = g.cast(g.add(g.cast(hidden, trt.float32), proj_out), g.dtype)
 
         norm2 = g.layer_norm(hidden, weights[bp + "norm2.weight"], weights[bp + "norm2.bias"])
         fc1 = g.linear(
@@ -214,7 +215,7 @@ def build_vision_engine(
             out_dtype=trt.float32,
             fp32_accum=True,
         )
-        hidden = g.cast(g.add(g.cast(hidden, trt.float32), fc2), trt.bfloat16)
+        hidden = g.cast(g.add(g.cast(hidden, trt.float32), fc2), g.dtype)
 
     merged_norm = g.layer_norm(hidden, weights["merger.norm.weight"], weights["merger.norm.bias"])
     merged = g.reshape(merged_norm, (-1, h * unit))
@@ -231,7 +232,7 @@ def build_vision_engine(
         merged,
         weights["merger.linear_fc2.weight"],
         bias=weights["merger.linear_fc2.bias"],
-        out_dtype=trt.bfloat16,
+        out_dtype=g.dtype,
         fp32_accum=True,
     )
     result.name = "visual_features"

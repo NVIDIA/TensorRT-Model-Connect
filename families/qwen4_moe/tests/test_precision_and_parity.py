@@ -167,7 +167,9 @@ def test_stable_softplus_large_positive_a():
 
 
 @covers_variant(precision="bf16")
-def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("precision", ["bf16", "fp16"])
+def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path, precision):
     """Build tiny Qwen4-MoE bundles and verify exact token parity vs PyTorch reference across tasks + QSA budget."""
     import torch
 
@@ -194,7 +196,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
             family="qwen4_moe",
             task="images_text_to_text",
             backend="trt",
-            precision="bf16",
+            precision=precision,
             max_sequence_length=128,
         )
     )
@@ -368,7 +370,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
             family="qwen4_moe",
             task="video_text_to_text",
             backend="trt",
-            precision="bf16",
+            precision=precision,
             max_sequence_length=128,
         )
     )

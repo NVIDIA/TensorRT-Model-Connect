@@ -26,8 +26,8 @@ def _read_streams(
     width = config.hidden_size
     channels = config.hc_hidden_size
     rank = config.hc_lowrank
-    if hyper.dtype != trt.bfloat16 or tuple(hyper.shape)[1:] != (channels,):
-        raise ValueError(f"Expected BF16 hyper-connection tensor of width {channels}")
+    if hyper.dtype != g.dtype or tuple(hyper.shape)[1:] != (channels,):
+        raise ValueError(f"Expected model-precision hyper-connection tensor of width {channels}")
 
     gamma = checkpoint.bf16(f"{prefix}.hc_norm.weight", (channels,), fp32=True).reshape(
         1, streams, width
@@ -37,24 +37,24 @@ def _read_streams(
         gamma,
         config.rms_norm_eps,
         axis=2,
-        out_dtype=trt.bfloat16,
+        out_dtype=g.dtype,
     )
     flat = g.reshape(normed, (0, channels))
 
     inv_streams = g.scalar(1.0 / streams, 2, np.float32)
     down_w = checkpoint.bf16(f"{prefix}.input_mix_weight_down.weight", (rank, channels))
     low = g.mul(g.linear(flat, down_w, out_dtype=trt.float32, fp32_accum=True), inv_streams)
-    low = g.silu(low, out_dtype=trt.bfloat16)
+    low = g.silu(low, out_dtype=g.dtype)
 
     up_w = checkpoint.bf16(f"{prefix}.input_mix_weight_up.weight", (channels, rank))
     mix_logits = g.linear(low, up_w, out_dtype=trt.float32, fp32_accum=True)
-    mix_weights = g.cast(g.sigmoid(mix_logits), trt.bfloat16)
+    mix_weights = g.cast(g.sigmoid(mix_logits), g.dtype)
     weighted = g.mul(
         g.cast(g.reshape(mix_weights, (0, streams, width)), trt.float32),
         g.cast(normed, trt.float32),
     )
     mixed = g.n.add_reduce(weighted, trt.ReduceOperation.AVG, 1 << 1, keep_dims=False).get_output(0)
-    mixed_bf16 = g.cast(mixed, trt.bfloat16)
+    mixed_bf16 = g.cast(mixed, g.dtype)
 
     if not inject:
         return mixed_bf16, None
@@ -64,7 +64,7 @@ def _read_streams(
         g.linear(flat, inject_w, out_dtype=trt.float32, fp32_accum=True), inv_streams
     )
     inject_scale = g.cast(
-        g.mul(g.sigmoid(inject_logits), g.scalar(2.0, 2, np.float32)), trt.bfloat16
+        g.mul(g.sigmoid(inject_logits), g.scalar(2.0, 2, np.float32)), g.dtype
     )
     return mixed_bf16, inject_scale
 
@@ -91,14 +91,14 @@ def inject_block(
     streams = config.hc_count
     width = config.hidden_size
     channels = config.hc_hidden_size
-    if result.dtype != trt.bfloat16 or tuple(result.shape)[1:] != (width,):
-        raise ValueError(f"Expected BF16 block output of width {width}")
+    if result.dtype != g.dtype or tuple(result.shape)[1:] != (width,):
+        raise ValueError(f"Expected model-precision block output of width {width}")
     scaled = g.mul(
         g.cast(g.reshape(result, (0, 1, width)), trt.float32),
         g.cast(g.reshape(weights, (0, streams, 1)), trt.float32),
     )
     out = g.add(g.cast(hyper, trt.float32), g.reshape(scaled, (0, channels)))
-    return g.cast(out, trt.bfloat16)
+    return g.cast(out, g.dtype)
 
 
 def gated_sublayer(
@@ -108,8 +108,11 @@ def gated_sublayer(
     prefix: str,
     config: Qwen4MoeTextConfig,
     block,
+    outputs=None,
 ):
     mixed, weights = read_for_block(g, hyper, checkpoint, prefix, config)
+    if outputs is not None:
+        outputs["next_mix"] = mixed
     result, state = block(mixed)
     return inject_block(g, hyper, result, weights, config), state
 

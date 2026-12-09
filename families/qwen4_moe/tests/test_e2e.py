@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Real-checkpoint E2E for Qwen4-MoE: native BF16 bundle + C++ SDK vs independent PyTorch reference."""
+"""Real-checkpoint E2E for Qwen4-MoE: backend-identified bundle + C++ SDK vs independent PyTorch reference."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 from PIL import Image
@@ -126,6 +128,65 @@ def _checkpoint(manifest: dict) -> Path:
     return Path(snapshot_download(repo_id, revision=revision, local_files_only=offline))
 
 
+def _spec_options(profile: dict) -> list[str]:
+    if not profile:
+        return []
+    if "mtp_seq_len" in profile:
+        return ["--mtp-seq-len", str(profile["mtp_seq_len"])]
+    return ["--execution-variant", "dflash", "--companion", f"draft={_checkpoint(profile['draft'])}",
+            "--spec-draft-top-k", str(profile["draft_top_k"]), "--spec-verify-tokens", str(profile["verify_nodes"])]
+
+
+def _execution_backend(bundle: Path, sections: dict, profile: dict) -> str:
+    """Classify the actual bundle; a successful fallback is not an Edge pass."""
+    edge = "edge_llm.json" in sections
+    assert edge != ("decoder_layout.json" in sections)
+    requested_route = os.environ.get("TRTMC_QWEN4_EDGE_BUILDER")
+    if not profile and not requested_route:
+        return "edge" if edge else "native"
+    name = "edge_llm.json" if edge else "decoder_layout.json"
+    entry = sections[name]
+    with bundle.open("rb") as f:
+        f.seek(8)
+        header_size = int.from_bytes(f.read(8), "little")
+        assert 0 < entry["length"] < 1024 * 1024
+        f.seek(16 + header_size + entry["offset"])
+        config = json.loads(f.read(entry["length"]))
+    if requested_route:
+        assert edge and config.get("builder_route", "checkpoint") == requested_route
+    if not profile:
+        return "edge" if edge else "native"
+    if "mtp_seq_len" in profile:
+        assert config["mtp_seq_len"] == profile["mtp_seq_len"]
+        if edge:
+            assert config["execution_variant"] == "mtp"
+    else:
+        if edge:
+            assert config["execution_variant"] == "dflash"
+        actual = config if edge else config["dflash"]
+        assert (actual["draft_top_k"], actual["verify_nodes"]) == (profile["draft_top_k"], profile["verify_nodes"])
+    return "edge" if edge else "native"
+
+
+def _verified_rounds(backend: str, stderr: str, profile: dict) -> int:
+    if backend == "edge":
+        marker = r"\[qwen4-edge\] verify_rounds=(\d+)"
+    elif "mtp_seq_len" in profile:
+        marker = r"\[qwen4-mtp\] rounds=(\d+) proposed=(\d+) accepted=(\d+)"
+    else:
+        marker = r"\[qwen4-dflash2\] rounds=(\d+) proposed=(\d+) accepted=(\d+) draft_top_k=(\d+)"
+    m = re.search(marker, stderr)
+    assert m, stderr
+    rounds, *rest = map(int, m.groups())
+    assert rounds > 0
+    if rest:
+        proposed, accepted, *top_k = rest
+        assert proposed > 0 and 0 <= accepted <= proposed
+        if top_k:
+            assert top_k == [profile["draft_top_k"]]
+    return rounds
+
+
 def _encode_qwen4_chat_for_image(tokenizer_path: Path, cfg, prompt: str, num_image_tokens: int) -> tuple[list[int], list[tuple[int, int, int]], list[int], int]:
     from tokenizers import Tokenizer as HfTokenizer
 
@@ -194,6 +255,7 @@ def _strip_eos(ids: list[int], eos_set: set[int]) -> list[int]:
 
 
 @covers_variant(precision="bf16")
+@covers_variant(precision="fp16")
 def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     if case_name == _UNMATCHED:
         models, cases = _selected_filters(request.config)
@@ -215,24 +277,40 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     with evidence_stage("checkpoint"):
         ckpt = _checkpoint(manifest)
 
+    profile = case.get("speculation", {})
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=ckpt,
-                output_path=bundle,
-                family=manifest["family"],
-                task=manifest["task"],
-                backend="trt",
-                precision=manifest["precision"],
-                max_sequence_length=manifest["max_sequence_length"],
+        if manifest["precision"] == "fp16":
+            command = [sys.executable, "-m", "tensorrt_model_connect", FAMILY, "build",
+                       str(ckpt), "-o", str(bundle), "--task", manifest["task"],
+                       "--precision", "fp16", "--max-sequence-length", str(manifest["max_sequence_length"])]
+            if quantization := manifest.get("quantization"):
+                command.extend(["--quantization", quantization])
+            command.extend(_spec_options(profile))
+            if route := os.environ.get("TRTMC_QWEN4_EDGE_BUILDER"):
+                command.extend(["--edge-builder", route])
+            if edge_python := os.environ.get("TRTMC_QWEN4_EDGE_BUILDER_PYTHON"):
+                command.extend(["--edge-builder-python", edge_python])
+            subprocess.run(command, check=True)
+        else:
+            build(
+                BuildRequest(
+                    model_dir=ckpt,
+                    output_path=bundle,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    backend="trt",
+                    precision=manifest["precision"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                )
             )
-        )
 
     with evidence_stage("inspect"):
         info = json.loads(subprocess.check_output([str(trtmc_bin), "inspect", str(bundle)]))
         assert info["family"] == manifest["family"]
         assert info["task"] == manifest["task"]
+        backend = _execution_backend(bundle, info["sections"], profile)
+        record_evidence("execution", {"actual_backend": backend, "speculation": profile})
 
     image_path = ROOT / case["test_image"]
     assert image_path.is_file(), image_path
@@ -244,72 +322,48 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         img_h, img_w = rgb.height, rgb.width
 
     env = dict(os.environ)
+    if profile:
+        env["TRTMC_QWEN4_SPEC_STATS"] = "1"
     env["LD_LIBRARY_PATH"] = f"{runtime_root}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
-    req_json = tmp_path / "request.json"
-    out_json = tmp_path / "result.json"
-
-    # Negative control: reject invalid sampling parameters before running inference.
-    req_json.write_text(
-        json.dumps({
-            "mode": "images",
-            "prompt": case["prompt"],
-            "max_new_tokens": case["max_new_tokens"],
-            "top_p": 0.0,
-            "files": [{"path": str(raw_rgb), "height": img_h, "width": img_w}],
-        }),
-        encoding="utf-8",
-    )
-    rejected = subprocess.run(
-        [str(runner), str(bundle), str(runtime_root), str(req_json), str(out_json)],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert rejected.returncode == 1, rejected.stderr
-    assert not out_json.exists()
-
+    # Loading an Edge bundle materializes a checkpoint and engines. Reuse the model
+    # across the invalid request, recovery on an image, and raw text continuation.
+    image = {
+        "mode": "images",
+        "prompt": case["prompt"],
+        "max_new_tokens": case["max_new_tokens"],
+        "files": [{"path": str(raw_rgb), "height": img_h, "width": img_w}],
+    }
+    requests = [
+        ("invalid", {**image, "top_p": 0.0}),
+        ("image", {**image, "enable_thinking": False}),
+        ("text", {"mode": "text", "prompt": case["text_prompt"],
+                  "max_new_tokens": case["text_max_new_tokens"], "use_chat_template": False}),
+    ]
     with evidence_stage("inference"):
-        req_json.write_text(
-            json.dumps({
-                "mode": "images",
-                "prompt": case["prompt"],
-                "max_new_tokens": case["max_new_tokens"],
-                "enable_thinking": False,
-                "files": [{"path": str(raw_rgb), "height": img_h, "width": img_w}],
-            }),
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            [str(runner), str(bundle), str(runtime_root), str(req_json), str(out_json)],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        assert res.returncode == 0, res.stderr
-        native_out = json.loads(out_json.read_text(encoding="utf-8"))
+        command = [str(runner), str(bundle), str(runtime_root)]
+        outputs = []
+        for label, payload in requests:
+            inp = tmp_path / ("request.json" if label == "image" else f"{label}_request.json")
+            out = tmp_path / ("result.json" if label == "image" else f"{label}_result.json")
+            inp.write_text(json.dumps(payload), encoding="utf-8")
+            command.extend([str(inp), str(out)])
+            outputs.append(out)
 
-        # Also exercise text_continuation on the same built bundle.
-        text_out_json = tmp_path / "text_result.json"
-        req_json.write_text(
-            json.dumps({
-                "mode": "text",
-                "prompt": case["text_prompt"],
-                "max_new_tokens": case["text_max_new_tokens"],
-                "use_chat_template": False,
-            }),
-            encoding="utf-8",
-        )
-        res_txt = subprocess.run(
-            [str(runner), str(bundle), str(runtime_root), str(req_json), str(text_out_json)],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        assert res_txt.returncode == 0, res_txt.stderr
-        native_text_out = json.loads(text_out_json.read_text(encoding="utf-8"))
+        run = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
+        # Only the first request may fail; loading errors must not satisfy the negative control.
+        assert run.returncode == 1, run.stderr
+        segments = re.split(r"(?m)^\[qwen4-sdk\] request=(\d+)\n", run.stderr)
+        assert segments[1::2] == ["0", "1", "2"], run.stderr
+        invalid_log, image_log, text_log = segments[2::2]
+        for log, expected in ((invalid_log, "1"), (image_log, "0"), (text_log, "0")):
+            assert re.findall(r"(?m)^\[qwen4-sdk\] status=(\d+)$", log) == [expected], log
+        assert "top_p" in invalid_log and not outputs[0].exists(), invalid_log
+        native_out, native_text_out = (json.loads(path.read_text()) for path in outputs[1:])
+        if profile:
+            record_evidence("verification_rounds", {
+                "image": _verified_rounds(backend, image_log, profile),
+                "text": _verified_rounds(backend, text_log, profile),
+            })
 
     with evidence_stage("reference"):
         import torch
@@ -411,7 +465,9 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         record_evidence(
             "reference_comparison",
             {
-                "label": "images_text_to_text and text_continuation vs PyTorch BF16 reference",
+                "label": ("images_text_to_text and text_continuation vs PyTorch mixed NVFP4 reference"
+                          if manifest.get("quantization") == "nvfp4" else
+                          "images_text_to_text and text_continuation vs PyTorch BF16 reference"),
                 "scope": "independent_reference",
                 "enforced": True,
                 "native": native_json,

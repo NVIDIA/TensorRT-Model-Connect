@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "build",
+      "help": "Build a Qwen4-MoE bundle with native TensorRT or complete Edge offload",
+      "executor": "python",
+      "handler": "cli:build",
+      "arguments": [
+        {
+          "name": "model",
+          "type": "string",
+          "help": "Hugging Face model ID or local snapshot"
+        },
+        {
+          "name": "output",
+          "flags": [
+            "-o",
+            "--output"
+          ],
+          "type": "path",
+          "required": true
+        },
+        {
+          "name": "revision",
+          "flags": [
+            "--revision"
+          ],
+          "type": "string"
+        },
+        {
+          "name": "task",
+          "flags": [
+            "--task"
+          ],
+          "type": "string",
+          "choices": [
+            "images_text_to_text",
+            "video_text_to_text",
+            "text_continuation"
+          ],
+          "default": "images_text_to_text"
+        },
+        {
+          "name": "precision",
+          "flags": [
+            "--precision"
+          ],
+          "type": "string",
+          "choices": [
+            "bf16",
+            "fp16"
+          ],
+          "default": "bf16"
+        },
+        {
+          "name": "quantization",
+          "flags": [
+            "--quantization"
+          ],
+          "type": "string",
+          "choices": [
+            "nvfp4"
+          ],
+          "help": "Use the published mixed NVFP4 expert and FP8 lexical weights"
+        },
+        {
+          "name": "backend",
+          "flags": [
+            "--backend"
+          ],
+          "type": "string",
+          "choices": [
+            "trt"
+          ],
+          "default": "trt"
+        },
+        {
+          "name": "max_sequence_length",
+          "flags": [
+            "--max-sequence-length"
+          ],
+          "type": "int"
+        },
+        {
+          "name": "verbose",
+          "flags": [
+            "--verbose"
+          ],
+          "type": "bool",
+          "action": "store_true",
+          "default": false
+        },
+        {
+          "name": "edge_builder",
+          "flags": [
+            "--edge-builder"
+          ],
+          "type": "string",
+          "choices": [
+            "checkpoint",
+            "onnx"
+          ],
+          "default": "checkpoint",
+          "help": "Use the checkpoint-direct or ONNX builder for complete Edge offload"
+        },
+        {
+          "name": "edge_builder_python",
+          "flags": [
+            "--edge-builder-python"
+          ],
+          "type": "path",
+          "help": "Absolute Python interpreter for the optional Edge builder"
+        },
+        {
+          "name": "mtp_seq_len",
+          "type": "int",
+          "flags": [
+            "--mtp-seq-len"
+          ],
+          "help": "Target verification length including the anchor for the embedded MTP head"
+        },
+        {
+          "name": "execution_variant",
+          "flags": [
+            "--execution-variant"
+          ],
+          "type": "string",
+          "choices": [
+            "dflash"
+          ],
+          "help": "Use the documented external DFlash2 predictor"
+        },
+        {
+          "name": "companion",
+          "flags": [
+            "--companion"
+          ],
+          "type": "string",
+          "action": "append",
+          "default": [],
+          "help": "Local companion checkpoint as draft=LOCAL_DIR"
+        },
+        {
+          "name": "spec_draft_top_k",
+          "flags": [
+            "--spec-draft-top-k"
+          ],
+          "type": "int",
+          "help": "DFlash2 children per node: 1 for a chain, 2–16 for a greedy mixed-checkpoint tree"
+        },
+        {
+          "name": "spec_verify_tokens",
+          "flags": [
+            "--spec-verify-tokens"
+          ],
+          "type": "int",
+          "help": "DFlash2 verification budget including root (chain: 8; tree: up to 64)"
+        }
+      ]
+    }
+  ]
+}

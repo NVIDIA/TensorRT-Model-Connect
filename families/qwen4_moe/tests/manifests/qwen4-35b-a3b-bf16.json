@@ -2,7 +2,7 @@
   "name": "qwen4-35b-a3b-bf16",
   "family": "qwen4_moe",
   "hf_id": "Qwen/Qwen4-35B-A3B",
-  "hf_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "hf_revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
   "bundle": "qwen4-35b-a3b-bf16.bundle",
   "task": "images_text_to_text",
   "precision": "bf16",

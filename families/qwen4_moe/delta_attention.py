@@ -62,9 +62,9 @@ def delta_attention(
     hist_len = kernel_size - 1
 
     if (
-        hidden.dtype != trt.bfloat16
+        hidden.dtype != g.dtype
         or tuple(hidden.shape)[1:] != (h_size,)
-        or history.dtype != trt.bfloat16
+        or history.dtype != g.dtype
         or tuple(history.shape) != (hist_len, channels)
         or state.dtype != trt.float32
         or tuple(state.shape) != (v_heads, k_dim, v_dim)
@@ -73,7 +73,7 @@ def delta_attention(
         raise ValueError("Invalid Qwen4-MoE Gated DeltaNet tensor shapes or dtypes")
 
     qkv_w = checkpoint.bf16(f"{prefix}.in_proj_qkv.weight", (channels, h_size))
-    qkv = g.linear(hidden, qkv_w, out_dtype=trt.bfloat16, fp32_accum=True)
+    qkv = g.linear(hidden, qkv_w, out_dtype=g.dtype, fp32_accum=True)
     size = g.n.add_shape(qkv).get_output(0)
     tokens = g.n.add_slice(size, (0,), (1,), (1,)).get_output(0)
     coord_dtype = np.int64 if size.dtype == trt.int64 else np.int32
@@ -99,8 +99,8 @@ def delta_attention(
     indices = g.add(tokens, g.const(np.arange(hist_len, dtype=coord_dtype)))
     new_history = g.gather(seq, indices, 0)
 
-    conv_bf16 = g.cast(flatten.get_output(0), trt.bfloat16)
-    act = g.silu(conv_bf16, out_dtype=trt.bfloat16)
+    conv_bf16 = g.cast(flatten.get_output(0), g.dtype)
+    act = g.silu(conv_bf16, out_dtype=g.dtype)
 
     head_map = g.const(np.repeat(np.arange(k_heads, dtype=np.int32), v_heads // k_heads))
 
@@ -175,7 +175,7 @@ def delta_attention(
     valid.set_input(2, extent)
 
     # Gated RMSNorm: weight is standard (not 1+weight), gate uses output_gate_type (sigmoid/silu).
-    y_fp32 = g.cast(g.cast(valid.get_output(0), trt.bfloat16), trt.float32)
+    y_fp32 = g.cast(g.cast(valid.get_output(0), g.dtype), trt.float32)
     factor = g._safe_scale_factor(y_fp32, v_dim, 2)
     scaled_y = g.mul(y_fp32, factor)
     var = g.n.add_reduce(
@@ -194,10 +194,10 @@ def delta_attention(
         g.linear(hidden, z_w, out_dtype=trt.float32, fp32_accum=True), (0, v_heads, v_dim)
     )
     gate_act = g.sigmoid(z) if config.output_gate_type == "sigmoid" else g.silu(z, trt.float32)
-    gated = g.cast(g.mul(normed, gate_act), trt.bfloat16)
+    gated = g.cast(g.mul(normed, gate_act), g.dtype)
 
     out_w = checkpoint.bf16(f"{prefix}.out_proj.weight", (h_size, val_total))
-    output = g.linear(g.reshape(gated, (0, val_total)), out_w, out_dtype=trt.bfloat16, fp32_accum=True)
+    output = g.linear(g.reshape(gated, (0, val_total)), out_w, out_dtype=g.dtype, fp32_accum=True)
     return output, (new_history, cur_state)
 
 
@@ -210,6 +210,7 @@ def delta_attention_sublayer(
     layer_idx: int,
     config: Qwen4MoeTextConfig,
     max_chunk_tokens: int,
+    outputs=None,
 ):
     prefix = f"model.language_model.layers.{layer_idx}"
 
@@ -226,5 +227,5 @@ def delta_attention_sublayer(
         )
 
     return gated_sublayer(
-        g, hyper, checkpoint, prefix + ".attn_hyper_connection", config, _block
+        g, hyper, checkpoint, prefix + ".attn_hyper_connection", config, _block, outputs
     )

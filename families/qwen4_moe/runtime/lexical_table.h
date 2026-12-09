@@ -26,19 +26,17 @@ std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_
 class LexicalTable {
   public:
     explicit LexicalTable(const BundleReader& bundle);
-    ~LexicalTable();
 
     LexicalTable(const LexicalTable&) = delete;
     LexicalTable& operator=(const LexicalTable&) = delete;
 
-    std::vector<std::uint16_t> rows(const std::vector<std::int64_t>& ids);
+    std::vector<std::uint16_t> rows(const std::vector<std::int64_t>& ids, bool fp16 = false);
     std::size_t head_dim() const noexcept { return head_dim_; }
     std::size_t num_heads() const noexcept { return num_heads_; }
 
   private:
-    void cleanup() noexcept;
-
-    int fd_{-1};
+    const BundleReader& bundle_;
+    std::vector<std::uint16_t> fp16_lut_;
     std::uint64_t bytes_{0};
     std::size_t head_dim_{0};
     std::size_t num_heads_{0};

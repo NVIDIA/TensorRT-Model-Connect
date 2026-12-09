@@ -75,6 +75,69 @@ def test_config_rejects_unsupported_options_and_nulls(tmp_path):
     with pytest.raises(ValueError, match="unquantized"):
         load_config(ckpt)
 
+    # A successfully published bundle must also yield success at the public CLI boundary.
+    from unittest.mock import patch
+    from families.qwen4_moe import cli as qwen_cli
+
+    from families.qwen4_moe import model as qwen_model
+
+    def write_fixture(request, writer):
+        assert request.edge_builder == "onnx" and request.mtp_seq_len == 4
+        writer.set_header(family=request.family, task=request.task, backend=request.backend)
+        writer.add_json("fixture.json", {"precision": request.precision})
+
+    bundle = tmp_path / "out.bundle"
+    with (
+        patch.object(qwen_cli, "resolve_model", return_value=ckpt),
+        patch.object(qwen_cli, "load_model_metadata"),
+        patch.object(qwen_cli, "resolve_family"),
+        patch.object(qwen_model, "build", side_effect=write_fixture) as build_call,
+    ):
+        assert qwen_cli.build(model=ckpt, output=bundle, precision="fp16",
+                              edge_builder="onnx", mtp_seq_len=4) == 0
+        build_call.assert_called_once()
+        contents = bundle.read_bytes()
+        assert contents.startswith(b"BUNDLE\x01\x00") and b"trtmc.provenance.json" in contents
+        build_call.side_effect = ValueError("prepare failed")
+        with pytest.raises(ValueError, match="prepare failed"):
+            qwen_cli.build(model=ckpt, output=bundle)
+        assert bundle.read_bytes() == contents
+
+    from types import SimpleNamespace
+    from families.qwen4_moe.draft_config import verification_policy
+
+    options = SimpleNamespace(draft_dir=ckpt, spec_draft_top_k=4, spec_verify_tokens=32)
+    assert verification_policy(options, SimpleNamespace(mixed_nvfp4=True), 4095) == (4, 32)
+    with pytest.raises(ValueError):
+        verification_policy(options, SimpleNamespace(mixed_nvfp4=False), 4095)
+    with pytest.raises(ValueError):
+        verification_policy(options, SimpleNamespace(mixed_nvfp4=True), 15)
+
+    # The exact full-size mixed profile goes through SDK discovery on this target.
+    # An actual preparation error must fall back before publishing anything.
+    from families.qwen4_moe.edge_llm import dispatch
+
+    target = {"sm": 120, "tensorrt_version": "11.5.0.63"}
+    request = SimpleNamespace(
+        output_path=tmp_path / "mixed.bundle", model_dir=ckpt,
+        task="text_continuation", mtp_seq_len=None, edge_builder="checkpoint",
+    )
+    model = SimpleNamespace(mixed_nvfp4=True, eos_token_ids=(262, 260),
+                            text=SimpleNamespace(vocab_size=248320))
+    with (
+        patch.object(dispatch, "detect_local_platform", return_value=target),
+        patch.object(dispatch.builder, "sdk") as sdk,
+        patch.object(dispatch.builder, "prepare", side_effect=RuntimeError("build failed")) as prepare,
+        patch.object(dispatch.builder, "publish") as publish,
+    ):
+        assert not dispatch.try_build(request, None, model, 4095, 4096)
+        sdk.assert_called_once_with(target, None, route="checkpoint", visual=False)
+        prepare.assert_called_once()
+        publish.assert_not_called()
+        prepare.side_effect = None
+        assert dispatch.try_build(request, None, model, 4095, 4096)
+        publish.assert_called_once()
+
     # Explicit null on required generation_config eos_token_id rejected.
     (ckpt / "config.json").write_text(json.dumps(orig))
     (ckpt / "generation_config.json").write_text(json.dumps({"eos_token_id": None}))
@@ -142,7 +205,7 @@ def test_request_and_tokenizer_validation(tmp_path):
     )
 
     for field, bad_val, exc_type in (
-        ("precision", "fp16", ValueError),
+        ("precision", "fp32", ValueError),
         ("quantization", "fp8", ValueError),
         ("tensor_parallel_size", 2, ValueError),
         ("dynamic_kv_cache", True, NotImplementedError),
@@ -246,7 +309,17 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files(monkeyp
         )
 
     # 1. Exact Qwen4 selections collect the runnable case (unmarked string).
-    assert _collect(models=["qwen4_moe"]) == ["qwen4-35b-a3b-bf16-image"]
+    expected_names = [
+        "qwen4-35b-a3b-bf16-image",
+        "qwen4-35b-a3b-fp16-dflash2-chain-image",
+        "qwen4-35b-a3b-fp16-image",
+        "qwen4-35b-a3b-fp16-mtp-image",
+        "qwen4-35b-a3b-nvfp4-dflash2-chain-image",
+        "qwen4-35b-a3b-nvfp4-dflash2-tree-image",
+        "qwen4-35b-a3b-nvfp4-image",
+        "qwen4-35b-a3b-nvfp4-mtp-image",
+    ]
+    assert _collect(models=["qwen4_moe"]) == expected_names
     assert _collect(models=["qwen4-35b-a3b-bf16"]) == ["qwen4-35b-a3b-bf16-image"]
     assert _collect(cases=["qwen4-35b-a3b-bf16-image"]) == ["qwen4-35b-a3b-bf16-image"]
     assert _collect(models=["qwen4_moe"], cases=["qwen4-35b-a3b-bf16-image"]) == [
@@ -289,7 +362,8 @@ def test_e2e_selection_checks_both_filters_without_reading_sibling_files(monkeyp
 
     # 5. Default collection with TRTMC_E2E unset marks the case skipped; with TRTMC_E2E=1 it runs.
     default_items = _collect()
-    assert len(default_items) == 1
+    assert [item.values[0] for item in default_items] == expected_names
+    assert all(any(mark.name == "skip" for mark in item.marks) for item in default_items)
     assert getattr(default_items[0], "values", None) == ("qwen4-35b-a3b-bf16-image",)
     monkeypatch.setenv("TRTMC_E2E", "1")
-    assert _collect() == ["qwen4-35b-a3b-bf16-image"]
+    assert _collect() == expected_names

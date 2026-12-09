@@ -4,6 +4,7 @@
  */
 #include "families/qwen4_moe/runtime/lexical_table.h"
 
+#include "families/qwen4_moe/runtime/bf16.h"
 #include "families/qwen4_moe/runtime/json_util.h"
 
 #include <cerrno>
@@ -23,58 +24,6 @@ namespace trtmc::qwen4_moe {
 namespace fs = std::filesystem;
 
 namespace {
-
-class FdOutBuf final : public std::streambuf {
-  public:
-    explicit FdOutBuf(int fd) : fd_(fd) {}
-
-  protected:
-    int_type overflow(int_type ch) override {
-        if (ch == traits_type::eof())
-            return traits_type::not_eof(ch);
-        const char c = traits_type::to_char_type(ch);
-        return write_all(&c, 1) ? ch : traits_type::eof();
-    }
-
-    std::streamsize xsputn(const char* s, std::streamsize count) override {
-        if (count <= 0)
-            return 0;
-        return write_all(s, static_cast<std::size_t>(count)) ? count : 0;
-    }
-
-  private:
-    bool write_all(const char* data, std::size_t len) {
-        std::size_t done = 0;
-        while (done < len) {
-            const ssize_t n = ::write(fd_, data + done, len - done);
-            if (n < 0) {
-                if (errno == EINTR)
-                    continue;
-                return false;
-            }
-            done += static_cast<std::size_t>(n);
-        }
-        return true;
-    }
-
-    int fd_;
-};
-
-void pread_exact(int fd, void* dst, std::size_t len, std::uint64_t offset) {
-    auto* out = static_cast<char*>(dst);
-    std::size_t done = 0;
-    while (done < len) {
-        const ssize_t n = ::pread(fd, out + done, len - done, static_cast<off_t>(offset + done));
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            throw std::runtime_error("Failed to read Qwen4-MoE BF16 lexical table row");
-        }
-        if (n == 0)
-            throw std::runtime_error("Unexpected EOF reading Qwen4-MoE BF16 lexical table row");
-        done += static_cast<std::size_t>(n);
-    }
-}
 
 void validate_parent_dir_fd(int dir_fd) {
     struct stat st{};
@@ -188,8 +137,17 @@ std::vector<std::uint16_t> read_ple_bf16_rows(std::istream& source, std::uint64_
     return result;
 }
 
-LexicalTable::LexicalTable(const BundleReader& bundle) {
+LexicalTable::LexicalTable(const BundleReader& bundle) : bundle_(bundle) {
     const auto* section = bundle.find_section("ngram_bf16.bin");
+    if (const auto* packed = bundle.find_section("ngram_e4m3.bin")) {
+        const auto* lut = bundle.find_section("ngram_fp16_lut.bin");
+        if (section || !lut || lut->length != 256 * sizeof(std::uint16_t))
+            throw std::runtime_error("Invalid Qwen4-MoE E4M3 lexical table layout");
+        const auto raw = bundle.read_section("ngram_fp16_lut.bin");
+        fp16_lut_.resize(256);
+        std::memcpy(fp16_lut_.data(), raw.data(), raw.size());
+        section = packed;
+    }
     const auto raw_meta = bundle.read_section("ngram_layout.json");
     const auto meta = parse_json_strict({raw_meta.data(), raw_meta.size()});
     const auto table_rows = require_int64(meta, "table_rows", 1, 1'000'000'000LL);
@@ -198,7 +156,8 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
     const auto ngram_size = require_int32(meta, "ngram_size", 3, 3);
     head_dim_ = static_cast<std::size_t>(head_dim);
     num_heads_ = static_cast<std::size_t>(hpn) * static_cast<std::size_t>(ngram_size - 1);
-    const std::uint64_t row_bytes = static_cast<std::uint64_t>(head_dim_) * sizeof(std::uint16_t);
+    const std::uint64_t row_bytes =
+        static_cast<std::uint64_t>(head_dim_) * (fp16_lut_.empty() ? 2 : 1);
 
     if (!section ||
         static_cast<std::uint64_t>(table_rows) >
@@ -206,45 +165,15 @@ LexicalTable::LexicalTable(const BundleReader& bundle) {
         section->length != static_cast<std::uint64_t>(table_rows) * row_bytes)
         throw std::runtime_error("Invalid Qwen4-MoE lexical table section length");
     bytes_ = section->length;
-
-    const fs::path parent = fs::temp_directory_path();
-    std::error_code ec;
-    const auto temp_space = fs::space(parent, ec);
-    if (ec || temp_space.available < bytes_) {
-        throw std::runtime_error("Not enough space in temporary directory (set TMPDIR) to extract "
-                                 "Qwen4-MoE lexical table");
-    }
-
-    fd_ = open_safe_scratch_file(parent);
-    try {
-        FdOutBuf fd_buf(fd_);
-        std::ostream out(&fd_buf);
-        bundle.copy_section("ngram_bf16.bin", out);
-        out.flush();
-        struct stat st{};
-        if (!out || ::fstat(fd_, &st) != 0 || static_cast<std::uint64_t>(st.st_size) != bytes_)
-            throw std::runtime_error("Incomplete Qwen4-MoE lexical table extraction");
-    } catch (...) {
-        cleanup();
-        throw;
-    }
 }
 
-LexicalTable::~LexicalTable() {
-    cleanup();
-}
-
-void LexicalTable::cleanup() noexcept {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
-}
-
-std::vector<std::uint16_t> LexicalTable::rows(const std::vector<std::int64_t>& ids) {
+std::vector<std::uint16_t> LexicalTable::rows(const std::vector<std::int64_t>& ids, bool fp16) {
+    if (!fp16 && !fp16_lut_.empty())
+        throw std::runtime_error("Qwen4-MoE E4M3 lexical table requires FP16");
     if (head_dim_ == 0 || num_heads_ == 0 || ids.size() % num_heads_ != 0)
         throw std::invalid_argument("Invalid Qwen4-MoE lexical lookup geometry");
-    const std::uint64_t row_bytes = static_cast<std::uint64_t>(head_dim_) * sizeof(std::uint16_t);
+    const std::uint64_t row_bytes =
+        static_cast<std::uint64_t>(head_dim_) * (fp16_lut_.empty() ? 2 : 1);
     const std::uint64_t table_rows = bytes_ / row_bytes;
     if (ids.size() > std::numeric_limits<std::size_t>::max() / head_dim_)
         throw std::invalid_argument("Qwen4-MoE lexical lookup buffer overflow");
@@ -255,8 +184,19 @@ std::vector<std::uint16_t> LexicalTable::rows(const std::vector<std::int64_t>& i
         const std::int64_t id = ids[i];
         if (id < 0 || static_cast<std::uint64_t>(id) >= table_rows)
             throw std::out_of_range("Qwen4-MoE lexical row id out of range");
-        pread_exact(fd_, result.data() + i * head_dim_, static_cast<std::size_t>(row_bytes),
-                    static_cast<std::uint64_t>(id) * row_bytes);
+        const auto data =
+            bundle_.read_section_range(fp16_lut_.empty() ? "ngram_bf16.bin" : "ngram_e4m3.bin",
+                                       static_cast<std::uint64_t>(id) * row_bytes, row_bytes);
+        auto* row = result.data() + i * head_dim_;
+        if (fp16_lut_.empty()) {
+            std::memcpy(row, data.data(), row_bytes);
+            if (fp16)
+                for (std::size_t j = 0; j < head_dim_; ++j)
+                    row[j] = float_to_fp16(bf16_to_float(row[j]));
+        } else {
+            for (std::size_t j = 0; j < head_dim_; ++j)
+                row[j] = fp16_lut_[static_cast<unsigned char>(data[j])];
+        }
     }
     return result;
 }

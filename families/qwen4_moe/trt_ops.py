@@ -17,8 +17,9 @@ BF16 = np.dtype(ml_dtypes.bfloat16)
 class TrtGraph:
     """Wrap an INetworkDefinition and keep every constant buffer alive until build completes."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.bfloat16) -> None:
         self.n = network
+        self.dtype = dtype
         self._owned: list[np.ndarray] = []
 
     def retain(self, array: np.ndarray) -> np.ndarray:
@@ -43,7 +44,9 @@ class TrtGraph:
     ) -> trt.ITensor:
         return self.const(np.full((1,) * rank, value, dtype=dtype))
 
-    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType | None) -> trt.ITensor:
+        if dtype is None:
+            dtype = self.dtype
         if tensor.dtype == dtype:
             return tensor
         return self.n.add_cast(tensor, dtype).get_output(0)
@@ -91,7 +94,7 @@ class TrtGraph:
     def sigmoid(self, x: trt.ITensor) -> trt.ITensor:
         return self.n.add_activation(x, trt.ActivationType.SIGMOID).get_output(0)
 
-    def silu(self, x: trt.ITensor, out_dtype: trt.DataType = trt.bfloat16) -> trt.ITensor:
+    def silu(self, x: trt.ITensor, out_dtype: trt.DataType | None = None) -> trt.ITensor:
         fp = self.cast(x, trt.float32)
         return self.cast(self.mul(fp, self.sigmoid(fp)), out_dtype)
 
@@ -101,7 +104,7 @@ class TrtGraph:
         weight: np.ndarray,
         *,
         bias: np.ndarray | None = None,
-        out_dtype: trt.DataType = trt.bfloat16,
+        out_dtype: trt.DataType | None = None,
         fp32_accum: bool = False,
     ) -> trt.ITensor:
         """Matrix multiply ``x @ weight.T`` with optional FP32 accumulation and bias."""
@@ -115,9 +118,9 @@ class TrtGraph:
             ).get_output(0)
         else:
             y = self.n.add_matrix_multiply(
-                self.cast(x, trt.bfloat16),
+                self.cast(x, self.dtype),
                 trt.MatrixOperation.NONE,
-                self.cast(w, trt.bfloat16),
+                self.cast(w, self.dtype),
                 trt.MatrixOperation.TRANSPOSE,
             ).get_output(0)
             y = self.cast(y, trt.float32) if bias is not None else y
@@ -146,7 +149,7 @@ class TrtGraph:
         eps: float,
         *,
         axis: int = -1,
-        out_dtype: trt.DataType = trt.bfloat16,
+        out_dtype: trt.DataType | None = None,
     ) -> trt.ITensor:
         """Qwen4MoeTextRMSNorm: ``(x_fp32 / sqrt(mean(x^2) + eps) * (1 + weight)).to(out_dtype)``."""
         rank = len(x.shape)
@@ -185,7 +188,7 @@ class TrtGraph:
         bias_fp32: np.ndarray,
         eps: float = 1e-6,
         *,
-        out_dtype: trt.DataType = trt.bfloat16,
+        out_dtype: trt.DataType | None = None,
     ) -> trt.ITensor:
         """Overflow-safe FP32 LayerNorm along the last dimension."""
         rank = len(x.shape)

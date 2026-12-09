@@ -205,33 +205,36 @@ def build(request, writer) -> None:
         raise ValueError(f"qwen4_moe supports tasks {TASKS}, got {request.task!r}")
     if request.backend != "trt":
         raise ValueError(f"qwen4_moe supports backend='trt' only, got {request.backend!r}")
-    if request.precision != "bf16":
-        raise ValueError(f"qwen4_moe supports precision='bf16' only, got {request.precision!r}")
-    if request.quantization not in (None, "none"):
+    if request.precision not in ("bf16", "fp16"):
+        raise ValueError(f"qwen4_moe supports BF16 and FP16, got {request.precision!r}")
+    if request.quantization not in (None, "none", "nvfp4"):
         raise ValueError(f"qwen4_moe does not support quantization={request.quantization!r}")
-    if request.max_batch_size != 1:
+    if getattr(request, "max_batch_size", 1) != 1:
         raise ValueError(f"qwen4_moe requires max_batch_size=1, got {request.max_batch_size!r}")
-    if request.tensor_parallel_size != 1:
+    if getattr(request, "tensor_parallel_size", 1) != 1:
         raise ValueError(
             f"qwen4_moe requires tensor_parallel_size=1, got {request.tensor_parallel_size!r}"
         )
-    if request.context_parallel_size != 1:
+    if getattr(request, "context_parallel_size", 1) != 1:
         raise ValueError(
             f"qwen4_moe requires context_parallel_size=1, got {request.context_parallel_size!r}"
         )
-    if request.dynamic_kv_cache:
+    if getattr(request, "dynamic_kv_cache", None):
         raise NotImplementedError("qwen4_moe does not support dynamic_kv_cache")
-    if request.fp32_layers:
+    if getattr(request, "fp32_layers", None):
         raise ValueError("qwen4_moe does not support fp32_layers overrides")
-    if request.image_height is not None or request.image_width is not None:
+    if getattr(request, "image_height", None) is not None or getattr(request, "image_width", None) is not None:
         raise ValueError("qwen4_moe does not support fixed image_height/image_width overrides")
-    if request.video_num_frames is not None:
+    if getattr(request, "video_num_frames", None) is not None:
         raise ValueError("qwen4_moe does not support fixed video_num_frames overrides")
-    if request.mtp_seq_len is not None:
-        raise ValueError("qwen4_moe does not support mtp_seq_len")
+    length = request.mtp_seq_len
+    if length is not None and (request.precision != "fp16" or type(length) is not int or not 2 <= length <= _DEFAULT_CHUNK):
+        raise ValueError("Qwen4-MoE MTP needs FP16 and a verification length between 2 and 16")
 
     model_dir = Path(request.model_dir)
     cfg = load_config(model_dir)
+    if cfg.mixed_nvfp4 != (request.quantization == "nvfp4") or (cfg.mixed_nvfp4 and request.precision != "fp16"):
+        raise ValueError("Qwen4-MoE mixed checkpoints require FP16 compute and nvfp4 quantization")
     tokenizer_path = _resolve_tokenizer_json(model_dir)
     special_ids = _validate_tokenizer_and_specials(tokenizer_path, cfg)
 
@@ -255,6 +258,22 @@ def build(request, writer) -> None:
     if input_limit < 1:
         raise ValueError("qwen4_moe max_sequence_length must leave room for generation")
     chunk = min(_DEFAULT_CHUNK, input_limit)
+    if length is not None and length > chunk:
+        raise ValueError("Qwen4-MoE MTP verification exceeds the chunk profile")
+    from .draft_config import verification_policy
+
+    verify_policy = verification_policy(request, cfg, input_limit)
+    draft_dir = getattr(request, "draft_dir", None)
+    draft = None
+    if draft_dir is not None:
+        from .draft_config import DFlash2Config
+
+        if length is not None or request.precision != "fp16" or chunk < 8:
+            raise ValueError("Qwen4-MoE DFlash2 requires FP16 and an eight-row verification profile")
+        draft = DFlash2Config.from_dict(
+            _load_json_strict(Path(draft_dir) / "config.json"),
+            _load_json_strict(model_dir / "config.json")["text_config"],
+        )
     verbose = bool(request.verbose)
 
     writer.set_header(family="qwen4_moe", task=request.task, backend=request.backend)
@@ -264,9 +283,15 @@ def build(request, writer) -> None:
         if candidate.is_file():
             writer.add_bytes(f"notices/checkpoint/{notice_name}", candidate.read_bytes())
 
+    if request.precision == "fp16":
+        from .edge_llm.dispatch import try_build
+
+        if try_build(request, writer, cfg, input_limit, capacity, verify_policy=verify_policy):
+            return
+
     meta: dict = {
         "format": 1,
-        "precision": "bf16",
+        "precision": request.precision,
         "task": request.task,
         "max_input_length": input_limit,
         "capacity": capacity,
@@ -276,10 +301,12 @@ def build(request, writer) -> None:
         "special_tokens": special_ids,
     }
 
+    import tensorrt as trt
+
     from .decoder import write_language_decoder
     from .vision import build_vision_engine, load_vision_weights
 
-    with SafetensorsCheckpoint(model_dir) as checkpoint:
+    with SafetensorsCheckpoint(model_dir, precision=request.precision) as checkpoint:
         if request.task in ("images_text_to_text", "video_text_to_text"):
             vis = cfg.vision
             vp = cfg.visual_processor
@@ -307,13 +334,26 @@ def build(request, writer) -> None:
                 load_vision_weights(checkpoint, vis),
                 max_visual * vis.merge_unit,
                 verbose=verbose,
+                dtype=trt.float16 if request.precision == "fp16" else trt.bfloat16,
             )
             with writer.open_section("visual.plan") as sink:
                 sink.write(plan)
             del plan
 
+        if length is not None:
+            from .native_mtp import write_predictor
+
+            metadata = _load_json_strict(model_dir / "config.json")["text_config"]
+            write_predictor(checkpoint, writer, cfg.text, metadata, chunk, capacity, verbose=verbose)
+        if draft is not None:
+            from .native_dflash2 import load_draft_weights, write_draft_stages
+
+            weights = load_draft_weights(Path(draft_dir), draft)
+            write_draft_stages(writer, draft, weights, chunk, capacity)
+            del weights
         write_language_decoder(
-            checkpoint, writer, cfg.text, chunk=chunk, capacity=capacity, verbose=verbose
+            checkpoint, writer, cfg.text, chunk=chunk, capacity=capacity, verbose=verbose,
+            mixed_nvfp4=cfg.mixed_nvfp4, mtp_seq_len=length, draft=draft, verify_policy=verify_policy,
         )
 
     with writer.open_section("tokenizer.json") as out, tokenizer_path.open("rb") as src:
