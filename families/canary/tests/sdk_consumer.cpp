@@ -78,6 +78,13 @@ int main(int argc, char** argv) {
             if (res_btr.size() != 1 || res_btl.size() != 1)
                 throw std::runtime_error("unexpected batch result count");
 
+            auto mixed = model.task<trtmc::MixedBatchSpeechToText>();
+            trtmc::MixedBatchSpeechToTextRequest request{{{req_tl, cfg}, {req_tr, cfg}}};
+            const auto mixed_result = mixed.run(request);
+            if (mixed_result.size() != 2 || mixed_result[0].text != res_tl.text() ||
+                mixed_result[1].text != res.text())
+                throw std::runtime_error("mixed batch must return translation then transcription");
+
             trtmc::Config bad_cfg;
             bad_cfg.add("unknown_key", std::int64_t{1});
             bool threw = false;

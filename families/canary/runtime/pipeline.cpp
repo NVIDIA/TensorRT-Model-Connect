@@ -1313,10 +1313,10 @@ float checked_f64_to_f32(double value, const char* name, bool allow_zero) {
     return static_cast<float>(value);
 }
 
-std::vector<float> extract_mono_pcm(const internal::AudioView& audio, const char* task_name) {
+std::vector<float> extract_mono_pcm(const internal::AudioView& audio,
+                                    const TranscriptionConfig& config, std::int32_t default_rate) {
     if (audio.samples.data() == nullptr || audio.samples.empty()) {
-        throw std::invalid_argument(std::string("Canary ") + task_name +
-                                    " requires non-empty audio samples");
+        throw std::invalid_argument("Canary requires non-empty audio samples");
     }
     if (audio.channels == 0) {
         throw std::invalid_argument("Canary audio channels must be positive");
@@ -1329,6 +1329,8 @@ std::vector<float> extract_mono_pcm(const internal::AudioView& audio, const char
     if (frames > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
         throw std::invalid_argument("Canary audio frame count exceeds int32_t range");
     }
+    const auto rate = config.input_sample_rate ? config.input_sample_rate : default_rate;
+    validate_canary_input_duration(static_cast<std::int32_t>(frames), rate, config);
     if (channels == 1) {
         return {audio.samples.begin(), audio.samples.end()};
     }
@@ -1421,6 +1423,36 @@ TranscriptionConfig build_canary_config_from_view(internal::ConfigView options,
     return cfg;
 }
 
+TranscriptionRequest native_item(const internal::SpeechTranscriptionRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    auto config = build_canary_config_from_view(options, TranscriptionTask::kTranscribe,
+                                                input.source_language, input.source_language,
+                                                input.audio.sample_rate);
+    return {extract_mono_pcm(input.audio, config, rate), std::move(config)};
+}
+
+TranscriptionRequest native_item(const internal::SpeechTranslationRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    auto config =
+        build_canary_config_from_view(options, TranscriptionTask::kTranslate, input.source_language,
+                                      input.target_language, input.audio.sample_rate);
+    return {extract_mono_pcm(input.audio, config, rate), std::move(config)};
+}
+
+TranscriptionRequest native_item(const internal::MixedSpeechTextRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    return std::visit([&](const auto& typed) { return native_item(typed, options, rate); }, input);
+}
+
+template <class Item>
+std::vector<TranscriptionRequest> native_batch(Span<const Item> items, std::int32_t rate) {
+    std::vector<TranscriptionRequest> requests;
+    requests.reserve(items.size());
+    for (const auto& item : items)
+        requests.push_back(native_item(item.input, item.config, rate));
+    return requests;
+}
+
 } // namespace
 
 std::vector<internal::TaskInstance> CanaryPipeline::task_bindings() {
@@ -1429,61 +1461,35 @@ std::vector<internal::TaskInstance> CanaryPipeline::task_bindings() {
         internal::bind<internal::ISpeechTranslation>(*this, canary_config_fields),
         internal::bind<internal::IBatchSpeechTranscription>(*this, canary_config_fields),
         internal::bind<internal::IBatchSpeechTranslation>(*this, canary_config_fields),
+        internal::bind<internal::IMixedBatchSpeechToText>(*this, canary_config_fields),
     };
 }
 
 TextResult CanaryPipeline::run(const internal::SpeechTranscriptionRequest& request,
                                internal::ConfigView config) {
-    auto mono = extract_mono_pcm(request.audio, "transcription");
-    auto cfg = build_canary_config_from_view(config, TranscriptionTask::kTranscribe,
-                                             request.source_language, request.source_language,
-                                             request.audio.sample_rate);
-    return transcribe(mono.data(), static_cast<int32_t>(mono.size()), cfg);
+    auto item = native_item(request, config, mel_sampling_rate_);
+    return transcribe(item.audio_samples.data(), static_cast<int32_t>(item.audio_samples.size()),
+                      item.config);
 }
 
 TextResult CanaryPipeline::run(const internal::SpeechTranslationRequest& request,
                                internal::ConfigView config) {
-    auto mono = extract_mono_pcm(request.audio, "translation");
-    auto cfg = build_canary_config_from_view(config, TranscriptionTask::kTranslate,
-                                             request.source_language, request.target_language,
-                                             request.audio.sample_rate);
-    return transcribe(mono.data(), static_cast<int32_t>(mono.size()), cfg);
+    auto item = native_item(request, config, mel_sampling_rate_);
+    return transcribe(item.audio_samples.data(), static_cast<int32_t>(item.audio_samples.size()),
+                      item.config);
 }
 
 internal::BatchTextResult
 CanaryPipeline::run_batch(const internal::BatchSpeechTranscriptionRequest& request) {
-    if (request.items.empty()) {
-        return {};
-    }
-    std::vector<TranscriptionRequest> requests;
-    requests.reserve(request.items.size());
-    for (const auto& item : request.items) {
-        TranscriptionRequest req;
-        req.audio_samples = extract_mono_pcm(item.input.audio, "transcription");
-        req.config = build_canary_config_from_view(
-            item.config, TranscriptionTask::kTranscribe, item.input.source_language,
-            item.input.source_language, item.input.audio.sample_rate);
-        requests.push_back(std::move(req));
-    }
-    return transcribe_batch(requests);
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
 }
-
 internal::BatchTextResult
 CanaryPipeline::run_batch(const internal::BatchSpeechTranslationRequest& request) {
-    if (request.items.empty()) {
-        return {};
-    }
-    std::vector<TranscriptionRequest> requests;
-    requests.reserve(request.items.size());
-    for (const auto& item : request.items) {
-        TranscriptionRequest req;
-        req.audio_samples = extract_mono_pcm(item.input.audio, "translation");
-        req.config = build_canary_config_from_view(
-            item.config, TranscriptionTask::kTranslate, item.input.source_language,
-            item.input.target_language, item.input.audio.sample_rate);
-        requests.push_back(std::move(req));
-    }
-    return transcribe_batch(requests);
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
+}
+internal::BatchTextResult
+CanaryPipeline::run_batch(const internal::MixedBatchSpeechToTextRequest& request) {
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
 }
 
 } // namespace trtmc

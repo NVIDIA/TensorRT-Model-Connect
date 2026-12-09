@@ -35,6 +35,7 @@ class CanaryPipeline final : public internal::IModel,
                              public internal::ISpeechTranslation,
                              public internal::IBatchSpeechTranscription,
                              public internal::IBatchSpeechTranslation,
+                             public internal::IMixedBatchSpeechToText,
                              public ITranscription,
                              public IBatchTranscription {
   public:
@@ -51,6 +52,8 @@ class CanaryPipeline final : public internal::IModel,
     run_batch(const internal::BatchSpeechTranscriptionRequest& request) override;
     internal::BatchTextResult
     run_batch(const internal::BatchSpeechTranslationRequest& request) override;
+    internal::BatchTextResult
+    run_batch(const internal::MixedBatchSpeechToTextRequest& request) override;
 
     CanaryPipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<CanaryInferenceState> state, CanaryConfig canary_config,

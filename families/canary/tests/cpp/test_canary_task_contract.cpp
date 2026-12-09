@@ -158,9 +158,14 @@ class RecordingDecoderModule final : public trtmc::ITrtModule {
             step_in_seq = 0;
         }
         ++step_in_seq;
+        if (step_in_seq == 2)
+            source_token = token;
+        if (step_in_seq == 3)
+            translating = source_token != token;
         // Emit non-EOT token 1 on the last prompt step (step 4), then EOT token 2.
         if (step_in_seq == 4) {
-            logits = {0.0F, 10.0F, 0.0F, 0.0F};
+            logits =
+                translating ? std::vector<float>{0, 0, 0, 10} : std::vector<float>{0, 10, 0, 0};
         } else {
             logits = {0.0F, 0.0F, 10.0F, 0.0F};
         }
@@ -211,6 +216,8 @@ class RecordingDecoderModule final : public trtmc::ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
     int calls{0};
+    int source_token = -1;
+    bool translating = false;
     int step_in_seq{0};
     std::vector<float> logits;
 };
@@ -293,7 +300,7 @@ void test_canary_config_and_validation() {
 void test_task_bindings_and_schema() {
     auto pipeline = make_test_pipeline();
     const auto bindings = pipeline->task_bindings();
-    check(bindings.size() == 4, "all four semantic tasks bound");
+    check(bindings.size() == 5, "all five semantic tasks bound");
     for (const auto& binding : bindings) {
         check(binding.fields.size() == 10, "each task binding declares all 10 CLI config fields");
         const auto* max_toks =
@@ -436,6 +443,15 @@ void test_adapters_mono_stereo_defaults_and_range_checks() {
     const auto batch_tl_res = pipeline->run_batch(batch_translate);
     check(batch_tl_res.size() == 1 && batch_tl_res[0].text == "ok",
           "batch_speech_translation accepts item config");
+
+    check(trans_res.token_ids != mono_res.token_ids,
+          "ASR/translation must use different language prompts");
+    const trtmc::internal::MixedBatchSpeechToTextItem mixed[] = {{trans_req, {&item_cfg, 1}},
+                                                                 {mono_req, {}}};
+    const auto results = pipeline->run_batch(trtmc::internal::MixedBatchSpeechToTextRequest{mixed});
+    check(results.size() == 2 && results[0].token_ids == trans_res.token_ids &&
+              results[1].token_ids == mono_res.token_ids,
+          "mixed batch preserves item mode, config and output order");
 }
 
 } // namespace

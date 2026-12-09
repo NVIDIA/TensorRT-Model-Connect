@@ -147,6 +147,41 @@ int main(int argc, char** argv) {
     trtmc_result* res_btl = NULL;
     check(t_btl->run_batch(model, &btl_req, &res_btl, &err), api, &err, "batch_speech_translation");
 
+    const trtmc_api_header* h_mixed = NULL;
+    check(api->model_get_task_api(model, sv(TRTMC_TASK_MIXED_BATCH_SPEECH_TO_TEXT), 1, 0, &h_mixed,
+                                  &err),
+          api, &err, "get mixed speech batch");
+    if (!h_mixed || h_mixed->major != 1 || h_mixed->minor != 0 ||
+        h_mixed->byte_size < sizeof(trtmc_mixed_batch_speech_to_text_api_v1))
+        return 1;
+    const trtmc_mixed_batch_speech_to_text_api_v1* t_mixed =
+        (const trtmc_mixed_batch_speech_to_text_api_v1*)h_mixed;
+    const trtmc_mixed_batch_speech_to_text_item_v1 mixed_items[] = {
+        {.kind = TRTMC_SPEECH_TEXT_TRANSLATION, .input.translation = req_tl, .config = cfg},
+        {.kind = TRTMC_SPEECH_TEXT_TRANSCRIPTION, .input.transcription = req_tr, .config = cfg},
+    };
+    const trtmc_mixed_batch_speech_to_text_request_v1 mixed = {mixed_items, 2};
+    trtmc_result* res_mixed = NULL;
+    check(t_mixed->run_batch(model, &mixed, &res_mixed, &err), api, &err, "mixed speech batch");
+    uint64_t mixed_count = 0;
+    check(t_mixed->result_count(res_mixed, &mixed_count, &err), api, &err, "mixed result count");
+    if (mixed_count != 2)
+        return 1;
+    trtmc_text_result_view_v1 single_translation, mixed_translation, mixed_transcription;
+    check(t_tl->result_view(res_tl, &single_translation, &err), api, &err,
+          "single translation view");
+    check(t_mixed->result_item_view(res_mixed, 0, &mixed_translation, &err), api, &err,
+          "mixed translation view");
+    check(t_mixed->result_item_view(res_mixed, 1, &mixed_transcription, &err), api, &err,
+          "mixed transcription view");
+    if (single_translation.text.size != mixed_translation.text.size ||
+        view_before.text.size != mixed_transcription.text.size ||
+        memcmp(single_translation.text.data, mixed_translation.text.data,
+               single_translation.text.size) ||
+        memcmp(view_before.text.data, mixed_transcription.text.data, view_before.text.size))
+        return 1;
+    api->result_release(res_mixed);
+
     /* 5. Negative tests: unknown config, mistyped config, empty audio */
     trtmc_config_entry_v1 bad_key = item_entry;
     bad_key.name = sv("unknown_key");
