@@ -151,6 +151,27 @@ def _reference(model, image, case, output, noise):
         result.save(output)
 
 
+def _check_request_preflight(binary, runtime, bundle, source, tmp_path):
+    bad_image = tmp_path / "wrong-profile.png"
+    _make_input(bad_image, 256, 256)
+    bad_latents = tmp_path / "wrong-size.f32"
+    np.zeros(1, dtype="<f4").tofile(bad_latents)
+    # Wrong input geometry and replay length take precedence over conditioning.
+    incompatible_prompt = "<img><|image_2|></img>"
+    common = [
+        str(binary), "generate-image", str(bundle), "--runtime-root", str(runtime),
+        "--prompt", incompatible_prompt, "--output", str(tmp_path / "rejected.png"),
+    ]
+    for args, error in (
+        (["--image", str(bad_image)], "RGB image exactly matching the build profile"),
+        (["--image", str(source), "--initial-latents-raw", str(bad_latents)],
+         "initial latents need contiguous"),
+    ):
+        result = subprocess.run(common + args, text=True, capture_output=True, timeout=1800, check=False)
+        assert result.returncode != 0
+        assert error in result.stderr, result.stderr
+
+
 @pytest.mark.parametrize("case_name", sorted(CASES))
 @covers_variant(precision="bf16")
 @pytest.mark.gpu
@@ -174,6 +195,7 @@ def test_e2e(case_name, request, tmp_path):
     bundle = tmp_path / MANIFEST["bundle"]
     build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
                        precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"], image_height=h, image_width=w))
+    _check_request_preflight(binary, runtime, bundle, source, tmp_path)
     generator = torch.Generator("cpu").manual_seed(case["seed"])
     noise = torch.randn((1, 4, h // 8, w // 8), generator=generator, dtype=torch.float32).numpy()
     replay = tmp_path / "initial-latents.f32"

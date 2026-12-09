@@ -220,6 +220,23 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
         throw internal::ConfigError(
             "OmniGen needs 1–1000 steps, finite guidance in [0, 30], and a uint32 seed");
     const auto seed = static_cast<std::uint32_t>(seed_value);
+    const auto count = static_cast<std::size_t>(4) * (height_ / 8) * (width_ / 8);
+    std::vector<float> latent;
+    if (request.initial_latents.empty()) {
+        latent = gaussian_noise(count, seed);
+    } else {
+        if (request.initial_latents.size() != count)
+            throw std::invalid_argument(
+                "OmniGen initial latents need contiguous [1,4,H/8,W/8] values");
+        for (float value : request.initial_latents)
+            if (!std::isfinite(round_bf16(value)))
+                throw std::invalid_argument(
+                    "OmniGen initial latents need finite BF16-range values");
+        latent.assign(request.initial_latents.begin(), request.initial_latents.end());
+    }
+
+    auto pixels = preprocess(request.images[0]);
+
     const auto negative =
         *internal::config_get<std::string_view>(config, fields, "negative_prompt");
     if (negative.size() > 2048)
@@ -240,22 +257,6 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
     for (std::size_t i = 0; i < branches.size(); ++i)
         branches[i] = condition(std::move(prompts[i]), image_tokens_);
 
-    const auto count = static_cast<std::size_t>(4) * (height_ / 8) * (width_ / 8);
-    std::vector<float> latent;
-    if (request.initial_latents.empty()) {
-        latent = gaussian_noise(count, seed);
-    } else {
-        if (request.initial_latents.size() != count)
-            throw std::invalid_argument(
-                "OmniGen initial latents need contiguous [1,4,H/8,W/8] values");
-        latent.assign(request.initial_latents.begin(), request.initial_latents.end());
-        for (float value : latent)
-            if (!std::isfinite(round_bf16(value)))
-                throw std::invalid_argument(
-                    "OmniGen initial latents need finite BF16-range values");
-    }
-
-    auto pixels = preprocess(request.images[0]);
     const auto moments = run_engine(
         *encoder_, {{"pixels", {pixels.data(), {1, 3, height_, width_}, DType::kFloat32}}},
         "moments");
