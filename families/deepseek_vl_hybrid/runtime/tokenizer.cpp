@@ -374,19 +374,27 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
             throw std::invalid_argument("DeepSeek-VL Hybrid text must be valid UTF-8");
         index += static_cast<std::size_t>(length);
     }
+    std::vector<std::size_t> next;
+    next.reserve(added_.size());
+    for (const auto& token : added_)
+        next.push_back(text.find(token));
+
     std::vector<std::int32_t> ids;
-    while (!text.empty()) {
+    std::size_t offset = 0;
+    while (offset < text.size()) {
         auto position = text.size();
         std::size_t matched = 0;
         for (std::size_t index = 0; index < added_.size(); ++index) {
-            const auto found = text.find(added_[index]);
-            if (found < position || (found == position && found != std::string_view::npos &&
-                                     added_[index].size() > added_[matched].size())) {
-                position = found;
+            // Keep matches that the last token did not consume.
+            if (next[index] < offset)
+                next[index] = text.find(added_[index], offset);
+            if (next[index] < position ||
+                (next[index] == position && added_[index].size() > added_[matched].size())) {
+                position = next[index];
                 matched = index;
             }
         }
-        encode_plain(text.substr(0, position), ids, limit);
+        encode_plain(text.substr(offset, position - offset), ids, limit);
         if (position == text.size())
             break;
         if (added_bytes_[matched].empty())
@@ -395,7 +403,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
         if (ids.size() >= limit)
             throw std::invalid_argument("DeepSeek-VL Hybrid prompt exceeds its token budget");
         ids.push_back(kBosToken + static_cast<std::int32_t>(matched));
-        text.remove_prefix(position + added_[matched].size());
+        offset = position + added_[matched].size();
     }
     return ids;
 }

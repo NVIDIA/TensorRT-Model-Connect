@@ -21,12 +21,6 @@ target_link_libraries(test_deepseek_vl_hybrid_preprocessing PRIVATE nlohmann_jso
 # The premerge family job builds selected CTest targets against installed plugins.
 # The Python E2E also invokes these standalone SDK consumers.
 add_dependencies(test_deepseek_vl_hybrid_preprocessing test_deepseek_vl_hybrid_sdk_c test_deepseek_vl_hybrid_sdk_cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(test_deepseek_vl_hybrid_preprocessing PRIVATE -ffp-contract=fast)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    target_compile_options(test_deepseek_vl_hybrid_preprocessing PRIVATE -mfma)
-  endif()
-endif()
 add_test(NAME test_deepseek_vl_hybrid_preprocessing COMMAND test_deepseek_vl_hybrid_preprocessing)
 set_tests_properties(test_deepseek_vl_hybrid_preprocessing PROPERTIES LABELS "cpu")
 
@@ -49,3 +43,9 @@ add_dependencies(test_deepseek_vl_hybrid_preprocessing test_deepseek_vl_hybrid_i
 add_dependencies(trtmc_model_deepseek_vl_hybrid test_deepseek_vl_hybrid_image_probe)
 set_target_properties(test_deepseek_vl_hybrid_image_probe PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_deepseek_vl_hybrid_preprocessing PRIVATE -ffp-contract=fast)
+  target_compile_options(test_deepseek_vl_hybrid_image_probe PRIVATE -ffp-contract=fast)
+endif()

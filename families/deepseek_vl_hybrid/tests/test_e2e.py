@@ -102,7 +102,20 @@ def _check_tokenizer(checkpoint, native_build, question):
     executable = native_build / "test_deepseek_vl_hybrid_tokenizer_probe"
     assert executable.is_file()
     tokenizer_path = checkpoint / "tokenizer.json"
-    prompts = (PROMPT_PREFIX, question + PROMPT_SUFFIX, "mørk café øöú", "漢字 中文 ১২²", "   1")
+    prompts = (
+        PROMPT_PREFIX,
+        question + PROMPT_SUFFIX,
+        "mørk café øöú",
+        "漢字 中文 ১২²",
+        "   1",
+        "word  ",
+        "a\r\nb \n",
+        "x\vHello",
+        "y\u0085z\u2028 ",
+        "it's\u3000 ",
+        "ø" * 1400,
+        "öø" * 350 + " hello",
+    )
     sequences = [[token] for token in range(VOCAB)]
     sequences.extend(
         [[100000, 100002, 102399, 100001], [3032, 95, 4416], [100015, 76, 100002, 29380]]
