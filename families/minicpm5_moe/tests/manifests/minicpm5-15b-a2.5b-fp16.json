@@ -15,7 +15,17 @@
       "prompt": "Say hello in one short sentence.",
       "max_new_tokens": 8,
       "use_chat_template": true,
-      "enable_thinking": false
+      "enable_thinking": false,
+      "expected_continuation_token_ids": [
+        36417,
+        22,
+        1780,
+        571,
+        354,
+        1848,
+        447,
+        4619
+      ]
     }
   ],
   "max_sequence_length": 128,

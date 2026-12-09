@@ -48,6 +48,21 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
 _CASES = _load_cases()
 
 
+def test_minicpm5_pinned_case_checks_reference_token_ids() -> None:
+    case = _CASES["minicpm5-15b-a2.5b-fp16"][1]
+
+    assert case["expected_continuation_token_ids"] == [
+        36417,
+        22,
+        1780,
+        571,
+        354,
+        1848,
+        447,
+        4619,
+    ]
+
+
 def _csv_values(values: list[str]) -> set[str]:
     return {item.strip() for value in values for item in str(value).split(",") if item.strip()}
 
