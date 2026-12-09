@@ -3,6 +3,12 @@
 
 # Complete-network offload is family-owned and absent from native-only builds.
 if(TARGET TensorRTEdgeLLM::Core)
+  if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+    target_compile_definitions(trtmc_model_qwen3_5 PRIVATE TRTMC_QWEN35_EDGE_0121=1)
+    if(TARGET test_qwen3_5_recurrent_output_initializers)
+      target_compile_definitions(test_qwen3_5_recurrent_output_initializers PRIVATE TRTMC_QWEN35_EDGE_0121=1)
+    endif()
+  endif()
   set(_qwen35_sdk TensorRTEdgeLLM)
   target_compile_definitions(trtmc_model_qwen3_5 PRIVATE TRTMC_QWEN35_EDGE_012=1)
   if(TARGET test_qwen3_5_recurrent_output_initializers)

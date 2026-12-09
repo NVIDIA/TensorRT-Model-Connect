@@ -256,11 +256,15 @@ family's options. `trtmc qwen3_5 build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-Edge-enabled builds default to 0.12.0. To pin that SDK, configure
-`-DTRTMC_EDGELLM_RELEASE=0.12.0`, build with `--precision fp16`, and, if
-needed, supply `--edge-builder-python /absolute/path/to/python` to select
-a matching wheel or source installation. This does not replace the native SDK.
-The 2B, 4B and 9B ordinary FP16 text profiles, including their Base
+During migration, Edge-enabled builds default to 0.12.0. To select 0.12.1,
+configure a fresh build with `-DTRTMC_EDGELLM_RELEASE=0.12.1`, then build and
+install the SDK and matching Model Connect runner. Use `--precision fp16` and
+`--edge-builder-python /absolute/path/to/python` to select matching wheel- or
+source-installed Edge tools. The interpreter does not replace the native SDK;
+inspect the resulting bundle for `edge_llm.json` to distinguish offload from
+native fallback.
+
+With **0.12.0**, the 2B, 4B and 9B ordinary FP16 text profiles, including their Base
 checkpoints, passed the short reference and the greedy/sampled release checks.
 The 4B embedded MTP profile passed the short, long greedy and input-limit
 checks. The original 4B, 9B and 27B DFlash pairs passed the measured short
