@@ -234,6 +234,8 @@ distributed under the Apache License 2.0 with the rest of the project:
   CC0 1.0 as documented by [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
   Byte-identical to [the scikit-image v0.25.2 fixture](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/chelsea.png).
 
+- `families/focalnet/tests/data/chelsea.png` — byte-identical copy of the BiT-50 Chelsea fixture above.
+
 ## Project overview media
 
 The following project overview images and animation were supplied by the
