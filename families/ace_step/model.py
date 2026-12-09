@@ -115,6 +115,15 @@ def _validate_snapshot(root: Path) -> None:
             (root / file).read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys
         )
         if file == "text_encoder/config.json":
+            rope = actual.get("rope_parameters")
+            if rope is not None and (
+                not isinstance(rope, dict)
+                or rope.keys() != {"rope_type", "rope_theta"}
+                or rope["rope_type"] != "default"
+                or type(rope["rope_theta"]) not in (int, float)
+                or rope["rope_theta"] != _TEXT_CONFIG["rope_theta"]
+            ):
+                raise ValueError(f"unsupported ACE-Step checkpoint setting {file}:rope_parameters")
             actual = {**_TEXT_DEFAULTS, **actual}
             expected = {**_TEXT_DEFAULTS, **expected}
         for name, value in expected.items():

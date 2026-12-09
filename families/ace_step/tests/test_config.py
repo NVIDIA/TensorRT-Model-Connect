@@ -71,6 +71,21 @@ def test_text_settings_accept_reference_defaults_only(snapshot, key, unsupported
         _validate_snapshot(snapshot)
 
 
+def test_text_settings_reject_scaled_transformers_v5_rope(snapshot):
+    path = snapshot / "text_encoder/config.json"
+    config = json.loads(path.read_text())
+    for rope in (None, {"rope_type": "default", "rope_theta": 1000000}):
+        path.write_text(json.dumps(dict(config, rope_parameters=rope)))
+        _validate_snapshot(snapshot)
+    for rope in (
+        {"rope_type": "yarn", "rope_theta": 1000000, "factor": 2.0},
+        {"rope_type": "default", "rope_theta": 10000},
+    ):
+        path.write_text(json.dumps(dict(config, rope_parameters=rope)))
+        with pytest.raises(ValueError, match="rope_parameters"):
+            _validate_snapshot(snapshot)
+
+
 def test_tokenizer_helper_uses_native_directory(monkeypatch, tmp_path):
     from families.ace_step.tests.test_e2e import _tokenizer_helper
 
@@ -136,6 +151,21 @@ def test_tokenizer_rejects_invalid_layout_and_duplicate_records():
         validate_layout(dict(layout, added_tokens=[dict(token, single_word=True)]))
     with pytest.raises(ValueError, match="added token"):
         validate_layout(dict(layout, added_tokens=[token, token]))
+    with pytest.raises(ValueError, match="added token"):
+        validate_layout(dict(layout, added_tokens=[dict(token, id=257)]))
+    model = layout["model"]
+    base_vocab = dict(model["vocab"], **{"<base>": 256})
+    with pytest.raises(ValueError, match="added token"):
+        validate_layout(
+            dict(
+                layout,
+                model=dict(model, vocab=base_vocab),
+                added_tokens=[{"content": "<base>", "id": 257}],
+            )
+        )
+    del base_vocab[next(iter(model["vocab"]))]
+    with pytest.raises(ValueError, match="vocabulary IDs"):
+        validate_layout(dict(layout, model=dict(model, vocab=base_vocab)))
 
 
 @pytest.mark.trt
@@ -159,7 +189,11 @@ def test_native_tokenizer_validates_added_token_ids(tmp_path):
             [_tokenizer_helper(), path, caption], text=True, capture_output=True, timeout=30
         )
 
-    assert run([base, added]).returncode == 0
+    success = run([base, added, {"content": "<|endoftext|>", "id": 258}])
+    assert success.returncode == 0, success.stderr
+    ids = [int(token) for token in success.stdout.splitlines()]
+    assert [token for token in ids if token in (256, 257)] == [256, 257]
+    assert ids[-1] == 258
     for records, error in (
         ([base, added, added], "duplicate ACE-Step added token"),
         ([base, dict(added, id=258)], "reference assigns it 257"),
