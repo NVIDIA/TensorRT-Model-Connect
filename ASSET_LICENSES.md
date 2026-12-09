@@ -121,6 +121,7 @@ Byte-identical copies of that PNG are stored at:
 - `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
 - `families/edgetam/tests/data/test_img.png`
+- `families/edgetam_video/tests/data/test_img.png`
 - `families/eomt/tests/data/test_img.png`
 - `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`

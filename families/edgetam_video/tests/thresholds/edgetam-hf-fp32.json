@@ -1,0 +1,8 @@
+{
+  "threshold_overrides": {
+    "mask_iou_min": 0.999,
+    "logit_cosine_min": 0.99999,
+    "logit_mean_abs_max": 0.002,
+    "score_abs_max": 0.005
+  }
+}
