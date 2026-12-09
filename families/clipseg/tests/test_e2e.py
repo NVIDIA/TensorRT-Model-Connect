@@ -16,7 +16,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "clipseg"
-TASKS = frozenset({"text_prompted_segmentation"})
+TASKS = frozenset({"image_text_to_foreground_probability_map"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
@@ -90,7 +90,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -170,6 +170,20 @@ def _runtime() -> tuple[Path, Path]:
     assert torch.cuda.is_available(), f"selected {FAMILY} E2E requires CUDA"
     assert torch.cuda.device_count() >= 1, f"selected {FAMILY} E2E requires one GPU"
     return (binary, runtime_root)
+
+
+def _sdk_consumers(runtime_root):
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    targets = ("test_clipseg_sdk_c", "test_clipseg_sdk_cpp")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=600)
+    binaries = [native_build / target for target in targets]
+    for binary in binaries:
+        assert binary.is_file() and os.access(binary, os.X_OK), f"missing native executable: {binary}"
+    return binaries
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -280,6 +294,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
     binary, runtime_root = _runtime()
+    consumers = _sdk_consumers(runtime_root)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
@@ -289,6 +304,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     image = Image.open(_asset(case["test_image"])).convert("RGB")
     image_path = tmp_path / "native-input.png"
     image.save(image_path)
+    raw_image = tmp_path / "sdk-image.rgb"
+    raw_image.write_bytes(image.tobytes())
     # A reduced-precision case states its own bounds in the manifest: an absolute
     # probability tolerance and a floor on the IoU of the p > 0.5 masks. The defaults are
     # the fp32 bounds.
@@ -305,7 +322,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         },
     )
     masks = []
-    for sample, prompt in enumerate(case["prompts"]):
+    for sample, prompt in enumerate([case["prompt"], *case["additional_prompts"]]):
         record_evidence("inputs", {"sample": sample, "prompt": prompt, "image": image_path})
         inputs = processor(
             text=[prompt], images=image, padding="max_length", max_length=77, return_tensors="pt"
@@ -329,6 +346,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert [actual["height"], actual["width"]] == list(expected.shape)
         values = np.asarray(actual["masks"], dtype=np.float32).reshape(expected.shape)
         record_evidence("native", {"sample": sample, "prompt": prompt, "masks": values})
+        for consumer in consumers:
+            path = tmp_path / f"{sample}-{consumer.name}.f32"
+            command = [str(consumer), str(bundle), str(runtime_root), str(raw_image),
+                       str(image.height), str(image.width), prompt, str(path)]
+            with evidence_stage("sdk"):
+                completed = subprocess.run(command, capture_output=True, text=True, timeout=300)
+                assert completed.returncode == 0, completed.stderr
+                dimensions = tuple(map(int, completed.stdout.strip().splitlines()[-1].split()))
+                assert dimensions == expected.shape
+                sdk_values = np.fromfile(path, dtype=np.float32).reshape(dimensions)
+                np.testing.assert_array_equal(sdk_values, values)
+                record_evidence("commands", {"argv": command})
         record_evidence(
             "reference",
             {"mode": "hf_transformers", "sample": sample, "prompt": prompt, "masks": expected},
