@@ -20,6 +20,7 @@ from tensorrt_model_connect.build import cmake_prefixes, detect_local_platform, 
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -92,7 +93,7 @@ def installed_package(target: dict) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if package["version"] in {"0.12.0", "0.12.1"} else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -136,7 +137,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, o
         "from importlib.metadata import version; from importlib.util import find_spec; "
         "assert version('transformers') == '5.17.0'; "
         f"assert find_spec('{module}') is not None; "
-        if version == "0.12.0" else f"from {module} import main; "
+        if version in {"0.12.0", "0.12.1"} else f"from {module} import main; "
     )
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
@@ -353,7 +354,7 @@ def prepare(
     parallel = request.tensor_parallel_size
     if parallel not in (1, 2) or (parallel == 2 and variant is not None):
         raise ValueError("Qwen3.5 Edge TP2 requires non-speculative generation")
-    current = package["version"] == "0.12.0"
+    current = package["version"] in {"0.12.0", "0.12.1"}
     config = raw.get("text_config", raw)
     quantization = checkpoint_quantization(Path(request.model_dir), raw)
     # The released direct builder recursively resolves the tied NVFP4 output head.
