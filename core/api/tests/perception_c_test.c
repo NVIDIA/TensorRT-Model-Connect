@@ -362,6 +362,14 @@ static void foreground_probability(const char* root, const trtmc_load_options_v1
     checked(task->run(model, &request, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
             "empty mask query rejected");
     request.text = str("bird");
+    const float invalid[] = {NAN, INFINITY, -0.01F, 1.01F};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        pixels[0] = invalid[i];
+        checked(task->run(model, &request, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+                "invalid float RGB rejected at the public boundary");
+        check(result == NULL, "no result returned for invalid RGB");
+    }
+    pixels[0] = 0;
     checked(task->run(model, &request, NULL, &result, &error), TRTMC_OK, &error,
             "C foreground probability run");
     api->model_release(model);
