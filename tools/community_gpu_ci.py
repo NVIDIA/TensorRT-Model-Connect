@@ -38,6 +38,7 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
+    allow_missing_config_json: bool = False
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -91,12 +92,17 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
+    has_checkpoint = False
+    allow_missing_config_json = True
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
         try:
             manifest: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
             if manifest.get("family") != family:
                 raise ValueError("family does not match its owner directory")
+            manifest_allows_missing_config = manifest.get("allow_missing_config_json", False)
+            if not isinstance(manifest_allows_missing_config, bool):
+                raise ValueError("allow_missing_config_json must be a boolean")
             manifest_cases = manifest["testcases"]
             if not isinstance(manifest_cases, list):
                 raise ValueError("testcases must be a list")
@@ -117,6 +123,8 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
+                has_checkpoint = True
+                allow_missing_config_json &= manifest_allows_missing_config
             if selected_cases:
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
@@ -160,6 +168,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
+        allow_missing_config_json=has_checkpoint and allow_missing_config_json,
     )
 
 
@@ -168,6 +177,14 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
+    checkpoints = {checkpoint for plan in plans for checkpoint in plan.checkpoints}
+    required_config = {
+        checkpoint
+        for plan in plans
+        if not plan.allow_missing_config_json
+        for checkpoint in plan.checkpoints
+    }
+    allowed_missing_config = checkpoints - required_config
     for repo_id, requested_revision in sorted(
         {checkpoint for plan in plans for checkpoint in plan.checkpoints},
         key=lambda item: (item[0], item[1] or ""),
@@ -187,7 +204,18 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
+        if (repo_id, requested_revision) not in allowed_missing_config and not (
+            snapshot / "config.json"
+        ).is_file():
+            raise CiError(f"staged checkpoint {repo_id}@{resolved} is missing config.json")
         print(f"Staged checkpoint {repo_id}@{resolved}")
+
+
+def _checkpoint_environment(family: str, environment: dict[str, str]) -> dict[str, str]:
+    result = dict(environment)
+    if family == "voice_isolator":
+        result.pop("TRTMC_VOICE_ISOLATOR_MODEL_DIR", None)
+    return result
 
 
 class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -391,24 +419,27 @@ def run(repository: Path, env: dict[str, str]) -> None:
             runtime_root = _runtime_root(build, plan, repository)
             _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
-            runtime_env = {
-                **checkpoint_env,
-                **external_env,
-                "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
-                "HF_HUB_OFFLINE": "1",
-                "TRANSFORMERS_OFFLINE": "1",
-                "PYTHONPATH": ":".join(
-                    (
-                        str(repository / "core/builder"),
-                        str(repository / "apps/benchmark"),
-                        str(repository),
-                    )
-                ),
-                "TRTMC_BINARY": str(build / "trtmc"),
-                "TRTMC_RUNTIME_ROOT": str(runtime_root),
-                "TRTMC_NATIVE_BUILD_DIR": str(build),
-                "TRTMC_E2E_TIMEOUT": env.get("TRTMC_E2E_TIMEOUT", "40m"),
-            }
+            runtime_env = _checkpoint_environment(
+                plan.family,
+                {
+                    **checkpoint_env,
+                    **external_env,
+                    "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
+                    "HF_HUB_OFFLINE": "1",
+                    "TRANSFORMERS_OFFLINE": "1",
+                    "PYTHONPATH": ":".join(
+                        (
+                            str(repository / "core/builder"),
+                            str(repository / "apps/benchmark"),
+                            str(repository),
+                        )
+                    ),
+                    "TRTMC_BINARY": str(build / "trtmc"),
+                    "TRTMC_RUNTIME_ROOT": str(runtime_root),
+                    "TRTMC_NATIVE_BUILD_DIR": str(build),
+                    "TRTMC_E2E_TIMEOUT": env.get("TRTMC_E2E_TIMEOUT", "40m"),
+                },
+            )
             E2ERunner(CiContext(repository, runtime_env))._run(
                 (plan.family,),
                 plan.testcases,

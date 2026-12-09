@@ -2,6 +2,7 @@
   "name": "voice-isolator-v1-offline",
   "hf_id": "inworld/voice-isolator",
   "hf_revision": "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",
+  "allow_missing_config_json": true,
   "family": "voice_isolator",
   "task": "speech_to_speech",
   "precision": "fp32",

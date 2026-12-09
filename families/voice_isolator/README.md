@@ -22,7 +22,10 @@ Discovery uses the official snapshot's exact `denoiser.safetensors` and
 `denoiser_realtime.safetensors` sentinels. Keep both filenames in a complete
 local snapshot; the builder reads only the offline weights. It validates their
 embedded metadata and exact configuration rather than matching the repository
-name or using source-code defaults.
+name or using source-code defaults. The Community GPU manifest opts this family
+out of the runner's default `config.json` staging check because the pinned
+checkpoint contains weights without a Transformers config; family-owned
+checkpoint validation remains strict.
 
 ## Build and run
 
