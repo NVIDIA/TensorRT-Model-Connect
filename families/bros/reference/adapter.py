@@ -14,16 +14,16 @@ LEGACY_KEY_MAPPING = {
 }
 
 
-def _optional_token_inputs(request: Mapping[str, Any], token_count: int):
+def _optional_token_inputs(request: Mapping[str, Any], token_count: int, error: type[Exception]):
     for key in ("attention_mask", "token_type_ids"):
         if key not in request:
             continue
         values = request[key]
         if not isinstance(values, (list, tuple)):
-            raise ValueError(f"{key} must be an array")
+            raise error(f"{key} must be an array")
         if values:
             if len(values) != token_count:
-                raise ValueError(f"{key} must have one value per token")
+                raise error(f"{key} must have one value per token")
             yield key, values
 
 
@@ -48,7 +48,7 @@ class Adapter:
             "input_ids": torch.tensor([token_ids], dtype=torch.long, device=self.spec.device),
             "bbox": torch.tensor([boxes], dtype=self.spec.dtype, device=self.spec.device),
         }
-        for key, values in _optional_token_inputs(request, len(token_ids)):
+        for key, values in _optional_token_inputs(request, len(token_ids), self.host.Error):
             inputs[key] = torch.tensor([values], dtype=torch.long, device=self.spec.device)
         output, model_ms = self.host.timed(lambda: self.model(**inputs))
         tokens = output.last_hidden_state[0].detach().float().cpu().numpy()

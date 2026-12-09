@@ -66,8 +66,11 @@ def test_rejects_checkpoint_geometry_that_runtime_cannot_load(tmp_path, field, v
 def test_reference_optional_token_inputs(key):
     from families.bros.reference.adapter import _optional_token_inputs
 
-    assert dict(_optional_token_inputs({}, 2)) == dict(_optional_token_inputs({key: []}, 2)) == {}
-    assert dict(_optional_token_inputs({key: [1, 0]}, 2)) == {key: [1, 0]}
+    class RequestError(RuntimeError):
+        pass
+
+    assert dict(_optional_token_inputs({}, 2, RequestError)) == dict(_optional_token_inputs({key: []}, 2, RequestError)) == {}
+    assert dict(_optional_token_inputs({key: [1, 0]}, 2, RequestError)) == {key: [1, 0]}
     for invalid in ([1], "", {}, None):
-        with pytest.raises(ValueError, match=key):
-            dict(_optional_token_inputs({key: invalid}, 2))
+        with pytest.raises(RequestError, match=key):
+            dict(_optional_token_inputs({key: invalid}, 2, RequestError))
