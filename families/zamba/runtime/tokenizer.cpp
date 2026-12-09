@@ -249,6 +249,7 @@ Tokenizer::Tokenizer(std::string_view json_text, std::int32_t model_vocab_size,
     if (!root.contains("added_tokens") || !root.at("added_tokens").is_array())
         throw std::invalid_argument("Zamba tokenizer missing added_tokens");
     is_special_.assign(base_count, false);
+    added_token_trie_.emplace_back();
     std::unordered_set<std::string> seen_added;
     std::int32_t next_id = static_cast<std::int32_t>(base_count);
     for (const auto& item : root.at("added_tokens")) {
@@ -280,16 +281,18 @@ Tokenizer::Tokenizer(std::string_view json_text, std::int32_t model_vocab_size,
             max_token_bytes_ = std::max(max_token_bytes_, content.size());
             ++next_id;
         }
-        added_tokens_.push_back({content, id, special});
+        std::size_t node = 0;
+        for (unsigned char byte : content) {
+            const auto [edge, inserted] =
+                added_token_trie_[node].children.try_emplace(byte, added_token_trie_.size());
+            node = edge->second;
+            if (inserted)
+                added_token_trie_.emplace_back();
+        }
+        added_token_trie_[node].id = id;
     }
     if (static_cast<std::int32_t>(id_to_token_.size()) > model_vocab_size)
         throw std::invalid_argument("Zamba total vocabulary exceeds model embedding rows");
-
-    // Sort added tokens longest-first so ties at the same position match the longest token.
-    std::sort(added_tokens_.begin(), added_tokens_.end(),
-              [](const AddedToken& a, const AddedToken& b) {
-                  return a.content.size() > b.content.size();
-              });
 
     token_byte_value_.assign(id_to_token_.size(), -1);
     for (std::size_t i = 0; i < id_to_token_.size(); ++i) {
@@ -495,23 +498,27 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
                                          : remaining * max_token_bytes_;
         if (cursor - seg_start > span_cap)
             throw std::invalid_argument("Zamba prompt exceeds the token budget");
-        const AddedToken* matched = nullptr;
-        const char lead = text[cursor];
-        for (const auto& tok : added_tokens_) {
-            if (!tok.content.empty() && tok.content[0] == lead &&
-                cursor + tok.content.size() <= text.size() &&
-                text.substr(cursor, tok.content.size()) == tok.content) {
-                matched = &tok;
+        std::int32_t matched_id = -1;
+        std::size_t match_end = cursor;
+        std::size_t node = 0;
+        for (std::size_t end = cursor; end < text.size(); ++end) {
+            const auto& children = added_token_trie_[node].children;
+            const auto edge = children.find(static_cast<unsigned char>(text[end]));
+            if (edge == children.end())
                 break;
+            node = edge->second;
+            if (added_token_trie_[node].id >= 0) {
+                matched_id = added_token_trie_[node].id;
+                match_end = end + 1;
             }
         }
-        if (matched != nullptr) {
+        if (matched_id >= 0) {
             if (cursor > seg_start)
                 encode_bpe_segment(text.substr(seg_start, cursor - seg_start), ids, max_tokens);
             if (ids.size() >= max_tokens)
                 throw std::invalid_argument("Zamba prompt exceeds the token budget");
-            ids.push_back(matched->id);
-            cursor += matched->content.size();
+            ids.push_back(matched_id);
+            cursor = match_end;
             seg_start = cursor;
         } else {
             ++cursor;

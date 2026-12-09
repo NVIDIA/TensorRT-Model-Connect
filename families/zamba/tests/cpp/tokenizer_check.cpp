@@ -167,6 +167,25 @@ void run_unit_tests() {
     require(split_ids.size() == 5 && split_ids[0] == 1 && split_ids[2] == 2,
             "added token must split segments");
 
+    // The longer token must win at the same offset, even when the shorter one is listed first.
+    Json overlapping = spec;
+    const auto first_added = static_cast<std::int32_t>(overlapping["model"]["vocab"].size());
+    auto add_token = [&](const char* text, std::int32_t id) {
+        overlapping["added_tokens"].push_back({{"id", id},
+                                               {"content", text},
+                                               {"single_word", false},
+                                               {"lstrip", false},
+                                               {"rstrip", false},
+                                               {"normalized", false},
+                                               {"special", false}});
+    };
+    add_token("<prefix", first_added);
+    add_token("<prefix-long>", first_added + 1);
+    const Tokenizer overlap(overlapping.dump(), 512, 1);
+    require(overlap.encode("<prefix-long><prefix", 2, false) ==
+                std::vector<std::int32_t>{first_added + 1, first_added},
+            "leftmost longest added-token matches must be preserved");
+
     // Byte fallback on unknown UTF-8 glyph (中 = E4 B8 AD) and malformed UTF-8 (FF, E4 B8).
     const auto zh_ids = tok.encode("\xE4\xB8\xAD", 32, false);
     require(zh_ids.size() == 4, "metaspace + 3 UTF-8 bytes for unknown glyph");

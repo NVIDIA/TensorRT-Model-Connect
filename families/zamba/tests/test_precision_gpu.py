@@ -43,9 +43,26 @@ def test_overflow_and_accumulation():
     dt_zero = graph.add_input("dt_zero", trt.float32, tuple(zero_dt.shape))
     update, _ = _recurrent_state(net, zero, dt_zero, zero, unit, a_log, zero, state_in, half)
 
-    q = torch.tensor([[[[1e25, 2, 0, 0], [1e25, 2, 0, 0]]]], dtype=torch.bfloat16, device="cuda")
+    drive_x = torch.tensor([2.0**126, 0.0, 3.0], device="cuda").reshape(3, 1, 1)
+    drive_b = torch.tensor([0.0, 2.0**126, 2.0], device="cuda").reshape(3, 1, 1)
+    drive_x_in = graph.add_input("drive_x", trt.float32, tuple(drive_x.shape))
+    drive_b_in = graph.add_input("drive_b", trt.float32, tuple(drive_b.shape))
+    _, drive_state = _recurrent_state(
+        net, drive_x_in, net.scalar(4.25, 3), drive_b_in, unit, zero, zero, zero, half
+    )
+
+    q = torch.tensor(
+        [[[[1e25, 2, 0, 0], [1e25, 2, 0, 0]], [[2.0**100, 2, 0, 0], [2.0**100, 2, 0, 0]]]],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
     k = torch.tensor(
-        [[[[1e16, 0, 0, 0], [2e16, 0, 0, 0], [4e16, 0, 0, 0]]]],
+        [
+            [
+                [[1e16, 0, 0, 0], [2e16, 0, 0, 0], [4e16, 0, 0, 0]],
+                [[0, 2, 2.0**100, 0], [0, 0, 2.0**100, 0], [2.0**100, 0, 0, 0]],
+            ]
+        ],
         dtype=torch.bfloat16,
         device="cuda",
     )
@@ -54,6 +71,7 @@ def test_overflow_and_accumulation():
         dtype=torch.bfloat16,
         device="cuda",
     )
+    v = v.repeat(1, 2, 1, 1)
     q_in, k_in, v_in = (
         graph.add_input(name, trt.bfloat16, tuple(x.shape))
         for name, x in (("q", q), ("k", k), ("v", v))
@@ -62,7 +80,7 @@ def test_overflow_and_accumulation():
     active_rows = torch.tensor([[[[[True], [True], [False]]]]])
     attended = _attention(
         net,
-        SimpleNamespace(heads=1, head_dim=4),
+        SimpleNamespace(heads=2, head_dim=4),
         q_in,
         k_in,
         v_in,
@@ -70,6 +88,7 @@ def test_overflow_and_accumulation():
     )
     outputs = {
         "attention": net.cast(attended, trt.float32),
+        "drive_state": drive_state,
         "norm": net.cast(net.rms_norm(rms_in, rhs, 1e-5), trt.float32),
         "softplus": net.stable_softplus_fp32(dt_in),
         "update": update,
@@ -97,6 +116,8 @@ def test_overflow_and_accumulation():
         "linear_in": linear_data,
         "a_log": a_log_gpu,
         "dt_zero": zero_dt,
+        "drive_x": drive_x,
+        "drive_b": drive_b,
         "q": q,
         "k": k,
         "v": v,
@@ -123,7 +144,21 @@ def test_overflow_and_accumulation():
 
     assert torch.isnan((-a_log_gpu.exp() * zero_dt).exp()).all()
     plain_scores = (q.float() @ k.float().transpose(-1, -2)) / 2**0.5
-    assert torch.isinf(plain_scores[..., :2]).all()
+    assert torch.isinf(plain_scores[:, 0, ..., :2]).all()
+    q_disjoint = q[:, 1].float()
+    k_disjoint = k[:, 1, :2].float()
+    old_scores = (q_disjoint / q_disjoint.abs().amax(-1, keepdim=True)) @ (
+        k_disjoint / k_disjoint.abs().amax(-1, keepdim=True)
+    ).transpose(-1, -2)
+    assert torch.count_nonzero(old_scores) == 0
+    assert torch.isnan(((drive_x * 4.25) * drive_b)[0]).all()
+    assert torch.isnan(((drive_b * 4.25) * drive_x)[1]).all()
+    torch.testing.assert_close(
+        buffers["drive_state"].flatten(),
+        torch.tensor([0.0, 0.0, 25.5], device="cuda"),
+        atol=0,
+        rtol=0,
+    )
     mask_gpu = masks.reshape(1, 1, 2, 3).to("cuda")
     reference_scores = (q.double() @ k.double().transpose(-1, -2)) / 2**0.5
     reference_attention = (

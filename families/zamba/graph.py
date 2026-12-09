@@ -258,9 +258,12 @@ def _attention(
         net.matmul(q_norm, k_norm, transpose_b=True), net.scalar(1.0 / divisor, 5)
     )
 
-    # Path 1: restore each key's own scale (unit_scores * q_scale) * k_scale_t directly so large
-    # scale ratios between keys (e.g. Q=[1e25,2,0,0], K0=[0,2,0,0], K1=[0,0,1e25,0]) never
-    # underflow finite scores before restoration.
+    # Recover finite scores directly when normalization would erase small products
+    # between otherwise large, non-overlapping vectors. Out-of-range direct scores
+    # still use the rescaled paths below.
+    direct_scores = net.mul(
+        net.matmul(q_fp32, k_fp32, transpose_b=True), net.scalar(1.0 / divisor, 5)
+    )
     score_cap = net.scalar(1.0e30, 5)
     score_floor = net.scalar(-1.0e30, 5)
     s_q = net.binary(
@@ -273,6 +276,12 @@ def _attention(
         score_floor,
         trt.ElementWiseOperation.MAX,
     )
+    direct_in_range = net.binary(
+        net.network.add_unary(direct_scores, trt.UnaryOperation.ABS).get_output(0),
+        score_cap,
+        trt.ElementWiseOperation.LESS,
+    )
+    finite_raw = net.network.add_select(direct_in_range, direct_scores, finite_raw).get_output(0)
     finite_masked = net.network.add_select(
         mask, finite_raw, net.scalar(_MASKED_SCORE, 5)
     ).get_output(0)
@@ -342,7 +351,16 @@ def _recurrent_state(net, x, dt, b, c, a_log, skip, previous, gate):
     exponent = net.network.add_unary(net.add(log_dt, a_log), trt.UnaryOperation.EXP).get_output(0)
     neg_exponent = net.network.add_unary(exponent, trt.UnaryOperation.NEG).get_output(0)
     decay = net.network.add_unary(neg_exponent, trt.UnaryOperation.EXP).get_output(0)
-    drive = net.mul(net.mul(dt, x), b)
+    # Match the reference discretization and preserve exact zero factors even
+    # if the product of the other factors overflows.
+    zero = net.scalar(0.0, 3)
+    eq = trt.ElementWiseOperation.EQUAL
+    has_zero = net.binary(
+        net.binary(net.binary(dt, zero, eq), net.binary(b, zero, eq), trt.ElementWiseOperation.OR),
+        net.binary(x, zero, eq),
+        trt.ElementWiseOperation.OR,
+    )
+    drive = net.network.add_select(has_zero, zero, net.mul(net.mul(dt, b), x)).get_output(0)
     present = net.add(net.mul(decay, previous), drive)
     readout = net.add(_sum(net, net.mul(present, c), 2), net.mul(x, skip))
     return net.mul(readout, net.silu_fp32(gate)), present

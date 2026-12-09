@@ -29,10 +29,9 @@ class Tokenizer {
     std::int32_t bos_id() const noexcept { return bos_id_; }
 
   private:
-    struct AddedToken {
-        std::string content;
-        std::int32_t id;
-        bool special;
+    struct AddedTokenNode {
+        std::unordered_map<unsigned char, std::size_t> children;
+        std::int32_t id = -1;
     };
 
     void encode_bpe_segment(std::string_view segment, std::vector<std::int32_t>& out,
@@ -44,7 +43,7 @@ class Tokenizer {
     std::vector<std::int16_t> token_byte_value_;
     std::array<std::int32_t, 256> byte_token_ids_{};
     std::unordered_map<std::uint64_t, std::pair<std::int32_t, std::int32_t>> merges_;
-    std::vector<AddedToken> added_tokens_;
+    std::vector<AddedTokenNode> added_token_trie_;
     std::size_t max_token_bytes_ = 1;
     std::int32_t bos_id_ = 0;
 };
