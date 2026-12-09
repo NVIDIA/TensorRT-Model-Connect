@@ -49,6 +49,8 @@ std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<cha
 } // namespace trtmc::depth_anything
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IImageToRelativeDepth::kTask)
+        throw std::invalid_argument("depth_anything requires an image_to_relative_depth bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("depth_anything does not support --kv-cache-size");
     const auto config_data = trtmc::depth_anything::require_section(context.reader, "runtime.json");

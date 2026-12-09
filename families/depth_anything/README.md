@@ -4,7 +4,11 @@ This family builds Depth Anything V2 monocular depth models
 (`depth-anything/Depth-Anything-V2-Small-hf` in the manifests, fp16, and
 `Depth-Anything-V2-Base-hf` for NVFP4; base and large build from the same code
 path) as one TensorRT engine for the
-`monocular_depth` task. The graph is a DINOv2 ViT backbone that feeds a DPT
+`image_to_relative_depth` v1.0 Task. Rebuild older `monocular_depth` bundles.
+The public C and C++ interfaces accept one host RGB image (uint8 in [0,255] or float32 in
+[0,1]) and return the checkpoint's relative depth scores as a float32 matrix
+aligned to the original image. Larger scores indicate nearer points in that image. The Task declares no runtime configuration.
+The CLI command is `trtmc depth BUNDLE --image FILE`. The graph is a DINOv2 ViT backbone that feeds a DPT
 convolution neck and head. Precision fp32 (default) or fp16.
 
 ## Quantization

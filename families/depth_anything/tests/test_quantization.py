@@ -383,7 +383,7 @@ def _request(tmp_path: Path, **overrides) -> BuildRequest:
         "model_dir": tmp_path,
         "output_path": tmp_path / "b",
         "family": "depth_anything",
-        "task": "monocular_depth",
+        "task": "image_to_relative_depth",
         "precision": "fp16",
         "quantization": "fp8",
     }
