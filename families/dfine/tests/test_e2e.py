@@ -13,7 +13,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_allclose_comparison, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/dfine-xlarge-obj365.json").read_text())
 
@@ -132,10 +132,11 @@ def reference(root, images):
     return processor, results
 
 
-def compare_detections(actual, expected, case):
+def compare_detections(actual, expected, case, label):
     assert len(actual) == len(expected["scores"])
     assert all(actual[i]["score"] >= actual[i + 1]["score"] for i in range(len(actual) - 1))
     unused = set(range(len(expected["scores"])))
+    matches = []
     for value in actual:
         choices = [i for i in unused if int(expected["labels"][i]) == value["class_id"]]
         assert choices, "native detector returned an unmatched class"
@@ -147,7 +148,17 @@ def compare_detections(actual, expected, case):
             value["score"], expected["scores"][index], atol=case["score_atol"], rtol=0
         )
         unused.remove(index)
+        matches.append(index)
     assert not unused
+    if matches and evidence_enabled():
+        record_allclose_comparison(
+            f"{label} detection boxes (pixels)", [item["box"] for item in actual],
+            expected["boxes"][matches], atol=case["pixel_box_atol"], rtol=0,
+        )
+        record_allclose_comparison(
+            f"{label} detection scores", [item["score"] for item in actual],
+            expected["scores"][matches], atol=case["score_atol"], rtol=0,
+        )
 
 
 def _match_queries(boxes, logits, reference_boxes, reference_logits, case):
@@ -195,8 +206,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
     images = fixtures()
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "operation": "batch"})
+    if evidence_enabled():
+        image_files = []
+        for index, image in enumerate(images):
+            path = tmp_path / f"batch-input-{index}.png"
+            try:
+                Image.fromarray(image).save(path)
+            except (OSError, ValueError) as error:
+                record_evidence("input_preview_error", {"sample": index, "reason": str(error)})
+            else:
+                image_files.append(path)
+        record_evidence("inputs", {"media": image_files})
     check_preprocessing(RTDetrImageProcessor.from_pretrained(root), images, native_build, tmp_path)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -207,6 +229,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     )
     with evidence_stage("reference"):
         _, expected = reference(root, images)
+    record_evidence("reference", [
+        {key: item[key] for key in ("boxes", "labels", "scores")} for item in expected
+    ])
     assert len(expected[0]["scores"]) > 0
     for i, item in enumerate(expected):
         np.savez(
@@ -262,14 +287,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
+        record_evidence("native", actual)
     assert len(actual) == len(expected)
-    for item, wanted, image in zip(actual, expected, images):
+    for index, (item, wanted, image) in enumerate(zip(actual, expected, images)):
         assert (item["height"], item["width"]) == image.shape[:2]
-        compare_detections(item["boxes"], wanted, case)
+        compare_detections(item["boxes"], wanted, case, f"Batch image {index}")
     assert actual[0] == actual[-1]
     image_file = tmp_path / "input.png"
     Image.fromarray(images[0]).save(image_file)
     with evidence_stage("cli"):
+        record_evidence("inputs", {"operation": "cli", "media": [image_file]})
+        record_evidence("native", None)
+        record_evidence("reference", {key: expected[0][key] for key in ("boxes", "labels", "scores")})
         command = [
             os.environ["TRTMC_BINARY"],
             "detect",
@@ -281,6 +310,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         cli = json.loads(result.stdout.strip().splitlines()[-1])
+        record_evidence("native", cli)
         boxes = np.asarray(cli["boxes"]).reshape(-1, 4)
         compare_detections(
             [
@@ -289,6 +319,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             ],
             expected[0],
             case,
+            "CLI",
         )
         record_evidence("commands", {"argv": command})
-    record_evidence("native", actual)

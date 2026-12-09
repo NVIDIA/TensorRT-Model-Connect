@@ -248,7 +248,7 @@ def _assert_parity(native, reference, case: dict) -> None:
 def test_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence(
-        "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / "data" / case["test_image"]}
+        "inputs", {"manifest": manifest, "case": case, "image": _asset(case["test_image"])}
     )
     record_evidence(
         "thresholds",

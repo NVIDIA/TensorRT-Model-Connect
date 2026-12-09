@@ -303,7 +303,6 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
         )
         assert abs(float(detection["score"]) - float(reference[best_match]["score"])) <= 0.05
         matched.add(best_match)
-        record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
         record_reference_comparison(
             "Matched detection",
             detection,
@@ -390,6 +389,11 @@ def _assert_encoder_memory(model_dir: Path, manifest: dict, case: dict) -> None:
     assert np.isfinite(actual).all(), "encoder memory has non-finite values"
     error = float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
     bound = float(case["max_memory_error"])
+    record_reference_comparison(
+        "Encoder memory against the FP32 reference", actual, expected,
+        [{"name": "encoder_memory_relative_l2", "scope": "independent_reference",
+          "actual": error, "operator": "<=", "expected": bound, "passed": error <= bound}],
+    )
     assert error <= bound, f"encoder memory relative error {error:.4f} > {bound}"
 
 
@@ -398,7 +402,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence(
         "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / case["test_image"]}
     )
-    record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
+    record_evidence(
+        "thresholds",
+        {
+            "min_parity_score": case.get("min_parity_score", 0.0),
+            "min_box_iou": 0.5,
+            "max_score_error": 0.05,
+            **({"max_memory_error": case["max_memory_error"]} if "max_memory_error" in case else {}),
+        },
+    )
     model_dir = _model_dir(manifest)
     record_evidence(
         "checkpoint",

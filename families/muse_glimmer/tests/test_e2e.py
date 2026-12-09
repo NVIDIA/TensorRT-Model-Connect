@@ -231,6 +231,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     for thinking in (default, not default):
         request_case = {**case, "enable_thinking": thinking}
         mode = "thinking" if thinking else "direct"
+        record_evidence("native", None)
         record_evidence("inputs", {"manifest": manifest, "case": request_case})
         record_evidence("reference", {
             "mode": "contract_only",

@@ -226,7 +226,8 @@ def test_detection_captions_name_the_operation_and_source_image(tmp_path, operat
         assert recorder.data["detection_view_summary"][role]["operation"] == operation
 
 
-def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypatch, fp8):
     import json
     import sys
     from types import SimpleNamespace
@@ -238,7 +239,11 @@ def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypat
     Image.new("RGB", (120, 100), "white").save(image)
     manifest = {"name": "report", "family": "yolov8", "hf_id": "example/model", "task": "image_to_boxes",
                 "bundle": "model.bundle", "precision": "fp32", "max_sequence_length": 1, "tensor_parallel_size": 1}
-    monkeypatch.setattr(e2e, "CASES", {"report": (manifest, {"name": "report"})})
+    case = {"name": "report"}
+    if fp8:
+        manifest["quantization"] = "fp8"
+        case.update(fp8_near_tie_margin=0.05, fp8_min_box_iou=0.9, fp8_max_score_error=0.02)
+    monkeypatch.setattr(e2e, "CASES", {"report": (manifest, case)})
     monkeypatch.setattr(e2e, "_required_path", lambda value, label: tmp_path / "binary" if label == "TRTMC_BINARY" else tmp_path)
     monkeypatch.setattr(e2e, "_model_dir", lambda *args: tmp_path)
     monkeypatch.setattr(e2e, "_asset", lambda *args: image)
@@ -250,7 +255,8 @@ def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypat
     def run(command, **kwargs):
         calls.append(command)
         if command[0] == sys.executable:
-            np.savez(command[-1], kept=kept, **options)
+            near = np.vstack([kept, [10, 20, 40, 70, 0.23, 1], [50, 60, 100, 110, 0.17, 2]])
+            np.savez(command[-1], kept=kept, near=near, **options)
         return SimpleNamespace(stdout=json.dumps(native))
 
     monkeypatch.setattr(e2e.subprocess, "run", run)
@@ -268,6 +274,7 @@ def test_outer_sdk_results_keep_the_actual_consumer_language(tmp_path, monkeypat
         e2e.test_official_checkpoint_e2e("report", tmp_path)
     finally:
         e2e_evidence._ACTIVE.reset(token)
+    assert recorder.data["detection_view_summary"]["reference"]["total"] == (2 if fp8 else 1)
     assert len(calls) == 4
     assert calls[2][0].endswith("_sdk_c") and calls[3][0].endswith("_sdk_cpp")
     assert captions == [("CLI", None), ("SDK C", "c"), ("SDK C++", "cpp")]

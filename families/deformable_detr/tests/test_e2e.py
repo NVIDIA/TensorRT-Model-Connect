@@ -308,7 +308,6 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
             worst_score, abs(float(detection["score"]) - float(reference[best_match]["score"]))
         )
         matched.add(best_match)
-    record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
     record_reference_comparison(
         "Matched detections",
         actual,
@@ -319,16 +318,16 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
                 "scope": "independent_reference",
                 "actual": worst_iou,
                 "operator": ">=",
-                "expected": 0.5,
-                "passed": worst_iou >= 0.5,
+                "expected": min_iou,
+                "passed": worst_iou >= min_iou,
             },
             {
                 "name": "score_error",
                 "scope": "independent_reference",
                 "actual": worst_score,
                 "operator": "<=",
-                "expected": 0.05,
-                "passed": worst_score <= 0.05,
+                "expected": max_score_error,
+                "passed": worst_score <= max_score_error,
             },
         ],
     )
@@ -343,7 +342,13 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence(
         "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / case["test_image"]}
     )
-    record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
+    record_evidence(
+        "thresholds",
+        {
+            "min_box_iou": case.get("min_box_iou", 0.5),
+            "max_score_error": case.get("max_score_error", 0.05),
+        },
+    )
     model_dir = _model_dir(manifest)
     record_evidence(
         "checkpoint",

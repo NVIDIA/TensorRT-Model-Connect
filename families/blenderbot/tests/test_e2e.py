@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "blenderbot"
 TASKS = frozenset({"text_to_token_features"})
@@ -43,6 +44,7 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select blenderbot with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from transformers import BlenderbotModel
 
@@ -89,6 +91,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+        record_evidence("inputs", {"input_values": ids, "operation": "encode token IDs"})
+        record_evidence("native", None)
+        record_evidence("reference", None)
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),
             check=True,
@@ -97,15 +102,20 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=60,
         )
         actual = json.loads(completed.stdout)
+        record_evidence("native", actual)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
                 input_ids=inputs, attention_mask=torch.ones_like(inputs)
             ).last_hidden_state.numpy()[0]
+        record_evidence("reference", {"values": expected})
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        record_allclose_comparison(
+            f"Token features for {len(ids)} input IDs", native, expected, atol=0.001, rtol=0.0001
+        )
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -120,4 +130,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ["--text", "pretokenized IDs are required"],
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
+        record_evidence("negative_control", {
+            "arguments": arguments, "returncode": rejected.returncode, "stderr": rejected.stderr,
+        })
         assert rejected.returncode != 0

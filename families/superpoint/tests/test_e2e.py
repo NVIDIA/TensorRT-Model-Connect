@@ -11,7 +11,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, record_allclose_comparison, record_evidence
 
 FAMILY = "superpoint"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -100,6 +100,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             gray = image.convert("L").resize((640, 480), Image.Resampling.BILINEAR)
         image_path = tmp_path / (source.stem + ".png")
         gray.convert("RGB").save(image_path)
+        record_evidence("inputs", {"sample": sample, "image": image_path})
+        record_evidence("native", None)
+        record_evidence("reference", None)
         proc = subprocess.run(
             [
                 str(binary),
@@ -133,16 +136,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert (actual["processed_image_height"], actual["processed_image_width"]) == (480, 640)
         assert [m["name"] for m in actual["maps"]] == ["score_map", "descriptors"]
         for data, expected, stride in zip(actual["maps"], (heatmap, dense), (1, 8)):
+            map_info = {"sample": sample, "map": data["name"], "stride": stride}
+            record_evidence("reference", {**map_info, "values": expected})
+            record_evidence("native", None)
             assert data["shape"] == list(expected.shape)
             assert data["stride_y"] == data["stride_x"] == stride
             predicted = np.asarray(data["values"], dtype=np.float32).reshape(expected.shape)
-            if evidence_enabled():
-                comparison = tmp_path / f"{source.stem}-{data['name']}.npz"
-                np.savez_compressed(comparison, native=predicted, reference=expected)
-                record_evidence("comparison", comparison)
+            record_evidence("native", {**map_info, "values": predicted})
             np.testing.assert_allclose(
                 predicted,
                 expected,
                 atol=0.001,
                 rtol=0.0001,
             )
+            record_allclose_comparison(f"{sample} {data['name']}", predicted, expected, atol=0.001, rtol=0.0001)

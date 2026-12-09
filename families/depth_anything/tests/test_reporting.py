@@ -4,11 +4,35 @@
 """Check model-owned display copies without a GPU or a changed comparator."""
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from tools import e2e_evidence
 from tools.e2e_report import render_case
 from families.depth_anything.tests.reporting import record_depth_views
+
+
+def test_recorded_input_is_the_image_used_for_inference(tmp_path, monkeypatch):
+    from . import test_e2e as e2e
+
+    case_name = "depth-anything-v2-small"
+    _, _, case = e2e.CASES[case_name]
+    source = e2e._asset(case["test_image"])
+    recorder = e2e_evidence.Evidence(tmp_path / "report", family="depth_anything", case=case_name,
+                                     source_revision="a" * 40, roots=(e2e.TEST_ROOT,))
+
+    def stop_before_model():
+        raise RuntimeError("stop after input capture")
+
+    monkeypatch.setattr(e2e, "_runtime", stop_before_model)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        with pytest.raises(RuntimeError, match="stop after input capture"):
+            e2e.test_e2e(case_name, tmp_path)
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+    image = recorder.data["inputs"]["image"]
+    assert (recorder.directory / image["artifact"]).read_bytes() == source.read_bytes()
 
 
 def test_paired_views_preserve_values_and_render_before_details(tmp_path):

@@ -72,6 +72,53 @@ def test_context_merges_but_independent_outputs_never_mix(tmp_path: Path) -> Non
     assert recorder.data["observations"][-2]["value"]["token_ids"] == [1]
 
 
+@pytest.mark.parametrize(
+    "actual_last,expected_last,atol,rtol,equal_nan,mismatches",
+    [
+        (7.0, 8.0, 0.0, 0.125, True, 0),
+        (8.0, 7.0, 0.0, 0.125, True, 1),
+        (1.25, 1.0, 0.25, 0.0, True, 0),
+        (np.nan, np.nan, 0.0, 0.0, True, 0),
+        (np.nan, np.nan, 0.0, 0.0, False, 1),
+    ],
+)
+def test_allclose_receipt_uses_every_element_and_the_original_numpy_tolerances(
+    tmp_path, actual_last, expected_last, atol, rtol, equal_nan, mismatches
+):
+    actual, expected = np.zeros(128, dtype=np.float32), np.zeros(128, dtype=np.float32)
+    actual[-1], expected[-1] = actual_last, expected_last
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        e2e_evidence.record_allclose_comparison(
+            "Feature vectors", actual, expected, atol=atol, rtol=rtol, equal_nan=equal_nan
+        )
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+    comparison = recorder.data["reference_comparison"]
+    check, = comparison["checks"]
+    assert check["actual"] == mismatches
+    assert check["passed"] is (mismatches == 0)
+    snapshot = json.loads((recorder.directory / comparison["native"]["artifact"]).read_text())
+    assert snapshot["shape"] == [128] and len(snapshot["first_values"]) == 8
+    assert snapshot["equal_nan"] is equal_nan
+    assert len(recorder.data["artifacts"]) == 2
+    assert assessment({**recorder.data, "status": "passed"})["kind"] == (
+        "reference" if mismatches == 0 else "unverified"
+    )
+
+
+def test_allclose_receipt_diagnostics_cannot_change_an_original_outcome(tmp_path):
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        e2e_evidence.record_allclose_comparison("Feature vectors", [1], [1, 1], atol=0, rtol=0)
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+    assert "reference_comparison" not in recorder.data
+    assert any("equally shaped" in issue for issue in recorder.data["issues"])
+
+
 def test_files_are_snapshotted_before_reuse_and_arrays_remain_replayable(tmp_path: Path) -> None:
     recorder = _recorder(tmp_path)
     path = tmp_path / "output.txt"
@@ -2460,6 +2507,42 @@ ROOT = Path(__file__).resolve().parents[2]
 ENTRIES = sorted((ROOT / "families").glob("*/tests/test_e2e.py"))
 
 
+def _literal_loop_fields(loop):
+    """Recognize a direct recording call on the first column of literal rows."""
+    if not isinstance(loop.iter, ast.Tuple) or not isinstance(loop.target, ast.Tuple):
+        return set()
+    if not loop.target.elts:
+        return set()
+    role, *rest = loop.target.elts
+    if not isinstance(role, ast.Name) or any(
+        not isinstance(part, ast.Name) or part.id == role.id for part in rest
+    ):
+        return set()
+    fields = set()
+    for row in loop.iter.elts:
+        if not isinstance(row, ast.Tuple) or len(row.elts) != len(loop.target.elts):
+            return set()
+        key = row.elts[0]
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+            return set()
+        fields.add(key.value)
+
+    for statement in loop.body:
+        # Earlier control transfers or rebindings invalidate the role at the call.
+        for node in ast.walk(statement):
+            if isinstance(node, (ast.Break, ast.Continue, ast.Return, ast.Raise)):
+                return set()
+            if isinstance(node, ast.Name) and node.id == role.id and not isinstance(node.ctx, ast.Load):
+                return set()
+            if getattr(node, "name", None) == role.id or getattr(node, "asname", None) == role.id:
+                return set()
+        if isinstance(statement, ast.Expr) and isinstance(call := statement.value, ast.Call):
+            if (isinstance(call.func, ast.Name) and call.func.id == "record_evidence" and call.args
+                    and isinstance(call.args[0], ast.Name) and call.args[0].id == role.id):
+                return fields
+    return set()
+
+
 def _entrypoint_evidence_fields(tree, entrypoint):
     """Follow directly named local helpers without counting sibling/orphan code.
 
@@ -2472,6 +2555,10 @@ def _entrypoint_evidence_fields(tree, entrypoint):
     class Calls(ast.NodeVisitor):
         def __init__(self):
             self.calls = []
+
+        def visit_For(self, node):
+            fields.update(_literal_loop_fields(node))
+            self.generic_visit(node)
 
         def visit_Call(self, node):
             self.calls.append(node)
@@ -2571,6 +2658,24 @@ def test_dynamic_e2e(case_name, callback):
 ''')
     assert _entrypoint_evidence_fields(tree, "test_return_e2e") == set()
     assert _entrypoint_evidence_fields(tree, "test_dynamic_e2e") == set()
+
+
+@pytest.mark.parametrize(("body", "fields"), [
+    ("record_evidence(role, value)", {"native", "reference"}),
+    ("record_evidence(value, role)", set()),
+    ("role = 'other'\n        record_evidence(role, value)", set()),
+    ("continue\n        record_evidence(role, value)", set()),
+    ("def role(): pass\n        record_evidence(role, value)", set()),
+    ("def unused():\n            record_evidence(role, value)", set()),
+    ("for role in values:\n            record_evidence(role, value)", set()),
+])
+def test_entrypoint_guard_requires_direct_literal_loop_roles(body, fields):
+    tree = ast.parse(
+        "def test_model_e2e(case_name):\n"
+        "    for role, value in (('native', 1), ('reference', 2)):\n"
+        f"        {body}"
+    )
+    assert _entrypoint_evidence_fields(tree, "test_model_e2e") == fields
 
 
 def test_library_comparison_snapshots_keep_arrays_and_strict_limits(tmp_path):

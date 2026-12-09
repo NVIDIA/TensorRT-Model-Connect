@@ -177,12 +177,11 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
             "probability_delta": reversed_probability_error,
         },
     )
-    outputs = (
+    output_paths = {}
+    for key, logits, index, score in (
         ("native", native_logits, native["top_class"], native["top_score"]),
         ("reference", reference_logits, reference_top_class, reference_top_score),
-    )
-    output_paths = {}
-    for key, logits, index, score in outputs:
+    ):
         output_paths[key] = tmp_path / f"{key}-logits.npy"
         np.save(output_paths[key], logits)
         record_evidence(

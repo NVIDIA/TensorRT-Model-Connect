@@ -482,6 +482,46 @@ def record_reference_comparison(
         )
 
 
+def record_allclose_comparison(
+    label: str, native: Any, reference: Any, *, atol: float, rtol: float, equal_nan: bool = True
+) -> None:
+    """Describe a completed NumPy assert_allclose on equally shaped real tensors.
+
+    The family records both full outputs and runs its original assertion first.
+    Count mismatches across all elements using NumPy's reference-relative rule.
+    Only a short sample is repeated in the two comparison snapshots.
+    """
+    recorder = _ACTIVE.get()
+    if recorder is None:
+        return
+    try:
+        import numpy as np
+
+        actual, expected = np.asarray(native), np.asarray(reference)
+        if actual.shape != expected.shape or not actual.size:
+            raise ValueError("Expected equally shaped, nonempty tensors")
+        matching = np.isclose(actual, expected, atol=atol, rtol=rtol, equal_nan=equal_nan)
+        mismatches = int(matching.size - np.count_nonzero(matching))
+
+        def snapshot(values):
+            return {
+                "shape": list(values.shape),
+                "dtype": str(values.dtype),
+                "first_values": values.flat[:8].tolist(),
+                "atol": atol, "rtol": rtol, "equal_nan": equal_nan,
+            }
+
+        record_reference_comparison(
+            label, snapshot(actual), snapshot(expected),
+            [{"name": "elements_outside_tolerance",
+              "label": f"Elements outside tolerance (atol={atol:g}, rtol={rtol:g})",
+              "scope": "independent_reference", "actual": mismatches, "operator": "==",
+              "expected": 0, "passed": mismatches == 0}],
+        )
+    except Exception as error:
+        recorder.data["issues"].append(f"Could not record allclose comparison: {error}")
+
+
 @contextmanager
 def evidence_stage(name: str):
     """Record stage duration and failure location, preserving every exception."""

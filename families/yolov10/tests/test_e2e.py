@@ -323,9 +323,8 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference_raw", {"detections": expected, "coordinate_space": "letterboxed-image pixels", "scale": scale, "pad_x": pad_x, "pad_y": pad_y})
     threshold = 0.25
     kept = [row for row in expected if float(row[4]) >= threshold]
-    reference = _record_reference_boxes(kept, scale, pad_x, pad_y)
-    record_detection_views(actual, reference, image, tmp_path / "detection-views")
     if manifest.get("quantization"):
+        preview_rows = [row for row in expected if float(row[4]) >= threshold - float(case["fp8_near_tie_margin"])]
         record_evidence(
             "thresholds",
             {
@@ -340,11 +339,14 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _assert_fp8_matches_reference(result, expected, scale, pad_x, pad_y, case)
 
     else:
+        preview_rows = kept
         record_evidence("thresholds", {"reference_score_min": threshold, "detection_count_equal": True, "class_ids_equal": True, "score_absolute_error_lt": 5e-3, "box_coordinate_error_pixels_lt": 1.0})
 
         def compare(result: dict) -> None:
             _assert_matches_reference(result, kept, scale, pad_x, pad_y)
 
+    reference = _record_reference_boxes(preview_rows, scale, pad_x, pad_y)
+    record_detection_views(actual, reference, image, tmp_path / "detection-views")
     with evidence_stage("compare"):
         compare(actual)
     # The public SDK reads the same pixels the reference decoded, so it is held to

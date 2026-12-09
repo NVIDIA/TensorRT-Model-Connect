@@ -319,7 +319,6 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
             f"DETR parity: label={detection['label']} IoU {best_iou:.4f} score error {score_error:.4f}"
         )
         matched.add(best_match)
-        record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
         record_reference_comparison(
             "Matched detection",
             detection,
@@ -330,17 +329,16 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
                     "scope": "independent_reference",
                     "actual": best_iou,
                     "operator": ">=",
-                    "expected": 0.5,
-                    "passed": best_iou >= 0.5,
+                    "expected": iou_bound,
+                    "passed": best_iou >= iou_bound,
                 },
                 {
                     "name": "score_error",
                     "scope": "independent_reference",
-                    "actual": abs(float(detection["score"]) - float(reference[best_match]["score"])),
+                    "actual": score_error,
                     "operator": "<=",
-                    "expected": 0.05,
-                    "passed": abs(float(detection["score"]) - float(reference[best_match]["score"]))
-                    <= 0.05,
+                    "expected": score_bound,
+                    "passed": score_error <= score_bound,
                 },
             ],
         )
@@ -412,7 +410,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence(
         "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / case["test_image"]}
     )
-    record_evidence("thresholds", {"min_box_iou": 0.5, "max_score_error": 0.05})
+    record_evidence(
+        "thresholds",
+        {
+            "min_box_iou": case.get("min_box_iou", 0.5),
+            "max_score_error": case.get("max_score_error", 0.05),
+            "score_threshold": case.get("score_threshold", 0.5),
+            "near_tie_margin": case.get("near_tie_margin", 0.0),
+        },
+    )
     model_dir = _model_dir(manifest)
     record_evidence(
         "checkpoint",

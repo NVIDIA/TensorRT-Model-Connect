@@ -366,6 +366,7 @@ def test_e2e(tmp_path: Path, bundles: dict, case_name: str) -> None:
             assert result["token_ids"] == native["cli"]["token_ids"], f"{label} differs from the CLI"
         with evidence_stage("reference"):
             reference = _official_reference(model_dir, samples, case, native["cli"]["token_ids"])
+        record_evidence("reference", reference)
         record_evidence("results", {"native": native, "reference": reference})
         _assert_near_reference(native["cli"], reference["forced_gaps"], thresholds, "cli")
         gaps = reference["forced_gaps"]

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import evidence_enabled, record_allclose_comparison, record_evidence
 
 FAMILY = "sam_hq"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -22,6 +23,7 @@ MANIFEST = json.loads((Path(__file__).parent / "manifests/sam-hq-base.json").rea
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select sam_hq with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from PIL import Image
     from transformers import SamHQModel, SamImageProcessor
@@ -60,6 +62,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path, "sample_index": index})
+        record_evidence("native", None)
+        record_evidence("reference", None)
+        record_evidence("views", [])
         result = subprocess.run(
             [
                 str(binary),
@@ -78,6 +84,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(result.stdout)
+        if evidence_enabled():
+            try:
+                maps = {
+                    item["name"]: np.asarray(item["values"], dtype=np.float32).reshape(item["shape"])
+                    for item in actual["maps"]
+                }
+                record_evidence("native", {"features": maps.pop("image_embeddings"), **maps})
+            except (KeyError, TypeError, ValueError):
+                record_evidence("native", actual)
         inputs = processor(images=image, return_tensors="pt", input_data_format="channels_last")
         assert tuple(inputs["pixel_values"].shape) == (1, 3, 1024, 1024)
         with torch.inference_mode():
@@ -86,6 +101,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 outputs.last_hidden_state,
                 outputs.intermediate_embeddings[0].permute(0, 3, 1, 2),
             ]
+        record_evidence("reference", {"features": expected[0][0], "early_features": expected[1][0]})
         height, width = inputs["pixel_values"].shape[-2:]
         assert actual["processed_image_height"] == height
         assert actual["processed_image_width"] == width
@@ -101,6 +117,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
             assert np.isfinite(values).all()
             np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            record_allclose_comparison(
+                f"{name} for image {index}", values, features, atol=0.001, rtol=0.0001
+            )
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == pytest.approx(1024 / side)
         assert transform["offset_y"] == transform["offset_x"] == 0.0

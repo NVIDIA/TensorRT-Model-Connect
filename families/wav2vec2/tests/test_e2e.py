@@ -280,6 +280,12 @@ def _assert_word_error_bound(native: dict, reference_text: str, case: dict) -> N
     words = expected.split()
     rate = _edit_distance(text.split(), words) / len(words)
     limit = float(case["max_word_error_rate"])
+    record_evidence("thresholds", {"max_word_error_rate": limit})
+    record_reference_comparison(
+        "Transcript word error rate", {"text": text}, {"text": expected},
+        [{"name": "word_error_rate", "scope": "independent_reference", "actual": rate,
+          "operator": "<=", "expected": limit, "passed": rate <= limit}],
+    )
     print(f"wav2vec2 word error rate {rate:.4f} (limit {limit}): native={text!r}")
     assert rate <= limit, (
         f"word error rate {rate:.4f} above {limit}: native={text!r} reference={expected!r}"

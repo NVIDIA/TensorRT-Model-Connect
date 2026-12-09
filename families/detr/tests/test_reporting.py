@@ -22,6 +22,30 @@ def _inputs():
     )
 
 
+@pytest.mark.parametrize(("ref_score", "min_iou", "score_bound"), [
+    (0.95, 0.9, 0.02),
+    (0.51, 0.5, 0.1),
+])
+def test_matched_detection_reports_the_limits_applied_to_its_score(
+    monkeypatch, ref_score, min_iou, score_bound
+):
+    from families.detr.tests import test_e2e as e2e
+
+    native, reference, _ = _inputs()
+    native.update(image_height=100, image_width=120, scores=[ref_score])
+    reference[0]["score"] = ref_score
+    case = {"min_box_iou": 0.9, "max_score_error": 0.02, "near_tie_margin": 0.1}
+    saved = []
+    monkeypatch.setattr(e2e, "record_reference_comparison", lambda *args: saved.append(args[-1]))
+
+    e2e._assert_parity(native, reference, case)
+
+    assert [(row["name"], row["expected"], row["passed"]) for row in saved[0]] == [
+        ("box_iou", min_iou, True),
+        ("score_error", score_bound, True),
+    ]
+
+
 def _record(tmp_path, native, reference, options, *, sample_index=0, recorder=None):
     image = tmp_path / "source.png"
     if not image.exists():

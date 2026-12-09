@@ -169,7 +169,11 @@ def _official(tmp_path, monkeypatch, *, reference_failure=None, sdk_failure=None
                 raise reference_failure
             np.savez(
                 command[-1],
-                expected=np.array([[50, 70, 170, 160, 0.9, 2]]),
+                expected=np.array([
+                    [50, 70, 170, 160, 0.9, 2],
+                    [10, 20, 40, 70, 0.23, 1],
+                    [50, 60, 100, 110, 0.17, 0],
+                ]),
                 scale=2.0,
                 pad_x=10.0,
                 pad_y=20.0,
@@ -241,6 +245,17 @@ def test_official_success_preserves_runtime_order_and_sdk_pairing(tmp_path, monk
     )[0]
     assert 'data-media-index="2" data-media-paired="true"' in primary
     assert 'data-media-index="0"' not in primary
+
+
+def test_fp8_preview_shows_the_reference_candidates_used_for_matching(tmp_path, monkeypatch):
+    recorder, _ = _official(tmp_path, monkeypatch)
+    manifest, case = e2e.CASES["report"]
+    manifest["quantization"] = "fp8"
+    case.update(fp8_near_tie_margin=0.05, fp8_min_box_iou=0.9, fp8_max_score_error=0.02)
+    _run_official(recorder, tmp_path)
+
+    assert recorder.data["reference"]["scores"] == [0.9, 0.23]
+    assert recorder.data["detection_view_summary"]["reference"]["total"] == 2
 
 
 def test_failed_second_sdk_clears_prior_results_and_previews(tmp_path, monkeypatch):
