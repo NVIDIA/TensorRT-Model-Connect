@@ -1024,6 +1024,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("SANA-WM does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("SANA-WM does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("sana_wm does not support max_prefill_tokens")
 
     import yaml
 

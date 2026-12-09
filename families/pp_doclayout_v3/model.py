@@ -144,6 +144,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("pp_doclayout_v3 supports a single unquantized image per request")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pp_doclayout_v3 does not support max_prefill_tokens")
     if request.image_height not in (None, 0, 800) or request.image_width not in (None, 0, 800):
         raise NotImplementedError("pp_doclayout_v3 requires an 800x800 network input")
     cfg = resolve(request.model_dir)

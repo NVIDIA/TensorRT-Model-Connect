@@ -100,6 +100,8 @@ def build(request, writer):
         )
     ):
         raise ValueError("Unsupported Qwen4 FP8 build option")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen4_moe_fp8 does not support max_prefill_tokens")
     capacity = 4096 if request.max_sequence_length is None else request.max_sequence_length
     if type(capacity) is not int or not INDEX_GROUP <= capacity <= 4096 or capacity % INDEX_GROUP:
         raise ValueError("Qwen4 FP8 sequence capacity must be 4 to 4096 and divisible by four")

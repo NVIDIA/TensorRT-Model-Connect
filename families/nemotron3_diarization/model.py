@@ -154,6 +154,8 @@ def build(request, writer) -> None:
     """Build one Nemotron 3 Diarization bundle."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("nemotron3_diarization does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron3_diarization does not support max_prefill_tokens")
     required = (
         ("task", request.task, _TASK),
         ("backend", request.backend, "trt"),

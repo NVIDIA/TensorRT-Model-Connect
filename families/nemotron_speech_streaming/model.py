@@ -1480,6 +1480,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError(
             "Nemotron Speech Streaming does not support MTP speculative decoding"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron_speech_streaming does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
