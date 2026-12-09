@@ -730,6 +730,31 @@ typedef struct {
                                           trtmc_spectrogram_frame_features_view_v1*, trtmc_error**);
 } trtmc_spectrogram_to_frame_features_api_v1;
 
+/* One feature row per supplied token, in input order, including masked tokens.
+ * Boxes are a [token_count, 4] matrix of normalized page-space XYXY corners.
+ * Optional masks and token type IDs have zero or token_count elements. */
+typedef struct {
+    trtmc_i32_view token_ids;
+    trtmc_f32_matrix_view_v1 boxes;
+    trtmc_i32_view attention_mask;
+    trtmc_i32_view token_type_ids;
+} trtmc_document_tokens_to_token_and_pooled_features_request_v1;
+typedef struct {
+    trtmc_f32_matrix_view_v1 token_features;
+    trtmc_f32_view pooled_features;
+} trtmc_document_token_and_pooled_features_view_v1;
+#define TRTMC_TASK_DOCUMENT_TOKENS_TO_TOKEN_AND_POOLED_FEATURES                                    \
+    "document_tokens_to_token_and_pooled_features"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(
+        trtmc_model*, const trtmc_document_tokens_to_token_and_pooled_features_request_v1*,
+        const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
+                                          trtmc_document_token_and_pooled_features_view_v1*,
+                                          trtmc_error**);
+} trtmc_document_tokens_to_token_and_pooled_features_api_v1;
+
 /* Caller-supplied words in reading order with original-image XYXY pixel boxes.
  * The shared boundary never runs OCR or normalizes boxes into checkpoint units. */
 typedef struct {

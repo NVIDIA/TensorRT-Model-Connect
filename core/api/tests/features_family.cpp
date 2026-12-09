@@ -695,6 +695,45 @@ class SpectralFeaturesFixture final : public IModel, public ISpectrogramToFrameF
     std::string mode_;
 };
 
+class LayoutTokensFixture final : public IModel, public IDocumentTokensToTokenAndPooledFeatures {
+  public:
+    explicit LayoutTokensFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<IDocumentTokensToTokenAndPooledFeatures>(*this)};
+    }
+    DocumentTokenAndPooledFeaturesResult
+    run(const DocumentTokensToTokenAndPooledFeaturesRequest& request, ConfigView) override {
+        DocumentTokenAndPooledFeaturesResult result;
+        auto& rows = result.token_features;
+        rows.rows = request.token_ids.size();
+        rows.columns = 4;
+        for (size_t i = 0; i < rows.rows; ++i) {
+            rows.values.push_back(static_cast<float>(request.token_ids[i]));
+            rows.values.push_back(request.boxes.values[4 * i]);
+            rows.values.push_back(request.attention_mask.empty()
+                                      ? 1.0F
+                                      : static_cast<float>(request.attention_mask[i]));
+            rows.values.push_back(request.token_type_ids.empty()
+                                      ? 0.0F
+                                      : static_cast<float>(request.token_type_ids[i]));
+        }
+        result.pooled_features = {1.5F, -2.0F};
+        if (mode_ == "layout_tokens_wrong_rows")
+            ++rows.rows;
+        if (mode_ == "layout_tokens_wrong_shape")
+            ++rows.columns;
+        if (mode_ == "layout_tokens_empty_pool")
+            result.pooled_features.clear();
+        if (mode_ == "layout_tokens_nonfinite")
+            result.pooled_features[0] = std::numeric_limits<float>::quiet_NaN();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class DocumentFeaturesFixture final : public IModel, public IDocumentWordsToTokenFeatures {
   public:
     explicit DocumentFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
@@ -860,6 +899,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.reader.info().task.rfind("spectral_", 0) == 0)
         return new SpectralFeaturesFixture(context.reader.info().task);
 
+    if (context.reader.info().task.rfind("layout_tokens", 0) == 0 ||
+        context.reader.info().task == IDocumentTokensToTokenAndPooledFeatures::kTask)
+        return new LayoutTokensFixture(context.reader.info().task);
     if (context.reader.info().task.rfind("document_", 0) == 0)
         return new DocumentFeaturesFixture(context.reader.info().task);
 

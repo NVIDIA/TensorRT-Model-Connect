@@ -193,6 +193,22 @@ Core checks only that names are present, unique and paired with valid images.
 Which cameras, state size and text the model requires is the family's to validate.
 Session release must not race another call.
 
+## Pretokenized document layout
+
+A model that advertises `document_tokens_to_token_and_pooled_features` v1.0
+accepts token IDs and one normalized page rectangle per token. The box matrix
+has four columns ordered left, top, right, bottom, with all coordinates in
+[0, 1]. Optional attention masks and token-type IDs have the same length as the
+token array. The mask uses 0 and 1. The model family owns vocabulary limits,
+token-type semantics, and any default for omitted arrays.
+
+C11 callers obtain a `trtmc_document_tokens_to_token_and_pooled_features_api_v1`
+table. C++17 callers use `model.task<trtmc::DocumentTokensToTokenAndPooledFeatures>()`.
+The result owns one token-feature row per supplied token, including masked
+tokens, and a separate pooled vector. Both views remain valid until their
+result is released. An application can query the loaded model for this Task
+independently of the image-and-words document feature Task.
+
 ## Versions and extension
 
 Core and Task table versions are negotiated independently. Only v1.0 is

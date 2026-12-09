@@ -14,6 +14,7 @@ const TASKS = {
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
   document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
+  document_tokens_to_token_and_pooled_features: ['Document token and pooled features', 'Multimodal', null, 'encode-document'],
   document_layout: ['Document layout', 'Computer Vision', null, 'layout'],
   embedding: ['Embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
