@@ -446,6 +446,21 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     check(token_result.token_ids == continued.token_ids && token_result.text == continued.text,
           "UTF-8 and token-prefix continuations return generated IDs only");
     const int calls = prefill_stats->calls;
+    auto reject_config = [&](const trtmc::internal::ConfigEntry& option) {
+        for (const auto prefix_view : {trtmc::Span<const std::int32_t>{}, ids}) {
+            bool rejected = false;
+            try {
+                (void)bound.run({prefix_view}, {&option, 1});
+            } catch (const trtmc::internal::ConfigError&) {
+                rejected = true;
+            }
+            check(rejected && prefill_stats->calls == calls,
+                  "invalid continuation config must fail before empty and nonempty prefixes");
+        }
+    };
+    reject_config({"generation_mode", std::string_view{"unsupported"}});
+    for (const auto key : {"temperature", "top_p", "min_p"})
+        reject_config({key, 1e-100});
     auto reject = [&](trtmc::Span<const std::int32_t> invalid) {
         bool rejected = false;
         try {
