@@ -77,6 +77,28 @@ void check_float_rgb() {
     }
 }
 
+void check_downsampled_float_rgb() {
+    using namespace trtmc::pp_ocrv6_tiny_rec;
+    constexpr std::uint32_t side = 512;
+    std::vector<float> rgb(side * side * 3, 0.5F);
+    const trtmc::internal::ImageView view{rgb.data(), rgb.size() * sizeof(float),
+                                          side,       side,
+                                          3,          trtmc::internal::ImageFormat::Float32};
+    const std::vector<std::uint8_t> bytes(rgb.size(), 128);
+    const auto expected = prepare_image(
+        {bytes.data(), bytes.size(), side, side, 3, trtmc::internal::ImageFormat::UInt8});
+    check(prepare_image(view).pixels == expected.pixels, "downsampled FP32 RGB parity");
+
+    // The top-left pixel is outside the bilinear footprint when reducing 512 to 48.
+    rgb.front() = std::numeric_limits<float>::quiet_NaN();
+    try {
+        (void)prepare_image(view);
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("unsampled invalid FP32 pixel was accepted");
+}
+
 void check_alphabet() {
     using namespace trtmc::pp_ocrv6_tiny_rec;
     std::vector<std::string> valid(kVocabulary, "é");
@@ -124,6 +146,7 @@ int main() {
         check_image();
         check_bilinear_tie();
         check_float_rgb();
+        check_downsampled_float_rgb();
         check_alphabet();
         check_ctc();
     } catch (const std::exception& error) {

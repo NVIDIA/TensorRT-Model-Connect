@@ -51,18 +51,18 @@ int round_byte(double value) {
     return floor + (fraction > 0.5 || (fraction == 0.5 && floor % 2 != 0) ? 1 : 0);
 }
 
-std::vector<std::uint8_t> quantize(const internal::ImageView& image) {
-    const auto count = image.byte_size / sizeof(float);
-    std::vector<std::uint8_t> result(count);
-    const auto* source = static_cast<const unsigned char*>(image.data);
-    for (std::size_t i = 0; i < count; ++i) {
-        float value;
-        std::memcpy(&value, source + i * sizeof(float), sizeof(value));
+float read_float(const unsigned char* data, std::size_t index) {
+    float value;
+    std::memcpy(&value, data + index * sizeof(float), sizeof(value));
+    return value;
+}
+
+void validate_float_pixels(const unsigned char* data, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) {
+        const float value = read_float(data, index);
         if (!std::isfinite(value) || value < 0 || value > 1)
             throw std::invalid_argument("FP32 RGB pixels must be finite and in [0, 1]");
-        result[i] = static_cast<std::uint8_t>(round_byte(static_cast<double>(value) * 255));
     }
-    return result;
 }
 
 } // namespace
@@ -88,8 +88,9 @@ PreparedImage prepare_image(const internal::ImageView& image) {
         image.byte_size != static_cast<std::size_t>(image.height) * image.width * 3 * element_bytes)
         throw std::invalid_argument("PP-OCRv6 requires a contiguous uint8 or FP32 RGB image");
 
-    const auto quantized = is_float ? quantize(image) : std::vector<std::uint8_t>{};
-    const auto* rgb = is_float ? quantized.data() : static_cast<const std::uint8_t*>(image.data);
+    const auto* rgb = static_cast<const unsigned char*>(image.data);
+    if (is_float)
+        validate_float_pixels(rgb, image.byte_size / sizeof(float));
     const int width = std::max(kMinWidth, content_width);
     const auto plane = static_cast<std::size_t>(width) * kHeight;
     PreparedImage prepared{width, std::vector<float>(3 * plane, 0)};
@@ -107,7 +108,9 @@ PreparedImage prepare_image(const internal::ImageView& image) {
             const auto column = columns[x];
             for (std::size_t channel = 0; channel < 3; ++channel) {
                 const auto pixel = [&](std::size_t sy, std::size_t sx) {
-                    return rgb[(sy * image.width + sx) * 3 + (2 - channel)];
+                    const auto index = (sy * image.width + sx) * 3 + (2 - channel);
+                    return is_float ? round_byte(static_cast<double>(read_float(rgb, index)) * 255)
+                                    : rgb[index];
                 };
                 const int top = blend(pixel(row.low, column.low), pixel(row.low, column.high),
                                       column.remainder, x_denominator);
