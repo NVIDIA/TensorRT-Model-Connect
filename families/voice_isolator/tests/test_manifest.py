@@ -15,3 +15,15 @@ def test_offline_manifest_selects_its_pinned_checkpoint():
     assert plan.checkpoints == (
         ("inworld/voice-isolator", "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970"),
     )
+
+
+def test_unverified_model_directory_is_removed_from_checkpoint_environment():
+    environment = {
+        "HF_HUB_CACHE": "/cache/hub",
+        "TRTMC_VOICE_ISOLATOR_MODEL_DIR": "/unverified-local-checkpoint",
+    }
+
+    result = community_gpu_ci._checkpoint_environment("voice_isolator", environment, {})
+
+    assert result == {"HF_HUB_CACHE": "/cache/hub"}
+    assert environment["TRTMC_VOICE_ISOLATOR_MODEL_DIR"] == "/unverified-local-checkpoint"

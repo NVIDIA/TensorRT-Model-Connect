@@ -115,16 +115,40 @@ def test_family_plan_requires_a_boolean_missing_config_policy(tmp_path: Path) ->
         community_gpu_ci.family_plan(tmp_path, "alpha")
 
 
-def test_voice_isolator_gpu_e2e_uses_manifest_checkpoint_environment() -> None:
+def test_checkpoint_environment_removes_only_the_selected_model_directory() -> None:
     environment = {
         "HF_HOME": "/cache",
-        "TRTMC_VOICE_ISOLATOR_MODEL_DIR": "/unverified-local-checkpoint",
+        "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
+        "TRTMC_BETA_MODEL_DIR": "/beta",
     }
 
-    result = community_gpu_ci._checkpoint_environment("voice_isolator", environment)
+    result = community_gpu_ci._checkpoint_environment(
+        "alpha", environment, {"TRTMC_ALPHA_MODEL_DIR": "/staged-alpha"}
+    )
 
-    assert result == {"HF_HOME": "/cache"}
-    assert environment["TRTMC_VOICE_ISOLATOR_MODEL_DIR"] == "/unverified-local-checkpoint"
+    assert result == {
+        "HF_HOME": "/cache",
+        "TRTMC_ALPHA_MODEL_DIR": "/staged-alpha",
+        "TRTMC_BETA_MODEL_DIR": "/beta",
+    }
+    assert environment["TRTMC_ALPHA_MODEL_DIR"] == "/unverified-alpha"
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ({"HF_HOME": "/hf-home", "HF_HUB_CACHE": "/hub-cache"}, Path("/hub-cache")),
+        ({"HF_HOME": "/hf-home"}, Path("/hf-home") / "hub"),
+    ],
+)
+def test_checkpoint_cache_matches_staging_and_offline_lookup(
+    environment: dict[str, str], expected: Path
+) -> None:
+    checkpoint_env, cache_dir = community_gpu_ci._resolve_checkpoint_cache(environment)
+
+    assert cache_dir == expected.resolve()
+    assert checkpoint_env["HF_HUB_CACHE"] == str(cache_dir)
+    assert checkpoint_env["HF_HOME"] == environment["HF_HOME"]
 
 
 @pytest.mark.parametrize(
@@ -285,21 +309,19 @@ def test_checkpoint_staging_requires_config_unless_manifest_opts_out(
 
 
 @pytest.mark.parametrize("executor", [None, "python", "native"])
-@pytest.mark.parametrize("family", ["alpha", "voice_isolator"])
 def test_gpu_run_builds_native_contract_before_family_e2e(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     executor: str | None,
-    family: str,
 ) -> None:
     """The entrypoint supplies every native path required by E2ERunner."""
     _family(
         tmp_path,
-        family,
-        [{"family": family, "testcases": [{"name": f"{family}-smoke", "premerge": True}]}],
+        "alpha",
+        [{"family": "alpha", "testcases": [{"name": "alpha-smoke", "premerge": True}]}],
     )
     if executor is not None:
-        (tmp_path / f"families/{family}/cli.json").write_text(
+        (tmp_path / "families/alpha/cli.json").write_text(
             json.dumps({"version": 1, "commands": [{"executor": executor}]})
         )
     other = tmp_path / "families/beta/cli.json"
@@ -308,6 +330,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     build = Path("/tmp") / f"{tmp_path.name}-native-build"
     commands: list[list[str]] = []
     e2e_calls: list[tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]] = []
+    staged_caches: list[Path] = []
 
     class FakeContext:
         """Record orchestration without requiring CUDA or a compiler."""
@@ -332,15 +355,15 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
-    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", lambda *_args: None)
+    monkeypatch.setattr(
+        community_gpu_ci,
+        "_stage_checkpoints",
+        lambda _plans, cache_dir: staged_caches.append(cache_dir),
+    )
     monkeypatch.setattr(
         community_gpu_ci,
         "_stage_external_files",
-        lambda plan, _parent: (
-            {}
-            if plan.family == "voice_isolator"
-            else {f"TRTMC_{plan.family.upper()}_MODEL_DIR": "/staged"}
-        ),
+        lambda plan, _parent: {f"TRTMC_{plan.family.upper()}_MODEL_DIR": "/staged"},
     )
     monkeypatch.setattr(
         community_gpu_ci,
@@ -351,11 +374,12 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     community_gpu_ci.run(
         tmp_path,
         {
-            "TRTMC_ALPHA_MODEL_DIR": "/old",
-            "TRTMC_VOICE_ISOLATOR_MODEL_DIR": "/unverified-local-checkpoint",
+            "HF_HOME": str(tmp_path / "hf-home"),
+            "HF_HUB_CACHE": str(tmp_path / "shared-hub-cache"),
+            "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
             "TRTMC_GPU_SCOPE": "families",
-            "TRTMC_GPU_FAMILIES": json.dumps([family]),
-            "TRTMC_GPU_DIRECT_FAMILIES": json.dumps([family]),
+            "TRTMC_GPU_FAMILIES": json.dumps(["alpha"]),
+            "TRTMC_GPU_DIRECT_FAMILIES": json.dumps(["alpha"]),
             "TRTMC_GPU_ADDED_FAMILIES": "[]",
             "TRTMC_NATIVE_BUILD_DIR": str(build),
         },
@@ -367,23 +391,21 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert "trtmc_backend_trt" in native_builds[0]
     expected_targets = ["trtmc_model_alpha"]
     if executor == "native":
-        expected_targets[0] = f"trtmc_model_{family}"
-        expected_targets.append(f"trtmc_cli_{family}")
+        expected_targets.append("trtmc_cli_alpha")
     else:
-        expected_targets = [f"trtmc_model_{family}"]
+        expected_targets = ["trtmc_model_alpha"]
     assert native_builds[1][native_builds[1].index("--target") + 1 :] == expected_targets
     assert len(e2e_calls) == 1
     runtime, families, testcases = e2e_calls[0]
-    assert families == (family,)
-    assert testcases == (f"{family}-smoke",)
+    assert families == ("alpha",)
+    assert testcases == ("alpha-smoke",)
     assert runtime["TRTMC_BINARY"] == str(build / "trtmc")
     assert runtime["TRTMC_RUNTIME_ROOT"] == str(build / "runtime")
     assert runtime["TRTMC_NATIVE_BUILD_DIR"] == str(build)
     assert runtime["HF_HUB_OFFLINE"] == "1"
-    if family == "voice_isolator":
-        assert "TRTMC_VOICE_ISOLATOR_MODEL_DIR" not in runtime
-    else:
-        assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
+    assert runtime["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
+    assert staged_caches == [(tmp_path / "shared-hub-cache").resolve()]
+    assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
 
 
 def test_gpu_run_continues_after_one_family_fails(

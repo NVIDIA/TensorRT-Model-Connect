@@ -211,11 +211,27 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
         print(f"Staged checkpoint {repo_id}@{resolved}")
 
 
-def _checkpoint_environment(family: str, environment: dict[str, str]) -> dict[str, str]:
+def _checkpoint_environment(
+    family: str,
+    environment: dict[str, str],
+    staged_environment: dict[str, str],
+) -> dict[str, str]:
     result = dict(environment)
-    if family == "voice_isolator":
-        result.pop("TRTMC_VOICE_ISOLATOR_MODEL_DIR", None)
+    result.pop(f"TRTMC_{family.upper()}_MODEL_DIR", None)
+    result.update(staged_environment)
     return result
+
+
+def _resolve_checkpoint_cache(environment: dict[str, str]) -> tuple[dict[str, str], Path]:
+    checkpoint_env = {
+        **environment,
+        "HF_HOME": environment.get("HF_HOME", "/tmp/trtmc-community-huggingface"),
+    }
+    cache_dir = Path(
+        checkpoint_env.get("HF_HUB_CACHE") or Path(checkpoint_env["HF_HOME"]) / "hub"
+    ).resolve()
+    checkpoint_env["HF_HUB_CACHE"] = str(cache_dir)
+    return checkpoint_env, cache_dir
 
 
 class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -392,10 +408,7 @@ def run(repository: Path, env: dict[str, str]) -> None:
         limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
     )
 
-    checkpoint_env = {
-        **env,
-        "HF_HOME": env.get("HF_HOME", "/tmp/trtmc-community-huggingface"),
-    }
+    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
     for plan in plans:
         print(f"Running Community GPU E2E: {plan.family} ({', '.join(plan.testcases)})")
         try:
@@ -417,29 +430,25 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
             )
             runtime_root = _runtime_root(build, plan, repository)
-            _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
+            _stage_checkpoints((plan,), cache_dir)
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
-            runtime_env = _checkpoint_environment(
-                plan.family,
-                {
-                    **checkpoint_env,
-                    **external_env,
-                    "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
-                    "HF_HUB_OFFLINE": "1",
-                    "TRANSFORMERS_OFFLINE": "1",
-                    "PYTHONPATH": ":".join(
-                        (
-                            str(repository / "core/builder"),
-                            str(repository / "apps/benchmark"),
-                            str(repository),
-                        )
-                    ),
-                    "TRTMC_BINARY": str(build / "trtmc"),
-                    "TRTMC_RUNTIME_ROOT": str(runtime_root),
-                    "TRTMC_NATIVE_BUILD_DIR": str(build),
-                    "TRTMC_E2E_TIMEOUT": env.get("TRTMC_E2E_TIMEOUT", "40m"),
-                },
-            )
+            runtime_env = {
+                **_checkpoint_environment(plan.family, checkpoint_env, external_env),
+                "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "PYTHONPATH": ":".join(
+                    (
+                        str(repository / "core/builder"),
+                        str(repository / "apps/benchmark"),
+                        str(repository),
+                    )
+                ),
+                "TRTMC_BINARY": str(build / "trtmc"),
+                "TRTMC_RUNTIME_ROOT": str(runtime_root),
+                "TRTMC_NATIVE_BUILD_DIR": str(build),
+                "TRTMC_E2E_TIMEOUT": env.get("TRTMC_E2E_TIMEOUT", "40m"),
+            }
             E2ERunner(CiContext(repository, runtime_env))._run(
                 (plan.family,),
                 plan.testcases,
