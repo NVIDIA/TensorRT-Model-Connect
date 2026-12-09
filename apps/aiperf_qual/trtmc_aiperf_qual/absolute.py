@@ -380,7 +380,7 @@ def _suite_side(environment: Environment, service: Mapping[str, Any], model: Map
         body = json.loads(record["responses"][-1]["text"])
         key = request_sha(record["payload"]["request"])
         by_request[key] = body.get("trtmc_observation") or {}
-        if item.get("postprocess"):
+        if item.get("postprocess") or bool((item.get("gate") or {}).get("keep_artifacts")):
             by_request[key]["artifact_directory"] = str(Path(service["records"]).parent / "scratch" / body["id"])
         timing = body.get("trtmc_timing") or {}
         timing_by_request[key] = {"model_call_ms": float(timing.get("model_call_ms", 0)),
