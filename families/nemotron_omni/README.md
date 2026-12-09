@@ -31,7 +31,18 @@ build, and install to a separate prefix. For a standalone build, point
 `share/trtmc/edge-llm.json` reports version `0.12.1`: installing a new
 Python builder does not update an existing native SDK receipt.
 
-Then select the matching Python interpreter on the family command:
+Use a Model Connect frontend that matches the runner. If `python3` imports a
+Model Connect wheel containing `bin/trtmc`, the wheel's SDK takes precedence
+over `CMAKE_PREFIX_PATH`. A 0.12.0 wheel will **not** use a standalone 0.12.1
+SDK: use a matching Model Connect wheel, or run the standalone installation
+with `python3` importing the matching checkout rather than a packaged runner.
+For example, set `PYTHONPATH="$MC_CHECKOUT/core/builder:$MC_CHECKOUT"` for
+that checkout and invoke `"$MC_PREFIX/bin/trtmc"` from the standalone prefix.
+The `--edge-builder-python` option selects only the upstream Edge Python tools;
+it does not change Model Connect's SDK selection. After building, use
+`trtmc inspect omni.bundle` and look for `edge_llm.json` to confirm offload.
+
+Select the matching Edge Python interpreter on the family command:
 
 ```sh
 trtmc nemotron_omni build /path/to/Nemotron-Omni -o omni.bundle \

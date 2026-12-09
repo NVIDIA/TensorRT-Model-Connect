@@ -279,7 +279,7 @@ def test_installed_sdk_cannot_claim_a_different_patch(tmp_path, monkeypatch, rel
         builder.installed_package(target)
 
 
-def test_native_only_runner_cannot_borrow_standalone_sdk(tmp_path, monkeypatch):
+def test_packaged_runner_cannot_borrow_standalone_sdk(tmp_path, monkeypatch, caplog):
     from types import SimpleNamespace
     from families.nemotron_omni.edge_llm import builder
 
@@ -296,5 +296,18 @@ def test_native_only_runner_cannot_borrow_standalone_sdk(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(builder, "cmake_prefixes", lambda: [standalone])
     assert builder._prefixes() == [package] and not builder.package_present()
+    # A packaged 0.12.0 runner cannot load a 0.12.1 plugin from a second prefix.
+    target = {"arch": "aarch64", "sm": 100, "cuda_version": "13.4", "tensorrt_version": "11.4.0.106"}
+    for root, release in ((package, "0.12.0"), (standalone, "0.12.1")):
+        selected = root / "share/trtmc/edge-llm.json"
+        selected.parent.mkdir(parents=True, exist_ok=True)
+        (root / "plugin.so").touch()
+        selected.write_text(json.dumps({
+            **target, "architectures": [100], "schema_version": 2, "version": release,
+            "release_revision": builder.RELEASE_REVISIONS[release], "plugin": "plugin.so",
+        }))
+    assert builder.installed_package(target)["version"] == "0.12.0"
+    assert str(package) in caplog.text and "conflicting standalone prefix" in caplog.text
     runner.unlink()
     assert builder._prefixes() == [standalone] and builder.package_present()
+    assert builder.installed_package(target)["version"] == "0.12.1"
