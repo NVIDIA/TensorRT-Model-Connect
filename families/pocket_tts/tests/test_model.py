@@ -12,21 +12,36 @@ from .test_e2e import RELATIVE_L2_MAX, waveform_error
 
 
 @pytest.mark.parametrize(
-    "option",
+    "option,exception,reason",
     [
-        {"precision": "bf16"},
-        {"max_batch_size": 2},
-        {"max_sequence_length": 127},
-        {"max_sequence_length": 1025},
-        {"dynamic_kv_cache": True},
-        {"fp32_layers": (0,)},
-        {"graph_transform": lambda graph: graph},
+        ({"precision": "bf16"}, ValueError, "requires text_to_speech, the trt backend and FP32"),
+        ({"max_batch_size": 2}, ValueError, "requires batch-one"),
+        ({"max_sequence_length": 128}, ValueError, r"sequence length.*\[164, 1024\]"),
+        ({"max_sequence_length": 163}, ValueError, r"sequence length.*\[164, 1024\]"),
+        ({"max_sequence_length": 1025}, ValueError, r"sequence length.*\[164, 1024\]"),
+        ({"dynamic_kv_cache": True}, NotImplementedError, "does not support dynamic_kv_cache"),
+        ({"fp32_layers": (0,)}, ValueError, "does not support precision overrides"),
+        ({"graph_transform": lambda graph: graph}, ValueError, "unsupported build option"),
     ],
 )
-def test_build_rejects_unimplemented_options(tmp_path, option):
+def test_build_rejects_unimplemented_options(tmp_path, option, exception, reason):
     options = {"precision": "fp32", **option}
     request = BuildRequest(tmp_path, tmp_path / "unused", "pocket_tts", "text_to_speech", **options)
-    with pytest.raises((ValueError, NotImplementedError), match="Pocket TTS|pocket_tts"):
+    with pytest.raises(exception, match=reason):
+        build(request, None)
+
+
+@pytest.mark.parametrize("maximum", [164, 1024])
+def test_build_accepts_sequence_boundaries(tmp_path, maximum):
+    request = BuildRequest(
+        tmp_path,
+        tmp_path / "unused",
+        "pocket_tts",
+        "text_to_speech",
+        precision="fp32",
+        max_sequence_length=maximum,
+    )
+    with pytest.raises(FileNotFoundError, match="config.json"):
         build(request, None)
 
 

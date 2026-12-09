@@ -17,6 +17,14 @@ namespace trtmc::pocket_tts {
 inline constexpr std::int64_t kWidth = 1024;
 inline constexpr std::int64_t kLatentWidth = 32;
 inline constexpr std::int64_t kVoiceFrames = 125;
+inline constexpr std::int64_t kShortEosTailFrames = 5;
+
+constexpr std::int64_t requested_frames_for_words(std::int64_t words) {
+    return (words + 2) * 25 / 2;
+}
+
+// A two-piece, one-word prompt can spend its full budget even without EOS.
+inline constexpr std::int64_t kMinSequence = kVoiceFrames + 2 + requested_frames_for_words(1);
 inline constexpr std::int64_t kVocabulary = 4000;
 inline constexpr std::int64_t kSamplesPerFrame = 1920;
 
@@ -47,7 +55,7 @@ inline Geometry parse_geometry(std::string_view bytes) {
         return value.get<std::int64_t>();
     };
     dimension("tensor_parallel_size", 1, 1);
-    const auto sequence = dimension("max_sequence_length", 128, 1024);
+    const auto sequence = dimension("max_sequence_length", kMinSequence, 1024);
     const auto frames = dimension("max_audio_frames", 1, 256);
     if (frames != std::min<std::int64_t>(256, sequence - kVoiceFrames - 1))
         throw std::runtime_error("Pocket TTS invalid runtime geometry");

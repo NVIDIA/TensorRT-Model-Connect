@@ -71,7 +71,7 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     if (!tokenizer_.Encode(prompt.text, &tokens).ok() || tokens.empty() || tokens.size() > 50)
         throw std::invalid_argument("Pocket TTS requires one prompt of 1 to 50 text tokens");
     const auto prompt_length = kVoiceFrames + static_cast<std::int64_t>(tokens.size()) + 1;
-    const auto requested_frames = (prompt.words + 2) * 25 / 2;
+    const auto requested_frames = requested_frames_for_words(prompt.words);
     const auto frame_budget =
         std::min({requested_frames, assets_.max_frames, assets_.max_sequence - prompt_length + 1});
     if (frame_budget < 1)
@@ -92,7 +92,7 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     std::mt19937 generator(static_cast<std::uint32_t>(seed));
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const auto deviation = static_cast<float>(std::sqrt(temperature));
-    const auto frames_after_eos = prompt.words <= 4 ? 5 : 3;
+    const auto frames_after_eos = prompt.words <= 4 ? kShortEosTailFrames : 3;
     auto stop_frame = requested_frames;
     for (std::int64_t frame = 0; frame < frame_budget && frame < stop_frame; ++frame) {
         const auto output_tensors = backbone_->forward({

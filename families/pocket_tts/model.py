@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .support import TOKENIZER_ID, TOKENIZER_REVISION, validate_config
 
+# Allow two text pieces and the full 37-frame budget of a one-word prompt.
+_MIN_SEQUENCE = 164
 _MAX_SEQUENCE = 1024
 _MAX_AUDIO_FRAMES = 256
 
@@ -112,8 +114,10 @@ def build(request, writer):
     ):
         raise ValueError("Pocket TTS received an unsupported build option")
     maximum = _MAX_SEQUENCE if request.max_sequence_length is None else request.max_sequence_length
-    if type(maximum) is not int or not 128 <= maximum <= _MAX_SEQUENCE:
-        raise ValueError("Pocket TTS sequence length must be an integer in [128, 1024]")
+    if type(maximum) is not int or not _MIN_SEQUENCE <= maximum <= _MAX_SEQUENCE:
+        raise ValueError(
+            f"Pocket TTS sequence length must be an integer in [{_MIN_SEQUENCE}, {_MAX_SEQUENCE}]"
+        )
     root = Path(request.model_dir)
     config = json.loads(
         (root / "config.json").read_text(encoding="utf-8"), object_pairs_hook=_unique_object
