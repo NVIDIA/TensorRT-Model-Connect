@@ -24,14 +24,26 @@ function defaults(layout) {
 }
 
 function buildCommand({layout, gpu, customSm, sdkRoot, cudaRoot, includeDir, library}) {
-  const command = ['bash tools/build_trt_backend.sh'];
-  if (layout === 'archive') command.push('--sdk-root', shellQuote(sdkRoot));
-  if (layout === 'drive') command.push('--trt-version', '11.0.1.7');
-  if (gpu !== 'auto') command.push('--sm', gpu === 'custom' ? customSm.replace('.', '') : gpu);
-  if (cudaRoot !== '/usr/local/cuda') command.push('--cuda-root', shellQuote(cudaRoot));
-  if (includeDir) command.push('--include-dir', shellQuote(includeDir));
-  if (library) command.push('--library', shellQuote(library));
-  return command.join(' ');
+  let include = '"/usr/include/$(gcc -print-multiarch)"';
+  let runtime = '"/usr/lib/$(gcc -print-multiarch)/libnvinfer.so"';
+  if (layout === 'archive') {
+    include = shellQuote(`${sdkRoot}/include`);
+    runtime = shellQuote(`${sdkRoot}/lib/libnvinfer.so`);
+  } else if (layout === 'drive') {
+    include = '/usr/include/aarch64-linux-gnu';
+    runtime = '/usr/lib/aarch64-linux-gnu/libnvinfer.so.11.0.1';
+  }
+  const sm = gpu === 'custom' ? customSm.replace('.', '') : gpu;
+  return [
+    'build=$(mktemp -d build-trt-XXXXXX) && cmake -S . -B "$build"',
+    '-DCMAKE_BUILD_TYPE=Release',
+    `-DCMAKE_CUDA_COMPILER=${shellQuote(`${cudaRoot}/bin/nvcc`)}`,
+    `-DCMAKE_CUDA_ARCHITECTURES=${gpu === 'auto' ? 'native' : sm}`,
+    `-DTRTMC_TRT_INCLUDE_DIR=${includeDir ? shellQuote(includeDir) : include}`,
+    `-DTRTMC_TRT_LIBRARY=${library ? shellQuote(library) : runtime}`,
+    '-DTRTMC_BUILD_FAMILIES= -DTRTMC_ENABLE_BYOK=OFF -DTRTMC_BUILD_TESTS=OFF -DTRTMC_BUILD_EXAMPLES=OFF',
+    '&& cmake --build "$build" --parallel 4 --target trtmc_backend_trt',
+  ].join(' ');
 }
 
 export default function TensorRTBuildSelector() {
@@ -61,7 +73,7 @@ export default function TensorRTBuildSelector() {
         </label>
         <label>Target GPU
           <select value={gpu} onChange={e => update('gpu', e.target.value)}>
-            <option value="auto">Detect local GPU 0 (nvidia-smi)</option>
+            <option value="auto">Detect local GPUs (CMake 3.24+)</option>
             <option value="110">Thor (SM110)</option>
             <option value="103">GB300 (SM103)</option>
             <option value="custom">Enter compute capability</option>

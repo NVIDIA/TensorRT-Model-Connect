@@ -17,13 +17,24 @@ Model Connect uses its Engine API to load and run engines. A shared library,
 
 ## Get your build command
 
-Choose how TensorRT is installed, then copy the command and run it from the
-root of your Model Connect checkout. It builds the wrapper and prints its
-path alongside the TensorRT library it loads.
+Choose your TensorRT installation and target GPU. Copy the command and run it
+from the root of your Model Connect checkout. It configures a fresh build
+directory and compiles the wrapper.
 
 <TensorRTBuildSelector />
 
-Working in a terminal? `bash tools/build_trt_backend.sh --help` lists the same options.
+<details>
+<summary>Where is the wrapper, and which TensorRT library does it load?</summary>
+
+Run this in the same shell to see the wrapper path and the `libnvinfer`
+library resolved in your environment. Check it against the SDK you selected.
+
+```bash
+ls "$build/libtrtmc_backend_trt.so"
+ldd "$build/libtrtmc_backend_trt.so" | grep libnvinfer
+```
+
+</details>
 
 <details>
 <summary>What do I need to install first?</summary>
