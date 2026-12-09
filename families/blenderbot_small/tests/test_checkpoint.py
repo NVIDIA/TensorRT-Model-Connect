@@ -143,3 +143,21 @@ def test_checkpoint_beam_defaults_are_compatible_with_explicit_greedy_policy():
         8,
     )
     assert config.default_new_tokens == 5
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("forced_decoder_ids", [[1, 4]]),
+        ("watermarking_config", {"bias": 2.0}),
+        ("num_beam_groups", 2),
+        ("diversity_penalty", 0.5),
+        ("renormalize_logits", True),
+        ("do_sample", 0),
+        ("num_return_sequences", True),
+        ("num_return_sequences", 1.0),
+    ],
+)
+def test_legacy_model_config_rejects_unsupported_or_mistyped_generation_options(option, value):
+    with pytest.raises(ValueError, match=option):
+        Config.parse({**_config(), option: value}, None, 8)

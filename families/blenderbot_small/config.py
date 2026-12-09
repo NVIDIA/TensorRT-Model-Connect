@@ -137,6 +137,22 @@ class Config:
             "min_new_tokens": None,
             "stop_strings": None,
             "max_time": None,
+            "forced_decoder_ids": None,
+            "force_bos_token_to_be_generated": False,
+            "watermarking_config": None,
+            "num_beam_groups": 1,
+            "diversity_penalty": 0.0,
+            "renormalize_logits": False,
+            "remove_invalid_values": False,
+            "token_healing": False,
+            "guidance_scale": None,
+            "constraints": None,
+            "force_words_ids": None,
+            "penalty_alpha": None,
+            "dola_layers": None,
+            "is_assistant": False,
+            "prompt_lookup_num_tokens": None,
+            "assistant_early_exit": None,
         }
         if generation is not None:
             supported = {
@@ -148,6 +164,7 @@ class Config:
                 "min_length",
                 "no_repeat_ngram_size",
                 "pad_token_id",
+                "_commit_hash",
                 "_from_model_config",
                 "transformers_version",
                 # The family explicitly selects greedy decoding, independent of the
@@ -160,7 +177,12 @@ class Config:
                 names = ", ".join(sorted(unknown))
                 raise ValueError(f"Unsupported BlenderBot Small generation option(s): {names}")
         for name, default in neutral_options.items():
-            if policy.get(name, default) != default:
+            if name not in policy:
+                continue
+            value = policy[name]
+            # An integer is also a JSON number; a boolean is a distinct type.
+            allowed_types = (int, float) if type(default) is float else (type(default),)
+            if type(value) not in allowed_types or value != default:
                 raise ValueError(f"Unsupported BlenderBot Small generation option {name}")
         decoder_start = _integer(policy, "decoder_start_token_id", 0, vocab - 1, bos)
         forced_eos = policy.get("forced_eos_token_id")
