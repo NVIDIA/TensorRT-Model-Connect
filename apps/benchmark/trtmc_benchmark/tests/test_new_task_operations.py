@@ -12,6 +12,7 @@ from trtmc_benchmark.types import BenchmarkError
     ("audio_to_class_scores", "classify_audio", "classified_clips"),
     ("text_image_to_relevance", "relevance", "scored_pairs"),
     ("masked_text_to_token_scores", "token_scores", "scored_sequences"),
+    ("image_to_relative_depth", "depth", "depth_images"),
     ("monocular_depth", "depth", "depth_images"),
     ("points_to_semantic_segmentation", "segment_points", "segmented_points"),
     ("images_state_text_to_action_chunk", "control_chunk", "action_values"),
@@ -45,6 +46,8 @@ def test_audio_tokens_and_depth_requests_name_their_one_input(tmp_path):
     assert audio.request == {"audio_path": str(tmp_path / "speech.wav")}
     depth = resolve_task_case("monocular_depth", {"test_image": "scene.jpeg"}, tmp_path)
     assert depth.request == {"image_path": str(tmp_path / "scene.jpeg")}
+    relative = resolve_task_case("image_to_relative_depth", {"test_image": "scene.jpeg"}, tmp_path)
+    assert (relative.operation, relative.request) == (depth.operation, depth.request)
     tokens = resolve_task_case("masked_text_to_token_scores", {"prompt": "MKT<mask>V"}, tmp_path)
     assert tokens.request == {"prompt": "MKT<mask>V"}
     text = resolve_task_case("masked_text_to_token_scores", {"text": "Paris is [MASK]."}, tmp_path)

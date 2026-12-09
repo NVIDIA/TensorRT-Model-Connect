@@ -500,9 +500,10 @@ tasks:
   masked_text_to_token_scores:
     absolute: [token_score_parity]
     performance: {output_grader: parity_numeric}
-  monocular_depth:
+  monocular_depth: &depth
     absolute: [depth_parity]
     performance: {output_grader: parity_numeric}
+  image_to_relative_depth: *depth
   points_to_semantic_segmentation:  # the family's reference prepares the checkpoint (reference.prepare)
     absolute: [s3dis_area5]
     performance: {output_grader: parity_labels}

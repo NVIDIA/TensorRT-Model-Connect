@@ -23,6 +23,7 @@ const TASKS = {
   audio_video_text_embedding: ['Audio, video, and text embeddings', 'Multimodal', 'feature-extraction', 'embed-av'],
   image_generation: ['Image generation', 'Computer Vision', 'text-to-image', 'generate-image'],
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
+  image_to_relative_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_geometry: ['Monocular geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   keypoint_detection: ['Keypoint detection', 'Computer Vision', 'keypoint-detection', 'detect-keypoints'],
