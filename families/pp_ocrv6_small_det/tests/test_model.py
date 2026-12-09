@@ -1,10 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 
 from families.pp_ocrv6_small_det.model import _read_config, build
-from families.pp_ocrv6_small_det.weights import expected_shapes, validate_weight_shapes
+from families.pp_ocrv6_small_det.weights import (
+    expected_shapes,
+    fold_batch_norm,
+    validate_weight_shapes,
+)
 from tensorrt_model_connect import BuildRequest
 
 
@@ -51,3 +56,35 @@ def test_rejects_unsupported_reduced_precision_before_loading_weights(tmp_path, 
     )
     with pytest.raises(ValueError, match="supports only fp32"):
         build(request, None)
+
+
+_FP32_MAX = np.finfo(np.float32).max
+
+
+@pytest.mark.parametrize(
+    "weight,bias,mean,variance",
+    [
+        (_FP32_MAX, 0.0, 0.0, 0.0),
+        (2.0, 0.0, _FP32_MAX, 1.0),
+    ],
+    ids=["scale-overflow", "shift-overflow"],
+)
+def test_batch_norm_rejects_unrepresentable_folded_parameters(weight, bias, mean, variance):
+    tensors = [np.array([value], dtype=np.float32) for value in (weight, bias, mean, variance)]
+    with (
+        np.errstate(over="ignore", invalid="ignore"),
+        pytest.raises(ValueError, match="batch-normalization coefficients"),
+    ):
+        fold_batch_norm(*tensors)
+
+
+def test_batch_norm_folds_cancelling_shift_without_intermediate_overflow():
+    tensors = [
+        np.array([value], dtype=np.float32) for value in (2.0, _FP32_MAX, _FP32_MAX * 0.75, 1.0)
+    ]
+    with np.errstate(over="ignore", invalid="ignore"):
+        scale, shift = fold_batch_norm(*tensors)
+    assert scale.dtype == shift.dtype == np.float32
+    assert np.isfinite(shift).all()
+    expected_shift = float(tensors[1][0]) - float(tensors[2][0]) * 2.0 / np.sqrt(1.00001)
+    assert float(shift[0]) == pytest.approx(expected_shift, rel=1e-7)

@@ -3,10 +3,10 @@
 
 """PP-LCNetV4 and the residual squeeze-and-excitation pyramid for PP-OCRv6 Tiny detection."""
 
-import numpy as np
 import tensorrt as trt
 
 from .support import BACKBONE
+from .weights import fold_batch_norm
 
 
 def _conv(network, x, weights, key, *, stride=1, padding=0, groups=1, transpose=False):
@@ -41,8 +41,12 @@ def _normalized_conv(
 ):
     x = _conv(network, x, weights, key + ".convolution", **kwargs)
     norm = key + "." + norm_name
-    scale = weights[norm + ".weight"] / np.sqrt(weights[norm + ".running_var"] + 1e-5)
-    shift = weights[norm + ".bias"] - weights[norm + ".running_mean"] * scale
+    scale, shift = fold_batch_norm(
+        weights[norm + ".weight"],
+        weights[norm + ".bias"],
+        weights[norm + ".running_mean"],
+        weights[norm + ".running_var"],
+    )
     constants.extend((scale, shift))
     layer = network.add_scale_nd(
         x, trt.ScaleMode.CHANNEL, trt.Weights(shift), trt.Weights(scale), trt.Weights(), 1

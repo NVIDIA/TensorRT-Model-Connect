@@ -79,3 +79,15 @@ def validate_weight_shapes(shapes):
     for key, shape in expected.items():
         if tuple(shapes[key]) != shape:
             raise ValueError(f"invalid PP-OCRv6 weight shape for {key}: expected {shape}")
+
+
+def fold_batch_norm(weight, bias, running_mean, running_var):
+    import numpy as np
+
+    # Compute before narrowing so the product in the shift can cancel safely.
+    scale = weight.astype(np.float64) / np.sqrt(running_var.astype(np.float64) + 1e-5)
+    shift = bias.astype(np.float64) - running_mean.astype(np.float64) * scale
+    limit = np.finfo(np.float32).max
+    if not all(np.all(np.isfinite(value) & (np.abs(value) <= limit)) for value in (scale, shift)):
+        raise ValueError("batch-normalization coefficients exceed the finite FP32 range")
+    return scale.astype(np.float32), shift.astype(np.float32)
