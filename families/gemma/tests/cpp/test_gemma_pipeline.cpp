@@ -12,6 +12,7 @@
 #include "families/gemma/runtime/pipeline.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cuda_runtime_api.h>
@@ -437,6 +438,33 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
         check(false, "continuation rejects unsupported controls");
     } catch (const trtmc::internal::ConfigError&) {
     }
+    auto& bound =
+        *static_cast<trtmc::internal::ITextContinuation*>(bindings.front().implementation);
+    const std::array<std::int32_t, 2> prefix{1, 3};
+    const trtmc::Span<const std::int32_t> ids{prefix.data(), prefix.size()};
+    const auto token_result = bound.run({ids}, {options, 2});
+    check(token_result.token_ids == continued.token_ids && token_result.text == continued.text,
+          "UTF-8 and token-prefix continuations return generated IDs only");
+    const int calls = prefill_stats->calls;
+    auto reject = [&](trtmc::Span<const std::int32_t> invalid) {
+        bool rejected = false;
+        try {
+            (void)bound.run({invalid}, {options, 2});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected && prefill_stats->calls == calls, "invalid prefix cannot run an engine");
+    };
+    const std::int32_t outside = 4;
+    reject({&outside, 1});
+    reject({nullptr, 1});
+    reject({reinterpret_cast<const std::int32_t*>(reinterpret_cast<const char*>(prefix.data()) + 1),
+            1});
+    reject({prefix.data(), 705});
+    const auto recovered = bound.run({ids}, {options, 2});
+    check(recovered.token_ids == token_result.token_ids,
+          "bound continuation recovers after invalid inputs");
+
     prefill_stats->calls = 0;
 
     trtmc::TextGenerationConfig request;
@@ -791,6 +819,10 @@ void test_gemma4_audio_contract() {
 }
 
 int main() {
+#ifdef TRTMC_GEMMA_HOST_TASK_TEST
+    test_one_token_batched_prefill_does_not_touch_decoder();
+    return failures;
+#endif
     if (!std::filesystem::exists("/dev/nvidiactl")) {
         std::cout << "SKIP: CUDA device is unavailable\n";
         return 77;

@@ -156,6 +156,8 @@ class GemmaTextGenerationPipeline final : public ITextGeneration,
         double prefill_ms{0.0};
         double decode_ms{0.0};
     };
+    TextResult continuation_from_ids(const std::vector<int32_t>& input_ids,
+                                     const TextGenerationConfig& config);
     TimedGenResult generate_from_ids(const std::vector<int32_t>& input_ids, int32_t max_new_tokens,
                                      const GemmaSamplingParams& params,
                                      const TextGenerationConfig& cfg);
