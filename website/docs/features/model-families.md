@@ -325,9 +325,9 @@ DFlash companions, greedy DDTree, or the documented embedded NVFP4 MTP recipe.
 Visual bundles map the existing image and video Task interfaces directly to
 Edge preprocessing and runtime APIs. Shared model selection remains unchanged.
 
-To explicitly select the default Edge SDK, 0.12.0, configure
-`-DTRTMC_EDGELLM_RELEASE=0.12.0` on the target and install matching Python
-tools from PyPI or source. With 0.12.0, a documented JetSpec pair uses
+To use 0.12.1 during migration, configure `-DTRTMC_ENABLE_EDGELLM=ON` and
+`-DTRTMC_EDGELLM_RELEASE=0.12.1` on the target and install matching Python
+tools from PyPI or source. The current default remains 0.12.0. A documented JetSpec pair uses
 `--execution-variant jetspec --companion draft=PATH`; a DFlash draft is not
 interchangeable with a JetSpec draft.
 
