@@ -19,3 +19,11 @@ set_target_properties(trtmc_model_cpmant PROPERTIES
 install(TARGETS trtmc_model_cpmant LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
   DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/cpmant)
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_cpmant_runtime_config ../tests/cpp/test_runtime_config.cpp runtime_config.cpp)
+  target_include_directories(test_cpmant_runtime_config PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_cpmant_runtime_config PRIVATE nlohmann_json::nlohmann_json)
+  add_test(NAME test_cpmant_runtime_config COMMAND test_cpmant_runtime_config)
+  set_tests_properties(test_cpmant_runtime_config PROPERTIES LABELS "cpu")
+endif()

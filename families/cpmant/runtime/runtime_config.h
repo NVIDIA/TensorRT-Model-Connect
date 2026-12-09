@@ -5,7 +5,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace trtmc::cpmant {
 
@@ -21,5 +23,6 @@ struct RuntimeConfig {
 };
 
 RuntimeConfig parse_runtime_config(std::string_view text);
+std::vector<std::string> parse_vocabulary(std::string_view text, const RuntimeConfig& config);
 
 } // namespace trtmc::cpmant

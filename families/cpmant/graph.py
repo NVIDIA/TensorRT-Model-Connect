@@ -18,7 +18,7 @@ from .positions import relative_buckets
 PREFILL_TOKENS_OPTIMUM = 64
 ACTIVE_KEY_ROWS_OPTIMUM = 256
 # A masked score; its probability is exactly zero after the softmax.
-_MASKED_SCORE = -1.0e30
+_MASKED_SCORE = -math.inf
 
 
 class _Network:

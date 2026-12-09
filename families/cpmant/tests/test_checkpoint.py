@@ -94,3 +94,18 @@ def test_restricted_sharded_loader(tmp_path, defect):
     else:
         with pytest.raises(ValueError):
             load_weights(tmp_path, config)
+
+
+@pytest.mark.parametrize(
+    "name,limit",
+    [
+        ("num_hidden_layers", 128),
+        ("num_attention_heads", 128),
+        ("dim_head", 256),
+        ("vocab_size", 1_000_000),
+    ],
+)
+def test_native_dimension_limits(name, limit):
+    assert getattr(Config.from_dict({**CONFIG, name: limit}), name) == limit
+    with pytest.raises(ValueError, match=name):
+        Config.from_dict({**CONFIG, name: limit + 1})

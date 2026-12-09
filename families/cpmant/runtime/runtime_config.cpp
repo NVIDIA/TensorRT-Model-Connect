@@ -35,7 +35,13 @@ std::int32_t integer_in(const nlohmann::json& value, std::int64_t low, const cha
     return static_cast<std::int32_t>(value.get<std::int64_t>());
 }
 
+void require_text_section(std::string_view text, std::string_view section) {
+    if (text.find('\0') != std::string_view::npos)
+        throw std::runtime_error("CPM-Ant " + std::string(section) + " contains a raw NUL byte");
+}
+
 nlohmann::json parse_unique_object(std::string_view text) {
+    require_text_section(text, "runtime.json");
     std::vector<std::unordered_set<std::string>> keys;
     const auto reject_repeated_keys = [&](int, nlohmann::json::parse_event_t event,
                                           nlohmann::json& parsed) {
@@ -85,6 +91,23 @@ RuntimeConfig parse_runtime_config(std::string_view text) {
         config.bos_token_id >= config.vocab_size || config.bos_token_id == config.eos_token_id)
         throw std::runtime_error("CPM-Ant runtime.json has invalid model dimensions or token IDs");
     return config;
+}
+
+std::vector<std::string> parse_vocabulary(std::string_view text, const RuntimeConfig& config) {
+    require_text_section(text, "vocabulary.json");
+    try {
+        const auto array = nlohmann::json::parse(text.begin(), text.end());
+        if (!array.is_array() || array.size() != static_cast<std::size_t>(config.vocab_size))
+            throw std::runtime_error("CPM-Ant vocabulary size does not match the engine");
+        auto words = array.get<std::vector<std::string>>();
+        if (words[0] != "<pad>" || words[static_cast<std::size_t>(config.bos_token_id)] != "<s>" ||
+            words[static_cast<std::size_t>(config.eos_token_id)] != "</s>")
+            throw std::runtime_error("CPM-Ant vocabulary has invalid special token IDs");
+        return words;
+    } catch (const nlohmann::json::exception& error) {
+        throw std::runtime_error(std::string("CPM-Ant vocabulary.json is invalid: ") +
+                                 error.what());
+    }
 }
 
 } // namespace trtmc::cpmant

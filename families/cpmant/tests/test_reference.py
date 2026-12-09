@@ -26,7 +26,7 @@ def test_all_relative_bucket_boundaries_against_transformers():
 
 
 def test_transformers_loads_legacy_index_and_cached_steps(tmp_path):
-    torch = pytest.importorskip("torch")
+    torch = pytest.importorskip("torch", minversion="2.6")
     pytest.importorskip("transformers")
     from transformers import CpmAntConfig, CpmAntModel
 

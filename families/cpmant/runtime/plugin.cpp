@@ -8,7 +8,6 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace trtmc::cpmant {
@@ -22,18 +21,6 @@ std::vector<char> require_section(const BundleReader& bundle, std::string_view n
     return bundle.read_section(name);
 }
 
-std::vector<std::string> read_vocabulary(const BundleReader& bundle, const RuntimeConfig& config) {
-    auto data = require_section(bundle, "vocabulary.json");
-    const auto array = nlohmann::json::parse(data.begin(), data.end());
-    if (!array.is_array() || array.size() != static_cast<std::size_t>(config.vocab_size))
-        throw std::runtime_error("CPM-Ant vocabulary size does not match the engine");
-    auto words = array.get<std::vector<std::string>>();
-    if (words[0] != "<pad>" || words[static_cast<std::size_t>(config.bos_token_id)] != "<s>" ||
-        words[static_cast<std::size_t>(config.eos_token_id)] != "</s>")
-        throw std::runtime_error("CPM-Ant vocabulary has invalid special token IDs");
-    return words;
-}
-
 } // namespace
 
 ITask* create(const FamilyContext& context) {
@@ -41,7 +28,8 @@ ITask* create(const FamilyContext& context) {
         throw std::invalid_argument("CPM-Ant requires the TensorRT backend");
     const auto metadata = require_section(context.reader, "runtime.json");
     const auto config = parse_runtime_config(std::string_view(metadata.data(), metadata.size()));
-    auto vocab = read_vocabulary(context.reader, config);
+    const auto vocabulary = require_section(context.reader, "vocabulary.json");
+    auto vocab = parse_vocabulary(std::string_view(vocabulary.data(), vocabulary.size()), config);
     const auto plan = require_section(context.reader, "engine.plan");
     auto modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
     if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())

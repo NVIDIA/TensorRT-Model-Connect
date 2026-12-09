@@ -45,12 +45,19 @@ class Config:
         eps = raw.get("eps")
         if type(eps) not in (int, float) or not math.isfinite(eps) or not 0 < eps < 1:
             raise ValueError("invalid CPM-Ant eps")
+        # Match the limits enforced by the native runtime before building.
+        native_limits = {
+            "num_hidden_layers": 128,
+            "num_attention_heads": 128,
+            "dim_head": 256,
+            "vocab_size": 1_000_000,
+        }
         ints = {}
         for name in cls.__dataclass_fields__:
             if name == "eps":
                 continue
             value = raw.get(name)
-            if type(value) is not int or not 0 < value <= 2**31 - 1:
+            if type(value) is not int or not 0 < value <= native_limits.get(name, 2**31 - 1):
                 raise ValueError(f"invalid CPM-Ant {name}")
             ints[name] = value
         config = cls(**ints, eps=float(eps))
