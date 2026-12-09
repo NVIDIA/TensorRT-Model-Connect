@@ -483,7 +483,7 @@ def test_contract_rejects_empty_reference() -> None:
         _assert_parity({"text": ""}, {"text": ""}, manifest, {}, thresholds)
 
 
-def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict) -> None:
+def _assert_sdk_consumers(runtime_root, bundle, case, manifest, expected, thresholds):
     native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     audio_path = _asset(case["test_input_audio"])
     env = os.environ.copy()
@@ -493,14 +493,15 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path, case: dict) -> None:
     for language in ("c", "cpp"):
         consumer = native_build / f"test_canary_sdk_{language}"
         assert consumer.is_file(), f"build the family-owned SDK consumer: {consumer.name}"
-        subprocess.run(
-            [str(consumer), str(bundle), str(runtime_root), str(audio_path)],
+        result = subprocess.run(
+            [str(consumer), str(bundle), str(runtime_root), str(audio_path), str(case["max_new_tokens"])],
             check=True,
             capture_output=True,
             text=True,
             env=env,
             timeout=600,
         )
+        _assert_parity({"text": result.stdout}, expected, manifest, case, thresholds)
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
@@ -523,4 +524,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
     if int(manifest["tensor_parallel_size"]) == 1:
         with evidence_stage("sdk"):
-            _assert_sdk_consumers(runtime_root, bundle, case)
+            _assert_sdk_consumers(runtime_root, bundle, case, manifest, expected, _thresholds(case_name))

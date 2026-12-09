@@ -1270,11 +1270,11 @@ const internal::ConfigField canary_config_fields[] = {
      "Enable punctuation and capitalization"},
     {"timestamps", internal::ConfigKind::Bool, internal::ConfigValue{false},
      "Enable timestamp tokens"},
-    {"max_input_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+    {"max_input_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
      "Maximum input duration in seconds"},
-    {"segment_length_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+    {"segment_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
      "Segment duration in seconds for long audio"},
-    {"segment_min_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+    {"segment_min_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
      "Minimum trailing segment duration in seconds"},
     {"segment_overlap_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
      "Overlap duration in seconds between segments"},
@@ -1384,22 +1384,25 @@ TranscriptionConfig build_canary_config_from_view(internal::ConfigView options,
     if (auto ts = internal::config_get<bool>(options, canary_config_fields, "timestamps")) {
         cfg.timestamps = *ts;
     }
-    if (has_supplied_option(options, "max_input_seconds")) {
-        if (auto v =
-                internal::config_get<double>(options, canary_config_fields, "max_input_seconds")) {
-            cfg.max_input_duration_seconds = checked_f64_to_f32(*v, "max_input_seconds", false);
+    if (has_supplied_option(options, "max_input_duration_seconds")) {
+        if (auto v = internal::config_get<double>(options, canary_config_fields,
+                                                  "max_input_duration_seconds")) {
+            cfg.max_input_duration_seconds =
+                checked_f64_to_f32(*v, "max_input_duration_seconds", false);
         }
     }
-    if (has_supplied_option(options, "segment_length_seconds")) {
+    if (has_supplied_option(options, "segment_duration_seconds")) {
         if (auto v = internal::config_get<double>(options, canary_config_fields,
-                                                  "segment_length_seconds")) {
-            cfg.segment_duration_seconds = checked_f64_to_f32(*v, "segment_length_seconds", false);
+                                                  "segment_duration_seconds")) {
+            cfg.segment_duration_seconds =
+                checked_f64_to_f32(*v, "segment_duration_seconds", false);
         }
     }
-    if (has_supplied_option(options, "segment_min_seconds")) {
+    if (has_supplied_option(options, "segment_min_duration_seconds")) {
         if (auto v = internal::config_get<double>(options, canary_config_fields,
-                                                  "segment_min_seconds")) {
-            cfg.segment_min_duration_seconds = checked_f64_to_f32(*v, "segment_min_seconds", false);
+                                                  "segment_min_duration_seconds")) {
+            cfg.segment_min_duration_seconds =
+                checked_f64_to_f32(*v, "segment_min_duration_seconds", false);
         }
     }
     if (auto v = internal::config_get<double>(options, canary_config_fields,

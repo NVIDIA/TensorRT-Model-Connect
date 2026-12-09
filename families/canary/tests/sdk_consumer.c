@@ -9,6 +9,9 @@
  * and batch_speech_translation, including config validation and result lifetime.
  */
 
+#include "pcm16_wav.h"
+
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,54 +41,23 @@ static trtmc_string_view sv(const char* s) {
     return v;
 }
 
-static float* load_wav_pcm(const char* path, uint64_t* out_frames, uint32_t* out_rate,
-                           uint32_t* out_channels) {
-    FILE* f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "cannot open wav: %s\n", path);
-        exit(1);
-    }
-    uint8_t header[44];
-    if (fread(header, 1, 44, f) != 44 || memcmp(header, "RIFF", 4) != 0) {
-        fprintf(stderr, "invalid wav header: %s\n", path);
-        fclose(f);
-        exit(1);
-    }
-    uint16_t channels = (uint16_t)(header[22] | (header[23] << 8));
-    uint32_t sample_rate =
-        (uint32_t)(header[24] | (header[25] << 8) | (header[26] << 16) | (header[27] << 24));
-    uint32_t data_bytes =
-        (uint32_t)(header[40] | (header[41] << 8) | (header[42] << 16) | (header[43] << 24));
-    uint64_t total_samples = data_bytes / sizeof(int16_t);
-    int16_t* raw = (int16_t*)malloc(data_bytes);
-    float* pcm = (float*)malloc(total_samples * sizeof(float));
-    if (!raw || !pcm || fread(raw, 1, data_bytes, f) != data_bytes) {
-        fprintf(stderr, "failed reading wav samples\n");
-        free(raw);
-        free(pcm);
-        fclose(f);
-        exit(1);
-    }
-    fclose(f);
-    for (uint64_t i = 0; i < total_samples; ++i)
-        pcm[i] = (float)raw[i] / 32768.0f;
-    free(raw);
-    *out_frames = total_samples / channels;
-    *out_rate = sample_rate;
-    *out_channels = channels;
-    return pcm;
-}
-
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s <bundle_path> <runtime_root> <wav_path>\n", argv[0]);
+    if (argc != 5) {
+        fprintf(stderr, "usage: %s BUNDLE RUNTIME_ROOT PCM16_WAV MAX_OUTPUT_TOKENS\n", argv[0]);
         return 1;
     }
-    uint64_t frames = 0;
-    uint32_t sample_rate = 16000;
-    uint32_t channels = 1;
-    float* pcm = load_wav_pcm(argv[3], &frames, &sample_rate, &channels);
-
+    char* end;
+    errno = 0;
+    long limit = strtol(argv[4], &end, 10);
+    if (errno || end == argv[4] || *end || limit < 1 || limit > INT32_MAX)
+        return 1;
+    size_t sample_count = 0;
+    uint32_t sample_rate = 0, channels = 0;
+    float* pcm = read_canary_pcm16(argv[3], &sample_count, &sample_rate, &channels);
+    if (!pcm) {
+        fprintf(stderr, "invalid PCM16 WAV fixture\n");
+        return 1;
+    }
     const trtmc_core_api_v1* api = NULL;
     trtmc_error* err = NULL;
     check(trtmc_get_api(1, 0, &api), NULL, &err, "trtmc_get_api");
@@ -123,7 +95,7 @@ int main(int argc, char** argv) {
     trtmc_audio_view_v1 audio;
     memset(&audio, 0, sizeof(audio));
     audio.samples = pcm;
-    audio.sample_count = frames * channels;
+    audio.sample_count = sample_count;
     audio.channels = channels;
     audio.has_sample_rate = 1;
     audio.sample_rate = sample_rate;
@@ -132,7 +104,7 @@ int main(int argc, char** argv) {
     memset(&item_entry, 0, sizeof(item_entry));
     item_entry.name = sv("max_output_tokens");
     item_entry.value.kind = TRTMC_CONFIG_I64;
-    item_entry.value.as.i64 = 64;
+    item_entry.value.as.i64 = limit;
     trtmc_config_view_v1 cfg = {&item_entry, 1};
 
     /* 1. speech_transcription + read before and after model_release */
@@ -228,6 +200,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    fwrite(view_after.text.data, 1, (size_t)view_after.text.size, stdout);
     api->result_release(res_tr);
     api->result_release(res_tl);
     api->result_release(res_btr);

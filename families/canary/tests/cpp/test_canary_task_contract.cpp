@@ -11,6 +11,8 @@
 #include "families/canary/runtime/plugin_helpers.h"
 #include "trtmc/internal/audio.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -76,21 +78,22 @@ class FakeTokenizer final : public trtmc::ITokenizer {
 
 class RecordingEncoderModule final : public trtmc::ITrtModule {
   public:
-    trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
-        ++calls;
-        if (auto it = inputs.find("length"); it != inputs.end() && it->second.data) {
-            last_valid_mel_frames = *static_cast<const std::int32_t*>(it->second.data);
-        }
-        enc_out.assign(static_cast<std::size_t>(1 * 4 * 4), 0.1F);
-        enc_len = 4;
-        return {
-            {"encoder_output", {enc_out.data(), {1, 4, 4}, trtmc::DType::kFloat32}},
-            {"encoder_output_length", {&enc_len, {1}, trtmc::DType::kInt32}},
-        };
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override {
+        throw std::logic_error("Canary encoder must run through forward_async");
     }
     trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
     void forward_device_async(const trtmc::DeviceTensorMap&) override {}
-    void forward_async(const trtmc::TensorMap&) override {}
+    void forward_async(const trtmc::TensorMap& inputs) override {
+        const auto& mel = inputs.at("mel_features");
+        const auto& mask = inputs.at("encoder_mask");
+        const auto* values = static_cast<const float*>(mel.data);
+        const auto* padding = static_cast<const float*>(mask.data);
+        if (mel.shape != tensor_shape("mel_features") || mask.numel() != 10)
+            throw std::runtime_error("unexpected mel or mask geometry");
+        last_mel.assign(values, values + mel.numel());
+        valid_positions = static_cast<int>(std::count(padding, padding + mask.numel(), 0.0F));
+        ++calls;
+    }
     void sync() override {}
     cudaStream_t stream() const override { return nullptr; }
     void enable_cuda_graph() override {}
@@ -98,23 +101,24 @@ class RecordingEncoderModule final : public trtmc::ITrtModule {
     bool cuda_graph_captured() const override { return false; }
     int32_t profile_idx() const override { return 0; }
     std::vector<trtmc::TensorInfo> input_info() const override {
-        return {{"mel_features", {1, 8, 10}, trtmc::DType::kFloat32, false},
-                {"length", {1}, trtmc::DType::kInt32, false}};
+        return {{"mel_features", tensor_shape("mel_features"), trtmc::DType::kFloat32, true},
+                {"encoder_mask", tensor_shape("encoder_mask"), trtmc::DType::kFloat32, true}};
     }
     std::vector<trtmc::TensorInfo> output_info() const override {
-        return {{"encoder_output", {1, 4, 4}, trtmc::DType::kFloat32, false},
-                {"encoder_output_length", {1}, trtmc::DType::kInt32, false}};
+        return {{"encoder_output", {1, 10, 4}, trtmc::DType::kFloat32, false}};
     }
     bool has_input(const std::string& name) const override {
-        return name == "mel_features" || name == "audio_signal" || name == "length";
+        return name == "mel_features" || name == "encoder_mask";
     }
-    bool has_output(const std::string& name) const override {
-        return name == "encoder_output" || name == "encoder_output_length";
-    }
+    bool has_output(const std::string& name) const override { return name == "encoder_output"; }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
-        if (name == "mel_features" || name == "audio_signal")
-            return {1, 8, 10};
+        if (name == "mel_features")
+            return {1, 8, 2000};
+        if (name == "encoder_mask")
+            return {1, 1, 1, 10};
+        if (name == "encoder_output")
+            return {1, 10, 4};
         return {1};
     }
     std::vector<int64_t> input_profile_shape(const std::string& name, int32_t,
@@ -122,7 +126,9 @@ class RecordingEncoderModule final : public trtmc::ITrtModule {
         return tensor_shape(name);
     }
     int32_t optimization_profile_count() const override { return 1; }
-    void* device_ptr(const std::string&) const override { return nullptr; }
+    void* device_ptr(const std::string& name) const override {
+        return name == "encoder_output" ? enc_out.data() : nullptr;
+    }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
     int32_t input_rank(const std::string& name) const override {
@@ -135,9 +141,9 @@ class RecordingEncoderModule final : public trtmc::ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
     int calls{0};
-    std::int32_t last_valid_mel_frames{0};
-    std::vector<float> enc_out;
-    std::int32_t enc_len{4};
+    int valid_positions{0};
+    std::vector<float> last_mel;
+    mutable std::array<float, 10 * 4> enc_out{};
 };
 
 class RecordingDecoderModule final : public trtmc::ITrtModule {
@@ -178,16 +184,26 @@ class RecordingDecoderModule final : public trtmc::ITrtModule {
     bool has_input(const std::string& name) const override { return name == "token_id"; }
     bool has_output(const std::string& name) const override { return name == "logits"; }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
-    std::vector<int64_t> tensor_shape(const std::string&) const override { return {1, 4}; }
-    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
-                                             trtmc::ProfileShapeSelector) const override {
+    std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (name == "cache_k_0" || name == "cache_v_0")
+            return {1, 256, 4};
+        if (name == "attention_mask")
+            return {1, 1, 257};
+        if (name == "logits")
+            return {1, 4};
         return {1};
+    }
+    std::vector<int64_t> input_profile_shape(const std::string& name, int32_t,
+                                             trtmc::ProfileShapeSelector) const override {
+        return tensor_shape(name);
     }
     int32_t optimization_profile_count() const override { return 1; }
     void* device_ptr(const std::string&) const override { return nullptr; }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
-    int32_t input_rank(const std::string&) const override { return 1; }
+    int32_t input_rank(const std::string& name) const override {
+        return static_cast<int32_t>(tensor_shape(name).size());
+    }
     bool input_is_dynamic(const std::string&) const override { return false; }
     void reset_execution_context() override {}
     void set_timing_label(std::string) override {}
@@ -208,7 +224,7 @@ make_test_pipeline(RecordingEncoderModule** encoder_out = nullptr) {
     cfg.encoder_layers = 1;
     cfg.decoder_layers = 1;
     cfg.eot_token_id = 2;
-    cfg.mel_length = 10;
+    cfg.mel_length = 2000; // 1 second x 16000 samples/s / 8 samples per frame.
     cfg.decoder_start_token_ids = {0, 1, 1, 1};
     cfg.supported_languages = {"en", "es"};
     cfg.language_token_ids = {1, 3};
@@ -235,7 +251,7 @@ make_test_pipeline(RecordingEncoderModule** encoder_out = nullptr) {
 
     return std::make_unique<trtmc::CanaryPipeline>(
         std::move(encoder), std::make_unique<RecordingDecoderModule>(), std::move(state),
-        std::move(cfg), 4, 1, std::move(fb), 32, 16, 8, 10, 16000, 0.97F, true, nullptr,
+        std::move(cfg), 4, 1, std::move(fb), 32, 16, 8, 1, 16000, 0.97F, true, nullptr,
         std::make_shared<FakeTokenizer>(),
         std::string(trtmc::internal::ISpeechTranscription::kTask));
 }
@@ -297,8 +313,14 @@ void test_adapters_mono_stereo_defaults_and_range_checks() {
     auto pipeline = make_test_pipeline(&encoder);
 
     // Mono vs stereo downmix through real ISpeechTranscription::run
-    std::vector<float> mono_pcm(1600, 0.25F);
-    std::vector<float> stereo_pcm(3200, 0.25F);
+    std::vector<float> mono_pcm(1600), stereo_pcm(3200);
+    for (std::size_t i = 0; i < mono_pcm.size(); ++i) {
+        const auto left = (i % 16 < 8 ? 0.25F : -0.25F);
+        const auto right = (i % 10 < 5 ? 0.5F : 0.0F);
+        stereo_pcm[2 * i] = left;
+        stereo_pcm[2 * i + 1] = right;
+        mono_pcm[i] = (left + right) * 0.5F;
+    }
 
     trtmc::internal::SpeechTranscriptionRequest mono_req;
     mono_req.audio.samples = {mono_pcm.data(), mono_pcm.size()};
@@ -313,13 +335,15 @@ void test_adapters_mono_stereo_defaults_and_range_checks() {
     stereo_req.source_language = "en";
 
     const auto mono_res = pipeline->run(mono_req, {});
-    const auto mono_mel_frames = encoder->last_valid_mel_frames;
+    const auto mono_mel = encoder->last_mel;
+    const auto mono_positions = encoder->valid_positions;
     const auto stereo_res = pipeline->run(stereo_req, {});
-    const auto stereo_mel_frames = encoder->last_valid_mel_frames;
+
     check(mono_res.text == "ok", "non-EOT token yields non-empty decoded text");
     check(mono_res.text == stereo_res.text, "mono and stereo downmix produce matching text");
-    check(mono_mel_frames > 0 && mono_mel_frames == stereo_mel_frames,
-          "mono and stereo downmix produce equal encoder mel frame counts");
+    check(mono_positions > 0 && mono_positions < 10 && mono_positions == encoder->valid_positions &&
+              mono_mel == encoder->last_mel,
+          "mono and equivalent stereo produce identical mel values and valid encoder positions");
 
     // Omitted config vs explicit defaults
     const trtmc::internal::ConfigEntry explicit_defaults[] = {
@@ -331,6 +355,23 @@ void test_adapters_mono_stereo_defaults_and_range_checks() {
     };
     const auto explicit_res = pipeline->run(mono_req, {explicit_defaults, 5});
     check(mono_res.text == explicit_res.text, "omitted config matches explicit defaults");
+
+    // The CLI normalizes its duration flags to these semantic field names.
+    const trtmc::internal::ConfigEntry durations[] = {
+        {"max_input_duration_seconds", 1.0},
+        {"segment_duration_seconds", 0.5},
+        {"segment_min_duration_seconds", 0.1},
+    };
+    check(pipeline->run(mono_req, durations).text == mono_res.text,
+          "canonical CLI duration options must reach the Canary adapter");
+    const trtmc::internal::ConfigEntry short_duration{"max_input_duration_seconds", 0.05};
+    bool capped = false;
+    try {
+        pipeline->run(mono_req, {&short_duration, 1});
+    } catch (const trtmc::internal::ConfigError&) {
+        capped = true;
+    }
+    check(capped, "configured audio duration cap must be enforced");
 
     // INT32_MAX passes int32_t range validation and fails on output-budget validation
     const trtmc::internal::ConfigEntry int32_max_entry{

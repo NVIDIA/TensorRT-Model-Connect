@@ -8,59 +8,39 @@
  * Exercises all 4 semantic Tasks, config validation, and result lifetime.
  */
 
+#include "pcm16_wav.h"
+
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <trtmc/audio.hpp>
 #include <trtmc/trtmc.hpp>
 #include <vector>
 
-namespace {
-
-struct WavData {
-    std::vector<float> pcm;
-    std::uint32_t sample_rate{16000};
-    std::uint32_t channels{1};
-};
-
-WavData load_wav(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error("cannot open wav: " + path);
-    uint8_t hdr[44]{};
-    file.read(reinterpret_cast<char*>(hdr), 44);
-    if (!file || std::memcmp(hdr, "RIFF", 4) != 0)
-        throw std::runtime_error("invalid wav: " + path);
-    WavData out;
-    out.channels = static_cast<uint32_t>(hdr[22] | (hdr[23] << 8));
-    out.sample_rate =
-        static_cast<uint32_t>(hdr[24] | (hdr[25] << 8) | (hdr[26] << 16) | (hdr[27] << 24));
-    const uint32_t data_bytes =
-        static_cast<uint32_t>(hdr[40] | (hdr[41] << 8) | (hdr[42] << 16) | (hdr[43] << 24));
-    std::vector<int16_t> raw(data_bytes / sizeof(int16_t));
-    file.read(reinterpret_cast<char*>(raw.data()), data_bytes);
-    out.pcm.resize(raw.size());
-    for (std::size_t i = 0; i < raw.size(); ++i)
-        out.pcm[i] = static_cast<float>(raw[i]) / 32768.0F;
-    return out;
-}
-
-} // namespace
-
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        std::cerr << "usage: " << argv[0] << " <bundle_path> <runtime_root> <wav_path>\n";
+    if (argc != 5) {
+        std::cerr << "usage: test_canary_sdk_cpp BUNDLE RUNTIME_ROOT PCM16_WAV MAX_OUTPUT_TOKENS\n";
         return 1;
     }
     try {
-        const auto wav = load_wav(argv[3]);
+        size_t count = 0;
+        uint32_t sample_rate = 0, channels = 0;
+        std::unique_ptr<float, decltype(&std::free)> pcm(
+            read_canary_pcm16(argv[3], &count, &sample_rate, &channels), &std::free);
+        if (!pcm)
+            throw std::runtime_error("invalid PCM16 WAV fixture");
+        std::size_t pos = 0;
+        const auto limit = std::stoll(argv[4], &pos);
+        if (pos != std::strlen(argv[4]) || limit < 1 || limit > INT32_MAX)
+            throw std::invalid_argument("invalid max_output_tokens");
         trtmc::SpeechTranscriptionRequest req_tr;
-        req_tr.audio.samples = {wav.pcm.data(), wav.pcm.size()};
-        req_tr.audio.sample_rate = wav.sample_rate;
-        req_tr.audio.channels = wav.channels;
+        req_tr.audio.samples = {pcm.get(), count};
+        req_tr.audio.sample_rate = sample_rate;
+        req_tr.audio.channels = channels;
         req_tr.source_language = "en";
 
         auto res_tr = [&] {
@@ -74,7 +54,7 @@ int main(int argc, char** argv) {
             auto t_btl = model.task<trtmc::BatchSpeechTranslation>();
 
             trtmc::Config cfg;
-            cfg.add("max_output_tokens", std::int64_t{64});
+            cfg.add("max_output_tokens", static_cast<std::int64_t>(limit));
 
             auto res = t_tr.run(req_tr, cfg);
             if (res.text().empty())
@@ -139,6 +119,7 @@ int main(int argc, char** argv) {
         // Model is released now; verify result remains valid and non-empty.
         if (res_tr.text().empty())
             throw std::runtime_error("empty transcription result after model release");
+        std::cout << res_tr.text();
     } catch (const std::exception& ex) {
         std::cerr << "canary C++ SDK consumer error: " << ex.what() << "\n";
         return 1;
