@@ -51,7 +51,7 @@ For the E2E test, cache the pinned checkpoint or set
 `TRTMC_INFORMER_MODEL_DIR` to its local directory. Set `TRTMC_RUNTIME_ROOT`
 to the directory with the native libraries and CLI. Configure the build tree
 with `TRTMC_BUILD_TESTS=ON`. If separate from the runtime directory, set
-`TRTMC_NATIVE_BUILD_DIR` to that build tree.
+`TRTMC_NATIVE_BUILD_DIR` to that build tree. Set `TRTMC_BINARY` to the CLI executable when it is installed separately from the runtime libraries.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
