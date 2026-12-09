@@ -10,6 +10,7 @@ import copy
 import unittest
 import json
 import struct
+import symtable
 import zlib
 from html.parser import HTMLParser
 from pathlib import Path
@@ -2507,6 +2508,16 @@ ROOT = Path(__file__).resolve().parents[2]
 ENTRIES = sorted((ROOT / "families").glob("*/tests/test_e2e.py"))
 
 
+def _records_value(role, value):
+    if role not in {"native", "reference"}:
+        return True
+    if isinstance(value, ast.Dict):
+        return bool(value.keys)
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return bool(value.elts)
+    return not (isinstance(value, ast.Constant) and value.value is None)
+
+
 def _literal_loop_fields(loop):
     """Recognize a direct recording call on the first column of literal rows."""
     if not isinstance(loop.iter, ast.Tuple) or not isinstance(loop.target, ast.Tuple):
@@ -2518,14 +2529,12 @@ def _literal_loop_fields(loop):
         not isinstance(part, ast.Name) or part.id == role.id for part in rest
     ):
         return set()
-    fields = set()
     for row in loop.iter.elts:
         if not isinstance(row, ast.Tuple) or len(row.elts) != len(loop.target.elts):
             return set()
         key = row.elts[0]
         if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
             return set()
-        fields.add(key.value)
 
     # An exit anywhere in the body can prevent later rows from being recorded.
     if any(
@@ -2545,9 +2554,15 @@ def _literal_loop_fields(loop):
             if getattr(node, "name", None) == role.id or getattr(node, "asname", None) == role.id:
                 return set()
         if isinstance(statement, ast.Expr) and isinstance(call := statement.value, ast.Call):
-            if (isinstance(call.func, ast.Name) and call.func.id == "record_evidence" and call.args
+            if (isinstance(call.func, ast.Name) and call.func.id == "record_evidence" and len(call.args) >= 2
                     and isinstance(call.args[0], ast.Name) and call.args[0].id == role.id):
-                return fields
+                value = call.args[1]
+                names = [part.id for part in loop.target.elts]
+                column = names.index(value.id) if isinstance(value, ast.Name) and value.id in names else None
+                return {
+                    row.elts[0].value for row in loop.iter.elts
+                    if _records_value(row.elts[0].value, row.elts[column] if column is not None else value)
+                }
     return set()
 
 
@@ -2559,17 +2574,33 @@ def _entrypoint_evidence_fields(tree, entrypoint):
     executable recorder controls rather than a family-specific exemption.
     """
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    module_scope = symtable.symtable(ast.unparse(tree), "<entrypoints>", "exec")
+    scopes = {scope.get_name(): scope for scope in module_scope.get_children()
+              if scope.get_type() == "function"}
 
     class Calls(ast.NodeVisitor):
-        def __init__(self):
+        def __init__(self, scope):
             self.calls = []
+            self.resolved_names = set(scope.get_globals())
+            self.scope = scope
+
+        def visit_ImportFrom(self, node):
+            # Some entrypoints import the shared recorder inside the function.
+            if node.level == 0 and node.module == "tools.e2e_evidence" and any(
+                a.name == "record_evidence" and a.asname is None for a in node.names
+            ):
+                symbol = self.scope.lookup("record_evidence")
+                if symbol.is_imported() and not symbol.is_assigned() and not symbol.is_parameter():
+                    self.resolved_names.add("record_evidence")
 
         def visit_For(self, node):
-            fields.update(_literal_loop_fields(node))
+            if "record_evidence" in self.resolved_names:
+                fields.update(_literal_loop_fields(node))
             self.generic_visit(node)
 
         def visit_Call(self, node):
-            self.calls.append(node)
+            if isinstance(node.func, ast.Name) and node.func.id in self.resolved_names:
+                self.calls.append(node)
             self.generic_visit(node)
 
         def visit_FunctionDef(self, node):
@@ -2590,15 +2621,15 @@ def _entrypoint_evidence_fields(tree, entrypoint):
         if name in visited:
             continue
         visited.add(name)
-        calls = Calls()
+        calls = Calls(scopes[name])
         for statement in functions[name].body:
             calls.visit(statement)
             if isinstance(statement, (ast.Return, ast.Raise)):
                 break
         for call in calls.calls:
-            if not isinstance(call.func, ast.Name):
-                continue
-            if call.func.id == "record_evidence" and call.args and isinstance(call.args[0], ast.Constant):
+            if (call.func.id == "record_evidence" and len(call.args) >= 2
+                    and isinstance(call.args[0], ast.Constant)
+                    and _records_value(call.args[0].value, call.args[1])):
                 fields.add(call.args[0].value)
             elif call.func.id in functions:
                 pending.append(call.func.id)
@@ -2628,8 +2659,8 @@ def test_entrypoint_guard_does_not_borrow_a_sibling_or_uninvoked_helper():
     tree = ast.parse('''
 def capture():
     record_evidence("inputs", {})
-    record_evidence("native", {})
-    record_evidence("reference", {})
+    record_evidence("native", {"text": "observed"})
+    record_evidence("reference", {"mode": "contract_only"})
 def test_first_e2e(case_name):
     capture()
 def test_second_e2e(case_name):
@@ -2647,8 +2678,8 @@ def capture_inputs():
     record_evidence("inputs", {})
     capture_outputs()
 def capture_outputs():
-    record_evidence("native", {})
-    record_evidence("reference", {})
+    record_evidence("native", {"text": "observed"})
+    record_evidence("reference", {"mode": "contract_only"})
     capture_inputs()
 def test_model_e2e(case_name):
     capture_inputs()
@@ -2666,6 +2697,33 @@ def test_dynamic_e2e(case_name, callback):
 ''')
     assert _entrypoint_evidence_fields(tree, "test_return_e2e") == set()
     assert _entrypoint_evidence_fields(tree, "test_dynamic_e2e") == set()
+
+
+@pytest.mark.parametrize("binding", [
+    "def capture(): pass",
+    "capture = callback",
+    "from somewhere_else import capture",
+])
+def test_entrypoint_guard_respects_locally_bound_names(binding):
+    tree = ast.parse(
+        "def capture():\n    record_evidence('native', {'text': 'recorded'})\n"
+        f"def test_model_e2e(case_name, callback):\n    {binding}\n    capture()\n"
+    )
+    assert _entrypoint_evidence_fields(tree, "test_model_e2e") == set()
+
+
+def test_entrypoint_guard_distinguishes_output_resets_from_observations():
+    tree = ast.parse("""
+def test_model_e2e(case_name):
+    record_evidence("inputs", {"case": case_name})
+    record_evidence("native", None)
+    record_evidence("reference", {})
+def test_contract_e2e(case_name):
+    for role, value in (("native", None), ("reference", {"mode": "contract_only"})):
+        record_evidence(role, value)
+""")
+    assert _entrypoint_evidence_fields(tree, "test_model_e2e") == {"inputs"}
+    assert _entrypoint_evidence_fields(tree, "test_contract_e2e") == {"reference"}
 
 
 @pytest.mark.parametrize(("body", "fields"), [
@@ -2693,32 +2751,37 @@ def test_entrypoint_guard_requires_direct_literal_loop_roles(body, fields):
 
 def test_library_comparison_snapshots_keep_arrays_and_strict_limits(tmp_path):
     recorder = _recorder(tmp_path)
-    native, reference = np.arange(128, dtype=np.float32), np.arange(128, dtype=np.float32)
+    native = np.arange(128, dtype=np.float32)
+    reference = native + np.float32(0.005)
     # The original library comparison determines success before recording it.
-    np.testing.assert_allclose(native, reference, atol=0, rtol=0)
+    np.testing.assert_allclose(native, reference, atol=0.01, rtol=0)
+    max_abs = float(np.max(np.abs(native - reference)))
+    assert max_abs < 0.01
     token = e2e_evidence._ACTIVE.set(recorder)
     try:
         e2e_evidence.record_reference_comparison(
-            "Exact independent values", {"values": native}, {"values": reference},
+            "Independent feature vectors", {"values": native}, {"values": reference},
             [{"name": "max_abs", "scope": "independent_reference",
-              "actual": 0.0, "operator": "<", "expected": 0.01, "passed": True}],
+              "actual": max_abs, "operator": "<", "expected": 0.01, "passed": True}],
         )
         recorder.finish("passed")
     finally:
         e2e_evidence._ACTIVE.reset(token)
     comparison = recorder.data["reference_comparison"]
     assert comparison["native"]["artifact"] != comparison["reference"]["artifact"]
-    for role in ("native", "reference"):
+    for role, expected in (("native", native), ("reference", reference)):
         path = recorder.directory / comparison[role]["artifact"]
         recorded = json.loads(path.read_text())
         array = np.load(recorder.directory / recorded["values"]["artifact"], allow_pickle=False)
-        np.testing.assert_array_equal(array, native)
+        np.testing.assert_array_equal(array, expected)
     assert assessment(recorder.data)["kind"] == "reference"
-    assert "Exact independent values" in render_case(recorder.data, recorder.directory)
+    assert "Independent feature vectors" in render_case(recorder.data, recorder.directory)
 
 
-@pytest.mark.parametrize("operator,actual,expected", [("<", 1, 1), (">", 1, 1)])
-def test_strict_comparison_boundary_does_not_become_a_pass(tmp_path, operator, actual, expected):
+@pytest.mark.parametrize("operator,actual,expected,passed", [
+    ("<", 1, 1, False), (">", 1, 1, False), ("<", 1, 2, True), (">", 2, 1, True),
+])
+def test_strict_comparison_receipts_keep_the_original_verdict(tmp_path, operator, actual, expected, passed):
     from tools.e2e_report import _assess_comparison_check
 
     recorder = _recorder(tmp_path)
@@ -2727,16 +2790,17 @@ def test_strict_comparison_boundary_does_not_become_a_pass(tmp_path, operator, a
         e2e_evidence.record_reference_comparison(
             "Strict boundary", {"value": actual}, {"value": expected},
             [{"name": "strict", "scope": "independent_reference", "actual": actual,
-              "operator": operator, "expected": expected, "passed": False}],
+              "operator": operator, "expected": expected, "passed": passed}],
         )
-        recorder.finish("failed", failure="original comparison rejected the boundary")
+        recorder.finish("passed" if passed else "failed",
+                        failure="" if passed else "original comparison rejected the boundary")
     finally:
         e2e_evidence._ACTIVE.reset(token)
-    assert assessment(recorder.data)["kind"] == "failed"
+    assert assessment(recorder.data)["kind"] == ("reference" if passed else "failed")
     check = recorder.data["reference_comparison"]["checks"][0]
-    assert check["passed"] is False
-    assert _assess_comparison_check(check) is False
-    assert _assess_comparison_check({**check, "passed": True}) is None
+    assert check["passed"] is passed
+    assert _assess_comparison_check(check) is passed
+    assert _assess_comparison_check({**check, "passed": not passed}) is None
 
 
 def test_comparison_recording_errors_are_diagnostics_not_model_failures(tmp_path, monkeypatch):
@@ -2763,6 +2827,95 @@ def test_comparison_snapshots_obey_the_existing_size_budget(tmp_path, monkeypatc
     assert any("size bound" in issue for issue in recorder.data["issues"])
 
 
+@pytest.mark.parametrize("failure", ["budget", "write", "copy"])
+def test_failed_comparison_releases_its_artifacts_and_budget_for_retry(
+    tmp_path, monkeypatch, failure
+):
+    source = tmp_path / "source.txt"
+    source.write_text("earlier observation")
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        recorder.record("inputs", source)
+        e2e_evidence.record_reference_comparison("Earlier pair", [1], [2], [])
+        baseline = copy.deepcopy(recorder.data)
+        previous_bytes = recorder.bytes_written
+        artifacts = recorder.directory / "artifacts"
+        previous_files = {path: path.read_bytes() for path in artifacts.iterdir()}
+        monkeypatch.setattr(e2e_evidence, "_TOTAL_LIMIT", previous_bytes + 2048)
+        reference = tmp_path / "reference.txt"
+        reference.write_text("reference content")
+        with monkeypatch.context() as patch:
+            if failure == "copy":
+                copyfile = e2e_evidence.shutil.copyfile
+
+                def interrupted_copy(path, destination):
+                    if path == reference:
+                        destination.write_bytes(b"partial")
+                        raise OSError("interrupted reference copy")
+                    return copyfile(path, destination)
+
+                patch.setattr(e2e_evidence.shutil, "copyfile", interrupted_copy)
+            if failure == "write":
+                write_bytes = Path.write_bytes
+
+                def interrupted_write(path, data):
+                    if path.name.endswith("-reference.json"):
+                        write_bytes(path, data[:1])
+                        raise OSError("interrupted reference write")
+                    return write_bytes(path, data)
+
+                patch.setattr(Path, "write_bytes", interrupted_write)
+            e2e_evidence.record_reference_comparison(
+                "Rejected pair", {"file": source, "array": np.arange(128, dtype=np.float32)},
+                "r" * 2048 if failure == "budget" else str(reference), [],
+            )
+        assert recorder.data["reference_comparison"] == baseline["reference_comparison"]
+        assert recorder.data["observations"] == baseline["observations"]
+        assert recorder.data["artifacts"] == baseline["artifacts"]
+        assert recorder.bytes_written == previous_bytes
+        assert {path: path.read_bytes() for path in artifacts.iterdir()} == previous_files
+        diagnostic = "size bound" if failure == "budget" else f"interrupted reference {failure}"
+        assert any(diagnostic in issue for issue in recorder.data["issues"])
+        e2e_evidence.record_reference_comparison("Retry", "a" * 1000, "b" * 1000, [])
+        assert recorder.data["reference_comparison"]["label"] == "Retry"
+        assert recorder.bytes_written == previous_bytes + 2004
+        recorder.record("reference", source)
+        assert recorder.data["reference"]["artifact"] == "artifacts/0001-source.txt"
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+
+
+@pytest.mark.parametrize("direct_record", [False, True])
+def test_check_operands_preserve_literal_paths_but_outputs_snapshot_the_files(tmp_path, direct_record):
+    path = tmp_path / "transcript.txt"
+    path.write_text("actual file contents")
+    operand = str(path)
+    checks = [{"name": "transcript", "scope": "independent_reference",
+               "actual": operand, "operator": "==", "expected": operand, "passed": True}]
+    recorder = _recorder(tmp_path)
+    token = e2e_evidence._ACTIVE.set(recorder)
+    try:
+        if direct_record:
+            recorder.record("reference_comparison", {
+                "label": "Transcript", "scope": "independent_reference", "enforced": True,
+                "native": operand, "reference": operand, "checks": checks,
+            })
+        else:
+            e2e_evidence.record_reference_comparison("Transcript", operand, operand, checks)
+    finally:
+        e2e_evidence._ACTIVE.reset(token)
+    comparison = recorder.data["reference_comparison"]
+    assert comparison["checks"] == checks
+    assert assessment({**recorder.data, "status": "passed"})["kind"] == "reference"
+    for role in ("native", "reference"):
+        artifact = recorder.directory / comparison[role]["artifact"]
+        if not direct_record:
+            artifact = recorder.directory / json.loads(artifact.read_text())["artifact"]
+        assert artifact.read_bytes() == path.read_bytes()
+    assert len(recorder.data["artifacts"]) == (2 if direct_record else 4)
+
+
 def test_audio_class_scores_show_supplied_labels_without_interpreting_scores(tmp_path):
     data = _case()
     data["inputs"]["manifest"]["task"] = "audio_to_class_scores"
@@ -2780,6 +2933,8 @@ def test_audio_class_scores_show_supplied_labels_without_interpreting_scores(tmp
     ("a", "b", "==", False, True),
     ("a", "b", "==", True, False),
     ("1", 1, "==", True, False),
+    (float("inf"), "inf", "==", True, False),
+    pytest.param("x" * 65537, "x" * 65537, "==", True, False, id="text-exceeds-bound"),
     ("a", "b", ">=", False, False),
 ])
 def test_recorded_text_comparison_is_exact_and_never_coerces_types(
