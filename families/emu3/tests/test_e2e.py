@@ -218,7 +218,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "emu3"
     assert (runtime / "libtrtmc_model_emu3.so").is_file()
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve()
     _native_helpers(native_build)
     processor = Emu3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     images = fixtures()
