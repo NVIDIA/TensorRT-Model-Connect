@@ -61,6 +61,14 @@ def _selected_filters(config) -> tuple[set[str], set[str]]:
 def _select_case_names(config, env: dict[str, str] | None = None) -> tuple[bool, list[str]]:
     active_env = os.environ if env is None else env
     models, cases = _selected_filters(config)
+    neomme_models = {FAMILY, *MANIFESTS.keys(), *CASES.keys()}
+    bad_neomme_models = {m for m in models if m.startswith("neomme-") and m not in neomme_models}
+    bad_neomme_cases = {c for c in cases if c.startswith("neomme-") and c not in CASES}
+    if bad_neomme_models or bad_neomme_cases:
+        raise pytest.UsageError(
+            f"Unknown NeoMME E2E selector(s): models={sorted(bad_neomme_models)}, "
+            f"cases={sorted(bad_neomme_cases)}"
+        )
     enabled = bool(models or cases) or active_env.get("TRTMC_E2E") == "1"
     names = [
         cname
@@ -79,11 +87,13 @@ def _has_other_runnable_e2e(
     this_file = Path(__file__).resolve()
     req_models = models or set()
     req_cases = cases or set()
+    matching_items: list[tuple[set[str], set[str]]] = []
     for item in items:
         item_path = getattr(item, "path", None)
         if item_path is not None and Path(str(item_path)).resolve() == this_file:
             continue
-        is_e2e = item.get_closest_marker("e2e") is not None or (
+        e2e_marker = item.get_closest_marker("e2e")
+        is_e2e = e2e_marker is not None or (
             getattr(item, "originalname", "").startswith("test_")
             and getattr(item, "originalname", "").endswith("e2e")
         )
@@ -92,38 +102,71 @@ def _has_other_runnable_e2e(
         nodeid = str(getattr(item, "nodeid", "") or getattr(item, "name", ""))
         if _UNMATCHED in nodeid or "unmatched" in nodeid:
             continue
-        path_part, _, rest = nodeid.partition("::")
+        path_part, _, _ = nodeid.partition("::")
         parts = Path(path_part).parts
         family_tokens: set[str] = set()
         if "families" in parts:
             f_idx = parts.index("families")
             if f_idx + 1 < len(parts) and parts[f_idx + 1] != FAMILY:
                 family_tokens.add(parts[f_idx + 1])
+
+        manifest_tokens: set[str] = set()
         case_tokens: set[str] = set()
+        iter_fn = getattr(item, "iter_markers", None)
+        e2e_markers = list(iter_fn("e2e")) if callable(iter_fn) else ([e2e_marker] if e2e_marker is not None else [])
+        for mk in e2e_markers:
+            marker_kwargs = getattr(mk, "kwargs", None)
+            if isinstance(marker_kwargs, dict):
+                fam_kw = marker_kwargs.get("family")
+                if isinstance(fam_kw, str) and fam_kw and fam_kw != FAMILY:
+                    family_tokens.add(fam_kw)
+                for m_key in ("manifest", "manifest_name", "model"):
+                    m_val = marker_kwargs.get(m_key)
+                    if isinstance(m_val, str) and m_val:
+                        manifest_tokens.add(m_val)
+                c_kw = marker_kwargs.get("case_name")
+                if isinstance(c_kw, str) and c_kw:
+                    case_tokens.add(c_kw)
+
+        for prop_pair in getattr(item, "user_properties", ()) or ():
+            if isinstance(prop_pair, tuple) and len(prop_pair) == 2:
+                p_key, p_val = prop_pair
+                if not isinstance(p_val, str) or not p_val:
+                    continue
+                if p_key == "family" and p_val != FAMILY:
+                    family_tokens.add(p_val)
+                elif p_key in ("manifest", "manifest_name", "model"):
+                    manifest_tokens.add(p_val)
+                elif p_key == "case_name":
+                    case_tokens.add(p_val)
+
         callspec = getattr(item, "callspec", None)
         params = getattr(callspec, "params", None) if callspec is not None else None
-        cname = params.get("case_name") if isinstance(params, dict) else None
-        if isinstance(cname, str) and cname:
-            case_tokens.add(cname)
-        elif "[" in rest and rest.endswith("]"):
-            case_tokens.add(rest[rest.index("[") + 1 : -1])
-        # Dynamic pytest_generate_tests siblings that parametrize `case_name` (and carry no static
-        # @pytest.mark.parametrize marker) already filtered models at collection time; static
-        # @pytest.mark.parametrize siblings (e.g. BEVFusion) or non-case_name items must match
-        # exact family or case_name tokens.
-        is_static_parametrized = item.get_closest_marker("parametrize") is not None
-        if not is_static_parametrized and isinstance(cname, str) and cname:
-            model_ok = (
-                not req_models
-                or bool(req_models & (family_tokens | case_tokens))
-                or any(cname.startswith(f"{m}-") for m in req_models)
-            )
-        else:
-            model_ok = not req_models or bool(req_models & (family_tokens | case_tokens))
+        if isinstance(params, dict):
+            cname = params.get("case_name")
+            if isinstance(cname, str) and cname:
+                case_tokens.add(cname)
+            mname = params.get("manifest_name")
+            if isinstance(mname, str) and mname:
+                manifest_tokens.add(mname)
+
+        model_tokens = family_tokens | manifest_tokens | case_tokens
+        model_ok = not req_models or bool(req_models & model_tokens)
         case_ok = not req_cases or bool(req_cases & case_tokens)
         if model_ok and case_ok:
-            return True
-    return False
+            matching_items.append((model_tokens, case_tokens))
+
+    if not matching_items:
+        return False
+    if req_models:
+        covered_models = set().union(*(m_ids for m_ids, _ in matching_items))
+        if not req_models.issubset(covered_models):
+            return False
+    if req_cases:
+        covered_cases = set().union(*(c_ids for _, c_ids in matching_items))
+        if not req_cases.issubset(covered_cases):
+            return False
+    return True
 
 
 def pytest_generate_tests(metafunc) -> None:
@@ -136,13 +179,22 @@ def pytest_generate_tests(metafunc) -> None:
     metafunc.parametrize(
         "case_name",
         [
-            cname
-            if enabled
-            else pytest.param(
+            pytest.param(
                 cname,
-                marks=pytest.mark.skip(
-                    reason="Select a NeoMME E2E testcase explicitly or set TRTMC_E2E=1"
-                ),
+                marks=[
+                    pytest.mark.e2e(
+                        family=FAMILY, manifest=CASES[cname][0]["name"], case_name=cname
+                    ),
+                    *(
+                        []
+                        if enabled
+                        else [
+                            pytest.mark.skip(
+                                reason="Select a NeoMME E2E testcase explicitly or set TRTMC_E2E=1"
+                            )
+                        ]
+                    ),
+                ],
             )
             for cname in names
         ],
@@ -510,7 +562,10 @@ def test_e2e(
         ):
             pytest.skip("Explicit E2E selector targets another collected family")
         raise pytest.UsageError(
-            f"Explicit E2E selection ({models=}, {cases=}) matched zero testcases"
+            f"Explicit E2E selection ({models=}, {cases=}) matched zero NeoMME testcases and "
+            "no collected sibling item exposed exact family, manifest, or case selection metadata; "
+            "verify selector spelling or run a per-family pytest session "
+            "(e.g. pytest families/<family>/tests/test_e2e.py --e2e-model ...)"
         )
 
     with _fp32_reference_math():
@@ -552,7 +607,15 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
     if mode == "image":
         image_path = TEST_ROOT / case["image"]
         assert image_path.is_file()
-        record_evidence("inputs", {"image": image_path})
+        sdk_txt_prompt = "<doc>SDK smoke check."
+        sdk_mlm_prompt = "<doc>The capital of <mask> is London."
+        record_evidence(
+            "inputs",
+            {
+                "image": image_path,
+                "sdk_prompts": {"text": sdk_txt_prompt, "mlm": sdk_mlm_prompt},
+            },
+        )
         record_evidence(
             "reproduction",
             {
@@ -596,9 +659,6 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
             native_shape[1], native_shape[2]
         )
 
-        # Verify C and C++ SDK consumers agree bit-for-bit across Image, Text, and MLM tasks.
-        sdk_txt_prompt = "<doc>SDK smoke check."
-        sdk_mlm_prompt = "<doc>The capital of <mask> is London."
         cli_sdk_txt = _run_json(
             [
                 str(binary),
@@ -638,6 +698,7 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
         rgb_f32 = np.asarray(pil_img, dtype=np.float32) / np.float32(255.0)
         rgb_raw = tmp_path / "sdk_in.rgb.f32"
         rgb_f32.tofile(rgb_raw)
+        sdk_parity_ok = 1
         for _label, exe in (("c", sdk_c), ("cpp", sdk_cpp)):
             sdk_meta, sdk_payload = _run_framed_f32(
                 [
@@ -652,23 +713,31 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                 ],
                 timeout=300,
             )
-            assert [sdk_meta["grid_rows"], sdk_meta["grid_cols"]] == native_json["grid_shape"]
-            assert [sdk_meta["img_rows"], sdk_meta["img_cols"]] == list(native_features.shape)
             all_floats = np.frombuffer(sdk_payload, dtype=np.float32)
             n_img = int(native_features.size)
             n_txt = int(cli_sdk_txt_arr.size)
             n_mlm = int(cli_sdk_mlm_arr.size)
-            assert all_floats.size == n_img + n_txt + n_mlm
+            shapes_ok = (
+                [sdk_meta["grid_rows"], sdk_meta["grid_cols"]] == native_json["grid_shape"]
+                and [sdk_meta["img_rows"], sdk_meta["img_cols"]] == list(native_features.shape)
+                and [sdk_meta["txt_rows"], sdk_meta["txt_cols"]] == list(cli_sdk_txt_arr.shape)
+                and [sdk_meta["mlm_rows"], sdk_meta["mlm_cols"]] == list(cli_sdk_mlm_arr.shape)
+                and all_floats.size == n_img + n_txt + n_mlm
+            )
+            if not shapes_ok:
+                sdk_parity_ok = 0
+                continue
             sdk_img_arr = all_floats[:n_img].reshape(native_features.shape)
-            np.testing.assert_array_equal(sdk_img_arr, native_features)
-            assert [sdk_meta["txt_rows"], sdk_meta["txt_cols"]] == list(cli_sdk_txt_arr.shape)
             sdk_txt_arr = all_floats[n_img : n_img + n_txt].reshape(cli_sdk_txt_arr.shape)
-            np.testing.assert_array_equal(sdk_txt_arr, cli_sdk_txt_arr)
-            assert [sdk_meta["mlm_rows"], sdk_meta["mlm_cols"]] == list(cli_sdk_mlm_arr.shape)
             sdk_mlm_arr = all_floats[n_img + n_txt :].reshape(cli_sdk_mlm_arr.shape)
-            np.testing.assert_array_equal(sdk_mlm_arr, cli_sdk_mlm_arr)
-            assert int(sdk_meta["mlm_pos0"]) == int(cli_sdk_mlm["positions"][0]["token_index"])
-            assert int(sdk_meta["mlm_top1"]) == expected_sdk_mlm_top1
+            if not (
+                np.array_equal(sdk_img_arr, native_features)
+                and np.array_equal(sdk_txt_arr, cli_sdk_txt_arr)
+                and np.array_equal(sdk_mlm_arr, cli_sdk_mlm_arr)
+                and int(sdk_meta["mlm_pos0"]) == int(cli_sdk_mlm["positions"][0]["token_index"])
+                and int(sdk_meta["mlm_top1"]) == expected_sdk_mlm_top1
+            ):
+                sdk_parity_ok = 0
 
         with evidence_stage("reference"):
             inputs = proc(images=[pil_img], return_tensors="pt")
@@ -808,10 +877,10 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                         "name": "sdk_c_cpp_parity",
                         "label": "C and C++ SDK parity across image, text, and MLM",
                         "scope": "contract",
-                        "actual": 1,
+                        "actual": sdk_parity_ok,
                         "operator": "==",
                         "expected": 1,
-                        "passed": True,
+                        "passed": sdk_parity_ok == 1,
                     },
                     *(
                         [
@@ -850,6 +919,7 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
             },
         )
         with evidence_stage("compare"):
+            assert sdk_parity_ok == 1
             assert native_features.shape == ref_features.shape == (254, 1024)
             assert native_json["grid_shape"] == exp_grid
             assert len(native_json["tokens"]) == len(expected_tokens)
