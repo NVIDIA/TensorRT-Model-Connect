@@ -118,3 +118,29 @@ def test_newly_configured_family_environments_and_exclusions():
     excluded = {p.name: p.source for p in selection.catalog(REPOSITORY) if p.excluded}
     for name in ("mpt-tiny-random-fp32", "minimax-m2.5-fp32", "nemotron-bolt-74b-prepared", "qwen38-flash-next-nvfp4"):
         assert excluded[name] == selection.EXCLUSIONS_SOURCE
+
+
+def test_relative_depth_profiles_choose_their_absolute_suite(monkeypatch):
+    from dataclasses import replace
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    task = "image_to_relative_depth"
+    # Resolve migrated profiles even when the catalog still has legacy bundles.
+    profiles = {
+        entry.name: replace(entry, model=replace(entry.model, task=task))
+        for entry in models.catalog_profiles(REPOSITORY)
+        if entry.family in {"depth_anything", "dpt"}
+    }
+    another = "other-relative-depth"
+    source = profiles["depth-anything-v2-small"]
+    profiles[another] = replace(source, name=another, family="other",
+                                model=replace(source.model, name=another, family="other"))
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: list(profiles.values()))
+    assert models.resolve_model(another, env)["absolute"] == []
+    for name in ("depth-anything-v2-small", "depth-anything-v2-base-nvfp4",
+                 "dpt-hybrid-midas", "dpt-hybrid-midas-fp16"):
+        item, = models.resolve_model(name, env)["absolute"]
+        assert item["metric"] == "depth_parity" and item["suite"] == "depth-parity"
+        expected = (0.989, 0.035) if name.endswith("nvfp4") else (0.998, 0.01)
+        assert (item["gate"]["min_correlation"], item["gate"]["max_relative_error"]) == expected

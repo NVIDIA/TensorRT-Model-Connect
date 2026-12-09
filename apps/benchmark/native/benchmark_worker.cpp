@@ -3944,22 +3944,35 @@ Json run_relative_depth(const trtmc::Model& model, const Json& request, const Ti
     std::optional<Image> cached;
     if (!timing.asset_loading_included)
         cached = read_image(path);
-    return measure(
-        timing,
-        [&]() {
-            std::optional<Image> loaded;
-            if (!cached)
-                loaded = read_image(path);
-            return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
-        },
-        [](const trtmc::RelativeDepthResult& result) {
-            const auto& depth = result.view().depth;
-            return Json{{"depth_images", 1},
-                        {"depth_pixels", depth.count},
-                        {"height", depth.rows},
-                        {"width", depth.columns},
-                        {"depth", json_values(depth.data, depth.count)}};
-        });
+    auto invoke = [&]() {
+        std::optional<Image> loaded;
+        if (!cached)
+            loaded = read_image(path);
+        return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
+    };
+    for (int i = 0; i < timing.warmup; ++i)
+        (void)invoke();
+
+    std::optional<trtmc::RelativeDepthResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        auto result = invoke();
+        const auto wall_ms = elapsed_ms(started);
+        last.emplace(std::move(result));
+        observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
+                                {"depth_images", 1},
+                                {"depth_pixels", last->view().depth.count}});
+    }
+    const auto& depth = last->view().depth;
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"depth_images", 1},
+              {"depth_pixels", depth.count},
+              {"height", depth.rows},
+              {"width", depth.columns},
+              {"depth", json_values(depth.data, depth.count)}}}};
 }
 
 Json run_disparity(const trtmc::Model& model, const Json& request, const Timing& timing,

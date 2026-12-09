@@ -267,7 +267,9 @@ class PerceptionModel final : public IModel,
     RelativeDepthResult run(const ImageToRelativeDepthRequest& request, ConfigView) override {
         const auto& image = request.image;
         FloatMatrix scores{{}, image.height, image.width};
-        const auto first = first_pixel(image);
+        // Vary the benchmark primary's map so its final receipt identifies the exact call.
+        const auto first =
+            first_pixel(image) + (mode_ == IImageToRelativeDepth::kTask ? ++depth_calls_ : 0);
         for (std::size_t i = 0; i < static_cast<std::size_t>(image.height) * image.width; ++i)
             scores.values.push_back(first - static_cast<float>(i));
         if (mode_ == "misaligned_depth")
@@ -488,6 +490,7 @@ class PerceptionModel final : public IModel,
         }
         return out;
     }
+    unsigned depth_calls_{0};
     std::string mode_;
 };
 // Old-path protocol fixture, independent of the SDK implementation above.
