@@ -13,6 +13,7 @@ def test_declares_fp32_single_frame_semantic_segmentation():
     support = describe(metadata)
     assert support is not None
     assert support.tasks == ("image_to_semantic_segmentation",)
+    assert support.default_task == "image_to_semantic_segmentation"
     assert support.default_precision == "fp32"
 
 
