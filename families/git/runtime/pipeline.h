@@ -7,8 +7,9 @@
 
 #include "families/git/runtime/image_preprocess.h"
 #include "families/git/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 namespace trtmc::git {
 
@@ -23,16 +24,14 @@ struct Config {
     std::int32_t eos_token_id{102};
 };
 
-class Pipeline final : public IVisionLanguageGeneration, public IVisionLanguageGenerationDefaults {
+class Pipeline final : public internal::IModel, public internal::IImagesTextToText {
   public:
-    using IVisionLanguageGeneration::generate;
     Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> prefill,
              std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
-    TextResult generate(const std::string& prompt, const float* image_pixels,
-                        std::int32_t image_height, std::int32_t image_width,
-                        const TextGenerationConfig& config) override;
-    std::int32_t default_vision_max_new_tokens() const noexcept override;
+    const char* task() const noexcept override { return internal::IImagesTextToText::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> vision_, prefill_, decoder_;
