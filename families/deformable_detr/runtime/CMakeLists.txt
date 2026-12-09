@@ -30,7 +30,7 @@ set_target_properties(trtmc_model_deformable_detr PROPERTIES
 )
 
 if(TRTMC_BUILD_TESTS)
-  add_executable(test_deformable_detr_sdk_c ../tests/sdk_consumer.c)
+  add_executable(test_deformable_detr_sdk_c ../tests/sdk_consumer.c ../tests/cpp/sdk_recovery.cpp)
   target_link_libraries(test_deformable_detr_sdk_c PRIVATE trtmc_c)
   set_target_properties(test_deformable_detr_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
