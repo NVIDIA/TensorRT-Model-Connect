@@ -1,8 +1,10 @@
 # Granite Speech Plus
 
 This family owns `ibm-granite/granite-speech-4.1-2b-plus`, revision
-`e69efe37f97b6283c61f5a8dadda2b3eb67765d6`, through `ITranscription`
+`e69efe37f97b6283c61f5a8dadda2b3eb67765d6`, through the public `speech_transcription` Task
 and `trtmc transcribe`.
+
+Rebuild older `transcription` bundles for the C11 and C++17 Task SDKs.
 
 The FP32 first profile accepts exactly 4.16 seconds of mono audio at 16 kHz
 (66560 samples) and returns greedy English transcription with up to 128 output

@@ -336,8 +336,8 @@ def decoder_tokens(processor, size):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("granite_speech_plus does not support dynamic_kv_cache")
-    if request.task != "transcription" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("granite_speech_plus requires transcription, FP32 and backend=trt")
+    if request.task != "speech_transcription" or request.precision != "fp32" or request.backend != "trt":
+        raise ValueError("granite_speech_plus requires speech_transcription, FP32 and backend=trt")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
