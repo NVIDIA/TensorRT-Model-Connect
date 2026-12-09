@@ -15,11 +15,33 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.request
 
+ISAAC_PACKAGES = (
+    "transformers==4.57.3",
+    "diffusers==0.35.1",
+    "peft==0.17.1",
+    "albumentations==1.4.18",
+    "opencv-python-headless>=4.5,<4.13",
+    "dm-tree",
+    "einops==0.8.1",
+    "omegaconf==2.3.0",
+    "tyro==0.9.17",
+    "pydantic",
+    "termcolor==3.2.0",
+    "pandas==2.2.3",
+    "msgpack==1.1.0",
+    "msgpack-numpy==0.4.8",
+    "lmdb==1.7.5",
+    "pyarrow",
+    "av",
+    "scipy==1.15.3",
+    "gymnasium==1.2.2",
+)
 ISAAC_REPO_COMMIT = "23ace64f17aa5015259b8609d371eb61a357c776"
 ISAAC_TARBALL = f"https://github.com/NVIDIA/Isaac-GR00T/archive/{ISAAC_REPO_COMMIT}.tar.gz"
 MODEL_REPO = "nvidia/GR00T-N1.7-LIBERO"
@@ -161,7 +183,15 @@ def _stage_checkpoints() -> None:
                 shutil.rmtree(temp, ignore_errors=True)
 
 
+def _install_isaac_packages() -> None:
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *ISAAC_PACKAGES],
+        check=True,
+    )
+
+
 def main() -> int:
+    _install_isaac_packages()
     _stage_isaac_source()
     _stage_checkpoints()
     return 0

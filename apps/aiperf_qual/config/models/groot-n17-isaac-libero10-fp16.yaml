@@ -5,7 +5,7 @@ candidate:
   model_directory: trtmc-reference/isaac-libero10-root
 reference:
   model_directory: trtmc-reference/isaac-libero10-root/isaac-libero10
-  requirements: families/lerobot_groot/reference/isaac_requirements.txt
+  requirements: families/lerobot_groot/requirements.txt
   prepare: families/lerobot_groot/reference/prepare_isaac.py
   adapter: families/lerobot_groot/reference/isaac_adapter.py
   precision: fp32
