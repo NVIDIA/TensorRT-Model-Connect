@@ -3,7 +3,7 @@
 
 """TensorRT decoder graph of ``OpenAIGPTLMHeadModel`` with a fixed-capacity native KV cache.
 
-One FP32 engine carries two optimization profiles over the same weights: profile 0
+One engine carries two optimization profiles over the same weights: profile 0
 prefills a prefix of up to the cache capacity in one launch, profile 1 decodes one
 token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
 
@@ -15,12 +15,13 @@ token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
   outputs  logits                        float32 [1, vocab], last position only
            present_k_<i>, present_v_<i>  alias cache_k_<i>, cache_v_<i>
 
-The arithmetic follows the Hugging Face reference in float32: learned token plus
-position embeddings, post-norm blocks ``n = ln_1(x + attn(x))``, ``h = ln_2(n +
-mlp(n))``, scores scaled by ``1 / sqrt(head_dim)`` before the causal mask, the
-``gelu_new`` tanh approximation in the reference's order of operations, no final
-norm, and an LM head that reuses the token embedding. TF32 is disabled, so every
-matrix product keeps float32 inputs.
+The arithmetic follows the Hugging Face reference: learned token plus position
+embeddings, post-norm blocks ``n = ln_1(x + attn(x))``, ``h = ln_2(n + mlp(n))``,
+scores scaled by ``1 / sqrt(head_dim)`` before the causal mask, the ``gelu_new`` tanh
+approximation in the reference's order of operations, no final norm, and an LM head
+that reuses the token embedding. The graph runs in fp16 (default) or float32; the KV
+cache, the attention, the layer-norm statistics and the logits are float32 in both.
+TF32 is disabled, so a float32 matrix product keeps float32 inputs.
 """
 
 from __future__ import annotations
@@ -43,15 +44,25 @@ _GELU_SCALE = math.sqrt(2.0 / math.pi)
 _GELU_CUBIC = 0.044715
 
 
-class _Network:
-    """Float32 network-building helpers; keeps every host constant alive until serialization."""
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+
+class _Network:
+    """Network-building helpers; keeps every host constant alive until serialization.
+
+    Floating-point constants are stored in the graph precision (``work``).
+    """
+
+    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp32") -> None:
         self.network = network
         self._arrays: list[np.ndarray] = []
+        self.dtype, self.work = _WORK_TYPES[precision]
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         array = np.asarray(values)
+        if array.dtype == np.float32:
+            array = array.astype(self.dtype)
         if shape is not None:
             array = array.reshape(shape)
         if not array.flags.c_contiguous:
@@ -59,8 +70,18 @@ class _Network:
         self._arrays.append(array)
         return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
 
+    def constant_fp32(self, values: np.ndarray) -> trt.ITensor:
+        array = np.ascontiguousarray(values, dtype=np.float32)
+        self._arrays.append(array)
+        return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
+
     def scalar(self, value: float, rank: int) -> trt.ITensor:
         return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
 
     def binary(self, a: trt.ITensor, b: trt.ITensor, op: trt.ElementWiseOperation) -> trt.ITensor:
         return self.network.add_elementwise(a, b, op).get_output(0)
@@ -86,12 +107,19 @@ class _Network:
     def layer_norm(
         self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray, eps: float
     ) -> trt.ITensor:
-        """``nn.LayerNorm`` over the last axis of ``[Sq, n_embd]`` (biased variance)."""
+        """``nn.LayerNorm`` over the last axis of ``[Sq, n_embd]`` (biased variance).
+
+        The statistics are float32 in every precision: the residual stream reaches about
+        1.7e3, whose square overflows fp16.
+        """
         layer = self.network.add_normalization(
-            tensor, self.constant(weight, (1, -1)), self.constant(bias, (1, -1)), 1 << 1
+            self.cast(tensor, trt.float32),
+            self.constant_fp32(np.reshape(weight, (1, -1))),
+            self.constant_fp32(np.reshape(bias, (1, -1))),
+            1 << 1,
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work)
 
 
 def _gelu_new(net: _Network, x: trt.ITensor) -> trt.ITensor:
@@ -188,7 +216,7 @@ def _attention(
 ) -> trt.ITensor:
     """Causal attention of ``[1, H, Sq, D]`` queries over ``[1, H, R, D]`` cache rows."""
     mask, valid_rows = masks
-    zero = net.scalar(0.0, 4)
+    zero = net.constant_fp32(np.zeros((1, 1, 1, 1)))
     # Rows past the valid length may hold stale or never-written data; zero them so
     # that a masked row cannot carry NaN into the probability-weighted sum.
     keys = net.network.add_select(valid_rows, keys, zero).get_output(0)
@@ -198,9 +226,12 @@ def _attention(
     ).get_output(0)
     # The reference divides the scores by sqrt(head_dim) before masking; so does this graph.
     scores = net.binary(
-        scores, net.scalar(math.sqrt(config.head_dim), 4), trt.ElementWiseOperation.DIV
+        scores,
+        net.constant_fp32(np.full((1, 1, 1, 1), math.sqrt(config.head_dim))),
+        trt.ElementWiseOperation.DIV,
     )
-    scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 4)).get_output(0)
+    floor = net.constant_fp32(np.full((1, 1, 1, 1), _MASKED_SCORE))
+    scores = net.network.add_select(mask, scores, floor).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 3
     return net.network.add_matrix_multiply(
@@ -217,7 +248,9 @@ def _block(
     io: dict,
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     embd, heads, head_dim = config.n_embd, config.n_head, config.head_dim
-    qkv = net.conv1d(hidden, layer.attn_weight, layer.attn_bias)
+    # Attention runs in float32, the type of the cache, in every precision; the
+    # projection is cast once, before the query, key and value are split off.
+    qkv = net.cast(net.conv1d(hidden, layer.attn_weight, layer.attn_bias), trt.float32)
     query, key, value = (
         _rows_to_heads(net, _columns(net, qkv, index * embd, embd), heads, head_dim)
         for index in range(3)
@@ -231,7 +264,8 @@ def _block(
             raise RuntimeError("TensorRT could not create the OpenAI GPT KV-cache update")
         updates.append(update.get_output(0))
     active = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
-    context = _attention(net, config, query, active[0], active[1], io["masks"])
+    # With fp16 products and softmax, the fp16 graph's logits were far from the reference.
+    context = net.cast(_attention(net, config, query, active[0], active[1], io["masks"]), net.work)
     attended = net.conv1d(
         _heads_to_rows(net, context, embd), layer.attn_proj_weight, layer.attn_proj_bias
     )
@@ -259,10 +293,16 @@ def build_engine(
     *,
     max_cache_length: int,
     verbose: bool,
+    precision: str = "fp32",
 ) -> bytes:
-    """Serialize the float32 prefill / decode engine for a cache of ``max_cache_length`` rows."""
+    """Serialize the prefill / decode engine for a cache of ``max_cache_length`` rows.
+
+    ``precision`` is the graph precision; the cache, attention and logits stay float32.
+    """
     if not 1 <= max_cache_length <= config.n_positions:
         raise ValueError("OpenAI GPT cache capacity must be within n_positions")
+    if precision not in _WORK_TYPES:
+        raise ValueError(f"OpenAI GPT graph precision must be fp32 or fp16, got {precision}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -270,7 +310,7 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     # The checkpoint and the reference are float32; TF32 would round every matrix product.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    net = _Network(network, precision)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -317,6 +357,7 @@ def build_engine(
         tokens_embed,
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
+    logits = net.cast(logits, trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
     for index, (present_k, present_v) in enumerate(presents):
@@ -327,7 +368,7 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] openai_gpt fp32 engine: layers={config.n_layer} "
+            f"[trtmc build] openai_gpt {precision} engine: layers={config.n_layer} "
             f"n_embd={config.n_embd} cache={max_cache_length}",
             file=sys.stderr,
         )
