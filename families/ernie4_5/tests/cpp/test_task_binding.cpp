@@ -115,7 +115,20 @@ int main() {
     const ConfigEntry default_sentinel[] = {{"max_new_tokens", std::int64_t{0}}};
     check(task.run(prompt, default_sentinel).token_ids == default_length);
     observed->repeat = false;
+    for (std::int64_t seed : {INT32_MIN, 0, 42, INT32_MAX}) {
+        const ConfigEntry config[] = {
+            {"seed", seed}, {"temperature", 0.0}, {"top_k", std::int64_t{1}}};
+        check(task.run(prompt, config).token_ids == result.token_ids);
+    }
     const auto steps = observed->steps;
+    for (const auto seed : {std::int64_t{INT32_MIN} - 1, std::int64_t{INT32_MAX} + 1}) {
+        const ConfigEntry config[] = {{"seed", seed}};
+        try {
+            (void)task.run(prompt, config);
+            return 1;
+        } catch (const ConfigError&) {
+        }
+    }
     try {
         const ConfigEntry invalid[] = {{"top_k", std::int64_t{2}}};
         (void)task.run(prompt, invalid);
