@@ -183,7 +183,7 @@ def test_build_rejects_unsupported_quantization_requests(tmp_path, change, error
             "model_dir": tmp_path,
             "output_path": tmp_path / "x.bundle",
             "family": "llava",
-            "task": "vision_language_generation",
+            "task": "images_text_to_text",
             "precision": "fp16",
             **change,
         }
@@ -210,7 +210,7 @@ def test_build_rejects_an_already_quantized_checkpoint(tmp_path):
         model_dir=tmp_path,
         output_path=tmp_path / "x.bundle",
         family="llava",
-        task="vision_language_generation",
+        task="images_text_to_text",
         precision="fp16",
         quantization="fp8",
         max_sequence_length=1024,

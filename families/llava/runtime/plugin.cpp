@@ -77,6 +77,8 @@ LlavaKvCacheNames build_kv_names(const nlohmann::json& config, std::int32_t num_
 } // namespace trtmc::llava_factory
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("rebuild LLaVA bundles with the images_text_to_text Task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("llava does not support --kv-cache-size");
     using namespace trtmc;
