@@ -208,7 +208,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
-    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc"))
+    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
     assert binary.is_file(), f"build trtmc or set TRTMC_BINARY to the CLI executable: {binary}"
     assert case["reference_precision"] == "fp32"
     check_graph()
