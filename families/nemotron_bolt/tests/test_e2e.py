@@ -101,7 +101,13 @@ def _prepare_requests(manifest, case, directory):
 
 
 def _check_answers(expected, actual):
-    record_evidence("native", {"answers": actual})
+    native = {"answers": actual}
+    if isinstance(actual, list):
+        native["text"] = "\n".join(
+            f"{answer['id']}: {answer['text']}" for answer in actual
+            if isinstance(answer, dict) and isinstance(answer.get("id"), str) and isinstance(answer.get("text"), str)
+        )
+    record_evidence("native", native)
     assert [r["id"] for r in actual] == [r["id"] for r in expected]
     misses = {}
     seeded_ids = []

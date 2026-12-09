@@ -9,6 +9,7 @@ from tools.e2e_evidence import record_evidence, record_reference_comparison
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -99,19 +100,25 @@ def _required_path(value: str | None, label: str) -> Path:
 
 def _model_dir(manifest: dict) -> Path:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    revision = manifest.get("hf_revision")
     if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    from huggingface_hub import snapshot_download
+        path = _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    else:
+        from huggingface_hub import snapshot_download
 
-    try:
-        snapshot = snapshot_download(
-            repo_id=manifest["hf_id"], revision=manifest.get("hf_revision"), local_files_only=True
-        )
-    except Exception as error:
-        raise AssertionError(
-            f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
-        ) from error
-    return Path(snapshot)
+        try:
+            path = Path(snapshot_download(repo_id=manifest["hf_id"], revision=revision, local_files_only=True))
+        except Exception as error:
+            raise AssertionError(
+                f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
+            ) from error
+    verified = not explicit and bool(re.fullmatch(r"[0-9a-f]{40}", revision or "")) and path.name == revision
+    record_evidence("checkpoint", {
+        "hf_id": manifest["hf_id"], "requested_revision": revision, "model_dir": str(path.resolve()),
+        "source": "local_override" if explicit else "hf_snapshot", "revision_verified": verified,
+        "hf_revision": revision if verified else None,
+    })
+    return path
 
 
 def _runtime() -> tuple[Path, Path]:
@@ -325,11 +332,11 @@ def _assert_parity(native: dict, reference_text: str, reference_ids: list[int]) 
 
 def test_e2e(tmp_path: Path, case_name: str) -> None:
     manifest_path, manifest, case = CASES[case_name]
-    record_evidence("inputs", {"manifest": manifest, "case": case, "audio": _asset(case["test_input_audio"])})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("inputs", {"audio": _asset(case["test_input_audio"])})
     assert manifest_path.is_file()
     binary, runtime_root = _runtime()
     model_dir = _model_dir(manifest)
-    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest.get("hf_revision")})
     bundle = tmp_path / str(manifest["bundle"])
     _build(model_dir, bundle, manifest)
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
