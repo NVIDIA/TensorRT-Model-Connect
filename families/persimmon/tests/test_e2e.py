@@ -184,7 +184,9 @@ def test_e2e(case_name, request, tmp_path):
     bundle = request.getfixturevalue("bundle")
     authored_prompt = ROOT / "data" / case["input_fixture"]
     prompt_path = tmp_path / authored_prompt.name
-    prompt_path.write_bytes(authored_prompt.read_bytes())
+    # The final newline terminates the fixture file. The retained case input
+    # starts the model continuation immediately after the prompt text.
+    prompt_path.write_bytes(authored_prompt.read_bytes().removesuffix(b"\n"))
     prompt = prompt_path.read_bytes().decode("utf-8")
     maximum = str(case["max_new_tokens"])
     record_evidence(
