@@ -13,6 +13,8 @@ one; the activation is the exact error-function GELU (``hidden_act: gelu``).
 
 Every layer runs in the type of its input rows (float32, or float16 in the
 transformer layers of an fp16 build); layer-norm statistics are float32.
+``quant`` (a ``VideoMAEQuantContext``) routes the projections it names through
+FP8 Q/DQ.
 """
 
 from __future__ import annotations
@@ -73,18 +75,23 @@ def layer_norm(network, rows, gamma, beta, eps):
                 original)
 
 
-def linear(network, rows, weight, bias=None):
+def linear(network, rows, weight, bias=None, *, name=None, quant=None):
     """``rows @ weight.T + bias`` with ``torch.nn.Linear``'s ``[out, in]`` weight layout.
 
-    The weight and bias take the type of ``rows``.
+    The weight and bias take the type of ``rows``. When ``quant`` quantizes ``name``
+    (the checkpoint name without ``.weight``), the product is an FP8 Q/DQ matmul.
     """
     dtype = _np_dtype(rows)
     weight = np.asarray(weight, dtype=np.float32)
     batch = (1,) * (len(rows.shape) - 2)
-    product = network.add_matrix_multiply(
-        rows, trt.MatrixOperation.NONE,
-        constant(network, weight.reshape(batch + weight.shape), dtype), trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
+    if quant is not None and name is not None and quant.should_quantize(name):
+        product = quant.matmul(network, rows, name, weight)
+    else:
+        product = network.add_matrix_multiply(
+            rows, trt.MatrixOperation.NONE,
+            constant(network, weight.reshape(batch + weight.shape), dtype),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
     if bias is None:
         return product
     bias = np.asarray(bias, dtype=np.float32)
@@ -112,16 +119,19 @@ def _heads(network, rows, heads, head_dim):
     return layer.get_output(0)
 
 
-def attention(network, rows, weights, prefix, heads):
+def attention(network, rows, weights, prefix, heads, quant=None):
     """Self-attention of ``VideoMAESelfAttention`` plus its output projection."""
     width = int(rows.shape[-1])
     head_dim = width // heads
     attention_prefix = prefix + "attention.attention."
     query = linear(network, rows, weights[attention_prefix + "query.weight"],
-                   weights[attention_prefix + "q_bias"])
-    key = linear(network, rows, weights[attention_prefix + "key.weight"])
+                   weights[attention_prefix + "q_bias"], name=attention_prefix + "query",
+                   quant=quant)
+    key = linear(network, rows, weights[attention_prefix + "key.weight"],
+                 name=attention_prefix + "key", quant=quant)
     value = linear(network, rows, weights[attention_prefix + "value.weight"],
-                   weights[attention_prefix + "v_bias"])
+                   weights[attention_prefix + "v_bias"], name=attention_prefix + "value",
+                   quant=quant)
     scores = network.add_matrix_multiply(
         _heads(network, query, heads, head_dim), trt.MatrixOperation.NONE,
         _heads(network, key, heads, head_dim), trt.MatrixOperation.TRANSPOSE).get_output(0)
@@ -136,20 +146,23 @@ def attention(network, rows, weights, prefix, heads):
     merged.first_transpose = (0, 2, 1, 3)
     merged.reshape_dims = (0, 0, width)
     return linear(network, merged.get_output(0), weights[prefix + "attention.output.dense.weight"],
-                  weights[prefix + "attention.output.dense.bias"])
+                  weights[prefix + "attention.output.dense.bias"],
+                  name=prefix + "attention.output.dense", quant=quant)
 
 
-def transformer_layer(network, rows, weights, prefix, heads, eps):
+def transformer_layer(network, rows, weights, prefix, heads, eps, quant=None):
     """One ``VideoMAELayer``: pre-norm attention and MLP, each added back to its input."""
     normed = layer_norm(network, rows, weights[prefix + "layernorm_before.weight"],
                         weights[prefix + "layernorm_before.bias"], eps)
-    rows = add(network, attention(network, normed, weights, prefix, heads), rows)
+    rows = add(network, attention(network, normed, weights, prefix, heads, quant), rows)
     normed = layer_norm(network, rows, weights[prefix + "layernorm_after.weight"],
                         weights[prefix + "layernorm_after.bias"], eps)
     hidden = gelu(network, linear(network, normed, weights[prefix + "intermediate.dense.weight"],
-                                  weights[prefix + "intermediate.dense.bias"]))
+                                  weights[prefix + "intermediate.dense.bias"],
+                                  name=prefix + "intermediate.dense", quant=quant))
     return add(network, linear(network, hidden, weights[prefix + "output.dense.weight"],
-                               weights[prefix + "output.dense.bias"]), rows)
+                               weights[prefix + "output.dense.bias"],
+                               name=prefix + "output.dense", quant=quant), rows)
 
 
 def sinusoid_table(positions: int, width: int) -> np.ndarray:

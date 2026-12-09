@@ -198,7 +198,7 @@ class _Options:
         return self.values.get(name)
 
 
-_ALL_CASES = sorted(f"videomae-base-{variant}{kind}-mask" for variant in ("", "fp16-")
+_ALL_CASES = sorted(f"videomae-base-{variant}{kind}-mask" for variant in ("", "fp16-", "fp8-")
                     for kind in ("box", "tube"))
 
 
@@ -207,8 +207,8 @@ _ALL_CASES = sorted(f"videomae-base-{variant}{kind}-mask" for variant in ("", "f
     [
         ({}, (_ALL_CASES, False)),
         ({"--e2e-model": ["videomae"]}, (_ALL_CASES, True)),
-        ({"--e2e-model": ["videomae-base-fp16"]},
-         (["videomae-base-fp16-box-mask", "videomae-base-fp16-tube-mask"], True)),
+        ({"--e2e-model": ["videomae-base-fp8"]},
+         (["videomae-base-fp8-box-mask", "videomae-base-fp8-tube-mask"], True)),
         ({"--e2e-model": ["videomae"], "--e2e-testcase": ["videomae-base-box-mask"]},
          (["videomae-base-box-mask"], True)),
         ({"--e2e-testcase": ["videomae-base-tube-mask"]}, (["videomae-base-tube-mask"], True)),
@@ -270,7 +270,7 @@ class _Writer:
         ({"task": "text_to_video"}, ValueError),
         ({"backend": "trt_rtx"}, ValueError),
         ({"precision": "bf16"}, NotImplementedError),
-        ({"quantization": "fp8"}, NotImplementedError),
+        ({"quantization": "nvfp4"}, NotImplementedError),
         ({"fp32_layers": (1,)}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),
         ({"tensor_parallel_size": 2}, NotImplementedError),

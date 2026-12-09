@@ -56,6 +56,9 @@ QUALITY_AGREEMENT = 1e-3
 # A case may widen the pixel bound and the quality agreement (``max_pixel_error``,
 # ``max_quality_gap``). Measured on B200 and B300 (TensorRT 11.4), box / tube:
 # - fp16 (bounds 0.06, 0.002): pixel error 8.4e-3 / 1.3e-2, quality gap 8.5e-5 / 1.4e-4.
+# - FP8 (bounds 0.8, 0.06): pixel error 0.19 / 0.40, quality gap 0.020 / 0.024. Builds with
+#   activation scales x0.3 give a gap of 0.37 / 0.41 and x0.1 break the quality ceiling
+#   (1.14 / 1.09); x3 gives 0.019 / 0.019 (larger scales only lose resolution near zero).
 # The quality ceiling holds for every case.
 
 # The clip: crops of the model's frame size from the test photograph, the
@@ -191,6 +194,7 @@ def _bundle(model_dir: Path, manifest: dict, tmp_path_factory) -> Path:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
         )
