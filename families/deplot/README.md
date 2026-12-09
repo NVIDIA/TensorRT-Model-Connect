@@ -27,8 +27,10 @@ The omitted token limit is the smaller of 128 and decoder capacity. A positive
 The selected profile uses FP32, batch size one, tensor parallel size one,
 2048 patches, and a 256-token decoder capacity. Alternate questions and
 quantization are outside this profile. Install `requirements.txt` and
-`tests/requirements.txt`, build `trtmc_model_deplot`, `test_deplot_sdk_cpp`, and
+`tests/requirements.txt`, build `trtmc`, `trtmc_model_deplot`, `test_deplot_sdk_cpp`, and
 `deplot_preprocess`, and set `TRTMC_RUNTIME_ROOT` to that native build directory.
+The test uses the `trtmc` executable in that build directory by default. Set
+`TRTMC_BINARY` to the executable path when using a separate CLI installation.
 Set `TRTMC_DEPLOT_MODEL_DIR` to the pinned local checkpoint. Cache the pinned
 font before an offline build.
 
