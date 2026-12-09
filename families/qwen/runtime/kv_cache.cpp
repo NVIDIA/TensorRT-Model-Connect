@@ -5,14 +5,20 @@
 
 #include "families/qwen/runtime/kv_cache.h"
 
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 
 namespace trtmc {
+
+// Native engines with `key_positions` attend over the valid context rounded up
+// to this many rows, so the input shape changes once every 32 tokens.
+constexpr int32_t kNativeKeyRowBucket = 32;
 
 namespace {
 
@@ -106,8 +112,19 @@ QwenKvCache::QwenKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
 
     // Pre-allocate mask buffer: [max_length + 1] for dense causal mask.
     mask_buf_.resize(static_cast<std::size_t>(max_length) + 1);
+    key_positions_.resize(static_cast<std::size_t>(max_length));
+    std::iota(key_positions_.begin(), key_positions_.end(), 0);
 
     reset();
+}
+
+// The optional active-row `key_positions` input must be a rank-1 int32 tensor.
+static bool has_key_positions_input(ITrtModule& module, const std::string& name) {
+    if (!module.has_input(name))
+        return false;
+    if (module.tensor_dtype(name) != DType::kInt32 || module.tensor_shape(name).size() != 1)
+        throw std::runtime_error("native KV input '" + name + "' must be int32 [R]");
+    return true;
 }
 
 bool QwenKvCache::configure_binding_mode(ITrtModule& module) {
@@ -125,6 +142,7 @@ bool QwenKvCache::configure_binding_mode(ITrtModule& module) {
     }
     binding_mode_initialized_ = true;
     native_kv_update_enabled_ = native_mode;
+    slices_active_rows_ = native_mode && has_key_positions_input(module, names_.key_positions);
     if (native_mode)
         validate_native_kv_contract(module);
     return native_mode;
@@ -192,6 +210,18 @@ void QwenKvCache::write_native_kv_inputs(TensorMap& inputs, int32_t seq_len) {
     key_value_length_ = position_ + seq_len;
     inputs[names_.cache_write_indices] = Tensor{&cache_write_index_, {1}, DType::kInt32};
     inputs[names_.key_value_lengths] = Tensor{&key_value_length_, {1}, DType::kInt32};
+    if (slices_active_rows_) {
+        inputs[names_.key_positions] =
+            Tensor{key_positions_.data(), {active_key_rows(key_value_length_)}, DType::kInt32};
+    }
+}
+
+int32_t QwenKvCache::active_key_rows(int32_t valid_rows) const {
+    if (valid_rows <= 0 || valid_rows > max_length_)
+        throw std::invalid_argument("native KV active key rows must be within the cache capacity");
+    const auto bucket = static_cast<int64_t>(kNativeKeyRowBucket);
+    const auto rounded = (static_cast<int64_t>(valid_rows) + bucket - 1) / bucket * bucket;
+    return static_cast<int32_t>(std::min<int64_t>(rounded, max_length_));
 }
 
 // Masked score constant is model-local.
@@ -431,37 +461,34 @@ void QwenKvCache::advance(int32_t n_tokens) {
         return;
     }
 
+    // Generation stops when the cache is full (the pipeline checks before each
+    // step), so a row that does not fit is a caller error. Dropping the oldest
+    // rows instead would silently discard the prompt.
+    if (position_ >= max_length_)
+        throw std::runtime_error("QwenKvCache::advance: the KV cache is full");
+
     // Copy present K/V (single row) into cache at current position.
     // present_k_[layer] is [1, kv_dim] → copy to cache_k_[layer][position_, :]
     auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
 
-    if (position_ < max_length_) {
-        // Normal append: write to position_ slot
-        auto offset = static_cast<std::size_t>(position_) * row_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
-                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
-                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        }
-        ++position_;
-    } else {
-        // Cache full: shift [1..max) → [0..max-1), then write at tail
-        auto shift_bytes = static_cast<std::size_t>(max_length_ - 1) * row_bytes;
-        auto tail_offset = shift_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            auto* ck = static_cast<uint8_t*>(cache_k_[li].data());
-            auto* cv = static_cast<uint8_t*>(cache_v_[li].data());
-            cudaMemcpyAsync(ck, ck + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv, cv + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(ck + tail_offset, present_k_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv + tail_offset, present_v_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
-        // position_ stays at max_length_ (cache is full, all slots visible)
+    auto offset = static_cast<std::size_t>(position_) * row_bytes;
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+    }
+    ++position_;
+}
+
+void QwenKvCache::set_prompt_length(int32_t prompt_length) {
+    if (prompt_length > max_length_) {
+        throw internal::ConfigError("qwen prompt has " + std::to_string(prompt_length) +
+                                    " tokens but the KV cache holds " +
+                                    std::to_string(max_length_) +
+                                    "; rebuild the bundle with a larger --max-sequence-length or "
+                                    "shorten the prompt");
     }
 }
 

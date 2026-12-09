@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Restricted loading of the official pytorch_model.bin requires a patched torch.
+torch==2.12.0
+transformers==5.2.0

@@ -5,10 +5,12 @@
 #include "families/hunyuan/runtime/chat_templates.h"
 #include "families/hunyuan/runtime/mt2_pre_tokenizer.h"
 #ifdef TRTMC_HAS_EDGE_LLM
+#include "families/hunyuan/runtime/edge_llm/adapter.h"
 #include "families/hunyuan/runtime/edge_llm/request.h"
 #include "families/hunyuan/runtime/edge_llm/tokenizer.h"
 #endif
 #include "families/hunyuan/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -29,6 +31,16 @@ void rejects(F action) {
     }
     throw std::runtime_error("Hunyuan invalid request was accepted");
 }
+// The server keeps a worker only for a request rejected with ConfigError.
+template <class F>
+void rejects_request(F action) {
+    try {
+        action();
+    } catch (const trtmc::internal::ConfigError&) {
+        return;
+    }
+    throw std::runtime_error("Hunyuan capacity overflow is not a request error");
+}
 
 void test_native_contracts() {
     using trtmc::hunyuan_validate_native_capacity;
@@ -38,6 +50,7 @@ void test_native_contracts() {
     rejects([] { hunyuan_validate_native_capacity(129, 1, 128); });
     rejects([] { hunyuan_validate_native_capacity(static_cast<std::size_t>(-1), 1, 128); });
     rejects([] { hunyuan_validate_native_capacity(1, -1, 128); });
+    rejects_request([] { hunyuan_validate_native_capacity(128, 2, 128); });
     require(trtmc::hunyuan_detect_chat_template_format("").empty());
     rejects([] { trtmc::hunyuan_apply_chat_template("", "raw", false); });
     for (char32_t cp : {0x85, 0x1680, 0x2001, 0x2009, 0x2028, 0x2029, 0x202F, 0x205F})
@@ -243,6 +256,24 @@ int main() {
         test_mt2_preprocessing();
         trtmc::TextGenerationConfig config;
 #ifdef TRTMC_HAS_EDGE_LLM
+#ifdef TRTMC_HUNYUAN_EDGE_012
+        // Exercise the linked family DSO, not a test-side copy of the release predicate.
+        const std::string release = TRTMC_HUNYUAN_TEST_RELEASE;
+        const bool patch = release == "0.12.1";
+        require(patch || release == "0.12.0");
+        const char* base_sha = "513dcd18291e587c80928911a480761352f3c2d8";
+        const char* patch_sha = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+        nlohmann::json marker = {{"edge_release", release}, {"edge_revision", nullptr}};
+        require(accepts_release(marker));
+        marker["edge_revision"] = patch ? patch_sha : base_sha;
+        require(accepts_release(marker));
+        marker["edge_revision"] = patch ? base_sha : patch_sha;
+        require(!accepts_release(marker));
+        marker["edge_release"] = patch ? "0.12.0" : "0.12.1";
+        require(!accepts_release(marker));
+        marker["edge_revision"] = nullptr;
+        require(!accepts_release(marker));
+#endif
         require(safe_artifact_path("edge_llm/engine/llm.engine"));
         require(!safe_artifact_path("edge_llm/engine/../escape"));
         require(!safe_artifact_path("/tmp/escape"));
@@ -256,6 +287,7 @@ int main() {
         require(request.maxGenerateLength == 128);
         validate_capacity(25, 512, 1024, 128);
         rejects([] { validate_capacity(500, 512, 512, 128); });
+        rejects_request([] { validate_capacity(500, 512, 512, 128); });
 #endif
         trtmc::HunyuanTextGenConfig native_config;
         native_config.eos_token_ids = {127960, 127967};

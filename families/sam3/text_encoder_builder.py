@@ -18,6 +18,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph_ops
+from .quantization import configure_fp8_build
 from .timing_cache import build_sam3_serialized_network
 
 if TYPE_CHECKING:
@@ -73,8 +74,13 @@ def build_sam3_text_encoder_engine(
     precision: str = "fp32",
     hidden_act: str = "gelu",
     verbose: bool = False,
+    quant_ctx=None,
 ) -> bytes:
-    """Build the SAM3 text-prompt encoder plan with TensorRT APIs."""
+    """Build the SAM3 text-prompt encoder plan with TensorRT APIs.
+
+    ``quant_ctx`` (FP8 self-quantization, see ``quantization.py``) routes the attention and MLP
+    projections of the text blocks through Q/DQ in fp16 islands; the rest is unchanged.
+    """
     trt = _trt()
     head_dim = hidden_size // num_heads
     work_np_dtype = np.float16 if precision == "fp16" else np.float32
@@ -87,6 +93,18 @@ def build_sam3_text_encoder_engine(
     config = builder.create_builder_config()
     config.builder_optimization_level = 1
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(config, quant_ctx)
+
+    def linear(activation, module, weight_name, width_in, width_out, part=0, shared=None):
+        """One projection: FP8 Q/DQ GEMM when the context quantizes ``module``, else as default."""
+        if quant_ctx is not None and quant_ctx.should_quantize(module):
+            dequantized = shared
+            if dequantized is None:
+                dequantized = quant_ctx.quantize_input(network, activation, module)
+            return quant_ctx.matmul(network, dequantized, module, part, activation.dtype)
+        return graph_ops.add_matmul_rhs_constant(
+            network, activation, width_in, width_out, weights[weight_name]
+        )
 
     input_ids = network.add_input("input_ids", trt.int32, (max_seq_len,))
     attention_mask = network.add_input("attention_mask", trt.int32, (max_seq_len,))
@@ -144,21 +162,20 @@ def build_sam3_text_encoder_engine(
             eps,
         )
 
-        q = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, hidden_size,
-            weights[f"{prefix}.self_attn.q_proj.weight"])
-        q = graph_ops.add_bias_sum(
-            network, q, hidden_size, weights[f"{prefix}.self_attn.q_proj.bias"])
-        k = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, hidden_size,
-            weights[f"{prefix}.self_attn.k_proj.weight"])
-        k = graph_ops.add_bias_sum(
-            network, k, hidden_size, weights[f"{prefix}.self_attn.k_proj.bias"])
-        v = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden_size, hidden_size,
-            weights[f"{prefix}.self_attn.v_proj.weight"])
-        v = graph_ops.add_bias_sum(
-            network, v, hidden_size, weights[f"{prefix}.self_attn.v_proj.bias"])
+        qkv_module = f"{prefix}.self_attn.qkv"
+        qkv_input = None
+        if quant_ctx is not None and quant_ctx.should_quantize(qkv_module):
+            # One Quantize/Dequantize pair on the layer-norm output feeds q, k and v.
+            qkv_input = quant_ctx.quantize_input(network, normed, qkv_module)
+        q, k, v = (
+            graph_ops.add_bias_sum(
+                network,
+                linear(
+                    normed, qkv_module, f"{prefix}.self_attn.{name}_proj.weight",
+                    hidden_size, hidden_size, part, qkv_input),
+                hidden_size, weights[f"{prefix}.self_attn.{name}_proj.bias"])
+            for part, name in enumerate(("q", "k", "v"))
+        )
 
         context = graph_ops.add_attention_from_rows(
             network,
@@ -172,9 +189,9 @@ def build_sam3_text_encoder_engine(
             mask=attention_bias,
         )
 
-        attn_out = graph_ops.add_matmul_rhs_constant(
-            network, context, hidden_size, hidden_size,
-            weights[f"{prefix}.self_attn.out_proj.weight"])
+        attn_out = linear(
+            context, f"{prefix}.self_attn.out_proj",
+            f"{prefix}.self_attn.out_proj.weight", hidden_size, hidden_size)
         attn_out = graph_ops.add_bias_sum(
             network, attn_out, hidden_size,
             weights[f"{prefix}.self_attn.out_proj.bias"])
@@ -189,9 +206,9 @@ def build_sam3_text_encoder_engine(
             weights[f"{prefix}.layer_norm2.bias"],
             eps,
         )
-        fc1 = graph_ops.add_matmul_rhs_constant(
-            network, normed2, hidden_size, intermediate_size,
-            weights[f"{prefix}.mlp.fc1.weight"])
+        fc1 = linear(
+            normed2, f"{prefix}.mlp.fc1", f"{prefix}.mlp.fc1.weight",
+            hidden_size, intermediate_size)
         fc1 = graph_ops.add_bias_sum(
             network, fc1, intermediate_size, weights[f"{prefix}.mlp.fc1.bias"])
         if hidden_act == "quick_gelu":
@@ -205,9 +222,9 @@ def build_sam3_text_encoder_engine(
         else:
             activated = graph_ops.add_gelu_new(network, fc1)
 
-        fc2 = graph_ops.add_matmul_rhs_constant(
-            network, activated, intermediate_size, hidden_size,
-            weights[f"{prefix}.mlp.fc2.weight"])
+        fc2 = linear(
+            activated, f"{prefix}.mlp.fc2", f"{prefix}.mlp.fc2.weight",
+            intermediate_size, hidden_size)
         fc2 = graph_ops.add_bias_sum(
             network, fc2, hidden_size, weights[f"{prefix}.mlp.fc2.bias"])
         hidden = network.add_elementwise(

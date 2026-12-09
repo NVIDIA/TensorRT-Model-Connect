@@ -149,9 +149,15 @@ class _PixArtModel:
         precision: str = "fp32",
         verbose: bool = False,
         parallel_config=None,
+        quantization: str | None = None,
     ) -> dict:
-        """Build all three component engines."""
+        """Build all three component engines.
+
+        ``quantization="fp8"`` quantizes the T5 encoder linears to FP8 (see ``quantization.py``);
+        the DiT and the VAE stay as they are.
+        """
         from .t5_encoder_builder import build_t5_encoder_engine, load_t5_weights
+        from .quantization import calibrate_t5, is_quantized_checkpoint
         from .standard_dit_builder import build_standard_dit_engine
         from .standard_dit_tp_builder import (
             build_standard_dit_engine as build_standard_dit_tp_engine,
@@ -214,6 +220,17 @@ class _PixArtModel:
         t5_vocab_size = t5_cfg.get("vocab_size", self._T5_VOCAB_SIZE)
         text_seq_len = self._text_sequence_length(config)
 
+        quantized = quantization not in (None, "none")
+        if quantized:
+            if parallel.enabled:
+                raise NotImplementedError("PixArt FP8 does not support tensor parallelism")
+            if t5_precision != "fp32":
+                # Measured: the fp16 T5-XXL graph (plain or FP8) gives non-finite embeddings.
+                raise ValueError(
+                    "PixArt FP8 requires the T5 encoder graph in fp32 (fp32_layers=[0]); "
+                    "the fp16 T5 encoder overflows"
+                )
+
         # Image and latent dimensions
         img_h = config.raw.get("image_height", self._IMAGE_HEIGHT)
         img_w = config.raw.get("image_width", self._IMAGE_WIDTH)
@@ -240,6 +257,16 @@ class _PixArtModel:
             vocab_size=t5_vocab_size,
             precision=t5_precision,
         )
+        t5_quant_ctx = None
+        if quantized:
+            t5_quant_ctx = calibrate_t5(
+                t5_weights,
+                d_model=t5_d_model,
+                num_layers=t5_num_layers,
+                d_ff=t5_d_ff,
+                quantization=quantization,
+                quantized_checkpoint=is_quantized_checkpoint(t5_cfg),
+            )
         t5_plan = build_t5_encoder_engine(
             t5_weights,
             d_model=t5_d_model,
@@ -251,7 +278,9 @@ class _PixArtModel:
             max_seq_len=text_seq_len,
             precision=t5_precision,
             verbose=verbose,
+            quant_ctx=t5_quant_ctx,
         )
+        del t5_weights, t5_quant_ctx
 
         # 2. DiT denoiser (no RoPE — uses fixed sinusoidal position embeddings)
         print("[pixart] Loading PixArt DiT weights ...", file=sys.stderr)
@@ -619,8 +648,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("PixArt supports only precision=fp16 or fp32")
     if request.max_batch_size != 1:
         raise NotImplementedError("PixArt requires max_batch_size=1")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("PixArt does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(f"PixArt does not support quantization={request.quantization!r}")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("PixArt FP8 requires precision=fp16")
+    if request.quantization == "fp8" and request.tensor_parallel_size != 1:
+        raise NotImplementedError("PixArt FP8 does not support tensor parallelism")
 
     model_dir = Path(request.model_dir)
     model_index = json.loads((model_dir / "model_index.json").read_text(encoding="utf-8"))
@@ -656,6 +689,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         precision=request.precision,
         verbose=request.verbose,
         parallel_config=parallel,
+        quantization=request.quantization,
     )
 
     writer.set_header(family="pixart", task=request.task, backend=request.backend)

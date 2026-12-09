@@ -1,0 +1,17 @@
+{
+  "name": "focalnet-tiny",
+  "hf_id": "microsoft/focalnet-tiny",
+  "hf_revision": "20d638e48e9b0f915874420a937b55f0a104f85c",
+  "bundle": "focalnet-tiny.bundle",
+  "family": "focalnet",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "focalnet-tiny",
+      "premerge": true,
+      "test_image": "data/chelsea.png"
+    }
+  ]
+}

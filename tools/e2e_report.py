@@ -143,7 +143,9 @@ function filterCases(){const q=document.getElementById('search').value.toLowerCa
 
 
 def _escape(value: Any) -> str:
-    return html.escape(str(value), quote=True)
+    # Keep malformed Unicode in recorded text from breaking the HTML document.
+    text = str(value).encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return html.escape(text, quote=True)
 
 
 def _json(value: Any) -> str:

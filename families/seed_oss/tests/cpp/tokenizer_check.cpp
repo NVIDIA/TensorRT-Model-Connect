@@ -1,0 +1,138 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "families/seed_oss/runtime/greedy.h"
+#include "families/seed_oss/runtime/json.h"
+#include "families/seed_oss/runtime/tokenizer.h"
+
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <unicode/unistr.h>
+
+namespace {
+void check_cpu_contract() {
+    using Json = nlohmann::json;
+    try {
+        static_cast<void>(trtmc::seed_oss::parse_no_duplicates(R"({"size":2,"size":3})"));
+        throw std::runtime_error("Duplicate Seed-OSS JSON keys were accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    auto vocab = Json::object();
+    int extra = 256;
+    for (int byte = 0; byte < 256; ++byte) {
+        const bool literal =
+            (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+        std::string key;
+        icu::UnicodeString(static_cast<UChar32>(literal ? byte : extra++)).toUTF8String(key);
+        vocab[key] = byte;
+    }
+    vocab["ab"] = 256;
+    vocab["bc"] = 257;
+    vocab["bca"] = 258;
+    Json source = {
+        {"normalizer", {{"type", "NFC"}}},
+        {"padding", nullptr},
+        {"truncation", nullptr},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array({
+               {{"type", "Split"},
+                {"behavior", "Isolated"},
+                {"invert", false},
+                {"pattern", {{"Regex", "[a-z]+"}}}},
+               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+           })}}},
+        {"post_processor", {{"type", "ByteLevel"}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"model",
+         {{"type", "BPE"},
+          {"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"end_of_word_suffix", nullptr},
+          {"continuing_subword_prefix", nullptr},
+          {"byte_fallback", false},
+          {"fuse_unk", false},
+          {"ignore_merges", false},
+          {"vocab", vocab},
+          {"merges", Json::array({{"bc", "a"}, {"b", "c"}, {"a", "b"}})}}},
+        {"added_tokens", Json::array({{{"id", 259},
+                                       {"content", "<stop>"},
+                                       {"special", true},
+                                       {"single_word", false},
+                                       {"lstrip", false},
+                                       {"rstrip", false},
+                                       {"normalized", false}}})},
+    };
+    auto mixed = source["added_tokens"][0];
+    mixed["content"] = "é🙂";
+    mixed["id"] = 260;
+    mixed["special"] = false;
+    source["added_tokens"].push_back(mixed);
+    const trtmc::seed_oss::Tokenizer tokenizer(source.dump(), 262);
+    if (tokenizer.vocab_size() != 261 ||
+        tokenizer.encode("abca<stop>", 3) != std::vector<std::int32_t>{97, 258, 259} ||
+        tokenizer.decode({97, 258, 259, 261}) != "abca" || tokenizer.decode({260}) != "é🙂" ||
+        tokenizer.encode("e\xCC\x81", 4) != tokenizer.encode("\xC3\xA9", 4))
+        throw std::runtime_error("Seed-OSS tokenizer disagrees with its BPE/NFC contract");
+    std::vector<float> logits(262, 0.0F);
+    logits[260] = 1.0F;
+    logits[261] = 2.0F;
+    if (trtmc::seed_oss::greedy_token(logits.data(), 262) != 261)
+        throw std::runtime_error("Seed-OSS excluded the top model ID without a tokenizer mapping");
+    for (const auto size : {0, -1}) {
+        try {
+            static_cast<void>(trtmc::seed_oss::greedy_token(logits.data(), size));
+            throw std::logic_error("Seed-OSS accepted an empty or negative logits extent");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    try {
+        static_cast<void>(trtmc::seed_oss::greedy_token(nullptr, 262));
+        throw std::logic_error("Seed-OSS accepted a missing logits buffer");
+    } catch (const std::invalid_argument&) {
+    }
+    logits[261] = std::numeric_limits<float>::quiet_NaN();
+    try {
+        static_cast<void>(trtmc::seed_oss::greedy_token(logits.data(), 262));
+        throw std::logic_error("Seed-OSS accepted a non-finite logit in an unmapped row");
+    } catch (const std::runtime_error&) {
+    }
+    try {
+        static_cast<void>(tokenizer.encode("abca<stop>", 2));
+        throw std::runtime_error("Seed-OSS tokenizer exceeded the supplied budget");
+    } catch (const std::invalid_argument&) {
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 1) {
+            check_cpu_contract();
+            return 0;
+        }
+        if (argc != 2)
+            return 2;
+        std::ifstream stream(argv[1], std::ios::binary);
+        if (!stream)
+            throw std::runtime_error("Could not open tokenizer file");
+        const std::string json{std::istreambuf_iterator<char>(stream), {}};
+        const trtmc::seed_oss::Tokenizer tokenizer(json, 155136);
+        const auto requests = nlohmann::json::parse(std::cin);
+        auto answers = nlohmann::json::array();
+        for (const auto& request : requests) {
+            const auto tokens = tokenizer.encode(request.get<std::string>(), 4096);
+            answers.push_back({{"ids", tokens}, {"text", tokenizer.decode(tokens)}});
+        }
+        std::cout << answers.dump() << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

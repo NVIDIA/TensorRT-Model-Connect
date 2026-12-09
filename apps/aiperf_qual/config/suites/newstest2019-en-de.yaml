@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: newstest2019-en-de
+version: 1
+source: {kind: sacrebleu, dataset: wmt19, language_pair: en-de}
+selection: {method: first, count: 1997}
+fields: {prompt: prompt}
+request: {max_new_tokens: 128}

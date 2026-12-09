@@ -5,14 +5,20 @@
 
 #include "families/llama/runtime/kv_cache.h"
 
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 
 namespace trtmc {
+
+// Native engines with `key_positions` attend over the valid context rounded up
+// to this many rows, so the input shape changes once every 32 tokens.
+constexpr int32_t kNativeKeyRowBucket = 32;
 
 namespace {
 
@@ -53,6 +59,12 @@ void validate_native_cache_pair(ITrtModule& module, const std::string& cache_nam
         throw std::runtime_error("Llama native KV cache dtype does not match model precision");
     }
 }
+
+// Runtime-sized engines accept any cache row count from one row through the
+// allocation. Binding the valid prefix rounded up to this bucket keeps the cost
+// of each step proportional to the context while changing the bound shape (and
+// recapturing a decoder CUDA graph) only once per bucket.
+constexpr int32_t kRuntimeCacheRowBucket = 32;
 
 bool all_tensors_ok(const std::vector<DeviceTensor>& tensors) {
     for (const auto& tensor : tensors) {
@@ -104,10 +116,41 @@ LlamaKvCache::LlamaKvCache(int32_t num_layers, int32_t max_length, int32_t kv_di
             return;
     }
 
+    if (cache_dtype_ == DType::kFloat8E4M3) {
+        // Packed prefill dequantizes unwritten rows before applying the mask.
+        // Seed them with finite zero once, rather than clearing on each request.
+        for (int32_t i = 0; i < num_layers; ++i) {
+            for (auto* tensor : {&cache_k_[i], &cache_v_[i]}) {
+                const auto status = cudaMemsetAsync(tensor->data(), 0, tensor->nbytes(), stream_);
+                if (status != cudaSuccess)
+                    throw std::runtime_error(
+                        std::string("Cannot initialize packed Llama KV cache: ") +
+                        cudaGetErrorString(status));
+            }
+        }
+        // The prefill module may consume these buffers on a different stream.
+        const auto status = cudaStreamSynchronize(stream_);
+        if (status != cudaSuccess)
+            throw std::runtime_error(
+                std::string("Cannot complete packed Llama KV initialization: ") +
+                cudaGetErrorString(status));
+    }
+
     // Pre-allocate mask buffer: [max_length + 1] for dense causal mask.
     mask_buf_.resize(static_cast<std::size_t>(max_length) + 1);
+    key_positions_.resize(static_cast<std::size_t>(max_length));
+    std::iota(key_positions_.begin(), key_positions_.end(), 0);
 
     reset();
+}
+
+// The optional active-row `key_positions` input must be a rank-1 int32 tensor.
+static bool has_key_positions_input(ITrtModule& module, const std::string& name) {
+    if (!module.has_input(name))
+        return false;
+    if (module.tensor_dtype(name) != DType::kInt32 || module.tensor_shape(name).size() != 1)
+        throw std::runtime_error("native KV input '" + name + "' must be int32 [R]");
+    return true;
 }
 
 bool LlamaKvCache::configure_binding_mode(ITrtModule& module) {
@@ -125,6 +168,7 @@ bool LlamaKvCache::configure_binding_mode(ITrtModule& module) {
     }
     binding_mode_initialized_ = true;
     native_kv_update_enabled_ = native_mode;
+    slices_active_rows_ = native_mode && has_key_positions_input(module, names_.key_positions);
     if (native_mode)
         validate_native_kv_contract(module);
     return native_mode;
@@ -193,10 +237,46 @@ void LlamaKvCache::write_native_kv_inputs(TensorMap& inputs, int32_t seq_len) {
     key_value_length_ = position_ + seq_len;
     inputs[names_.cache_write_indices] = Tensor{&cache_write_index_, {1}, DType::kInt32};
     inputs[names_.key_value_lengths] = Tensor{&key_value_length_, {1}, DType::kInt32};
+    if (slices_active_rows_) {
+        inputs[names_.key_positions] =
+            Tensor{key_positions_.data(), {active_key_rows(key_value_length_)}, DType::kInt32};
+    }
+}
+
+int32_t LlamaKvCache::active_key_rows(int32_t valid_rows) const {
+    if (valid_rows <= 0 || valid_rows > max_length_)
+        throw std::invalid_argument("native KV active key rows must be within the cache capacity");
+    const auto bucket = static_cast<int64_t>(kNativeKeyRowBucket);
+    const auto rounded = (static_cast<int64_t>(valid_rows) + bucket - 1) / bucket * bucket;
+    return static_cast<int32_t>(std::min<int64_t>(rounded, max_length_));
 }
 
 // Masked score constant is model-local.
 static constexpr float kMaskedScore = -1.0e4F;
+
+int32_t LlamaKvCache::step_cache_rows() const {
+    if (!dynamic_binding_enabled_)
+        return max_length_;
+    const int32_t valid = std::max(1, std::min(position_, max_length_));
+    const int32_t buckets = (valid + kRuntimeCacheRowBucket - 1) / kRuntimeCacheRowBucket;
+    return std::min(buckets * kRuntimeCacheRowBucket, max_length_);
+}
+
+void LlamaKvCache::bind_dynamic_cache_rows(ITrtModule& module, int32_t cache_rows) {
+    const std::vector<int64_t> cache_shape{cache_rows, kv_dim_};
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        const auto layer = static_cast<std::size_t>(i);
+        module.bind_external(names_.cache_k[layer], cache_k_[layer].data(), cache_shape);
+        module.bind_external(names_.cache_v[layer], cache_v_[layer].data(), cache_shape);
+    }
+    bound_cache_rows_ = cache_rows;
+}
+
+void LlamaKvCache::rebind_cache_rows(int32_t cache_rows) {
+    if (!dynamic_binding_enabled_ || bound_module_ == nullptr || cache_rows == bound_cache_rows_)
+        return;
+    bind_dynamic_cache_rows(*bound_module_, cache_rows);
+}
 
 void LlamaKvCache::write_position_input(TensorMap& inputs, int32_t seq_len) {
     if (!has_position_input_)
@@ -212,12 +292,14 @@ void LlamaKvCache::write_position_input(TensorMap& inputs, int32_t seq_len) {
 }
 
 void LlamaKvCache::write_batched_mask(TensorMap& inputs, int32_t seq_len) {
-    // Batched prefill mask: (seq_len, max_length + seq_len). Columns
-    // [0, valid) are visible cache, [valid, max_length) are stale slots,
-    // [max_length, max_length+seq_len) are the new tokens — causal so
-    // token i sees tokens 0..i.
+    // Batched prefill mask: (seq_len, rows + seq_len), rows = bound cache rows.
+    // Columns [0, valid) are visible cache, [valid, rows) are stale slots,
+    // [rows, rows+seq_len) are the new tokens — causal so token i sees
+    // tokens 0..i.
+    const int32_t rows = step_cache_rows();
+    rebind_cache_rows(rows);
     const int32_t valid = std::max(0, std::min(position_, max_length_));
-    const int32_t kv_len = max_length_ + seq_len;
+    const int32_t kv_len = rows + seq_len;
     const std::size_t total = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(kv_len);
     mask_buf_.assign(total, kMaskedScore);
     for (int32_t i = 0; i < seq_len; ++i) {
@@ -225,8 +307,7 @@ void LlamaKvCache::write_batched_mask(TensorMap& inputs, int32_t seq_len) {
         for (int32_t j = 0; j < valid; ++j)
             mask_buf_[row + static_cast<std::size_t>(j)] = 0.0f;
         for (int32_t j = 0; j <= i; ++j)
-            mask_buf_[row + static_cast<std::size_t>(max_length_) + static_cast<std::size_t>(j)] =
-                0.0f;
+            mask_buf_[row + static_cast<std::size_t>(rows) + static_cast<std::size_t>(j)] = 0.0f;
     }
     Tensor mask_t;
     mask_t.data = mask_buf_.data();
@@ -239,8 +320,10 @@ void LlamaKvCache::write_bidirectional_mask(TensorMap& inputs, int32_t seq_len) 
     // Diffusion block mask: all valid prefix cache rows are visible, stale cache
     // rows are hidden, and every token in the current block can see every other
     // token in the current block.
+    const int32_t rows = step_cache_rows();
+    rebind_cache_rows(rows);
     const int32_t valid = std::max(0, std::min(position_, max_length_));
-    const int32_t kv_len = max_length_ + seq_len;
+    const int32_t kv_len = rows + seq_len;
     const std::size_t total = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(kv_len);
     mask_buf_.assign(total, kMaskedScore);
     for (int32_t i = 0; i < seq_len; ++i) {
@@ -248,8 +331,7 @@ void LlamaKvCache::write_bidirectional_mask(TensorMap& inputs, int32_t seq_len) 
         for (int32_t j = 0; j < valid; ++j)
             mask_buf_[row + static_cast<std::size_t>(j)] = 0.0f;
         for (int32_t j = 0; j < seq_len; ++j)
-            mask_buf_[row + static_cast<std::size_t>(max_length_) + static_cast<std::size_t>(j)] =
-                0.0f;
+            mask_buf_[row + static_cast<std::size_t>(rows) + static_cast<std::size_t>(j)] = 0.0f;
     }
     Tensor mask_t;
     mask_t.data = mask_buf_.data();
@@ -259,14 +341,23 @@ void LlamaKvCache::write_bidirectional_mask(TensorMap& inputs, int32_t seq_len) 
 }
 
 void LlamaKvCache::write_decode_mask(TensorMap& inputs) {
+    // Note (Jiaxin Deng): Prefill buffers start at profile OPT, so validate a one-row mask
+    // against the profile minimum instead of the current buffer shape.
     if (bound_module_ == nullptr ||
-        (!dynamic_binding_enabled_ && bound_module_->tensor_shape(names_.attention_mask) !=
-                                          std::vector<int64_t>{1, max_length_ + 1})) {
+        (!dynamic_binding_enabled_ &&
+         bound_module_->tensor_shape(names_.attention_mask) !=
+             std::vector<int64_t>{1, max_length_ + 1} &&
+         (!bound_module_->input_is_dynamic(names_.attention_mask) ||
+          bound_module_->input_profile_shape(names_.attention_mask, bound_module_->profile_idx(),
+                                             ProfileShapeSelector::kMin) !=
+              std::vector<int64_t>{1, max_length_ + 1}))) {
         throw std::runtime_error("Llama standard decoder has an invalid attention-mask contract");
     }
 
+    const int32_t rows = step_cache_rows();
+    rebind_cache_rows(rows);
     const int32_t valid = std::max(0, std::min(position_, max_length_));
-    const int32_t mask_width = max_length_ + 1;
+    const int32_t mask_width = rows + 1;
     if (mask_buf_.size() != static_cast<std::size_t>(mask_width))
         mask_buf_.resize(static_cast<std::size_t>(mask_width));
     std::fill(mask_buf_.begin(), mask_buf_.end(), kMaskedScore);
@@ -335,20 +426,23 @@ void LlamaKvCache::bind_to(ITrtModule& module) {
             (!dynamic_binding_enabled_ &&
              (module.tensor_shape(names_.cache_k[layer]) != cache_shape ||
               module.tensor_shape(names_.cache_v[layer]) != cache_shape)) ||
+            module.tensor_dtype(names_.cache_k[layer]) != cache_dtype_ ||
+            module.tensor_dtype(names_.cache_v[layer]) != cache_dtype_ ||
+            module.tensor_dtype(names_.present_k[layer]) != cache_dtype_ ||
+            module.tensor_dtype(names_.present_v[layer]) != cache_dtype_ ||
             module.tensor_shape(names_.present_k[layer]) != present_shape ||
             module.tensor_shape(names_.present_v[layer]) != present_shape) {
             throw std::runtime_error("Llama standard decoder has an invalid KV contract");
         }
-        if (dynamic_binding_enabled_) {
-            module.bind_external(names_.cache_k[layer], cache_k_[layer].data(), cache_shape);
-            module.bind_external(names_.cache_v[layer], cache_v_[layer].data(), cache_shape);
-        } else {
+        if (!dynamic_binding_enabled_) {
             module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
             module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
         }
         module.bind_external(names_.present_k[layer], present_k_[layer].data());
         module.bind_external(names_.present_v[layer], present_v_[layer].data());
     }
+    if (dynamic_binding_enabled_)
+        bind_dynamic_cache_rows(module, step_cache_rows());
 }
 
 void LlamaKvCache::bind_cache_inputs(ITrtModule& module) {
@@ -374,14 +468,13 @@ void LlamaKvCache::bind_cache_inputs(ITrtModule& module) {
               module.tensor_shape(names_.cache_v[layer]) != cache_shape))) {
             throw std::runtime_error("Llama standard prefill has an invalid KV contract");
         }
-        if (dynamic_binding_enabled_) {
-            module.bind_external(names_.cache_k[layer], cache_k_[layer].data(), cache_shape);
-            module.bind_external(names_.cache_v[layer], cache_v_[layer].data(), cache_shape);
-        } else {
+        if (!dynamic_binding_enabled_) {
             module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
             module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
         }
     }
+    if (dynamic_binding_enabled_)
+        bind_dynamic_cache_rows(module, step_cache_rows());
 }
 
 void LlamaKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
@@ -459,37 +552,34 @@ void LlamaKvCache::advance(int32_t n_tokens) {
         return;
     }
 
+    // Generation stops when the cache is full (the pipeline checks before each
+    // step), so a row that does not fit is a caller error. Dropping the oldest
+    // rows instead would silently discard the prompt.
+    if (position_ >= max_length_)
+        throw std::runtime_error("LlamaKvCache::advance: the KV cache is full");
+
     // Copy present K/V (single row) into cache at current position.
     // present_k_[layer] is [1, kv_dim] → copy to cache_k_[layer][position_, :]
     auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
 
-    if (position_ < max_length_) {
-        // Normal append: write to position_ slot
-        auto offset = static_cast<std::size_t>(position_) * row_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
-                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
-                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        }
-        ++position_;
-    } else {
-        // Cache full: shift [1..max) → [0..max-1), then write at tail
-        auto shift_bytes = static_cast<std::size_t>(max_length_ - 1) * row_bytes;
-        auto tail_offset = shift_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            auto* ck = static_cast<uint8_t*>(cache_k_[li].data());
-            auto* cv = static_cast<uint8_t*>(cache_v_[li].data());
-            cudaMemcpyAsync(ck, ck + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv, cv + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(ck + tail_offset, present_k_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv + tail_offset, present_v_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
-        // position_ stays at max_length_ (cache is full, all slots visible)
+    auto offset = static_cast<std::size_t>(position_) * row_bytes;
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+    }
+    ++position_;
+}
+
+void LlamaKvCache::set_prompt_length(int32_t prompt_length) {
+    if (prompt_length > max_length_) {
+        throw internal::ConfigError("llama prompt has " + std::to_string(prompt_length) +
+                                    " tokens but the KV cache holds " +
+                                    std::to_string(max_length_) +
+                                    "; rebuild the bundle with a larger --max-sequence-length or "
+                                    "shorten the prompt");
     }
 }
 

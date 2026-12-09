@@ -28,7 +28,7 @@ import tensorrt as trt
 from safetensors import safe_open
 
 from . import config as config_module, decoder_builder, encoder_builder
-from . import graph as g, position_builder, projection_builder
+from . import graph as g, position_builder, projection_builder, quantization
 from . import query_selection_builder, swin_builder, text_builder
 
 _DEFAULT_IMAGE_SIZE = 800
@@ -66,7 +66,7 @@ def _load_weights(model_dir: Path) -> dict:
     return weights
 
 
-def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
+def build_detector_engine(weights, cfg, *, precision, quant_ctx=None, verbose=False) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(
@@ -93,7 +93,7 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
             tensor, work_trt).get_output(0)
 
     features = swin_builder.build_swin(network, work(pixels), weights, cfg["swin"],
-                                       dtype=work_np)
+                                       dtype=work_np, quant=quant_ctx)
     levels = projection_builder.build_projections(network, features, weights, dtype=work_np)
     vision = g.concat(
         network, [g.spatial_to_tokens(network, level) for level in levels], axis=1)
@@ -104,23 +104,23 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
 
     text = text_builder.build_text_encoder(
         network, weights, cfg["text"], input_ids, token_type_ids, position_ids,
-        work(self_mask), dtype=work_np)
+        work(self_mask), dtype=work_np, quant=quant_ctx)
     text = text_builder.project_text(network, text, weights, dtype=work_np)
 
     vision, text = encoder_builder.build_encoder(
         network, vision, text, position, weights, shapes, cfg, dtype=work_np,
         text_mask=work(self_mask), text_key_mask=work(key_mask),
-        text_position=work(text_position))
+        text_position=work(text_position), quant=quant_ctx)
 
     target, reference = query_selection_builder.build_query_selection(
         network, vision, text, weights, cfg, shapes, dtype=work_np,
-        text_mask=work(key_mask))
+        text_mask=work(key_mask), quant=quant_ctx)
     hidden, _boxes, entering = decoder_builder.build_decoder(
         network, target, reference, vision, text, weights, shapes, cfg,
-        dtype=work_np, text_mask=work(key_mask))
+        dtype=work_np, text_mask=work(key_mask), quant=quant_ctx)
     logits, boxes = decoder_builder.build_heads(
         network, hidden, entering, text, weights, cfg, dtype=work_np,
-        text_mask=work(key_mask))
+        text_mask=work(key_mask), quant=quant_ctx)
 
     for tensor, name in ((logits, "logits"), (boxes, "pred_boxes")):
         out = tensor if tensor.dtype == trt.float32 else network.add_cast(
@@ -134,6 +134,7 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
         # Conv-heavy fp32 parity caps near 0.99998 with TF32 left on, which
         # hides real graph error behind a plausible-looking number.
         config.clear_flag(trt.BuilderFlag.TF32)
+    quantization.configure_fp8_build(config, quant_ctx)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("grounding_dino engine build failed")
@@ -156,8 +157,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("grounding_dino does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("grounding_dino does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("grounding_dino does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError("grounding_dino supports quantization fp8 or none")
     if request.fp32_layers:
         raise NotImplementedError("grounding_dino does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -181,6 +182,10 @@ def build(request, writer) -> None:
             raise NotImplementedError(
                 "grounding_dino prompt length is fixed at the checkpoint's max_text_len")
     weights = _load_weights(model_dir)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        quant_ctx = quantization.calibrate_grounding_dino(
+            weights, cfg, "fp8", precision=precision)
 
     tokenizer = model_dir / "tokenizer.json"
     if not tokenizer.is_file():
@@ -188,7 +193,8 @@ def build(request, writer) -> None:
 
     writer.set_header(family="grounding_dino", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", build_detector_engine(
-        weights, cfg, precision=precision, verbose=bool(request.verbose)))
+        weights, cfg, precision=precision, quant_ctx=quant_ctx,
+        verbose=bool(request.verbose)))
     writer.add_bytes("tokenizer.json", tokenizer.read_bytes())
     writer.add_json(
         "runtime.json",

@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/musicgen/reference/adapter.py
+  precision: fp32
+  mode: eager
+  options: {max_new_tokens: 53}  # the bundle's 54 positions include the start token
+absolute: [music_parity]
+# MusicGen generates instrumental music, not speech: clear the Task's default TTS intelligibility check.
+supplementary: []
+benchmarks:
+  music_parity:
+    suite: musicgen-prompt-parity
+    metric: audio_parity
+    gate: {min_duration_ratio: 0.99, max_duration_ratio: 1.01, min_rms_ratio: 0.9,
+           max_rms_ratio: 1.1, max_log_spectral_distance: 3.0}
+    suite_definition:
+      suite: musicgen-prompt-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {id: jazz, prompt: "A mellow jazz piano with soft drums."}
+          - {id: rock, prompt: "Energetic rock music with electric guitar."}
+      selection: {method: first, count: 2}
+      fields: {prompt: prompt}
+      request: {do_sample: false, guidance_scale: 3.0}
+performance:
+  suite: {from_benchmark: musicgen-prompt-parity}

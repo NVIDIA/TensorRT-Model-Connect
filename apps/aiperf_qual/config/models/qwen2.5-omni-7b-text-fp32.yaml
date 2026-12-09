@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/qwen2_5_omni/reference/adapter.py  # loads Qwen2_5OmniForConditionalGeneration.thinker
+  requirements: families/qwen2_5_omni/requirements.txt

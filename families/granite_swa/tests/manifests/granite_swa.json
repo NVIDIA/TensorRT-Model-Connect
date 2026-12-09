@@ -1,0 +1,17 @@
+{
+  "name": "granite-swash-2b-features",
+  "hf_id": "ibm-granite/granite-swash-2b",
+  "hf_revision": "af1e3227100b61088eead48389ab5409b5d0e39c",
+  "family": "granite_swa",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 192,
+  "bundle": "granite-swash-2b-features.bundle",
+  "testcases": [
+    {
+      "name": "granite-swash-2b-features",
+      "premerge": true
+    }
+  ]
+}

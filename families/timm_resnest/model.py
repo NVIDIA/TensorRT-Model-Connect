@@ -28,6 +28,12 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import (
+    check_not_quantized,
+    checkpoint_tensors,
+    configure_fp8_build,
+    create_quant_context,
+)
 
 
 if TYPE_CHECKING:
@@ -197,7 +203,19 @@ def _weights(checkpoint: Checkpoint, depths: list[int], dtype: np.dtype):
     return result
 
 
-def _split_attention(network, tensor, weights, prefix: str, dtype, *, in_channels: int):
+def _convolution(network, tensor, weights, name: str, dtype, *, quant=None, **options):
+    """One BN-folded convolution; an FP8 convolution when ``quant`` quantizes ``name``."""
+    if quant is not None and quant.should_quantize(name):
+        return quant.convolution(network, tensor, name, **options)
+    return graph.convolution(
+        network, tensor, weights[f"{name}.weight"], weights[f"{name}.bias"], dtype=dtype,
+        **options,
+    )
+
+
+def _split_attention(
+    network, tensor, weights, prefix: str, dtype, *, in_channels: int, quant=None
+):
     """The split-attention convolution that replaces the bottleneck 3x3.
 
     The convolution emits `radix` copies of the output channels. The gate is
@@ -216,9 +234,9 @@ def _split_attention(network, tensor, weights, prefix: str, dtype, *, in_channel
     if cardinality < 1 or cardinality * radix != groups:
         raise ValueError(f"ResNeSt {prefix}: {groups} groups is not a multiple of radix {radix}")
 
-    hidden = graph.convolution(
-        network, tensor, convolution, weights[f"{prefix}.conv.bias"],
-        padding=int(convolution.shape[2]) // 2, groups=groups, dtype=dtype,
+    hidden = _convolution(
+        network, tensor, weights, f"{prefix}.conv", dtype, quant=quant,
+        padding=int(convolution.shape[2]) // 2, groups=groups,
     )
     hidden = graph.relu(network, hidden)
     shape = [int(value) for value in hidden.shape]
@@ -242,31 +260,30 @@ def _split_attention(network, tensor, weights, prefix: str, dtype, *, in_channel
     return graph.sum_over(network, graph.multiply(network, split, gate), 1)
 
 
-def _block(network, tensor, weights, prefix: str, dtype, *, stride: int):
+def _block(network, tensor, weights, prefix: str, dtype, *, stride: int, quant=None):
     shortcut = tensor
-    tensor = graph.convolution(
-        network, tensor, weights[f"{prefix}.conv1.weight"],
-        weights[f"{prefix}.conv1.bias"], dtype=dtype,
-    )
+    tensor = _convolution(network, tensor, weights, f"{prefix}.conv1", dtype, quant=quant)
     tensor = graph.relu(network, tensor)
     tensor = _split_attention(
         network, tensor, weights, f"{prefix}.conv2", dtype,
-        in_channels=int(weights[f"{prefix}.conv1.weight"].shape[0]),
+        in_channels=int(weights[f"{prefix}.conv1.weight"].shape[0]), quant=quant,
     )
     if stride != 1:
         tensor = graph.average_pool(network, tensor, **_AVERAGE_DOWN)
-    tensor = graph.convolution(
-        network, tensor, weights[f"{prefix}.conv3.weight"],
-        weights[f"{prefix}.conv3.bias"], dtype=dtype,
-    )
+    tensor = _convolution(network, tensor, weights, f"{prefix}.conv3", dtype, quant=quant)
     if f"{prefix}.downsample.weight" in weights:
         if stride != 1:
             shortcut = graph.average_pool(network, shortcut, **_SHORTCUT_DOWN)
-        shortcut = graph.convolution(
-            network, shortcut, weights[f"{prefix}.downsample.weight"],
-            weights[f"{prefix}.downsample.bias"], dtype=dtype,
+        shortcut = _convolution(
+            network, shortcut, weights, f"{prefix}.downsample", dtype, quant=quant
         )
     return graph.relu(network, graph.add(network, tensor, shortcut))
+
+
+def _fp8_fold(checkpoint: Checkpoint, name: str) -> tuple[np.ndarray, np.ndarray]:
+    """float32 weight and bias of quantized convolution ``name``, batch norm folded in."""
+    conv, norm = checkpoint_tensors(name)
+    return _fold_norm(checkpoint, conv, norm, np.float32)
 
 
 def _build_engine(
@@ -274,6 +291,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -286,6 +304,16 @@ def _build_engine(
     weights = _weights(checkpoint, depths, numpy_dtype)
     if weights["fc.weight"].shape[0] != config["num_classes"]:
         raise ValueError("ResNeSt classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        quant = create_quant_context(
+            config,
+            depths,
+            checkpoint,
+            lambda name: _fp8_fold(checkpoint, name),
+            quantization,
+            precision=precision,
+        )
 
     total_stride = 4 * 2 ** (len(_STAGES) - 1)
     height = config["image_height"]
@@ -304,11 +332,13 @@ def _build_engine(
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
-    builder_config.builder_optimization_level = 1
+    # Level 3 builds a faster engine than level 1, at the cost of a longer build.
+    builder_config.builder_optimization_level = 3
     builder_config.avg_timing_iterations = 8
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -333,7 +363,7 @@ def _build_engine(
         for index in range(depth):
             hidden = _block(
                 network, hidden, weights, f"{stage}.{index}", numpy_dtype,
-                stride=2 if position > 0 and index == 0 else 1,
+                stride=2 if position > 0 and index == 0 else 1, quant=quant,
             )
 
     hidden = graph.global_average_pool(
@@ -382,8 +412,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_resnest does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_resnest supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_resnest does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_resnest supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_resnest does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -391,11 +424,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     # Class identity is checkpoint-owned; an absent vocabulary stays unknown.
     vocabulary_id = raw.get("vocabulary_id", "")

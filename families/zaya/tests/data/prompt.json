@@ -1,0 +1,3 @@
+{
+  "prompt": "<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n"
+}

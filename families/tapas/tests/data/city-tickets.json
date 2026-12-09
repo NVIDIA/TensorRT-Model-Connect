@@ -1,0 +1,8 @@
+{
+  "columns": ["City", "Country", "Tickets"],
+  "rows": [
+    ["Berlin", "Germany", "10"],
+    ["Paris", "France", "20"],
+    ["Rome", "Italy", "15"]
+  ]
+}

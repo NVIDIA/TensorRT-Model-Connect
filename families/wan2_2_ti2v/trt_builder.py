@@ -4,9 +4,10 @@
 """Pure TensorRT component builder for Wan2.2 TI2V-5B.
 
 Python and PyTorch are build-time checkpoint readers only. Every component is
-built from the requested checkpoint. The resulting bundle contains four
-native TensorRT plans, the tokenizer and config; it contains no executable
-companion or custom plugin artifact.
+built from the requested checkpoint. The resulting bundle contains five
+native TensorRT plans (text encoder, DiT, two VAE decoder steps and the
+image-to-video first-frame VAE encoder), the tokenizer and config; it contains
+no executable companion or custom plugin artifact.
 """
 
 from __future__ import annotations
@@ -38,6 +39,18 @@ def build_vae_step_engine(*args, **kwargs):
 
 def load_vae_step_weights(*args, **kwargs):
     from .vae_step_builder import load_vae_step_weights as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def build_vae_encoder_engine(*args, **kwargs):
+    from .vae_encoder_builder import build_vae_encoder_engine as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def load_vae_encoder_weights(*args, **kwargs):
+    from .vae_encoder_builder import load_vae_encoder_weights as implementation
 
     return implementation(*args, **kwargs)
 
@@ -93,9 +106,10 @@ def build_wan22_components(
     precision: str = "bf16",
     verbose: bool = False,
     fp8_scales: dict | None = None,
+    nvfp4_scales: dict | None = None,
     **_kwargs,
 ) -> dict:
-    """Build all four plans for one qualified checkpoint profile."""
+    """Build all five plans for one qualified checkpoint profile."""
 
     if precision.lower() not in {"bf16", "bfloat16"}:
         raise ValueError("Wan2.2-TI2V-5B requires BF16 DiT/T5 precision")
@@ -103,6 +117,13 @@ def build_wan22_components(
     if fp8_scales is not None and generation_profile != WAN22_TI2V_5B:
         raise ValueError(
             "Wan2.2 FP8 scales are qualified only for the official "
+            "1280x704, 121-frame, 50-step profile"
+        )
+    if nvfp4_scales is not None and fp8_scales is not None:
+        raise ValueError("Wan2.2 NVFP4 cannot be combined with FP8 scales")
+    if nvfp4_scales is not None and generation_profile != WAN22_TI2V_5B:
+        raise ValueError(
+            "Wan2.2 NVFP4 scales are qualified only for the official "
             "1280x704, 121-frame, 50-step profile"
         )
     ffn_fp8_scales, cross_qo_fp8_scales = _split_qualified_fp8_scales(
@@ -119,6 +140,7 @@ def build_wan22_components(
         profile=generation_profile,
         ffn_fp8_scales=ffn_fp8_scales,
         cross_qo_fp8_scales=cross_qo_fp8_scales,
+        nvfp4_scales=nvfp4_scales,
         verbose=verbose,
     )
 
@@ -142,6 +164,12 @@ def build_wan22_components(
         verbose=verbose,
     )
 
+    vae_encoder = build_vae_encoder_engine(
+        load_vae_encoder_weights(weights["_vae_checkpoint"]),
+        profile=vae_profile,
+        verbose=verbose,
+    )
+
     tokenizer_path = Path(weights["_tokenizer_dir"]) / "tokenizer.json"
     tokenizer_json = tokenizer_path.read_bytes()
     return {
@@ -149,5 +177,6 @@ def build_wan22_components(
         "denoiser": bytes(denoiser),
         "vae_decoder": bytes(vae_decoder),
         "vae_decoder_first_frame": bytes(vae_decoder_first_frame),
+        "vae_encoder": bytes(vae_encoder),
         "tokenizer_json": tokenizer_json,
     }

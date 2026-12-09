@@ -34,9 +34,11 @@ def _scalar(network, value, tensor):
     )
 
 
-def _linear(network, tensor, weight):
+def _linear(network, tensor, weight, quant=None, name=None):
     import tensorrt as trt
 
+    if quant is not None and quant.covers(name):
+        return quant.linear(network, tensor, weight, name)
     constant = _constant(network, weight, tensor.dtype)
     return network.add_matrix_multiply(
         tensor, trt.MatrixOperation.NONE, constant, trt.MatrixOperation.TRANSPOSE
@@ -127,7 +129,7 @@ def _rope(network, tensor, positions, dim, theta, capacity):
     return _elementwise(network, left, right, trt.ElementWiseOperation.SUM)
 
 
-def _attention(network, tensor, positions, config, weights, index, capacity):
+def _attention(network, tensor, positions, config, weights, index, capacity, quant=None):
     import tensorrt as trt
 
     prefix = f"layers.{index}.self_attn."
@@ -135,7 +137,9 @@ def _attention(network, tensor, positions, config, weights, index, capacity):
     heads = config.num_attention_heads
     qkv = []
     for name, count in (("q", heads), ("k", kv_heads), ("v", kv_heads)):
-        projected = _linear(network, tensor, weights[prefix + name + "_proj.weight"])
+        projected = _linear(
+            network, tensor, weights[prefix + name + "_proj.weight"], quant, prefix + name + "_proj"
+        )
         projected = _reshape(network, projected, (-1, count, dim), (1, 0, 2))
         gamma = weights[prefix + name + "_norm.weight"] if name != "v" else None
         projected = _rms(network, projected, gamma, config.rms_norm_eps)
@@ -162,10 +166,10 @@ def _attention(network, tensor, positions, config, weights, index, capacity):
     ).get_output(0)
     context = _reshape(network, context, (0, 0, dim), (1, 0, 2))
     context = _reshape(network, context, (-1, heads * dim))
-    return _linear(network, context, weights[prefix + "o_proj.weight"])
+    return _linear(network, context, weights[prefix + "o_proj.weight"], quant, prefix + "o_proj")
 
 
-def encode(network, token_ids, positions, config, weights, dtype, capacity):
+def encode(network, token_ids, positions, config, weights, dtype, capacity, quant=None):
     import tensorrt as trt
 
     op = trt.ElementWiseOperation
@@ -185,18 +189,40 @@ def encode(network, token_ids, positions, config, weights, dtype, capacity):
             return _rms(network, tensor, weights[prefix + name + ".weight"], config.rms_norm_eps)
 
         attended = _attention(
-            network, norm(hidden, "input_layernorm"), positions, config, weights, index, capacity
+            network,
+            norm(hidden, "input_layernorm"),
+            positions,
+            config,
+            weights,
+            index,
+            capacity,
+            quant,
         )
         hidden = _elementwise(network, hidden, norm(attended, "post_attention_layernorm"), op.SUM)
         normalized = norm(hidden, "pre_feedforward_layernorm")
         gate = _gelu(
-            network, _linear(network, normalized, weights[prefix + "mlp.gate_proj.weight"])
+            network,
+            _linear(
+                network,
+                normalized,
+                weights[prefix + "mlp.gate_proj.weight"],
+                quant,
+                prefix + "mlp.gate_proj",
+            ),
         )
-        up = _linear(network, normalized, weights[prefix + "mlp.up_proj.weight"])
+        up = _linear(
+            network,
+            normalized,
+            weights[prefix + "mlp.up_proj.weight"],
+            quant,
+            prefix + "mlp.up_proj",
+        )
         feedforward = _linear(
             network,
             _elementwise(network, gate, up, op.PROD),
             weights[prefix + "mlp.down_proj.weight"],
+            quant,
+            prefix + "mlp.down_proj",
         )
         hidden = _elementwise(
             network, hidden, norm(feedforward, "post_feedforward_layernorm"), op.SUM
@@ -207,12 +233,20 @@ def encode(network, token_ids, positions, config, weights, dtype, capacity):
         signal = _reshape(network, signal, (-1, config.hidden_size_per_layer_input))
         gate = _gelu(
             network,
-            _linear(network, hidden, weights[prefix + "ple_block.per_layer_input_gate.weight"]),
+            _linear(
+                network,
+                hidden,
+                weights[prefix + "ple_block.per_layer_input_gate.weight"],
+                quant,
+                prefix + "ple_block.per_layer_input_gate",
+            ),
         )
         mixed = _linear(
             network,
             _elementwise(network, gate, signal, op.PROD),
             weights[prefix + "ple_block.per_layer_projection.weight"],
+            quant,
+            prefix + "ple_block.per_layer_projection",
         )
         hidden = _elementwise(
             network, hidden, norm(mixed, "ple_block.post_per_layer_input_norm"), op.SUM

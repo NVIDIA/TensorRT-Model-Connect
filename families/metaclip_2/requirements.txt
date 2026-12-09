@@ -1,0 +1,5 @@
+Pillow
+transformers==5.2.0
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
+tokenizers>=0.22,<0.23

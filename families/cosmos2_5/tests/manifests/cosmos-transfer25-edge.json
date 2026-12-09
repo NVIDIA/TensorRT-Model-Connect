@@ -1,0 +1,37 @@
+{
+  "name": "cosmos-transfer25-edge",
+  "family": "cosmos2_5",
+  "task": "video_text_to_video_edit",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "hf_id": "nvidia/Cosmos-Transfer2.5-2B",
+  "hf_revision": "e81bab26e9b495d1778504f460519e2689306a0b",
+  "hf_dependencies": [
+    {"repo_id": "nvidia/Cosmos-Transfer2.5-2B", "revision": "8af466a4bbd893916cb24c7b232f2d83034fb6f4"},
+    {"repo_id": "nvidia/Cosmos-1.0-Guardrail", "revision": "cf03c0395fac8c4de386c0bdab12cc4fc8d66362"},
+    {"repo_id": "Qwen/Qwen3Guard-Gen-0.6B", "revision": "fada3b2f655b89601929198343c94cd2f64d93cc"}
+  ],
+  "bundle": "cosmos-transfer25-edge.bundle",
+  "max_sequence_length": 512,
+  "image_height": 256,
+  "image_width": 448,
+  "video_num_frames": 9,
+  "external_files": [
+    {
+      "path": "robot_input.mp4",
+      "url": "https://raw.githubusercontent.com/abhinavg4/cosmos-transfer2.5/8a4a4ec87516d0ae3e7c38fa03044270984d56f7/assets_nim/low/robot_input.mp4"
+    }
+  ],
+  "testcases": [
+    {
+      "name": "cosmos-transfer25-edge-robot",
+      "premerge": true,
+      "model_height": 704,
+      "model_width": 960,
+      "prompt": "Two robotic arms manipulate a blue cloth on a yellow cushion in a bright room.",
+      "seed": 42,
+      "num_steps": 36,
+      "guidance_scale": 3.0
+    }
+  ]
+}

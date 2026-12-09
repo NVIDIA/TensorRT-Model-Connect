@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "video-to-text",
+      "help": "Generate text from ordered PNG or JPEG frames using an ERNIE 4.5 VL bundle",
+      "executor": "native",
+      "handler": "video_to_text",
+      "arguments": [
+        {"name": "bundle", "type": "path"},
+        {"name": "frames", "flags": ["--frame"], "type": "path", "action": "append", "required": true, "help": "Repeat in presentation order"},
+        {"name": "prompt", "flags": ["--prompt"], "type": "string", "required": true},
+        {"name": "max_new_tokens", "flags": ["--max-new-tokens"], "type": "int", "default": 128},
+        {"name": "thinking", "flags": ["--thinking"], "type": "bool", "default": true},
+        {"name": "runtime_root", "flags": ["--runtime-root"], "type": "path"}
+      ]
+    }
+  ]
+}

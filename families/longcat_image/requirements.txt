@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Independent official image-editing reference for E2E validation.
+diffusers==0.39.0
+# Match the base runtime's NumPy range and offline cache client.
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5

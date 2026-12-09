@@ -26,6 +26,13 @@ import pytest
 _ACTIVE: contextvars.ContextVar[Evidence | None] = contextvars.ContextVar(
     "e2e_evidence", default=None
 )
+# A toolchain sweep sets TRTMC_E2E_STOP_AFTER=loaded. A testcase that calls
+# mark_loaded() once every engine is built and has an execution context is
+# skipped there with STOPPED_AFTER_MARKER; a testcase that does not declare that
+# point runs to completion.
+STOP_AFTER_ENV = "TRTMC_E2E_STOP_AFTER"
+LOADED_STAGE = "loaded"
+STOPPED_AFTER_MARKER = "trtmc-e2e-stopped-after:"
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _FILE_LIMIT = 32 * 1024 * 1024
@@ -327,6 +334,7 @@ class Evidence:
             "status",
             "failure",
             "failure_stage",
+            "known_failure",
             "duration_seconds",
             "evidence_status",
             "environment",
@@ -347,12 +355,15 @@ class Evidence:
                 else snapshot
             )
 
-    def finish(self, status: str, *, failure: str = "") -> None:
+    def finish(self, status: str, *, failure: str = "", known_failure: str = "") -> None:
         self._prepare()
         self.data["status"] = status
         if failure:
             self.data["failure"] = {"message": failure[:32768]}
             self.data["failure_stage"] = self.data["failure_stage"] or self.stage
+        if known_failure:
+            # An expected failure is still recorded as a failure here.
+            self.data["known_failure"] = known_failure[:4096]
         self.data["duration_seconds"] = time.monotonic() - self.started
         self.data["evidence_status"] = "partial" if self.data["issues"] else "recorded"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -384,6 +395,7 @@ class Evidence:
                     "evidence_status": "partial",
                     "failure_stage": self.data.get("failure_stage"),
                     "failure": {"message": failure[:512]},
+                    **({"known_failure": known_failure[:512]} if known_failure else {}),
                     "checks": [
                         {
                             "status": "failed",
@@ -459,6 +471,22 @@ def evidence_stage(name: str):
             {"stage": name, "seconds": time.monotonic() - started, "status": status}
         )
         recorder.stage = previous
+
+
+def mark_loaded() -> None:
+    """Declare that every engine of this testcase is built and has an execution context.
+
+    Call it once, after the last engine of the testcase has been loaded by the
+    native runtime and before any reference or comparison work. It records a
+    ``loaded`` stage. With ``TRTMC_E2E_STOP_AFTER=loaded`` (a toolchain sweep that
+    only needs every bundle to build and load), the testcase stops here; a
+    testcase that never calls it runs to completion.
+    """
+    with evidence_stage(LOADED_STAGE):
+        pass
+    if os.environ.get(STOP_AFTER_ENV) == LOADED_STAGE:
+        record_evidence("stopped_after", LOADED_STAGE)
+        pytest.skip(f"{STOPPED_AFTER_MARKER}{LOADED_STAGE}")
 
 
 @pytest.fixture(autouse=True)
@@ -543,9 +571,11 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     setattr(item, f"_trtmc_{report.when}_report", report)
     recorder = getattr(item, "_trtmc_evidence", None)
+    # A listed known failure reports its failed assertion as an expected failure.
+    known_failure = report.skipped and hasattr(report, "wasxfail")
     if (
         recorder is not None
-        and report.failed
+        and (report.failed or known_failure)
         and call.excinfo is not None
         and call.excinfo.errisinstance(AssertionError)
     ):
@@ -561,12 +591,17 @@ def pytest_runtest_makereport(item, call):
             getattr(item, f"_trtmc_{phase}_report", None) for phase in ("setup", "call", "teardown")
         ]
         failures = [value for value in reports if value is not None and value.failed]
+        known = [
+            value
+            for value in reports
+            if value is not None and value.skipped and hasattr(value, "wasxfail")
+        ]
         skipped = any(value is not None and value.skipped for value in reports)
         status = (
             "error"
             if any(value.when != "call" for value in failures)
             else "failed"
-            if failures
+            if failures or known
             else "skipped"
             if skipped
             else "error"
@@ -598,10 +633,15 @@ def pytest_runtest_makereport(item, call):
                 )
             except Exception as error:
                 _report_evidence_error(item, report, recorder, "record captured output for", error)
-        if failures and recorder.data["failure_stage"] is None:
-            recorder.data["failure_stage"] = failures[0].when
+        failed = failures + known
+        if failed and recorder.data["failure_stage"] is None:
+            recorder.data["failure_stage"] = failed[0].when
         try:
-            recorder.finish(status, failure="\n".join(str(value.longrepr) for value in failures))
+            recorder.finish(
+                status,
+                failure="\n".join(str(value.longrepr) for value in failed),
+                known_failure=known[0].wasxfail if known else "",
+            )
         except Exception as error:
             _report_evidence_error(item, report, recorder, "write", error)
 

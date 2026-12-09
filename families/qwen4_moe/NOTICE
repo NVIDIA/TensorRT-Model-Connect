@@ -1,0 +1,8 @@
+Qwen4-MoE Model Family Notice
+
+This family targets Qwen4-MoE checkpoints such as Qwen/Qwen4-35B-A3B, which are
+distributed separately by the Qwen Team under the Apache License, Version 2.0.
+No checkpoint weights are bundled in this repository.
+
+Media test asset provenance and license terms are recorded in the repository's
+root ASSET_LICENSES.md.

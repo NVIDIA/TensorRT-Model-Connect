@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Allocate 35 seconds of 16 kHz audio for the longest LibriSpeech test-clean clips.
+candidate:
+  build: {max_sequence_length: 560000}
+
+# TurboCTC infers the spoken language and has no autoregressive token budget.
+absolute: [{name: librispeech, request: {max_new_tokens: null, language: null}}]
+
+reference:
+  requirements: families/granite_speech5/requirements.txt

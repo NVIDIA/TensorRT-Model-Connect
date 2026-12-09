@@ -1,0 +1,26 @@
+{
+  "name": "glm-z1-32b-0414",
+  "bundle": "glm-z1-32b-0414.bundle",
+  "hf_id": "zai-org/GLM-Z1-32B-0414",
+  "hf_revision": "8eb2858992c1f749e2a6d4075455decc2484722d",
+  "family": "glm4",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "glm-z1-32b-0414-english",
+      "premerge": true,
+      "prompt": "The equation 6 × 7 =",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "glm-z1-32b-0414-chinese",
+      "premerge": true,
+      "prompt": "孟浩然是唐代诗人，他的《春晓》是一首五言绝句。全诗描绘了春天清晨醒来时的情景。请依照原文补全下列古诗，保持诗句和标点一致。\n\n《春晓》\n唐·孟浩然\n春眠不觉晓，处处闻啼鸟。\n夜来风雨声，",
+      "min_prompt_tokens": 65,
+      "max_new_tokens": 8
+    }
+  ]
+}

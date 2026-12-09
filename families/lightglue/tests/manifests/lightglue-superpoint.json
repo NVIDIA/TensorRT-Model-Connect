@@ -1,0 +1,23 @@
+{
+  "name": "lightglue-superpoint",
+  "hf_id": "ETH-CVG/lightglue_superpoint",
+  "hf_revision": "5f5f626efee99f37dbc9eafea879d24d297aeab8",
+  "family": "lightglue",
+  "task": "images_to_keypoint_matches",
+  "precision": "fp32",
+  "backend": "trt",
+  "tensor_parallel_size": 1,
+  "bundle": "lightglue-superpoint.bundle",
+  "testcases": [
+    {
+      "name": "lightglue-superpoint-identity",
+      "premerge": true,
+      "offset": [0, 0]
+    },
+    {
+      "name": "lightglue-superpoint-translation",
+      "premerge": true,
+      "offset": [16, 8]
+    }
+  ]
+}

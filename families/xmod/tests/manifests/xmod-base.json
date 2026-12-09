@@ -1,0 +1,26 @@
+{
+  "name": "xmod-base",
+  "hf_id": "facebook/xmod-base",
+  "hf_revision": "1ff23836a9ee8b9656553630c33506a9a8a59c4f",
+  "bundle": "xmod-base-en.bundle",
+  "family": "xmod",
+  "task": "encoding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "adapter_language": "en_XX",
+  "testcases": [
+    {
+      "name": "xmod-base-english-cls",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_abs_error": 0.0005,
+      "texts": [
+        "TensorRT executes the English language adapter.",
+        "A different sentence changes the contextual representation.",
+        "Café and café share the same normalized spelling.",
+        "", "   "
+      ]
+    }
+  ]
+}

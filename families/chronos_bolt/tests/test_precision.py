@@ -109,7 +109,7 @@ def _request(model_dir: Path, **overrides):
         video_num_frames=None,
         max_batch_size=1,
         context_parallel_size=1,
-        task="time_series_forecast",
+        task="series_to_quantile_forecast",
         model_dir=str(model_dir),
         precision="fp32",
         max_sequence_length=None,
@@ -133,7 +133,8 @@ def tiny(tmp_path: Path) -> Path:
 def _capture_precision(monkeypatch) -> list[str]:
     seen: list[str] = []
 
-    def fake_network(config, weights, *, precision, verbose):
+    def fake_network(config, weights, *, precision, verbose, quant_ctx=None):
+        assert quant_ctx is None  # these builds are not quantized
         seen.append(precision)
         return b"plan"
 

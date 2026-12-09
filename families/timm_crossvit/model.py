@@ -26,6 +26,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import calibrate_crossvit, configure_fp8_build, scale_key
 
 
 if TYPE_CHECKING:
@@ -173,7 +174,66 @@ def _weights(checkpoint: Checkpoint, layout: dict[str, Any], dtype: np.dtype):
     return result
 
 
-def _linear(network, tensor, weights, prefix: str, dtype):
+def _geometry(weights: dict[str, np.ndarray], layout: dict[str, Any]) -> list[dict[str, int]]:
+    """Patch size, width, token count and input size of every branch."""
+    # Each branch's own input size follows from its patch size and its
+    # positional table: the table has one entry per patch plus the class token,
+    # and the patches tile a square.
+    geometry = []
+    for branch in range(layout["branches"]):
+        patch_weight = weights[f"patch.{branch}.weight"]
+        patch = int(patch_weight.shape[2])
+        tokens = int(np.asarray(weights[f"pos.{branch}"]).shape[1])
+        grid = int(round(np.sqrt(tokens - 1)))
+        if grid * grid != tokens - 1:
+            raise ValueError(f"CrossViT branch {branch}: patches do not tile a square")
+        geometry.append(
+            {
+                "patch": patch,
+                "width": int(patch_weight.shape[0]),
+                "tokens": tokens,
+                "size": grid * patch,
+            }
+        )
+    return geometry
+
+
+def fp8_scale_key(
+    config: dict[str, Any],
+    checkpoint: Checkpoint,
+    layout: dict[str, Any],
+    weights: dict[str, np.ndarray],
+) -> str:
+    """Key of this model config in ``fp8_activation_scales.json`` (also used by the calibrator)."""
+    return scale_key(
+        layout,
+        _geometry(weights, layout),
+        _NUM_HEADS,
+        [
+            int(weights[f"blocks.0.blocks.{branch}.0.mlp.fc1.weight"].shape[0])
+            for branch in range(layout["branches"])
+        ],
+        (config["image_height"], config["image_width"]),
+        {
+            name: checkpoint.tensor(name)
+            for name in ("patch_embed.0.proj.weight", "blocks.0.blocks.0.0.attn.qkv.weight")
+        },
+    )
+
+
+def _linear(
+    network, tensor, weights, prefix: str, dtype, *, quant=None, module=None, dequantized=None
+):
+    """One Linear layer; an FP8 GEMM when ``module`` has a calibrated scale in ``quant``.
+
+    ``dequantized`` is an already quantized-and-dequantized copy of ``tensor`` that a sibling
+    projection with the same input made (the cross-attention key and value).
+    """
+    if quant is not None and module is not None and quant.should_quantize(module):
+        if dequantized is None:
+            dequantized = quant.quantize_input(network, tensor, module)
+        product = quant.matmul(network, dequantized, module)
+        return graph.add_bias(network, product, weights.get(f"{prefix}.bias"), dtype=dtype)
     return graph.matmul_constant(
         network, tensor, weights[f"{prefix}.weight"], weights.get(f"{prefix}.bias"), dtype=dtype
     )
@@ -196,9 +256,19 @@ def _merge_heads(network, tensor, tokens: int, width: int):
     return graph.permute(network, tensor, None, (0, 2, 1, 3), (1, tokens, width))
 
 
-def _self_attention(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int):
+def _self_attention(
+    network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int, quant=None
+):
     head_dim = width // _NUM_HEADS
-    qkv = _linear(network, tensor, weights, f"{prefix}.attn.qkv", dtype)
+    qkv = _linear(
+        network,
+        tensor,
+        weights,
+        f"{prefix}.attn.qkv",
+        dtype,
+        quant=quant,
+        module=f"{prefix}.attn.qkv",
+    )
     qkv = graph.permute(
         network, qkv, (1, tokens, 3, _NUM_HEADS, head_dim), (2, 0, 3, 1, 4), None
     )
@@ -208,19 +278,37 @@ def _self_attention(network, tensor, weights, prefix: str, dtype, *, tokens: int
         parts.append(graph.reshape(network, piece, (1, _NUM_HEADS, tokens, head_dim)))
     context = graph.attention(network, parts[0], parts[1], parts[2], None, dtype=dtype)
     context = _merge_heads(network, context, tokens, width)
+    # The attention output projection stays fp16: TensorRT 11.4 cannot compile an FP8 Quantize
+    # right after the fused attention layer.
     return _linear(network, context, weights, f"{prefix}.attn.proj", dtype)
 
 
-def _block(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int):
+def _block(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int, quant=None):
     hidden = _norm(network, tensor, weights, f"{prefix}.norm1", dtype)
     hidden = _self_attention(
-        network, hidden, weights, prefix, dtype, tokens=tokens, width=width
+        network, hidden, weights, prefix, dtype, tokens=tokens, width=width, quant=quant
     )
     tensor = graph.add(network, tensor, hidden)
     hidden = _norm(network, tensor, weights, f"{prefix}.norm2", dtype)
-    hidden = _linear(network, hidden, weights, f"{prefix}.mlp.fc1", dtype)
+    hidden = _linear(
+        network,
+        hidden,
+        weights,
+        f"{prefix}.mlp.fc1",
+        dtype,
+        quant=quant,
+        module=f"{prefix}.mlp.fc1",
+    )
     hidden = graph.gelu(network, hidden, dtype=dtype)
-    hidden = _linear(network, hidden, weights, f"{prefix}.mlp.fc2", dtype)
+    hidden = _linear(
+        network,
+        hidden,
+        weights,
+        f"{prefix}.mlp.fc2",
+        dtype,
+        quant=quant,
+        module=f"{prefix}.mlp.fc2",
+    )
     return graph.add(network, tensor, hidden)
 
 
@@ -231,29 +319,65 @@ def _projection(network, tensor, weights, prefix: str, dtype):
     return _linear(network, hidden, weights, f"{prefix}.2", dtype)
 
 
-def _cross_attention(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int):
+def _cross_attention(
+    network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int, quant=None
+):
     """Attention with a single query: the class token attends, nothing else.
 
-    Only the first token produces a query, so the output is one token wide.
+    Only the first token produces a query, so the output is one token wide. The key and
+    value projections read every token and run as FP8 GEMMs when quantized; they share one
+    Quantize/Dequantize of the layer-norm output.
     """
     query_token = graph.slice_tokens(network, tensor, 0, 1)
     query = _split_heads(network, _linear(network, query_token, weights, f"{prefix}.wq", dtype), 1, width)
+    key_module, value_module = f"{prefix}.attn.wk", f"{prefix}.attn.wv"
+    shared = None
+    if (
+        quant is not None
+        and quant.should_quantize(key_module)
+        and quant.should_quantize(value_module)
+    ):
+        shared = quant.quantize_input(network, tensor, key_module)
     key = _split_heads(
-        network, _linear(network, tensor, weights, f"{prefix}.wk", dtype), tokens, width
+        network,
+        _linear(
+            network,
+            tensor,
+            weights,
+            f"{prefix}.wk",
+            dtype,
+            quant=quant,
+            module=key_module,
+            dequantized=shared,
+        ),
+        tokens,
+        width,
     )
     value = _split_heads(
-        network, _linear(network, tensor, weights, f"{prefix}.wv", dtype), tokens, width
+        network,
+        _linear(
+            network,
+            tensor,
+            weights,
+            f"{prefix}.wv",
+            dtype,
+            quant=quant,
+            module=value_module,
+            dequantized=shared,
+        ),
+        tokens,
+        width,
     )
     context = graph.attention(network, query, key, value, None, dtype=dtype)
     context = _merge_heads(network, context, 1, width)
     return _linear(network, context, weights, f"{prefix}.proj", dtype)
 
 
-def _fusion(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int):
+def _fusion(network, tensor, weights, prefix: str, dtype, *, tokens: int, width: int, quant=None):
     """Cross-attention block whose residual keeps only the class token."""
     hidden = _norm(network, tensor, weights, f"{prefix}.norm1", dtype)
     hidden = _cross_attention(
-        network, hidden, weights, prefix, dtype, tokens=tokens, width=width
+        network, hidden, weights, prefix, dtype, tokens=tokens, width=width, quant=quant
     )
     return graph.add(network, graph.slice_tokens(network, tensor, 0, 1), hidden)
 
@@ -263,6 +387,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -276,28 +401,22 @@ def _build_engine(
     if weights["head.0.weight"].shape[0] != config["num_classes"]:
         raise ValueError("CrossViT classifier dimensions do not match config.json")
 
-    # Each branch's own input size follows from its patch size and its
-    # positional table: the table has one entry per patch plus the class token,
-    # and the patches tile a square.
-    geometry = []
-    for branch in range(layout["branches"]):
-        patch_weight = weights[f"patch.{branch}.weight"]
-        patch = int(patch_weight.shape[2])
-        tokens = int(np.asarray(weights[f"pos.{branch}"]).shape[1])
-        grid = int(round(np.sqrt(tokens - 1)))
-        if grid * grid != tokens - 1:
-            raise ValueError(f"CrossViT branch {branch}: patches do not tile a square")
-        geometry.append(
-            {
-                "patch": patch,
-                "width": int(patch_weight.shape[0]),
-                "tokens": tokens,
-                "size": grid * patch,
-            }
-        )
+    geometry = _geometry(weights, layout)
 
     height = config["image_height"]
     width = config["image_width"]
+    quant = None
+    if quantization == "fp8":
+        # The projections are quantized from the original fp32 checkpoint tensors; the fp16
+        # weights above are used only by the projections that stay unquantized.
+        key = fp8_scale_key(config, checkpoint, layout, weights)
+        quant = calibrate_crossvit(
+            layout,
+            key,
+            lambda name: checkpoint.tensor(f"{name}.weight"),
+            "fp8",
+            precision=precision,
+        )
     if verbose:
         print(
             "[trtmc build] timm_crossvit: "
@@ -312,11 +431,13 @@ def _build_engine(
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
-    builder_config.builder_optimization_level = 1
+    # Level 3 builds a faster engine than level 1, at the cost of a longer build.
+    builder_config.builder_optimization_level = 3
     builder_config.avg_timing_iterations = 8
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -362,6 +483,7 @@ def _build_engine(
                     network, hidden, weights, f"blocks.{stage}.blocks.{branch}.{index}",
                     numpy_dtype,
                     tokens=geometry[branch]["tokens"], width=geometry[branch]["width"],
+                    quant=quant,
                 )
             encoded.append(hidden)
 
@@ -381,7 +503,7 @@ def _build_engine(
             merged = graph.concatenate_tokens(network, [projected, other_patches])
             attended = _fusion(
                 network, merged, weights, f"blocks.{stage}.fusion.{branch}", numpy_dtype,
-                tokens=geometry[other]["tokens"], width=other_width,
+                tokens=geometry[other]["tokens"], width=other_width, quant=quant,
             )
             reverted = _projection(
                 network, attended, weights, f"blocks.{stage}.revert_projs.{branch}", numpy_dtype
@@ -445,8 +567,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_crossvit does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_crossvit supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_crossvit does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"timm_crossvit supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_crossvit does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -454,11 +578,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    if request.quantization == "fp8" and "quantization_config" in raw:
+        raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
     plan, runtime = _build_engine(
         raw,
         Checkpoint.open(model_dir),
         str(request.precision).lower(),
         bool(request.verbose),
+        "fp8" if request.quantization == "fp8" else None,
     )
     # Only publish checkpoint-supplied identity; absent metadata means
     # model-local class ordinals, not an inferred cross-model vocabulary.

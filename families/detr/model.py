@@ -31,6 +31,7 @@ from .weights import (
     _target_np_dtype,
 )
 from .config import ModelConfig
+from .quantization import calibrate_detr, configure_fp8_build
 
 
 _BN_EPS = 1e-5
@@ -160,8 +161,14 @@ class _DetrModel:
             weights[f"{prefix}.weight"], weights[f"{prefix}.bias"],
             _LAYERNORM_EPS, dtype=dtype)
 
-    def _linear(self, network, x, weights, key, out_features, dtype):
+    def _linear(self, network, x, weights, key, out_features, dtype, quant_ctx=None):
         bias = weights.get(f"{key}.bias")
+        if quant_ctx is not None and quant_ctx.should_quantize(key):
+            out = quant_ctx.matmul(network, quant_ctx.quantize_input(network, x, key), key)
+            if bias is not None:
+                out = graph_ops.add_bias_sum(network, out, out_features, np.asarray(bias),
+                                             dtype=dtype)
+            return out
         return graph_ops.add_linear(
             network, x, weights[f"{key}.weight"], bias, out_features, dtype=dtype)
 
@@ -218,20 +225,26 @@ class _DetrModel:
         return x
 
     def _attention(self, network, x, weights, prefix, hidden_size, num_heads,
-                   dtype, pos_embedding=None, kv_input=None, kv_pos_embedding=None):
+                   dtype, pos_embedding=None, kv_input=None, kv_pos_embedding=None,
+                   quant_ctx=None):
         head_dim = hidden_size // num_heads
         seq_len = int(x.shape[-2])
 
         q_input = x if pos_embedding is None else graph_ops.add_sum(network, x, pos_embedding)
-        q = self._linear(network, q_input, weights, f"{prefix}.q_proj", hidden_size, dtype)
+        q = self._linear(network, q_input, weights, f"{prefix}.q_proj", hidden_size, dtype,
+                         quant_ctx)
         if kv_input is None:
-            k = self._linear(network, q_input, weights, f"{prefix}.k_proj", hidden_size, dtype)
-            v = self._linear(network, x, weights, f"{prefix}.v_proj", hidden_size, dtype)
+            k = self._linear(network, q_input, weights, f"{prefix}.k_proj", hidden_size, dtype,
+                             quant_ctx)
+            v = self._linear(network, x, weights, f"{prefix}.v_proj", hidden_size, dtype,
+                             quant_ctx)
             kv_seq = seq_len
         else:
             k_input = kv_input if kv_pos_embedding is None else graph_ops.add_sum(network, kv_input, kv_pos_embedding)
-            k = self._linear(network, k_input, weights, f"{prefix}.k_proj", hidden_size, dtype)
-            v = self._linear(network, kv_input, weights, f"{prefix}.v_proj", hidden_size, dtype)
+            k = self._linear(network, k_input, weights, f"{prefix}.k_proj", hidden_size, dtype,
+                             quant_ctx)
+            v = self._linear(network, kv_input, weights, f"{prefix}.v_proj", hidden_size, dtype,
+                             quant_ctx)
             kv_seq = int(kv_input.shape[-2])
 
         q_4d = graph_ops.reshape_rows_to_heads_4d(network, q, num_heads, head_dim, seq_len)
@@ -239,7 +252,8 @@ class _DetrModel:
         v_4d = graph_ops.reshape_rows_to_heads_4d(network, v, num_heads, head_dim, kv_seq)
         attn = graph_ops.add_attention_core(network, q_4d, k_4d, v_4d)
         out = graph_ops.reshape_heads_4d_to_rows(network, attn, hidden_size, seq_len)
-        return self._linear(network, out, weights, f"{prefix}.out_proj", hidden_size, dtype)
+        return self._linear(network, out, weights, f"{prefix}.out_proj", hidden_size, dtype,
+                            quant_ctx)
 
     def build_engine(
         self,
@@ -248,6 +262,7 @@ class _DetrModel:
         *,
         precision: str,
         verbose: bool = False,
+        quant_ctx=None,
     ) -> bytes:
         if precision not in {"fp16", "fp32"}:
             raise ValueError(f"Unsupported detr precision: {precision}")
@@ -293,6 +308,7 @@ class _DetrModel:
         trt_config.max_aux_streams = 0
         trt_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
         trt_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+        configure_fp8_build(trt_config, quant_ctx)
 
         pixel_values = network.add_input(
             "pixel_values", trt.float32, (1, 3, -1, -1))
@@ -329,16 +345,19 @@ class _DetrModel:
             residual = hidden
             hidden = self._attention(
                 network, hidden, weights, f"{prefix}.self_attn", d_model,
-                enc_heads, work_np_dtype, pos_embedding=spatial_pos)
+                enc_heads, work_np_dtype, pos_embedding=spatial_pos,
+                quant_ctx=quant_ctx)
             hidden = graph_ops.add_sum(network, hidden, residual)
             hidden = self._layernorm(
                 network, hidden, weights, f"{prefix}.self_attn_layer_norm",
                 d_model, work_np_dtype)
 
             residual = hidden
-            hidden = self._linear(network, hidden, weights, f"{prefix}.fc1", enc_ffn, work_np_dtype)
+            hidden = self._linear(network, hidden, weights, f"{prefix}.fc1", enc_ffn, work_np_dtype,
+                                  quant_ctx)
             hidden = graph_ops.add_relu(network, hidden)
-            hidden = self._linear(network, hidden, weights, f"{prefix}.fc2", d_model, work_np_dtype)
+            hidden = self._linear(network, hidden, weights, f"{prefix}.fc2", d_model, work_np_dtype,
+                                  quant_ctx)
             hidden = graph_ops.add_sum(network, hidden, residual)
             hidden = self._layernorm(
                 network, hidden, weights, f"{prefix}.final_layer_norm",
@@ -363,7 +382,8 @@ class _DetrModel:
             residual = queries
             queries = self._attention(
                 network, queries, weights, f"{prefix}.self_attn", d_model,
-                dec_heads, work_np_dtype, pos_embedding=object_queries_pos)
+                dec_heads, work_np_dtype, pos_embedding=object_queries_pos,
+                quant_ctx=quant_ctx)
             queries = graph_ops.add_sum(network, queries, residual)
             queries = self._layernorm(
                 network, queries, weights, f"{prefix}.self_attn_layer_norm",
@@ -374,16 +394,18 @@ class _DetrModel:
                 network, queries, weights, f"{prefix}.encoder_attn", d_model,
                 dec_heads, work_np_dtype,
                 pos_embedding=object_queries_pos,
-                kv_input=hidden, kv_pos_embedding=spatial_pos)
+                kv_input=hidden, kv_pos_embedding=spatial_pos, quant_ctx=quant_ctx)
             queries = graph_ops.add_sum(network, queries, residual)
             queries = self._layernorm(
                 network, queries, weights, f"{prefix}.encoder_attn_layer_norm",
                 d_model, work_np_dtype)
 
             residual = queries
-            queries = self._linear(network, queries, weights, f"{prefix}.fc1", dec_ffn, work_np_dtype)
+            queries = self._linear(network, queries, weights, f"{prefix}.fc1", dec_ffn, work_np_dtype,
+                                   quant_ctx)
             queries = graph_ops.add_relu(network, queries)
-            queries = self._linear(network, queries, weights, f"{prefix}.fc2", d_model, work_np_dtype)
+            queries = self._linear(network, queries, weights, f"{prefix}.fc2", d_model, work_np_dtype,
+                                   quant_ctx)
             queries = graph_ops.add_sum(network, queries, residual)
             queries = self._layernorm(
                 network, queries, weights, f"{prefix}.final_layer_norm",
@@ -399,16 +421,17 @@ class _DetrModel:
 
         logits = self._linear(
             network, head_input, weights, "class_labels_classifier",
-            num_labels + 1, work_np_dtype)
+            num_labels + 1, work_np_dtype, quant_ctx)
 
         box = self._linear(
-            network, head_input, weights, "bbox_predictor.layers.0", d_model, work_np_dtype)
+            network, head_input, weights, "bbox_predictor.layers.0", d_model, work_np_dtype,
+            quant_ctx)
         box = graph_ops.add_relu(network, box)
         box = self._linear(
-            network, box, weights, "bbox_predictor.layers.1", d_model, work_np_dtype)
+            network, box, weights, "bbox_predictor.layers.1", d_model, work_np_dtype, quant_ctx)
         box = graph_ops.add_relu(network, box)
         box = self._linear(
-            network, box, weights, "bbox_predictor.layers.2", 4, work_np_dtype)
+            network, box, weights, "bbox_predictor.layers.2", 4, work_np_dtype, quant_ctx)
         box = network.add_activation(box, trt.ActivationType.SIGMOID).get_output(0)
 
         if logits.dtype != trt.float32:
@@ -443,8 +466,8 @@ class _DetrModel:
 
 def build(request, writer) -> None:
     """Build one DETR object-detection bundle."""
-    if request.task != "object_detection":
-        raise ValueError("detr supports only task=object_detection")
+    if request.task != "image_to_boxes":
+        raise ValueError("detr supports only task=image_to_boxes")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("detr supports only backend=trt")
     if request.dynamic_kv_cache:
@@ -459,8 +482,10 @@ def build(request, writer) -> None:
         raise NotImplementedError("detr does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("detr does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("detr does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"detr supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("detr does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -483,11 +508,21 @@ def build(request, writer) -> None:
 
     model = _DetrModel()
     weights = model.load_weights(str(model_dir), config, precision=precision)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        # The projections are quantized from the original checkpoint; the weights above stay
+        # fp16 and only the Q/DQ constants of quantized projections are new.
+        if "quantization_config" in config.raw:
+            raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
+        quant_ctx = calibrate_detr(
+            config.raw["_detr_config"], weights, "fp8", precision=precision
+        )
     plan = model.build_engine(
         config,
         weights,
         precision=precision,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
 
     runtime = model.get_bundle_config_overrides(config)

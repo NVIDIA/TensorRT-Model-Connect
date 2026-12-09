@@ -57,6 +57,13 @@ def _require_weights(weights: dict) -> None:
 
 _DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
+# Work precision per build precision. fp16 (the default) keeps float32 engine
+# I/O and float32 layer-norm statistics. Measured on the fp32 reference over
+# 200 ImageNet validation images and 16 noise and flat images, the largest
+# activation (the residual stream) is 520, 126x below the fp16 limit, and the
+# layer norm squares it only after the float32 cast.
+_WORK_DTYPES = {"fp32": np.float32, "fp16": np.float16}
+
 
 def _builder(verbose, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -77,22 +84,20 @@ def _builder(verbose, quant_ctx=None):
     return builder, network, config
 
 
-def build_engine(weights, cfg, *, verbose=False, quant_ctx=None) -> bytes:
-    builder, network, config = _builder(verbose, quant_ctx)
-    # fp32 throughout. build() refuses every other precision and records the
-    # measurement behind that refusal.
-    work_np = np.float32
-    width = cfg["hidden_size"]
-    patch = cfg["patch_size"]
-    grid = cfg["grid"]
-    size = cfg["image_size"]
+def _add_embeddings(network, pixel_values, weights, cfg, work_np):
+    """Patch embedding, class token and position table in float32; the encoder's work dtype from there on.
 
-    source = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
-
-    patches = g.add_conv2d(network, source,
+    In an FP16 engine, an FP16 patch convolution (FP16 pixels and weights, and an accumulation TensorRT may keep
+    in FP16) and the FP16 position add perturb every token before the first layer, and the FP16 encoder amplifies
+    that on high-detail images: on dinov2-base up to 4.4% relative error in the final features, against 1.3% for
+    the native FP16 model. The embeddings are a small share of the engine, so they stay float32 and the hidden
+    state is rounded once, at the encoder's input. FP32 builds are unchanged.
+    """
+    width, patch, grid = cfg["hidden_size"], cfg["patch_size"], cfg["grid"]
+    patches = g.add_conv2d(network, pixel_values,
                            weights["embeddings.patch_embeddings.projection.weight"],
                            weights["embeddings.patch_embeddings.projection.bias"],
-                           stride=(patch, patch), dtype=work_np)
+                           stride=(patch, patch), dtype=np.float32)
     flat = network.add_shuffle(patches)
     flat.reshape_dims = (width, grid * grid)
     flat.second_transpose = (1, 0)
@@ -100,7 +105,7 @@ def build_engine(weights, cfg, *, verbose=False, quant_ctx=None) -> bytes:
     # The class token is prepended, so row 0 of the table belongs to it.
     class_token = g.add_constant(network, (1, width),
                                  np.asarray(weights["embeddings.cls_token"]).reshape(1, width),
-                                 dtype=work_np)
+                                 dtype=np.float32)
     concat = network.add_concatenation([class_token, flat.get_output(0)])
     concat.axis = 0
     hidden = concat.get_output(0)
@@ -111,12 +116,30 @@ def build_engine(weights, cfg, *, verbose=False, quant_ctx=None) -> bytes:
     table = position.interpolate_position_table(
         weights["embeddings.position_embeddings"], cfg["trained_grid"], grid)
     hidden = g.add_sum(network, hidden,
-                       g.add_constant(network, (grid * grid + 1, width), table, dtype=work_np))
+                       g.add_constant(network, (grid * grid + 1, width), table, dtype=np.float32))
+    if work_np != np.float32:
+        hidden = network.add_cast(hidden, trt.float16).get_output(0)
+    return hidden
+
+
+def build_engine(weights, cfg, *, verbose=False, quant_ctx=None, dtype=np.float32) -> bytes:
+    builder, network, config = _builder(verbose, quant_ctx)
+    # The work precision of every layer: float32, or float16 for precision=fp16.
+    # Layer-norm statistics are taken in float32 either way (graph.add_layer_norm).
+    work_np = np.dtype(dtype).type
+    size = cfg["image_size"]
+
+    # The engine I/O stays float32 at every precision, so the runtime and the
+    # bundle contract do not change; only the network between them narrows.
+    source = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
+    hidden = _add_embeddings(network, source, weights, cfg, work_np)
 
     hidden = encoder_builder.build_layers(network, hidden, weights, cfg, dtype=work_np,
                                           quant=quant_ctx)
     hidden = g.add_layer_norm(network, hidden, weights["layernorm.weight"],
                               weights["layernorm.bias"], cfg["eps"])
+    if hidden.dtype != trt.float32:
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
 
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -156,18 +179,24 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             "dinov2 derives its sequence length from the image size")
 
-    # fp32 only, and this family is the clearest case for refusing fp16.
-    # Against the reference a correct fp32 engine is 4.5e-04 off; an all-fp16
-    # one is about 1.0, on features whose own peak is 25.6. The weakest
-    # defect the E2E gate catches - the tanh GELU - is 6.2e-02, so fp16's
-    # error is sixteen times larger than the break it would have to catch: an
-    # fp16 gate would pass a broken build. Cosine stays above 0.9999 through
-    # all of it, which is exactly why cosine is not the gate. Taking the
-    # attention softmax in fp32 was measured and moves nothing.
+    # fp16 (the default) or fp32. On dinov2-base the fp16 engine is 5.2x
+    # (B200) and 4.6x (B300) faster than fp32, and kNN top-1 stays within 0.2
+    # points of the reference. Its features are 0.35 to 1.16 off the
+    # reference on the E2E image, where the weakest defect - the tanh GELU -
+    # is 6.2e-02, so no feature tolerance can catch that defect in fp16; the
+    # fp16 E2E case adds a check that does not depend on that margin
+    # (test_e2e.py). A float32 residual stream or a float32 softmax was
+    # measured and recovers nothing: the error is in the fp16 matmuls and,
+    # on high-detail images, in the fp16 embeddings, which therefore stay
+    # float32 (_add_embeddings).
     precision = str(request.precision).lower()
-    if precision != "fp32":
+    if precision not in _WORK_DTYPES:
         raise NotImplementedError(
-            f"dinov2 builds fp32 only; {precision} is not qualified for this family")
+            f"dinov2 builds fp16 or fp32; {precision} is not qualified for this family")
+    if request.quantization == "fp8" and precision != "fp32":
+        # The FP8 scales, the graph and its measurements are float32 (fp32 Dequantize).
+        raise NotImplementedError(
+            f"dinov2 fp8 builds fp32 only; pass --precision fp32 (got {precision})")
 
     model_dir = Path(request.model_dir)
     weights = _open_checkpoint(model_dir)
@@ -193,7 +222,8 @@ def build(request, writer) -> None:
 
     writer.set_header(family="dinov2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(
-        weights, cfg, verbose=bool(request.verbose), quant_ctx=quant_ctx))
+        weights, cfg, verbose=bool(request.verbose), quant_ctx=quant_ctx,
+        dtype=_WORK_DTYPES[precision]))
     writer.add_json(
         "runtime.json",
         {

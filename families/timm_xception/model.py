@@ -27,6 +27,12 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import (
+    check_not_quantized,
+    checkpoint_tensors,
+    configure_fp8_build,
+    create_quant_context,
+)
 
 
 if TYPE_CHECKING:
@@ -185,8 +191,13 @@ def _weights(
     return result
 
 
-def _separable(network, tensor, weights, prefix: str, dtype, *, stride: int, inner_act: bool):
-    """A depthwise convolution then a pointwise one, each with a folded norm."""
+def _separable(
+    network, tensor, weights, prefix: str, dtype, *, stride: int, inner_act: bool, quant=None
+):
+    """A depthwise convolution then a pointwise one, each with a folded norm.
+
+    In an FP8 build the pointwise convolution runs in FP8; the depthwise one stays fp16.
+    """
     depthwise = weights[f"{prefix}.dw.weight"]
     tensor = graph.convolution(
         network,
@@ -200,16 +211,25 @@ def _separable(network, tensor, weights, prefix: str, dtype, *, stride: int, inn
     )
     if inner_act:
         tensor = graph.relu(network, tensor)
-    tensor = graph.convolution(
-        network,
-        tensor,
-        weights[f"{prefix}.pw.weight"],
-        weights[f"{prefix}.pw.bias"],
-        dtype=dtype,
-    )
+    if quant is not None and quant.should_quantize(f"{prefix}.pw"):
+        tensor = quant.convolution(network, tensor, f"{prefix}.pw")
+    else:
+        tensor = graph.convolution(
+            network,
+            tensor,
+            weights[f"{prefix}.pw.weight"],
+            weights[f"{prefix}.pw.bias"],
+            dtype=dtype,
+        )
     if inner_act:
         tensor = graph.relu(network, tensor)
     return tensor
+
+
+def _fp8_fold(checkpoint: Checkpoint, name: str) -> tuple[np.ndarray, np.ndarray]:
+    """float32 weight and bias of quantized convolution ``name``, batch norm folded in."""
+    conv, norm = checkpoint_tensors(name)
+    return _fold(checkpoint, conv, norm, np.float32)
 
 
 def _build_engine(
@@ -217,6 +237,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -229,6 +250,16 @@ def _build_engine(
     weights = _weights(checkpoint, blocks, numpy_dtype)
     if weights["head.fc.weight"].shape[0] != config["num_classes"]:
         raise ValueError("Xception classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        quant = create_quant_context(
+            config,
+            blocks,
+            checkpoint,
+            lambda name: _fp8_fold(checkpoint, name),
+            quantization,
+            precision=precision,
+        )
 
     # The two stem convolutions stride once, then every projecting block halves.
     total_stride = 2
@@ -248,11 +279,13 @@ def _build_engine(
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
-    builder_config.builder_optimization_level = 1
+    # Level 3 builds a faster engine than level 1, at the cost of a longer build.
+    builder_config.builder_optimization_level = 3
     builder_config.avg_timing_iterations = 8
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -294,8 +327,13 @@ def _build_engine(
                 # Only the third separable convolution carries the stride.
                 stride=stride if position == len(_STACK_CONVS) - 1 else 1,
                 inner_act=is_exit,
+                quant=quant,
             )
-        if bool(block["has_shortcut"]):
+        if bool(block["has_shortcut"]) and quant is not None and quant.should_quantize(
+            f"{prefix}.shortcut"
+        ):
+            skip = quant.convolution(network, skip, f"{prefix}.shortcut", stride=stride)
+        elif bool(block["has_shortcut"]):
             skip = graph.convolution(
                 network,
                 skip,
@@ -355,8 +393,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_xception does not support context parallelism")
     if request.task != "classification":
         raise ValueError("timm_xception supports only task=classification")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_xception does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_xception supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_xception does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -364,11 +405,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     writer.set_header(family="timm_xception", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

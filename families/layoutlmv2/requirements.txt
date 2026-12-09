@@ -1,0 +1,9 @@
+numpy
+torch
+transformers==5.20.0
+safetensors
+Pillow
+
+# The official validation reference requires this backbone after Torch is installed.
+# Install with --no-build-isolation; the native builder reads its weights directly.
+detectron2 @ git+https://github.com/facebookresearch/detectron2.git@247691a1c292654867deb35cabb27f18d75a1363
