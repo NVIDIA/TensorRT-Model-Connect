@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 int main() {
     using namespace trtmc::nougat;
@@ -89,6 +90,31 @@ int main() {
     defective = config;
     defective.rescale_factor = 1e38;
     reject_nonfinite(defective);
+
+    const auto check_resize_refused = [](std::uint32_t height, std::uint32_t width) {
+        const std::vector<std::uint8_t> image(static_cast<std::size_t>(height) * width);
+        try {
+            (void)preprocess(
+                ImageView{image.data(), image.size(), height, width, 1, ImageFormat::UInt8},
+                PreprocessConfig{});
+        } catch (const std::invalid_argument& error) {
+            if (std::string_view(error.what()).find("resize work limit") != std::string_view::npos)
+                return;
+            throw;
+        }
+        throw std::runtime_error("Nougat accepted excessive intermediate resize work");
+    };
+    // The small strip exceeds the first resize output limit. Each large page
+    // fits that limit at 8,400 x 672, but its first pass needs 8,400 x 1,600.
+    check_resize_refused(65, 1);
+    check_resize_refused(20000, 1600);
+    check_resize_refused(1600, 20000);
+
+    const std::array<std::uint8_t, 18> strip{};
+    const PreprocessConfig scan;
+    if (preprocess(ImageView{strip.data(), strip.size(), 18, 1, 1, ImageFormat::UInt8}, scan)
+            .size() != static_cast<std::size_t>(3) * scan.height * scan.width)
+        throw std::runtime_error("Nougat rejected a strip within the resize work limit");
 
     const float logits[] = {0.1F, 0.2F, 0.3F, 20.0F, 0.3F};
     if (greedy_token(logits, 5) != 2)

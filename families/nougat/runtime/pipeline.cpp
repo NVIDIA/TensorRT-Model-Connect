@@ -174,10 +174,8 @@ TextResult NougatPipeline::run(const internal::ImagesTextToTextRequest& request,
     const auto started = Clock::now();
     const auto& image = single_image(request);
     const auto max_new_tokens = resolve_max_new_tokens(config, config_.max_sequence_length);
-    auto pixels = preprocess(image, config_.preprocess);
-    const auto preprocessed = Clock::now();
-
     std::lock_guard<std::mutex> lock(mutex_);
+    auto pixels = preprocess(image, config_.preprocess);
     const auto prepared = Clock::now();
     // Each request starts from an empty cache: masked rows meet an exact zero
     // weight, and zeros keep anything an earlier request left out of reach.
@@ -217,7 +215,7 @@ TextResult NougatPipeline::run(const internal::ImagesTextToTextRequest& request,
     auto text = detokenizer_.decode({generated.data(), generated.size()});
     TextResult result(std::move(text), std::move(generated), milliseconds(prepared, first_token),
                       milliseconds(first_token, finished));
-    result.setup_ms = milliseconds(started, preprocessed);
+    result.setup_ms = milliseconds(started, prepared);
     return result;
 }
 

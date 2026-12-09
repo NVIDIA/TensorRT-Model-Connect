@@ -230,10 +230,16 @@ Page reduce_blocks(const Page& source, std::int32_t rows, std::int32_t columns) 
     return result;
 }
 
+void check_resize_work(std::int32_t height, std::int32_t width) {
+    constexpr std::size_t max_resize_pixels = 8U * 1024U * 1024U;
+    if (checked_pixels(height, width) > max_resize_pixels)
+        throw std::invalid_argument("nougat image exceeds the resize work limit");
+}
+
 Page resize(Page source, std::int32_t height, std::int32_t width, bool cubic) {
-    checked_pixels(height, width);
     if (source.height == height && source.width == width)
         return source;
+    check_resize_work(height, width);
     const auto reduce_y = cubic ? std::max(1, source.height / height / 2) : 1;
     const auto reduce_x = cubic ? std::max(1, source.width / width / 2) : 1;
     const double y_extent = static_cast<double>(source.height) / reduce_y;
@@ -244,10 +250,12 @@ Page resize(Page source, std::int32_t height, std::int32_t width, bool cubic) {
     const auto rows_removed = static_cast<std::int64_t>(source.height) - height;
     const auto columns_removed = static_cast<std::int64_t>(source.width) - width;
     if (rows_removed > 0 && rows_removed > 2 * columns_removed) {
+        check_resize_work(height, source.width);
         auto vertical =
             vertical_pass(source.rgb.data(), source.height, source.width, height, cubic, y_extent);
         output = horizontal_pass(vertical.data(), height, source.width, width, cubic, x_extent);
     } else {
+        check_resize_work(source.height, width);
         auto horizontal =
             horizontal_pass(source.rgb.data(), source.height, source.width, width, cubic, x_extent);
         output = vertical_pass(horizontal.data(), source.height, width, height, cubic, y_extent);

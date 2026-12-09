@@ -20,3 +20,7 @@ Set `--set max_new_tokens=256` at runtime to impose a generation limit within
 the bundle capacity. The text part is empty because Nougat accepts a page
 without an instruction. The result is raw tokenizer-decoded text suitable for
 applications that want to apply their own Markdown post-processing.
+
+Preprocessing rejects pages for which either pass of a resize would produce
+more than 8 Mi pixels. The limit bounds temporary resize work on elongated
+inputs while preserving the reference pixel pipeline for accepted pages.
