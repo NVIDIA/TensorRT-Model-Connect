@@ -169,12 +169,18 @@ def test_swin2sr_full_resolution_parity_checker(tmp_path):
 
 def test_marigold_appearance_parity_checker_and_inputs(tmp_path):
     import base64
+    import json
+    import subprocess
+    import sys
     import numpy as np
     from PIL import Image
 
-    from families.marigold.reference.inputs import records
-
-    items = records(6)
+    completed = subprocess.run(
+        [sys.executable, str(REPOSITORY / "families/marigold/reference/inputs.py"), "--count", "6",
+         "--output", str(tmp_path / "inputs")],
+        capture_output=True, text=True, check=True,
+    )
+    items = json.loads(completed.stdout.strip().splitlines()[-1])
     assert len(items) == 6
     assert [item["request"]["output"] for item in items] == [
         "albedo", "roughness", "metallicity", "albedo", "roughness", "metallicity",
