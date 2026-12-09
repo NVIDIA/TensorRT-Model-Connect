@@ -23,9 +23,11 @@ image framing are outside this profile.
 Install `requirements.txt` and `tests/requirements.txt`. Transformers 4.52.4
 preserves this checkpoint's distinct embedding and output matrices; the
 reference uses unmodified upstream models with eager FP32 attention. Build
-`trtmc_backend_trt`, `trtmc_model_instructblip`, and `instructblip_e2e`, set `TRTMC_RUNTIME_ROOT` to
-the native build directory, and set `TRTMC_INSTRUCTBLIP_MODEL_DIR` to the pinned
-local checkpoint.
+the `trtmc_backend_trt`, `trtmc_model_instructblip`, `instructblip_e2e` and
+`trtmc` targets. Set `TRTMC_RUNTIME_ROOT` to the runtime directory and
+`TRTMC_INSTRUCTBLIP_MODEL_DIR` to the pinned local checkpoint. If the test
+executables are staged separately, set `TRTMC_NATIVE_BUILD_DIR` to their
+build directory. Set `TRTMC_BINARY` to use an existing CLI executable.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
