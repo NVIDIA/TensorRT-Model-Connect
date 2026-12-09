@@ -237,14 +237,21 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
     from families.mgp_str.reference.prepare import BPE_TOKENIZER_FILES, WP_TOKENIZER_FILES
 
     ext_payloads = _verified_external_tokenizer_bytes()
-    has_full_colocated = all(
-        (checkpoint / "gpt2" / fn).is_file() for fn in BPE_TOKENIZER_FILES
-    ) and all((checkpoint / "bert" / fn).is_file() for fn in WP_TOKENIZER_FILES)
-    if ext_payloads is not None and work_dir is not None and not has_full_colocated:
-        if (checkpoint / "gpt2").exists() or (checkpoint / "bert").exists():
-            raise FileNotFoundError(
-                f"mgp_str incomplete colocated tokenizer directory under {checkpoint}"
-            )
+    has_bpe_colocated = all((checkpoint / "gpt2" / fn).is_file() for fn in BPE_TOKENIZER_FILES)
+    has_wp_colocated = all((checkpoint / "bert" / fn).is_file() for fn in WP_TOKENIZER_FILES)
+    if (checkpoint / "gpt2").exists() and not has_bpe_colocated:
+        raise FileNotFoundError(
+            f"mgp_str incomplete colocated gpt2 tokenizer directory under {checkpoint}"
+        )
+    if (checkpoint / "bert").exists() and not has_wp_colocated:
+        raise FileNotFoundError(
+            f"mgp_str incomplete colocated bert tokenizer directory under {checkpoint}"
+        )
+    if (
+        ext_payloads is not None
+        and work_dir is not None
+        and not (has_bpe_colocated and has_wp_colocated)
+    ):
         import tempfile
 
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -254,10 +261,19 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
             dst = overlay / fn
             if src.is_file():
                 dst.symlink_to(src.resolve())
-        for rel, data in ext_payloads.items():
-            dst_file = overlay / rel
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            dst_file.write_bytes(data)
+        for sub, allow, already_coloc in (
+            ("gpt2", BPE_TOKENIZER_FILES, has_bpe_colocated),
+            ("bert", WP_TOKENIZER_FILES, has_wp_colocated),
+        ):
+            for fn in allow:
+                dst_file = overlay / sub / fn
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                data = (
+                    (checkpoint / sub / fn).read_bytes()
+                    if already_coloc
+                    else ext_payloads[f"{sub}/{fn}"]
+                )
+                dst_file.write_bytes(data)
         return overlay
     return checkpoint
 

@@ -456,19 +456,17 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
 
 
 def _gpt2_canonical_byte_tokens() -> tuple[str, ...]:
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
-    )
-    cs = bs[:]
-    extra = 0
+    """Return the 256 GPT-2 ByteLevel Unicode symbols (adapted from openai/gpt-2; see NOTICE)."""
+    printable: list[str] = []
+    unprintable: list[str] = []
+    extra = 256
     for byte in range(256):
-        if byte not in bs:
-            bs.append(byte)
-            cs.append(256 + extra)
+        if (33 <= byte <= 126) or (161 <= byte <= 172) or (174 <= byte <= 255):
+            printable.append(chr(byte))
+        else:
+            unprintable.append(chr(extra))
             extra += 1
-    return tuple(chr(c) for c in cs)
+    return (*printable, *unprintable)
 
 
 def _gpt2_byte_unicode_chars() -> set[str]:
@@ -611,10 +609,18 @@ def validate_bpe_tokenizer_bundle(
             )
 
     tok_json = parse_json_object_bytes(files["tokenizer.json"], "gpt2/tokenizer.json")
+    dec_obj = tok_json.get("decoder")
+    if not isinstance(dec_obj, dict) or dec_obj.get("type") != "ByteLevel":
+        raise ValueError("mgp_str gpt2/tokenizer.json requires a ByteLevel decoder")
     model_obj = tok_json.get("model")
     if not isinstance(model_obj, dict) or model_obj.get("type") not in (None, "BPE"):
         raise ValueError("mgp_str gpt2/tokenizer.json requires a BPE model object")
-    if model_obj.get("vocab") != token_to_id:
+    model_vocab = model_obj.get("vocab")
+    if (
+        not isinstance(model_vocab, dict)
+        or not all(type(v) is int for v in model_vocab.values())
+        or model_vocab != token_to_id
+    ):
         raise ValueError("mgp_str gpt2/tokenizer.json model.vocab disagrees with vocab.json")
     raw_tok_merges = model_obj.get("merges")
     if not isinstance(raw_tok_merges, list):
@@ -662,6 +668,14 @@ def validate_wp_tokenizer_bundle(
     token_to_id = {tok: idx for idx, tok in enumerate(expected_wp_tokens)}
 
     tok_json = parse_json_object_bytes(files["tokenizer.json"], "bert/tokenizer.json")
+    dec_obj = tok_json.get("decoder")
+    if (
+        not isinstance(dec_obj, dict)
+        or dec_obj.get("type") != "WordPiece"
+        or dec_obj.get("prefix") != "##"
+        or dec_obj.get("cleanup") is not True
+    ):
+        raise ValueError("mgp_str bert/tokenizer.json requires a standard WordPiece decoder")
     model_obj = tok_json.get("model")
     if (
         not isinstance(model_obj, dict)
@@ -671,7 +685,12 @@ def validate_wp_tokenizer_bundle(
         or model_obj.get("continuing_subword_prefix") != "##"
     ):
         raise ValueError("mgp_str bert/tokenizer.json requires a WordPiece model object")
-    if model_obj.get("vocab") != token_to_id:
+    model_vocab = model_obj.get("vocab")
+    if (
+        not isinstance(model_vocab, dict)
+        or not all(type(v) is int for v in model_vocab.values())
+        or model_vocab != token_to_id
+    ):
         raise ValueError("mgp_str bert/tokenizer.json model.vocab disagrees with vocab.txt")
     want_special = {0: "[PAD]", 100: "[UNK]", 101: "[CLS]", 102: "[SEP]", 103: "[MASK]"}
     seen_special: dict[int, str] = {}

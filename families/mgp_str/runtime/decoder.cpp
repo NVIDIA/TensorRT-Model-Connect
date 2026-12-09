@@ -228,6 +228,8 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
     seen_bpe.reserve(bpe_tokens.size());
     std::array<bool, 256> seen_single_byte{};
     seen_single_byte.fill(false);
+    // GPT-2 256-entry ByteLevel symbol table (adapted from openai/gpt-2; see
+    // families/mgp_str/NOTICE).
     std::array<std::uint8_t, 256> canon_byte_for_id{};
     {
         std::size_t idx = 0;

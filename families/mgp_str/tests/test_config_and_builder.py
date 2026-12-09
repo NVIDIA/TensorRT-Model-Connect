@@ -575,7 +575,7 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
 
     import families.mgp_str as mgp_pkg
     import transformers
-    from tokenizers import Tokenizer
+    from tokenizers import Tokenizer, decoders
     from tokenizers.models import BPE, WordPiece
     from tensorrt_model_connect import build as public_build
 
@@ -590,18 +590,18 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     gpt2_merges_bytes = (
         "#version: 0.2\n" + "\n".join(f"{a} {b}" for a, b in gpt2_merges) + "\n"
     ).encode("utf-8")
-    gpt2_tok_json = (
-        Tokenizer(BPE(vocab=gpt2_vocab_dict, merges=gpt2_merges)).to_str().encode("utf-8")
-    )
+    gpt2_tok = Tokenizer(BPE(vocab=gpt2_vocab_dict, merges=gpt2_merges))
+    gpt2_tok.decoder = decoders.ByteLevel(add_prefix_space=True, trim_offsets=True)
+    gpt2_tok_json = gpt2_tok.to_str().encode("utf-8")
 
     bert_bytes = _bert_full_vocab().encode("utf-8")
     wp_lines = bert_bytes.decode("utf-8").removesuffix("\n").split("\n")
     wp_vocab_dict = {tok: idx for idx, tok in enumerate(wp_lines)}
-    bert_tok_json = (
-        Tokenizer(WordPiece(vocab=wp_vocab_dict, unk_token="[UNK]", continuing_subword_prefix="##"))
-        .to_str()
-        .encode("utf-8")
+    bert_tok = Tokenizer(
+        WordPiece(vocab=wp_vocab_dict, unk_token="[UNK]", continuing_subword_prefix="##")
     )
+    bert_tok.decoder = decoders.WordPiece(prefix="##", cleanup=True)
+    bert_tok_json = bert_tok.to_str().encode("utf-8")
 
     bpe_payloads = {
         "config.json": b'{"model_type": "gpt2"}',
@@ -710,9 +710,9 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     swapped_bpe_dict[t_a], swapped_bpe_dict[t_b] = swapped_bpe_dict[t_b], swapped_bpe_dict[t_a]
     swapped_bpe_bytes = json.dumps(swapped_bpe_dict, ensure_ascii=False).encode("utf-8")
     assert len(swapped_bpe_bytes) == len(gpt2_bytes)
-    swapped_bpe_tok = (
-        Tokenizer(BPE(vocab=swapped_bpe_dict, merges=gpt2_merges)).to_str().encode("utf-8")
-    )
+    swapped_bpe_tok_obj = Tokenizer(BPE(vocab=swapped_bpe_dict, merges=gpt2_merges))
+    swapped_bpe_tok_obj.decoder = decoders.ByteLevel(add_prefix_space=True, trim_offsets=True)
+    swapped_bpe_tok = swapped_bpe_tok_obj.to_str().encode("utf-8")
     bad_bpe_sizes = dict(fake_sizes, **{"gpt2/tokenizer.json": len(swapped_bpe_tok)})
     monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_BYTES", bad_bpe_sizes)
     monkeypatch.setattr(
@@ -750,6 +750,31 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
             )
         )
     monkeypatch.setattr(model_mod, "PINNED_BPE_FILE_BYTES", fake_bpe_sizes)
+
+    # Non-int ID (1.0 or True) and mutated decoder in tokenizer.json must fail.
+    bad_dec_json = dict(json.loads(bert_tok_json))
+    bad_dec_json["decoder"] = {"type": "WordPiece", "prefix": "@@", "cleanup": True}
+    with pytest.raises(ValueError, match="WordPiece decoder"):
+        cfg_mod.validate_wp_tokenizer_bundle(
+            dict(wp_payloads, **{"tokenizer.json": json.dumps(bad_dec_json).encode("utf-8")}),
+            tuple(wp_lines),
+        )
+    bad_float_id = dict(json.loads(bert_tok_json))
+    bad_float_id["model"] = dict(bad_float_id["model"])
+    bad_float_id["model"]["vocab"] = dict(bad_float_id["model"]["vocab"], **{wp_lines[1]: 1.0})
+    with pytest.raises(ValueError, match="disagrees with vocab.txt"):
+        cfg_mod.validate_wp_tokenizer_bundle(
+            dict(wp_payloads, **{"tokenizer.json": json.dumps(bad_float_id).encode("utf-8")}),
+            tuple(wp_lines),
+        )
+    bad_bool_id = dict(json.loads(gpt2_tok_json))
+    bad_bool_id["model"] = dict(bad_bool_id["model"])
+    bad_bool_id["model"]["vocab"] = dict(bad_bool_id["model"]["vocab"], **{'"': True})
+    with pytest.raises(ValueError, match="disagrees with vocab.json"):
+        cfg_mod.validate_bpe_tokenizer_bundle(
+            dict(bpe_payloads, **{"tokenizer.json": json.dumps(bad_bool_id).encode("utf-8")}),
+            tuple(bpe_tokens_list),
+        )
 
     # Incomplete colocated directory (missing tokenizer.json) must fail in build().
     incomplete_ckpt = _write_checkpoint(tmp_path / "incomplete_coloc", with_weights=True)

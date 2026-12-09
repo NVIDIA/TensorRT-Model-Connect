@@ -338,15 +338,23 @@ trtmc::mgp_str::MultiGranularityDecoder build_synthetic_decoder() {
 
         auto swapped_bpe = bpe_vocab;
         std::swap(swapped_bpe[10], swapped_bpe[11]);
-        check_throws<std::invalid_argument>(
-            [&] { trtmc::mgp_str::MultiGranularityDecoder(char_vocab, swapped_bpe, wp_vocab); },
-            "swapped GPT-2 canonical byte IDs rejected");
+        try {
+            (void)trtmc::mgp_str::MultiGranularityDecoder(char_vocab, swapped_bpe, wp_vocab);
+            check(false, "swapped GPT-2 canonical byte IDs must throw");
+        } catch (const std::invalid_argument& err) {
+            check(std::string(err.what()).find("canonical order") != std::string::npos,
+                  "swapped GPT-2 canonical order diagnostic");
+        }
 
         auto bad_wp_mask = wp_vocab;
         bad_wp_mask[103] = "not_mask";
-        check_throws<std::invalid_argument>(
-            [&] { trtmc::mgp_str::MultiGranularityDecoder(char_vocab, bpe_vocab, bad_wp_mask); },
-            "BERT [MASK] slot mismatch rejected");
+        try {
+            (void)trtmc::mgp_str::MultiGranularityDecoder(char_vocab, bpe_vocab, bad_wp_mask);
+            check(false, "BERT [MASK] slot mismatch must throw");
+        } catch (const std::invalid_argument& err) {
+            check(std::string(err.what()).find("BERT uncased") != std::string::npos,
+                  "BERT [MASK] slot diagnostic");
+        }
     }
 
     return trtmc::mgp_str::MultiGranularityDecoder(std::move(char_vocab), std::move(bpe_vocab),
