@@ -91,6 +91,7 @@ class GlmKvCache : public GlmInferenceState {
     // the prefill outputs directly from the module's own allocations and
     // copies them via write_prefill_kv().
     void bind_cache_inputs(ITrtModule& module);
+    void check_prefill_outputs(const ITrtModule& module, int32_t sequence_length) const;
 
   private:
     void write_position_input(TensorMap& inputs, int32_t seq_len);
