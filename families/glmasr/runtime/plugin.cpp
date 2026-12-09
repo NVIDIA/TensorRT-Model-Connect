@@ -24,6 +24,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     using namespace trtmc;
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("glmasr does not support --kv-cache-size");
+    if (context.reader.info().task != internal::ISpeechTranscription::kTask)
+        throw std::invalid_argument("rebuild GLM-ASR bundles with the speech_transcription Task");
     const auto runtime_data = required(context.reader, "runtime.json");
     const auto json = nlohmann::json::parse(runtime_data.begin(), runtime_data.end());
     GlmAsrConfig config;
