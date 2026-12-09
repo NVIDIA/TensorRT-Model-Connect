@@ -102,6 +102,20 @@ std::int32_t token_id(const nlohmann::json& field, std::int32_t vocab_size) {
     return field.get<std::int32_t>();
 }
 
+void validate_sequence_options(const nlohmann::json& tokenizer) {
+    for (const auto* name : {"truncation", "padding"}) {
+        if (tokenizer.contains(name) && !tokenizer.at(name).is_null())
+            throw std::invalid_argument(std::string("xlstm tokenizer does not support ") + name);
+    }
+    const auto processor = tokenizer.value("post_processor", nlohmann::json(nullptr));
+    if (processor.is_null() || processor.value("type", "") == "ByteLevel")
+        return;
+    const auto single_sequence = nlohmann::json::parse(R"([{"Sequence":{"id":"A","type_id":0}}])");
+    if (processor.value("type", "") != "TemplateProcessing" ||
+        processor.at("single") != single_sequence)
+        throw std::invalid_argument("xlstm tokenizer post-processor must preserve the prefix IDs");
+}
+
 bool is_added_supported(const nlohmann::json& token) {
     return !token.at("single_word").get<bool>() && !token.at("lstrip").get<bool>() &&
            !token.at("rstrip").get<bool>();
@@ -121,6 +135,7 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         throw std::invalid_argument("xlstm requires an NFC byte-level BPE tokenizer");
 
     validate_bpe(model);
+    validate_sequence_options(json);
     const auto& vocab_json = model.at("vocab");
     if (!vocab_json.is_object() || vocab_json.empty() || vocab_json.size() > decoded_.size())
         throw std::invalid_argument("xlstm tokenizer has an invalid BPE vocabulary");
