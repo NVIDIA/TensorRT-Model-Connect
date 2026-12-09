@@ -382,8 +382,8 @@ def build_engine(weights: _Weights, cfg: dict, *, precision: str, verbose: bool 
 
 def build(request, writer) -> None:
     """Build one DPT-Hybrid monocular-depth bundle."""
-    if request.task != "monocular_depth":
-        raise ValueError("dpt supports only task=monocular_depth")
+    if request.task != "image_to_relative_depth":
+        raise ValueError("dpt supports only task=image_to_relative_depth")
     if request.backend != "trt":
         raise ValueError("dpt supports only backend=trt")
     if request.dynamic_kv_cache:

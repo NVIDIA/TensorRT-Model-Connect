@@ -25,7 +25,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 FAMILY = "dpt"
-TASKS = frozenset({"monocular_depth"})
+TASKS = frozenset({"image_to_relative_depth"})
 PRECISIONS = frozenset({"fp32", "fp16"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
@@ -312,6 +312,19 @@ def _native(binary: Path, runtime_root: Path, bundle: Path, image_path: Path):
     return depth.reshape(height, width)
 
 
+def _sdk_depths(runtime_root: Path, bundle: Path, image, image_path: Path):
+    import numpy as np
+
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
+    for language in ("c", "cpp"):
+        consumer = build_dir / f"test_dpt_sdk_{language}"
+        output = image_path.with_suffix(f".{language}.f32")
+        command = [str(consumer), str(bundle), str(runtime_root), str(image_path), str(output)]
+        subprocess.run(command, check=True, timeout=3600)
+        record_evidence("commands", {"argv": command})
+        yield language, np.fromfile(output, dtype=np.float32).reshape(image.height, image.width)
+
+
 def _official(model_dir: Path):
     import torch
     from transformers import DPTForDepthEstimation, DPTImageProcessor
@@ -466,3 +479,8 @@ def test_e2e(case_name: str, request, tmp_path: Path, tmp_path_factory) -> None:
         reference = _reference(model_dir, image)
     with evidence_stage("compare"):
         _assert_parity(native, reference, image, case, tmp_path)
+        for language, sdk in _sdk_depths(runtime_root, bundle, image, image_path):
+            metrics = _depth_metrics(sdk, reference)
+            assert metrics["correlation"] >= case["min_depth_correlation"], (language, metrics)
+            assert metrics["max_error"] <= case["max_depth_relative_error"], (language, metrics)
+            assert metrics["mean_error"] <= case["max_mean_depth_relative_error"], (language, metrics)

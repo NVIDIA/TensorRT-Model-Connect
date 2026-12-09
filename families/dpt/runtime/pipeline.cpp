@@ -161,9 +161,28 @@ DptPipeline::DptPipeline(std::unique_ptr<ITrtModule> model, PreprocessConfig pre
     check_engine_io(*model_, preprocess_config_);
 }
 
-MonocularDepthResult DptPipeline::estimate_depth(const float* pixels, std::int32_t height,
-                                                 std::int32_t width) {
-    auto pixel_values = preprocess_image(pixels, height, width, preprocess_config_);
+internal::RelativeDepthResult DptPipeline::run(const internal::ImageToRelativeDepthRequest& request,
+                                               internal::ConfigView config) {
+    if (!config.empty())
+        throw std::invalid_argument("dpt has no runtime Config fields");
+    const auto& input = request.image;
+    const auto area = static_cast<std::uint64_t>(input.height) * input.width;
+    if (!input.data || !area || area > std::numeric_limits<std::int32_t>::max() / 4U ||
+        input.channels != 3)
+        throw std::invalid_argument("dpt requires a nonempty RGB image within its resize limits");
+    const auto height = static_cast<std::int32_t>(input.height);
+    const auto width = static_cast<std::int32_t>(input.width);
+    std::vector<float> pixel_values;
+    if (input.format == internal::ImageFormat::UInt8 && input.byte_size == area * 3) {
+        pixel_values = preprocess_rgb8(static_cast<const std::uint8_t*>(input.data), height, width,
+                                       preprocess_config_);
+    } else if (input.format == internal::ImageFormat::Float32 &&
+               input.byte_size == area * 3 * sizeof(float)) {
+        pixel_values = preprocess_image(static_cast<const float*>(input.data), height, width,
+                                        preprocess_config_);
+    } else {
+        throw std::invalid_argument("dpt requires contiguous UInt8 or Float32 RGB pixels");
+    }
 
     Tensor image;
     image.data = pixel_values.data();
@@ -184,16 +203,13 @@ MonocularDepthResult DptPipeline::estimate_depth(const float* pixels, std::int32
     if (!all_finite(engine_depth, engine_count))
         throw std::runtime_error("dpt engine produced a non-finite depth value");
 
-    MonocularDepthResult result;
-    result.height = height;
-    result.width = width;
     // post_process_depth_estimation: bicubic, align_corners=False, onto the
     // caller's image.
-    result.depth = resize_bicubic(engine_depth, preprocess_config_.input_image_h,
-                                  preprocess_config_.input_image_w, height, width);
-    if (!all_finite(result.depth.data(), result.depth.size()))
+    auto values = resize_bicubic(engine_depth, preprocess_config_.input_image_h,
+                                 preprocess_config_.input_image_w, height, width);
+    if (!all_finite(values.data(), values.size()))
         throw std::runtime_error("dpt depth map overflows float32 when resized to the image");
-    return result;
+    return {{std::move(values), input.height, input.width}};
 }
 
 } // namespace trtmc::dpt

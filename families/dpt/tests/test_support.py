@@ -75,11 +75,11 @@ def _backbone(**overrides) -> dict:
     return raw
 
 
-def test_model_type_resolves_to_monocular_depth():
+def test_model_type_resolves_to_image_to_relative_depth():
     support = describe(ModelMetadata(config={"model_type": "dpt"}, model_index={}))
     assert support is not None
-    assert support.tasks == ("monocular_depth",)
-    assert support.default_task == "monocular_depth"
+    assert support.tasks == ("image_to_relative_depth",)
+    assert support.default_task == "image_to_relative_depth"
     assert support.default_precision == "fp16"
 
 
@@ -87,7 +87,7 @@ def test_architecture_also_resolves():
     support = describe(ModelMetadata(config={"architectures": ["DPTForDepthEstimation"]},
                                      model_index={}))
     assert support is not None
-    assert support.default_task == "monocular_depth"
+    assert support.default_task == "image_to_relative_depth"
 
 
 def test_depth_anything_is_not_claimed():
