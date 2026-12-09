@@ -14,6 +14,7 @@ def test_primary_task_matches_the_semantic_runtime():
     # the prompt defines the labels, so there is no class vocabulary to report.
     assert support.tasks == ("image_text_to_boxes",)
     assert support.default_task == "image_text_to_boxes"
+    assert support.default_precision == "fp16"
 
 
 def test_architecture_also_resolves():
