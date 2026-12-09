@@ -1,0 +1,5 @@
+transformers==5.2.0
+huggingface-hub==1.21.0
+tokenizers==0.22.2
+numpy>=1.24,<2.5
+rjieba==0.2.2

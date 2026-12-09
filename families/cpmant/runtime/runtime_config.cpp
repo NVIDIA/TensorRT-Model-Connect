@@ -1,0 +1,90 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "families/cpmant/runtime/runtime_config.h"
+
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+
+namespace trtmc::cpmant {
+namespace {
+
+const std::set<std::string> kRuntimeFields{
+    "vocab_size", "num_hidden_layers", "num_attention_heads", "head_dim",     "max_cache_length",
+    "precision",  "prompt_length",     "bos_token_id",        "eos_token_id",
+};
+
+// A JSON integer inside [low, high]; checked before the conversion, so a fraction or an
+// out-of-range value is refused rather than truncated or wrapped.
+std::int32_t integer_in(const nlohmann::json& value, std::int64_t low, const char* name) {
+    const bool fits = (value.is_number_unsigned() &&
+                       value.get<std::uint64_t>() <=
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) &&
+                       static_cast<std::int64_t>(value.get<std::uint64_t>()) >= low) ||
+                      (value.is_number_integer() && !value.is_number_unsigned() &&
+                       value.get<std::int64_t>() >= low &&
+                       value.get<std::int64_t>() <= std::numeric_limits<std::int32_t>::max());
+    if (!fits)
+        throw std::runtime_error(std::string("CPM-Ant runtime.json '") + name +
+                                 "' must be an integer >= " + std::to_string(low));
+    return static_cast<std::int32_t>(value.get<std::int64_t>());
+}
+
+nlohmann::json parse_unique_object(std::string_view text) {
+    std::vector<std::unordered_set<std::string>> keys;
+    const auto reject_repeated_keys = [&](int, nlohmann::json::parse_event_t event,
+                                          nlohmann::json& parsed) {
+        if (event == nlohmann::json::parse_event_t::object_start)
+            keys.emplace_back();
+        else if (event == nlohmann::json::parse_event_t::object_end)
+            keys.pop_back();
+        else if (event == nlohmann::json::parse_event_t::key &&
+                 !keys.back().insert(parsed.get<std::string>()).second)
+            throw std::runtime_error("CPM-Ant runtime.json repeats the key '" +
+                                     parsed.get<std::string>() + "'");
+        return true;
+    };
+    try {
+        return nlohmann::json::parse(text.begin(), text.end(), reject_repeated_keys);
+    } catch (const nlohmann::json::exception& error) {
+        throw std::runtime_error(std::string("CPM-Ant runtime.json is not JSON: ") + error.what());
+    }
+}
+
+} // namespace
+
+RuntimeConfig parse_runtime_config(std::string_view text) {
+    const auto json = parse_unique_object(text);
+    if (!json.is_object())
+        throw std::runtime_error("CPM-Ant runtime.json must be an object");
+    std::set<std::string> fields;
+    for (const auto& item : json.items())
+        fields.insert(item.key());
+    if (fields != kRuntimeFields)
+        throw std::runtime_error("CPM-Ant runtime.json has an unexpected field set");
+    if (!json.at("precision").is_string() || json.at("precision").get<std::string>() != "fp32")
+        throw std::runtime_error("CPM-Ant runtime.json precision must be fp32");
+    RuntimeConfig config{
+        integer_in(json.at("vocab_size"), 1, "vocab_size"),
+        integer_in(json.at("num_hidden_layers"), 1, "num_hidden_layers"),
+        integer_in(json.at("num_attention_heads"), 1, "num_attention_heads"),
+        integer_in(json.at("head_dim"), 1, "head_dim"),
+        integer_in(json.at("max_cache_length"), 1, "max_cache_length"),
+        integer_in(json.at("prompt_length"), 1, "prompt_length"),
+        integer_in(json.at("bos_token_id"), 1, "bos_token_id"),
+        integer_in(json.at("eos_token_id"), 1, "eos_token_id"),
+    };
+    if (config.max_cache_length > 2048 || config.prompt_length >= config.max_cache_length ||
+        config.num_layers > 128 || config.num_heads > 128 || config.head_dim > 256 ||
+        config.vocab_size > 1000000 || config.eos_token_id >= config.vocab_size ||
+        config.bos_token_id >= config.vocab_size || config.bos_token_id == config.eos_token_id)
+        throw std::runtime_error("CPM-Ant runtime.json has invalid model dimensions or token IDs");
+    return config;
+}
+
+} // namespace trtmc::cpmant
