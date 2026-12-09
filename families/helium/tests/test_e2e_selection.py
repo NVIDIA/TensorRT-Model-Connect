@@ -85,3 +85,39 @@ def test_fail_when_selected_sibling_will_not_run(name, args, kwargs):
     mark = SimpleNamespace(name=name, args=args, kwargs=kwargs)
     request.session.items[1].iter_markers = lambda: iter([mark])
     _assert_unmatched(request)
+
+
+@pytest.fixture
+def hstu_request():
+    request = _request("hstu", "")
+    sibling = request.session.items[1]
+    sibling.path = Path("families/hstu/tests/test_e2e.py")
+    sibling.callspec = SimpleNamespace(id="hstu-base-fp16", params={"dlrm_case": "hstu-base-fp16"})
+    return request
+
+
+def test_model_only_selection_accepts_family_with_different_case_parameter(hstu_request):
+    with pytest.raises(pytest.skip.Exception, match="was not selected"):
+        _require_selected(CASE["name"], hstu_request)
+
+
+def test_family_match_does_not_bypass_exact_case_filter(hstu_request):
+    hstu_request.config.getoption = {
+        "--e2e-model": ["hstu"],
+        "--e2e-testcase": ["missing-case"],
+    }.get
+    _assert_unmatched(hstu_request)
+
+
+def test_combined_selection_accepts_pytest_case_id(hstu_request):
+    hstu_request.config.getoption = {
+        "--e2e-model": ["hstu"],
+        "--e2e-testcase": ["hstu-base-fp16"],
+    }.get
+    with pytest.raises(pytest.skip.Exception, match="was not selected"):
+        _require_selected(CASE["name"], hstu_request)
+
+
+def test_other_case_parameter_does_not_claim_an_unmatched_model_filter(hstu_request):
+    hstu_request.config.getoption = {"--e2e-model": ["helium-typo"]}.get
+    _assert_unmatched(hstu_request)

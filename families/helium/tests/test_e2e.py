@@ -63,16 +63,26 @@ def _require_selected(case_name, request):
             continue
         if not _can_run(item):
             continue
-        params = getattr(getattr(item, "callspec", None), "params", {})
-        collected_case = params.get("case_name")
-        if not isinstance(collected_case, str):
-            continue
         family = item.path.parent.parent.name
-        if testcase_filters and collected_case not in testcase_filters:
-            continue
-        if not model_filters or model_filters & {family, collected_case}:
+        if not testcase_filters and family in model_filters:
             pytest.skip(f"{case_name} was not selected")
-        if not testcase_filters and not matches_model and family != MANIFEST["family"]:
+        callspec = getattr(item, "callspec", None)
+        params = getattr(callspec, "params", {})
+        collected_ids = {
+            value
+            for value in (params.get("case_name"), getattr(callspec, "id", None))
+            if isinstance(value, str)
+        }
+        if testcase_filters and not testcase_filters & collected_ids:
+            continue
+        if not model_filters or model_filters & ({family} | collected_ids):
+            pytest.skip(f"{case_name} was not selected")
+        if (
+            isinstance(params.get("case_name"), str)
+            and not testcase_filters
+            and not matches_model
+            and family != MANIFEST["family"]
+        ):
             # Model-only aliases belong to the foreign module that collected
             # the runnable case. Joint filters require a positive match above.
             pytest.skip(f"{case_name} was not selected")
