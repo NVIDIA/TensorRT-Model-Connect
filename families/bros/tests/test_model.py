@@ -60,3 +60,14 @@ def test_rejects_checkpoint_geometry_that_runtime_cannot_load(tmp_path, field, v
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "bros", "document_tokens_to_token_and_pooled_features", "fp32")
     with pytest.raises(ValueError, match="runtime requires"):
         build(request, None)
+
+
+@pytest.mark.parametrize("key", ["attention_mask", "token_type_ids"])
+def test_reference_optional_token_inputs(key):
+    from families.bros.reference.adapter import _optional_token_inputs
+
+    assert dict(_optional_token_inputs({}, 2)) == dict(_optional_token_inputs({key: []}, 2)) == {}
+    assert dict(_optional_token_inputs({key: [1, 0]}, 2)) == {key: [1, 0]}
+    for invalid in ([1], "", {}, None):
+        with pytest.raises(ValueError, match=key):
+            dict(_optional_token_inputs({key: invalid}, 2))
