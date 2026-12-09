@@ -110,6 +110,17 @@ def _reference(model_dir, requests, limit):
     return expected
 
 
+def _native_helpers(native_build):
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", "test_git_task_contract"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for name in ("git_tokenizer", "test_git_sdk_cpp", "test_git_task_contract"):
+        helper = native_build / name
+        assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
@@ -121,10 +132,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "git"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    command = ["cmake", "--build", str(native_build), "--target", "test_git_task_contract"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": command})
-        subprocess.run(command, check=True, timeout=1800)
+    _native_helpers(native_build)
     _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
     from PIL import Image
