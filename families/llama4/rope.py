@@ -63,26 +63,46 @@ def text_rope_tables(tcfg: TextConfig, capacity: int) -> tuple[np.ndarray, np.nd
 
     rs = tcfg.rope_scaling
     if rs.rope_type == "llama3":
-        factor = np.float32(rs.factor)
-        low_f = np.float32(rs.low_freq_factor)
-        high_f = np.float32(rs.high_freq_factor)
-        old_ctx = np.float32(rs.original_max_position_embeddings)
+        factor = float(rs.factor)
+        low_f = float(rs.low_freq_factor)
+        high_f = float(rs.high_freq_factor)
+        old_ctx = float(rs.original_max_position_embeddings)
         if not all(
-            np.isfinite(v) and v > np.float32(0.0) for v in (factor, low_f, high_f, old_ctx)
+            np.isfinite(np.float32(v)) and np.float32(v) > np.float32(0.0)
+            for v in (factor, low_f, high_f, old_ctx)
         ):
             raise ValueError("Llama 4 rope_scaling parameters must be positive and finite in FP32")
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            low_wavelen = old_ctx / low_f
-            high_wavelen = old_ctx / high_f
+            low_wavelen = np.float32(old_ctx / low_f)
+            high_wavelen = np.float32(old_ctx / high_f)
+            # Match Transformers FP32 tensor ops with Python-float difference (high_f - low_f).
             wavelen = (np.float32(2.0 * math.pi) / inv_freq).astype(np.float32)
-            inv_freq_llama = np.where(wavelen > low_wavelen, inv_freq / factor, inv_freq)
-            if rs.high_freq_factor > rs.low_freq_factor:
-                smooth = (old_ctx / wavelen - low_f) / (high_f - low_f)
+            inv_freq_llama = np.where(
+                wavelen > low_wavelen,
+                (inv_freq / np.float32(factor)).astype(np.float32),
+                inv_freq,
+            )
+            if high_f > low_f:
+                delta = np.float32(high_f - low_f)
+                if not np.isfinite(delta) or delta <= np.float32(0.0):
+                    raise ValueError(
+                        "Llama 4 rope_scaling high_freq_factor - low_freq_factor underflowed in FP32"
+                    )
+                smooth = ((np.float32(old_ctx) / wavelen - np.float32(low_f)) / delta).astype(
+                    np.float32
+                )
                 smoothed = (
-                    np.float32(1.0) - smooth
-                ) * inv_freq_llama / factor + smooth * inv_freq_llama
+                    (np.float32(1.0) - smooth) * inv_freq_llama / np.float32(factor)
+                    + smooth * inv_freq_llama
+                ).astype(np.float32)
                 is_med = (~(wavelen < high_wavelen)) & (~(wavelen > low_wavelen))
                 inv_freq_llama = np.where(is_med, smoothed, inv_freq_llama)
+            else:
+                is_boundary = (~(wavelen < high_wavelen)) & (~(wavelen > low_wavelen))
+                if np.any(is_boundary):
+                    raise ValueError(
+                        "Llama 4 equal rope_scaling factors hit exact cutoff wavelength boundary"
+                    )
         inv_freq = inv_freq_llama.astype(np.float32)
         if not np.all(np.isfinite(inv_freq)) or np.any(inv_freq <= np.float32(0.0)):
             raise ValueError(

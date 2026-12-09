@@ -30,16 +30,231 @@ def _reject_nonfinite_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant is not allowed: {token!r}")
 
 
-def read_json(path: Path) -> dict[str, Any]:
-    """Read a JSON object while rejecting duplicate keys and NaN/Inf literals."""
+def _is_hex_digest(name: str) -> bool:
+    return len(name) in (40, 64) and all(c in "0123456789abcdef" for c in name)
+
+
+def _configured_hf_cache_roots() -> tuple[Path, ...]:
+    """Return canonical Hugging Face Hub cache roots configured for this process."""
+    import os
+
+    roots: list[Path] = []
+    if hub_cache := os.environ.get("HF_HUB_CACHE"):
+        roots.append(Path(hub_cache))
+    if hf_home := os.environ.get("HF_HOME"):
+        roots.append(Path(hf_home) / "hub")
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+
+        if HF_HUB_CACHE:
+            roots.append(Path(HF_HUB_CACHE))
+    except ImportError:
+        pass
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for r in roots:
+        if r.is_dir():
+            resolved = r.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(resolved)
+    return tuple(out)
+
+
+def _open_dir_nofollow(canonical_dir: Path) -> int:
+    """Open an absolute canonical directory by walking every component with O_NOFOLLOW."""
+    import os
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(canonical_dir.anchor or "/", os.O_RDONLY | o_dir)
+    try:
+        for part in canonical_dir.parts[1:]:
+            nxt = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_rel_nofollow(base_fd: int, parts: tuple[str, ...]) -> int:
+    """Walk ``parts`` relative to ``base_fd`` with O_NOFOLLOW (and O_NONBLOCK on leaf)."""
+    import os
+    import stat
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    cur_fd = base_fd
+    owned = False
+    try:
+        for name in parts[:-1]:
+            nxt = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            if owned:
+                os.close(cur_fd)
+            cur_fd = nxt
+            owned = True
+        leaf_fd = os.open(parts[-1], os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=cur_fd)
+    finally:
+        if owned:
+            os.close(cur_fd)
+    if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
+        os.close(leaf_fd)
+        raise ValueError(f"Llama 4 checkpoint entry {parts[-1]!r} is not a regular file")
+    return leaf_fd
+
+
+def open_checkpoint_fd(root: Path, filename: str, *, required: bool = True) -> int | None:
+    """Open a checkpoint file with O_NOFOLLOW at every component from a canonical root fd."""
+    import errno
+    import os
+
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Unsafe Llama 4 checkpoint filename: {filename!r}")
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    root_resolved = root.resolve()
+    root_fd = _open_dir_nofollow(root_resolved)
+    try:
+        try:
+            return _open_rel_nofollow(root_fd, (filename,))
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                if required:
+                    raise ValueError(f"Missing Llama 4 checkpoint file: {filename!r}") from exc
+                return None
+            if exc.errno != errno.ELOOP:
+                raise
+
+        # Only snapshots anchored inside a configured HF cache root may traverse blob symlinks.
+        cache_roots = _configured_hf_cache_roots()
+        if (
+            root_resolved.parent.name != "snapshots"
+            or len(root_resolved.parents) < 3
+            or not root_resolved.parents[1].name.startswith("models--")
+        ):
+            raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
+        cache_root = root_resolved.parents[2]
+        if cache_root not in cache_roots:
+            raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
+        link1 = os.readlink(filename, dir_fd=root_fd)
+        if not link1.startswith("../../blobs/"):
+            raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
+        digest = link1[len("../../blobs/") :]
+        if not _is_hex_digest(digest):
+            raise ValueError(f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}")
+
+        repo_name = root_resolved.parents[1].name
+        cache_fd = _open_dir_nofollow(cache_root)
+        try:
+            try:
+                return _open_rel_nofollow(cache_fd, (repo_name, "blobs", digest))
+            except OSError as exc:
+                if exc.errno != errno.ELOOP:
+                    raise ValueError(
+                        f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}"
+                    ) from exc
+
+            # Two-hop shared HF hub cache: models--*/blobs/<digest> -> ../../blobs/<2hex>/<digest2>.
+            repo_fd = os.open(repo_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cache_fd)
+            try:
+                blobs_fd = os.open("blobs", os.O_RDONLY | o_dir | o_nofollow, dir_fd=repo_fd)
+                try:
+                    link2 = os.readlink(digest, dir_fd=blobs_fd)
+                finally:
+                    os.close(blobs_fd)
+            finally:
+                os.close(repo_fd)
+            if not link2.startswith("../../blobs/"):
+                raise ValueError(
+                    f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}"
+                )
+            parts = link2[len("../../blobs/") :].split("/")
+            if (
+                len(parts) != 2
+                or len(parts[0]) != 2
+                or not _is_hex_digest(parts[1])
+                or not parts[1].startswith(parts[0])
+            ):
+                raise ValueError(
+                    f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}"
+                )
+            try:
+                return _open_rel_nofollow(cache_fd, ("blobs", parts[0], parts[1]))
+            except OSError as exc:
+                raise ValueError(
+                    f"Llama 4 checkpoint file escapes checkpoint directory: {filename!r}"
+                ) from exc
+        finally:
+            os.close(cache_fd)
+    finally:
+        os.close(root_fd)
+
+
+def read_checkpoint_bytes(
+    root: Path, filename: str, *, max_bytes: int, required: bool = True
+) -> bytes | None:
+    """Read a checkpoint file directly from a verified O_NOFOLLOW file descriptor."""
+    import os
+
+    fd = open_checkpoint_fd(root, filename, required=required)
+    if fd is None:
+        return None
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise ValueError(f"Llama 4 checkpoint file {filename!r} exceeds {max_bytes}-byte limit")
+    return data
+
+
+def read_json_bytes(raw_bytes: bytes, label: str) -> dict[str, Any]:
     data = json.loads(
-        path.read_text("utf-8"),
+        raw_bytes.decode("utf-8"),
         object_pairs_hook=_reject_duplicate_keys,
         parse_constant=_reject_nonfinite_constant,
     )
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in {path.name}")
+        raise ValueError(f"Expected JSON object in {label}")
     return data
+
+
+def read_checkpoint_json(
+    root: Path, filename: str, *, max_bytes: int = 16 << 20, required: bool = True
+) -> dict[str, Any] | None:
+    raw_bytes = read_checkpoint_bytes(root, filename, max_bytes=max_bytes, required=required)
+    if raw_bytes is None:
+        return None
+    return read_json_bytes(raw_bytes, filename)
+
+
+def read_json(path: Path, *, max_bytes: int = 16 << 20) -> dict[str, Any]:
+    """Read a bounded JSON object while rejecting duplicate keys and NaN/Inf literals."""
+    with path.open("rb") as f:
+        raw_bytes = f.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"Llama 4 JSON file {path.name} exceeds {max_bytes}-byte limit")
+    return read_json_bytes(raw_bytes, path.name)
 
 
 def _require_bool(obj: dict[str, Any], key: str, default: bool | None = None) -> bool:
@@ -216,6 +431,10 @@ class VisionConfig:
             raw, "pixel_shuffle_ratio", exclusive_min=0.0, default=0.5
         )
         inv = 1.0 / pixel_shuffle_ratio
+        if not math.isfinite(inv):
+            raise ValueError(
+                "Vision pixel_shuffle_ratio does not match exact reference shuffle geometry"
+            )
         shuffle_factor = int(round(inv))
         grid = image_size // patch_size
         if (
@@ -337,7 +556,16 @@ class TextConfig:
         )
         if num_heads % num_kv_heads != 0:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
-        head_dim = _require_int(raw, "head_dim", min_value=2, max_value=512, default=128)
+        if "head_dim" in raw and raw["head_dim"] is None:
+            if hidden_size % num_heads != 0:
+                raise ValueError(
+                    "Llama 4 text hidden_size must be divisible by num_attention_heads when head_dim is null"
+                )
+            head_dim = hidden_size // num_heads
+            if not 2 <= head_dim <= 512:
+                raise ValueError("Llama 4 inferred text head_dim must be in [2, 512]")
+        else:
+            head_dim = _require_int(raw, "head_dim", min_value=2, max_value=512, default=128)
         if head_dim % 2 != 0:
             raise ValueError("Llama 4 text head_dim must be even")
         num_experts_per_tok = _require_int(raw, "num_experts_per_tok", min_value=1, default=1)

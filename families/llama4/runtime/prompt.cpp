@@ -19,11 +19,72 @@ void push_id(std::vector<std::int32_t>& out, std::int32_t id, std::size_t budget
     out.push_back(id);
 }
 
-std::string_view trim_ascii_whitespace(std::string_view sv) {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())))
-        sv.remove_prefix(1);
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())))
-        sv.remove_suffix(1);
+bool is_unicode_whitespace(char32_t cp) {
+    if (cp <= 0x20U)
+        return cp == 0x09U || cp == 0x0AU || cp == 0x0BU || cp == 0x0CU || cp == 0x0DU ||
+               cp == 0x1CU || cp == 0x1DU || cp == 0x1EU || cp == 0x1FU || cp == 0x20U;
+    return cp == 0x0085U || cp == 0x00A0U || cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) ||
+           cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU || cp == 0x3000U;
+}
+
+bool decode_utf8_at(std::string_view sv, std::size_t pos, char32_t& cp, std::size_t& len) {
+    const unsigned char b0 = static_cast<unsigned char>(sv[pos]);
+    if (b0 < 0x80U) {
+        cp = b0;
+        len = 1;
+        return true;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && pos + 2 <= sv.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(sv[pos + 1]);
+        if ((b1 & 0xC0U) != 0x80U)
+            return false;
+        cp = (static_cast<char32_t>(b0 & 0x1FU) << 6) | static_cast<char32_t>(b1 & 0x3FU);
+        len = 2;
+        return cp >= 0x80U;
+    }
+    if ((b0 & 0xF0U) == 0xE0U && pos + 3 <= sv.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(sv[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(sv[pos + 2]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U)
+            return false;
+        cp = (static_cast<char32_t>(b0 & 0x0FU) << 12) | (static_cast<char32_t>(b1 & 0x3FU) << 6) |
+             static_cast<char32_t>(b2 & 0x3FU);
+        len = 3;
+        return cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU);
+    }
+    if ((b0 & 0xF8U) == 0xF0U && pos + 4 <= sv.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(sv[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(sv[pos + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(sv[pos + 3]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U)
+            return false;
+        cp = (static_cast<char32_t>(b0 & 0x07U) << 18) | (static_cast<char32_t>(b1 & 0x3FU) << 12) |
+             (static_cast<char32_t>(b2 & 0x3FU) << 6) | static_cast<char32_t>(b3 & 0x3FU);
+        len = 4;
+        return cp >= 0x10000U && cp <= 0x10FFFFU;
+    }
+    return false;
+}
+
+std::string_view trim_unicode_whitespace(std::string_view sv) {
+    while (!sv.empty()) {
+        char32_t cp = 0;
+        std::size_t len = 0;
+        if (!decode_utf8_at(sv, 0, cp, len) || !is_unicode_whitespace(cp))
+            break;
+        sv.remove_prefix(len);
+    }
+    while (!sv.empty()) {
+        std::size_t start = sv.size() - 1;
+        while (start > 0 && (static_cast<unsigned char>(sv[start]) & 0xC0U) == 0x80U)
+            --start;
+        char32_t cp = 0;
+        std::size_t len = 0;
+        if (!decode_utf8_at(sv, start, cp, len) || start + len != sv.size() ||
+            !is_unicode_whitespace(cp))
+            break;
+        sv.remove_suffix(len);
+    }
     return sv;
 }
 
@@ -155,21 +216,25 @@ EncodedPrompt encode_images_text_prompt(const internal::ImagesTextToTextRequest&
     };
     if (request.messages[0].role == internal::MessageRole::System) {
         const auto& sys = request.messages[0];
+        if (sys.parts.size() != 1)
+            throw std::invalid_argument(
+                "Llama 4 system message must contain exactly one text part");
+        const auto* text = std::get_if<internal::TextPartView>(&sys.parts[0]);
+        if (!text)
+            throw std::invalid_argument("Llama 4 system message accepts only a text part");
+        constexpr std::size_t kMaxRawSystemBytes = 16ULL << 20;
+        if (text->text.size() > kMaxRawSystemBytes)
+            throw std::invalid_argument("Llama 4 system message exceeds raw input limit");
         append_header_open(result.token_ids, tokenizer, ids, "system", max_prompt_tokens);
         const std::size_t remaining = max_prompt_tokens > result.token_ids.size()
                                           ? max_prompt_tokens - result.token_ids.size()
                                           : 0U;
-        std::string sys_text;
-        for (const auto& part : sys.parts) {
-            const auto* text = std::get_if<internal::TextPartView>(&part);
-            if (!text)
-                throw std::invalid_argument("Llama 4 system message accepts only text parts");
-            append_checked_text(sys_text, text->text, remaining,
-                                "Llama 4 system message contains a reserved special token");
-        }
-        const auto trimmed = trim_ascii_whitespace(sys_text);
+        const auto trimmed = trim_unicode_whitespace(text->text);
+        check_text_byte_bound(2U, trimmed.size(), remaining, max_tok_bytes);
         std::string sys_body("\n\n");
         sys_body.append(trimmed);
+        if (tokenizer.contains_added_token(sys_body))
+            throw std::invalid_argument("Llama 4 system message contains a reserved special token");
         tokenizer.encode_ordinary(sys_body, result.token_ids, max_prompt_tokens);
         push_id(result.token_ids, ids.eot, max_prompt_tokens);
         start_idx = 1;

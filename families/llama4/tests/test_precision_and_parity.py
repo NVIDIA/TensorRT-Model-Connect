@@ -366,6 +366,54 @@ def test_extreme_bf16_norm_and_attention_stay_finite():
     )["logits"]
     assert logits[0, 1].item() > logits[0, 0].item(), "Production FP32 LM head must break BF16 tie"
 
+    # Active Q/K attention with finite 1e20 operands whose un-clamped Q@K^T would overflow FP32.
+    raw_attn = _tiny_config_dict(chunk_size=4, floor_scale=4)
+    raw_attn["text_config"]["num_hidden_layers"] = 2
+    raw_attn["text_config"]["no_rope_layers"] = [0, 0]
+    raw_attn["text_config"]["use_qk_norm"] = False
+    raw_attn["text_config"]["moe_layers"] = []
+    raw_attn["text_config"]["intermediate_size_mlp"] = 16
+    cfg_attn = Llama4Config.from_dict(raw_attn)
+    attn_w = {k: np.zeros(sh, dtype=bf16) for k, sh in cfg_attn.weight_shapes().items()}
+    attn_w["language_model.model.layers.0.input_layernorm.weight"] = np.full(
+        (32,), 1e20, dtype=bf16
+    )
+    attn_w["language_model.model.layers.0.self_attn.q_proj.weight"] = np.eye(32, dtype=bf16)
+    attn_w["language_model.model.layers.0.self_attn.k_proj.weight"][:16, :16] = np.eye(
+        16, dtype=bf16
+    )
+    attn_w["language_model.model.layers.0.self_attn.v_proj.weight"][:16, :16] = np.eye(
+        16, dtype=bf16
+    )
+    attn_w["language_model.model.layers.0.self_attn.o_proj.weight"] = np.eye(32, dtype=bf16)
+
+    def define_attn(net):
+        g = Graph(net, lambda k: attn_w[k])
+        define_stage(g, cfg_attn.text, 0, 1, 8)
+        return g
+
+    attn_plan = _build_plan_bytes(
+        define_attn, lambda b, o: add_stage_profiles(b, o, cfg_attn.text, 8)
+    )
+    h_ext = torch.ones((2, 32), device="cuda", dtype=torch.bfloat16)
+    h_ext[1, 0] = 2.0
+    attn_out = _run_trt_plan(
+        attn_plan,
+        {
+            "hidden": h_ext,
+            "position_id": torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+            "cache_write_indices": torch.tensor([0], device="cuda", dtype=torch.int32),
+            "key_value_lengths": torch.tensor([2], device="cuda", dtype=torch.int32),
+            "key_positions": torch.arange(8, device="cuda", dtype=torch.int32),
+            "cache_k_0": torch.zeros((1, 2, 8, 8), device="cuda", dtype=torch.bfloat16),
+            "cache_v_0": torch.zeros((1, 2, 8, 8), device="cuda", dtype=torch.bfloat16),
+        },
+        profile_idx=0,
+    )["next_hidden"]
+    assert torch.isfinite(attn_out).all(), "Extreme active Q/K attention overflowed FP32"
+    attn_delta = (attn_out.float() - h_ext.float()).abs().max().item()
+    assert attn_delta > 1.0, f"Extreme attention contribution collapsed (delta={attn_delta})"
+
 
 @pytest.mark.gpu
 def test_dense_chunked_attention_boundary_and_negative_controls():

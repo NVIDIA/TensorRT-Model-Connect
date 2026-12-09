@@ -17,7 +17,9 @@ from .config import (
     DEFAULT_STAGE_LAYERS,
     Llama4Config,
     PreprocessorConfig,
-    read_json,
+    read_checkpoint_bytes,
+    read_checkpoint_json,
+    read_json_bytes,
 )
 
 if TYPE_CHECKING:
@@ -41,13 +43,10 @@ def _validate_tokenizer(
 ) -> tuple[bytes, dict[str, int], int, list[int]]:
     from tokenizers import Tokenizer, pre_tokenizers
 
-    tok_path = root / "tokenizer.json"
-    if not tok_path.is_file():
-        raise ValueError("Llama 4 checkpoint requires tokenizer.json")
-    source = tok_path.read_bytes()
-    if not source or len(source) > (128 << 20):
-        raise ValueError("Llama 4 tokenizer.json size exceeds supported 128 MiB limit")
-    raw = read_json(tok_path)
+    source = read_checkpoint_bytes(root, "tokenizer.json", max_bytes=128 << 20, required=True)
+    if not source:
+        raise ValueError("Llama 4 tokenizer.json must not be empty")
+    raw = read_json_bytes(source, "tokenizer.json")
     loaded = Tokenizer.from_str(source.decode("utf-8"))
     vocab = loaded.get_vocab()
     if not vocab or max(vocab.values()) >= cfg.text.vocab_size:
@@ -139,6 +138,8 @@ def _validate_tokenizer(
     base_vocab = model.get("vocab")
     if not isinstance(base_vocab, dict) or not base_vocab:
         raise ValueError("Llama 4 tokenizer.json requires a non-empty base vocab")
+    if any(not isinstance(k, str) or not k for k in base_vocab):
+        raise ValueError("Llama 4 tokenizer.json base vocab tokens must be non-empty strings")
     if any(type(v) is not int for v in base_vocab.values()):
         raise ValueError("Llama 4 tokenizer.json base vocab IDs must be integers")
     if set(base_vocab.values()) != set(range(len(base_vocab))):
@@ -226,37 +227,65 @@ def _validate_tokenizer(
     if special_ids["<|patch|>"] != cfg.image_token_index:
         raise ValueError("<|patch|> ID disagrees with image_token_index")
 
-    gen_path = root / "generation_config.json"
-    if not gen_path.is_file():
-        raise ValueError("Llama 4 checkpoint requires generation_config.json")
-    generation = read_json(gen_path)
-    if "bos_token_id" in generation and generation["bos_token_id"] != cfg.text.bos_token_id:
-        raise ValueError("generation_config.json bos_token_id disagrees with config.json")
+    generation = read_checkpoint_json(root, "generation_config.json", required=True)
+    assert generation is not None
+    if "bos_token_id" in generation:
+        if (
+            type(generation["bos_token_id"]) is not int
+            or generation["bos_token_id"] != cfg.text.bos_token_id
+        ):
+            raise ValueError("generation_config.json bos_token_id disagrees with config.json")
+    for key in (
+        "forced_bos_token_id",
+        "forced_eos_token_id",
+        "min_new_tokens",
+        "penalty_alpha",
+        "watermarking_config",
+    ):
+        if generation.get(key) is not None:
+            raise ValueError(f"Llama 4 does not support generation_config.json {key}")
     for key in (
         "suppress_tokens",
         "begin_suppress_tokens",
         "bad_words_ids",
-        "forced_bos_token_id",
-        "forced_eos_token_id",
-        "min_new_tokens",
+        "stop_strings",
         "exponential_decay_length_penalty",
-        "penalty_alpha",
     ):
         val = generation.get(key)
-        if val is not None and val != []:
+        if val is not None and (not isinstance(val, list) or len(val) != 0):
             raise ValueError(f"Llama 4 does not support generation_config.json {key}")
-    if generation.get("repetition_penalty", 1.0) != 1.0:
-        raise ValueError("Llama 4 does not support non-default repetition_penalty")
-    if generation.get("no_repeat_ngram_size", 0) != 0:
-        raise ValueError("Llama 4 does not support non-zero no_repeat_ngram_size")
-    if generation.get("encoder_no_repeat_ngram_size", 0) != 0:
-        raise ValueError("Llama 4 does not support non-zero encoder_no_repeat_ngram_size")
-    if generation.get("min_length", 0) != 0:
-        raise ValueError("Llama 4 does not support non-zero min_length")
-    if generation.get("diversity_penalty", 0.0) != 0.0:
-        raise ValueError("Llama 4 does not support non-zero diversity_penalty")
-    if generation.get("renormalize_logits", False) is not False:
+    seq_bias = generation.get("sequence_bias")
+    if seq_bias is not None and (not isinstance(seq_bias, dict) or len(seq_bias) != 0):
+        raise ValueError("Llama 4 does not support generation_config.json sequence_bias")
+    if "renormalize_logits" in generation and generation["renormalize_logits"] is not False:
         raise ValueError("Llama 4 does not support renormalize_logits=true")
+    for key, default_int in (
+        ("no_repeat_ngram_size", 0),
+        ("encoder_no_repeat_ngram_size", 0),
+        ("min_length", 0),
+        ("num_beams", 1),
+        ("num_beam_groups", 1),
+        ("num_return_sequences", 1),
+    ):
+        if key in generation:
+            v = generation[key]
+            if type(v) is not int or v != default_int:
+                raise ValueError(
+                    f"Llama 4 does not support non-default generation_config.json {key}"
+                )
+    for key, default_flt in (
+        ("repetition_penalty", 1.0),
+        ("diversity_penalty", 0.0),
+        ("typical_p", 1.0),
+        ("epsilon_cutoff", 0.0),
+        ("eta_cutoff", 0.0),
+    ):
+        if key in generation:
+            v = generation[key]
+            if type(v) not in (int, float) or float(v) != default_flt:
+                raise ValueError(
+                    f"Llama 4 does not support non-default generation_config.json {key}"
+                )
     raw_eos = generation.get("eos_token_id", list(cfg.text.eos_token_ids))
     eos_list = raw_eos if isinstance(raw_eos, list) else [raw_eos]
     if (
@@ -269,9 +298,8 @@ def _validate_tokenizer(
 
 
 def _validate_processor(root: Path, cfg: Llama4Config) -> PreprocessorConfig:
-    proc_path = root / "processor_config.json"
-    if proc_path.is_file():
-        proc = read_json(proc_path)
+    proc = read_checkpoint_json(root, "processor_config.json", required=False)
+    if proc is not None:
         if "patch_size" in proc:
             ps = proc["patch_size"]
             if type(ps) is not int or ps != cfg.vision.patch_size:
@@ -287,41 +315,18 @@ def _validate_processor(root: Path, cfg: Llama4Config) -> PreprocessorConfig:
                 )
         if proc.get("image_token", "<|image|>") != "<|image|>":
             raise ValueError("processor_config.json image_token must be '<|image|>'")
-    pre_path = root / "preprocessor_config.json"
-    if not pre_path.is_file():
-        raise ValueError("Llama 4 checkpoint requires preprocessor_config.json")
-    return PreprocessorConfig.from_dict(read_json(pre_path), cfg.vision.image_size)
-
-
-def _resolve_checkpoint_file(root: Path, filename: str) -> Path | None:
-    """Resolve a checkpoint notice file while preventing symlink escape outside the checkpoint or HF cache blobs."""
-    candidate = root / filename
-    if not candidate.is_file():
-        return None
-    resolved = candidate.resolve()
-    root_resolved = root.resolve()
-    if resolved.is_relative_to(root_resolved):
-        return resolved
-    if (
-        root.parent.name == "snapshots"
-        and len(root.parents) >= 2
-        and root.parents[1].name.startswith("models--")
-    ):
-        blobs_dir = root.parents[1] / "blobs"
-        if not blobs_dir.is_symlink() and blobs_dir.is_dir():
-            blobs_resolved = blobs_dir.resolve()
-            if resolved.parent == blobs_resolved:
-                return resolved
-    raise ValueError(f"Llama 4 checkpoint file {filename!r} escapes the checkpoint directory")
+    pre = read_checkpoint_json(root, "preprocessor_config.json", required=True)
+    assert pre is not None
+    return PreprocessorConfig.from_dict(pre, cfg.vision.image_size)
 
 
 def _checkpoint_notices(root: Path) -> dict[str, bytes]:
-    license_path = _resolve_checkpoint_file(root, "LICENSE")
-    if license_path is None:
+    max_notice_bytes = 4 << 20
+    license_bytes = read_checkpoint_bytes(
+        root, "LICENSE", max_bytes=max_notice_bytes, required=False
+    )
+    if license_bytes is None or not license_bytes.strip():
         raise ValueError("Llama 4 checkpoint must include a non-empty LICENSE file")
-    license_bytes = license_path.read_bytes()
-    if not license_bytes.strip():
-        raise ValueError("Llama 4 checkpoint LICENSE file must not be empty")
     notices: dict[str, bytes] = {
         "checkpoint-LICENSE.txt": license_bytes,
         "family-NOTICE.txt": Path(__file__).with_name("NOTICE").read_bytes(),
@@ -330,11 +335,9 @@ def _checkpoint_notices(root: Path) -> dict[str, bytes]:
         ("NOTICE", "checkpoint-NOTICE.txt"),
         ("USE_POLICY.md", "checkpoint-USE_POLICY.md"),
     ):
-        path = _resolve_checkpoint_file(root, filename)
-        if path is not None:
-            content = path.read_bytes()
-            if content.strip():
-                notices[section] = content
+        content = read_checkpoint_bytes(root, filename, max_bytes=max_notice_bytes, required=False)
+        if content is not None and content.strip():
+            notices[section] = content
     return notices
 
 
@@ -417,7 +420,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
 
     root = Path(request.model_dir)
-    cfg = Llama4Config.from_dict(read_json(root / "config.json"))
+    cfg_raw = read_checkpoint_json(root, "config.json", required=True)
+    assert cfg_raw is not None
+    cfg = Llama4Config.from_dict(cfg_raw)
     capacity = cfg.capacity(request.max_sequence_length)
     preprocessor = _validate_processor(root, cfg)
     tokenizer_bytes, special_ids, tokenizer_vocab_size, eos_ids = _validate_tokenizer(root, cfg)

@@ -176,6 +176,17 @@ def test_config_rejects_duplicate_keys_nonfinite_and_bad_types(tmp_path: Path):
     with pytest.raises(ValueError, match="attention_chunk_size"):
         Llama4Config.from_dict(raw_chunk)
 
+    raw_tiny_ratio = _sample_config_dict()
+    raw_tiny_ratio["vision_config"]["pixel_shuffle_ratio"] = 1e-310
+    with pytest.raises(ValueError, match="pixel_shuffle_ratio"):
+        Llama4Config.from_dict(raw_tiny_ratio)
+
+    # Explicit head_dim: null derives hidden_size // num_attention_heads (2560 // 40 = 64 != 128).
+    raw_null_hd = _sample_config_dict()
+    raw_null_hd["text_config"]["hidden_size"] = 2560
+    raw_null_hd["text_config"]["head_dim"] = None
+    assert Llama4Config.from_dict(raw_null_hd).text.head_dim == 64
+
 
 def test_omitted_vs_explicit_fields_match_reference_defaults():
     raw = _sample_config_dict()
@@ -339,8 +350,27 @@ def test_rope_and_nope_tables_match_transformers():
     with pytest.raises(ValueError, match="underflowed"):
         text_rope_tables(bad_scale_cfg.text, 16)
 
+    # Distinct factors that round to the same FP32 value must stay finite and match Transformers.
+    close_f = _sample_config_dict()
+    close_f["text_config"]["rope_scaling"] = {
+        "rope_type": "llama3",
+        "factor": 8.0,
+        "low_freq_factor": 0.15915493667125702,
+        "high_freq_factor": 0.159154937,
+        "original_max_position_embeddings": 1,
+    }
+    close_cos, close_sin = text_rope_tables(Llama4Config.from_dict(close_f).text, 8)
+    hf_close_rope = transformers.models.llama4.modeling_llama4.Llama4TextRotaryEmbedding(
+        transformers.Llama4Config(**close_f).text_config
+    )
+    close_pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    close_ref = hf_close_rope(torch.zeros((1, 8, 16)), close_pos)[0]
+    assert np.all(np.isfinite(close_cos)) and np.all(np.isfinite(close_sin))
+    np.testing.assert_allclose(close_cos, close_ref.real.numpy(), atol=1e-6, rtol=0)
+    np.testing.assert_allclose(close_sin, close_ref.imag.numpy(), atol=1e-6, rtol=0)
 
-def test_processor_and_tokenizer_template_rejections(tmp_path: Path):
+
+def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch):
     from families.llama4.model import O200K_SPLIT_PATTERN, _validate_processor, _validate_tokenizer
 
     cfg = Llama4Config.from_dict(_sample_config_dict())
@@ -488,3 +518,141 @@ def test_processor_and_tokenizer_template_rejections(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="BOS"):
         _validate_tokenizer(tmp_path, tiny_cfg)
+
+    # Reject non-empty sequence_bias in generation_config.json.
+    del tok_json["post_processor"]["processors"][1]["special_tokens"]["<|eot|>"]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tok_json), "utf-8")
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 256, "eos_token_id": [257], "sequence_bias": {"257": 1.0}}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="sequence_bias"):
+        _validate_tokenizer(tmp_path, tiny_cfg)
+
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 256, "eos_token_id": [257], "num_beams": 2}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="num_beams"):
+        _validate_tokenizer(tmp_path, tiny_cfg)
+
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": 256, "eos_token_id": [257], "stop_strings": ["END"]}),
+        "utf-8",
+    )
+    with pytest.raises(ValueError, match="stop_strings"):
+        _validate_tokenizer(tmp_path, tiny_cfg)
+
+    # Reject shard symlink escaping the checkpoint directory or pointing directly to unrelated shared blobs.
+    from families.llama4.checkpoint import CheckpointWeights
+    from families.llama4.config import read_checkpoint_bytes
+
+    np = pytest.importorskip("numpy")
+    outside = tmp_path / "outside_escape.safetensors"
+    outside.write_bytes(b"not-a-shard")
+    escape_dir = tmp_path / "escape_ckpt"
+    escape_dir.mkdir()
+    (escape_dir / "model.safetensors").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        CheckpointWeights(escape_dir, tiny_cfg)
+
+    fake_hub = tmp_path / "hub"
+    (fake_hub / "blobs").mkdir(parents=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(fake_hub))
+    secret = fake_hub / "blobs" / "unrelated.txt"
+    secret.write_text("unrelated", "utf-8")
+    snap_dir = fake_hub / "models--org--repo" / "snapshots" / "rev1"
+    snap_dir.mkdir(parents=True)
+    repo_blobs = fake_hub / "models--org--repo" / "blobs"
+    repo_blobs.mkdir(parents=True, exist_ok=True)
+    valid_d = "cd" + "1" * 62
+    (repo_blobs / valid_d).write_text("ok", "utf-8")
+    (snap_dir / "valid.txt").symlink_to(f"../../blobs/{valid_d}")
+    assert read_checkpoint_bytes(snap_dir, "valid.txt", max_bytes=64) == b"ok"
+
+    # Positive 2-hop shared HF hub blob chain: snapshots/rev1 -> repo blobs -> hub blobs/<2hex>/<digest2>.
+    shared_d1 = "ef" + "2" * 62
+    shared_d2 = "34" + "5" * 62
+    (fake_hub / "blobs" / "34").mkdir(parents=True, exist_ok=True)
+    (fake_hub / "blobs" / "34" / shared_d2).write_text("shared-ok", "utf-8")
+    (repo_blobs / shared_d1).symlink_to(f"../../blobs/34/{shared_d2}")
+    (snap_dir / "shared.txt").symlink_to(f"../../blobs/{shared_d1}")
+    assert read_checkpoint_bytes(snap_dir, "shared.txt", max_bytes=64) == b"shared-ok"
+
+    (snap_dir / "LICENSE").symlink_to("../../../blobs/unrelated.txt")
+    with pytest.raises(ValueError, match="escapes"):
+        read_checkpoint_bytes(snap_dir, "LICENSE", max_bytes=64)
+
+    # Reject symlinked 2-char prefix bucket directory inside hub blobs.
+    outside_dir = tmp_path / "outside_bucket"
+    outside_dir.mkdir(exist_ok=True)
+    d64 = "ab" + "0" * 62
+    (outside_dir / d64).write_text("escaped", "utf-8")
+    (fake_hub / "blobs" / "ab").symlink_to(outside_dir)
+    (repo_blobs / d64).symlink_to(f"../../blobs/ab/{d64}")
+    (snap_dir / "NOTICE").symlink_to(f"../../blobs/{d64}")
+    with pytest.raises(ValueError, match="escapes"):
+        read_checkpoint_bytes(snap_dir, "NOTICE", max_bytes=64)
+
+    # Standalone NumPy fallback path works without pre-importing ml_dtypes.
+    import subprocess
+    import sys
+
+    probe_dir = tmp_path / "np_bf16"
+    probe_dir.mkdir()
+    bf16_np = pytest.importorskip("ml_dtypes").bfloat16
+    from safetensors.numpy import save_file
+
+    small_raw = _sample_config_dict()
+    small_raw["vision_config"].update(
+        {
+            "hidden_size": 16,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "image_size": 28,
+            "patch_size": 14,
+            "projector_input_dim": 16,
+            "projector_output_dim": 16,
+            "vision_output_dim": 16,
+        }
+    )
+    small_raw["text_config"].update(
+        {
+            "vocab_size": 32,
+            "hidden_size": 16,
+            "intermediate_size": 16,
+            "intermediate_size_mlp": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "num_local_experts": 2,
+            "moe_layers": [0],
+            "no_rope_layers": [1],
+            "bos_token_id": 0,
+            "eos_token_id": [1],
+        }
+    )
+    small_raw.update({"boi_token_index": 2, "eoi_token_index": 3, "image_token_index": 4})
+    small_cfg = Llama4Config.from_dict(small_raw)
+    tensors = {k: np.zeros(sh, dtype=bf16_np) for k, sh in small_cfg.weight_shapes().items()}
+    tensors["language_model.model.embed_tokens.weight"][0, 0] = bf16_np(-1.5)
+    tensors["language_model.model.embed_tokens.weight"][0, 1] = bf16_np(3.25)
+    tensors["language_model.model.embed_tokens.weight"][0, 2] = bf16_np(0.125)
+    save_file(tensors, probe_dir / "model.safetensors")
+    (probe_dir / "config.json").write_text(json.dumps(small_raw), "utf-8")
+    probe_script = (
+        "import sys\n"
+        "sys.modules['torch'] = None\n"
+        "from pathlib import Path\n"
+        "from families.llama4.config import Llama4Config, read_json\n"
+        "from families.llama4.checkpoint import CheckpointWeights\n"
+        "p = Path(sys.argv[1])\n"
+        "w = CheckpointWeights(p, Llama4Config.from_dict(read_json(p / 'config.json')))\n"
+        "arr = w('language_model.model.embed_tokens.weight')\n"
+        "if arr.dtype.name != 'uint16' or arr.shape != (32, 16) or "
+        "tuple(int(x) for x in arr[0, :3]) != (0xBFC0, 0x4050, 0x3E00):\n"
+        "    raise SystemExit('BF16 bit pattern mismatch')\n"
+    )
+    subprocess.run([sys.executable, "-c", probe_script, str(probe_dir)], check=True)

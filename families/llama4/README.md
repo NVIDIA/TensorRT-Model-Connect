@@ -31,5 +31,6 @@ on a single GPU in native BF16 precision.
   `Llama4ImageProcessorFast`, and greedy decoding through the public C/C++
   `ImagesTextToText` Task SDK.
 
-Built with Llama. See [NOTICE](NOTICE) and the repository root `ASSET_LICENSES.md`
-for checkpoint, Unicode data, and test-asset license terms.
+Built with Llama. See the checkpoint's `LICENSE` (bundled as `checkpoint-LICENSE.txt`)
+for checkpoint license terms, [NOTICE](NOTICE) for third-party notices, and the
+repository root `ASSET_LICENSES.md` for test-asset license terms.

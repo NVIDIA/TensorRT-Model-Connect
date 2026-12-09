@@ -163,8 +163,16 @@ void test_self_checks() {
             "xyz should hit whole-piece vocab via ignore_merges without merges");
     require(tok.decode(ids, true) == "xyz", "decode roundtrip failed for xyz");
 
-    const auto pieces = o200k_split("don't it'\xC5\xBF 12345");
-    require(pieces.size() == 5, "o200k split mismatch on contraction + long-s + digits");
+    const std::string sample = "don't it'\xC5\xBF 12345";
+    const auto pieces = o200k_split(sample);
+    std::vector<std::string> got_pieces;
+    for (const auto& [start, end] : pieces)
+        got_pieces.emplace_back(sample.substr(start, end - start));
+    // Verify exact boundaries including the 3-digit split ("123", "45") so a 4-digit regression
+    // fails.
+    const std::vector<std::string> expected_pieces = {"don't", " it'\xC5\xBF", " ", "123", "45"};
+    require(got_pieces == expected_pieces,
+            "o200k split pieces mismatch on contraction + long-s + 3-digit split");
 
     threw = false;
     try {
@@ -276,6 +284,40 @@ void test_self_checks() {
                                    64, true);
     require(nl_encoded.token_ids == nl_ref, "leading newline must merge with header newlines");
     require(tok.special_token_id("<|patch|>") == sids.patch, "special_token_id lookup failed");
+
+    // System message trims Unicode whitespace (U+00A0) and applies token budget after trimming.
+    const std::string padded_sys = std::string(4096, ' ') + "\xC2\xA0hello\xC2\xA0";
+    trtmc::internal::ImagesTextPart sys_part[1] = {trtmc::internal::TextPartView{padded_sys}};
+    trtmc::internal::ImagesTextPart usr_part[1] = {trtmc::internal::TextPartView{"hello"}};
+    trtmc::internal::ImagesTextMessage sys_msgs[2] = {
+        {trtmc::internal::MessageRole::System, {sys_part, 1}},
+        {trtmc::internal::MessageRole::User, {usr_part, 1}},
+    };
+    const auto sys_enc = encode_images_text_prompt({{sys_msgs, 2}, {}}, tok, sids, pcfg, 64);
+    trtmc::internal::ImagesTextPart plain_sys_part[1] = {trtmc::internal::TextPartView{"hello"}};
+    trtmc::internal::ImagesTextMessage plain_sys_msgs[2] = {
+        {trtmc::internal::MessageRole::System, {plain_sys_part, 1}},
+        {trtmc::internal::MessageRole::User, {usr_part, 1}},
+    };
+    const auto plain_sys_enc =
+        encode_images_text_prompt({{plain_sys_msgs, 2}, {}}, tok, sids, pcfg, 64);
+    require(sys_enc.token_ids == plain_sys_enc.token_ids,
+            "system message Unicode trim + post-trim budget check failed");
+
+    // Multipart system message must be rejected explicitly to match pinned template.
+    trtmc::internal::ImagesTextPart multi_sys[2] = {trtmc::internal::TextPartView{"a"},
+                                                    trtmc::internal::TextPartView{"b"}};
+    trtmc::internal::ImagesTextMessage multi_sys_msgs[2] = {
+        {trtmc::internal::MessageRole::System, {multi_sys, 2}},
+        {trtmc::internal::MessageRole::User, {usr_part, 1}},
+    };
+    threw = false;
+    try {
+        (void)encode_images_text_prompt({{multi_sys_msgs, 2}, {}}, tok, sids, pcfg, 64);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "multipart system message must be rejected");
 }
 
 int run_cli_mode(int argc, char** argv) {
@@ -295,19 +337,29 @@ int run_cli_mode(int argc, char** argv) {
         std::cout << '\n';
         return 0;
     }
+    auto read_rgb_probe_file = [](const char* path, std::size_t h, std::size_t w) {
+        constexpr std::size_t kMaxProbeBytes = 256ULL << 20;
+        require(h > 0 && h <= 16384 && w > 0 && w <= 16384, "invalid RGB probe dimensions");
+        const std::size_t elems = h * w * 3U;
+        const std::size_t byte_len = elems * sizeof(float);
+        require(byte_len <= kMaxProbeBytes, "RGB probe exceeds 256 MiB limit");
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        require(f.is_open(), "unable to open RGB probe file");
+        const auto file_size = f.tellg();
+        require(file_size == static_cast<std::streamoff>(byte_len), "RGB probe file size mismatch");
+        f.seekg(0, std::ios::beg);
+        std::vector<float> pixels(elems);
+        f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(byte_len));
+        require(f.gcount() == static_cast<std::streamsize>(byte_len), "short read on RGB probe");
+        return pixels;
+    };
     if (mode == "--preprocess" && argc == 7) {
         const auto h = static_cast<std::size_t>(std::stoul(argv[3]));
         const auto w = static_cast<std::size_t>(std::stoul(argv[4]));
-        require(h > 0 && h <= 16384 && w > 0 && w <= 16384, "invalid RGB probe dimensions");
         PreprocessConfig cfg;
         cfg.tile_size = std::stoi(argv[5]);
         cfg.max_patches = std::stoi(argv[6]);
-        std::vector<float> pixels(h * w * 3);
-        const auto expected_bytes = static_cast<std::streamsize>(pixels.size() * sizeof(float));
-        std::ifstream f(argv[2], std::ios::binary);
-        f.read(reinterpret_cast<char*>(pixels.data()), expected_bytes);
-        require(f.gcount() == expected_bytes && f.peek() == std::char_traits<char>::eof(),
-                "RGB probe file size mismatch");
+        const auto pixels = read_rgb_probe_file(argv[2], h, w);
         const auto out = preprocess_image(pixels.data(), pixels.size(), h, w, cfg);
         std::cerr << out.ratio_h << ' ' << out.ratio_w << ' ' << out.num_tiles << '\n';
         std::cout.write(
@@ -325,19 +377,22 @@ int run_cli_mode(int argc, char** argv) {
         Tokenizer tok(json_str, vocab_size);
         const auto h = static_cast<std::size_t>(std::stoul(argv[5]));
         const auto w = static_cast<std::size_t>(std::stoul(argv[6]));
-        require(h > 0 && h <= 16384 && w > 0 && w <= 16384, "invalid prompt probe dimensions");
         PreprocessConfig pcfg;
         pcfg.tile_size = std::stoi(argv[7]);
         pcfg.max_patches = std::stoi(argv[8]);
         const int tokens_per_tile = std::stoi(argv[9]);
-        std::vector<float> pixels(h * w * 3);
-        const auto expected_bytes = static_cast<std::streamsize>(pixels.size() * sizeof(float));
-        std::ifstream pf(argv[4], std::ios::binary);
-        pf.read(reinterpret_cast<char*>(pixels.data()), expected_bytes);
-        require(pf.gcount() == expected_bytes && pf.peek() == std::char_traits<char>::eof(),
-                "prompt RGB probe file size mismatch");
+        const auto pixels = read_rgb_probe_file(argv[4], h, w);
+        constexpr std::size_t kMaxPromptProbeBytes = 16ULL << 20;
         std::string prompt_text;
-        std::getline(std::cin, prompt_text, '\0');
+        std::array<char, 65536> buf{};
+        while (std::cin.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+               std::cin.gcount() > 0) {
+            const auto got = static_cast<std::size_t>(std::cin.gcount());
+            require(prompt_text.size() <= kMaxPromptProbeBytes &&
+                        got <= kMaxPromptProbeBytes - prompt_text.size(),
+                    "prompt probe stdin exceeds 16 MiB limit");
+            prompt_text.append(buf.data(), got);
+        }
         PromptSpecialIds sids{
             tok.special_token_id("<|begin_of_text|>").value(),
             tok.special_token_id("<|header_start|>").value(),
