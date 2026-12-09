@@ -27,9 +27,18 @@ def _selection(config: pytest.Config, name: str) -> set[str]:
     }
 
 
+def _is_empty_param_placeholder(item: pytest.Item) -> bool:
+    iter_markers = getattr(item, "iter_markers", None)
+    if callable(iter_markers):
+        for mark in iter_markers("skip"):
+            if "empty parameter set" in str(mark.kwargs.get("reason", "")):
+                return True
+    return False
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Validate --e2e-testcase before -k/-m deselection against E2E test_e2e items only."""
+    """Validate --e2e-testcase before -k/-m deselection against non-empty test_e2e items."""
     cases = _selection(config, "--e2e-testcase")
     models = _selection(config, "--e2e-model")
     if not cases or models or not any(item.path == _E2E_FILE for item in items):
@@ -37,11 +46,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     known_ids = set(_LLAMA4_CASES)
     for item in items:
         if (
-            item.path.name == "test_e2e.py"
+            item.path != _E2E_FILE
+            and item.path.name == "test_e2e.py"
             and item.originalname == "test_e2e"
             and hasattr(item, "callspec")
+            and not _is_empty_param_placeholder(item)
             and item.callspec.id
-            and item.callspec.id != "NOTSET"
         ):
             known_ids.add(item.callspec.id)
     missing = cases - known_ids

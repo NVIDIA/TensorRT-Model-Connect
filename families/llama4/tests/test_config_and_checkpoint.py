@@ -720,12 +720,21 @@ def test_conftest_accepts_sibling_e2e_id_and_rejects_unknown_typo():
     llama4_item = SimpleNamespace(
         path=_E2E_FILE,
         originalname="test_e2e",
-        callspec=SimpleNamespace(id="NOTSET"),
+        callspec=SimpleNamespace(id="case_name0"),
     )
     sibling_e2e_item = SimpleNamespace(
         path=Path("families/clef/tests/test_e2e.py"),
         originalname="test_e2e",
         callspec=SimpleNamespace(id="clef-invoice"),
+        iter_markers=lambda _name=None: [],
+    )
+    sibling_empty_placeholder = SimpleNamespace(
+        path=Path("families/clef/tests/test_e2e.py"),
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="case0"),
+        iter_markers=lambda _name=None: [
+            SimpleNamespace(kwargs={"reason": "got empty parameter set ['case']"})
+        ],
     )
     host_param_item = SimpleNamespace(
         path=Path("families/timm_res2net/tests/test_model.py"),
@@ -740,6 +749,11 @@ def test_conftest_accepts_sibling_e2e_id_and_rejects_unknown_typo():
 
     # Valid sibling test_e2e.py ID is accepted during mixed collection.
     pytest_collection_modifyitems(_cfg("clef-invoice"), [llama4_item, sibling_e2e_item])
+    # Empty-parametrization placeholder IDs (e.g. pytest 7.3 case_name0 / case0) are rejected.
+    with pytest.raises(pytest.UsageError, match="case_name0"):
+        pytest_collection_modifyitems(_cfg("case_name0"), [llama4_item])
+    with pytest.raises(pytest.UsageError, match="case0"):
+        pytest_collection_modifyitems(_cfg("case0"), [llama4_item, sibling_empty_placeholder])
     # Unknown typo is rejected even when a sibling E2E item is collected.
     with pytest.raises(pytest.UsageError, match="clef-typo"):
         pytest_collection_modifyitems(_cfg("clef-typo"), [llama4_item, sibling_e2e_item])
