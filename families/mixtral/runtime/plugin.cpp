@@ -151,9 +151,17 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     DistributedRuntimeGroup group = initialize_tensor_parallel_group(config.tensor_parallel_size);
     DecoderModules modules;
     modules.distributed_owner = group.owner;
+    ModuleCreateOptions options;
+    if (config.tensor_parallel_size > 1) {
+        options.distributed_communicator = group.communicator;
+        options.distributed_owner = group.owner;
+    }
+    const std::string section = config.tensor_parallel_size > 1
+                                    ? "engine.rank" + std::to_string(group.rank) + ".plan"
+                                    : std::string("engine.plan");
     if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "mixtral decoder");
+        modules.decode = load_engine(context.backend, require_section(context.reader, section),
+                                     "mixtral decoder", options);
         return modules;
     }
     if (config.decoder_engine_layout == "split") {
@@ -164,14 +172,6 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
         return modules;
     }
 
-    ModuleCreateOptions options;
-    if (config.tensor_parallel_size > 1) {
-        options.distributed_communicator = group.communicator;
-        options.distributed_owner = group.owner;
-    }
-    const std::string section = config.tensor_parallel_size > 1
-                                    ? "engine.rank" + std::to_string(group.rank) + ".plan"
-                                    : std::string("engine.plan");
     const auto& plan = require_section(context.reader, section);
     auto dual = context.backend.create_dual_profile_modules(plan.data(), plan.size(), options);
     if (dual.decode == nullptr || !dual.decode->ok() || dual.prefill == nullptr ||
@@ -217,6 +217,8 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::mixtral
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("rebuild Mixtral bundles with the text_continuation Task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("mixtral does not support --kv-cache-size");
     return trtmc::mixtral::create(context);
