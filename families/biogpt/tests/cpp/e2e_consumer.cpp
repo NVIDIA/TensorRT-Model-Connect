@@ -22,9 +22,10 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(input);
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::ITextGeneration*>(model.get());
-        if (!task || std::string(task->task()) != "text_generation")
-            throw std::runtime_error("BioGPT must expose the abstract text generation Task");
         const trtmc::BundleReader bundle(argv[1]);
+        if (!task || bundle.info().task != task->task() ||
+            (bundle.info().task != "text_continuation" && bundle.info().task != "text_generation"))
+            throw std::runtime_error("BioGPT must retain its direct text-generation interface");
         const auto data = bundle.read_section("tokenizer.json");
         auto tokenizer = trtmc::biogpt::CreateBpeTokenizer(data.data(), data.size(), true);
         nlohmann::json results = nlohmann::json::array();

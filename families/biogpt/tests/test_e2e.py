@@ -177,7 +177,7 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["prompt"], *case["additional_prompts"], case["prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": prompts[0], "prompts": prompts})
     assert case["reference_precision"] == "fp32"
     from families.biogpt.tests.decoder_check import check_cached_decoder
@@ -185,15 +185,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_cached_decoder()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "biogpt"
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    command = ["cmake", "--build", str(native_build), "--target", "biogpt_tokenizer", "biogpt_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": command})
-        subprocess.run(command, check=True, timeout=1800)
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", "biogpt_e2e"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for name in ("biogpt_e2e", "biogpt_tokenizer", "test_biogpt_sdk"):
+        executable = native_build / name
+        assert executable.is_file() and os.access(executable, os.X_OK), executable
     with evidence_stage("tokenizer"):
         _check_native_tokenizer(model_dir, native_build, tmp_path)
-    binary = Path(os.environ["TRTMC_BINARY"])
+    binary = Path(os.environ["TRTMC_BINARY"]).resolve()
     assert (runtime / "libtrtmc_model_biogpt.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     consumer = native_build / "biogpt_e2e"
@@ -224,6 +228,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
+    inspected = subprocess.run([str(binary), "inspect", str(bundle)], check=True,
+                                 capture_output=True, text=True, timeout=30)
+    assert json.loads(inspected.stdout)["task"] == MANIFEST["task"]
     requests = tmp_path / "requests.json"
     requests.write_text(
         json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]} for text in prompts])
@@ -234,26 +241,37 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         native_env["LD_LIBRARY_PATH"] = os.pathsep.join(
             part for part in (str(runtime), native_env.get("LD_LIBRARY_PATH")) if part
         )
-        libraries = ("libtrtmc_runtime.so", "libtrtmc_core.so")
-        linkage = subprocess.run(
-            ["ldd", command[0]], check=True, capture_output=True, text=True, env=native_env, timeout=30
-        ).stdout
-        loaded = {}
-        for line in linkage.splitlines():
-            name, separator, target = line.strip().partition(" => ")
-            if separator and name in libraries:
-                loaded[name] = Path(target.rsplit(" (", 1)[0]).resolve()
-        for name in libraries:
-            expected_library = runtime / name
-            assert expected_library.is_file() and loaded.get(name) == expected_library.resolve(), (
-                name, loaded.get(name), expected_library
-            )
-        record_evidence("native_libraries", {name: str(path) for name, path in loaded.items()})
+        for helper, libraries in (
+            (consumer, ("libtrtmc_runtime.so", "libtrtmc_core.so")),
+            (native_build / "test_biogpt_sdk", ("libtrtmc_c.so.1", "libtrtmc_runtime.so", "libtrtmc_core.so")),
+        ):
+            linkage = subprocess.run(["ldd", str(helper)], check=True, capture_output=True,
+                                     text=True, env=native_env, timeout=30).stdout
+            loaded = {}
+            for line in linkage.splitlines():
+                name, separator, target = line.strip().partition(" => ")
+                if separator and name in libraries:
+                    loaded[name] = Path(target.rsplit(" (", 1)[0]).resolve()
+            for name in libraries:
+                expected_library = runtime / name
+                assert expected_library.is_file() and loaded.get(name) == expected_library.resolve(), (
+                    name, loaded.get(name), expected_library
+                )
+            record_evidence("native_libraries", {name: str(path) for name, path in loaded.items()})
         result = subprocess.run(
             command, check=True, text=True, capture_output=True, env=native_env, timeout=600
         )
         record_evidence("commands", {"argv": command})
         actual = json.loads(result.stdout.strip().splitlines()[-1])
+    with evidence_stage("sdk"):
+        public_requests = tmp_path / "sdk-requests.json"
+        public_requests.write_text(json.dumps([
+            {**row, "prompt": prompt, "max_new_tokens": case["max_new_tokens"]}
+            for prompt, row in zip(prompts, expected, strict=True)
+        ]))
+        command = [str(native_build / "test_biogpt_sdk"), str(bundle), str(runtime), str(public_requests)]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=600, env=native_env)
     record_evidence("native", {"text": actual[0]["text"] if actual else "", "requests": actual})
     with evidence_stage("compare"):
         assert len(actual) == len(expected)

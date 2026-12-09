@@ -1,10 +1,16 @@
 # BioGPT
 
 This family builds `microsoft/biogpt` revision
-`eb0d815e95434dc9e3b78f464e52b899bee7d923` for native `ITextGeneration`.
+`eb0d815e95434dc9e3b78f464e52b899bee7d923` for the public `text_continuation` v1.0 Task.
 The selected profile uses FP32, batch size one, tensor parallel size one,
 a 256-position default cache, and raw greedy generation. This leaves room
-for an input prompt with the public request default of 128 new tokens.
+for an input prompt with the original direct C++ interface’s 128-token request
+default. With the new C11 and C++17 Task and `trtmc run`, the default is 16;
+an explicit nonpositive signed 32-bit budget also selects 16. Pass 128 to
+request the direct interface’s default through the SDK. The SDK accepts UTF-8
+text or already-tokenized IDs, returns generated IDs and decoded text, and
+starts an empty prefix at the checkpoint BOS. Explicit `text_generation`
+builds and existing legacy bundles retain the original interface.
 Prompts are limited to 64 KiB of UTF-8 input before Moses and BPE processing.
 The tokenized prompt and requested generation must also fit the bundle cache.
 A non-blocking CUDA stream orders decoder work, token uploads, and logit

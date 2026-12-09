@@ -25,6 +25,12 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (json.at("schema_version").get<int>() != 1)
         throw std::invalid_argument("biogpt unsupported runtime schema");
     biogpt::Config config;
+    config.primary_task = context.reader.info().task;
+    if (config.primary_task != "text_generation" &&
+        config.primary_task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument(
+            "BioGPT requires a text continuation or legacy generation bundle");
+
     config.vocab_size = json.at("vocab_size");
     config.num_layers = json.at("num_layers");
     config.kv_width = json.at("kv_width");
