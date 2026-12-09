@@ -140,7 +140,7 @@ def build(request, writer, native_build) -> None:
     adapter = EDGE_DISPATCH.get(key)
     if routed_only:
         adapter = None
-        if edge_llm.selected_release() == "0.12.0" and (
+        if edge_llm.selected_release() in {"0.12.0", "0.12.1"} and (
                 key in EDGE_DISPATCH or key == ("linux", "aarch64", 103, "nvfp4")):
             adapter = edge_llm.prepare
     # New original-weight profiles must not opt into the legacy SDK.
@@ -149,12 +149,17 @@ def build(request, writer, native_build) -> None:
     )
     if (adapter is None and (original_target or key in {("linux", "aarch64", 103, "int4"),
                                                       ("linux", "aarch64", 103, "nvfp4")})
-            and edge_llm.selected_release() == "0.12.0"):
+            and edge_llm.selected_release() in {"0.12.0", "0.12.1"}):
         # These routes need the 0.12 SDK; prepare verifies the installed
         # architectures and exact native CUDA/TensorRT tuple before using it.
         adapter = edge_llm.prepare
+    # The patch includes Blackwell datacenter MoE kernels. As on SM103,
+    # prepare still verifies the exact native SDK and immutable checkpoint layout.
+    if adapter is None and key == ("linux", "aarch64", 100, "nvfp4"):
+        if edge_llm.selected_release() == "0.12.1":
+            adapter = edge_llm.prepare
     execution = getattr(request, "execution", None)
-    if execution is not None and execution.variant == "jetspec" and edge_llm.selected_release() != "0.12.0":
+    if execution is not None and execution.variant == "jetspec" and edge_llm.selected_release() not in {"0.12.0", "0.12.1"}:
         adapter = None  # JetSpec is a 0.12 Edge ABI; keep the requested native draft.
     if adapter is None:
         native_build(request, writer)
