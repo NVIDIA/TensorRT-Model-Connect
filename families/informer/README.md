@@ -2,7 +2,7 @@
 
 This family owns `huggingface/informer-tourism-monthly` at revision
 `da30269a25658b3626dda20a94c9bf6b765f1b13`. It implements the
-`conditional_time_series_forecast` Task with FP32 TensorRT execution.
+`series_and_covariates_to_point_forecast` v1.0 Task with FP32 TensorRT execution.
 
 The profile accepts 61 univariate historical values, 61 × 2 past time features,
 24 × 2 known future time features, and one static category ID in [0, 365].
@@ -17,6 +17,8 @@ with seed 0 supplies the published ProbSparse key-sampling draws for every
 forecast. These input-independent draws become engine constants. Query sparsity,
 top-query selection and context updates execute in TensorRT.
 
+The C11 and C++17 results own a row-major 24×1 forecast and horizon offsets 1 through 24. Rebuild older `conditional_time_series_forecast` bundles.
+
 The output is a deterministic 24-step point forecast. Each autoregressive step
 uses the original Student-T head's conditional mean as its prediction and feeds
 that mean into the next step. This profile does not produce Monte Carlo samples
@@ -26,7 +28,7 @@ published causal and cross-attention topology without a persistent KV cache.
 
 ```bash
 python -m tensorrt_model_connect build /path/to/informer-tourism-monthly \
-  -o informer.bundle --family informer --task conditional_time_series_forecast \
+  -o informer.bundle --family informer --task series_and_covariates_to_point_forecast \
   --precision fp32 --max-sequence-length 61
 trtmc forecast-conditioned informer.bundle --input request.json \
   --runtime-root /path/to/runtime

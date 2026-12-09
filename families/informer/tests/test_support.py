@@ -8,5 +8,5 @@ def test_owner():
     family, support = resolve_family(
         ModelMetadata(config={"model_type": "informer"}, model_index={})
     )
-    assert family == "informer" and support.default_task == "conditional_time_series_forecast"
+    assert family == "informer" and support.default_task == "series_and_covariates_to_point_forecast"
     assert describe(ModelMetadata(config={"model_type": "bert"}, model_index={})) is None

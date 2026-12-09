@@ -300,11 +300,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("informer does not support dynamic_kv_cache")
     if (
-        request.task != "conditional_time_series_forecast"
+        request.task != "series_and_covariates_to_point_forecast"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("informer requires FP32 conditional_time_series_forecast with backend=trt")
+        raise ValueError("informer requires FP32 series_and_covariates_to_point_forecast with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

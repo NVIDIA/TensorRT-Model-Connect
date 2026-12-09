@@ -9,6 +9,9 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ISeriesAndCovariatesToPointForecast::kTask)
+        throw std::invalid_argument(
+            "informer requires a series_and_covariates_to_point_forecast bundle");
     if (context.kv_cache_size_bytes)
         throw std::invalid_argument("informer does not support --kv-cache-size");
     auto section = [&](const std::string& name) {
