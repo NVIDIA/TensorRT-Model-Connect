@@ -131,7 +131,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "git"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
     _native_helpers(native_build)
     _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
