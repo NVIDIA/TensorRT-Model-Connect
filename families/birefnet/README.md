@@ -1,6 +1,12 @@
 # BiRefNet
 
-This family builds BiRefNet (`ZhengPeng7/BiRefNet_lite`) for `segmentation` as
+BiRefNet exposes `image_to_semantic_segmentation` through the C11 and C++17 Task SDKs.
+Pass a contiguous FP32 RGB image in [0, 1] to get an original-resolution binary
+label map (0 for background and 1 for foreground). Rebuild older `segmentation`
+bundles to use this Task. The CLI command remains `trtmc segment`.
+
+
+This family builds BiRefNet (`ZhengPeng7/BiRefNet_lite`) for `image_to_semantic_segmentation` as
 one TensorRT engine: a Swin-T backbone run at full and half resolution, then a
 convolutional decoder with deformable-convolution ASPP blocks and gating
 convolutions. Input 1024 x 1024, batch 1, fp16 or fp32 (the manifest uses

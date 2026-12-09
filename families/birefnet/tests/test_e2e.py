@@ -19,7 +19,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "birefnet"
-TASKS = frozenset({"segmentation"})
+TASKS = frozenset({"image_to_semantic_segmentation"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
@@ -300,3 +300,17 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_mask_views(actual, expected, tmp_path / "mask-views")
     with evidence_stage("compare"):
         _assert_parity(actual, expected, case)
+
+    # Run the C11 consumer independently of the native CLI's C++17 wrapper.
+    import numpy as np
+    from PIL import Image
+
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    rgb = np.asarray(Image.open(_asset(case["test_image"])).convert("RGB"), dtype=np.float32) / 255
+    raw, labels = tmp_path / "sdk-input.f32", tmp_path / "sdk-labels.i32"
+    rgb.tofile(raw)
+    height, width = rgb.shape[:2]
+    subprocess.run([str(native_build / "test_birefnet_sdk_c"), str(bundle), str(runtime_root), str(raw),
+                    str(height), str(width), str(labels)], check=True, timeout=600)
+    mask = np.fromfile(labels, dtype=np.int32)
+    _assert_parity({"height": height, "width": width, "mask": mask.tolist()}, expected, case)

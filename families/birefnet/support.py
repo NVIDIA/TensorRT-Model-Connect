@@ -8,6 +8,6 @@ from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
     architectures=("BiRefNet",),
-    tasks=("segmentation",),
-    default_task="segmentation",
+    tasks=("image_to_semantic_segmentation",),
+    default_task="image_to_semantic_segmentation",
 )
