@@ -124,8 +124,10 @@ class Pipeline final : public IModel, public ITextToAudio {
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
-    if (context.kv_cache_size_bytes != 0 || context.reader.info().task != "text_to_audio")
-        throw std::invalid_argument("ACE-Step implements text_to_audio without a KV cache");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("ace_step does not support --kv-cache-size");
+    if (context.reader.info().task != "text_to_audio")
+        throw std::invalid_argument("ACE-Step implements text_to_audio only");
     const auto require = [&](const char* name) {
         const auto* section = context.reader.find_section(name);
         if (section == nullptr || section->length == 0)

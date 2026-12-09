@@ -100,7 +100,8 @@ def _validate_snapshot(root: Path) -> None:
                 raise ValueError(f"unsupported ACE-Step checkpoint setting {file}:{name}")
 
 
-def _validate_request(request) -> None:
+def build(request, writer) -> None:
+    """Serialize conditioner, one Euler step, and the stereo VAE decoder."""
     if (request.task, request.backend, request.precision) != ("text_to_audio", "trt", "bf16"):
         raise ValueError("ACE-Step XL Turbo requires text_to_audio, trt, and bf16")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
@@ -113,7 +114,9 @@ def _validate_request(request) -> None:
         raise ValueError("ACE-Step XL Turbo uses a 256-token caption profile")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("ACE-Step XL Turbo has no quantized or per-layer precision variants")
-    if request.dynamic_kv_cache or any(
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("ace_step does not support dynamic_kv_cache")
+    if any(
         value is not None
         for value in (
             request.image_height,
@@ -125,10 +128,6 @@ def _validate_request(request) -> None:
     ):
         raise ValueError("unsupported ACE-Step XL Turbo build option")
 
-
-def build(request, writer) -> None:
-    """Serialize conditioner, one Euler step, and the stereo VAE decoder."""
-    _validate_request(request)
     root = Path(request.model_dir)
     _validate_snapshot(root)
     from tokenizers import Tokenizer

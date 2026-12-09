@@ -47,7 +47,7 @@ class SupportTest(unittest.TestCase):
             family, support = resolve_family(load_model_metadata(root))
         self.assertEqual(family, "ace_step")
         self.assertEqual(support.tasks, ("text_to_audio",))
-        self.assertEqual(support.default_task, "text_to_audio")
+        assert support.default_task == "text_to_audio"
         self.assertEqual(support.default_precision, "bf16")
 
     def test_pipeline_name_without_required_components_is_not_supported(self):

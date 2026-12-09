@@ -44,6 +44,7 @@ class Graph:
             1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
         )
         self.config = self.builder.create_builder_config()
+        self.config.builder_optimization_level = 3
         self.config.clear_flag(trt.BuilderFlag.TF32)
         self.config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 24 << 30)
         self.anchors: list[np.ndarray] = []

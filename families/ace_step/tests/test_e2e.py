@@ -19,9 +19,6 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _ROOT = Path(__file__).parent
 _NAME = "acestep-xl-turbo-bf16"
 _MANIFEST = json.loads((_ROOT / "manifests" / f"{_NAME}.json").read_text(encoding="utf-8"))
-_LIMITS = json.loads((_ROOT / "thresholds" / f"{_NAME}.json").read_text(encoding="utf-8"))[
-    "threshold_overrides"
-]
 
 
 def pytest_generate_tests(metafunc):
@@ -143,11 +140,13 @@ def test_e2e(case, checkpoint_and_bundle, tmp_path):
     source = _ROOT / "data" / case["prompt_file"]
     prompt = source.read_text(encoding="utf-8").removesuffix("\n")
     seed = case["seed"]
+    threshold_file = _ROOT / "thresholds" / f"{case['name']}.json"
+    limits = json.loads(threshold_file.read_text(encoding="utf-8"))["threshold_overrides"]
     record_evidence(
         "inputs", {"caption_file": source, "prompt": prompt, "seed": seed, "seconds": 30}
     )
     record_evidence("manifest", _MANIFEST)
-    record_evidence("thresholds", _LIMITS)
+    record_evidence("thresholds", limits)
 
     native_path = tmp_path / "native.wav"
     reference_path = tmp_path / "reference.wav"
@@ -183,8 +182,8 @@ def test_e2e(case, checkpoint_and_bundle, tmp_path):
         assert np.isfinite(native).all() and np.isfinite(reference).all()
         actual = native.astype(np.float64).ravel()
         expected = reference.astype(np.float64).ravel()
-        assert np.sqrt(np.mean(actual**2)) >= _LIMITS["waveform_rms_min"]
-        assert np.sqrt(np.mean(expected**2)) >= _LIMITS["waveform_rms_min"]
+        assert np.sqrt(np.mean(actual**2)) >= limits["waveform_rms_min"]
+        assert np.sqrt(np.mean(expected**2)) >= limits["waveform_rms_min"]
         cosine = float(
             np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected))
         )
@@ -194,15 +193,15 @@ def test_e2e(case, checkpoint_and_bundle, tmp_path):
                 "cosine",
                 cosine,
                 ">=",
-                _LIMITS["waveform_cosine_min"],
-                cosine >= _LIMITS["waveform_cosine_min"],
+                limits["waveform_cosine_min"],
+                cosine >= limits["waveform_cosine_min"],
             ),
             (
                 "relative_l2",
                 relative_l2,
                 "<=",
-                _LIMITS["waveform_relative_l2_max"],
-                relative_l2 <= _LIMITS["waveform_relative_l2_max"],
+                limits["waveform_relative_l2_max"],
+                relative_l2 <= limits["waveform_relative_l2_max"],
             ),
         )
         record_evidence(
