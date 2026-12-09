@@ -8,8 +8,9 @@
 #include "families/lfm3/runtime/inference_state.h"
 #include "families/lfm3/runtime/sampler.h"
 #include "families/lfm3/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -28,15 +29,17 @@ struct Lfm3TextGenConfig {
     std::string chat_template_format;
 };
 
-class Lfm3TextGenerationPipeline final : public ITextGeneration {
+class Lfm3TextGenerationPipeline final : public internal::IModel,
+                                         public internal::ITextContinuation {
   public:
     Lfm3TextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                std::unique_ptr<Lfm3InferenceState> state, Lfm3TextGenConfig config,
                                cudaStream_t stream, std::shared_ptr<ITokenizer> tokenizer = nullptr,
                                std::string model_id = "");
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-    int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
 
     struct GenerationResult {
         std::vector<int32_t> token_ids;
@@ -65,6 +68,7 @@ class Lfm3TextGenerationPipeline final : public ITextGeneration {
     cudaStream_t stream_{nullptr};
     std::shared_ptr<ITokenizer> tokenizer_;
     std::string model_id_;
+    std::vector<internal::ConfigField> fields_;
     const float* logits_device_ptr_{nullptr};
 };
 

@@ -6,6 +6,7 @@
 #include "families/lfm3/runtime/pipeline.h"
 
 #include "families/lfm3/runtime/chat_templates.h"
+#include "families/lfm3/runtime/task_config.h"
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
@@ -42,6 +43,9 @@ Lfm3TextGenerationPipeline::Lfm3TextGenerationPipeline(std::unique_ptr<ITrtModul
                                                        std::string model_id)
     : decoder_(std::move(decoder)), state_(std::move(state)), config_(std::move(config)),
       stream_(stream), tokenizer_(std::move(tokenizer)), model_id_(std::move(model_id)) {
+    fields_.assign(std::begin(lfm3::generation_fields), std::end(lfm3::generation_fields));
+    fields_.insert(fields_.end(), std::begin(lfm3::native_sampling_fields),
+                   std::end(lfm3::native_sampling_fields));
     normalize_eos_ids(config_);
     if (!decoder_ || !decoder_->ok())
         throw std::runtime_error("Lfm3TextGenerationPipeline: invalid decoder module");
@@ -75,10 +79,29 @@ Lfm3TextGenerationPipeline::encode_prompt(const std::string& prompt,
     return ids;
 }
 
-TextResult Lfm3TextGenerationPipeline::generate(const std::string& prompt,
-                                                const TextGenerationConfig& cfg) {
-    const auto input_ids = encode_prompt(prompt, cfg);
+std::vector<internal::TaskInstance> Lfm3TextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, {fields_.data(), fields_.size()})};
+}
+
+TextResult Lfm3TextGenerationPipeline::run(const internal::TextContinuationRequest& request,
+                                           internal::ConfigView options) {
+    const auto cfg = lfm3::generation_config(options, {fields_.data(), fields_.size()}, true);
+    if (cfg.eos_token_id >= config_.vocab_size)
+        throw internal::ConfigError("LFM3 EOS token outside checkpoint vocabulary");
+    const auto* text = std::get_if<std::string_view>(&request.prefix);
     const int32_t max_new_tokens = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 128;
+    const auto capacity = state_->max_length();
+    if (max_new_tokens > capacity)
+        throw internal::ConfigError("LFM3 generation exceeds bundle capacity");
+    if (!tokenizer_)
+        throw std::runtime_error("LFM3 requires a tokenizer for generated text");
+    auto input_ids = text ? encode_prompt(std::string(*text), cfg)
+                          : lfm3::raw_prefix(std::get<Span<const std::int32_t>>(request.prefix),
+                                             static_cast<std::size_t>(capacity - max_new_tokens),
+                                             config_.vocab_size, cfg.use_chat_template);
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](int id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("LFM3 input token outside the checkpoint vocabulary");
     const auto params = lfm3_sampling_params_from_config(cfg, config_.id_eos_ids);
     auto generated = generate_from_ids(input_ids, max_new_tokens, params);
 

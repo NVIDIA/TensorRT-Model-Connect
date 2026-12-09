@@ -898,8 +898,8 @@ def build(request: "LFM3BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("lfm3 does not support max_batch_size")
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
-    if request.task != "text_generation":
-        raise ValueError("lfm3 supports only task=text_generation")
+    if request.task != "text_continuation":
+        raise ValueError("lfm3 supports only task=text_continuation")
     model_dir = Path(request.model_dir)
     config = _load_config(model_dir)
     resolved = validate_dense_lfm3_config(config)

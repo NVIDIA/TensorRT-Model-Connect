@@ -32,7 +32,7 @@ std::filesystem::path write_tokenizer_bundle(std::string_view tokenizer_json) {
     const auto path = std::filesystem::temp_directory_path() /
                       ("trtmc-lfm3-byte-" + std::to_string(getpid()) + ".bundle");
     const std::string header =
-        R"({"format":1,"family":"lfm3","task":"text_generation","backend":"trt","sections":{"tokenizer.json":{"offset":0,"length":)" +
+        R"({"format":1,"family":"lfm3","task":"text_continuation","backend":"trt","sections":{"tokenizer.json":{"offset":0,"length":)" +
         std::to_string(tokenizer_json.size()) + "}}}";
     const unsigned char magic[8] = {'B', 'U', 'N', 'D', 'L', 'E', '\x01', '\0'};
     std::ofstream output(path, std::ios::binary);
