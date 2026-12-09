@@ -455,15 +455,24 @@ def resolve_config(model_dir: str | Path) -> MgpstrBundleConfig:
     return resolved
 
 
-def _gpt2_byte_unicode_chars() -> set[str]:
-    chars: set[str] = set()
-    extra = 256
+def _gpt2_canonical_byte_tokens() -> tuple[str, ...]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    extra = 0
     for byte in range(256):
-        printable = (33 <= byte <= 126) or (161 <= byte <= 172) or (174 <= byte <= 255)
-        chars.add(chr(byte if printable else extra))
-        if not printable:
+        if byte not in bs:
+            bs.append(byte)
+            cs.append(256 + extra)
             extra += 1
-    return chars
+    return tuple(chr(c) for c in cs)
+
+
+def _gpt2_byte_unicode_chars() -> set[str]:
+    return set(_gpt2_canonical_byte_tokens())
 
 
 def _parse_id_map(source: Path | bytes, expected_size: int, label: str) -> tuple[str, ...]:
@@ -508,9 +517,10 @@ def resolve_vocabularies(
     bpe_tokens = _parse_id_map(gpt2_vocab, cfg.num_bpe_labels, "GPT-2 vocab.json")
     if bpe_tokens[BPE_EOS_ID] != BPE_EOS_TOKEN or bpe_tokens[BPE_EOT_ID] != BPE_EOT_TOKEN:
         raise ValueError("mgp_str BPE vocab does not match GPT-2 EOS / EOT token IDs")
-    allowed_bpe_chars = _gpt2_byte_unicode_chars()
-    if not allowed_bpe_chars.issubset(bpe_tokens[:BPE_EOT_ID]):
-        raise ValueError("mgp_str BPE vocab is missing required byte-level tokens")
+    canon_bytes = _gpt2_canonical_byte_tokens()
+    if bpe_tokens[: len(canon_bytes)] != canon_bytes:
+        raise ValueError("mgp_str BPE vocab 0..255 does not match canonical GPT-2 byte order")
+    allowed_bpe_chars = set(canon_bytes)
     for idx, token in enumerate(bpe_tokens[:BPE_EOT_ID]):
         if not set(token).issubset(allowed_bpe_chars):
             raise ValueError(
@@ -535,7 +545,8 @@ def resolve_vocabularies(
         len(wp_lines) != cfg.num_wordpiece_labels
         or len(set(wp_lines)) != len(wp_lines)
         or "" in wp_lines
-        or wp_lines[WP_EOS_ID] != WP_EOS_TOKEN
+        or wp_lines[0] != "[PAD]"
+        or wp_lines[100:104] != ["[UNK]", "[CLS]", WP_EOS_TOKEN, "[MASK]"]
         or any(len(line.encode("utf-8")) > MAX_TOKEN_BYTES for line in wp_lines)
     ):
         raise ValueError("mgp_str WordPiece vocab does not match BERT uncased layout")
@@ -545,6 +556,137 @@ def resolve_vocabularies(
         bpe_tokens=bpe_tokens,
         wp_tokens=tuple(wp_lines),
     )
+
+
+def validate_bpe_tokenizer_bundle(
+    files: dict[str, bytes], expected_bpe_tokens: tuple[str, ...]
+) -> None:
+    """Cross-check GPT-2 config.json, vocab.json, merges.txt, tokenizer.json, and tokenizer_config.json."""
+    cfg_json = parse_json_object_bytes(files["config.json"], "gpt2/config.json")
+    if cfg_json.get("model_type") != "gpt2":
+        raise ValueError("mgp_str gpt2/config.json requires model_type='gpt2'")
+    tok_cfg = parse_json_object_bytes(files["tokenizer_config.json"], "gpt2/tokenizer_config.json")
+    for key in ("eos_token", "bos_token", "unk_token"):
+        if key in tok_cfg and tok_cfg[key] != BPE_EOT_TOKEN:
+            raise ValueError(
+                f"mgp_str gpt2/tokenizer_config.json {key} must equal {BPE_EOT_TOKEN!r}"
+            )
+    parsed_bpe = _parse_id_map(files["vocab.json"], len(expected_bpe_tokens), "gpt2/vocab.json")
+    if parsed_bpe != expected_bpe_tokens:
+        raise ValueError("mgp_str gpt2/vocab.json does not match resolved BPE tokens")
+    token_to_id = {tok: idx for idx, tok in enumerate(expected_bpe_tokens)}
+
+    raw_merges = files["merges.txt"]
+    if b"\x00" in raw_merges or len(raw_merges) > MAX_VOCAB_FILE_BYTES:
+        raise ValueError("mgp_str gpt2/merges.txt is oversized or contains raw NUL")
+    try:
+        merge_lines = [
+            ln
+            for ln in raw_merges.decode("utf-8").splitlines()
+            if ln and not ln.startswith("#version:")
+        ]
+    except UnicodeDecodeError as error:
+        raise ValueError("mgp_str gpt2/merges.txt is not valid UTF-8") from error
+    expected_merge_count = len(expected_bpe_tokens) - 257
+    if len(merge_lines) != expected_merge_count:
+        raise ValueError(
+            f"mgp_str gpt2/merges.txt count {len(merge_lines)} != expected {expected_merge_count}"
+        )
+    for idx, line in enumerate(merge_lines):
+        parts = line.split(" ")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"mgp_str gpt2/merges.txt invalid merge at line {idx}")
+        left_id = token_to_id.get(parts[0])
+        right_id = token_to_id.get(parts[1])
+        target_id = 256 + idx
+        if (
+            left_id is None
+            or right_id is None
+            or left_id >= target_id
+            or right_id >= target_id
+            or expected_bpe_tokens[target_id] != parts[0] + parts[1]
+        ):
+            raise ValueError(
+                f"mgp_str gpt2/merges.txt merge {idx} does not construct BPE id {target_id}"
+            )
+
+    tok_json = parse_json_object_bytes(files["tokenizer.json"], "gpt2/tokenizer.json")
+    model_obj = tok_json.get("model")
+    if not isinstance(model_obj, dict) or model_obj.get("type") not in (None, "BPE"):
+        raise ValueError("mgp_str gpt2/tokenizer.json requires a BPE model object")
+    if model_obj.get("vocab") != token_to_id:
+        raise ValueError("mgp_str gpt2/tokenizer.json model.vocab disagrees with vocab.json")
+    raw_tok_merges = model_obj.get("merges")
+    if not isinstance(raw_tok_merges, list):
+        raise ValueError("mgp_str gpt2/tokenizer.json missing model.merges list")
+    norm_tok_merges = [
+        f"{m[0]} {m[1]}"
+        if isinstance(m, list) and len(m) == 2 and all(isinstance(p, str) for p in m)
+        else m
+        for m in raw_tok_merges
+    ]
+    if norm_tok_merges != merge_lines:
+        raise ValueError("mgp_str gpt2/tokenizer.json model.merges disagrees with merges.txt")
+    for entry in tok_json.get("added_tokens") or ():
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("id")) is not int
+            or not 0 <= entry["id"] < len(expected_bpe_tokens)
+            or expected_bpe_tokens[entry["id"]] != entry.get("content")
+        ):
+            raise ValueError("mgp_str gpt2/tokenizer.json added_tokens disagrees with vocab.json")
+
+
+def validate_wp_tokenizer_bundle(
+    files: dict[str, bytes], expected_wp_tokens: tuple[str, ...]
+) -> None:
+    """Cross-check BERT config.json, vocab.txt, tokenizer.json, and tokenizer_config.json."""
+    cfg_json = parse_json_object_bytes(files["config.json"], "bert/config.json")
+    if cfg_json.get("model_type") != "bert":
+        raise ValueError("mgp_str bert/config.json requires model_type='bert'")
+    tok_cfg = parse_json_object_bytes(files["tokenizer_config.json"], "bert/tokenizer_config.json")
+    if tok_cfg.get("do_lower_case") is not True:
+        raise ValueError("mgp_str bert/tokenizer_config.json requires do_lower_case=true")
+
+    raw_wp = files["vocab.txt"]
+    if b"\x00" in raw_wp or len(raw_wp) > MAX_VOCAB_FILE_BYTES:
+        raise ValueError("mgp_str bert/vocab.txt is oversized or contains raw NUL")
+    wp_lines = tuple(raw_wp.decode("utf-8").removesuffix("\n").split("\n"))
+    if wp_lines != expected_wp_tokens:
+        raise ValueError("mgp_str bert/vocab.txt does not match resolved WordPiece tokens")
+    for idx, tok in enumerate(expected_wp_tokens):
+        if not (tok.startswith("[") and tok.endswith("]")) and tok != tok.lower():
+            raise ValueError(
+                f"mgp_str bert/vocab.txt uncased token at id {idx} contains uppercase characters"
+            )
+    token_to_id = {tok: idx for idx, tok in enumerate(expected_wp_tokens)}
+
+    tok_json = parse_json_object_bytes(files["tokenizer.json"], "bert/tokenizer.json")
+    model_obj = tok_json.get("model")
+    if (
+        not isinstance(model_obj, dict)
+        or model_obj.get("type") not in (None, "WordPiece")
+        or "merges" in model_obj
+        or model_obj.get("unk_token") != "[UNK]"
+        or model_obj.get("continuing_subword_prefix") != "##"
+    ):
+        raise ValueError("mgp_str bert/tokenizer.json requires a WordPiece model object")
+    if model_obj.get("vocab") != token_to_id:
+        raise ValueError("mgp_str bert/tokenizer.json model.vocab disagrees with vocab.txt")
+    want_special = {0: "[PAD]", 100: "[UNK]", 101: "[CLS]", 102: "[SEP]", 103: "[MASK]"}
+    seen_special: dict[int, str] = {}
+    for entry in tok_json.get("added_tokens") or ():
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("id")) is not int
+            or not 0 <= entry["id"] < len(expected_wp_tokens)
+            or expected_wp_tokens[entry["id"]] != entry.get("content")
+        ):
+            raise ValueError("mgp_str bert/tokenizer.json added_tokens disagrees with vocab.txt")
+        if entry["id"] in want_special:
+            seen_special[entry["id"]] = entry["content"]
+    if seen_special and seen_special != want_special:
+        raise ValueError("mgp_str bert/tokenizer.json special added_tokens layout is invalid")
 
 
 def expected_weight_shapes(cfg: MgpstrBundleConfig) -> dict[str, tuple[int, ...]]:

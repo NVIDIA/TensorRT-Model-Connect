@@ -20,25 +20,25 @@ from families.mgp_str.tests import common as e2e_common
 from tensorrt_model_connect import BuildRequest
 
 
-def _gpt2_full_vocab() -> dict[str, int]:
-    vocab: dict[str, int] = {}
-    vocab["!"] = 0
-    vocab['"'] = 1
-    vocab["#"] = 2
-    next_id = 3
-    extra = 256
-    for byte in range(256):
-        printable = (33 <= byte <= 126) or (161 <= byte <= 172) or (174 <= byte <= 255)
-        ch = chr(byte if printable else extra)
-        if not printable:
-            extra += 1
-        if ch not in vocab:
-            vocab[ch] = next_id
+def _gpt2_full_vocab_and_merges() -> tuple[dict[str, int], list[tuple[str, str]]]:
+    base_tokens = list(cfg_mod._gpt2_canonical_byte_tokens())
+    vocab: dict[str, int] = {tok: idx for idx, tok in enumerate(base_tokens)}
+    merges: list[tuple[str, str]] = []
+    next_id = len(base_tokens)
+    for i in range(200):
+        left = base_tokens[i]
+        for j in range(250):
+            right = base_tokens[j]
+            vocab[left + right] = next_id
             next_id += 1
-    while next_id < 50256:
-        vocab[f"tok_{next_id}"] = next_id
-        next_id += 1
+            merges.append((left, right))
+    assert next_id == 50256 and len(merges) == 50000
     vocab["<|endoftext|>"] = 50256
+    return vocab, merges
+
+
+def _gpt2_full_vocab() -> dict[str, int]:
+    vocab, _ = _gpt2_full_vocab_and_merges()
     return vocab
 
 
@@ -585,41 +585,52 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
     (ext_dir / "bert").mkdir(parents=True)
     (ext_dir / "gpt2" / "added_tokens.json").write_text('{"<injected>": 99999}', encoding="utf-8")
 
-    gpt2_vocab_dict = _gpt2_full_vocab()
-    gpt2_bytes = json.dumps(gpt2_vocab_dict).encode("utf-8")
-    gpt2_tok_json = Tokenizer(BPE(vocab=gpt2_vocab_dict, merges=[])).to_str().encode("utf-8")
+    gpt2_vocab_dict, gpt2_merges = _gpt2_full_vocab_and_merges()
+    gpt2_bytes = json.dumps(gpt2_vocab_dict, ensure_ascii=False).encode("utf-8")
+    gpt2_merges_bytes = (
+        "#version: 0.2\n" + "\n".join(f"{a} {b}" for a, b in gpt2_merges) + "\n"
+    ).encode("utf-8")
+    gpt2_tok_json = (
+        Tokenizer(BPE(vocab=gpt2_vocab_dict, merges=gpt2_merges)).to_str().encode("utf-8")
+    )
 
     bert_bytes = _bert_full_vocab().encode("utf-8")
     wp_lines = bert_bytes.decode("utf-8").removesuffix("\n").split("\n")
     wp_vocab_dict = {tok: idx for idx, tok in enumerate(wp_lines)}
     bert_tok_json = (
-        Tokenizer(WordPiece(vocab=wp_vocab_dict, unk_token="[UNK]")).to_str().encode("utf-8")
+        Tokenizer(WordPiece(vocab=wp_vocab_dict, unk_token="[UNK]", continuing_subword_prefix="##"))
+        .to_str()
+        .encode("utf-8")
     )
 
     bpe_payloads = {
         "config.json": b'{"model_type": "gpt2"}',
         "vocab.json": gpt2_bytes,
-        "merges.txt": b"#version: 0.2\n",
+        "merges.txt": gpt2_merges_bytes,
         "tokenizer.json": gpt2_tok_json,
-        "tokenizer_config.json": b'{"tokenizer_class": "GPT2Tokenizer"}',
+        "tokenizer_config.json": b'{"model_max_length": 1024}',
     }
     wp_payloads = {
         "config.json": b'{"model_type": "bert"}',
         "vocab.txt": bert_bytes,
         "tokenizer.json": bert_tok_json,
-        "tokenizer_config.json": b'{"tokenizer_class": "BertTokenizer", "do_lower_case": true}',
+        "tokenizer_config.json": b'{"do_lower_case": true, "model_max_length": 512}',
     }
     fake_sizes = {}
+    fake_bpe_sizes = {}
+    fake_wp_sizes = {}
     for fn, payload in bpe_payloads.items():
         (ext_dir / "gpt2" / fn).write_bytes(payload)
         fake_sizes[f"gpt2/{fn}"] = len(payload)
+        fake_bpe_sizes[fn] = len(payload)
     for fn, payload in wp_payloads.items():
         (ext_dir / "bert" / fn).write_bytes(payload)
         fake_sizes[f"bert/{fn}"] = len(payload)
+        fake_wp_sizes[fn] = len(payload)
 
     monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_BYTES", fake_sizes)
-    monkeypatch.setattr(model_mod, "BPE_VOCAB_BYTES", fake_sizes["gpt2/vocab.json"])
-    monkeypatch.setattr(model_mod, "WP_VOCAB_BYTES", fake_sizes["bert/vocab.txt"])
+    monkeypatch.setattr(model_mod, "PINNED_BPE_FILE_BYTES", fake_bpe_sizes)
+    monkeypatch.setattr(model_mod, "PINNED_WP_FILE_BYTES", fake_wp_sizes)
     monkeypatch.delenv("TRTMC_MGP_STR_CHECKPOINT_DIR", raising=False)
     monkeypatch.setenv("TRTMC_MGP_STR_MODEL_DIR", str(ext_dir))
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor_cache"))
@@ -657,6 +668,103 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
         )
     )
     assert built_bundle.is_file()
+    import struct
+
+    with built_bundle.open("rb") as fh:
+        assert fh.read(8) == b"BUNDLE\x01\x00"
+        (hlen,) = struct.unpack("<Q", fh.read(8))
+        bheader = json.loads(fh.read(hlen).decode("utf-8"))
+        psec = bheader["sections"]["vocabulary_provenance.json"]
+        fh.seek(16 + hlen + int(psec["offset"]))
+        prov_json = json.loads(fh.read(int(psec["length"])).decode("utf-8"))
+    assert prov_json["bpe"]["source"] == "colocated_model_dir"
+    assert prov_json["wp"]["source"] == "colocated_model_dir"
+
+    # Same-byte-length ID swap in BERT vocab.txt on disk must fail through BOTH resolve_checkpoint and public_build.
+    swapped_wp = list(wp_lines)
+    swapped_wp[2000], swapped_wp[2001] = swapped_wp[2001], swapped_wp[2000]
+    swapped_wp_bytes = ("\n".join(swapped_wp) + "\n").encode("utf-8")
+    assert len(swapped_wp_bytes) == len(bert_bytes)
+    (ext_dir / "bert" / "vocab.txt").write_bytes(swapped_wp_bytes)
+    with pytest.raises(ValueError, match="disagrees with vocab.txt"):
+        e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_bad_wp")
+    (ext_dir / "bert" / "vocab.txt").write_bytes(bert_bytes)
+
+    bad_wp_coloc = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_bad_wp_build")
+    (bad_wp_coloc / "bert" / "vocab.txt").write_bytes(swapped_wp_bytes)
+    with pytest.raises(ValueError, match="disagrees with vocab.txt"):
+        public_build(
+            BuildRequest(
+                model_dir=bad_wp_coloc,
+                output_path=tmp_path / "bad_wp.bundle",
+                family="mgp_str",
+                task="images_text_to_text",
+                precision="fp32",
+            )
+        )
+
+    # Same-byte-length ID swap in BOTH GPT-2 vocab.json and tokenizer.json on disk must fail through BOTH entry points.
+    bpe_tokens_list = list(cfg_mod._parse_id_map(gpt2_bytes, 50257, "gpt2"))
+    t_a, t_b = bpe_tokens_list[1000], bpe_tokens_list[1200]
+    swapped_bpe_dict = dict(gpt2_vocab_dict)
+    swapped_bpe_dict[t_a], swapped_bpe_dict[t_b] = swapped_bpe_dict[t_b], swapped_bpe_dict[t_a]
+    swapped_bpe_bytes = json.dumps(swapped_bpe_dict, ensure_ascii=False).encode("utf-8")
+    assert len(swapped_bpe_bytes) == len(gpt2_bytes)
+    swapped_bpe_tok = (
+        Tokenizer(BPE(vocab=swapped_bpe_dict, merges=gpt2_merges)).to_str().encode("utf-8")
+    )
+    bad_bpe_sizes = dict(fake_sizes, **{"gpt2/tokenizer.json": len(swapped_bpe_tok)})
+    monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_BYTES", bad_bpe_sizes)
+    monkeypatch.setattr(
+        model_mod,
+        "PINNED_BPE_FILE_BYTES",
+        dict(fake_bpe_sizes, **{"tokenizer.json": len(swapped_bpe_tok)}),
+    )
+    (ext_dir / "gpt2" / "vocab.json").write_bytes(swapped_bpe_bytes)
+    (ext_dir / "gpt2" / "tokenizer.json").write_bytes(swapped_bpe_tok)
+    with pytest.raises(ValueError, match="merges.txt"):
+        e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_bad_bpe")
+    (ext_dir / "gpt2" / "vocab.json").write_bytes(gpt2_bytes)
+    (ext_dir / "gpt2" / "tokenizer.json").write_bytes(gpt2_tok_json)
+    monkeypatch.setattr(prep_mod, "PINNED_EXTERNAL_FILE_BYTES", fake_sizes)
+    monkeypatch.setattr(model_mod, "PINNED_BPE_FILE_BYTES", fake_bpe_sizes)
+
+    bad_bpe_coloc = e2e_common.resolve_checkpoint(
+        manifest, work_dir=tmp_path / "work_bad_bpe_build"
+    )
+    (bad_bpe_coloc / "gpt2" / "vocab.json").write_bytes(swapped_bpe_bytes)
+    (bad_bpe_coloc / "gpt2" / "tokenizer.json").write_bytes(swapped_bpe_tok)
+    monkeypatch.setattr(
+        model_mod,
+        "PINNED_BPE_FILE_BYTES",
+        dict(fake_bpe_sizes, **{"tokenizer.json": len(swapped_bpe_tok)}),
+    )
+    with pytest.raises(ValueError, match="merges.txt"):
+        public_build(
+            BuildRequest(
+                model_dir=bad_bpe_coloc,
+                output_path=tmp_path / "bad_bpe.bundle",
+                family="mgp_str",
+                task="images_text_to_text",
+                precision="fp32",
+            )
+        )
+    monkeypatch.setattr(model_mod, "PINNED_BPE_FILE_BYTES", fake_bpe_sizes)
+
+    # Incomplete colocated directory (missing tokenizer.json) must fail in build().
+    incomplete_ckpt = _write_checkpoint(tmp_path / "incomplete_coloc", with_weights=True)
+    (incomplete_ckpt / "gpt2").mkdir()
+    (incomplete_ckpt / "gpt2" / "vocab.json").write_bytes(gpt2_bytes)
+    with pytest.raises(FileNotFoundError, match="incomplete colocated tokenizer directory"):
+        public_build(
+            BuildRequest(
+                model_dir=incomplete_ckpt,
+                output_path=tmp_path / "inc.bundle",
+                family="mgp_str",
+                task="images_text_to_text",
+                precision="fp32",
+            )
+        )
 
     # Separately verify load_pinned_processor isolates allowlisted files even if an extra sidecar sits in the overlay.
     (resolved_dir / "gpt2" / "added_tokens.json").write_text(

@@ -228,6 +228,23 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
     seen_bpe.reserve(bpe_tokens.size());
     std::array<bool, 256> seen_single_byte{};
     seen_single_byte.fill(false);
+    std::array<std::uint8_t, 256> canon_byte_for_id{};
+    {
+        std::size_t idx = 0;
+        auto push_printable = [&](int lo, int hi) {
+            for (int b = lo; b <= hi; ++b)
+                canon_byte_for_id[idx++] = static_cast<std::uint8_t>(b);
+        };
+        push_printable(33, 126);
+        push_printable(161, 172);
+        push_printable(174, 255);
+        for (int b = 0; b < 256; ++b) {
+            const bool printable =
+                (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            if (!printable)
+                canon_byte_for_id[idx++] = static_cast<std::uint8_t>(b);
+        }
+    }
     for (std::size_t i = 0; i < bpe_tokens.size(); ++i) {
         if (bpe_tokens[i].empty() || bpe_tokens[i].size() > kMaxTokenBytes ||
             !seen_bpe.insert(bpe_tokens[i]).second)
@@ -242,6 +259,10 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
         if (!mapped)
             throw std::invalid_argument("mgp_str BPE token outside GPT-2 byte table at id " +
                                         std::to_string(i));
+        if (i < 256 && (mapped->size() != 1 ||
+                        static_cast<std::uint8_t>((*mapped)[0]) != canon_byte_for_id[i]))
+            throw std::invalid_argument(
+                "mgp_str BPE vocabulary is missing required byte token in canonical order");
         if (mapped->size() == 1)
             seen_single_byte[static_cast<unsigned char>((*mapped)[0])] = true;
         bpe_bytes_[i] = *mapped;
@@ -251,8 +272,9 @@ MultiGranularityDecoder::MultiGranularityDecoder(std::vector<std::string> char_t
             throw std::invalid_argument("mgp_str BPE vocabulary is missing required byte token");
     }
 
-    if (wp_tokens.size() != kWpVocabSize ||
-        wp_tokens[static_cast<std::size_t>(kWpEosId)] != kWpEosStr)
+    if (wp_tokens.size() != kWpVocabSize || wp_tokens[0] != "[PAD]" || wp_tokens[100] != "[UNK]" ||
+        wp_tokens[101] != "[CLS]" || wp_tokens[static_cast<std::size_t>(kWpEosId)] != kWpEosStr ||
+        wp_tokens[103] != "[MASK]")
         throw std::invalid_argument("mgp_str WordPiece vocabulary does not match BERT uncased");
     std::unordered_set<std::string> seen_wp;
     seen_wp.reserve(wp_tokens.size());

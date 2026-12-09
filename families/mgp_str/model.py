@@ -19,12 +19,23 @@ SUPPORTED_PRECISIONS = frozenset({"fp32", "fp16", "bf16"})
 BPE_REPOSITORY = "openai-community/gpt2"
 BPE_REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
 BPE_FILES = ("vocab.json",)
-BPE_VOCAB_BYTES = 1042301
+PINNED_BPE_FILE_BYTES = {
+    "config.json": 665,
+    "vocab.json": 1042301,
+    "merges.txt": 456318,
+    "tokenizer.json": 1355256,
+    "tokenizer_config.json": 26,
+}
 
 WP_REPOSITORY = "google-bert/bert-base-uncased"
 WP_REVISION = "86b5e0934494bd15c9632b12f734a8a67f723594"
 WP_FILES = ("vocab.txt",)
-WP_VOCAB_BYTES = 231508
+PINNED_WP_FILE_BYTES = {
+    "config.json": 570,
+    "vocab.txt": 231508,
+    "tokenizer.json": 466062,
+    "tokenizer_config.json": 48,
+}
 
 MAX_RUNTIME_JSON_BYTES = 64 * 1024
 MAX_VOCAB_JSON_BYTES = 8 * 1024 * 1024
@@ -51,25 +62,38 @@ def _read_apache_license_bytes(family_dir: Path) -> bytes:
     )
 
 
-def _verified_local_aux_vocab(
-    model_dir: Path, subdir: str, filename: str, expected_bytes: int
-) -> bytes | None:
-    """Return bounded, size-checked bytes of a checkpoint-colocated subword vocabulary."""
-    candidate = model_dir / subdir / filename
-    if not candidate.exists():
+def _verified_local_tokenizer_dir(
+    model_dir: Path, subdir: str, expected_sizes: dict[str, int]
+) -> dict[str, bytes] | None:
+    """Read and size-check all required tokenizer files from model_dir/subdir when present."""
+    sub_path = model_dir / subdir
+    if not sub_path.exists():
         return None
     root_real = model_dir.resolve()
-    cand_real = candidate.resolve()
-    if not cand_real.is_file() or root_real not in cand_real.parents:
-        raise ValueError(f"mgp_str local auxiliary vocabulary escapes model_dir: {candidate}")
-    raw = config_module._read_bounded_bytes(
-        cand_real, config_module.MAX_VOCAB_FILE_BYTES, f"{subdir}/{filename}"
-    )
-    if len(raw) != expected_bytes:
-        raise ValueError(
-            f"mgp_str {subdir}/{filename} is {len(raw)} bytes, expected pinned {expected_bytes}"
+    sub_real = sub_path.resolve()
+    if not sub_real.is_dir() or root_real not in sub_real.parents:
+        raise ValueError(f"mgp_str local auxiliary directory escapes model_dir: {sub_path}")
+    payloads: dict[str, bytes] = {}
+    for filename, expected_bytes in expected_sizes.items():
+        candidate = sub_path / filename
+        if not candidate.exists():
+            raise FileNotFoundError(
+                f"mgp_str incomplete colocated tokenizer directory missing {subdir}/{filename}"
+            )
+        cand_real = candidate.resolve()
+        if not cand_real.is_file() or root_real not in cand_real.parents:
+            raise ValueError(
+                f"mgp_str local auxiliary tokenizer file escapes model_dir: {candidate}"
+            )
+        raw = config_module._read_bounded_bytes(
+            cand_real, config_module.MAX_VOCAB_FILE_BYTES, f"{subdir}/{filename}"
         )
-    return raw
+        if len(raw) != expected_bytes:
+            raise ValueError(
+                f"mgp_str {subdir}/{filename} is {len(raw)} bytes, expected pinned {expected_bytes}"
+            )
+        payloads[filename] = raw
+    return payloads
 
 
 def _resolve_aux_vocab_file(repo_id: str, revision: str, filename: str) -> Path:
@@ -217,19 +241,23 @@ def build(request, writer) -> None:
                 f"mgp_str max_sequence_length must equal checkpoint max_token_length {cfg.max_token_length}"
             )
 
-    gpt2_local = _verified_local_aux_vocab(model_dir, "gpt2", BPE_FILES[0], BPE_VOCAB_BYTES)
+    gpt2_local = _verified_local_tokenizer_dir(model_dir, "gpt2", PINNED_BPE_FILE_BYTES)
     gpt2_vocab: Path | bytes = (
-        gpt2_local
+        gpt2_local["vocab.json"]
         if gpt2_local is not None
         else _resolve_aux_vocab_file(BPE_REPOSITORY, BPE_REVISION, BPE_FILES[0])
     )
-    bert_local = _verified_local_aux_vocab(model_dir, "bert", WP_FILES[0], WP_VOCAB_BYTES)
+    bert_local = _verified_local_tokenizer_dir(model_dir, "bert", PINNED_WP_FILE_BYTES)
     bert_vocab: Path | bytes = (
-        bert_local
+        bert_local["vocab.txt"]
         if bert_local is not None
         else _resolve_aux_vocab_file(WP_REPOSITORY, WP_REVISION, WP_FILES[0])
     )
     vocabs = config_module.resolve_vocabularies(model_dir, gpt2_vocab, bert_vocab, cfg)
+    if gpt2_local is not None:
+        config_module.validate_bpe_tokenizer_bundle(gpt2_local, vocabs.bpe_tokens)
+    if bert_local is not None:
+        config_module.validate_wp_tokenizer_bundle(bert_local, vocabs.wp_tokens)
 
     family_dir = Path(__file__).resolve().parent
     notice_bytes = (family_dir / "NOTICE").read_bytes()
@@ -269,6 +297,38 @@ def build(request, writer) -> None:
             f"mgp_str serialized TensorRT plan size {plan_view.nbytes} is out of bounds"
         )
 
+    bpe_prov = (
+        {
+            "source": "colocated_model_dir",
+            "expected_upstream_repo_id": BPE_REPOSITORY,
+            "expected_upstream_revision": BPE_REVISION,
+            "license": "MIT",
+        }
+        if gpt2_local is not None
+        else {
+            "source": "pinned_hf_snapshot",
+            "repo_id": BPE_REPOSITORY,
+            "revision": BPE_REVISION,
+            "license": "MIT",
+        }
+    )
+    wp_prov = (
+        {
+            "source": "colocated_model_dir",
+            "expected_upstream_repo_id": WP_REPOSITORY,
+            "expected_upstream_revision": WP_REVISION,
+            "license": "Apache-2.0",
+            "license_section": "APACHE_LICENSE_2_0.txt",
+        }
+        if bert_local is not None
+        else {
+            "source": "pinned_hf_snapshot",
+            "repo_id": WP_REPOSITORY,
+            "revision": WP_REVISION,
+            "license": "Apache-2.0",
+            "license_section": "APACHE_LICENSE_2_0.txt",
+        }
+    )
     writer.set_header(family="mgp_str", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan_view)
     writer.add_bytes("runtime.json", runtime_bytes)
@@ -279,13 +339,8 @@ def build(request, writer) -> None:
             "char": {
                 "source": "user-supplied checkpoint vocab.json (governed by checkpoint publisher terms)"
             },
-            "bpe": {"repo_id": BPE_REPOSITORY, "revision": BPE_REVISION, "license": "MIT"},
-            "wp": {
-                "repo_id": WP_REPOSITORY,
-                "revision": WP_REVISION,
-                "license": "Apache-2.0",
-                "license_section": "APACHE_LICENSE_2_0.txt",
-            },
+            "bpe": bpe_prov,
+            "wp": wp_prov,
         },
     )
     writer.add_bytes("NOTICE", notice_bytes)

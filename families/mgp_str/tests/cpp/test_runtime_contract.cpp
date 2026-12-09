@@ -270,15 +270,20 @@ trtmc::mgp_str::MultiGranularityDecoder build_synthetic_decoder() {
         }
         return {};
     };
-    bpe_vocab.push_back("!");
-    bpe_vocab.push_back("\"");
-    bpe_vocab.push_back("#"); // id 2 = EOS
+    auto push_range = [&](int lo, int hi) {
+        for (int b = lo; b <= hi; ++b)
+            bpe_vocab.push_back(encode_gpt2_byte(b));
+    };
+    push_range(33, 126);
+    push_range(161, 172);
+    push_range(174, 255);
     for (int b = 0; b < 256; ++b) {
-        if (b != '!' && b != '"' && b != '#')
+        const bool printable =
+            (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        if (!printable)
             bpe_vocab.push_back(encode_gpt2_byte(b));
     }
-    // 256 = "ticket", 257 = " world" (Ġworld), 258 = partial UTF-8 0xE2 0x82, 259 = 0xAC already
-    // single-byte so use 2-byte prefix
+    // 256 = "ticket", 257 = " world" (Ġworld), 258 = partial UTF-8 0xE2 0x82, 259 = 0xAC!
     bpe_vocab.push_back("ticket");
     bpe_vocab.push_back(encode_gpt2_byte(' ') + "world");
     bpe_vocab.push_back(encode_gpt2_byte(0xE2) + encode_gpt2_byte(0x82));
@@ -294,6 +299,7 @@ trtmc::mgp_str::MultiGranularityDecoder build_synthetic_decoder() {
     wp_vocab[100] = "[UNK]";
     wp_vocab[101] = "[CLS]";
     wp_vocab[102] = "[SEP]"; // id 102 = EOS
+    wp_vocab[103] = "[MASK]";
     wp_vocab[200] = "house";
     wp_vocab[201] = "##s";
     wp_vocab[202] = "###";
@@ -329,6 +335,18 @@ trtmc::mgp_str::MultiGranularityDecoder build_synthetic_decoder() {
             check(std::string(err.what()).find("duplicate") != std::string::npos,
                   "duplicate wp diagnostic");
         }
+
+        auto swapped_bpe = bpe_vocab;
+        std::swap(swapped_bpe[10], swapped_bpe[11]);
+        check_throws<std::invalid_argument>(
+            [&] { trtmc::mgp_str::MultiGranularityDecoder(char_vocab, swapped_bpe, wp_vocab); },
+            "swapped GPT-2 canonical byte IDs rejected");
+
+        auto bad_wp_mask = wp_vocab;
+        bad_wp_mask[103] = "not_mask";
+        check_throws<std::invalid_argument>(
+            [&] { trtmc::mgp_str::MultiGranularityDecoder(char_vocab, bpe_vocab, bad_wp_mask); },
+            "BERT [MASK] slot mismatch rejected");
     }
 
     return trtmc::mgp_str::MultiGranularityDecoder(std::move(char_vocab), std::move(bpe_vocab),
