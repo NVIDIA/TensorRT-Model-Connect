@@ -13,6 +13,16 @@ _COMPONENTS = {
     "transformer": ("diffusers", "AceStepTransformer1DModel"),
     "vae": ("diffusers", "AutoencoderOobleck"),
 }
+TRANSFORMER_SHARDS = (
+    "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+    "transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+)
+
+
+def transformer_shards(root):
+    return tuple(root / name for name in TRANSFORMER_SHARDS)
+
+
 _REQUIRED_FILES = frozenset(
     {
         "condition_encoder/config.json",
@@ -22,8 +32,7 @@ _REQUIRED_FILES = frozenset(
         "text_encoder/model.safetensors",
         "tokenizer/tokenizer.json",
         "transformer/config.json",
-        "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
-        "transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+        *TRANSFORMER_SHARDS,
         "transformer/diffusion_pytorch_model.safetensors.index.json",
         "vae/config.json",
         "vae/diffusion_pytorch_model.safetensors",

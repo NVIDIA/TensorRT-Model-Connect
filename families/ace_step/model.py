@@ -9,9 +9,15 @@ from pathlib import Path
 from tensorrt_model_connect.model_support import load_model_metadata
 
 from .support import describe
+from .tokenizer_layout import validate_layout
 
 _TEXT_CONFIG = {
     "model_type": "qwen3",
+    "hidden_act": "silu",
+    "rope_scaling": None,
+    "use_sliding_window": False,
+    "max_window_layers": 28,
+    "layer_types": ["full_attention"] * 28,
     "hidden_size": 1024,
     "num_hidden_layers": 28,
     "num_attention_heads": 16,
@@ -148,20 +154,7 @@ def build(request, writer) -> None:
     tokenizer_path = root / "tokenizer/tokenizer.json"
     tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
     layout = json.loads(tokenizer_text, object_pairs_hook=_reject_duplicate_keys)
-    processors = layout.get("post_processor", {}).get("processors", [])
-    if (
-        layout.get("version") != "1.0"
-        or layout.get("normalizer") != {"type": "NFC"}
-        or len(processors) != 2
-        or processors[0].get("type") != "ByteLevel"
-        or processors[1].get("single")
-        != [
-            {"Sequence": {"id": "A", "type_id": 0}},
-            {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
-        ]
-        or processors[1].get("special_tokens", {}).get("<|endoftext|>", {}).get("ids") != [151643]
-    ):
-        raise ValueError("ACE-Step tokenizer does not match the native tokenizer layout")
+    validate_layout(layout)
     tokenizer = Tokenizer.from_str(tokenizer_text)
     lyrics = tokenizer.encode(_EMPTY_LYRIC).ids
     pad = tokenizer.token_to_id("<|endoftext|>")

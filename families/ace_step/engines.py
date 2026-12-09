@@ -10,6 +10,7 @@ import tensorrt as trt
 
 from .graph import BF16, FP32, Graph, read_weights
 from .precision import blocked_attention, normalized_kernel
+from .support import transformer_shards
 
 ACOUSTIC_CHANNELS = 64
 LATENT_FRAMES = 750
@@ -52,13 +53,29 @@ def _encoder(g, x, prefix, length, layers, heads, *, qwen=False):
     return g.rms(x, prefix + "norm")
 
 
+def _silence_latent(weights):
+    latent = weights["silence_latent"]
+    if (
+        latent.ndim != 3
+        or latent.shape[0] != 1
+        or latent.shape[1] < LATENT_FRAMES
+        or latent.shape[2] != ACOUSTIC_CHANNELS
+    ):
+        raise ValueError("ACE-Step silence_latent must contain at least 750 frames of 64 channels")
+    return latent[:, :LATENT_FRAMES, :]
+
+
 def build_conditioner(root, section, lyric_ids, verbose):
     weights = read_weights(
         root / "text_encoder/model.safetensors",
         root / "condition_encoder/diffusion_pytorch_model.safetensors",
     )
+    embedding = weights["embed_tokens.weight"]
+    if embedding.shape != (151669, 1024):
+        raise ValueError("ACE-Step text embedding must have shape (151669, 1024)")
+    silence_latent = _silence_latent(weights)
     g = Graph(weights, verbose)
-    vocab = g.const(weights["embed_tokens.weight"], BF16)
+    vocab = g.const(embedding, BF16)
     ids = g.net.add_input("prompt_ids", trt.int32, (1, MAX_PROMPT))
     prompt = g.gather_embedding(ids, vocab)
     prompt = _encoder(g, prompt, "", MAX_PROMPT, 28, 16, qwen=True)
@@ -66,7 +83,7 @@ def build_conditioner(root, section, lyric_ids, verbose):
     lyric = g.gather_embedding(g.const(np.array([lyric_ids]), trt.int32), vocab)
     lyric = g.linear(lyric, "lyric_encoder.embed_tokens", bias=True)
     lyric = _encoder(g, lyric, "lyric_encoder.", len(lyric_ids), 8, 16)
-    silence = g.const(weights["silence_latent"][:, :LATENT_FRAMES, :], BF16)
+    silence = g.const(silence_latent, BF16)
     timbre = g.linear(silence, "timbre_encoder.embed_tokens", bias=True)
     timbre = _encoder(g, timbre, "timbre_encoder.", LATENT_FRAMES, 4, 16)
     timbre = g.slice(timbre, 1, 0, 1)
@@ -89,10 +106,9 @@ def _modulate(g, h, scale, shift):
 
 
 def build_flow(root, section, lyric_length, verbose):
-    transformer = root / "transformer"
-    weights = read_weights(*sorted(transformer.glob("diffusion_pytorch_model-*-of-*.safetensors")))
+    weights = read_weights(*transformer_shards(root))
     condition_weights = read_weights(root / "condition_encoder/diffusion_pytorch_model.safetensors")
-    silence = condition_weights["silence_latent"][:, :LATENT_FRAMES, :]
+    silence = _silence_latent(condition_weights)
     g = Graph(weights, verbose)
     latent = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     sigma = g.net.add_input("sigma", FP32, (1, 1))

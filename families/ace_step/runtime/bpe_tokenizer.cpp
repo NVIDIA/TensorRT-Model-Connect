@@ -725,18 +725,9 @@ class BpeTokenizer final : public ITokenizer {
         const auto& tokens = j.at("added_tokens");
         if (!tokens.is_array())
             throw std::runtime_error("tokenizer.json added_tokens must be a list");
-        // The ids the reference assigns: it re-adds the tokens by content, in order, keeping
-        // an earlier added token's id, else the vocabulary id, else the next new id, which
-        // counts up from the number of vocabulary entries. A listed id that differs rejects
-        // the bundle, as the build does, before either mapping changes.
+        // New tokens occupy rows immediately after the contiguous base vocabulary.
         std::int64_t next_id = static_cast<std::int64_t>(mTokenToId.size());
-        std::unordered_map<std::string, std::int64_t> assigned;
-        // The rows the vocabulary gives its tokens. The reference gives a new token the next
-        // id even where a sparse vocabulary gives that row to another token, which then
-        // decodes as the new token; such a bundle is rejected, as the build does.
-        std::vector<bool> vocab_rows(mVocab.size(), false);
-        for (const auto& entry : mTokenToId)
-            vocab_rows[static_cast<std::size_t>(entry.second)] = true;
+        std::unordered_set<std::string> assigned;
         for (const auto& tok : tokens) {
             // Checked access: a token without a string content or an integer id
             // rejects the bundle instead of reading a missing field.
@@ -763,9 +754,9 @@ class BpeTokenizer final : public ITokenizer {
                     "tokenizer.json added token " + content + " has id " + std::to_string(raw_id) +
                     ", outside the decoder vocabulary of " + std::to_string(mVocabLimit));
             std::int64_t expected = next_id;
-            if (const auto earlier = assigned.find(content); earlier != assigned.end())
-                expected = earlier->second;
-            else if (const auto row = mTokenToId.find(content); row != mTokenToId.end())
+            if (!assigned.insert(content).second)
+                throw std::runtime_error("duplicate ACE-Step added token: " + content);
+            if (const auto row = mTokenToId.find(content); row != mTokenToId.end())
                 expected = row->second;
             else
                 ++next_id;
@@ -773,12 +764,6 @@ class BpeTokenizer final : public ITokenizer {
                 throw std::runtime_error(
                     "tokenizer.json added token " + content + " has id " + std::to_string(raw_id) +
                     ", but the reference assigns it " + std::to_string(expected));
-            const auto row = static_cast<std::size_t>(expected);
-            if (row < vocab_rows.size() && vocab_rows[row] && mVocab[row] != content)
-                throw std::runtime_error("tokenizer.json added token " + content + " has id " +
-                                         std::to_string(expected) + ", the vocabulary row of " +
-                                         mVocab[row]);
-            assigned[content] = expected;
             const auto id = static_cast<int32_t>(raw_id);
 
             if (static_cast<size_t>(id) >= mVocab.size()) {

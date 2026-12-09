@@ -61,8 +61,11 @@ def test_rms_norm_widens_before_squaring():
     # All squares fit in FP32. A BF16 square can overflow at float32's upper boundary
     # just like FP32, so the precision regression uses a representable nonuniform reduction.
     values = torch.tensor(
-        [[[512.0, 101.5, -12.125, 79.5, 301.25, 17.75, -88.0, 37.0]]], device="cuda"
+        [[[-37.5, 31.875, -21.375, 29.625, -36.5, 24.625, -11.625, -0.75]]], device="cuda"
     )
     rounded = values.bfloat16().float()
     expected = rounded * torch.rsqrt(rounded.square().mean(-1, keepdim=True) + 1e-6)
+    narrow_mean = rounded.square().bfloat16().float().mean(-1, keepdim=True)
+    narrow = rounded * torch.rsqrt(narrow_mean + 1e-6)
+    assert not torch.equal(expected.bfloat16(), narrow.bfloat16())
     np.testing.assert_array_equal(_run(g, y, values), expected.bfloat16().float().cpu().numpy())

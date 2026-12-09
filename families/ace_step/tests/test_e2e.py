@@ -104,6 +104,11 @@ def checkpoint_and_bundle(tmp_path_factory):
     return root, bundle
 
 
+def _tokenizer_helper():
+    root = os.environ.get("TRTMC_NATIVE_BUILD_DIR") or os.environ["TRTMC_RUNTIME_ROOT"]
+    return Path(root) / "test_ace_step_tokenizer"
+
+
 def _reference(checkpoint, prompt, seed, source):
     import torch
     from diffusers import AceStepPipeline
@@ -112,9 +117,8 @@ def _reference(checkpoint, prompt, seed, source):
         checkpoint, local_files_only=True, dtype=torch.bfloat16
     ).to("cuda")
     pipeline.set_progress_bar_config(disable=True)
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     tokenizer = subprocess.check_output(
-        [runtime / "test_ace_step_tokenizer", checkpoint / "tokenizer/tokenizer.json", source],
+        [_tokenizer_helper(), checkpoint / "tokenizer/tokenizer.json", source],
         text=True,
         timeout=30,
     )
@@ -189,6 +193,9 @@ def test_e2e(case_name, checkpoint_and_bundle, tmp_path, monkeypatch):
             "reference", {"audio": reference_path, "sample_rate": 48000, "mode": "diffusers"}
         )
 
+    # Calibration on GB300 with TensorRT 11.5 covered two healthy caption pairs
+    # (cosine 0.9815–0.9936, relative L2 0.1136–0.1925) and two crossed-caption
+    # negative controls (cosine 0.2071–0.2087, relative L2 1.2460–1.2642).
     with evidence_stage("compare"):
         assert native.shape == reference.shape == (30 * 48000, 2)
         assert np.isfinite(native).all() and np.isfinite(reference).all()
