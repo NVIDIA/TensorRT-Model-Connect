@@ -88,7 +88,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -120,6 +120,15 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
 
     assert torch.cuda.is_available(), f"selected {FAMILY} E2E requires CUDA"
     return (binary, runtime_root)
+
+
+def _sdk_consumer(runtime_root: Path) -> Path:
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    consumer = build_dir / "test_glmasr_sdk_transcription"
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", consumer.name], check=True)
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native SDK consumer: {consumer}"
+    return consumer
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -356,6 +365,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     model_dir = _model_dir(manifest)
     binary, runtime_root = _runtime(manifest)
+    consumer = _sdk_consumer(runtime_root)
     bundle = tmp_path / manifest["bundle"]
     _build(model_dir, bundle, manifest)
     actual = _native(binary, runtime_root, bundle, case)
@@ -365,10 +375,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     pcm, rate = _read_pcm16_wav(_asset(case["test_input_audio"]))
     pcm_file = tmp_path / "samples.f32"
     pcm.tofile(pcm_file)
-    consumer = (runtime_root / "test_glmasr_sdk_transcription").resolve()
-    if (runtime_root / "CMakeCache.txt").is_file() and os.access(runtime_root, os.W_OK):
-        subprocess.run(["cmake", "--build", str(runtime_root), "--target", consumer.name], check=True)
-    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native SDK consumer: {consumer}"
     run = subprocess.run(
         [str(consumer), str(bundle), str(runtime_root), str(pcm_file), str(rate), str(case["max_new_tokens"])],
         check=True, capture_output=True, text=True, timeout=int(case.get("runtime_timeout_s", 3600)),
