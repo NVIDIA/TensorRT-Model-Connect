@@ -4,7 +4,7 @@
   "hf_revision": "96b6f1eccf38110c56df3a15bffe176da04bfd80",
   "bundle": "gemma-3-12b.bundle",
   "family": "gemma",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "bf16",
   "trust_remote_code": false,
   "testcases": [

@@ -236,7 +236,7 @@ def test_edge_cli_routes_through_the_ordinary_family_entrypoint(
     def paired(request, writer, execution):
         assert isinstance(request, GemmaBuildRequest)
         assert request.execution is execution
-        assert request.task == "text_generation"
+        assert request.task == "text_continuation"
         assert request.precision == ("fp16" if precision is None else precision)
         seen.append(execution)
         writer.set_header(family="gemma", task=request.task, backend=request.backend)
@@ -410,7 +410,7 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     with pytest.raises(ValueError, match="unknown"):
         coerce_request(SimpleNamespace(**vars(captured[1]), unexpected_option=True))
     assert captured[0].family == "gemma"
-    assert captured[0].task == "text_generation"
+    assert captured[0].task == "text_continuation"
     assert captured[0].precision == ("fp16" if options else "fp32")
     assert not output.exists()
 
