@@ -36,6 +36,25 @@ install(TARGETS trtmc_model_mt5
 )
 
 if(TRTMC_BUILD_TESTS)
+  foreach(_language IN ITEMS c cpp)
+    add_executable(test_mt5_sdk_${_language}
+      ${PROJECT_SOURCE_DIR}/families/mt5/tests/sdk_consumer.${_language})
+    target_link_libraries(test_mt5_sdk_${_language} PRIVATE trtmc_c)
+    set_target_properties(test_mt5_sdk_${_language} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endforeach()
+  target_link_libraries(test_mt5_sdk_cpp PRIVATE nlohmann_json::nlohmann_json)
+
+  add_library(mt5_task_test_backend SHARED ../tests/cpp/task_backend.cpp)
+  target_include_directories(mt5_task_test_backend PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(mt5_task_test_backend SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  add_custom_target(test_mt5_task_contract DEPENDS mt5_task_test_backend trtmc_model_mt5
+    test_mt5_sdk_c test_mt5_sdk_cpp)
+  add_test(NAME mt5_task_contract COMMAND
+    ${PROJECT_SOURCE_DIR}/families/mt5/tests/cpp/test_mt5_task_contract
+    $<TARGET_FILE:trtmc_model_mt5> $<TARGET_FILE:mt5_task_test_backend>
+    $<TARGET_FILE:test_mt5_sdk_c> $<TARGET_FILE:test_mt5_sdk_cpp>)
+  set_tests_properties(mt5_task_contract PROPERTIES LABELS cpu)
+
   add_executable(test_mt5_runtime_config
     ${PROJECT_SOURCE_DIR}/families/mt5/tests/cpp/test_mt5_runtime_config.cpp
   )
