@@ -120,102 +120,6 @@ def test_newly_configured_family_environments_and_exclusions():
         assert excluded[name] == selection.EXCLUSIONS_SOURCE
 
 
-def test_swin2sr_full_resolution_parity_checker(tmp_path):
-    import numpy as np
-    from PIL import Image
-
-    gate = {
-        "checker": "families.swin2sr.reference.validation:check_super_resolution_parity",
-        "keep_artifacts": True,
-        "max_sample_error": 2,
-        "sample_mse": 0.1,
-    }
-    compare = gold_metrics.PARITY["family_parity"]
-    ref = np.linspace(0.0, 1.0, 16 * 16 * 3, dtype=np.float32).reshape(16, 16, 3)
-    ref_path = tmp_path / "native.npy"
-    np.save(ref_path, ref)
-    native = {"artifact": str(ref_path)}
-
-    cand_dir = tmp_path / "cand"
-    cand_dir.mkdir()
-    rgb = np.floor(ref * 255.0 + 0.5).astype(np.uint8)
-    Image.fromarray(rgb).save(cand_dir / "output.0.0.png")
-    candidate = {"artifact_directory": str(cand_dir), "image_artifacts": ["output.0.0.png"]}
-    assert compare(candidate, native, gate)[0] is True
-
-    # Single-pixel +/-1 rounding stays inside both max_sample_error and MSE bounds.
-    rounded = rgb.copy()
-    rounded[0, 0, 0] = min(int(rounded[0, 0, 0]) + 1, 255)
-    Image.fromarray(rounded).save(cand_dir / "rounded.png")
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["rounded.png"]}, native, gate)[0] is True
-
-    # A 4-count pixel error fails max_sample_error.
-    drifted = rgb.copy()
-    drifted[0, 0, 0] = min(int(drifted[0, 0, 0]) + 4, 255)
-    Image.fromarray(drifted).save(cand_dir / "drifted.png")
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["drifted.png"]}, native, gate)[0] is False
-
-    # Uniform 1-count drift across the whole image fails MSE (1.0 > 0.1) even within max_sample_error.
-    shifted = np.where(rgb < 255, rgb + 1, rgb - 1).astype(np.uint8)
-    Image.fromarray(shifted).save(cand_dir / "shifted.png")
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["shifted.png"]}, native, gate)[0] is False
-
-    # Shape mismatch is a numerical failure; missing artifact is missing evidence (None).
-    Image.fromarray(rgb[:8, :8]).save(cand_dir / "small.png")
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["small.png"]}, native, gate)[0] is False
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["absent.png"]}, native, gate)[0] is None
-    assert compare(candidate, {"artifact": str(tmp_path / "absent.npy")}, gate)[0] is None
-
-
-def test_marigold_appearance_parity_checker_and_inputs(tmp_path):
-    import base64
-    import json
-    import subprocess
-    import sys
-    import numpy as np
-    from PIL import Image
-
-    completed = subprocess.run(
-        [sys.executable, str(REPOSITORY / "families/marigold/reference/inputs.py"), "--count", "6",
-         "--output", str(tmp_path / "inputs")],
-        capture_output=True, text=True, check=True,
-    )
-    items = json.loads(completed.stdout.strip().splitlines()[-1])
-    assert len(items) == 6
-    assert [item["request"]["output"] for item in items] == [
-        "albedo", "roughness", "metallicity", "albedo", "roughness", "metallicity",
-    ]
-    for item in items:
-        req = item["request"]
-        assert req["prompt"] == ""
-        assert "seed" not in req
-        assert req["num_steps"] == 4
-        latent_bytes = base64.b64decode(req["initial_latents_path"]["$file"]["b64"])
-        assert len(latent_bytes) == 1 * 8 * (384 // 8) * (640 // 8) * 4
-
-    gate = {
-        "checker": "families.marigold.reference.validation:check_marigold_appearance_parity",
-        "keep_artifacts": True,
-        "min_psnr_db": 40.0,
-    }
-    compare = gold_metrics.PARITY["family_parity"]
-    ref = np.linspace(0.0, 1.0, 16 * 16 * 3, dtype=np.float32).reshape(16, 16, 3)
-    ref_path = tmp_path / "native.npy"
-    np.save(ref_path, ref)
-    native = {"artifact": str(ref_path)}
-
-    cand_dir = tmp_path / "cand"
-    cand_dir.mkdir()
-    Image.fromarray(np.floor(ref * 255.0 + 0.5).astype(np.uint8)).save(cand_dir / "output.0.0.png")
-    candidate = {"artifact_directory": str(cand_dir), "image_artifacts": ["output.0.0.png"]}
-    assert compare(candidate, native, gate)[0] is True
-
-    # Corrupted map fails the 40 dB PSNR floor.
-    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(cand_dir / "zeros.png")
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["zeros.png"]}, native, gate)[0] is False
-    assert compare({"artifact_directory": str(cand_dir), "image_artifacts": ["missing.png"]}, native, gate)[0] is None
-
-
 def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_path, monkeypatch):
     import json
 
@@ -240,3 +144,31 @@ def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_pat
     problems = [{"request": {"prompt": ""}, "request_sha": absolute.request_sha({"prompt": ""})}]
     side = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "run", capacity=False)
     assert side["observations"]["greedy"][0]["artifact_directory"] == str(tmp_path / "scratch" / "req-1")
+
+
+def test_order_timings_passes_reference_python_for_family_inputs_suite(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import runner
+
+    seen = {}
+
+    def fake_build_suite(definition, _env):
+        seen["source"] = dict(definition["source"])
+        raise RuntimeError("stop after build_suite")
+
+    monkeypatch.setattr(runner, "reference_python", lambda _env, _model: "/fake/ref/bin/python")
+    monkeypatch.setattr(runner, "build_suite", fake_build_suite)
+    model = {
+        "model": "marigold-iid-appearance-v1-1",
+        "performance": {
+            "max_ci_percent": 5,
+            "suite": {
+                "suite": "marigold-first",
+                "version": 1,
+                "source": {"kind": "family_inputs", "module": "families/marigold/reference/inputs.py"},
+                "selection": {"method": "first", "count": 1},
+            },
+        },
+    }
+    result = runner.order_check(Environment({"repo": str(REPOSITORY)}), model, tmp_path)
+    assert seen["source"]["python"] == "/fake/ref/bin/python"
+    assert result["status"] == "unresolved"

@@ -26,7 +26,9 @@ def _load_rgb_samples(observation: Mapping[str, Any] | None) -> tuple[np.ndarray
             return None, f"image artifact not found: {path}"
         try:
             with Image.open(path) as image:
-                return np.asarray(image.convert("RGB"), dtype=np.float64), None
+                if image.mode != "RGB":
+                    return None, f"unexpected PNG mode: {image.mode}"
+                return np.asarray(image, dtype=np.float64), None
         except OSError as error:
             return None, f"unreadable image artifact: {error}"
     artifact = observation.get("artifact")
@@ -59,7 +61,7 @@ def check_super_resolution_parity(
     if expected is None:
         return None, f"native {ref_error}"
     if actual is None:
-        if cand_error == "non-finite array values":
+        if cand_error and (cand_error == "non-finite array values" or cand_error.startswith("unexpected PNG mode:")):
             return False, f"candidate {cand_error}"
         return None, f"candidate {cand_error}"
     if actual.shape != expected.shape:

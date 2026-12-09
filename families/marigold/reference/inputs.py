@@ -47,6 +47,7 @@ def records(count: int) -> list[dict]:
         for output in OUTPUTS:
             result.append({
                 "id": f"{tag}-seed{seed}-{output}",
+                "cluster": Path(case["image"]).stem,
                 "request": {
                     "prompt": "",
                     "image_path": image_file,

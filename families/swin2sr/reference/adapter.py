@@ -32,7 +32,12 @@ class Adapter:
         height, width = image.height * 2, image.width * 2
 
         def run():
-            return self.model(**inputs).reconstruction[0, :, :height, :width].clamp(0.0, 1.0).permute(1, 2, 0)
+            import torch
+
+            cropped = self.model(**inputs).reconstruction[0, :, :height, :width]
+            if not torch.isfinite(cropped).all():
+                raise RuntimeError("swin2sr native reconstruction contains non-finite values")
+            return cropped.clamp(0.0, 1.0).permute(1, 2, 0)
 
         pixels, model_ms = self.host.timed(run)
         return self.host.invocation(self.host.tensor_observation(pixels, artifact_base), model_ms)

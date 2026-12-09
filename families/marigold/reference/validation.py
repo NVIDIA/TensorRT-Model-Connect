@@ -26,7 +26,9 @@ def _load_rgb_unit(observation: Mapping[str, Any] | None) -> tuple[np.ndarray | 
             return None, f"image artifact not found: {path}"
         try:
             with Image.open(path) as image:
-                return np.asarray(image.convert("RGB"), dtype=np.float64) / 255.0, None
+                if image.mode != "RGB":
+                    return None, f"unexpected PNG mode: {image.mode}"
+                return np.asarray(image, dtype=np.float64) / 255.0, None
         except OSError as error:
             return None, f"unreadable image artifact: {error}"
     artifact = observation.get("artifact")
@@ -61,7 +63,10 @@ def check_marigold_appearance_parity(
     if expected is None:
         return None, f"native {ref_error}"
     if actual is None:
-        if cand_error in ("non-finite array values", "array values outside [0, 1]"):
+        if cand_error and (
+            cand_error in ("non-finite array values", "array values outside [0, 1]")
+            or cand_error.startswith("unexpected PNG mode:")
+        ):
             return False, f"candidate {cand_error}"
         return None, f"candidate {cand_error}"
     if actual.shape != expected.shape:
