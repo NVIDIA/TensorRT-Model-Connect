@@ -580,6 +580,13 @@ TRTMC_PERCEPTION_RUN(text_probabilities, IImageTextToForegroundProbabilityMap,
                                  "foreground probability map requires a text query");
                          const auto image = image_input(in.image);
                          require(image.channels == 3, "foreground probability map requires RGB");
+                         if (image.format == internal::ImageFormat::Float32) {
+                             const auto* pixels = static_cast<const float*>(image.data);
+                             for (std::size_t i = 0; i < image.byte_size / sizeof(float); ++i)
+                                 require(std::isfinite(pixels[i]) && pixels[i] >= 0 &&
+                                             pixels[i] <= 1,
+                                         "foreground probability map requires normalized RGB");
+                         }
                          return family.run({image, query}, options);
                      })
 TRTMC_PERCEPTION_RUN(text_masks, IImageTextToInstanceMasks, MasksStorage,

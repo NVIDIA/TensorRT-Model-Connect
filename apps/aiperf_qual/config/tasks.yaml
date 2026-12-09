@@ -341,9 +341,10 @@ tasks:
     absolute: [sam_point]
     performance: {output_grader: parity_mask, output_grader_params: {min_mask_iou: 0.7}}
   image_points_to_masks: *point_segmentation
-  text_prompted_segmentation:
+  text_prompted_segmentation: &text_foreground
     absolute: [sam3_text]
     performance: {output_grader: parity_numeric}
+  image_text_to_foreground_probability_map: *text_foreground
 
   transcription: &transcribe
     absolute: [librispeech]
