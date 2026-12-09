@@ -21,6 +21,12 @@ struct SeriesHistory {
         return {{values, 0, 0}, mask};
     }
 };
+struct SeriesAndCovariatesToPointForecastRequest {
+    SeriesHistory history;
+    FloatMatrixView past_time_features, future_time_features;
+    Span<const std::int32_t> static_categorical_features;
+    Span<const float> static_real_features;
+};
 struct SeriesToPointForecastRequest {
     SeriesHistory history;
 };
@@ -72,6 +78,14 @@ struct LatentToTokenLogitsRequest {
 namespace detail {
 inline trtmc_series_request_v1 numeric_series(const SeriesHistory& in) {
     return {in.past_values.c_view(), in.observed.data(), in.observed.size()};
+}
+inline trtmc_series_covariates_request_v1
+numeric_request(const SeriesAndCovariatesToPointForecastRequest& in) {
+    return {numeric_series(in.history),
+            in.past_time_features.c_view(),
+            in.future_time_features.c_view(),
+            {in.static_categorical_features.data(), in.static_categorical_features.size()},
+            {in.static_real_features.data(), in.static_real_features.size()}};
 }
 inline trtmc_series_request_v1 numeric_request(const SeriesToPointForecastRequest& in) {
     return numeric_series(in.history);
@@ -255,6 +269,10 @@ inline QuantileSummary median_forecast(const QuantileForecastResult& input) {
         std::shared_ptr<detail::ModelState> state_;                                                \
         const Api* api_;                                                                           \
     };
+TRTMC_NUMERIC_WRAPPER(SeriesAndCovariatesToPointForecast,
+                      TRTMC_TASK_SERIES_AND_COVARIATES_TO_POINT_FORECAST,
+                      trtmc_series_and_covariates_to_point_forecast_api_v1,
+                      SeriesAndCovariatesToPointForecastRequest, PointForecastResult)
 TRTMC_NUMERIC_WRAPPER(SeriesToPointForecast, TRTMC_TASK_SERIES_TO_POINT_FORECAST,
                       trtmc_series_to_point_forecast_api_v1, SeriesToPointForecastRequest,
                       PointForecastResult)
