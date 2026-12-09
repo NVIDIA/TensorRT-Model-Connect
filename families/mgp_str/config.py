@@ -609,6 +609,8 @@ def validate_bpe_tokenizer_bundle(
             )
 
     tok_json = parse_json_object_bytes(files["tokenizer.json"], "gpt2/tokenizer.json")
+    if tok_json.get("version") != "1.0":
+        raise ValueError("mgp_str gpt2/tokenizer.json requires version='1.0'")
     dec_obj = tok_json.get("decoder")
     if not isinstance(dec_obj, dict) or dec_obj.get("type") != "ByteLevel":
         raise ValueError("mgp_str gpt2/tokenizer.json requires a ByteLevel decoder")
@@ -623,24 +625,32 @@ def validate_bpe_tokenizer_bundle(
     ):
         raise ValueError("mgp_str gpt2/tokenizer.json model.vocab disagrees with vocab.json")
     raw_tok_merges = model_obj.get("merges")
-    if not isinstance(raw_tok_merges, list):
-        raise ValueError("mgp_str gpt2/tokenizer.json missing model.merges list")
-    norm_tok_merges = [
-        f"{m[0]} {m[1]}"
-        if isinstance(m, list) and len(m) == 2 and all(isinstance(p, str) for p in m)
-        else m
-        for m in raw_tok_merges
-    ]
+    if not isinstance(raw_tok_merges, list) or not (
+        all(isinstance(m, str) for m in raw_tok_merges)
+        or all(
+            isinstance(m, list) and len(m) == 2 and all(isinstance(p, str) for p in m)
+            for m in raw_tok_merges
+        )
+    ):
+        raise ValueError("mgp_str gpt2/tokenizer.json requires a uniform model.merges list")
+    norm_tok_merges = [f"{m[0]} {m[1]}" if isinstance(m, list) else m for m in raw_tok_merges]
     if norm_tok_merges != merge_lines:
         raise ValueError("mgp_str gpt2/tokenizer.json model.merges disagrees with merges.txt")
-    for entry in tok_json.get("added_tokens") or ():
+    raw_added = tok_json.get("added_tokens")
+    if raw_added is not None and not isinstance(raw_added, list):
+        raise ValueError("mgp_str gpt2/tokenizer.json added_tokens must be a list")
+    seen_added_ids: set[int] = set()
+    for entry in raw_added or ():
         if (
             not isinstance(entry, dict)
             or type(entry.get("id")) is not int
+            or not isinstance(entry.get("content"), str)
+            or entry["id"] in seen_added_ids
             or not 0 <= entry["id"] < len(expected_bpe_tokens)
-            or expected_bpe_tokens[entry["id"]] != entry.get("content")
+            or expected_bpe_tokens[entry["id"]] != entry["content"]
         ):
             raise ValueError("mgp_str gpt2/tokenizer.json added_tokens disagrees with vocab.json")
+        seen_added_ids.add(entry["id"])
 
 
 def validate_wp_tokenizer_bundle(
@@ -668,6 +678,8 @@ def validate_wp_tokenizer_bundle(
     token_to_id = {tok: idx for idx, tok in enumerate(expected_wp_tokens)}
 
     tok_json = parse_json_object_bytes(files["tokenizer.json"], "bert/tokenizer.json")
+    if tok_json.get("version") != "1.0":
+        raise ValueError("mgp_str bert/tokenizer.json requires version='1.0'")
     dec_obj = tok_json.get("decoder")
     if (
         not isinstance(dec_obj, dict)
@@ -694,14 +706,21 @@ def validate_wp_tokenizer_bundle(
         raise ValueError("mgp_str bert/tokenizer.json model.vocab disagrees with vocab.txt")
     want_special = {0: "[PAD]", 100: "[UNK]", 101: "[CLS]", 102: "[SEP]", 103: "[MASK]"}
     seen_special: dict[int, str] = {}
-    for entry in tok_json.get("added_tokens") or ():
+    raw_wp_added = tok_json.get("added_tokens")
+    if raw_wp_added is not None and not isinstance(raw_wp_added, list):
+        raise ValueError("mgp_str bert/tokenizer.json added_tokens must be a list")
+    seen_wp_added_ids: set[int] = set()
+    for entry in raw_wp_added or ():
         if (
             not isinstance(entry, dict)
             or type(entry.get("id")) is not int
+            or not isinstance(entry.get("content"), str)
+            or entry["id"] in seen_wp_added_ids
             or not 0 <= entry["id"] < len(expected_wp_tokens)
-            or expected_wp_tokens[entry["id"]] != entry.get("content")
+            or expected_wp_tokens[entry["id"]] != entry["content"]
         ):
             raise ValueError("mgp_str bert/tokenizer.json added_tokens disagrees with vocab.txt")
+        seen_wp_added_ids.add(entry["id"])
         if entry["id"] in want_special:
             seen_special[entry["id"]] = entry["content"]
     if seen_special and seen_special != want_special:

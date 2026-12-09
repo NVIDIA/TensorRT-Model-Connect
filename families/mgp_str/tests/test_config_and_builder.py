@@ -21,7 +21,14 @@ from tensorrt_model_connect import BuildRequest
 
 
 def _gpt2_full_vocab_and_merges() -> tuple[dict[str, int], list[tuple[str, str]]]:
-    base_tokens = list(cfg_mod._gpt2_canonical_byte_tokens())
+    # Independent construction of GPT-2's 256 byte-to-Unicode entries (not calling _gpt2_canonical_byte_tokens).
+    base_tokens = (
+        [chr(b) for b in range(33, 127)]
+        + [chr(b) for b in range(161, 173)]
+        + [chr(b) for b in range(174, 256)]
+        + [chr(256 + k) for k in range(68)]
+    )
+    assert len(base_tokens) == 256
     vocab: dict[str, int] = {tok: idx for idx, tok in enumerate(base_tokens)}
     merges: list[tuple[str, str]] = []
     next_id = len(base_tokens)
@@ -751,7 +758,54 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
         )
     monkeypatch.setattr(model_mod, "PINNED_BPE_FILE_BYTES", fake_bpe_sizes)
 
-    # Non-int ID (1.0 or True) and mutated decoder in tokenizer.json must fail.
+    # Non-int ID (1.0 or True), unsupported version, swapped canonical byte IDs, and mutated decoder must fail.
+    bad_ver_bpe = gpt2_tok_json.replace(b'"version":"1.0"', b'"version":"9.0"', 1)
+    if bad_ver_bpe == gpt2_tok_json:
+        bad_ver_bpe = gpt2_tok_json.replace(b'"version": "1.0"', b'"version": "9.0"', 1)
+    assert len(bad_ver_bpe) == len(gpt2_tok_json)
+    bad_ver_coloc = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_bad_ver")
+    (bad_ver_coloc / "gpt2" / "tokenizer.json").write_bytes(bad_ver_bpe)
+    compiled_flag: list[bool] = []
+    monkeypatch.setattr(
+        stub, "build_engine", lambda *_a, **_kw: compiled_flag.append(True) or b"PLAN"
+    )
+    with pytest.raises(ValueError, match="version='1.0'"):
+        public_build(
+            BuildRequest(
+                model_dir=bad_ver_coloc,
+                output_path=tmp_path / "bad_ver.bundle",
+                family="mgp_str",
+                task="images_text_to_text",
+                precision="fp32",
+            )
+        )
+    assert compiled_flag == []
+
+    # Swapping canonical GPT-2 byte IDs 10 and 11 must fail.
+    swapped_canon_dict = dict(gpt2_vocab_dict)
+    c10, c11 = bpe_tokens_list[10], bpe_tokens_list[11]
+    swapped_canon_dict[c10], swapped_canon_dict[c11] = 11, 10
+    swapped_canon_bytes = json.dumps(swapped_canon_dict, ensure_ascii=False).encode("utf-8")
+    with pytest.raises(ValueError, match="canonical GPT-2 byte order"):
+        cfg_mod.resolve_vocabularies(
+            ckpt, swapped_canon_bytes, bert_bytes, cfg_mod.resolve_config(ckpt)
+        )
+
+    # Valid colocated tokenizers must ignore corrupt staged external_files without aborting.
+    full_coloc = e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_full_coloc")
+    (ext_dir / "bert" / "vocab.txt").write_bytes(swapped_wp_bytes)
+    monkeypatch.setenv("TRTMC_MGP_STR_CHECKPOINT_DIR", str(full_coloc))
+    assert e2e_common.resolve_checkpoint(manifest, work_dir=tmp_path / "work_unused") == full_coloc
+    _ = e2e_common.load_pinned_processor(
+        full_coloc,
+        [
+            {"repo_id": "openai-community/gpt2", "revision": model_mod.BPE_REVISION},
+            {"repo_id": "google-bert/bert-base-uncased", "revision": model_mod.WP_REVISION},
+        ],
+    )
+    monkeypatch.delenv("TRTMC_MGP_STR_CHECKPOINT_DIR", raising=False)
+    (ext_dir / "bert" / "vocab.txt").write_bytes(bert_bytes)
+
     bad_dec_json = dict(json.loads(bert_tok_json))
     bad_dec_json["decoder"] = {"type": "WordPiece", "prefix": "@@", "cleanup": True}
     with pytest.raises(ValueError, match="WordPiece decoder"):
@@ -776,11 +830,12 @@ def test_community_gpu_ci_plan_stages_external_tokenizers_for_empty_hf_cache(
             tuple(bpe_tokens_list),
         )
 
-    # Incomplete colocated directory (missing tokenizer.json) must fail in build().
-    incomplete_ckpt = _write_checkpoint(tmp_path / "incomplete_coloc", with_weights=True)
-    (incomplete_ckpt / "gpt2").mkdir()
-    (incomplete_ckpt / "gpt2" / "vocab.json").write_bytes(gpt2_bytes)
-    with pytest.raises(FileNotFoundError, match="incomplete colocated tokenizer directory"):
+    # Incomplete colocated directory (missing ONLY gpt2/tokenizer.json) must fail naming gpt2/tokenizer.json.
+    incomplete_ckpt = e2e_common.resolve_checkpoint(
+        manifest, work_dir=tmp_path / "work_inc_only_tok"
+    )
+    (incomplete_ckpt / "gpt2" / "tokenizer.json").unlink()
+    with pytest.raises(FileNotFoundError, match=r"gpt2/tokenizer\.json"):
         public_build(
             BuildRequest(
                 model_dir=incomplete_ckpt,

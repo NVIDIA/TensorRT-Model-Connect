@@ -140,35 +140,65 @@ def required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def _validate_subword_bundle_payloads(
-    bpe_files: dict[str, bytes], wp_files: dict[str, bytes]
-) -> None:
+def _validate_single_subword_bundle(subdir: str, files: dict[str, bytes]) -> None:
     from families.mgp_str import config as cfg_mod
 
-    bpe_tokens = cfg_mod._parse_id_map(bpe_files["vocab.json"], 50257, "gpt2/vocab.json")
-    if bpe_tokens[:256] != cfg_mod._gpt2_canonical_byte_tokens():
-        raise ValueError("gpt2/vocab.json 0..255 does not match canonical GPT-2 byte order")
-    cfg_mod.validate_bpe_tokenizer_bundle(bpe_files, bpe_tokens)
+    if subdir == "gpt2":
+        bpe_tokens = cfg_mod._parse_id_map(files["vocab.json"], 50257, "gpt2/vocab.json")
+        if bpe_tokens[:256] != cfg_mod._gpt2_canonical_byte_tokens():
+            raise ValueError("gpt2/vocab.json 0..255 does not match canonical GPT-2 byte order")
+        cfg_mod.validate_bpe_tokenizer_bundle(files, bpe_tokens)
+    else:
+        wp_lines = tuple(files["vocab.txt"].decode("utf-8").removesuffix("\n").split("\n"))
+        if (
+            len(wp_lines) != 30522
+            or len(set(wp_lines)) != 30522
+            or wp_lines[0] != "[PAD]"
+            or list(wp_lines[100:104]) != ["[UNK]", "[CLS]", "[SEP]", "[MASK]"]
+        ):
+            raise ValueError("bert/vocab.txt does not match BERT uncased layout")
+        cfg_mod.validate_wp_tokenizer_bundle(files, wp_lines)
 
-    wp_lines = tuple(wp_files["vocab.txt"].decode("utf-8").removesuffix("\n").split("\n"))
-    if (
-        len(wp_lines) != 30522
-        or len(set(wp_lines)) != 30522
-        or wp_lines[0] != "[PAD]"
-        or list(wp_lines[100:104]) != ["[UNK]", "[CLS]", "[SEP]", "[MASK]"]
-    ):
-        raise ValueError("bert/vocab.txt does not match BERT uncased layout")
-    cfg_mod.validate_wp_tokenizer_bundle(wp_files, wp_lines)
 
-
-def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
-    """Return bounded, cross-checked bytes of the 9 allowlisted external_files if staged."""
+def _read_colocated_subword_bundle(
+    checkpoint: Path, subdir: str, allow: tuple[str, ...]
+) -> dict[str, bytes] | None:
     from families.mgp_str import config as cfg_mod
-    from families.mgp_str.reference.prepare import (
-        BPE_TOKENIZER_FILES,
-        PINNED_EXTERNAL_FILE_BYTES,
-        WP_TOKENIZER_FILES,
-    )
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_BYTES
+
+    sub_path = checkpoint / subdir
+    if not sub_path.exists():
+        return None
+    root_real = checkpoint.resolve()
+    sub_real = sub_path.resolve()
+    if not sub_real.is_dir() or root_real not in sub_real.parents:
+        raise ValueError(f"mgp_str colocated {subdir} escapes checkpoint: {sub_path}")
+    payloads: dict[str, bytes] = {}
+    for fn in allow:
+        rel = f"{subdir}/{fn}"
+        cand = checkpoint / rel
+        if not cand.exists():
+            raise FileNotFoundError(
+                f"mgp_str incomplete colocated {subdir} tokenizer directory missing {rel}"
+            )
+        cand_real = cand.resolve()
+        if not cand_real.is_file() or root_real not in cand_real.parents:
+            raise ValueError(f"mgp_str colocated {rel} escapes checkpoint: {cand}")
+        data = cfg_mod._read_bounded_bytes(cand_real, cfg_mod.MAX_VOCAB_FILE_BYTES, rel)
+        want_bytes = PINNED_EXTERNAL_FILE_BYTES[rel]
+        if len(data) != want_bytes:
+            raise ValueError(f"colocated {rel} is {len(data)} bytes, expected {want_bytes}")
+        payloads[fn] = data
+    _validate_single_subword_bundle(subdir, payloads)
+    return payloads
+
+
+def _verified_external_subword_bundle(
+    subdir: str, allow: tuple[str, ...]
+) -> dict[str, bytes] | None:
+    """Return bounded, cross-checked bytes of one staged external_files bundle when needed."""
+    from families.mgp_str import config as cfg_mod
+    from families.mgp_str.reference.prepare import PINNED_EXTERNAL_FILE_BYTES
 
     for raw in (os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"), "/opt/trtmc-ci"):
         if not raw:
@@ -176,18 +206,17 @@ def _verified_external_tokenizer_bytes() -> dict[str, bytes] | None:
         root = Path(raw)
         if not root.is_dir():
             continue
-        if not all((root / rel).is_file() for rel in PINNED_EXTERNAL_FILE_BYTES):
+        if not all((root / f"{subdir}/{fn}").is_file() for fn in allow):
             continue
         payloads: dict[str, bytes] = {}
-        for rel, want_bytes in PINNED_EXTERNAL_FILE_BYTES.items():
+        for fn in allow:
+            rel = f"{subdir}/{fn}"
+            want_bytes = PINNED_EXTERNAL_FILE_BYTES[rel]
             data = cfg_mod._read_bounded_bytes(root / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel)
             if len(data) != want_bytes:
                 raise ValueError(f"staged {rel} is {len(data)} bytes, expected {want_bytes}")
-            payloads[rel] = data
-        _validate_subword_bundle_payloads(
-            {fn: payloads[f"gpt2/{fn}"] for fn in BPE_TOKENIZER_FILES},
-            {fn: payloads[f"bert/{fn}"] for fn in WP_TOKENIZER_FILES},
-        )
+            payloads[fn] = data
+        _validate_single_subword_bundle(subdir, payloads)
         return payloads
     return None
 
@@ -236,22 +265,16 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
 
     from families.mgp_str.reference.prepare import BPE_TOKENIZER_FILES, WP_TOKENIZER_FILES
 
-    ext_payloads = _verified_external_tokenizer_bytes()
-    has_bpe_colocated = all((checkpoint / "gpt2" / fn).is_file() for fn in BPE_TOKENIZER_FILES)
-    has_wp_colocated = all((checkpoint / "bert" / fn).is_file() for fn in WP_TOKENIZER_FILES)
-    if (checkpoint / "gpt2").exists() and not has_bpe_colocated:
-        raise FileNotFoundError(
-            f"mgp_str incomplete colocated gpt2 tokenizer directory under {checkpoint}"
-        )
-    if (checkpoint / "bert").exists() and not has_wp_colocated:
-        raise FileNotFoundError(
-            f"mgp_str incomplete colocated bert tokenizer directory under {checkpoint}"
-        )
-    if (
-        ext_payloads is not None
-        and work_dir is not None
-        and not (has_bpe_colocated and has_wp_colocated)
-    ):
+    bpe_coloc = _read_colocated_subword_bundle(checkpoint, "gpt2", BPE_TOKENIZER_FILES)
+    wp_coloc = _read_colocated_subword_bundle(checkpoint, "bert", WP_TOKENIZER_FILES)
+    if bpe_coloc is not None and wp_coloc is not None:
+        return checkpoint
+    if work_dir is None:
+        return checkpoint
+
+    bpe_bundle = bpe_coloc or _verified_external_subword_bundle("gpt2", BPE_TOKENIZER_FILES)
+    wp_bundle = wp_coloc or _verified_external_subword_bundle("bert", WP_TOKENIZER_FILES)
+    if bpe_bundle is not None or wp_bundle is not None:
         import tempfile
 
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -261,18 +284,12 @@ def resolve_checkpoint(manifest: dict, work_dir: Path | None = None) -> Path:
             dst = overlay / fn
             if src.is_file():
                 dst.symlink_to(src.resolve())
-        for sub, allow, already_coloc in (
-            ("gpt2", BPE_TOKENIZER_FILES, has_bpe_colocated),
-            ("bert", WP_TOKENIZER_FILES, has_wp_colocated),
-        ):
-            for fn in allow:
+        for sub, bundle in (("gpt2", bpe_bundle), ("bert", wp_bundle)):
+            if bundle is None:
+                continue
+            for fn, data in bundle.items():
                 dst_file = overlay / sub / fn
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
-                data = (
-                    (checkpoint / sub / fn).read_bytes()
-                    if already_coloc
-                    else ext_payloads[f"{sub}/{fn}"]
-                )
                 dst_file.write_bytes(data)
         return overlay
     return checkpoint
@@ -302,57 +319,25 @@ def load_pinned_processor(checkpoint: Path, dependencies: list[dict]):
     )
 
     from families.mgp_str import config as cfg_mod
-    from families.mgp_str.reference.prepare import (
-        BPE_TOKENIZER_FILES,
-        PINNED_EXTERNAL_FILE_BYTES,
-        WP_TOKENIZER_FILES,
-    )
+    from families.mgp_str.reference.prepare import BPE_TOKENIZER_FILES, WP_TOKENIZER_FILES
 
     patterns_by_repo = {
-        "openai-community/gpt2": ("gpt2", list(BPE_TOKENIZER_FILES)),
-        "google-bert/bert-base-uncased": ("bert", list(WP_TOKENIZER_FILES)),
+        "openai-community/gpt2": ("gpt2", BPE_TOKENIZER_FILES),
+        "google-bert/bert-base-uncased": ("bert", WP_TOKENIZER_FILES),
     }
-    ext_payloads = _verified_external_tokenizer_bytes()
     clean_tok_root = Path(tempfile.mkdtemp(prefix="mgp_str_tok_"))
     try:
         dep_dirs: dict[str, str] = {}
         for entry in dependencies:
             repo_id = entry["repo_id"]
             revision = entry["revision"]
-            subdir, allow = patterns_by_repo[repo_id]
-            staged_payloads: dict[str, bytes] | None = None
-            if (checkpoint / subdir).exists():
-                staged_payloads = {}
-                for req_file in allow:
-                    rel = f"{subdir}/{req_file}"
-                    if not (checkpoint / rel).is_file():
-                        raise FileNotFoundError(
-                            f"mgp_str incomplete colocated tokenizer directory missing {rel}"
-                        )
-                    data = cfg_mod._read_bounded_bytes(
-                        checkpoint / rel, cfg_mod.MAX_VOCAB_FILE_BYTES, rel
-                    )
-                    if len(data) != PINNED_EXTERNAL_FILE_BYTES[rel]:
-                        raise ValueError(
-                            f"colocated {rel} is {len(data)} bytes, expected {PINNED_EXTERNAL_FILE_BYTES[rel]}"
-                        )
-                    staged_payloads[req_file] = data
-            elif ext_payloads is not None:
-                staged_payloads = {
-                    req_file: ext_payloads[f"{subdir}/{req_file}"] for req_file in allow
-                }
+            subdir, allow_tup = patterns_by_repo[repo_id]
+            allow = list(allow_tup)
+            staged_payloads = _read_colocated_subword_bundle(checkpoint, subdir, allow_tup)
+            if staged_payloads is None:
+                staged_payloads = _verified_external_subword_bundle(subdir, allow_tup)
 
             if staged_payloads is not None:
-                if subdir == "gpt2":
-                    bpe_tokens = cfg_mod._parse_id_map(
-                        staged_payloads["vocab.json"], 50257, "gpt2/vocab.json"
-                    )
-                    cfg_mod.validate_bpe_tokenizer_bundle(staged_payloads, bpe_tokens)
-                else:
-                    wp_lines = tuple(
-                        staged_payloads["vocab.txt"].decode("utf-8").removesuffix("\n").split("\n")
-                    )
-                    cfg_mod.validate_wp_tokenizer_bundle(staged_payloads, wp_lines)
                 isolated = clean_tok_root / subdir
                 isolated.mkdir(parents=True, exist_ok=True)
                 for req_file, data in staged_payloads.items():
