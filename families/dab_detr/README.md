@@ -9,7 +9,7 @@ position signal by the anchor width and height.
 The native runtime accepts one RGB image, applies the checkpoint's resize and
 normalization, and returns up to 100 query/class pairs with sigmoid scores
 strictly above 0.4. Box corners are in original-image pixel coordinates.
-The checkpoint and test image are covered by the terms referenced in
+The test image is covered by the terms referenced in
 [`ASSET_LICENSES.md`](../../ASSET_LICENSES.md).
 
 The premerge case `dab-detr-resnet-50` compares native CLI and Task SDK detections
