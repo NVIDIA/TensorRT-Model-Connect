@@ -72,6 +72,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 _REL_REPO_BLOB_RE = re.compile(r"\A\.\./\.\./blobs/[A-Za-z0-9._-]+\Z")
 _REL_XET_BLOB_RE = re.compile(r"\A\.\./\.\./\.\./blobs/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z")
+_REL_SHARED_BLOB_HOP_RE = re.compile(r"\A\.\./\.\./blobs/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z")
 
 
 def _has_no_symlink_between(ancestor: Path, descendant: Path) -> bool:
@@ -127,11 +128,30 @@ def validate_snapshot_file_path(model_dir: Path, rel_name: str, label: str = "fi
             if _REL_REPO_BLOB_RE.fullmatch(raw_link) is not None:
                 blob_dir = repo_dir / "blobs"
                 if blob_dir.is_dir() and not blob_dir.is_symlink():
-                    resolved_blob_dir = blob_dir.resolve()
-                    if resolved.is_relative_to(resolved_blob_dir) and _has_no_symlink_between(
-                        resolved_blob_dir, resolved
-                    ):
-                        return resolved
+                    repo_blob = blob_dir / raw_link.removeprefix("../../blobs/")
+                    if not repo_blob.is_symlink():
+                        resolved_blob_dir = blob_dir.resolve()
+                        if resolved.is_relative_to(resolved_blob_dir) and _has_no_symlink_between(
+                            resolved_blob_dir, resolved
+                        ):
+                            return resolved
+                    else:
+                        # hf-xet two-hop layout: snapshots/<rev>/<file> -> ../../blobs/<sha>
+                        # -> ../../blobs/<prefix>/<xet_hash> inside <cache_root>/blobs.
+                        hop_link = os.readlink(repo_blob)
+                        cache_root = repo_dir.parent
+                        shared_blobs = cache_root / "blobs"
+                        if (
+                            _REL_SHARED_BLOB_HOP_RE.fullmatch(hop_link) is not None
+                            and not cache_root.is_symlink()
+                            and shared_blobs.is_dir()
+                            and not shared_blobs.is_symlink()
+                        ):
+                            resolved_shared = shared_blobs.resolve()
+                            if resolved.is_relative_to(resolved_shared) and _has_no_symlink_between(
+                                resolved_shared, resolved
+                            ):
+                                return resolved
             elif _REL_XET_BLOB_RE.fullmatch(raw_link) is not None:
                 cache_root = repo_dir.parent
                 blob_dir = cache_root / "blobs"

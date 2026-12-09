@@ -501,6 +501,17 @@ def test_safetensors_weight_validation(tmp_path: Path) -> None:
     snap_loaded = load_validated_weights(snap_dir, cfg, "bf16")
     assert "layers.0.lambdas" in snap_loaded
 
+    # Two-hop hf-xet layout (snapshots/<rev>/<file> -> ../../blobs/<sha> -> ../../blobs/07/<xet>)
+    # inside <cache_root>/blobs must also be accepted while rejecting escapes.
+    xet_blob = hub_cache / "blobs" / "07" / "xethash01"
+    xet_blob.parent.mkdir(parents=True)
+    safetensors_torch.save_file(tensors, str(xet_blob))
+    blob_file.unlink()
+    blob_file.symlink_to("../../blobs/07/xethash01")
+    assert "layers.0.lambdas" in load_validated_weights(snap_dir, cfg, "bf16")
+    blob_file.unlink()
+    safetensors_torch.save_file(tensors, str(blob_file))
+
     # Symlink escaping outside blobs/ must still be rejected.
     escape_file = tmp_path / "outside.safetensors"
     safetensors_torch.save_file(tensors, str(escape_file))
