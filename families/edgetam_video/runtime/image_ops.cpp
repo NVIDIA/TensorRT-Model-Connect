@@ -177,11 +177,10 @@ bool normalization_is_finite(const PreprocessConfig& config) {
         if (!std::isfinite(fused_mean) || !std::isfinite(fused_std) || !(fused_std > 0.0F) ||
             !std::isfinite(1.0F / fused_std))
             return false;
-        const double f32_scale_d = 255.0 * config.rescale_factor;
         const double mean_d = static_cast<double>(config.mean[c]);
         const double std_d = static_cast<double>(config.std[c]);
         for (double unit_d : {-0.25, 0.0, 1.0, 1.25}) {
-            const double norm_d = (unit_d * f32_scale_d - mean_d) / std_d;
+            const double norm_d = (unit_d - mean_d) / std_d;
             if (!std::isfinite(norm_d) ||
                 std::fabs(norm_d) > static_cast<double>(std::numeric_limits<float>::max()) ||
                 !std::isfinite(static_cast<float>(norm_d)))
@@ -336,7 +335,6 @@ std::vector<float> preprocess_frame(const internal::ImageView& image,
                 ch_in[c][idx] = v;
             }
         }
-        const double unit_scale = 255.0 * config.rescale_factor;
         for (std::size_t c = 0; c < 3U; ++c) {
             const auto resized_c = resize_float_bilinear_aa(
                 ch_in[c].data(), static_cast<std::int32_t>(image.height),
@@ -347,7 +345,7 @@ std::vector<float> preprocess_frame(const internal::ImageView& image,
             for (std::size_t idx = 0; idx < out_plane; ++idx) {
                 const double clamped_in =
                     std::clamp(static_cast<double>(resized_c[idx]), -0.25, 1.25);
-                const double val_d = (clamped_in * unit_scale - mean_d) / std_d;
+                const double val_d = (clamped_in - mean_d) / std_d;
                 if (!std::isfinite(val_d) ||
                     std::fabs(val_d) > static_cast<double>(std::numeric_limits<float>::max()))
                     throw std::runtime_error(

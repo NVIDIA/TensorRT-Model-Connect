@@ -393,7 +393,9 @@ _DTYPE_ELEM_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8}
 
 
 def _parse_safetensors_handle(
-    handle, path: Path
+    handle,
+    path: Path,
+    expected: dict[str, tuple[str, tuple[int, ...]]] | None = None,
 ) -> tuple[
     dict[str, tuple[str, tuple[int, ...]]], dict[str, tuple[str, tuple[int, ...], int, int]], int
 ]:
@@ -429,6 +431,7 @@ def _parse_safetensors_handle(
         if (
             not isinstance(dtype, str)
             or not isinstance(shape_raw, list)
+            or len(shape_raw) > 8
             or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape_raw)
             or not isinstance(offsets, list)
             or len(offsets) != 2
@@ -436,13 +439,25 @@ def _parse_safetensors_handle(
         ):
             raise ValueError(f"edgetam_video malformed safetensors descriptor for {key!r}")
         shape = tuple(shape_raw)
+        if expected is not None and key in expected and shape != expected[key][1]:
+            raise ValueError(
+                f"edgetam_video tensor {key!r} has shape {shape}, expected {expected[key][1]}"
+            )
         start, end = offsets[0], offsets[1]
         if start < 0 or end < start or end > payload_size:
             raise ValueError(f"edgetam_video out-of-bounds safetensors offsets for {key!r}")
+        byte_span = end - start
         elem_sz = _DTYPE_ELEM_BYTES.get(dtype)
         if elem_sz is not None:
-            expected_bytes = elem_sz * math.prod(shape)
-            if end - start != expected_bytes:
+            if 0 in shape:
+                cur_bytes = 0
+            else:
+                cur_bytes = elem_sz
+                for dim in shape:
+                    if cur_bytes > byte_span // dim:
+                        raise ValueError(f"edgetam_video byte-length mismatch for {key!r}")
+                    cur_bytes *= dim
+            if cur_bytes != byte_span:
                 raise ValueError(f"edgetam_video byte-length mismatch for {key!r}")
         headers[key] = (dtype, shape)
         layout[key] = (dtype, shape, start, end)
@@ -506,7 +521,7 @@ def load(model_dir: Path, cfg: EdgeTamVideoFamilyConfig) -> dict[str, np.ndarray
     expected = expected_tensor_specs(cfg)
     tensors: dict[str, np.ndarray] = {}
     with path.open("rb") as handle:
-        headers, layout, data_base = _parse_safetensors_handle(handle, path)
+        headers, layout, data_base = _parse_safetensors_handle(handle, path, expected=expected)
         validate_header_metadata(headers, cfg)
         for key, (kind, exp_shape) in expected.items():
             if kind == "I64":

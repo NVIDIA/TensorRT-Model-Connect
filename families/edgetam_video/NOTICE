@@ -102,9 +102,9 @@ The Python Imaging Library (PIL) is
 
 Pillow is the friendly PIL fork. It is
 
-    Copyright (c) 2010 by Jeffrey 'Alex' Clark and contributors
+    Copyright (c) 2010-2022 by Jeffrey A. Clark (Alex) and contributors
 
-Like PIL, Pillow is licensed under the open source MIT-CMU License:
+Like PIL, Pillow is licensed under the open source HPND / MIT-CMU License:
 
 By obtaining, using, and/or copying this software and/or its associated
 documentation, you agree that you have read, understood, and will comply
@@ -153,7 +153,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    "Hacked together by / Copyright 2020 Ross Wightman" (Apache License 2.0).
 
 5. The memory-fuser ConvNeXt-style block topology in `graph.py` follows
-   `EdgeTamVideoVisionBlock` in Hugging Face Transformers 5.2.0, which adapts
+   `EdgeTamVideoMemoryFuserCXBlock` in Hugging Face Transformers 5.2.0, which adapts
    ConvNeXt (https://github.com/facebookresearch/ConvNeXt):
    Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
    Permission is hereby granted, free of charge, to any person obtaining a copy

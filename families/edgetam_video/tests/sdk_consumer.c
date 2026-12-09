@@ -47,9 +47,13 @@ static uint8_t* read_bytes(const char* path, size_t expected) {
     if (!f)
         return NULL;
     buf = (uint8_t*)malloc(expected ? expected : 1U);
-    if (buf && expected > 0 && fread(buf, 1, expected, f) != expected) {
-        free(buf);
-        buf = NULL;
+    if (buf) {
+        const int short_read = (expected > 0 && fread(buf, 1, expected, f) != expected);
+        const int trailing_or_err = (fgetc(f) != EOF || ferror(f) != 0);
+        if (short_read || trailing_or_err) {
+            free(buf);
+            buf = NULL;
+        }
     }
     fclose(f);
     return buf;

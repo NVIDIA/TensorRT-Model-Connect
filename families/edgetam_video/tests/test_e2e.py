@@ -9,7 +9,6 @@ import base64
 import json
 import os
 import subprocess
-from fnmatch import fnmatch
 from pathlib import Path
 
 import numpy as np
@@ -142,8 +141,8 @@ def _resolve_unmatched(request) -> None:
     for item in request.session.items:
         if item.get_closest_marker("skip") is not None:
             continue
-        name = getattr(item, "originalname", None) or item.name
-        if not fnmatch(name, "test_*e2e*"):
+        fspath = Path(str(getattr(item, "fspath", "") or ""))
+        if fspath.name != "test_e2e.py":
             continue
         item_cases, item_models = _collect_item_case_and_models(item)
         if not item_cases:
@@ -308,7 +307,7 @@ def _run_cli_track(
     bundle: Path,
     frame_paths: list[Path],
     extra_args: list[str],
-    _unused_logits_path: Path,
+    expected_task: str,
     shape: tuple[int, int, int],
 ) -> tuple[dict, np.ndarray]:
     cmd = [
@@ -326,15 +325,19 @@ def _run_cli_track(
     proc = subprocess.run(
         cmd, check=True, capture_output=True, text=True, env=_env(runtime_root), timeout=1800
     )
-    assert proc.stdout.endswith("\n"), "CLI JSON output must end with a single newline"
+    assert proc.stdout.endswith("\n") and "\n" not in proc.stdout[:-1], (
+        "CLI JSON output must be a single line ending with one newline"
+    )
     meta = json.loads(proc.stdout)
     assert meta["family"] == FAMILY
-    assert meta["task"] in TASKS
+    assert meta["task"] == expected_task
     assert (meta["frame_height"], meta["frame_width"]) == (shape[1], shape[2])
     assert len(meta["frames"]) == shape[0]
     for fr in meta["frames"]:
         assert fr["object_ids"] == [1] and len(fr["tracker_scores"]) == 1
-    logits_raw = base64.b64decode(meta.pop("logits_b64"))
+    b64_str = meta.pop("logits_b64")
+    assert isinstance(b64_str, str) and len(b64_str) % 4 == 0
+    logits_raw = base64.b64decode(b64_str, validate=True)
     logits = np.frombuffer(logits_raw, dtype=np.float32).copy().reshape(shape)
     return meta, logits
 
@@ -643,6 +646,17 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         )
     )
     assert bundle.is_file()
+    cpp_exe = native_build / f"test_{FAMILY}_sdk_cpp"
+    load_proc = subprocess.run(
+        [str(cpp_exe), str(bundle), str(runtime_root), "load_only"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_env(runtime_root),
+        timeout=600,
+    )
+    assert json.loads(load_proc.stdout) == {"consumer": "cpp", "loaded": True}
+    mark_loaded()
 
     frame_paths, clip_u8, pt_xy, box_xyxy = _prepare_pan_clip(tmp_path)
     num_f, h, w, _ = clip_u8.shape
@@ -657,13 +671,12 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--point", pt_arg],
-        tmp_path / "cli_point.f32",
+        "frames_points_to_mask_tracks",
         (num_f, h, w),
     )
     cli_pt_scores = np.asarray(
         [f["tracker_scores"][0] for f in cli_pt_meta["frames"]], dtype=np.float32
     )
-    mark_loaded()
 
     # Run CLI box prompt
     box_arg = f"{box_xyxy[0]:.2f},{box_xyxy[1]:.2f},{box_xyxy[2]:.2f},{box_xyxy[3]:.2f}"
@@ -673,7 +686,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--box", box_arg],
-        tmp_path / "cli_box.f32",
+        "frames_box_to_mask_tracks",
         (num_f, h, w),
     )
     cli_box_scores = np.asarray(
@@ -694,7 +707,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--mask", str(mask_png)],
-        tmp_path / "cli_mask.f32",
+        "frames_mask_to_mask_tracks",
         (num_f, h, w),
     )
     cli_mask_scores = np.asarray(
@@ -711,7 +724,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--mask", str(mask16_png)],
-        tmp_path / "cli_mask16.f32",
+        "frames_mask_to_mask_tracks",
         (num_f, h, w),
     )
     assert cli_mask16_meta == cli_mask_meta
@@ -727,7 +740,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--mask", str(mask_rgb_png)],
-        tmp_path / "cli_mask_rgb.f32",
+        "frames_mask_to_mask_tracks",
         (num_f, h, w),
     )
     assert cli_mask_rgb_meta == cli_mask_meta
@@ -744,7 +757,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         bundle,
         frame_paths,
         ["--prompt-frame", str(num_f - 1), "--box", last_box_arg, "--direction", "backward"],
-        tmp_path / "cli_rev.f32",
+        "frames_box_to_mask_tracks",
         (num_f, h, w),
     )
     assert [f["frame_index"] for f in cli_rev_meta["frames"]] == [3, 2, 1, 0]

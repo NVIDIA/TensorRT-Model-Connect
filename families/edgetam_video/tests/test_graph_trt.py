@@ -615,11 +615,30 @@ def test_tiny_edgetam_video_subgraphs_match_pytorch_reference(tmp_path: Path) ->
             md_max_pts["object_score_logits"], obj_max_ref.squeeze(1).numpy(), rtol=1e-4, atol=5e-5
         )
 
-        # Overflowing coordinates on an ignored (-1) padding point must not produce NaN via 0 * Inf.
+        # Overflowing coordinates on an ignored (-1) padding point must not produce NaN via 0 * Inf,
+        # using positional weights of magnitude 64.0 so 3.125e36 * 64 * 2 * pi > FLT_MAX overflows
+        # pt_emb to Inf/NaN and would fail if the zero broadcast were derived from pt_emb * 0.
+        weights_big_pe = dict(weights)
+        weights_big_pe["prompt_encoder.shared_embedding.positional_embedding"] = np.full_like(
+            weights["prompt_encoder.shared_embedding.positional_embedding"], 64.0
+        )
+        net_md_ov = builder.create_network(
+            1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+        )
+        prof_md_ov = builder.create_optimization_profile()
+        graph_module.populate_mask_decoder(
+            net_md_ov, weights_big_pe, fam_cfg, precision="fp32", profile=prof_md_ov
+        )
+        bcfg_md_ov = builder.create_builder_config()
+        bcfg_md_ov.clear_flag(trt.BuilderFlag.TF32)
+        bcfg_md_ov.add_optimization_profile(prof_md_ov)
+        plan_md_ov = bytes(builder.build_serialized_network(net_md_ov, bcfg_md_ov))
+
         pts_pad_ov = np.array([[[[16.0, 20.0], [1.0e38, 1.0e38]]]], dtype=np.float32)
+        pts_pad_zero = np.array([[[[16.0, 20.0], [0.0, 0.0]]]], dtype=np.float32)
         lbls_pad_ov = np.array([[[1, -1]]], dtype=np.int32)
         md_pad_ov = _run_serialized_plan(
-            plan_md,
+            plan_md_ov,
             {
                 "image_embeddings": vf_ref,
                 "feat_s0": s0_ref,
@@ -630,8 +649,24 @@ def test_tiny_edgetam_video_subgraphs_match_pytorch_reference(tmp_path: Path) ->
                 "has_mask_input": np.zeros((1, 1, 1, 1), dtype=np.float32),
             },
         )
+        md_pad_zero = _run_serialized_plan(
+            plan_md_ov,
+            {
+                "image_embeddings": vf_ref,
+                "feat_s0": s0_ref,
+                "feat_s1": s1_ref,
+                "point_coords": pts_pad_zero,
+                "point_labels": lbls_pad_ov,
+                "mask_input": np.zeros((1, 1, 16, 16), dtype=np.float32),
+                "has_mask_input": np.zeros((1, 1, 1, 1), dtype=np.float32),
+            },
+        )
         assert np.all(np.isfinite(md_pad_ov["all_masks"]))
         assert np.all(np.isfinite(md_pad_ov["all_obj_pointers"]))
+        np.testing.assert_allclose(md_pad_ov["all_masks"], md_pad_zero["all_masks"], rtol=1e-5)
+        np.testing.assert_allclose(
+            md_pad_ov["all_obj_pointers"], md_pad_zero["all_obj_pointers"], rtol=1e-5
+        )
 
         # Also exercise memory_attention at its maximum profile bounds with distinct non-zero inputs vs reference.
         net_ma = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))

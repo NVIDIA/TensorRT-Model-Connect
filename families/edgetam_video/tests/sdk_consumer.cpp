@@ -59,9 +59,23 @@ std::uint32_t parse_bounded_u32(const std::string& s, std::uint32_t max_val, con
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[3]) == "load_only") {
+        try {
+            trtmc::LoadOptions options;
+            options.runtime_root = argv[2];
+            const auto model = trtmc::Model::load(argv[1], options);
+            (void)model;
+            std::cout << "{\"consumer\":\"cpp\",\"loaded\":true}\n";
+            return 0;
+        } catch (const std::exception& ex) {
+            std::cerr << "SDK C++ consumer load_only error: " << ex.what() << '\n';
+            return 1;
+        }
+    }
     if (argc != 9 && argc != 10) {
         std::cerr << "Usage: " << argv[0]
-                  << " BUNDLE RUNTIME_ROOT FRAMES_RAW NUM_FRAMES H W MODE PROMPT [--float32]\n";
+                  << " BUNDLE RUNTIME_ROOT (load_only | FRAMES_RAW NUM_FRAMES H W MODE PROMPT "
+                     "[--float32])\n";
         return 2;
     }
     try {

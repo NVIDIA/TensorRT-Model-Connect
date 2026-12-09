@@ -259,7 +259,7 @@ class GraphCtx:
         return w16, w_scale
 
     def _safe_activation_cond(self, xf: trt.ITensor) -> trt.ITensor:
-        """Route activations with nonzero |xf| outside [2^-10, 16.0] to FP32 so FP16 Tensor Core ops never overflow to Inf or flush small inputs to zero before projection."""
+        """Route activations with nonzero |xf| outside [2^-4, 16.0] or max/min > 2^18 to FP32 fallback."""
         rank = len(xf.shape)
         all_axes = (1 << rank) - 1
         x_abs = self.net.add_unary(xf, trt.UnaryOperation.ABS).get_output(0)

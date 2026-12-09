@@ -282,18 +282,28 @@ def test_rejects_numeric_coercion_on_processor_flags(tmp_path: Path) -> None:
 def test_float32_normalization_runtime_scale_validation(tmp_path: Path) -> None:
     _write_minimal_checkpoint(tmp_path)
     proc = json.loads((tmp_path / "video_preprocessor_config.json").read_text(encoding="utf-8"))
-    # UInt8 stays finite ((255 - (-200)) / 1.5e-36 == 3.033e38 <= 3.4028e38), whereas Float32
-    # resized overshoot 1.25 ((1.25 * 255e36 - (-2e38)) / 1.5 == 3.458e38 > FLT_MAX) overflows!
-    proc["rescale_factor"] = 1.0e36
+    # UInt8 stays finite when rescale_factor=1.0 ((255 - (-2e38)) / 0.8 == 2.5e38 <= FLT_MAX),
+    # whereas Float32 [0, 1] normalization ((1.25 - (-2e38)) / 0.5 == 4.0e38 > FLT_MAX) overflows!
+    proc["rescale_factor"] = 1.0
     proc["image_mean"] = [-2.0e38, -2.0e38, -2.0e38]
-    proc["image_std"] = [1.5, 1.5, 1.5]
+    proc["image_std"] = [0.5, 0.5, 0.5]
     (tmp_path / "video_preprocessor_config.json").write_text(json.dumps(proc), encoding="utf-8")
     with pytest.raises(ValueError, match="finite float32 pixels"):
         config_module.load(tmp_path)
 
-    # Wide-intermediate (1.0 * 255e36 - (-2e38)) / 2.0 == 2.275e38 fits in float32 once intermediate
-    # subtraction runs in float64 rather than overflowing float32 at 4.55e38 before division.
-    proc["image_std"] = [2.0, 2.0, 2.0]
+    # With rescale_factor=1e36, mean=0, std=0.8: UInt8 (255 / 0.8e-36 == 3.1875e38 <= FLT_MAX) and
+    # unrescaled Float32 (1.25 / 0.8 == 1.5625) are both finite, whereas the old Float32 formula
+    # (1.25 * 255e36 / 0.8 == 3.984e38 > FLT_MAX) overflowed!
+    proc["rescale_factor"] = 1.0e36
+    proc["image_mean"] = [0.0, 0.0, 0.0]
+    proc["image_std"] = [0.8, 0.8, 0.8]
     (tmp_path / "video_preprocessor_config.json").write_text(json.dumps(proc), encoding="utf-8")
     loaded = config_module.load(tmp_path)
     assert loaded.rescale_factor == pytest.approx(1.0e36)
+
+    # Explicit null on model_type or architectures must be rejected even when the other is valid.
+    cfg = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    cfg["architectures"] = None
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="architectures"):
+        config_module.load(tmp_path)

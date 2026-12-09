@@ -939,33 +939,34 @@ void test_review_regressions() {
                   last_seen_ptr_pos0.load() == 0.0F && last_seen_ptr_mask0.load() <= -1.0e8F,
               "P==0 passes 1 zeroed dummy pointer token masked with large negative bias");
 
-        // Float32 wide-intermediate normalization: (1.0 * 255e36 - (-2e38)) / 2.0 == 2.275e38
-        // stays finite via float64 intermediate, while std=1.5 is rejected by
-        // normalization_is_finite.
+        // Float32 [0, 1] normalization uses mean/std directly (do_rescale=False), preserving 0.5
+        // under non-default rescale_factor=0.01 while rejecting Float32 overshoot overflow.
         PreprocessConfig bad_f32_cfg;
         bad_f32_cfg.image_size = 64;
-        bad_f32_cfg.rescale_factor = 1.0e36;
+        bad_f32_cfg.rescale_factor = 1.0;
         bad_f32_cfg.mean = {-2.0e38F, -2.0e38F, -2.0e38F};
-        bad_f32_cfg.std = {1.5F, 1.5F, 1.5F};
+        bad_f32_cfg.std = {0.5F, 0.5F, 0.5F};
         check(!normalization_is_finite(bad_f32_cfg),
               "normalization_is_finite rejects Float32 overshoot overflow");
 
-        PreprocessConfig wide_f32_cfg = bad_f32_cfg;
-        wide_f32_cfg.std = {2.0F, 2.0F, 2.0F};
-        check(normalization_is_finite(wide_f32_cfg),
-              "normalization_is_finite accepts wide-intermediate Float32 config");
-        const std::vector<float> white_f32(8U * 8U * 3U, 1.0F);
-        internal::ImageView white_view;
-        white_view.data = white_f32.data();
-        white_view.byte_size = white_f32.size() * sizeof(float);
-        white_view.height = 8U;
-        white_view.width = 8U;
-        white_view.channels = 3U;
-        white_view.format = internal::ImageFormat::Float32;
-        const auto wide_out = preprocess_frame(white_view, wide_f32_cfg);
-        check(!wide_out.empty() && std::isfinite(wide_out[0]) &&
-                  std::fabs(wide_out[0] - 2.275e38F) < 2.0e32F,
-              "preprocess_frame evaluates Float32 normalization without intermediate overflow");
+        PreprocessConfig nondefault_scale_cfg;
+        nondefault_scale_cfg.image_size = 64;
+        nondefault_scale_cfg.rescale_factor = 0.01;
+        nondefault_scale_cfg.mean = {0.0F, 0.0F, 0.0F};
+        nondefault_scale_cfg.std = {1.0F, 1.0F, 1.0F};
+        check(normalization_is_finite(nondefault_scale_cfg),
+              "normalization_is_finite accepts non-default rescale_factor");
+        const std::vector<float> half_f32(8U * 8U * 3U, 0.5F);
+        internal::ImageView half_view;
+        half_view.data = half_f32.data();
+        half_view.byte_size = half_f32.size() * sizeof(float);
+        half_view.height = 8U;
+        half_view.width = 8U;
+        half_view.channels = 3U;
+        half_view.format = internal::ImageFormat::Float32;
+        const auto half_out = preprocess_frame(half_view, nondefault_scale_cfg);
+        check(!half_out.empty() && std::fabs(half_out[0] - 0.5F) < 1e-6F,
+              "preprocess_frame normalizes Float32 [0, 1] pixels without applying rescale_factor");
     }
 }
 

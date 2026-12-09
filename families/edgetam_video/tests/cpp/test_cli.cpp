@@ -107,6 +107,14 @@ int main() {
         out.write(reinterpret_cast<const char*>(png_hdr), sizeof(png_hdr));
     }
 
+    const nlohmann::json bad_prompt_req = {
+        {"bundle", bundle_path.string()},
+        {"frames", {"/nonexistent/unreadable_frame.png"}},
+        {"prompt_frame", 1},
+        {"points", {"10,10,1"}},
+    };
+    expect_fail("track", bad_prompt_req.dump(), "--prompt-frame is outside [0, num_frames)");
+
     const nlohmann::json req = {
         {"bundle", bundle_path.string()},
         {"frames", {huge_png.string()}},

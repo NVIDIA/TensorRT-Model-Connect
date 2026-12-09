@@ -72,13 +72,31 @@ def test_e2e_selector_rejects_empty_match_when_family_named() -> None:
     with pytest.raises(pytest.fail.Exception, match="matches no collected E2E case"):
         test_e2e._resolve_unmatched(bad_req)
 
-    # Valid sibling match skips EdgeTAM's unmatched placeholder cleanly.
+    # Valid sibling match skips EdgeTAM's unmatched placeholder cleanly, including when the sibling
+    # family's test function does not match `test_*e2e*` (e.g. TrOCR `test_engines_match_the_reference`).
+    trocr_item = SimpleNamespace(
+        originalname="test_engines_match_the_reference",
+        name="test_engines_match_the_reference[trocr-base-printed]",
+        fspath="/repo/families/trocr/tests/test_e2e.py",
+        get_closest_marker=lambda _m: None,
+        callspec=SimpleNamespace(
+            params={"case_name": "trocr-base-printed"},
+            id="trocr-base-printed",
+        ),
+    )
     ok_req = SimpleNamespace(
+        config=_DummyConfig(models=[], testcases=["trocr-base-printed"]),
+        session=SimpleNamespace(items=[trocr_item]),
+    )
+    with pytest.raises(pytest.skip.Exception, match="another collected family owns"):
+        test_e2e._resolve_unmatched(ok_req)
+
+    ok_multi_req = SimpleNamespace(
         config=_DummyConfig(models=["edgetam_video", "clef"], testcases=["clef-invoice"]),
         session=SimpleNamespace(items=[sibling_item]),
     )
     with pytest.raises(pytest.skip.Exception, match="another collected family owns"):
-        test_e2e._resolve_unmatched(ok_req)
+        test_e2e._resolve_unmatched(ok_multi_req)
 
 
 @pytest.mark.parametrize(

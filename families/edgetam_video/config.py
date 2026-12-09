@@ -356,9 +356,8 @@ def normalization_is_finite(
             norm_u8 = (u8_vals - fused_mean) / fused_std
             if not np.all(np.isfinite(norm_u8)):
                 return False
-            f32_scale_d = 255.0 * float(rescale_factor)
             for unit_d in (-0.25, 0.0, 1.0, 1.25):
-                norm_d = (unit_d * f32_scale_d - float(mean_f)) / float(std_f)
+                norm_d = (unit_d - float(mean_f)) / float(std_f)
                 if not math.isfinite(norm_d) or abs(norm_d) > FLOAT32_MAX:
                     return False
                 if not np.isfinite(np.float32(norm_d)):
@@ -476,18 +475,21 @@ def load(model_dir: Path) -> EdgeTamVideoFamilyConfig:
     root = read_json_object(Path(model_dir) / "config.json", required=True)
     assert root is not None
 
-    model_type = root.get("model_type")
-    archs = root.get("architectures")
-    has_arch = isinstance(archs, list) and archs == ["EdgeTamVideoModel"]
-    if model_type is None:
-        if not has_arch:
+    has_mt_key = "model_type" in root
+    has_arch_key = "architectures" in root
+    if not has_mt_key and not has_arch_key:
+        raise ValueError(
+            "edgetam_video requires model_type='edgetam_video' or architectures=['EdgeTamVideoModel']"
+        )
+    if has_mt_key:
+        model_type = root["model_type"]
+        if model_type != "edgetam_video":
             raise ValueError(
-                "edgetam_video requires model_type='edgetam_video' or architectures=['EdgeTamVideoModel']"
+                f"edgetam_video requires model_type='edgetam_video', got {model_type!r}"
             )
-    elif model_type != "edgetam_video":
-        raise ValueError(f"edgetam_video requires model_type='edgetam_video', got {model_type!r}")
-    if archs is not None:
-        if not has_arch:
+    if has_arch_key:
+        archs = root["architectures"]
+        if not (isinstance(archs, list) and archs == ["EdgeTamVideoModel"]):
             raise ValueError(
                 f"edgetam_video requires architectures=['EdgeTamVideoModel'], got {archs!r}"
             )

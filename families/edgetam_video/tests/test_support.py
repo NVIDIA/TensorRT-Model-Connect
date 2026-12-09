@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from tensorrt_model_connect import family_cli
 from tensorrt_model_connect.model_support import ModelMetadata
@@ -12,7 +16,15 @@ from tensorrt_model_connect.model_support import ModelMetadata
 from families.edgetam_video.support import describe
 
 FAMILY = "edgetam_video"
-HEAVY_MODULES = {"torch", "tensorrt", "transformers", "timm", "huggingface_hub"}
+HEAVY_MODULES = {
+    "torch",
+    "tensorrt",
+    "transformers",
+    "timm",
+    "huggingface_hub",
+    "safetensors",
+    "PIL",
+}
 
 
 def test_matches_edgetam_video_metadata() -> None:
@@ -100,3 +112,40 @@ def test_cli_declaration_and_help_load_no_heavy_modules(monkeypatch, capsys) -> 
     with pytest.raises(SystemExit) as bad_exit:
         family_cli.main([FAMILY, "track", "m.bundle"])
     assert bad_exit.value.code == 2 and len(calls) == 1
+
+    # Fresh interpreter check with a sys.meta_path import hook installed BEFORE importing family_cli,
+    # catching ordinary `import torch` / `from families.edgetam_video import model` statements too.
+    repo_root = Path(__file__).resolve().parents[3]
+    script = """
+import os, sys
+blocked = {"torch", "tensorrt", "transformers", "timm", "huggingface_hub", "safetensors", "PIL"}
+class Blocker:
+    def find_spec(self, fullname, path, target=None):
+        top = fullname.split(".", 1)[0]
+        if top in blocked or fullname.startswith("families.edgetam_video."):
+            raise ImportError(f"blocked import: {fullname}")
+        return None
+sys.meta_path.insert(0, Blocker())
+from tensorrt_model_connect import family_cli
+(cmd,) = family_cli.load_family_cli("edgetam_video")["commands"]
+assert (cmd["name"], cmd["executor"], cmd["handler"]) == ("track", "native", "track")
+calls = []
+family_cli.os.execv = lambda p, argv: (calls.append(argv[1:]), (_ for _ in ()).throw(SystemExit(0)))
+try:
+    family_cli.main(["edgetam_video", "track", "--help"])
+except SystemExit as e:
+    assert e.code == 0
+try:
+    family_cli.main(["edgetam_video", "track", "m.bundle", "--frame", "f0.png", "--point", "10,20,1"])
+except SystemExit as e:
+    assert e.code == 0
+assert len(calls) == 1
+"""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": f"{repo_root / 'core' / 'builder'}:{repo_root}",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script], check=True, capture_output=True, text=True, env=env
+    )
+    assert "--frame" in proc.stdout

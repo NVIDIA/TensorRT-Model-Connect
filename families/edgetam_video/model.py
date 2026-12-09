@@ -103,7 +103,12 @@ def _serialize(
     plan = builder.build_serialized_network(network, bcfg)
     if plan is None:
         raise RuntimeError(f"{FAMILY} {label} TensorRT engine build failed")
-    return bytes(plan)
+    plan_view = memoryview(plan)
+    if plan_view.nbytes <= 0 or plan_view.nbytes > (512 << 20):
+        raise RuntimeError(
+            f"{FAMILY} {label} serialized plan size {plan_view.nbytes} exceeds 512 MiB runtime limit"
+        )
+    return bytes(plan_view)
 
 
 def _pack_constants(
@@ -230,6 +235,12 @@ def build(request, writer) -> None:
     mt = cfg.num_mask_tokens
     sm_tok = cfg.spatial_memory_tokens_per_frame
 
+    constants_blob, constant_offsets = _pack_constants(weights, cfg)
+    constants_byte_length = len(constants_blob)
+    writer.set_header(family="edgetam_video", task=request.task, backend=request.backend)
+    writer.add_bytes("constants.bin", constants_blob)
+    del constants_blob
+
     img = cfg.image_size
     b_vis, n_vis, c_vis = _create_network(logger)
     graph_module.populate_vision_encoder(n_vis, weights, cfg, precision=precision)
@@ -245,6 +256,8 @@ def build(request, writer) -> None:
             "vision_feats": (trt.float32, (1, hd, feat_h, feat_w)),
         },
     )
+    writer.add_bytes("vision_encoder.plan", vision_plan)
+    del vision_plan, b_vis, n_vis, c_vis
 
     b_ma, n_ma, c_ma = _create_network(logger)
     p_ma = b_ma.create_optimization_profile()
@@ -273,6 +286,8 @@ def build(request, writer) -> None:
         {"conditioned_feats": (trt.float32, (1, hd, feat_h, feat_w))},
         profile=p_ma,
     )
+    writer.add_bytes("memory_attention.plan", memory_attention_plan)
+    del memory_attention_plan, b_ma, n_ma, c_ma, p_ma
 
     b_md, n_md, c_md = _create_network(logger)
     p_md = b_md.create_optimization_profile()
@@ -309,6 +324,8 @@ def build(request, writer) -> None:
         },
         profile=p_md,
     )
+    writer.add_bytes("mask_decoder.plan", mask_decoder_plan)
+    del mask_decoder_plan, b_md, n_md, c_md, p_md
 
     b_me, n_me, c_me = _create_network(logger)
     graph_module.populate_memory_encoder(n_me, weights, cfg, precision=precision)
@@ -325,15 +342,9 @@ def build(request, writer) -> None:
         },
         {"maskmem_features": (trt.float32, (1, sm_tok, md))},
     )
-
-    constants_blob, constant_offsets = _pack_constants(weights, cfg)
-
-    writer.set_header(family="edgetam_video", task=request.task, backend=request.backend)
-    writer.add_bytes("vision_encoder.plan", vision_plan)
-    writer.add_bytes("memory_attention.plan", memory_attention_plan)
-    writer.add_bytes("mask_decoder.plan", mask_decoder_plan)
     writer.add_bytes("memory_encoder.plan", memory_encoder_plan)
-    writer.add_bytes("constants.bin", constants_blob)
+    del memory_encoder_plan, b_me, n_me, c_me
+
     writer.add_json(
         "runtime.json",
         {
@@ -364,7 +375,7 @@ def build(request, writer) -> None:
             "rescale_factor": cfg.rescale_factor,
             "image_mean": list(cfg.image_mean),
             "image_std": list(cfg.image_std),
-            "constants_byte_length": len(constants_blob),
+            "constants_byte_length": constants_byte_length,
             "constants": constant_offsets,
         },
     )

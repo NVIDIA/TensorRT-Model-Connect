@@ -219,3 +219,38 @@ def test_load_bf16_safetensors_without_torch(tmp_path: Path, monkeypatch) -> Non
     )
     with pytest.raises(ValueError, match="gap"):
         weights_module.load(tmp_path, cfg)
+
+    # Zero-sized dimensions in either order ([0, 2] and [2, 0]) are accepted on header-only reads,
+    # while rank > 8 and huge shapes are rejected without BigInt multiplication.
+    zero_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [0, 2], "data_offsets": [0, 0]},
+            "b": {"dtype": "F32", "shape": [2, 0], "data_offsets": [0, 0]},
+        }
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(zero_hdr)) + zero_hdr)
+    assert weights_module.read_headers(tmp_path) == {"a": ("F32", (0, 2)), "b": ("F32", (2, 0))}
+
+    rank9_hdr = json.dumps(
+        {"x": {"dtype": "F32", "shape": [1] * 9, "data_offsets": [0, 4]}}
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(rank9_hdr)) + rank9_hdr + b"\x00\x00\x00\x00"
+    )
+    with pytest.raises(ValueError, match="malformed safetensors descriptor"):
+        weights_module.read_headers(tmp_path)
+
+    huge_hdr = json.dumps(
+        {
+            "no_object_pointer": {
+                "dtype": "F32",
+                "shape": [10**30, 10**30, 10**30, 10**30],
+                "data_offsets": [0, 4],
+            }
+        }
+    ).encode("utf-8")
+    (tmp_path / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(huge_hdr)) + huge_hdr + b"\x00\x00\x00\x00"
+    )
+    with pytest.raises(ValueError, match="byte-length mismatch"):
+        weights_module.read_headers(tmp_path)
