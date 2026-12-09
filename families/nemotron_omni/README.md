@@ -23,9 +23,15 @@ SDK and plugin must match the executing TensorRT/CUDA installation. A Python
 wheel alone does not replace the native SDK.
 
 Edge-enabled Model Connect builds default to the 0.12.0 SDK during migration.
-To build against 0.12.1, temporarily configure CMake with
-`-DTRTMC_EDGELLM_RELEASE=0.12.1`. Choose the matching Python interpreter on
-the family command:
+Before running the family command, follow the [Edge SDK build and install
+instructions](../../cmake/edge_llm/README.md) in a **fresh build directory**.
+Configure with `-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1`,
+build, and install to a separate prefix. For a standalone build, point
+`CMAKE_PREFIX_PATH` at that installation and use its runner. Check that its
+`share/trtmc/edge-llm.json` reports version `0.12.1`: installing a new
+Python builder does not update an existing native SDK receipt.
+
+Then select the matching Python interpreter on the family command:
 
 ```sh
 trtmc nemotron_omni build /path/to/Nemotron-Omni -o omni.bundle \
