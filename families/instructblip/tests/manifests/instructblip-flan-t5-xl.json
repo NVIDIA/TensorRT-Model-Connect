@@ -3,7 +3,7 @@
   "hf_id": "Salesforce/instructblip-flan-t5-xl",
   "hf_revision": "bf9bd58cb3bb06e88c03b80f9cc346b90094bc6d",
   "family": "instructblip",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 128,
@@ -15,6 +15,8 @@
       "reference_precision": "fp32",
       "max_new_tokens": 8,
       "pixel_atol": 0.000002,
+      "test_image": "data/red-square.png",
+      "test_prompt": "What color is the large object?",
       "prompts": ["What color is the large object?", "What color is the large object?", "What is the shape of the object?"]
     }
   ]

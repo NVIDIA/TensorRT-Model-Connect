@@ -53,14 +53,69 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
         throw std::invalid_argument("instructblip invalid runtime geometry");
 }
 
-std::int32_t Pipeline::default_vision_max_new_tokens() const noexcept {
-    return std::min(config_.decoder_capacity, TextGenerationConfig{}.max_new_tokens);
+namespace {
+using internal::ConfigField;
+using internal::ConfigKind;
+const ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::nullopt,
+     "Omitted uses min(128, decoder capacity); nonpositive uses the family fallback of 32."},
+    {"eos_token_id", ConfigKind::I64, std::nullopt,
+     "A negative or omitted value selects the bundle EOS."},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires one candidate."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "Greedy decoding uses a neutral repetition penalty."},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Raw instruction text accepts auto or raw."},
+    {"use_chat_template", ConfigKind::Bool, false,
+     "The instruction is tokenized without a chat template."},
+};
+
+std::int32_t integer(internal::ConfigView options, std::string_view key, std::int32_t fallback) {
+    const auto value = internal::config_get<std::int64_t>(options, fields, key).value_or(fallback);
+    if (value < INT32_MIN || value > INT32_MAX)
+        throw internal::ConfigError("instructblip integer option exceeds the supported range");
+    return static_cast<std::int32_t>(value);
+}
+} // namespace
+
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, fields)};
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const float* image_pixels,
-                              std::int32_t height, std::int32_t width,
-                              const TextGenerationConfig& request) {
-    return generate_impl(prompt, image_pixels, height, width, request, nullptr);
+TextResult Pipeline::run(const internal::ImagesTextToTextRequest& input,
+                         internal::ConfigView options) {
+    if (!input.tools.empty() || input.messages.size() != 1 || !input.messages.data() ||
+        input.messages[0].role != internal::MessageRole::User)
+        throw std::invalid_argument("instructblip requires one user image and instruction");
+    const auto parts = input.messages[0].parts;
+    if (!parts.data() || parts.size() != 2)
+        throw std::invalid_argument(
+            "instructblip requires one image followed by one text instruction");
+    const auto* image = std::get_if<internal::ImageView>(&parts[0]);
+    const auto* text = std::get_if<internal::TextPartView>(&parts[1]);
+    if (!image || !text || !image->data || !image->width || !image->height ||
+        image->channels != 3 || image->width > 8192 || image->height > 8192 ||
+        image->format != internal::ImageFormat::Float32 ||
+        reinterpret_cast<std::uintptr_t>(image->data) % alignof(float) ||
+        image->byte_size != std::uint64_t{image->height} * image->width * 3 * sizeof(float))
+        throw std::invalid_argument(
+            "instructblip requires a contiguous float RGB image and its text instruction");
+    if (text->text.size() > 16384 || (!text->text.empty() && !text->text.data()))
+        throw std::invalid_argument("instructblip invalid instruction text");
+    internal::validate_config(fields, options);
+    TextGenerationConfig config;
+    config.max_new_tokens = integer(options, "max_new_tokens",
+                                    std::min(config_.decoder_capacity, config.max_new_tokens));
+    config.eos_token_id = integer(options, "eos_token_id", -1);
+    config.top_k = integer(options, "top_k", 1);
+    if (*internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("instructblip requires a neutral repetition penalty");
+    config.text_generation_mode =
+        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    config.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    return generate_impl(std::string(text->text), static_cast<const float*>(image->data),
+                         static_cast<std::int32_t>(image->height),
+                         static_cast<std::int32_t>(image->width), config, nullptr);
 }
 
 TextResult Pipeline::generate_with_pixels(const std::string& prompt, const float* image_pixels,

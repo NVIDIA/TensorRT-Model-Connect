@@ -44,11 +44,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "usage: instructblip_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON OUTPUT_PREFIX");
         auto owner = trtmc::load_task(argv[1], argv[2]);
-        auto* task = dynamic_cast<trtmc::IVisionLanguageGeneration*>(owner.get());
         auto* trace = dynamic_cast<trtmc::instructblip::ImageTrace*>(owner.get());
-        if (!task || !trace || std::string(task->task()) != "vision_language_generation")
+        if (!trace || std::string(owner->task()) != "images_text_to_text")
             throw std::runtime_error(
-                "instructblip must expose the abstract vision-language generation Task");
+                "instructblip must expose its vision trace and public image-to-text Task");
         trtmc::BundleReader bundle(argv[1]);
         const auto text_data = bundle.read_section("tokenizer.json"),
                    word_data = bundle.read_section("qformer_tokenizer.json");
@@ -89,7 +88,8 @@ int main(int argc, char** argv) {
             options.max_new_tokens = 1000000;
             bool rejected = false;
             try {
-                task->generate(prompt, pixels.data(), height, width, options);
+                (void)trace->generate_with_pixels(prompt, pixels.data(), height, width, options,
+                                                  processed);
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
@@ -99,7 +99,8 @@ int main(int argc, char** argv) {
             pixels[0] = std::numeric_limits<float>::quiet_NaN();
             rejected = false;
             try {
-                task->generate(prompt, pixels.data(), height, width, options);
+                (void)trace->generate_with_pixels(prompt, pixels.data(), height, width, options,
+                                                  processed);
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
