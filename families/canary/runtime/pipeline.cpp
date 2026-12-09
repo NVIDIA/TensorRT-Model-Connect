@@ -1310,7 +1310,11 @@ float checked_f64_to_f32(double value, const char* name, bool allow_zero) {
     if (value > static_cast<double>(std::numeric_limits<float>::max())) {
         throw internal::ConfigError(std::string("Canary ") + name + " exceeds float range");
     }
-    return static_cast<float>(value);
+    const auto converted = static_cast<float>(value);
+    if (!allow_zero && converted == 0.0F)
+        throw internal::ConfigError(std::string("Canary ") + name +
+                                    " is too small for a positive float");
+    return converted;
 }
 
 std::vector<float> extract_mono_pcm(const internal::AudioView& audio,

@@ -380,6 +380,23 @@ void test_adapters_mono_stereo_defaults_and_range_checks() {
     }
     check(capped, "configured audio duration cap must be enforced");
 
+    const auto calls_before_underflow = encoder->calls;
+    for (const auto key : {"max_input_duration_seconds", "segment_duration_seconds",
+                           "segment_min_duration_seconds"}) {
+        const trtmc::internal::ConfigEntry tiny{key, 1.0e-100};
+        bool rejected = false;
+        try {
+            pipeline->run(mono_req, {&tiny, 1});
+        } catch (const trtmc::internal::ConfigError&) {
+            rejected = true;
+        }
+        check(rejected, "positive duration must survive conversion to float");
+    }
+    check(encoder->calls == calls_before_underflow,
+          "unrepresentable durations must not reach the encoder");
+    check(pipeline->run(mono_req, durations).token_ids == mono_res.token_ids,
+          "the model must recover from rejected durations");
+
     // INT32_MAX passes int32_t range validation and fails on output-budget validation
     const trtmc::internal::ConfigEntry int32_max_entry{
         "max_output_tokens", static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max())};
