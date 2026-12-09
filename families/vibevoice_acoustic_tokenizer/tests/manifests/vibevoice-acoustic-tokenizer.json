@@ -1,0 +1,27 @@
+{
+  "name": "vibevoice-acoustic-tokenizer",
+  "hf_id": "microsoft/VibeVoice-AcousticTokenizer",
+  "hf_revision": "f0643be7cab5b9c91c6f0038e3b8dde13e3e107e",
+  "bundle": "vibevoice-acoustic-tokenizer.bundle",
+  "family": "vibevoice_acoustic_tokenizer",
+  "task": "audio_to_audio",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "vibevoice-acoustic-tokenizer-speech",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "source_frames": 149333,
+      "relative_l2_max": 0.005,
+      "max_abs_max": 0.001
+    },
+    {
+      "name": "vibevoice-acoustic-tokenizer-sweep",
+      "premerge": true,
+      "sweep_frames": 3199,
+      "relative_l2_max": 0.005,
+      "max_abs_max": 0.001
+    }
+  ]
+}
