@@ -69,3 +69,30 @@ def test_rms_norm_widens_before_squaring():
     narrow = rounded * torch.rsqrt(narrow_mean + 1e-6)
     assert not torch.equal(expected.bfloat16(), narrow.bfloat16())
     np.testing.assert_array_equal(_run(g, y, values), expected.bfloat16().float().cpu().numpy())
+
+
+@pytest.mark.trt
+def test_flow_load_ignores_backup_shards(tmp_path, monkeypatch):
+    from families.ace_step import engines
+
+    transformer = tmp_path / "transformer"
+    transformer.mkdir()
+    first = transformer / "diffusion_pytorch_model-00001-of-00002.safetensors"
+    second = transformer / "diffusion_pytorch_model-00002-of-00002.safetensors"
+    for file in (
+        first,
+        second,
+        transformer / "diffusion_pytorch_model-backup-of-00002.safetensors",
+    ):
+        file.touch()
+
+    class WeightsChecked(Exception):
+        pass
+
+    def check_weights(*paths):
+        assert paths == (first, second)
+        raise WeightsChecked
+
+    monkeypatch.setattr(engines, "read_weights", check_weights)
+    with pytest.raises(WeightsChecked):
+        engines.build_flow(tmp_path, None, 11, False)

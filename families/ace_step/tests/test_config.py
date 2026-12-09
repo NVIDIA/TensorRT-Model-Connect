@@ -48,29 +48,26 @@ def test_scheduler_metadata_rejects_wrong_types_and_duplicates(snapshot, malform
         _validate_snapshot(snapshot)
 
 
-def test_transformer_load_ignores_backup_shards(tmp_path):
-    from families.ace_step.support import transformer_shards
+@pytest.mark.parametrize(
+    ("key", "unsupported"),
+    [
+        ("hidden_act", "gelu"),
+        ("rope_scaling", {"rope_type": "linear", "factor": 2.0}),
+        ("use_sliding_window", True),
+        ("max_window_layers", 27),
+        ("layer_types", ["sliding_attention"] * 28),
+    ],
+)
+def test_text_settings_accept_reference_defaults_only(snapshot, key, unsupported):
+    from families.ace_step.model import _TEXT_DEFAULTS
 
-    transformer = tmp_path / "transformer"
-    transformer.mkdir()
-    first = transformer / "diffusion_pytorch_model-00001-of-00002.safetensors"
-    second = transformer / "diffusion_pytorch_model-00002-of-00002.safetensors"
-    for file in (
-        first,
-        second,
-        transformer / "diffusion_pytorch_model-backup-of-00002.safetensors",
-    ):
-        file.touch()
-    assert transformer_shards(tmp_path) == (first, second)
-
-
-def test_text_settings_accept_reference_defaults_and_reject_alternate_rope(snapshot):
     path = snapshot / "text_encoder/config.json"
+    baseline = json.loads(path.read_text())
     _validate_snapshot(snapshot)
-    config = json.loads(path.read_text())
-    config["rope_scaling"] = {"rope_type": "linear", "factor": 2.0}
-    path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="rope_scaling"):
+    path.write_text(json.dumps(dict(baseline, **{key: _TEXT_DEFAULTS[key]})))
+    _validate_snapshot(snapshot)
+    path.write_text(json.dumps(dict(baseline, **{key: unsupported})))
+    with pytest.raises(ValueError, match=key):
         _validate_snapshot(snapshot)
 
 
@@ -84,8 +81,8 @@ def test_tokenizer_helper_uses_native_directory(monkeypatch, tmp_path):
     assert _tokenizer_helper() == tmp_path / "runtime/test_ace_step_tokenizer"
 
 
-def test_tokenizer_rejects_invalid_layout_and_duplicate_records():
-    from families.ace_step.tokenizer_layout import _SPLIT, validate_layout
+def _tokenizer_fixture():
+    from families.ace_step.tokenizer_layout import _SPLIT
 
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     symbols = sorted(
@@ -124,6 +121,14 @@ def test_tokenizer_rejects_invalid_layout_and_duplicate_records():
         },
         "added_tokens": [token],
     }
+    return layout
+
+
+def test_tokenizer_rejects_invalid_layout_and_duplicate_records():
+    from families.ace_step.tokenizer_layout import validate_layout
+
+    layout = _tokenizer_fixture()
+    token = layout["added_tokens"][0]
     validate_layout(layout)
     with pytest.raises(ValueError, match="decoder"):
         validate_layout(dict(layout, decoder=None))
@@ -131,3 +136,35 @@ def test_tokenizer_rejects_invalid_layout_and_duplicate_records():
         validate_layout(dict(layout, added_tokens=[dict(token, single_word=True)]))
     with pytest.raises(ValueError, match="added token"):
         validate_layout(dict(layout, added_tokens=[token, token]))
+
+
+@pytest.mark.trt
+def test_native_tokenizer_validates_added_token_ids(tmp_path):
+    import subprocess
+
+    from families.ace_step.tests.test_e2e import _tokenizer_helper
+
+    layout = _tokenizer_fixture()
+    vocab = layout["model"]["vocab"]
+    vocab["<base>"] = 256
+    base = {"content": "<base>", "id": 256}
+    added = {"content": "<test>", "id": 257}
+    caption = tmp_path / "caption.txt"
+    caption.write_text("Jazz with <base> and <test>.")
+    path = tmp_path / "tokenizer.json"
+
+    def run(records):
+        path.write_text(json.dumps(dict(layout, added_tokens=records)))
+        return subprocess.run(
+            [_tokenizer_helper(), path, caption], text=True, capture_output=True, timeout=30
+        )
+
+    assert run([base, added]).returncode == 0
+    for records, error in (
+        ([base, added, added], "duplicate ACE-Step added token"),
+        ([base, dict(added, id=258)], "reference assigns it 257"),
+        ([dict(base, id=257)], "reference assigns it 256"),
+    ):
+        failure = run(records)
+        assert failure.returncode != 0
+        assert error in failure.stderr
