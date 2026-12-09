@@ -62,9 +62,17 @@ Tokenizer::Tokenizer(std::string_view json_bytes) {
     const auto& vocab = model.at("vocab");
     const auto& rules = model.at("merges");
     const auto& pretokenizer = root.at("pre_tokenizer");
+    const auto& processor = root.at("post_processor");
+    if (root.at("version") != "1.0" || !root.at("padding").is_null() ||
+        !root.at("truncation").is_null() || processor.at("type") != "RobertaProcessing" ||
+        processor.at("cls") != Json::array({"<s>", kBos}) ||
+        processor.at("sep") != Json::array({"</s>", kEos}) ||
+        processor.at("add_prefix_space") != false)
+        throw std::runtime_error("Invalid MRA RoBERTa tokenizer framing");
     if (model.value("type", "BPE") != "BPE" || !model.at("dropout").is_null() ||
         !model.at("unk_token").is_null() || model.at("continuing_subword_prefix") != "" ||
         model.at("end_of_word_suffix") != "" || model.at("fuse_unk") != false ||
+        model.value("ignore_merges", false) || model.value("byte_fallback", false) ||
         pretokenizer.at("type") != "ByteLevel" || pretokenizer.at("add_prefix_space") != false ||
         pretokenizer.value("use_regex", true) != true || !root.at("normalizer").is_null() ||
         !vocab.is_object() || vocab.size() != kVocabulary || !rules.is_array()) {
@@ -89,7 +97,7 @@ Tokenizer::Tokenizer(std::string_view json_bytes) {
             return token.at("content") == content && token.at("id").is_number_unsigned() &&
                    token.at("id") == id && token.at("special") == true &&
                    token.at("lstrip") == (id == kMask) && token.at("rstrip") == false &&
-                   token.at("single_word") == false;
+                   token.at("single_word") == false && token.at("normalized") == true;
         });
         if (matches != 1)
             throw std::runtime_error("Invalid MRA special token definition");
@@ -204,35 +212,38 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
         if (U_FAILURE(status))
             throw std::runtime_error("MRA ByteLevel pretokenizer failed");
     };
-    while (!text.empty()) {
-        auto position = text.size();
-        std::string_view special;
-        std::int32_t special_id = -1;
-        for (const auto& [content, id] : kSpecials) {
-            if (const auto found = text.find(content); found < position) {
-                position = found;
-                special = content;
-                special_id = id;
-            }
+    std::array<std::size_t, kSpecials.size()> next_occurrences;
+    for (std::size_t i = 0; i < next_occurrences.size(); ++i)
+        next_occurrences[i] = text.find(kSpecials[i].first);
+    std::size_t cursor = 0;
+    while (cursor < text.size()) {
+        const auto first = std::min_element(next_occurrences.begin(), next_occurrences.end());
+        if (*first == std::string_view::npos) {
+            encode_segment(text.substr(cursor));
+            break;
         }
-        auto prefix = text.substr(0, position);
+        const auto position = *first;
+        const auto& [special, special_id] = kSpecials[first - next_occurrences.begin()];
+        auto prefix = text.substr(cursor, position - cursor);
         if (special_id == kMask) {
             auto end = static_cast<std::int32_t>(prefix.size());
             while (end > 0) {
-                auto next = end;
+                auto previous = end;
                 UChar32 codepoint;
-                U8_PREV(prefix.data(), 0, next, codepoint);
+                U8_PREV(prefix.data(), 0, previous, codepoint);
                 if (!u_isUWhiteSpace(codepoint))
                     break;
-                end = next;
+                end = previous;
             }
             prefix = prefix.substr(0, end);
         }
         encode_segment(prefix);
-        if (special_id < 0)
-            break;
         append_token(output, special_id, limit);
-        text.remove_prefix(position + special.size());
+        cursor = position + special.size();
+        for (std::size_t i = 0; i < next_occurrences.size(); ++i) {
+            if (next_occurrences[i] < cursor)
+                next_occurrences[i] = text.find(kSpecials[i].first, cursor);
+        }
     }
     return output;
 }

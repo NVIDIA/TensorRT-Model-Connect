@@ -88,6 +88,7 @@ def test_reference_config_defaults(tmp_path):
         ("cls.predictions.decoder.weight", [2], "float32", "tied to the word embeddings"),
         ("cls.predictions.decoder.bias", [2], "float32", "bias aliases disagree"),
         ("mra.embeddings.position_ids", [[0]], "int64", "position ids do not match"),
+        ("mra.embeddings.position_ids", [[0, *range(3, 514)]], "int64", "position ids do not match"),
     ],
 )
 def test_invalid_weight_state_is_rejected(tmp_path, monkeypatch, changed, values, dtype, message):
@@ -132,3 +133,19 @@ def test_cpu_sparse_operators_preserve_pair_orientation_and_reduction():
     torch.testing.assert_close(gathered, torch.tensor([[[13.0, 13.0], [26.0, 26.0]]]))
     dense = _CpuOperators.sparse_dense_mm(scores, indices, values, 2)
     torch.testing.assert_close(dense, torch.tensor([[[[848.0, 1696.0]], [[0.0, 0.0]]]]))
+
+
+def test_staged_tokenizer_works_without_a_hub_cache(tmp_path, monkeypatch):
+    from huggingface_hub import constants
+    from families.mra.model import tokenizer_path
+    from .test_e2e import _stage_tokenizer
+
+    staged = tmp_path / "external"
+    staged.mkdir()
+    path = staged / "roberta-base-tokenizer.json"
+    path.write_bytes(b"tokenizer data")
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    _stage_tokenizer(staged, cache)
+    assert tokenizer_path().read_bytes() == path.read_bytes()

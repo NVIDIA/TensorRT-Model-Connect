@@ -2,11 +2,10 @@
   "name": "mra-base-512-4",
   "hf_id": "uw-madison/mra-base-512-4",
   "hf_revision": "48d9b4b087bff439ab901301ca3325799b8d8423",
-  "hf_dependencies": [
+  "external_files": [
     {
-      "repo_id": "FacebookAI/roberta-base",
-      "revision": "e2da8e2f811d1448a5b465c236feacd80ffbac7b",
-      "allow_patterns": ["tokenizer.json"]
+      "path": "roberta-base-tokenizer.json",
+      "url": "https://huggingface.co/FacebookAI/roberta-base/resolve/e2da8e2f811d1448a5b465c236feacd80ffbac7b/tokenizer.json"
     }
   ],
   "bundle": "mra-base-512-4.bundle",

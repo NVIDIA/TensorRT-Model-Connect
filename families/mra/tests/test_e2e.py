@@ -3,6 +3,8 @@
 
 import json
 import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -58,9 +60,21 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", cases)
 
 
+def _stage_tokenizer(external_dir, cache):
+    dependency, = _MANIFEST["external_files"]
+    assert dependency == {
+        "path": "roberta-base-tokenizer.json",
+        "url": f"https://huggingface.co/{TOKENIZER}/resolve/{TOKENIZER_REVISION}/tokenizer.json",
+    }
+    artifact = Path(external_dir) / dependency["path"]
+    snapshot = cache / ("models--" + TOKENIZER.replace("/", "--")) / "snapshots" / TOKENIZER_REVISION
+    snapshot.mkdir(parents=True)
+    shutil.copyfile(artifact, snapshot / "tokenizer.json")
+
+
 @pytest.fixture(scope="module")
 def setup_model(tmp_path_factory):
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants as hub_constants, snapshot_download
     from tokenizers import Tokenizer
 
     from .reference import load_reference
@@ -72,16 +86,28 @@ def setup_model(tmp_path_factory):
     binary = Path(os.environ["TRTMC_BINARY"])
     assert binary.is_file()
     assert (runtime_root / "libtrtmc_model_mra.so").is_file()
-    dependency, = _MANIFEST["hf_dependencies"]
-    assert (dependency["repo_id"], dependency["revision"]) == (TOKENIZER, TOKENIZER_REVISION)
     bundle = tmp_path_factory.mktemp("mra") / _MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=checkpoint, output_path=bundle, family=_MANIFEST["family"],
-        task=_MANIFEST["task"], precision=_MANIFEST["precision"],
-        max_sequence_length=_MANIFEST["max_sequence_length"],
-        tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-    ))
-    return bundle, binary, runtime_root, load_reference(checkpoint), Tokenizer.from_file(str(tokenizer_path()))
+    external_dir = os.environ.get("TRTMC_MRA_MODEL_DIR")
+    with pytest.MonkeyPatch.context() as patch:
+        if external_dir:
+            cache = tmp_path_factory.mktemp("mra-tokenizer-hub")
+            _stage_tokenizer(external_dir, cache)
+            patch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+        build(BuildRequest(
+            model_dir=checkpoint, output_path=bundle, family=_MANIFEST["family"],
+            task=_MANIFEST["task"], precision=_MANIFEST["precision"],
+            max_sequence_length=_MANIFEST["max_sequence_length"],
+            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
+        ))
+        source = tokenizer_path()
+        build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+        schema = subprocess.run(
+            [str(build_dir / "test_mra_tokenizer_schema"), str(source)],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+        assert schema.returncode == 0, schema.stderr
+        tokenizer = Tokenizer.from_file(str(source))
+    return bundle, binary, runtime_root, load_reference(checkpoint), tokenizer
 
 
 # Three Blackwell/TensorRT 11.5.0.63 cases had worst error below 1e-4.
@@ -169,7 +195,8 @@ def test_e2e(case_name, tmp_path, request):
     wanted = _options(request.config, "--e2e-testcase")
     if wanted and not _models(request.config):
         matching = {item.callspec.params.get("case_name") for item in request.session.items
-                    if hasattr(item, "callspec")}
+                    if hasattr(item, "callspec") and
+                    re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")}
         assert wanted <= matching, f"No collected testcases for {sorted(wanted - matching)}"
     if case_name is None:
         pytest.skip("Selected E2E cases belong to another collected family")
@@ -216,6 +243,36 @@ def test_e2e(case_name, tmp_path, request):
     extra_checks = []
     if case_name.endswith("fill-mask"):
         extra_checks.extend(_fill_mask_contract(command, bundle, root, tmp_path, fed_text, ids, native))
+        boundary_input = tmp_path / "full-window-input.txt"
+        boundary_input.write_text(" word" * 509 + "<mask>", encoding="utf-8")
+        full_text = boundary_input.read_text(encoding="utf-8")
+        full_ids = tokenizer.encode(full_text).ids
+        assert len(full_ids) == SEQUENCE and full_ids[-2] == SPECIAL_IDS["<mask>"]
+        record_evidence("inputs", {
+            "full_window": {"text": full_text, "input_file": boundary_input, "token_ids": full_ids},
+        })
+        boundary = _cli([*command, "--text", full_text])
+        assert boundary["shape"] == [1, VOCABULARY]
+        assert [p["token_id"] for p in boundary["positions"]] == [SPECIAL_IDS["<mask>"]]
+        assert [p["input_index"] for p in boundary["positions"]] == [0]
+        assert [p["token_index"] for p in boundary["positions"]] == [SEQUENCE - 2]
+        boundary_reference = run_reference(model, full_ids, [SEQUENCE - 2])
+        boundary_logits = np.asarray(boundary["logits"], dtype=np.float32)
+        assert boundary_logits.shape == (VOCABULARY,)
+        assert boundary_reference.shape == (1, VOCABULARY)
+        assert np.isfinite(boundary_logits).all() and np.isfinite(boundary_reference).all()
+        boundary_native_file = tmp_path / "full-window-native.npy"
+        boundary_reference_file = tmp_path / "full-window-reference.npy"
+        np.save(boundary_native_file, boundary_logits, allow_pickle=False)
+        np.save(boundary_reference_file, boundary_reference[0], allow_pickle=False)
+        record_evidence("full_window_outputs", {
+            "native": boundary_native_file, "reference": boundary_reference_file,
+        })
+        error = float(np.max(np.abs(boundary_logits - boundary_reference[0])))
+        extra_checks.append(_check(
+            "full_window_logit_error", "Full 512-token window absolute logit error",
+            error, "<=", _LOGIT_ATOL, error <= _LOGIT_ATOL,
+        ))
     if case_name.endswith("multiresolution"):
         dense = run_reference(model, ids, selected, all_fine_blocks=True)
         separation = float(np.max(np.abs(dense - reference)))
