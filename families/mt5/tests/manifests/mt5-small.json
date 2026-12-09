@@ -14,8 +14,7 @@
       "premerge": true,
       "max_new_tokens": 24,
       "test_prompt": "The capital of France is <extra_id_0>.",
-      "prompts": [
-        "The capital of France is <extra_id_0>.",
+      "additional_prompts": [
         "日本の首都は<extra_id_0>です。",
         "Café <extra_id_0> ＡＢＣ ① ﬃ."
       ]

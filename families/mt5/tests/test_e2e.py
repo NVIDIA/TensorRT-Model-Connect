@@ -318,7 +318,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
         )
         assert native_tokens["ids"] == expected_ids
     record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
-    for prompt_index, prompt in enumerate(case["prompts"]):
+    prompts = [case["test_prompt"], *case["additional_prompts"]]
+    for prompt_index, prompt in enumerate(prompts):
         record_evidence("inputs", {"prompt": prompt})
         tokenizer_binary = _native_test_binary("test_mt5_tokenizer")
         completed = subprocess.run(
