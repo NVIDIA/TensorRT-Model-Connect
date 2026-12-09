@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from trtmc_aiperf_qual.config import Environment, CONFIG_ROOT
-from trtmc_aiperf_qual.models import resolve_model
+from apps.aiperf_qual.trtmc_aiperf_qual.config import Environment, CONFIG_ROOT
+from apps.aiperf_qual.trtmc_aiperf_qual.models import resolve_model
 import yaml
 
 
