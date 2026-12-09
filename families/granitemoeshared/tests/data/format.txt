@@ -1,0 +1,20 @@
+"""Formatting helpers for a local observatory's equipment inventory.
+
+Each observation has an integer night number, a telescope name, and a count
+of usable frames. The archive groups observations by night, then by telescope.
+The functions in this file prepare short labels used in the printed index.
+
+The label format is telescope, a colon and a space, then the frame count.
+Telescope names retain their original capitalization. Frame counts are ordinary
+decimal integers with no leading zeroes. An empty group is represented by an
+empty list and it does not appear in the printed index.
+
+Examples:
+    format_frames("North", 123) == "North: 123"
+    format_frames("South", 0) == "South: 0"
+"""
+
+
+def format_frames(telescope: str, frames: int) -> str:
+    """Return the telescope name and the number of usable frames."""
+    return
