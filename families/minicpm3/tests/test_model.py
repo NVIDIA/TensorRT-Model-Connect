@@ -37,7 +37,7 @@ def test_wrong_family_is_rejected():
 
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "minicpm3", "text_generation", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "minicpm3", "text_continuation", "fp32")
     for update in ({"precision": "bf16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):

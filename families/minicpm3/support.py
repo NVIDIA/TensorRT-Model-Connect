@@ -4,6 +4,6 @@
 from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
-    model_types=("minicpm3",), tasks=("text_generation",),
-    default_task="text_generation", default_precision="fp32",
+    model_types=("minicpm3",), tasks=("text_continuation",),
+    default_task="text_continuation", default_precision="fp32",
 )
