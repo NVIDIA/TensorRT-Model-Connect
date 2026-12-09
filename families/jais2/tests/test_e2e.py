@@ -79,12 +79,19 @@ def _checkpoint_directory():
     return Path(cached).parent
 
 
-def _native_dir():
-    raw = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
-    assert raw, "selected Jais 2 E2E requires TRTMC_NATIVE_BUILD_DIR"
-    build_dir = Path(raw)
-    assert build_dir.is_dir(), build_dir
-    return build_dir
+def _required_dir(name):
+    raw = os.environ.get(name)
+    assert raw, f"selected Jais 2 E2E requires {name}"
+    directory = Path(raw)
+    assert directory.is_dir(), f"{name} is not a directory: {directory}"
+    return directory
+
+
+@pytest.mark.parametrize("name", ["TRTMC_NATIVE_BUILD_DIR", "TRTMC_RUNTIME_ROOT"])
+def test_required_directory_reports_missing_variable(monkeypatch, name):
+    monkeypatch.delenv(name, raising=False)
+    with pytest.raises(AssertionError, match=name):
+        _required_dir(name)
 
 
 def _reference(directory, prompt, count):
@@ -211,9 +218,8 @@ def test_e2e(case_name, request, tmp_path):
 
     assert MANIFEST["trust_remote_code"] is False
     assert torch.cuda.is_available(), "selected Jais 2 E2E requires CUDA"
-    build_dir = _native_dir()
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    assert runtime.is_dir()
+    build_dir = _required_dir("TRTMC_NATIVE_BUILD_DIR")
+    runtime = _required_dir("TRTMC_RUNTIME_ROOT")
     consumer = build_dir / "test_jais2_sdk_cpp"
     assert consumer.is_file(), f"Build the test_jais2_sdk_cpp CMake target: {consumer}"
     with evidence_stage("checkpoint"):
