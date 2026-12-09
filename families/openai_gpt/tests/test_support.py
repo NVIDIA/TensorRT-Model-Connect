@@ -18,7 +18,7 @@ def test_openai_gpt_lm_head_has_one_owner_and_continues_text():
     assert family == "openai_gpt"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_openai_gpt_architecture_alone_resolves_to_the_family():
