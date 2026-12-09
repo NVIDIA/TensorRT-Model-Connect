@@ -357,9 +357,9 @@ def prepare(
     current = package["version"] in {"0.12.0", "0.12.1"}
     config = raw.get("text_config", raw)
     quantization = checkpoint_quantization(Path(request.model_dir), raw)
-    # The released direct builder recursively resolves the tied NVFP4 output head.
-    # Use Edge's supported paired ONNX path; do not change draft or precision.
-    onnx_pair = (current and draft_dir is not None and quantization == "nvfp4"
+    # Only 0.12.0 needs the ONNX workaround for its tied NVFP4 output head.
+    # On 0.12.1 the direct builder accepts the prepared target and matching draft.
+    onnx_pair = (package["version"] == "0.12.0" and draft_dir is not None and quantization == "nvfp4"
                  and (config.get("hidden_size"), config.get("num_hidden_layers")) == (2560, 32)
                  and config.get("tie_word_embeddings", raw.get("tie_word_embeddings")) is True)
     # The 0.12 builder writes tokenizer artifacts to the engine directory, not
