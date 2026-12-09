@@ -2527,10 +2527,18 @@ def _literal_loop_fields(loop):
             return set()
         fields.add(key.value)
 
+    # An exit anywhere in the body can prevent later rows from being recorded.
+    if any(
+        isinstance(node, (ast.Break, ast.Return, ast.Raise))
+        for statement in loop.body
+        for node in ast.walk(statement)
+    ):
+        return set()
+
     for statement in loop.body:
-        # Earlier control transfers or rebindings invalidate the role at the call.
+        # A continue or rebinding before the call can skip or change this role.
         for node in ast.walk(statement):
-            if isinstance(node, (ast.Break, ast.Continue, ast.Return, ast.Raise)):
+            if isinstance(node, ast.Continue):
                 return set()
             if isinstance(node, ast.Name) and node.id == role.id and not isinstance(node.ctx, ast.Load):
                 return set()
@@ -2665,6 +2673,11 @@ def test_dynamic_e2e(case_name, callback):
     ("record_evidence(value, role)", set()),
     ("role = 'other'\n        record_evidence(role, value)", set()),
     ("continue\n        record_evidence(role, value)", set()),
+    ("record_evidence(role, value)\n        break", set()),
+    ("record_evidence(role, value)\n        return", set()),
+    ("record_evidence(role, value)\n        raise ValueError()", set()),
+    ("record_evidence(role, value)\n        if value:\n            break", set()),
+    ("record_evidence(role, value)\n        continue", {"native", "reference"}),
     ("def role(): pass\n        record_evidence(role, value)", set()),
     ("def unused():\n            record_evidence(role, value)", set()),
     ("for role in values:\n            record_evidence(role, value)", set()),
