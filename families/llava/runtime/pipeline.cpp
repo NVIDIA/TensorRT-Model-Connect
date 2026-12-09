@@ -138,6 +138,8 @@ TextResult LlavaPipeline::run(const internal::TextContinuationRequest& request,
     if (static_cast<int64_t>(input_ids.size()) + max_new > config_.prefill_max_length)
         throw internal::ConfigError(
             "LLaVA prompt plus generated tokens exceeds the bundle context");
+    if (input_ids.empty())
+        return TextResult{tokenizer_->decode({}), {}};
     auto sp = llava_sampling_params_from_config(cfg, eos);
     if (cfg.eos_token_id < 0)
         sp.additional_eos_token_ids = config_.eos_token_ids;
