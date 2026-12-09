@@ -46,7 +46,10 @@ inline TextGenerationConfig generation_config(internal::ConfigView options, int3
         const auto value = *internal::config_get<double>(options, fields, key);
         if (!(value >= 0.0 && value <= upper))
             throw internal::ConfigError(std::string(key) + " is outside the sampling range");
-        return static_cast<float>(value);
+        const auto narrowed = static_cast<float>(value);
+        if (value != 0.0 && narrowed == 0.0F)
+            throw internal::ConfigError(std::string(key) + " is too small for float32");
+        return narrowed;
     };
     auto flag = [&](std::string_view key) {
         return *internal::config_get<bool>(options, fields, key);

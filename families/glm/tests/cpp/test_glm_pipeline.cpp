@@ -214,6 +214,7 @@ void exercise(bool graphs) {
     const auto calls = prefill_view->calls + decoder_view->calls;
     for (const auto& entry :
          {trtmc::internal::ConfigEntry{"eos_token_id", int64_t{kVocabulary}},
+          trtmc::internal::ConfigEntry{"top_p", 1e-100},
           trtmc::internal::ConfigEntry{"seed", int64_t{INT32_MAX} + 1},
           trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")}}) {
         try {
