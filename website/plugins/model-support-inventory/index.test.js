@@ -218,6 +218,16 @@ test('keeps existing detector and structure-prediction manifests supported', (co
     .cliCommands, []);
 });
 
+test('PCM conversion recipes link the audio taxonomy and have no CLI commands', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_to_audio');
+  const recipe = collectModelSupportInventory(root).taskRecipes
+    .find((item) => item.task === 'audio_to_audio');
+  assert.equal(recipe.hfUrl, 'https://huggingface.co/tasks/audio-to-audio');
+  assert.deepEqual(recipe.families[0].cliCommands, []);
+});
+
 test('document layout recipes use the implemented layout command', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));
