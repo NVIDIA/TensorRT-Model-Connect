@@ -51,7 +51,7 @@ class Kandinsky6Pipeline final : public internal::IModel,
 
     void validate_engines() const;
     PromptConditioning encode_prompt(std::string_view prompt) const;
-    std::vector<std::uint16_t> encode_initial_image(const internal::ImageView& image,
+    std::vector<std::uint16_t> encode_initial_image(const std::vector<float>& nchw,
                                                     TorchCpuGenerator& rng) const;
     internal::AudioVideoResult execute(std::string_view prompt,
                                        std::optional<internal::ImageView> initial_image,

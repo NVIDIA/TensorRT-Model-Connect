@@ -202,7 +202,8 @@ Kandinsky6Pipeline::Kandinsky6Pipeline(ModuleLoader loader, QwenBpeTokenizer qwe
     static constexpr std::string_view kEmpty{};
     fields_ = {
         {"negative_prompt", internal::ConfigKind::String, internal::ConfigValue{kEmpty},
-         "Optional negative prompt used when guidance_scale > 1.0"},
+         "Must be empty (non-empty values are rejected; distilled PiFlow uses guidance_scale == "
+         "1.0)"},
         {"seed", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{42}},
          "CPU MT19937 Gaussian noise seed in [0, 4294967295]"},
         {"num_steps", internal::ConfigKind::I64,
@@ -210,9 +211,9 @@ Kandinsky6Pipeline::Kandinsky6Pipeline(ModuleLoader loader, QwenBpeTokenizer qwe
          "Number of PiFlow denoising evaluations"},
         {"guidance_scale", internal::ConfigKind::F64,
          internal::ConfigValue{config_.default_guidance_scale},
-         "Classifier-free guidance scale (1.0 for distilled PiFlow checkpoints)"},
+         "Fixed at 1.0 for distilled PiFlow checkpoints (values != 1.0 are rejected)"},
         {"fps", internal::ConfigKind::F64, internal::ConfigValue{config_.default_fps},
-         "Presentation frame rate in Hz for output video timestamps"},
+         "Presentation frame rate in Hz fixed to the bundle default_fps (changes are rejected)"},
     };
     (void)video_scheduler_.make_schedule(config_.default_steps);
     const std::size_t ph_pos = config_.prompt_template.find("{}");
@@ -559,10 +560,8 @@ Kandinsky6Pipeline::encode_prompt(std::string_view prompt) const {
                               std::move(text_key_mask)};
 }
 
-std::vector<std::uint16_t>
-Kandinsky6Pipeline::encode_initial_image(const internal::ImageView& image,
-                                         TorchCpuGenerator& rng) const {
-    auto nchw = preprocess_reference_image(image, config_.height, config_.width);
+std::vector<std::uint16_t> Kandinsky6Pipeline::encode_initial_image(const std::vector<float>& nchw,
+                                                                    TorchCpuGenerator& rng) const {
     const std::size_t lat_hw = static_cast<std::size_t>(config_.latent_height) *
                                static_cast<std::size_t>(config_.latent_width);
     const auto c_lat = static_cast<std::size_t>(config_.in_visual_dim);
@@ -570,9 +569,10 @@ Kandinsky6Pipeline::encode_initial_image(const internal::ImageView& image,
     std::vector<float> moments;
     {
         auto enc_mod = loader_("vae.encoder.plan");
-        const auto outs = enc_mod->forward(
-            {{"image",
-              Tensor{nchw.data(), {1, 3, 1, config_.height, config_.width}, DType::kFloat32}}});
+        const auto outs =
+            enc_mod->forward({{"image", Tensor{const_cast<float*>(nchw.data()),
+                                               {1, 3, 1, config_.height, config_.width},
+                                               DType::kFloat32}}});
         moments = copy_f32(
             outs, "moments",
             {1, 2 * config_.in_visual_dim, 1, config_.latent_height, config_.latent_width});
@@ -647,8 +647,15 @@ Kandinsky6Pipeline::execute(std::string_view prompt,
         throw std::invalid_argument(
             "kandinsky6 PiflowScheduler does not use negative_prompt when guidance_scale == 1.0");
     }
-    // Validate the requested PiFlow schedule before running any prompt or image engine.
+    // Validate the requested PiFlow schedule and optional initial image before running any
+    // prompt or image engine.
     const auto schedule = video_scheduler_.make_schedule(static_cast<std::int32_t>(num_steps));
+    const bool tail_cond = initial_image.has_value();
+    std::vector<float> preprocessed_image_nchw;
+    if (tail_cond) {
+        preprocessed_image_nchw =
+            preprocess_reference_image(*initial_image, config_.height, config_.width);
+    }
 
     // 1. Encode prompt
     auto cond_prompt = encode_prompt(prompt);
@@ -656,10 +663,9 @@ Kandinsky6Pipeline::execute(std::string_view prompt,
     // 2. Initialize RNG & encode optional initial image first (matches Kandinsky6TI2VAPipeline step
     // 4 -> step 6)
     TorchCpuGenerator rng(static_cast<std::uint32_t>(seed));
-    const bool tail_cond = initial_image.has_value();
     std::vector<std::uint16_t> first_frame_bf16;
     if (tail_cond)
-        first_frame_bf16 = encode_initial_image(*initial_image, rng);
+        first_frame_bf16 = encode_initial_image(preprocessed_image_nchw, rng);
 
     const auto t_lat = static_cast<std::size_t>(config_.num_latent_frames);
     const auto vis_frames = static_cast<std::int32_t>(tail_cond ? (t_lat + 1U) : t_lat);

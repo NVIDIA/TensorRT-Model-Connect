@@ -8,7 +8,7 @@
 // releases trtmc::Model before reading trtmc::AudioVideoGenerationResult, and writes float32 media.
 #include <cmath>
 #include <cstdint>
-#include <fstream>
+#include <fcntl.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -52,13 +52,36 @@ double parse_f64(const char* raw) {
 }
 
 std::vector<std::uint8_t> read_raw_rgb(const std::string& path, std::size_t expected) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in || static_cast<std::size_t>(in.tellg()) != expected)
-        throw std::runtime_error("raw RGB image size mismatch: " + path);
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0)
+        throw std::runtime_error("failed to open regular raw RGB image: " + path);
+    struct FdGuard {
+        int fd;
+        ~FdGuard() noexcept {
+            if (fd >= 0)
+                (void)::close(fd);
+        }
+    } guard{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::size_t>(st.st_size) != expected) {
+        throw std::runtime_error("raw RGB image size mismatch or non-regular file: " + path);
+    }
     std::vector<std::uint8_t> out(expected);
-    in.seekg(0, std::ios::beg);
-    if (!in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(expected)))
-        throw std::runtime_error("failed to read raw RGB image");
+    std::size_t done = 0;
+    while (done < expected) {
+        const ssize_t n = ::read(fd, out.data() + done, expected - done);
+        if (n <= 0)
+            throw std::runtime_error("failed to read raw RGB image");
+        done += static_cast<std::size_t>(n);
+    }
+    std::uint8_t extra = 0;
+    if (::read(fd, &extra, 1) != 0)
+        throw std::runtime_error("raw RGB image grew during read");
     return out;
 }
 
@@ -131,7 +154,7 @@ int main(int argc, char** argv) {
 
         for (std::size_t i = 0; i < frames.size(); ++i) {
             const auto& fr = frames[i];
-            if (fr.channels != 3 ||
+            if (fr.channels != 3 || fr.height != frames[0].height || fr.width != frames[0].width ||
                 fr.pixel_count != static_cast<std::size_t>(fr.height) * fr.width * 3 ||
                 !fr.pixels || !std::isfinite(ts[i]) ||
                 std::fabs(ts[i] - static_cast<double>(i) / fps) > 1e-12) {

@@ -16,8 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -163,9 +164,28 @@ void test_json_and_runtime_config() {
     expect_throws([&] { parse_runtime_config(nonsq_bad_w.dump()); },
                   "width 880 not divisible by Diffusers spatial_multiple 24 must fail");
 
+    // Per-axis check isolated from common spatial_multiple 24:
+    // - for [1, 3, 2], width=888 (`888 % 24 == 0`, `latent_width=111`) fails `width % 16 == 0`!
+    auto per_axis_w = nonsq_ok;
+    per_axis_w["width"] = 888;
+    per_axis_w["latent_width"] = 111;
+    expect_throws([&] { parse_runtime_config(per_axis_w.dump()); },
+                  "width 888 passing multiple-of-24 must fail per-axis multiple-of-16");
+    // - for [1, 2, 3], height=456 (`456 % 24 == 0`, `latent_height=57`) fails `height % 16 == 0`!
+    auto per_axis_h = nonsq_ok;
+    per_axis_h["transformer"]["patch_size"] = {1, 2, 3};
+    per_axis_h["height"] = 456;
+    per_axis_h["latent_height"] = 57;
+    per_axis_h["width"] = 480;
+    per_axis_h["latent_width"] = 60;
+    expect_throws([&] { parse_runtime_config(per_axis_h.dump()); },
+                  "height 456 passing multiple-of-24 must fail per-axis multiple-of-16");
+
     // Lower PiFlow shift bound (0.5F) matches Diffusers 0.42.1 exactly, while < 0.5F is rejected!
     expect_throws([] { PiflowScheduler(1000, 0.25F, 10, 1.0e-6F, 0.5F, 128); },
                   "Out-of-range PiFlow shift < 0.5 must fail");
+    expect_throws([] { PiflowScheduler(1000, 5.0F, 10, 1.0e-6F, 0.5F, 4097); },
+                  "Out-of-range PiFlow num_policy_substeps > 4096 must fail");
     expect_throws([] { PiflowScheduler(1000, 5.0F, 10, 1.0e-9F, 0.5F, 128); },
                   "Out-of-range tiny PiFlow eps < 1e-6 must fail");
     PiflowScheduler min_shift_sched(1000, 0.5F, 10, 1.0e-6F, 0.5F, 128);
@@ -242,6 +262,34 @@ void test_piflow_and_image_contracts() {
     std::fesetround(orig_rm);
     check(s_near == s_zero && s_near == s_eight && s_near != s_seven,
           "PiFlow 7.5 -> 8 substep tie matches 8-substep reference and differs from 7-substep");
+
+    // Step 9 of default 10-step schedule: exact FP32 division `(x_t - x_0) / denom_sigma` produces
+    // Diffusers 0.42.1 BF16 `0xb9e7` (whereas pre-rounded reciprocal multiplication gives
+    // `0xb9e6`)!
+    std::vector<std::uint16_t> div_sample{0U};
+    const std::vector<float> div_vel = {2.265625F, 1.453125F, -3.625F, -2.59375F, -0.625F,
+                                        1.953125F, -0.03125F, -3.875F, 2.40625F,  -0.328125F};
+    sched.step_bf16(div_vel.data(), div_sample.data(), 1, 1, s, 9);
+    check(div_sample[0] == 0xB9E7U,
+          "PiFlow step 9 velocity division matches Diffusers 0.42.1 BF16 bits 0xb9e7");
+
+    // Near-tie FP32 substep product (`eps=0.3F`, `num_policy_substeps=5` -> `float32(1-0.3) * 5 ==
+    // 3.5F -> 4` substeps via ties-to-even, matching Diffusers 0.42.1 vs FP64 `3.49999994 -> 3`)!
+    PiflowScheduler tie35_sched(1000, 2.0F, 4, 0.3F, 1.0F, 5);
+    PiflowScheduler ref4_sched(1000, 2.0F, 4, 0.3F, 1.0F, 6); // 0.7 * 6 = 4.2 -> 4 substeps
+    PiflowScheduler ref3_sched(1000, 2.0F, 4, 0.3F, 1.0F, 4); // 0.7 * 4 = 2.8 -> 3 substeps
+    const auto ts35 = tie35_sched.make_schedule(1);
+    std::uint16_t s35 = float_to_bf16(0.5F), s35_tz = s35, s4 = s35, s3 = s35;
+    const std::vector<float> v35 = {0.2F, -0.5F, 1.1F, -1.9F};
+    std::fesetround(FE_TONEAREST);
+    tie35_sched.step_bf16(v35.data(), &s35, 1, 1, ts35, 0);
+    ref4_sched.step_bf16(v35.data(), &s4, 1, 1, ts35, 0);
+    ref3_sched.step_bf16(v35.data(), &s3, 1, 1, ts35, 0);
+    std::fesetround(FE_TOWARDZERO);
+    tie35_sched.step_bf16(v35.data(), &s35_tz, 1, 1, ts35, 0);
+    std::fesetround(orig_rm);
+    check(s35 == s35_tz && s35 == s4 && s35 != s3,
+          "FP32 substep product rounds eps=0.3 * 5 = 3.5F to 4 substeps under both FPU modes");
 
     // Near-FLT_MAX FP32 rollout (`x_t ~ 3.395e38F`: strictly finite in FP32 `< FLT_MAX`, yet above
     // BF16 rounding midpoint `3.38953139e38F`) must fail with BF16-specific overflow diagnostic!
@@ -335,6 +383,62 @@ void test_piflow_and_image_contracts() {
     expect_throws([&] { preprocess_reference_image(bad_view, 16, 16); },
                   "Out-of-range Float32 pixel must be rejected");
 
+    // Float32 nearest-neighbor resize width 20 -> 864 at output column 648 must match PyTorch 2.12
+    // FP32 `floor(648 * float32(20) / float32(864)) == 14` (not integer `648 * 20 / 864 == 15`)!
+    std::vector<float> nn_src(16 * 20 * 3, 0.0F);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 20; ++x) {
+            const float v = static_cast<float>(x) / 20.0F;
+            for (int c = 0; c < 3; ++c)
+                nn_src[(y * 20 + x) * 3 + c] = v;
+        }
+    }
+    trtmc::internal::ImageView nn_view{nn_src.data(),
+                                       nn_src.size() * sizeof(float),
+                                       16,
+                                       20,
+                                       3,
+                                       trtmc::internal::ImageFormat::Float32};
+    const auto nn_out = preprocess_reference_image(nn_view, 16, 864);
+    check(std::fabs(nn_out[648] - (2.0F * (14.0F / 20.0F) - 1.0F)) < 1e-6F,
+          "Float32 nearest-neighbor 20->864 column 648 selects source column 14");
+
+    // Pillow 13 `UInt8` pass-order parity on `640 x 1600 -> 512 x 512` (full resize `512 x 1280`
+    // has `dh_removed = 320 > 2 * dw_removed = 256`, selecting vertical pass first)!
+    std::vector<std::uint8_t> tall_u8(1600U * 640U * 3U, 0);
+    for (std::size_t y = 0; y < 1600U; ++y) {
+        for (std::size_t x = 0; x < 640U; ++x) {
+            const auto v = static_cast<std::uint8_t>(((x * 73U) ^ (y * 151U)) & 0xFFU);
+            const std::size_t p = (y * 640U + x) * 3U;
+            tall_u8[p + 0] = v;
+            tall_u8[p + 1] = static_cast<std::uint8_t>(255U - v);
+            tall_u8[p + 2] = static_cast<std::uint8_t>((v * 3U) & 0xFFU);
+        }
+    }
+    trtmc::internal::ImageView tall_view{
+        tall_u8.data(), tall_u8.size(), 1600, 640, 3, trtmc::internal::ImageFormat::UInt8};
+    const auto tall_out = preprocess_reference_image(tall_view, 512, 512);
+    // Verified against Pillow 13.0.0 `Image.resize((512, 1280), LANCZOS).crop((0, 384, 512, 896))`:
+    // at (y=116, x=294, c=2), Pillow's V-then-H pass gives byte 9, whereas H-then-V gives 39!
+    const float exp_tall_px = 2.0F * (9.0F / 255.0F) - 1.0F;
+    check(tall_out.size() == 3U * 512U * 512U &&
+              std::fabs(tall_out[2U * 512U * 512U + 116U * 512U + 294U] - exp_tall_px) < 1e-6F,
+          "640x1600 -> 512x512 Lanczos matches Pillow 13 V-then-H byte 9 (vs H-then-V 39)");
+
+    // Nonblocking `read_rgb_image_file` must reject non-regular paths (`/dev/null` char device and
+    // `.` directory) immediately with a not-a-regular-file diagnostic and zero filesystem writes!
+    for (const char* non_reg : {"/dev/null", "."}) {
+        bool rejected_non_regular = false;
+        try {
+            (void)read_rgb_image_file(non_reg);
+        } catch (const std::invalid_argument& ex) {
+            rejected_non_regular =
+                std::string_view(ex.what()).find("not a regular file") != std::string_view::npos;
+        }
+        check(rejected_non_regular,
+              "Non-regular path must be rejected nonblocking with not-a-regular-file diagnostic");
+    }
+
     // In-memory lossless PNG encode/decode round-trip (zero temporary files!)
     std::vector<float> grad(8 * 12 * 3, 0.0F);
     for (std::size_t i = 0; i < grad.size(); ++i)
@@ -352,7 +456,7 @@ void test_piflow_and_image_contracts() {
     std::vector<float> tile0(3 * 17 * 4, 0.0F);
     std::vector<float> tile1(3 * 13 * 4, 0.0F);
     for (int f = 0; f < 17; ++f) {
-        const float val = -1.0F + 0.05F * static_cast<float>(f); // [-1.0, -0.2]
+        const float val = -0.5F + 0.025F * static_cast<float>(f); // [-0.5, -0.1], frame 0 -> 0.25F!
         for (int c = 0; c < 3; ++c) {
             for (int p = 0; p < 4; ++p)
                 tile0[(c * 17 + f) * 4 + p] = val;
@@ -368,12 +472,15 @@ void test_piflow_and_image_contracts() {
     }
     const auto assembled = assemble_decoded_video_tiles({tile0, tile1}, {17, 13}, 25, 2, 2);
     check(assembled.size() == 25 * 4 * 3, "25-frame assembled size");
-    // Frame 13 blends tile0[13] (-0.35F, weight 1.0) with tile1[1] (0.15F, weight 0.0) — NOT
+    // Frame 0 preserves tile0[0] (-0.5F -> 0.5*(-0.5) + 0.5 = 0.25F, strictly non-zero)!
+    check(std::fabs(assembled[0] - 0.25F) < 1e-6F,
+          "Frame 0 preserves non-zero first frame of tile 0");
+    // Frame 13 blends tile0[13] (-0.175F, weight 1.0) with tile1[1] (0.15F, weight 0.0) — NOT
     // sentinel 0.99F!
-    check(std::fabs(assembled[13 * 12] - (0.5F * (-0.35F) + 0.5F)) < 1e-6F,
+    check(std::fabs(assembled[13 * 12] - (0.5F * (-0.175F) + 0.5F)) < 1e-6F,
           "Tile 1 drops frame 0 sentinel before temporal blend at frame 13");
-    // Frame 14 blends tile0[14] (-0.30F, weight 0.75) with tile1[2] (0.20F, weight 0.25)
-    const float exp_f14 = 0.5F * (0.75F * (-0.30F) + 0.25F * 0.20F) + 0.5F;
+    // Frame 14 blends tile0[14] (-0.15F, weight 0.75) with tile1[2] (0.20F, weight 0.25)
+    const float exp_f14 = 0.5F * (0.75F * (-0.15F) + 0.25F * 0.20F) + 0.5F;
     check(std::fabs(assembled[14 * 12] - exp_f14) < 1e-6F, "Temporal blend weight at frame 14");
     // Final frame 24 comes from tile1[12] (0.70F -> 0.5*0.70 + 0.5 = 0.85F)
     check(std::fabs(assembled[24 * 12] - 0.85F) < 1e-6F,
@@ -500,59 +607,129 @@ void write_inherited_regular_fd(int fd, const void* data, std::size_t nbytes) {
     }
 }
 
+std::string read_regular_file_bytes(const char* path, std::size_t max_bytes = 64U * 1024U * 1024U) {
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path, flags);
+    if (fd < 0)
+        throw std::runtime_error(std::string("Failed opening regular probe file: ") + path);
+    struct FdGuard {
+        int fd;
+        ~FdGuard() noexcept {
+            if (fd >= 0)
+                (void)::close(fd);
+        }
+    } guard{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::uint64_t>(st.st_size) > max_bytes) {
+        throw std::invalid_argument(std::string("Non-regular or oversized probe file: ") + path);
+    }
+    std::string out(static_cast<std::size_t>(st.st_size), '\0');
+    std::size_t done = 0;
+    while (done < out.size()) {
+        const ssize_t n = ::read(fd, out.data() + done, out.size() - done);
+        if (n <= 0)
+            throw std::runtime_error(std::string("Failed reading probe file: ") + path);
+        done += static_cast<std::size_t>(n);
+    }
+    char extra = 0;
+    if (::read(fd, &extra, 1) != 0)
+        throw std::runtime_error(std::string("Probe file grew during read: ") + path);
+    return out;
+}
+
+int parse_strict_i32_arg(const char* raw, int lo, int hi) {
+    const std::string s(raw);
+    std::size_t idx = 0;
+    const long long v = std::stoll(s, &idx, 10);
+    if (idx != s.size() || v < lo || v > hi)
+        throw std::invalid_argument("Invalid integer probe argument: " + s);
+    return static_cast<int>(v);
+}
+
+std::string probe_str(const nlohmann::json& obj, const char* key) {
+    if (!obj.contains(key) || !obj.at(key).is_string())
+        throw std::invalid_argument(std::string("Missing string probe field: ") + key);
+    return obj.at(key).get<std::string>();
+}
+
+std::int64_t probe_i64(const nlohmann::json& obj, const char* key, std::int64_t lo,
+                       std::int64_t hi) {
+    if (!obj.contains(key) || obj.at(key).is_boolean() || !obj.at(key).is_number_integer())
+        throw std::invalid_argument(std::string("Missing integer probe field: ") + key);
+    const auto v = obj.at(key).get<std::int64_t>();
+    if (v < lo || v > hi)
+        throw std::invalid_argument(std::string("Out-of-range integer probe field: ") + key);
+    return v;
+}
+
 int run_probe(int argc, char** argv) {
     const std::string mode(argv[1]);
     if (mode == "--probe-qwen" && argc == 5) {
-        std::ifstream f(argv[2], std::ios::binary);
-        const std::string tok_json((std::istreambuf_iterator<char>(f)),
-                                   std::istreambuf_iterator<char>());
-        const auto vocab_lim = std::stoi(argv[3]);
-        std::ifstream cf(argv[4]);
-        const auto req = nlohmann::json::parse(cf);
+        const std::string tok_json = read_regular_file_bytes(argv[2]);
+        const int vocab_lim = parse_strict_i32_arg(argv[3], 256, 2000000);
+        const auto req = parse_strict_json(read_regular_file_bytes(argv[4]), "probe_qwen_req");
         QwenBpeTokenizer tok(tok_json, vocab_lim);
-        const auto tpl = req.at("template").get<std::string>();
-        const auto seq_len = req.at("full_seq_len").get<std::int32_t>();
-        const auto pad_id = req.at("pad_id").get<std::int32_t>();
+        const auto tpl = probe_str(req, "template");
+        const auto seq_len = require_i32(req, "full_seq_len", 1, 4096);
+        const auto pad_id = require_i32(req, "pad_id", 0, vocab_lim - 1);
+        if (!req.contains("prompts") || !req.at("prompts").is_array() ||
+            req.at("prompts").size() > 256U ||
+            req.at("prompts").size() * static_cast<std::size_t>(seq_len) > 65536U) {
+            throw std::invalid_argument("Qwen probe prompts must be a bounded array");
+        }
         nlohmann::json out = nlohmann::json::array();
         for (const auto& p : req.at("prompts")) {
+            if (!p.is_string())
+                throw std::invalid_argument("Qwen probe prompt must be string");
             const auto enc = tok.encode_templated(p.get<std::string>(), tpl, seq_len, pad_id);
-            out.push_back({{"input_ids", enc.input_ids}, {"attention_mask", enc.attention_mask}});
+            out.push_back(nlohmann::json{{"input_ids", enc.input_ids},
+                                         {"attention_mask", enc.attention_mask}});
         }
         std::cout << out.dump() << '\n';
         return 0;
     }
     if (mode == "--probe-clip" && argc == 5) {
-        std::ifstream f(argv[2], std::ios::binary);
-        const std::string tok_json((std::istreambuf_iterator<char>(f)),
-                                   std::istreambuf_iterator<char>());
-        const auto vocab_sz = std::stoi(argv[3]);
-        std::ifstream cf(argv[4]);
-        const auto prompts = nlohmann::json::parse(cf);
+        const std::string tok_json = read_regular_file_bytes(argv[2]);
+        const int vocab_sz = parse_strict_i32_arg(argv[3], 258, 2000000);
+        const auto prompts = parse_strict_json(read_regular_file_bytes(argv[4]), "probe_clip_req");
+        if (!prompts.is_array() || prompts.size() > 256U)
+            throw std::invalid_argument("CLIP probe prompts must be a bounded array (<= 256)");
         ClipBpeTokenizer tok(tok_json, vocab_sz, 77);
         nlohmann::json out = nlohmann::json::array();
         for (const auto& p : prompts) {
+            if (!p.is_string())
+                throw std::invalid_argument("CLIP probe prompt must be string");
             const auto enc = tok.encode(p.get<std::string>());
-            out.push_back({{"input_ids", enc.input_ids},
-                           {"attention_mask", enc.attention_mask},
-                           {"eos_index", enc.eos_index}});
+            out.push_back(nlohmann::json{{"input_ids", enc.input_ids},
+                                         {"attention_mask", enc.attention_mask},
+                                         {"eos_index", enc.eos_index}});
         }
         std::cout << out.dump() << '\n';
         return 0;
     }
     if (mode == "--probe-rng" && argc == 4) {
-        std::ifstream cf(argv[2]);
-        const int out_fd = std::stoi(argv[3]);
-        const auto spec = nlohmann::json::parse(cf);
-        TorchCpuGenerator rng(spec.at("seed").get<std::uint32_t>());
+        const int out_fd = parse_strict_i32_arg(argv[3], 3, 1048576);
+        const auto spec = parse_strict_json(read_regular_file_bytes(argv[2]), "probe_rng_spec");
+        const auto seed_i64 = probe_i64(spec, "seed", 0, 4294967295LL);
+        TorchCpuGenerator rng(static_cast<std::uint32_t>(seed_i64));
         const auto& calls = spec.at("calls");
         if (!calls.is_array() || calls.size() > 64U)
             throw std::invalid_argument("Invalid --probe-rng calls list");
+        std::uint64_t total_rng_samples = 0;
         for (const auto& call : calls) {
-            const auto n_i64 = call.at("count").get<std::int64_t>();
-            if (n_i64 < 1 || n_i64 > 67108864LL)
-                throw std::invalid_argument("--probe-rng count out of range");
+            const auto n_i64 = probe_i64(call, "count", 1, 67108864LL);
+            total_rng_samples += static_cast<std::uint64_t>(n_i64);
+            if (total_rng_samples > 67108864ULL)
+                throw std::invalid_argument("--probe-rng aggregate count exceeds 64M samples");
+        }
+        for (const auto& call : calls) {
+            const auto n_i64 = probe_i64(call, "count", 1, 67108864LL);
             const auto n = static_cast<std::size_t>(n_i64);
-            const auto dt = call.at("dtype").get<std::string>();
+            const auto dt = probe_str(call, "dtype");
             std::vector<float> vals(n);
             if (dt == "bf16")
                 rng.normal_bf16_as_f32(vals.data(), n);
@@ -565,21 +742,18 @@ int run_probe(int argc, char** argv) {
         return 0;
     }
     if (mode == "--probe-piflow" && argc == 5) {
-        std::ifstream sf(argv[2]);
-        const int out_fd = std::stoi(argv[4]);
-        const auto spec = nlohmann::json::parse(sf);
-        const int n_grid_i = spec.at("n_grid").get<int>();
-        const int num_steps_i = spec.at("num_steps").get<int>();
-        const auto tokens_i64 = spec.at("tokens").get<std::int64_t>();
-        const auto channels_i64 = spec.at("channels").get<std::int64_t>();
-        if (n_grid_i < 1 || n_grid_i > 32 || num_steps_i < 1 || num_steps_i > 256 ||
-            tokens_i64 < 1 || tokens_i64 > 65536LL || channels_i64 < 1 || channels_i64 > 4096LL) {
-            throw std::invalid_argument("--probe-piflow dimensions out of bounded range");
-        }
-        PiflowScheduler sched(spec.at("num_train_timesteps").get<int>(),
-                              spec.at("shift").get<float>(), n_grid_i, spec.at("eps").get<float>(),
-                              spec.at("final_step_size_scale").get<float>(),
-                              spec.at("num_policy_substeps").get<int>());
+        const int out_fd = parse_strict_i32_arg(argv[4], 3, 1048576);
+        const auto spec = parse_strict_json(read_regular_file_bytes(argv[2]), "probe_piflow_spec");
+        const int n_grid_i = require_i32(spec, "n_grid", 2, 32);
+        const int num_steps_i = require_i32(spec, "num_steps", 1, 256);
+        const auto tokens_i64 = probe_i64(spec, "tokens", 1, 65536LL);
+        const auto channels_i64 = probe_i64(spec, "channels", 1, 4096LL);
+        PiflowScheduler sched(
+            require_i32(spec, "num_train_timesteps", 1, 100000),
+            static_cast<float>(require_finite_f64(spec, "shift", true)), n_grid_i,
+            static_cast<float>(require_finite_f64(spec, "eps", true)),
+            static_cast<float>(require_finite_f64(spec, "final_step_size_scale", true)),
+            require_i32(spec, "num_policy_substeps", 1, 4096));
         const auto schedule = sched.make_schedule(num_steps_i);
         const auto tokens = static_cast<std::size_t>(tokens_i64);
         const auto channels = static_cast<std::size_t>(channels_i64);
@@ -593,14 +767,16 @@ int run_probe(int argc, char** argv) {
         if (expected_total_bytes > 64ULL * 1024ULL * 1024ULL)
             throw std::invalid_argument("--probe-piflow exceeds 64 MiB probe byte budget");
 
-        std::ifstream bin_in(argv[3], std::ios::binary | std::ios::ate);
-        if (!bin_in || static_cast<std::uint64_t>(bin_in.tellg()) != expected_total_bytes)
+        const std::string bin_raw = read_regular_file_bytes(argv[3]);
+        if (bin_raw.size() != expected_total_bytes)
             throw std::runtime_error("--probe-piflow binary input size mismatch");
-        bin_in.seekg(0, std::ios::beg);
+        std::size_t offset = 0;
         auto read_exact_floats = [&](std::vector<float>& dst) {
-            const auto need = static_cast<std::streamsize>(dst.size() * sizeof(float));
-            if (!bin_in.read(reinterpret_cast<char*>(dst.data()), need) || bin_in.gcount() != need)
+            const std::size_t need = dst.size() * sizeof(float);
+            if (offset + need > bin_raw.size())
                 throw std::runtime_error("Truncated --probe-piflow binary input");
+            std::memcpy(dst.data(), bin_raw.data() + offset, need);
+            offset += need;
         };
         std::vector<float> init_f32(sample_elems);
         read_exact_floats(init_f32);
@@ -613,7 +789,7 @@ int run_probe(int argc, char** argv) {
             read_exact_floats(vel);
             sched.step_bf16(vel.data(), sample.data(), tokens, channels, schedule, step);
         }
-        if (bin_in.peek() != std::char_traits<char>::eof())
+        if (offset != bin_raw.size())
             throw std::runtime_error("Trailing bytes in --probe-piflow binary input");
 
         std::vector<float> final_f32(sample_elems);
@@ -627,11 +803,9 @@ int run_probe(int argc, char** argv) {
     }
     if (mode == "--probe-image" && argc == 6) {
         const auto img = read_rgb_image_file(argv[2]);
-        const int dst_h = std::stoi(argv[3]);
-        const int dst_w = std::stoi(argv[4]);
-        const int out_fd = std::stoi(argv[5]);
-        if (dst_h < 16 || dst_h > 1024 || dst_w < 16 || dst_w > 1024)
-            throw std::invalid_argument("--probe-image destination size out of [16, 1024]");
+        const int dst_h = parse_strict_i32_arg(argv[3], 16, 1024);
+        const int dst_w = parse_strict_i32_arg(argv[4], 16, 1024);
+        const int out_fd = parse_strict_i32_arg(argv[5], 3, 1048576);
         trtmc::internal::ImageView view{img.pixels.data(),
                                         img.pixels.size(),
                                         img.height,

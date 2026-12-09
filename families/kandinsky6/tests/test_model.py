@@ -128,6 +128,128 @@ def test_build_request_guardrails_reject_unsupported_options(tmp_path: Path) -> 
         with pytest.raises(exc_type):
             model.build(req, SimpleNamespace())
 
+    # 40 GiB cumulative section budget in `model.build` counts metadata + 4 MiB provenance before plans!
+    from contextlib import nullcontext
+    import sys
+
+    dummy_ckpt = checkpoint.Kandinsky6Checkpoint(
+        root=tmp_path,
+        qwen=checkpoint.QwenTextConfig(
+            152064, 3584, 18944, 4, 28, 4, 128, 1e-6, 1e6, (16, 24, 24), False, 151645, 151643
+        ),
+        clip=checkpoint.ClipTextConfig(49408, 768, 3072, 2, 12, 64, 77, 1e-5, 49406, 49407, 49407),
+        transformer=checkpoint.TransformerConfig(
+            16,
+            160,
+            3584,
+            768,
+            512,
+            (1, 2, 2),
+            2048,
+            5120,
+            2,
+            4,
+            (32, 48, 48),
+            True,
+            20,
+            200,
+            1536,
+            512,
+            4096,
+            (64, 32, 32),
+            1.0,
+            (1.0, 2.0, 2.0),
+            True,
+            True,
+            True,
+            4,
+        ),
+        vae=checkpoint.VideoVaeConfig(3, 3, 16, (128, 256, 512, 512), 2, 32, 0.476986, 8, 4, True),
+        audio_vae=checkpoint.AudioVaeConfig(20, 128, 128, (1, 2, 4), 2, 44100, 512, 0.417),
+        vocoder=checkpoint.VocoderConfig(
+            128, 1536, (8, 8, 2, 2, 2), (16, 16, 4, 4, 4), (3, 7, 11), ((1, 3, 5),) * 3
+        ),
+        scheduler=checkpoint.PiflowConfig(1000, 5.0, 10, 1e-6, 0.5, 128),
+    )
+    fake_stores = {
+        k: SimpleNamespace(open_readers=lambda _s: None)
+        for k in ("text_encoder", "text_encoder_2", "transformer", "vae", "audio_vae", "vocoder")
+    }
+
+    save_calls = 0
+    plan_sz_ref = [8 * (1 << 30) - 256 * 1024]
+
+    class _FakeGraph:
+        def __init__(self, _store, _logger, *, opt_level: int = 2) -> None:
+            self.opt_level = opt_level
+
+        def save(self, _stream) -> int:
+            nonlocal save_calls
+            save_calls += 1
+            return plan_sz_ref[0]
+
+    class _FakeWriter:
+        def set_header(self, **_kw) -> None:
+            pass
+
+        def record_build(self, _req) -> None:
+            pass
+
+        def open_section(self, _name: str):
+            return nullcontext(SimpleNamespace())
+
+        def add_bytes(self, _name: str, _data: bytes) -> None:
+            pass
+
+    class _FakeTrtLogger:
+        VERBOSE = 1
+        WARNING = 2
+
+        def __init__(self, _lvl: int) -> None:
+            pass
+
+    fake_trt = SimpleNamespace(Logger=_FakeTrtLogger)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "tensorrt", fake_trt)
+        mp.setattr(
+            model,
+            "load_and_validate_checkpoint",
+            lambda _d: (dummy_ckpt, fake_stores, b"q" * (1 << 20), b"c" * (1 << 20)),
+        )
+        mp.setattr(model, "Graph", _FakeGraph)
+        mp.setattr(model.text_builder, "populate_qwen_embed", lambda *_a, **_k: None)
+        mp.setattr(model.text_builder, "populate_qwen_chunk", lambda *_a, **_k: None)
+        mp.setattr(model.text_builder, "populate_clip_encoder", lambda *_a, **_k: None)
+        mp.setattr(model.transformer_builder, "populate_dit_text", lambda *_a, **_k: None)
+        mp.setattr(model.transformer_builder, "populate_dit_input", lambda *_a, **_k: None)
+        mp.setattr(model.transformer_builder, "populate_dit_block_chunk", lambda *_a, **_k: None)
+        mp.setattr(model.transformer_builder, "populate_dit_output", lambda *_a, **_k: None)
+        mp.setattr(model.vae_builder, "populate_vae_image_encoder", lambda *_a, **_k: None)
+        mp.setattr(model.vae_builder, "populate_vae_decoder_tile", lambda *_a, **_k: None)
+        mp.setattr(model.audio_builder, "populate_audio_vae_decoder", lambda *_a, **_k: None)
+        mp.setattr(model.audio_builder, "populate_vocoder_pre_and_stage", lambda *_a, **_k: None)
+        valid_req = SimpleNamespace(
+            **{
+                **base,
+                "verbose": False,
+                "image_height": 288,
+                "image_width": 512,
+                "video_num_frames": 25,
+                "max_sequence_length": 128,
+            }
+        )
+        # 5 plans * (8 GiB - 512 KiB) < 40 GiB of plans alone, yet with 2 MiB tokenizers + 4 MiB
+        # provenance reserve it exceeds 40 GiB on the 5th plan (whereas old code ran a 6th plan)!
+        with pytest.raises(RuntimeError, match="Cumulative bundle section bytes"):
+            model.build(valid_req, _FakeWriter())
+        assert save_calls == 5
+
+        # Budget-fitting plans complete all sections cleanly
+        save_calls = 0
+        plan_sz_ref[0] = 1024
+        model.build(valid_req, _FakeWriter())
+        assert save_calls > 5
+
 
 def test_safetensors_store_detects_truncated_and_mismatched_shards(tmp_path: Path) -> None:
     comp = tmp_path / "comp"
@@ -153,6 +275,59 @@ def test_safetensors_store_detects_truncated_and_mismatched_shards(tmp_path: Pat
         fh.write(b"\x00")
     with pytest.raises(ValueError, match="Non-contiguous or trailing"):
         checkpoint.SafetensorsStore(trail)
+
+    # Huge dimension list must fail immediately via span-bounded product without slow bigint multiplication,
+    # while a zero-volume tensor with matching `[0, 0]` offsets remains accepted alongside a valid tensor!
+    huge_dir = tmp_path / "huge_dims"
+    huge_dir.mkdir()
+    huge_hdr = json.dumps(
+        {
+            "empty": {"dtype": "F32", "shape": [0, 10**18], "data_offsets": [0, 0]},
+            "huge": {"dtype": "BF16", "shape": [10**18] * 64, "data_offsets": [0, 8]},
+        }
+    ).encode("utf-8")
+    import struct
+
+    (huge_dir / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(huge_hdr)) + huge_hdr + b"\x00" * 8
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            checkpoint.math,
+            "prod",
+            lambda _it: (_ for _ in ()).throw(AssertionError("unbounded math.prod called")),
+        )
+        with pytest.raises(ValueError, match="Byte span mismatch"):
+            checkpoint.SafetensorsStore(huge_dir)
+
+    zero_ok = tmp_path / "zero_ok"
+    zero_ok.mkdir()
+    zero_hdr = json.dumps(
+        {
+            "empty": {"dtype": "F32", "shape": [0, 16], "data_offsets": [0, 0]},
+            "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
+        }
+    ).encode("utf-8")
+    (zero_ok / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(zero_hdr)) + zero_hdr + b"\x00" * 8
+    )
+    z_store = checkpoint.SafetensorsStore(zero_ok)
+    assert z_store.headers["empty"][2] == (0, 16)
+
+    # Zero-volume tensor with an unrepresentable dimension >= 2**63 must fail header validation!
+    bad_zero = tmp_path / "bad_zero"
+    bad_zero.mkdir()
+    bz_hdr = json.dumps(
+        {
+            "empty": {"dtype": "F32", "shape": [0, 1 << 64], "data_offsets": [0, 0]},
+            "w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
+        }
+    ).encode("utf-8")
+    (bad_zero / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(bz_hdr)) + bz_hdr + b"\x00" * 8
+    )
+    with pytest.raises(ValueError, match="Invalid tensor shape"):
+        checkpoint.SafetensorsStore(bad_zero)
 
 
 def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merges(
@@ -295,6 +470,21 @@ def test_clip_tokenizer_validator_rejects_missing_byte_tokens_and_duplicate_merg
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="additional_special_tokens"):
+        checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
+
+    # Alternate fast_tokenizer_files in CLIP tokenizer_config.json must fail before building
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "CLIPTokenizer",
+                "do_lower_case": True,
+                "model_max_length": 77,
+                "fast_tokenizer_files": ["tokenizer.5.0.0.json"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="fast_tokenizer_files"):
         checkpoint._validate_clip_tokenizer(tmp_path, vocab_size + 1, 77)
 
 
@@ -472,34 +662,46 @@ def test_qwen_rope_snakebeta_and_checkpoint_contract_guards(
     with pytest.raises(ValueError, match="SnakeBeta"):
         audio_builder._vocoder_snake_activation(_DummyGraph(0.0, -90.0), _DummyTensor(), "blk")
 
-    # TransformerConfig.head_dim_a check for ca_rope=True
-    tc_ok = checkpoint.TransformerConfig(
-        in_visual_dim=16,
-        out_visual_dim=160,
-        in_text_dim=3584,
-        in_text_dim2=768,
-        time_dim=512,
-        patch_size=(1, 2, 2),
-        model_dim=2048,
-        ff_dim=5120,
-        num_text_blocks=4,
-        num_visual_blocks=60,
-        axes_dims=(32, 48, 48),
-        visual_cond=True,
-        in_audio_dim=20,
-        out_audio_dim=200,
-        model_dim_a=1536,
-        time_dim_a=512,
-        ff_dim_a=4096,
-        axes_dims_a=(64, 32, 32),
-        audio_freqs_scaling=1.0,
-        scale_factor=(1.0, 2.0, 2.0),
-        ca_rope=True,
-        cross_gates=True,
-        fix_modulation=True,
-        visual_token_type_num_embeddings=4,
+    # `_parse_transformer_config` rejects unequal visual/audio head widths (128 vs 112) when
+    # `ca_rope=True`, while allowing the same widths when `ca_rope=False`!
+    base_tr_raw = {
+        "in_visual_dim": 16,
+        "out_visual_dim": 160,
+        "in_text_dim": 3584,
+        "in_text_dim2": 768,
+        "time_dim": 512,
+        "patch_size": [1, 2, 2],
+        "model_dim": 2048,
+        "ff_dim": 5120,
+        "num_text_blocks": 4,
+        "num_visual_blocks": 60,
+        "axes_dims": [32, 48, 48],  # head_dim = 128
+        "visual_cond": True,
+        "in_audio_dim": 20,
+        "out_audio_dim": 200,
+        "model_dim_a": 1568,  # 14 * 112
+        "time_dim_a": 512,
+        "ff_dim_a": 4096,
+        "axes_dims_a": [48, 32, 32],  # head_dim_a = 112
+        "audio_freqs_scaling": 1.0,
+        "scale_factor": [1.0, 2.0, 2.0],
+        "ca_rope": True,
+        "cross_gates": True,
+        "fix_modulation": True,
+        "text_token_padding": True,
+        "visual_token_type_num_embeddings": 4,
+    }
+    with pytest.raises(ValueError, match=r"ca_rope=true requires equal visual and audio head_dim"):
+        checkpoint._parse_transformer_config(
+            base_tr_raw, n_grid=10, qwen_hidden_size=3584, clip_hidden_size=768
+        )
+    tc_noca = checkpoint._parse_transformer_config(
+        {**base_tr_raw, "ca_rope": False},
+        n_grid=10,
+        qwen_hidden_size=3584,
+        clip_hidden_size=768,
     )
-    assert tc_ok.head_dim == 128 and tc_ok.head_dim_a == 128
+    assert tc_noca.head_dim == 128 and tc_noca.head_dim_a == 112
 
     # quantization_config in any component config must be rejected before Diffusers from_pretrained
     qcfg_dir = tmp_path / "qcfg_ckpt"

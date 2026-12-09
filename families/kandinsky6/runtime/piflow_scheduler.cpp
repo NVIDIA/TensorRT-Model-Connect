@@ -8,6 +8,7 @@
 #include "families/kandinsky6/runtime/json_utils.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <stdexcept>
 
@@ -40,7 +41,8 @@ PiflowScheduler::PiflowScheduler(std::int32_t num_train_timesteps, float shift, 
                                  std::int32_t num_policy_substeps)
     : num_train_timesteps_(num_train_timesteps), shift_(shift), n_grid_(n_grid), eps_(eps),
       final_step_size_scale_(final_step_size_scale), num_policy_substeps_(num_policy_substeps) {
-    if (num_train_timesteps_ < 1 || n_grid_ < 2 || num_policy_substeps_ < 1)
+    if (num_train_timesteps_ < 1 || num_train_timesteps_ > 100000 || n_grid_ < 2 || n_grid_ > 64 ||
+        num_policy_substeps_ < 1 || num_policy_substeps_ > 4096)
         throw std::invalid_argument("Invalid PiflowScheduler integer parameter");
     if (!std::isfinite(shift_) || !(shift_ >= 0.5F && shift_ <= 1000.0F) ||
         !std::isfinite(1.0F / shift_) || !std::isfinite(eps_) ||
@@ -104,22 +106,44 @@ void PiflowScheduler::step_bf16(const float* model_output, std::uint16_t* sample
     const float raw_src_sched = schedule.raw_timesteps[step_u];
     const float raw_dst_sched =
         (step_index + 1 < n_steps) ? schedule.raw_timesteps[step_u + 1U] : eps_;
-    const float segment_arg = raw_src_sched - raw_dst_sched;
     const float sigma_src = schedule.sigmas[step_u];
+    if (!std::isfinite(raw_src_sched) || !std::isfinite(raw_dst_sched) ||
+        !std::isfinite(sigma_src) || !(raw_dst_sched >= eps_ && raw_src_sched <= 1.0F) ||
+        !(raw_src_sched > raw_dst_sched) || !(sigma_src > 0.0F && sigma_src <= 1.0F)) {
+        throw std::invalid_argument("Malformed PiflowSchedule timestep or sigma values");
+    }
+    const float segment_arg = raw_src_sched - raw_dst_sched;
 
     // DXPolicy passes the scheduler's configured `eps_` to both clamps and sees nominal
     // `segment_arg`.
     const float policy_raw_src = unwarp_timestep(sigma_src, shift_);
+    if (!std::isfinite(policy_raw_src))
+        throw std::invalid_argument("Non-finite unwarped timestep in PiflowScheduler::step_bf16");
     const float policy_raw_dst = std::max(0.0F, policy_raw_src - segment_arg);
     const float policy_seg = std::max(eps_, policy_raw_src - policy_raw_dst);
 
-    // Rollout schedule in FP32 matching `policy_rollout_fm` (`torch.round` round-to-even,
-    // independent of caller FPU rounding mode).
+    // Rollout schedule in IEEE round-to-nearest-even FP32 matching `policy_rollout_fm`
+    // (`torch.round` round-to-even on `delta_raw * float(num_policy_substeps_)`), independent of
+    // any non-default caller FPU rounding mode.
+    const int saved_round_mode = std::fegetround();
+    if (saved_round_mode != FE_TONEAREST)
+        (void)std::fesetround(FE_TONEAREST);
+    struct RoundModeGuard {
+        int prev;
+        ~RoundModeGuard() noexcept {
+            if (prev != FE_TONEAREST)
+                (void)std::fesetround(prev);
+        }
+    } rm_guard{saved_round_mode};
     const float delta_raw = raw_src_sched - raw_dst_sched;
-    const std::int64_t raw_substeps = round_ties_to_even(
-        static_cast<double>(delta_raw * static_cast<float>(num_policy_substeps_)));
+    const float scaled_substeps_f32 = delta_raw * static_cast<float>(num_policy_substeps_);
+    if (!std::isfinite(scaled_substeps_f32) || scaled_substeps_f32 < 0.0F ||
+        scaled_substeps_f32 > static_cast<float>(num_policy_substeps_)) {
+        throw std::invalid_argument("Out-of-range PiFlow substep count");
+    }
+    const std::int64_t raw_substeps = round_ties_to_even(static_cast<double>(scaled_substeps_f32));
     const std::int32_t num_substeps =
-        static_cast<std::int32_t>(std::max<std::int64_t>(1, raw_substeps));
+        static_cast<std::int32_t>(std::clamp<std::int64_t>(raw_substeps, 1, num_policy_substeps_));
     const float substep_size = delta_raw / static_cast<float>(num_substeps);
 
     const auto grid_u = static_cast<std::size_t>(n_grid_);
@@ -136,7 +160,7 @@ void PiflowScheduler::step_bf16(const float* model_output, std::uint16_t* sample
         std::size_t g1;
         float w0;
         float w1;
-        float inv_sigma;
+        float denom_sigma;
         float d_sigma;
     };
     std::vector<SubstepParams> substeps(static_cast<std::size_t>(num_substeps));
@@ -151,14 +175,18 @@ void PiflowScheduler::step_bf16(const float* model_output, std::uint16_t* sample
         const std::int32_t g1 = g0 + 1;
         const float w0 = static_cast<float>(g1) - rel;
         const float w1 = rel - static_cast<float>(g0);
-        const float inv_sigma = 1.0F / std::max(sigma_t, eps_);
+        const float denom_sigma = std::max(sigma_t, eps_);
 
         const float raw_minus = std::max(0.0F, raw_t - substep_size);
         const float sigma_minus = shift_timestep(raw_minus, shift_);
         const float d_sigma = sigma_minus - sigma_t;
 
-        substeps[static_cast<std::size_t>(s)] = SubstepParams{
-            static_cast<std::size_t>(g0), static_cast<std::size_t>(g1), w0, w1, inv_sigma, d_sigma};
+        substeps[static_cast<std::size_t>(s)] = SubstepParams{static_cast<std::size_t>(g0),
+                                                              static_cast<std::size_t>(g1),
+                                                              w0,
+                                                              w1,
+                                                              denom_sigma,
+                                                              d_sigma};
         raw_t = raw_minus;
         sigma_t = sigma_minus;
     }
@@ -178,7 +206,7 @@ void PiflowScheduler::step_bf16(const float* model_output, std::uint16_t* sample
             float x_t = x_src;
             for (const auto& sp : substeps) {
                 const float x_0 = sp.w0 * x0_grid[sp.g0] + sp.w1 * x0_grid[sp.g1];
-                const float vel = (x_t - x_0) * sp.inv_sigma;
+                const float vel = (x_t - x_0) / sp.denom_sigma;
                 x_t = x_t + vel * sp.d_sigma;
             }
             if (!std::isfinite(x_t))

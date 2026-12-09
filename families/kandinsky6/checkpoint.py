@@ -465,7 +465,9 @@ class SafetensorsStore:
                 offsets = meta.get("data_offsets")
                 if dtype not in _DTYPE_ELEMENT_BYTES:
                     raise ValueError(f"Unsupported tensor dtype {dtype!r} for {name!r} in {path}")
-                if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+                if not isinstance(shape, list) or any(
+                    type(d) is not int or d < 0 or d >= (1 << 63) for d in shape
+                ):
                     raise ValueError(f"Invalid tensor shape {shape!r} for {name!r} in {path}")
                 if (
                     not isinstance(offsets, list)
@@ -475,9 +477,19 @@ class SafetensorsStore:
                     or offsets[1] > data_Limit
                 ):
                     raise ValueError(f"Invalid data_offsets for {name!r} in {path}")
-                numel = math.prod(shape) if shape else 1
-                expected_bytes = numel * _DTYPE_ELEMENT_BYTES[dtype]
-                if offsets[1] - offsets[0] != expected_bytes:
+                span_bytes = offsets[1] - offsets[0]
+                elem_bytes = _DTYPE_ELEMENT_BYTES[dtype]
+                if any(d == 0 for d in shape):
+                    numel = 0
+                else:
+                    max_elems = span_bytes // elem_bytes
+                    numel = 1
+                    for d in shape:
+                        if numel > max_elems // d:
+                            raise ValueError(f"Byte span mismatch for {name!r} in {path}")
+                        numel *= d
+                expected_bytes = numel * elem_bytes
+                if span_bytes != expected_bytes:
                     raise ValueError(f"Byte span mismatch for {name!r} in {path}")
                 shard_spans.append((offsets[0], offsets[1]))
                 self.headers[name] = (path.name, dtype, tuple(shape))
@@ -557,6 +569,11 @@ def _validate_qwen_tokenizer(root: Path, vocab_size: int) -> bytes:
         "right",
     ):
         raise ValueError("Qwen tokenizer must use right padding and right truncation")
+    if tok_cfg.get("fast_tokenizer_files") is not None or tok_cfg.get("tokenizer_file") not in (
+        None,
+        "tokenizer.json",
+    ):
+        raise ValueError("Qwen tokenizer must not select alternate fast_tokenizer_files")
     q_pad_tok = tok_cfg.get("pad_token")
     if q_pad_tok is not None and not (
         q_pad_tok == "<|endoftext|>"
@@ -737,6 +754,11 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
         or tok_cfg.get("truncation_side", "right") != "right"
     ):
         raise ValueError("CLIP tokenizer_2 must use right padding and right truncation")
+    if tok_cfg.get("fast_tokenizer_files") is not None or tok_cfg.get("tokenizer_file") not in (
+        None,
+        "tokenizer.json",
+    ):
+        raise ValueError("CLIP tokenizer_2 must not select alternate fast_tokenizer_files")
 
     def _check_clip_tok_entry(
         tok_v: Any, expected_tok: str, *, expected_norm: bool | None = None
@@ -940,6 +962,134 @@ def _validate_clip_tokenizer(root: Path, vocab_size: int, max_pos: int) -> bytes
     return raw_bytes
 
 
+def _reject_unsafe_component_config(cfg_obj: dict[str, Any], label: str) -> None:
+    if "quantization_config" in cfg_obj and cfg_obj["quantization_config"] is not None:
+        raise ValueError(f"Unsupported quantization_config in {label}")
+    for k in ("custom_kernels", "kernel_config"):
+        if k in cfg_obj and cfg_obj[k] is not None:
+            raise ValueError(f"Unsupported hub kernel configuration {k!r} in {label}")
+    for k in ("attn_implementation", "_attn_implementation"):
+        if k in cfg_obj and cfg_obj[k] not in (None, "eager", "sdpa"):
+            raise ValueError(f"Unsupported attention implementation {cfg_obj[k]!r} in {label}")
+
+
+def _parse_transformer_config(
+    t_raw: dict[str, Any], *, n_grid: int, qwen_hidden_size: int, clip_hidden_size: int
+) -> TransformerConfig:
+    _reject_unsafe_component_config(t_raw, "transformer/config.json")
+    model_dim = require_int(t_raw, "model_dim", default=4096, minimum=16, maximum=16384)
+    if model_dim % 2 != 0:
+        raise ValueError("transformer model_dim must be even")
+    time_dim = require_int(t_raw, "time_dim", default=1024, minimum=16, maximum=8192)
+    ff_dim = require_int(t_raw, "ff_dim", default=16384, minimum=16, maximum=65536)
+    axes_dims = require_int_tuple(t_raw, "axes_dims", default=(32, 48, 48), length=3, minimum=2)
+    if any(d % 2 != 0 or d > 512 for d in axes_dims):
+        raise ValueError(f"transformer axes_dims must be even integers <= 512, got {axes_dims}")
+    head_dim = sum(axes_dims)
+    if model_dim % head_dim != 0:
+        raise ValueError(
+            f"transformer model_dim={model_dim} is not divisible by sum(axes_dims)={head_dim}"
+        )
+
+    model_dim_a = require_int(t_raw, "model_dim_a", default=model_dim, minimum=16, maximum=16384)
+    if model_dim_a % 2 != 0:
+        raise ValueError("transformer model_dim_a must be even")
+    time_dim_a = require_int(t_raw, "time_dim_a", default=time_dim, minimum=16, maximum=8192)
+    ff_dim_a = require_int(t_raw, "ff_dim_a", default=ff_dim, minimum=16, maximum=65536)
+    axes_dims_a = require_int_tuple(t_raw, "axes_dims_a", default=axes_dims, length=3, minimum=2)
+    if any(d % 2 != 0 or d > 512 for d in axes_dims_a):
+        raise ValueError(f"transformer axes_dims_a must be even integers <= 512, got {axes_dims_a}")
+    head_dim_a = sum(axes_dims_a)
+    if model_dim_a % head_dim_a != 0:
+        raise ValueError(
+            f"transformer model_dim_a={model_dim_a} is not divisible by sum(axes_dims_a)={head_dim_a}"
+        )
+
+    patch_size = require_int_tuple(t_raw, "patch_size", default=(1, 2, 2), length=3, minimum=1)
+    if patch_size[0] != 1 or any(p > 16 for p in patch_size):
+        raise ValueError(
+            f"Kandinsky 6 TI2VA requires patch_size[0]==1 and patch_size[i]<=16, got {patch_size}"
+        )
+    visual_cond = require_bool(t_raw, "visual_cond", default=True)
+    if not visual_cond:
+        raise ValueError("Kandinsky 6 TI2VA requires visual_cond=true")
+    vis_tok_types = require_int(
+        t_raw, "visual_token_type_num_embeddings", default=0, minimum=2, maximum=16
+    )
+    in_vis = require_int(t_raw, "in_visual_dim", default=16, minimum=1, maximum=256)
+    out_vis = require_int(t_raw, "out_visual_dim", default=16, minimum=2, maximum=4096)
+    in_aud = require_int(t_raw, "in_audio_dim", default=20, minimum=1, maximum=256)
+    out_aud = require_int(t_raw, "out_audio_dim", default=20, minimum=2, maximum=4096)
+    if out_vis != in_vis * n_grid:
+        raise ValueError(
+            f"out_visual_dim={out_vis} must equal in_visual_dim * n_grid ({in_vis * n_grid})"
+        )
+    if out_aud != in_aud * n_grid:
+        raise ValueError(
+            f"out_audio_dim={out_aud} must equal in_audio_dim * n_grid ({in_aud * n_grid})"
+        )
+    in_text_dim = require_int(t_raw, "in_text_dim", default=3584, minimum=16, maximum=16384)
+    in_text_dim2 = require_int(t_raw, "in_text_dim2", default=768, minimum=16, maximum=8192)
+    if in_text_dim != qwen_hidden_size or in_text_dim2 != clip_hidden_size:
+        raise ValueError(
+            "Transformer text input dims do not match text_encoder / text_encoder_2 hidden sizes"
+        )
+    if require_bool(t_raw, "text_token_padding", default=False) is not True:
+        raise ValueError("Kandinsky 6 transformer requires text_token_padding=true")
+    tr_cfg = TransformerConfig(
+        in_visual_dim=in_vis,
+        out_visual_dim=out_vis,
+        in_text_dim=in_text_dim,
+        in_text_dim2=in_text_dim2,
+        time_dim=time_dim,
+        patch_size=(patch_size[0], patch_size[1], patch_size[2]),
+        model_dim=model_dim,
+        ff_dim=ff_dim,
+        num_text_blocks=require_int(t_raw, "num_text_blocks", default=4, minimum=1, maximum=32),
+        num_visual_blocks=require_int(
+            t_raw, "num_visual_blocks", default=60, minimum=1, maximum=128
+        ),
+        axes_dims=(axes_dims[0], axes_dims[1], axes_dims[2]),
+        visual_cond=visual_cond,
+        in_audio_dim=in_aud,
+        out_audio_dim=out_aud,
+        model_dim_a=model_dim_a,
+        time_dim_a=time_dim_a,
+        ff_dim_a=ff_dim_a,
+        axes_dims_a=(axes_dims_a[0], axes_dims_a[1], axes_dims_a[2]),
+        audio_freqs_scaling=require_float(
+            t_raw, "audio_freqs_scaling", default=1.0, positive=True, maximum=1.0e6
+        ),
+        scale_factor=require_float_tuple(
+            t_raw, "scale_factor", default=(1.0, 2.0, 2.0), length=3, positive=True
+        ),
+        ca_rope=require_bool(t_raw, "ca_rope", default=False),
+        cross_gates=require_bool(t_raw, "cross_gates", default=False),
+        fix_modulation=require_bool(t_raw, "fix_modulation", default=False),
+        visual_token_type_num_embeddings=vis_tok_types,
+    )
+    if not tr_cfg.fix_modulation and tr_cfg.time_dim != tr_cfg.time_dim_a:
+        raise ValueError(
+            "fix_modulation=false with unequal time_dim and time_dim_a is incompatible with Kandinsky6FusedTransformerDecoderBlock"
+        )
+    if tr_cfg.head_dim > 128 or tr_cfg.head_dim_a > 128:
+        raise ValueError(
+            f"Transformer attention head widths ({tr_cfg.head_dim}, {tr_cfg.head_dim_a}) exceed maximum supported 128"
+        )
+    if tr_cfg.ca_rope and tr_cfg.head_dim != tr_cfg.head_dim_a:
+        raise ValueError(
+            f"ca_rope=true requires equal visual and audio head_dim ({tr_cfg.head_dim} vs {tr_cfg.head_dim_a})"
+        )
+    for sf_v in tr_cfg.scale_factor:
+        sf_f32 = np.float32(sf_v)
+        if not (np.isfinite(sf_f32) and sf_f32 > 0 and np.isfinite(np.float32(128.0) / sf_f32)):
+            raise ValueError(f"transformer scale_factor={sf_v} overflows RoPE3D in float32")
+    af_f32 = np.float32(tr_cfg.audio_freqs_scaling)
+    if not (np.isfinite(af_f32) and af_f32 > 0 and np.isfinite(np.float32(2048.0) * af_f32)):
+        raise ValueError("transformer audio_freqs_scaling overflows RoPE1D in float32")
+    return tr_cfg
+
+
 def load_and_validate_checkpoint(
     model_dir: Path,
 ) -> tuple[Kandinsky6Checkpoint, dict[str, SafetensorsStore], bytes, bytes]:
@@ -982,16 +1132,6 @@ def load_and_validate_checkpoint(
                 if "audio_tokenizer" in jdoc and jdoc["audio_tokenizer"] is not None:
                     raise ValueError(f"Unsupported audio_tokenizer entry in {sub / jf.name}")
 
-    def _reject_unsafe_component_config(cfg_obj: dict[str, Any], label: str) -> None:
-        if "quantization_config" in cfg_obj and cfg_obj["quantization_config"] is not None:
-            raise ValueError(f"Unsupported quantization_config in {label}")
-        for k in ("custom_kernels", "kernel_config"):
-            if k in cfg_obj and cfg_obj[k] is not None:
-                raise ValueError(f"Unsupported hub kernel configuration {k!r} in {label}")
-        for k in ("attn_implementation", "_attn_implementation"):
-            if k in cfg_obj and cfg_obj[k] not in (None, "eager", "sdpa"):
-                raise ValueError(f"Unsupported attention implementation {cfg_obj[k]!r} in {label}")
-
     # 1. Qwen2.5-VL text_encoder config
     q_raw = read_strict_json(model_dir / "text_encoder" / "config.json")
     _reject_unsafe_component_config(q_raw, "text_encoder/config.json")
@@ -1022,7 +1162,9 @@ def load_and_validate_checkpoint(
             raise ValueError("Qwen2.5-VL layer_types must be full_attention across all layers")
     q_hidden = require_int(q_raw, "hidden_size", minimum=16, maximum=16384)
     q_heads = require_int(q_raw, "num_attention_heads", minimum=1, maximum=256)
-    q_kv_heads = require_int(q_raw, "num_key_value_heads", default=8, minimum=1, maximum=q_heads)
+    q_kv_heads = require_int(
+        q_raw, "num_key_value_heads", default=q_heads, minimum=1, maximum=q_heads
+    )
     if q_hidden % q_heads != 0 or q_heads % q_kv_heads != 0:
         raise ValueError("Qwen2.5-VL hidden_size and head counts must divide evenly")
     q_head_dim = q_hidden // q_heads
@@ -1114,50 +1256,7 @@ def load_and_validate_checkpoint(
         pad_token_id=require_int(c_raw, "pad_token_id", default=1, minimum=0, maximum=c_vocab - 1),
     )
 
-    # 3. Kandinsky6Transformer3DModel config
-    t_raw = read_strict_json(model_dir / "transformer" / "config.json")
-    _reject_unsafe_component_config(t_raw, "transformer/config.json")
-    model_dim = require_int(t_raw, "model_dim", default=4096, minimum=16, maximum=16384)
-    if model_dim % 2 != 0:
-        raise ValueError("transformer model_dim must be even")
-    time_dim = require_int(t_raw, "time_dim", default=1024, minimum=16, maximum=8192)
-    ff_dim = require_int(t_raw, "ff_dim", default=16384, minimum=16, maximum=65536)
-    axes_dims = require_int_tuple(t_raw, "axes_dims", default=(32, 48, 48), length=3, minimum=2)
-    if any(d % 2 != 0 or d > 512 for d in axes_dims):
-        raise ValueError(f"transformer axes_dims must be even integers <= 512, got {axes_dims}")
-    head_dim = sum(axes_dims)
-    if model_dim % head_dim != 0:
-        raise ValueError(
-            f"transformer model_dim={model_dim} is not divisible by sum(axes_dims)={head_dim}"
-        )
-
-    model_dim_a = require_int(t_raw, "model_dim_a", default=model_dim, minimum=16, maximum=16384)
-    if model_dim_a % 2 != 0:
-        raise ValueError("transformer model_dim_a must be even")
-    time_dim_a = require_int(t_raw, "time_dim_a", default=time_dim, minimum=16, maximum=8192)
-    ff_dim_a = require_int(t_raw, "ff_dim_a", default=ff_dim, minimum=16, maximum=65536)
-    axes_dims_a = require_int_tuple(t_raw, "axes_dims_a", default=axes_dims, length=3, minimum=2)
-    if any(d % 2 != 0 or d > 512 for d in axes_dims_a):
-        raise ValueError(f"transformer axes_dims_a must be even integers <= 512, got {axes_dims_a}")
-    head_dim_a = sum(axes_dims_a)
-    if model_dim_a % head_dim_a != 0:
-        raise ValueError(
-            f"transformer model_dim_a={model_dim_a} is not divisible by sum(axes_dims_a)={head_dim_a}"
-        )
-
-    patch_size = require_int_tuple(t_raw, "patch_size", default=(1, 2, 2), length=3, minimum=1)
-    if patch_size[0] != 1 or any(p > 16 for p in patch_size):
-        raise ValueError(
-            f"Kandinsky 6 TI2VA requires patch_size[0]==1 and patch_size[i]<=16, got {patch_size}"
-        )
-    visual_cond = require_bool(t_raw, "visual_cond", default=True)
-    if not visual_cond:
-        raise ValueError("Kandinsky 6 TI2VA requires visual_cond=true")
-    vis_tok_types = require_int(
-        t_raw, "visual_token_type_num_embeddings", default=0, minimum=2, maximum=16
-    )
-
-    # Check scheduler first so n_grid matches out_visual_dim / out_audio_dim.
+    # 3. Scheduler + Kandinsky6Transformer3DModel config
     s_raw = read_strict_json(model_dir / "scheduler" / "scheduler_config.json")
     if s_raw.get("_class_name") != "PiflowScheduler":
         raise ValueError(f"Expected PiflowScheduler, got {s_raw.get('_class_name')!r}")
@@ -1220,77 +1319,13 @@ def load_and_validate_checkpoint(
             prev_raw = raw_cur
             prev_sigma = sigma_f
 
-    in_vis = require_int(t_raw, "in_visual_dim", default=16, minimum=1, maximum=256)
-    out_vis = require_int(t_raw, "out_visual_dim", default=16, minimum=2, maximum=4096)
-    in_aud = require_int(t_raw, "in_audio_dim", default=20, minimum=1, maximum=256)
-    out_aud = require_int(t_raw, "out_audio_dim", default=20, minimum=2, maximum=4096)
-    if out_vis != in_vis * sched_cfg.n_grid:
-        raise ValueError(
-            f"out_visual_dim={out_vis} must equal in_visual_dim * n_grid ({in_vis * sched_cfg.n_grid})"
-        )
-    if out_aud != in_aud * sched_cfg.n_grid:
-        raise ValueError(
-            f"out_audio_dim={out_aud} must equal in_audio_dim * n_grid ({in_aud * sched_cfg.n_grid})"
-        )
-    in_text_dim = require_int(t_raw, "in_text_dim", default=3584, minimum=16, maximum=16384)
-    in_text_dim2 = require_int(t_raw, "in_text_dim2", default=768, minimum=16, maximum=8192)
-    if in_text_dim != qwen_cfg.hidden_size or in_text_dim2 != clip_cfg.hidden_size:
-        raise ValueError(
-            "Transformer text input dims do not match text_encoder / text_encoder_2 hidden sizes"
-        )
-    if require_bool(t_raw, "text_token_padding", default=False) is not True:
-        raise ValueError("Kandinsky 6 transformer requires text_token_padding=true")
-    tr_cfg = TransformerConfig(
-        in_visual_dim=in_vis,
-        out_visual_dim=out_vis,
-        in_text_dim=in_text_dim,
-        in_text_dim2=in_text_dim2,
-        time_dim=time_dim,
-        patch_size=(patch_size[0], patch_size[1], patch_size[2]),
-        model_dim=model_dim,
-        ff_dim=ff_dim,
-        num_text_blocks=require_int(t_raw, "num_text_blocks", default=4, minimum=1, maximum=32),
-        num_visual_blocks=require_int(
-            t_raw, "num_visual_blocks", default=60, minimum=1, maximum=128
-        ),
-        axes_dims=(axes_dims[0], axes_dims[1], axes_dims[2]),
-        visual_cond=visual_cond,
-        in_audio_dim=in_aud,
-        out_audio_dim=out_aud,
-        model_dim_a=model_dim_a,
-        time_dim_a=time_dim_a,
-        ff_dim_a=ff_dim_a,
-        axes_dims_a=(axes_dims_a[0], axes_dims_a[1], axes_dims_a[2]),
-        audio_freqs_scaling=require_float(
-            t_raw, "audio_freqs_scaling", default=1.0, positive=True, maximum=1.0e6
-        ),
-        scale_factor=require_float_tuple(
-            t_raw, "scale_factor", default=(1.0, 2.0, 2.0), length=3, positive=True
-        ),
-        ca_rope=require_bool(t_raw, "ca_rope", default=False),
-        cross_gates=require_bool(t_raw, "cross_gates", default=False),
-        fix_modulation=require_bool(t_raw, "fix_modulation", default=False),
-        visual_token_type_num_embeddings=vis_tok_types,
+    t_raw = read_strict_json(model_dir / "transformer" / "config.json")
+    tr_cfg = _parse_transformer_config(
+        t_raw,
+        n_grid=sched_cfg.n_grid,
+        qwen_hidden_size=qwen_cfg.hidden_size,
+        clip_hidden_size=clip_cfg.hidden_size,
     )
-    if not tr_cfg.fix_modulation and tr_cfg.time_dim != tr_cfg.time_dim_a:
-        raise ValueError(
-            "fix_modulation=false with unequal time_dim and time_dim_a is incompatible with Kandinsky6FusedTransformerDecoderBlock"
-        )
-    if tr_cfg.head_dim > 128 or tr_cfg.head_dim_a > 128:
-        raise ValueError(
-            f"Transformer attention head widths ({tr_cfg.head_dim}, {tr_cfg.head_dim_a}) exceed maximum supported 128"
-        )
-    if tr_cfg.ca_rope and tr_cfg.head_dim != tr_cfg.head_dim_a:
-        raise ValueError(
-            f"ca_rope=true requires equal visual and audio head_dim ({tr_cfg.head_dim} vs {tr_cfg.head_dim_a})"
-        )
-    for sf_v in tr_cfg.scale_factor:
-        sf_f32 = np.float32(sf_v)
-        if not (np.isfinite(sf_f32) and sf_f32 > 0 and np.isfinite(np.float32(128.0) / sf_f32)):
-            raise ValueError(f"transformer scale_factor={sf_v} overflows RoPE3D in float32")
-    af_f32 = np.float32(tr_cfg.audio_freqs_scaling)
-    if not (np.isfinite(af_f32) and af_f32 > 0 and np.isfinite(np.float32(2048.0) * af_f32)):
-        raise ValueError("transformer audio_freqs_scaling overflows RoPE1D in float32")
 
     # 4. AutoencoderKLHunyuanVideo config
     v_raw = read_strict_json(model_dir / "vae" / "config.json")

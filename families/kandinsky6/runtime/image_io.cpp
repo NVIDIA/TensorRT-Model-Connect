@@ -136,9 +136,12 @@ resize_rgb_u8_pillow_lanczos_crop(const std::uint8_t* src, std::int32_t src_h, s
         return out;
     }
 
-    const double y_ratio = static_cast<double>(src_h) / static_cast<double>(full_h);
-    const double x_ratio = static_cast<double>(src_w) / static_cast<double>(full_w);
-    const bool vert_first = need_v && (!need_h || (y_ratio > 2.0 * x_ratio));
+    // Match Pillow 13 `ImagingResampleInner` pass order using pixels removed per axis on the
+    // full resize dimensions (`src_h - full_h > max(0, src_w - full_w) * 2`).
+    const std::int64_t dh_removed = static_cast<std::int64_t>(src_h) - full_h;
+    const std::int64_t dw_removed =
+        std::max<std::int64_t>(0, static_cast<std::int64_t>(src_w) - full_w);
+    const bool vert_first = need_v && (!need_h || (dh_removed > 0 && dh_removed > 2 * dw_removed));
 
     auto run_horiz_win = [](const std::uint8_t* in, std::int32_t h, std::int32_t in_w,
                             std::int64_t total_out_w, std::int64_t x0, std::int32_t win_w) {
@@ -452,14 +455,17 @@ std::vector<float> preprocess_reference_image(const internal::ImageView& image,
             throw std::invalid_argument("kandinsky6 Float32 image pixels must be finite in [0, 1]");
     }
 
-    // Matches `VideoProcessor.preprocess` on float32 arrays (`F.interpolate(..., mode='nearest')` +
-    // `2*v - 1`).
+    // Matches `VideoProcessor.preprocess` on float32 arrays (`F.interpolate(..., mode='nearest')`
+    // evaluates `floor(d * (float(src) / float(dst)))` in FP32, followed by `2*v - 1`).
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_height);
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_width);
     for (std::int32_t y = 0; y < dst_height; ++y) {
-        const auto sy =
-            static_cast<std::int32_t>((static_cast<std::int64_t>(y) * src_h) / dst_height);
+        const auto sy = std::clamp(
+            static_cast<std::int32_t>(std::floor(static_cast<float>(y) * scale_y)), 0, src_h - 1);
         for (std::int32_t x = 0; x < dst_width; ++x) {
             const auto sx =
-                static_cast<std::int32_t>((static_cast<std::int64_t>(x) * src_w) / dst_width);
+                std::clamp(static_cast<std::int32_t>(std::floor(static_cast<float>(x) * scale_x)),
+                           0, src_w - 1);
             const std::size_t s_idx =
                 (static_cast<std::size_t>(sy) * static_cast<std::size_t>(src_w) +
                  static_cast<std::size_t>(sx)) *
@@ -590,16 +596,36 @@ std::vector<float> assemble_decoded_video_tiles(const std::vector<std::vector<fl
 
 #ifdef TRTMC_KANDINSKY6_ENABLE_PNG_IO
 RgbImageU8 read_rgb_image_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in)
-        throw std::runtime_error("Failed to open image file: " + path);
-    const auto sz = in.tellg();
-    if (sz <= 0 || static_cast<std::uint64_t>(sz) > kMaxImageFileBytes)
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0)
+        throw std::runtime_error("Failed to open regular image file: " + path);
+    struct FdGuard {
+        int fd;
+        ~FdGuard() noexcept {
+            if (fd >= 0)
+                (void)::close(fd);
+        }
+    } guard{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        throw std::invalid_argument("Image path is not a regular file: " + path);
+    if (st.st_size <= 0 || static_cast<std::uint64_t>(st.st_size) > kMaxImageFileBytes)
         throw std::invalid_argument("Image file is empty or exceeds 64 MiB: " + path);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
-    in.seekg(0, std::ios::beg);
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz))
-        throw std::runtime_error("Failed to read image file: " + path);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(st.st_size));
+    std::size_t done = 0;
+    while (done < bytes.size()) {
+        const ssize_t n = ::read(fd, bytes.data() + done, bytes.size() - done);
+        if (n <= 0)
+            throw std::runtime_error("Failed to read image file: " + path);
+        done += static_cast<std::size_t>(n);
+    }
+    std::uint8_t extra = 0;
+    if (::read(fd, &extra, 1) != 0)
+        throw std::runtime_error("Image file grew during read: " + path);
 
     if (bytes.size() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71)
         return decode_png(bytes);

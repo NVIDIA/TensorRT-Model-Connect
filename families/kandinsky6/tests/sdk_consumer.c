@@ -8,6 +8,7 @@
  * and trtmc_initial_image_text_to_audio_video_api_v1 (when given a raw HWC uint8 RGB buffer),
  * releases the model before inspecting the owned result, and writes raw float32 video and audio. */
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stddef.h>
@@ -63,22 +64,43 @@ static int parse_f64_strict(const char* text, double* out) {
 }
 
 static int read_exact_file(const char* path, uint8_t** buf_out, size_t expected_bytes) {
-    FILE* f = fopen(path, "rb");
+    int flags = O_RDONLY | O_NONBLOCK;
+    int fd;
+    struct stat st;
     uint8_t* buf = NULL;
-    int extra;
-    if (!f)
+    size_t done = 0;
+    uint8_t extra = 0;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    fd = open(path, flags);
+    if (fd < 0)
         return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (size_t)st.st_size != expected_bytes) {
+        close(fd);
+        return 0;
+    }
     buf = (uint8_t*)malloc(expected_bytes);
     if (!buf) {
-        fclose(f);
+        close(fd);
         return 0;
     }
-    if (fread(buf, 1, expected_bytes, f) != expected_bytes || (extra = fgetc(f)) != EOF) {
+    while (done < expected_bytes) {
+        const ssize_t n = read(fd, buf + done, expected_bytes - done);
+        if (n <= 0) {
+            free(buf);
+            close(fd);
+            return 0;
+        }
+        done += (size_t)n;
+    }
+    if (read(fd, &extra, 1) != 0) {
         free(buf);
-        fclose(f);
+        close(fd);
         return 0;
     }
-    fclose(f);
+    close(fd);
     *buf_out = buf;
     return 1;
 }
@@ -203,8 +225,9 @@ int main(int argc, char** argv) {
     for (i = 0; i < av_view.video.frame_count; ++i) {
         const trtmc_image_result_view_v1* fr = &av_view.video.frames[i];
         const uint64_t exp_px = (uint64_t)fr->height * (uint64_t)fr->width * 3ULL;
-        if (fr->channels != 3 || fr->pixel_count != exp_px || !fr->pixels ||
-            !isfinite(av_view.video.timestamps_seconds.data[i]) ||
+        if (fr->channels != 3 || fr->height != av_view.video.frames[0].height ||
+            fr->width != av_view.video.frames[0].width || fr->pixel_count != exp_px ||
+            !fr->pixels || !isfinite(av_view.video.timestamps_seconds.data[i]) ||
             fabs(av_view.video.timestamps_seconds.data[i] - (double)i / fps) > 1e-12) {
             fprintf(stderr, "Frame %" PRIu64 " metadata mismatch\n", i);
             goto done;

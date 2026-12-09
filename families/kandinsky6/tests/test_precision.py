@@ -188,26 +188,19 @@ def test_wide_head_sdpa_explicit_fp32_avoids_low_precision_accumulation_overflow
     mask = g.const(mask_np.reshape(1, 1, seq, seq), trt.float32)
     g.mark_output(g.sdpa_explicit_fp32(q, k, v, mask=mask, out_dtype=trt.float32), "fp32_out")
 
-    # Negative control retaining query scaling `head_dim**-0.5` and changing ONLY reduction
-    # precision to FP16: `512 * (28 / sqrt(512)) * 28 = 17,769` per block, and with `60.0` per
-    # channel `512 * (60 / sqrt(512)) * 60 = 81,458 > 65,504` -> FP16 accumulator overflows to NaN!
-    q_scaled_16 = g.cast(g.mul(q, scale, out_dtype=trt.float32), trt.float16)
-    k16 = g.cast(k, trt.float16)
-    v16 = g.cast(v, trt.float16)
-    bad_scores = g.net.add_elementwise(
-        g.matmul(q_scaled_16, k16, transpose_b=True),
-        g.const(
-            np.where(frame_idx[None, :] <= frame_idx[:, None], 0.0, -6.0e4)
-            .astype(np.float32)
-            .reshape(1, 1, seq, seq),
-            trt.float16,
-        ),
-        trt.ElementWiseOperation.SUM,
-    ).get_output(0)
+    # Negative control keeping Q/K/V FP32 inputs, `head_dim**-0.5` scaling, `mask_attention_scores`,
+    # and the value path fixed while storing attention scores in FP16: with `60.0` per channel,
+    # `512 * (60 / sqrt(512)) * 60 = 81,458 > 65,504` overflows FP16 score storage to +Inf,
+    # producing NaN after softmax (`Inf - Inf`)!
+    qf_ctrl = g.mul(g.cast(q, trt.float32), scale, out_dtype=trt.float32)
+    scores_f32_ctrl = g.matmul(qf_ctrl, g.cast(k, trt.float32), transpose_b=True)
+    bad_scores = g.mask_attention_scores(
+        g.cast(g.cast(scores_f32_ctrl, trt.float16), trt.float32), mask
+    )
     bad_sm = g.net.add_softmax(bad_scores)
     bad_sm.axes = 1 << 3
-    bad_ctx = g.matmul(bad_sm.get_output(0), v16, transpose_b=False)
-    g.mark_output(g.cast(bad_ctx, trt.float32), "bad_fp16_out")
+    bad_ctx = g.matmul(bad_sm.get_output(0), g.cast(v, trt.float32), transpose_b=False)
+    g.mark_output(bad_ctx, "bad_fp16_out")
 
     gen = torch.Generator("cpu").manual_seed(11)
     q_t = (torch.randn((1, 1, seq, head_dim), generator=gen) + 60.0).cuda()
@@ -553,7 +546,8 @@ def test_qwen_rmsnorm_rounds_before_weight_and_causal_replicate_pad_matches_f_pa
     )
 
     # 3D VAE GroupNorm hierarchical axis-by-axis reduction over `(1, 64, 5, 36, 64)` (368,640 elems/group)
-    # must stay bit-exact across repeated executions (`diff == 0.0`) and match `F.group_norm` within 1e-5!
+    # must stay bit-exact across repeated executions in the SAME execution context (`diff == 0.0`)
+    # and match `F.group_norm` within 1e-5!
     gn3d_w = np.linspace(0.7, 1.3, 64, dtype=np.float32)
     gn3d_b = np.linspace(-0.1, 0.1, 64, dtype=np.float32)
     gn3d_g = Graph(_DictStore({"gn3d.weight": gn3d_w, "gn3d.bias": gn3d_b}), logger, opt_level=2)
@@ -563,11 +557,102 @@ def test_qwen_rmsnorm_rounds_before_weight_and_causal_replicate_pad_matches_f_pa
     ref_3d = torch.nn.functional.group_norm(
         x3d_t, 4, torch.from_numpy(gn3d_w).cuda(), torch.from_numpy(gn3d_b).cuda(), 1e-6
     )
-    y3d_0 = _run_trt_graph(gn3d_g, {"x3d": x3d_t}, {"y3d": ((1, 64, 5, 36, 64), torch.float32)})[
-        "y3d"
-    ]
-    y3d_1 = _run_trt_graph(gn3d_g, {"x3d": x3d_t}, {"y3d": ((1, 64, 5, 36, 64), torch.float32)})[
-        "y3d"
-    ]
-    assert torch.equal(y3d_0, y3d_1)
-    assert torch.allclose(y3d_0, ref_3d, atol=1e-5)
+    gn3d_buf = io.BytesIO()
+    gn3d_g.save(gn3d_buf)
+    gn3d_eng = trt.Runtime(logger).deserialize_cuda_engine(gn3d_buf.getvalue())
+    assert gn3d_eng is not None
+    gn3d_ctx = gn3d_eng.create_execution_context()
+    assert gn3d_ctx is not None
+    gn3d_runs: list[torch.Tensor] = []
+    cur_stream = torch.cuda.current_stream()
+    try:
+        for _ in range(3):
+            out_buf = torch.empty_like(x3d_t)
+            gn3d_ctx.set_tensor_address("x3d", x3d_t.data_ptr())
+            gn3d_ctx.set_tensor_address("y3d", out_buf.data_ptr())
+            assert gn3d_ctx.execute_async_v3(cur_stream.cuda_stream)
+            cur_stream.synchronize()
+            gn3d_runs.append(out_buf.clone())
+    finally:
+        torch.cuda.synchronize()
+    assert torch.equal(gn3d_runs[0], gn3d_runs[1]) and torch.equal(gn3d_runs[0], gn3d_runs[2])
+    assert torch.allclose(gn3d_runs[0], ref_3d, atol=1e-5)
+
+    # FP32 `populate_clip_encoder` must keep all internal layer boundaries in FP32 and match FP32
+    # `CLIPTextModel` on the same weights much more closely than BF16-rounded layer execution!
+    from transformers import CLIPTextConfig, CLIPTextModel
+
+    from families.kandinsky6.checkpoint import ClipTextConfig
+    from families.kandinsky6.text_builder import populate_clip_encoder
+
+    clip_ref_cfg = CLIPTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        max_position_embeddings=77,
+        layer_norm_eps=1e-5,
+        hidden_act="quick_gelu",
+        bos_token_id=62,
+        eos_token_id=63,
+        pad_token_id=63,
+        attn_implementation="sdpa",
+    )
+    torch.manual_seed(17)
+    clip_ref_f32 = CLIPTextModel(clip_ref_cfg).to(device="cuda", dtype=torch.float32).eval()
+    clip_ref_bf16 = CLIPTextModel(clip_ref_cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    clip_ref_bf16.load_state_dict(clip_ref_f32.state_dict())
+    clip_sd = {
+        k.removeprefix("text_model."): v.detach().float().cpu().numpy()
+        for k, v in clip_ref_bf16.state_dict().items()
+    }
+    with torch.no_grad():
+        for name, param in clip_ref_f32.named_parameters():
+            param.copy_(clip_ref_bf16.state_dict()[name].float())
+    clip_store = _DictStore(clip_sd)
+    clip_g = Graph(clip_store, logger, opt_level=1)
+    populate_clip_encoder(
+        clip_g,
+        ClipTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            max_position_embeddings=77,
+            layer_norm_eps=1e-5,
+            bos_token_id=62,
+            eos_token_id=63,
+            pad_token_id=63,
+        ),
+        clip_store,
+    )
+    for l_idx in range(clip_g.net.num_layers):
+        lyr = clip_g.net.get_layer(l_idx)
+        for o_idx in range(lyr.num_outputs):
+            ot = lyr.get_output(o_idx)
+            if ot.name != "pooled_embeds":
+                assert ot.dtype != trt.bfloat16, f"Unexpected BF16 internal CLIP tensor {ot.name}"
+    ids_np = np.full((1, 77), 63, dtype=np.int32)
+    ids_np[0, :6] = [62, 5, 11, 23, 41, 63]
+    ids_t = torch.from_numpy(ids_np).to(device="cuda", dtype=torch.int32)
+    eos_t = torch.tensor([5], device="cuda", dtype=torch.int32)
+    c_idx = np.arange(77, dtype=np.int32)
+    clip_causal_np = np.where(c_idx[None, :] <= c_idx[:, None], 0.0, -1.0e9).astype(np.float32)
+    clip_causal_t = torch.from_numpy(clip_causal_np.reshape(1, 1, 77, 77)).to(
+        device="cuda", dtype=torch.float32
+    )
+    with torch.no_grad():
+        ref_pooled_f32 = clip_ref_f32(input_ids=ids_t.long()).pooler_output.to(torch.bfloat16)
+        ref_pooled_bf16 = clip_ref_bf16(input_ids=ids_t.long()).pooler_output
+    trt_pooled = _run_trt_graph(
+        clip_g,
+        {"input_ids": ids_t, "eos_index": eos_t, "attn_mask": clip_causal_t},
+        {"pooled_embeds": ((1, 32), torch.bfloat16)},
+    )["pooled_embeds"]
+    err_trt_vs_f32 = float((trt_pooled.float() - ref_pooled_f32.float()).abs().max().item())
+    err_bf16_vs_f32 = float((ref_pooled_bf16.float() - ref_pooled_f32.float()).abs().max().item())
+    assert err_trt_vs_f32 <= err_bf16_vs_f32
+    assert torch.allclose(trt_pooled.float(), ref_pooled_f32.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(trt_pooled.float(), ref_pooled_bf16.float(), atol=3e-2, rtol=3e-2)

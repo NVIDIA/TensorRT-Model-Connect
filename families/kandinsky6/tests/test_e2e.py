@@ -24,6 +24,7 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 FAMILY = "kandinsky6"
 TASKS = frozenset({"text_to_audio_video", "initial_image_text_to_audio_video"})
 TEST_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = TEST_ROOT.parents[2]
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 _BUNDLE_CACHE: dict[tuple[str, str], Path] = {}
 
@@ -136,7 +137,7 @@ def _required_path(value: str | None, label: str) -> Path:
 def _model_dir(manifest: dict) -> tuple[Path, str | None]:
     explicit = os.environ.get("TRTMC_KANDINSKY6_MODEL_DIR")
     if explicit:
-        return _required_path(explicit, "TRTMC_KANDINSKY6_MODEL_DIR"), None
+        return _required_path(explicit, "TRTMC_KANDINSKY6_MODEL_DIR").resolve(), None
     from huggingface_hub import snapshot_download
 
     try:
@@ -149,7 +150,7 @@ def _model_dir(manifest: dict) -> tuple[Path, str | None]:
         raise AssertionError(
             f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}@{manifest['hf_revision']}"
         ) from error
-    return Path(snapshot), manifest["hf_revision"]
+    return Path(snapshot).resolve(), manifest["hf_revision"]
 
 
 def _runtime() -> tuple[Path, Path, Path]:
@@ -186,6 +187,7 @@ def _run_with_output_fds(
     out_paths: list[Path],
     *,
     env: dict[str, str] | None = None,
+    cwd: Path | None = None,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     opened: list[int] = []
@@ -198,6 +200,7 @@ def _run_with_output_fds(
         return subprocess.run(
             [*argv, *(str(fd) for fd in opened)],
             env=env,
+            cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
             check=False,
@@ -611,13 +614,15 @@ def test_kandinsky6_e2e(case_name: str, request, tmp_path: Path, tmp_path_factor
         ref_proc = _run_with_output_fds(
             [
                 sys.executable,
-                str(TEST_ROOT / "reference.py"),
+                "-m",
+                "families.kandinsky6.tests.reference",
                 str(model_dir),
                 str(spec_json),
                 str(TEST_ROOT),
             ],
             [ref_vid_path, ref_aud_path],
             env=ref_env,
+            cwd=REPO_ROOT,
             timeout=int(case["runtime_timeout_s"]),
         )
         record_evidence(
@@ -879,6 +884,46 @@ def test_kandinsky6_e2e(case_name: str, request, tmp_path: Path, tmp_path_factor
         )
         assert not (bad_f_psnr >= min_frame_psnr_bound and bad_f_cos >= min_frame_cos_bound), (
             "Single-frame corruption negative control unexpectedly passed per-frame bounds"
+        )
+
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": f"{case['name']} full_video",
+                "scope": "independent_reference",
+                "enforced": True,
+                "native": native_gif,
+                "reference": ref_gif,
+                "checks": [
+                    {
+                        "name": "full_video_psnr",
+                        "label": "Full-clip video PSNR (dB)",
+                        "scope": "independent_reference",
+                        "actual": v_psnr,
+                        "operator": ">=",
+                        "expected": float(case["video_psnr_min_db"]),
+                        "passed": v_psnr >= float(case["video_psnr_min_db"]),
+                    },
+                    {
+                        "name": "full_video_rmse",
+                        "label": "Full-clip video RMSE",
+                        "scope": "independent_reference",
+                        "actual": v_rmse,
+                        "operator": "<=",
+                        "expected": float(case["video_rmse_max"]),
+                        "passed": v_rmse <= float(case["video_rmse_max"]),
+                    },
+                    {
+                        "name": "full_video_cosine",
+                        "label": "Full-clip video cosine similarity",
+                        "scope": "independent_reference",
+                        "actual": v_cos,
+                        "operator": ">=",
+                        "expected": float(case["video_cosine_min"]),
+                        "passed": v_cos >= float(case["video_cosine_min"]),
+                    },
+                ],
+            },
         )
 
         part_metrics: list[tuple[float, float, float, float, float]] = []

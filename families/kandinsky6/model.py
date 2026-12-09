@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import dataclasses
 import gc
+import json
 import math
 from pathlib import Path
 
@@ -154,28 +155,6 @@ def build(request, writer) -> None:
     if hasattr(writer, "record_build"):
         writer.record_build(request)
 
-    max_single_plan_bytes = 8 * (1 << 30)
-    max_total_plan_bytes = 40 * (1 << 30)
-    total_plan_bytes = 0
-
-    def emit_plan(section_name: str, store_name: str, populate_fn, *, opt_level: int = 2) -> None:
-        nonlocal total_plan_bytes
-        graph = Graph(stores[store_name], logger, opt_level=opt_level)
-        populate_fn(graph)
-        with writer.open_section(section_name) as stream:
-            plan_bytes = graph.save(stream)
-        if plan_bytes <= 0 or plan_bytes > max_single_plan_bytes:
-            raise RuntimeError(
-                f"Serialized plan {section_name} size ({plan_bytes} bytes) exceeds 8 GiB runtime limit"
-            )
-        total_plan_bytes += plan_bytes
-        if total_plan_bytes > max_total_plan_bytes:
-            raise RuntimeError(
-                f"Cumulative serialized plan bytes ({total_plan_bytes}) exceed 40 GiB runtime limit"
-            )
-        del graph
-        gc.collect()
-
     qwen_full_seq = max_seq_len + QWEN_TEMPLATE_PREFIX_TOKENS
     qwen_chunks = text_builder.qwen_chunk_ranges(ckpt.qwen.num_hidden_layers)
     dit_chunks = transformer_builder.dit_chunk_ranges(ckpt.transformer.num_visual_blocks)
@@ -188,6 +167,75 @@ def build(request, writer) -> None:
     vae_tile_lengths = vae_builder.required_decoder_tile_lengths(
         num_latent_frames, ckpt.vae.temporal_compression_ratio
     )
+    cur_audio_samples = audio_latent_len * 2
+    for up_r in ckpt.vocoder.upsample_rates:
+        cur_audio_samples *= up_r
+    runtime_doc = {
+        "version": 1,
+        "family": "kandinsky6",
+        "task": request.task,
+        "precision": "bf16",
+        "height": height,
+        "width": width,
+        "num_frames": num_frames,
+        "num_latent_frames": num_latent_frames,
+        "latent_height": latent_height,
+        "latent_width": latent_width,
+        "audio_latent_length": audio_latent_len,
+        "audio_samples": cur_audio_samples,
+        "default_fps": DEFAULT_FPS,
+        "default_steps": ckpt.scheduler.n_grid,
+        "default_guidance_scale": 1.0,
+        "max_sequence_length": max_seq_len,
+        "qwen_template_prefix_tokens": QWEN_TEMPLATE_PREFIX_TOKENS,
+        "prompt_template": PROMPT_TEMPLATE,
+        "default_negative_prompt": DEFAULT_NEGATIVE_PROMPT,
+        "qwen_chunks": len(qwen_chunks),
+        "dit_chunks": len(dit_chunks),
+        "vae_decoder_tile_lengths": vae_tile_lengths,
+        "vocoder_stages": len(ckpt.vocoder.upsample_rates),
+        "vocoder_initial_channel": ckpt.vocoder.upsample_initial_channel,
+        "vocoder_upsample_rates": list(ckpt.vocoder.upsample_rates),
+        "qwen": dataclasses.asdict(ckpt.qwen),
+        "clip": dataclasses.asdict(ckpt.clip),
+        "transformer": dataclasses.asdict(ckpt.transformer),
+        "vae": dataclasses.asdict(ckpt.vae),
+        "audio_vae": dataclasses.asdict(ckpt.audio_vae),
+        "scheduler": dataclasses.asdict(ckpt.scheduler),
+    }
+    runtime_json_bytes = json.dumps(runtime_doc, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    # Include tokenizer, runtime metadata, and the runtime's 1 MiB `kMaxRuntimeJsonBytes`
+    # provenance cap in the 40 GiB cumulative section budget checked by `trtmc_create_family`.
+    provenance_cap_bytes = 1 * (1 << 20)
+    max_single_plan_bytes = 8 * (1 << 30)
+    max_total_section_bytes = 40 * (1 << 30)
+    total_section_bytes = (
+        len(qwen_tok_bytes) + len(clip_tok_bytes) + len(runtime_json_bytes) + provenance_cap_bytes
+    )
+    if total_section_bytes > max_total_section_bytes:
+        raise RuntimeError(
+            f"Metadata and reserved provenance sections ({total_section_bytes} bytes) exceed 40 GiB bundle limit"
+        )
+
+    def emit_plan(section_name: str, store_name: str, populate_fn, *, opt_level: int = 2) -> None:
+        nonlocal total_section_bytes
+        graph = Graph(stores[store_name], logger, opt_level=opt_level)
+        populate_fn(graph)
+        with writer.open_section(section_name) as stream:
+            plan_bytes = graph.save(stream)
+        if plan_bytes <= 0 or plan_bytes > max_single_plan_bytes:
+            raise RuntimeError(
+                f"Serialized plan {section_name} size ({plan_bytes} bytes) exceeds 8 GiB runtime limit"
+            )
+        total_section_bytes += plan_bytes
+        if total_section_bytes > max_total_section_bytes:
+            raise RuntimeError(
+                f"Cumulative bundle section bytes ({total_section_bytes}) exceed 40 GiB runtime limit"
+            )
+        del graph
+        gc.collect()
 
     with ExitStack() as stack:
         for store in stores.values():
@@ -300,41 +348,7 @@ def build(request, writer) -> None:
             )
             cur_frames *= ckpt.vocoder.upsample_rates[stg]
 
+    assert cur_frames == cur_audio_samples
     writer.add_bytes("qwen_tokenizer.json", qwen_tok_bytes)
     writer.add_bytes("clip_tokenizer.json", clip_tok_bytes)
-    writer.add_json(
-        "runtime.json",
-        {
-            "version": 1,
-            "family": "kandinsky6",
-            "task": request.task,
-            "precision": "bf16",
-            "height": height,
-            "width": width,
-            "num_frames": num_frames,
-            "num_latent_frames": num_latent_frames,
-            "latent_height": latent_height,
-            "latent_width": latent_width,
-            "audio_latent_length": audio_latent_len,
-            "audio_samples": cur_frames,
-            "default_fps": DEFAULT_FPS,
-            "default_steps": ckpt.scheduler.n_grid,
-            "default_guidance_scale": 1.0,
-            "max_sequence_length": max_seq_len,
-            "qwen_template_prefix_tokens": QWEN_TEMPLATE_PREFIX_TOKENS,
-            "prompt_template": PROMPT_TEMPLATE,
-            "default_negative_prompt": DEFAULT_NEGATIVE_PROMPT,
-            "qwen_chunks": len(qwen_chunks),
-            "dit_chunks": len(dit_chunks),
-            "vae_decoder_tile_lengths": vae_tile_lengths,
-            "vocoder_stages": len(ckpt.vocoder.upsample_rates),
-            "vocoder_initial_channel": ckpt.vocoder.upsample_initial_channel,
-            "vocoder_upsample_rates": list(ckpt.vocoder.upsample_rates),
-            "qwen": dataclasses.asdict(ckpt.qwen),
-            "clip": dataclasses.asdict(ckpt.clip),
-            "transformer": dataclasses.asdict(ckpt.transformer),
-            "vae": dataclasses.asdict(ckpt.vae),
-            "audio_vae": dataclasses.asdict(ckpt.audio_vae),
-            "scheduler": dataclasses.asdict(ckpt.scheduler),
-        },
-    )
+    writer.add_bytes("runtime.json", runtime_json_bytes)

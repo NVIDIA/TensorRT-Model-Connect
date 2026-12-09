@@ -72,6 +72,7 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
 
     ckpt, stores, _, _ = load_and_validate_checkpoint(directory)
     q_raw = read_strict_json(directory / "text_encoder" / "config.json")
+    c_raw = read_strict_json(directory / "text_encoder_2" / "config.json")
     vc_raw = q_raw.get("vision_config") if isinstance(q_raw.get("vision_config"), dict) else {}
     allowed_vc_keys = (
         "depth",
@@ -90,23 +91,44 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
         "tokens_per_second",
         "temporal_patch_size",
     )
+    q_rs_raw = q_raw["rope_scaling"]
+    q_theta_raw = (
+        q_rs_raw["rope_theta"] if "rope_theta" in q_rs_raw else q_raw.get("rope_theta", 1000000.0)
+    )
     qwen_cfg = Qwen2_5_VLConfig(
-        vocab_size=ckpt.qwen.vocab_size,
-        hidden_size=ckpt.qwen.hidden_size,
-        intermediate_size=ckpt.qwen.intermediate_size,
-        num_hidden_layers=ckpt.qwen.num_hidden_layers,
-        num_attention_heads=ckpt.qwen.num_attention_heads,
-        num_key_value_heads=ckpt.qwen.num_key_value_heads,
-        rms_norm_eps=ckpt.qwen.rms_norm_eps,
-        rope_theta=ckpt.qwen.rope_theta,
-        rope_scaling={"type": "mrope", "mrope_section": list(ckpt.qwen.mrope_section)},
-        hidden_act="silu",
-        use_sliding_window=False,
-        tie_word_embeddings=ckpt.qwen.tie_word_embeddings,
-        eos_token_id=ckpt.qwen.eos_token_id,
+        vocab_size=int(q_raw["vocab_size"]),
+        hidden_size=int(q_raw["hidden_size"]),
+        intermediate_size=int(q_raw["intermediate_size"]),
+        num_hidden_layers=int(q_raw["num_hidden_layers"]),
+        num_attention_heads=int(q_raw["num_attention_heads"]),
+        num_key_value_heads=int(q_raw.get("num_key_value_heads", q_raw["num_attention_heads"])),
+        rms_norm_eps=float(q_raw.get("rms_norm_eps", 1e-5)),
+        rope_theta=float(q_theta_raw),
+        rope_scaling={
+            "type": str(q_rs_raw.get("rope_type", q_rs_raw.get("type", "mrope"))),
+            "mrope_section": [int(v) for v in q_rs_raw["mrope_section"]],
+        },
+        hidden_act=str(q_raw.get("hidden_act", "silu")),
+        use_sliding_window=bool(q_raw.get("use_sliding_window", False)),
+        tie_word_embeddings=bool(q_raw.get("tie_word_embeddings", False)),
+        eos_token_id=int(q_raw.get("eos_token_id", 151645)),
         vision_config={k: vc_raw[k] for k in allowed_vc_keys if k in vc_raw},
         attn_implementation="sdpa",
     )
+    if (
+        ckpt.qwen.vocab_size != qwen_cfg.vocab_size
+        or ckpt.qwen.hidden_size != qwen_cfg.hidden_size
+        or ckpt.qwen.intermediate_size != qwen_cfg.intermediate_size
+        or ckpt.qwen.num_hidden_layers != qwen_cfg.num_hidden_layers
+        or ckpt.qwen.num_attention_heads != qwen_cfg.num_attention_heads
+        or ckpt.qwen.num_key_value_heads != qwen_cfg.num_key_value_heads
+        or ckpt.qwen.rms_norm_eps != qwen_cfg.rms_norm_eps
+        or ckpt.qwen.rope_theta != qwen_cfg.rope_theta
+        or list(ckpt.qwen.mrope_section) != list(qwen_cfg.rope_scaling["mrope_section"])
+        or ckpt.qwen.tie_word_embeddings != qwen_cfg.tie_word_embeddings
+        or ckpt.qwen.eos_token_id != qwen_cfg.eos_token_id
+    ):
+        raise ValueError("Production QwenTextConfig disagrees with raw text_encoder/config.json")
     text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         str(directory / "text_encoder"),
         config=qwen_cfg,
@@ -119,19 +141,32 @@ def build_local_diffusers_pipeline(directory: Path) -> tuple[Any, Any]:
     tokenizer = build_local_qwen_processor(directory)
 
     clip_cfg = CLIPTextConfig(
-        vocab_size=ckpt.clip.vocab_size,
-        hidden_size=ckpt.clip.hidden_size,
-        intermediate_size=ckpt.clip.intermediate_size,
-        num_hidden_layers=ckpt.clip.num_hidden_layers,
-        num_attention_heads=ckpt.clip.num_attention_heads,
-        max_position_embeddings=ckpt.clip.max_position_embeddings,
-        layer_norm_eps=ckpt.clip.layer_norm_eps,
-        hidden_act="quick_gelu",
-        bos_token_id=ckpt.clip.bos_token_id,
-        eos_token_id=ckpt.clip.eos_token_id,
-        pad_token_id=ckpt.clip.pad_token_id,
+        vocab_size=int(c_raw.get("vocab_size", 49408)),
+        hidden_size=int(c_raw.get("hidden_size", 512)),
+        intermediate_size=int(c_raw.get("intermediate_size", 2048)),
+        num_hidden_layers=int(c_raw.get("num_hidden_layers", 12)),
+        num_attention_heads=int(c_raw.get("num_attention_heads", 8)),
+        max_position_embeddings=int(c_raw.get("max_position_embeddings", 77)),
+        layer_norm_eps=float(c_raw.get("layer_norm_eps", 1e-5)),
+        hidden_act=str(c_raw.get("hidden_act", "quick_gelu")),
+        bos_token_id=int(c_raw.get("bos_token_id", 0)),
+        eos_token_id=int(c_raw.get("eos_token_id", 2)),
+        pad_token_id=int(c_raw.get("pad_token_id", 1)),
         attn_implementation="sdpa",
     )
+    if (
+        ckpt.clip.vocab_size != clip_cfg.vocab_size
+        or ckpt.clip.hidden_size != clip_cfg.hidden_size
+        or ckpt.clip.intermediate_size != clip_cfg.intermediate_size
+        or ckpt.clip.num_hidden_layers != clip_cfg.num_hidden_layers
+        or ckpt.clip.num_attention_heads != clip_cfg.num_attention_heads
+        or ckpt.clip.max_position_embeddings != clip_cfg.max_position_embeddings
+        or ckpt.clip.layer_norm_eps != clip_cfg.layer_norm_eps
+        or ckpt.clip.bos_token_id != clip_cfg.bos_token_id
+        or ckpt.clip.eos_token_id != clip_cfg.eos_token_id
+        or ckpt.clip.pad_token_id != clip_cfg.pad_token_id
+    ):
+        raise ValueError("Production ClipTextConfig disagrees with raw text_encoder_2/config.json")
     text_encoder_2 = CLIPTextModel(clip_cfg)
     te2_sd: dict[str, Any] = {}
     for shard_path in stores["text_encoder_2"].shard_paths:
