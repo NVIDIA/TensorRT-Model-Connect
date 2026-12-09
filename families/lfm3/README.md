@@ -2,8 +2,7 @@
 
 This family implements the native TensorRT graph and runtime for
 `LiquidAI/LFM3-1.7B`, pinned in the E2E manifest to revision
-`ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7`. Actual TensorRT checkpoint parity
-and GPU qualification are still required before treating this family as validated.
+`ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7`.
 
 The initial scope is one request on one GPU, FP16 or BF16, with a fixed cache.
 Prefill processes each token in order to update convolution and attention state
@@ -23,8 +22,9 @@ greedy token-ID comparison to the pinned official reference. CPU tests exercise
 configuration, safetensors mapping and graph helpers; they do not prove device
 execution or checkpoint parity. E2E requires `TRTMC_NATIVE_BUILD_DIR` and runs
 the native tokenizer checkpoint executable against the downloaded revision's
-`tokenizer.json` before building an engine. All 36 fixtures must pass; missing
-assets or a skipped executable fail E2E. For standalone execution, set
+`tokenizer.json` before building an engine. A writable CMake tree refreshes the
+tokenizer and SDK consumers. A prebuilt tree must supply both executables.
+All 36 tokenizer fixtures must pass. For standalone execution, set
 `TRTMC_LFM3_TOKENIZER_JSON` to that tokenizer asset.
 
 Repository source retains its Apache-2.0 notices. Model weights are distributed

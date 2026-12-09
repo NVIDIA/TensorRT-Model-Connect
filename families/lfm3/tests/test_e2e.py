@@ -81,8 +81,8 @@ def _required_environment(tp_size: int):
     assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
 
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
+    binary = Path(binary_value).resolve()
+    runtime_root = Path(runtime_value).resolve()
     assert binary.is_file() and os.access(binary, os.X_OK), binary
     assert runtime_root.is_dir(), runtime_root
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
@@ -114,19 +114,23 @@ def _checkpoint(manifest: dict) -> Path:
     return path
 
 
-def _assert_native_tokenizer(model_dir: Path) -> None:
+def _validate_native_helpers(model_dir: Path) -> Path:
     tokenizer = model_dir / "tokenizer.json"
     assert tokenizer.is_file(), tokenizer
     native_build_value = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
     assert native_build_value, "selected E2E requires TRTMC_NATIVE_BUILD_DIR"
-    native_build = Path(native_build_value)
-    assert (native_build / "CMakeCache.txt").is_file(), native_build
+    native_build = Path(native_build_value).resolve()
+    assert native_build.is_dir(), native_build
     target = "test_lfm3_tokenizer_checkpoint"
-    command = ["cmake", "--build", str(native_build), "--target", target, "--parallel", "8"]
-    record_evidence("commands", {"argv": command})
-    subprocess.run(command, check=True, text=True, timeout=300)
-    executables = [path for path in native_build.rglob(target) if path.is_file()]
+    sdk_target = "test_lfm3_sdk_cpp"
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", target, sdk_target, "--parallel", "8"]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, text=True, timeout=300)
+    executables = [path for path in native_build.rglob(target) if path.is_file() and os.access(path, os.X_OK)]
     assert len(executables) == 1, executables
+    sdk_consumer = native_build / sdk_target
+    assert sdk_consumer.is_file() and os.access(sdk_consumer, os.X_OK), sdk_consumer
     command = [str(executables[0])]
     record_evidence("commands", {"argv": command})
     subprocess.run(
@@ -136,6 +140,7 @@ def _assert_native_tokenizer(model_dir: Path) -> None:
         text=True,
         timeout=60,
     )
+    return sdk_consumer
 
 
 def _prompt(case: dict) -> str:
@@ -462,7 +467,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     binary, runtime_root, torch = _required_environment(tp_size)
     model_dir = _checkpoint(manifest)
     with evidence_stage("compare"):
-        _assert_native_tokenizer(model_dir)
+        sdk_consumer = _validate_native_helpers(model_dir)
     record_evidence(
         "checkpoint",
         {
@@ -535,7 +540,6 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         fixture = tmp_path / "sdk-fixture.json"
         fixture.write_text(json.dumps({"prompt": prompt, "source_ids": reference[3], "config": fields,
                                       "target_ids": payload["token_ids"], "text": payload["text"]}))
-        build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
-        invocation = [str(build_dir / "test_lfm3_sdk_cpp"), str(bundle), str(runtime_root), str(fixture)]
+        invocation = [str(sdk_consumer), str(bundle), str(runtime_root), str(fixture)]
         subprocess.run(invocation, check=True, timeout=600)
         record_evidence("commands", {"argv": invocation})
