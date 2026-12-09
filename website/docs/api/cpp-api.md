@@ -334,3 +334,10 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+### Text-conditioned foreground probabilities
+
+`ImageTextToForegroundProbabilityMap` accepts an RGB image and a nonempty text query.
+The C11 task ID is `image_text_to_foreground_probability_map`. Its result owns a
+row-major matrix of finite foreground probabilities in [0, 1]. Rows and columns
+describe the model’s output grid. Keep the result alive while reading the view.

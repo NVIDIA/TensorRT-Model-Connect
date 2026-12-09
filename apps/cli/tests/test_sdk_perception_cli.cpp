@@ -130,6 +130,20 @@ void masks_and_grounding(const std::filesystem::path& root, const std::filesyste
                   value.at("mask_kind") == "logits" && value.at("low_res_width") == 2,
               "point polarity and decoder-space prior logits retain explicit semantics");
     }
+    const auto probability_model = root / "foreground-probability.bundle";
+    bundle(probability_model, "image_text_to_foreground_probability_map");
+    const auto probability =
+        run({"trtmc", "segment-prompted", probability_model.string(), "--runtime-root",
+             root.string(), "--image", image.string(), "--prompt", "bird"});
+    check(probability.status == 0,
+          "segment-prompted selects the model's foreground probability Task");
+    if (probability.status == 0) {
+        const auto value = json::parse(probability.output);
+        check(value.at("height") == 2 && value.at("width") == 2 && value.at("num_masks") == 1 &&
+                  value.at("masks") == json::array({0, 0.25, 0.75, 1}) &&
+                  value.at("boxes").empty() && value.at("iou_scores").empty(),
+              "foreground map preserves probabilities and output dimensions");
+    }
     const auto text = run({"trtmc", "segment-prompted", model.string(), "--runtime-root",
                            root.string(), "--image", image.string(), "--prompt", "bird"});
     check(text.status == 0, "text concept uses its independent instance-mask Task");
