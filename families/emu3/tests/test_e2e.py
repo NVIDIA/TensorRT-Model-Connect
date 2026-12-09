@@ -196,6 +196,17 @@ def reference(root, images, case, processor):
     return results, codes
 
 
+def _native_helpers(native_build):
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", "test_emu3_sdk_cpp"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for name in ("emu3_tokenizer", "emu3_preprocess", "emu3_vq", "test_emu3_sdk_cpp"):
+        helper = native_build / name
+        assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     from transformers import Emu3Processor
@@ -208,12 +219,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == "emu3"
     assert (runtime / "libtrtmc_model_emu3.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helpers = ("emu3_tokenizer", "emu3_preprocess", "emu3_vq", "test_emu3_sdk_cpp")
-    if any(not (native_build / name).is_file() for name in helpers):
-        helper_build = ["cmake", "--build", str(native_build), "--target", "test_emu3_sdk_cpp"]
-        with evidence_stage("native_helpers"):
-            record_evidence("commands", {"argv": helper_build})
-            subprocess.run(helper_build, check=True, timeout=1800)
+    _native_helpers(native_build)
     processor = Emu3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     images = fixtures()
     recorded = Path(__file__).parent / case["test_image"]
