@@ -25,5 +25,7 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_ace_step_tokenizer PRIVATE nlohmann_json::nlohmann_json ICU::uc)
   target_compile_options(test_ace_step_tokenizer PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(test_ace_step_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  add_dependencies(trtmc_model_ace_step test_ace_step_sampling test_ace_step_tokenizer)
+  # An isolated E2E runner can build only the CTest target against a prebuilt runtime.
+  add_dependencies(test_ace_step_sampling test_ace_step_tokenizer)
+  add_dependencies(trtmc_model_ace_step test_ace_step_sampling)
 endif()
