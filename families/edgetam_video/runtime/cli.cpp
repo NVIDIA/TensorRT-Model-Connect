@@ -8,8 +8,6 @@
 
 #include "trtmc/internal/cli.h"
 
-#include "trtmc/bundle.h"
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -406,6 +404,21 @@ Json frame_view_json(const trtmc_track_frame_view_v1& frame, std::vector<float>*
     };
 }
 
+std::int64_t require_int64_field(const Json& values, const char* key, std::int64_t fallback) {
+    if (!values.contains(key))
+        return fallback;
+    const auto& v = values.at(key);
+    if (!v.is_number_integer())
+        throw std::invalid_argument(std::string(key) + " must be an integer");
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<std::uint64_t>();
+        if (u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            throw std::invalid_argument(std::string(key) + " exceeds signed 64-bit integer range");
+        return static_cast<std::int64_t>(u);
+    }
+    return v.get<std::int64_t>();
+}
+
 // Follows the repository's native family CLI contract (see
 // families/nemotron3_diarization/runtime/cli.cpp and
 // tools/tests/test_architecture.py::test_family_production_does_not_hash_sources_plans_or_bundle_data):
@@ -414,34 +427,22 @@ Json frame_view_json(const trtmc_track_frame_view_v1& frame, std::vector<float>*
 void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_cli_write_v1 output,
                    void* context) {
     const auto bundle = require_clean_path_string(values.at("bundle"), "bundle");
-    const trtmc::BundleReader bundle_reader(bundle);
-    const auto& info = bundle_reader.info();
+    const auto info = trtmc::Bundle::open(bundle).info();
     if (info.family != kFamily)
         throw std::invalid_argument("track command requires an edgetam_video bundle");
-    std::size_t max_user_pts = 63U;
-    if (const auto* rt_sec = bundle_reader.find_section("runtime.json");
-        rt_sec != nullptr && rt_sec->length > 0 && rt_sec->length <= (1ULL << 20)) {
-        const auto rt_raw = bundle_reader.read_section("runtime.json");
-        const auto rt_j =
-            Json::parse(rt_raw.begin(), rt_raw.end(), nullptr, /*allow_exceptions=*/false);
-        if (rt_j.is_object() && rt_j.contains("max_points_per_prompt") &&
-            rt_j.at("max_points_per_prompt").is_number_integer()) {
-            const auto mp = rt_j.at("max_points_per_prompt").get<std::int64_t>();
-            if (mp >= 2 && mp <= 256)
-                max_user_pts = static_cast<std::size_t>(mp - 1);
-        }
-    }
+    constexpr std::size_t kMaxUserPointsPerPrompt =
+        256U; // schema ceiling; exact bundle max_points_per_prompt enforced at session create
 
     const auto& frame_paths = values.at("frames");
     if (!frame_paths.is_array() || frame_paths.empty())
         throw std::invalid_argument("at least one --frame is required");
     const std::size_t num_frames = frame_paths.size();
 
-    const std::int64_t prompt_frame_signed = values.value("prompt_frame", std::int64_t{0});
+    const std::int64_t prompt_frame_signed = require_int64_field(values, "prompt_frame", 0);
     if (prompt_frame_signed < 0 || static_cast<std::size_t>(prompt_frame_signed) >= num_frames)
         throw std::invalid_argument("--prompt-frame is outside [0, num_frames)");
     const auto prompt_frame = static_cast<std::uint64_t>(prompt_frame_signed);
-    const std::int64_t object_id = values.value("object_id", std::int64_t{1});
+    const std::int64_t object_id = require_int64_field(values, "object_id", 1);
 
     const bool has_points =
         values.contains("points") && values.at("points").is_array() && !values.at("points").empty();
@@ -455,15 +456,21 @@ void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_c
         throw std::invalid_argument("--mask cannot be combined with --point or --box");
     const std::size_t requested_pts =
         (has_points ? values.at("points").size() : 0U) + (has_box ? 2U : 0U);
-    if (requested_pts > max_user_pts)
+    if (requested_pts > kMaxUserPointsPerPrompt)
         throw std::invalid_argument("prompt exceeds bundle max_points_per_prompt limit");
 
-    const std::string dir_str = values.value("direction", std::string("forward"));
+    std::string dir_str = "forward";
+    if (values.contains("direction")) {
+        if (!values.at("direction").is_string())
+            throw std::invalid_argument("--direction must be 'forward' or 'backward'");
+        dir_str = values.at("direction").get<std::string>();
+    }
+    if (dir_str != "forward" && dir_str != "backward")
+        throw std::invalid_argument("--direction must be 'forward' or 'backward'");
     const auto direction = dir_str == "backward" ? trtmc::PropagationDirection::Backward
                                                  : trtmc::PropagationDirection::Forward;
-    const std::int64_t start_signed = values.contains("start_frame")
-                                          ? values.at("start_frame").get<std::int64_t>()
-                                          : static_cast<std::int64_t>(prompt_frame);
+    const std::int64_t start_signed =
+        require_int64_field(values, "start_frame", static_cast<std::int64_t>(prompt_frame));
     if (start_signed < 0 || static_cast<std::size_t>(start_signed) >= num_frames)
         throw std::invalid_argument("--start-frame is outside [0, num_frames)");
     const auto start_frame = static_cast<std::uint64_t>(start_signed);
@@ -473,17 +480,29 @@ void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_c
                                         : start_frame + 1U;
     std::uint64_t frame_count = max_avail;
     if (values.contains("frame_count")) {
-        const auto fc = values.at("frame_count").get<std::int64_t>();
+        const auto fc = require_int64_field(values, "frame_count", 0);
         if (fc <= 0 || static_cast<std::uint64_t>(fc) > max_avail)
             throw std::invalid_argument("--frame-count is invalid or exceeds clip bounds");
         frame_count = static_cast<std::uint64_t>(fc);
     }
 
+    bool include_logits = false;
+    if (values.contains("include_logits_b64")) {
+        if (!values.at("include_logits_b64").is_boolean())
+            throw std::invalid_argument("--include-logits-b64 must be a boolean");
+        include_logits = values.at("include_logits_b64").get<bool>();
+    }
+
     std::vector<trtmc::PointPrompt> parsed_points;
     if (has_points) {
-        for (const auto& p : values.at("points"))
+        for (const auto& p : values.at("points")) {
+            if (!p.is_string())
+                throw std::invalid_argument("--point entry must be a string");
             parsed_points.push_back(parse_point(p.get<std::string>()));
+        }
     }
+    if (has_box && !values.at("box").is_string())
+        throw std::invalid_argument("--box must be a string");
     const auto parsed_box =
         has_box ? std::optional<trtmc::PixelBox>(parse_box(values.at("box").get<std::string>()))
                 : std::nullopt;
@@ -492,13 +511,21 @@ void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_c
     decoded.reserve(num_frames);
     std::size_t total_clip_bytes = 0U;
     for (const auto& item : frame_paths) {
+        if (!item.is_string())
+            throw std::invalid_argument("--frame entry must be a path string");
         const auto p = require_clean_path_string(item, "frame");
         const auto encoded = read_bounded_image_bytes(p, "frame image");
         const auto [hdr_h, hdr_w] = probe_image_header_mem(encoded, p, "frame image");
         if (!decoded.empty() && (hdr_h != decoded[0].height || hdr_w != decoded[0].width))
             throw std::invalid_argument("all --frame images must have identical dimensions");
-        const std::size_t frame_bytes =
-            static_cast<std::size_t>(hdr_h) * static_cast<std::size_t>(hdr_w) * 3U;
+        const std::size_t area = static_cast<std::size_t>(hdr_h) * static_cast<std::size_t>(hdr_w);
+        if (include_logits && decoded.empty() &&
+            frame_count > (kMaxCliClipBytes / sizeof(float)) / std::max<std::size_t>(area, 1U))
+            throw std::invalid_argument("--include-logits-b64 exceeds CLI stdout memory budget");
+        const std::size_t frame_bytes = area * 3U;
+        if (decoded.empty() &&
+            num_frames > kMaxCliClipBytes / std::max<std::size_t>(frame_bytes, 1U))
+            throw std::invalid_argument("video clip exceeds runtime frame memory budget");
         if (frame_bytes > kMaxCliClipBytes - total_clip_bytes)
             throw std::invalid_argument("video clip exceeds runtime frame memory budget");
         total_clip_bytes += frame_bytes;
@@ -517,12 +544,20 @@ void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_c
     const std::uint32_t frame_w = decoded[0].width;
 
     trtmc::LoadOptions options;
-    options.runtime_root = values.value("runtime_root", std::string(default_runtime_root));
+    if (values.contains("runtime_root")) {
+        if (!values.at("runtime_root").is_string())
+            throw std::invalid_argument("--runtime-root must be a string");
+        options.runtime_root = require_clean_path_string(values.at("runtime_root"), "runtime_root");
+    } else {
+        options.runtime_root = std::string(default_runtime_root);
+    }
     auto model = trtmc::Model::load(bundle, options);
 
     std::string used_task;
     auto start_session = [&]() -> trtmc::MaskTrackingStart {
         if (has_mask) {
+            if (!values.at("mask").is_string())
+                throw std::invalid_argument("--mask must be a path string");
             used_task = std::string(trtmc::FramesMaskToMaskTracks::kTask);
             const auto bin_mask = decode_binary_mask(
                 require_clean_path_string(values.at("mask"), "mask"), frame_h, frame_w);
@@ -551,8 +586,11 @@ void run_track_cli(const Json& values, const char* default_runtime_root, trtmc_c
     decoded.clear();
     decoded.shrink_to_fit();
 
-    const bool include_logits = values.value("include_logits_b64", false);
     std::vector<float> raw_logits;
+    if (include_logits) {
+        raw_logits.reserve(static_cast<std::size_t>(frame_count) *
+                           static_cast<std::size_t>(frame_h) * static_cast<std::size_t>(frame_w));
+    }
     auto frames_json = Json::array();
 
     auto traversal = started.session.propagate({start_frame, frame_count, direction});
