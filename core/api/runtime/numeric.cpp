@@ -64,6 +64,16 @@ internal::SeriesHistory history(const trtmc_series_request_v1& input) {
 }
 internal::SeriesAndCovariatesToPointForecastRequest
 covariate_request(const trtmc_series_covariates_request_v1& input) {
+    const auto aligned = [](const auto* data, std::uint64_t count) {
+        using Element = std::remove_pointer_t<decltype(data)>;
+        require(!count || reinterpret_cast<std::uintptr_t>(data) % alignof(Element) == 0,
+                "unaligned conditioned forecast input");
+    };
+    aligned(input.history.past_values.data, input.history.past_values.count);
+    aligned(input.past_time_features.data, input.past_time_features.count);
+    aligned(input.future_time_features.data, input.future_time_features.count);
+    aligned(input.static_categorical_features.data, input.static_categorical_features.size);
+    aligned(input.static_real_features.data, input.static_real_features.size);
     const auto series = history(input.history);
     const auto past = matrix_input(input.past_time_features, true);
     const auto future = matrix_input(input.future_time_features, true);
