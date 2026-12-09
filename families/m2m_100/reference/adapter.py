@@ -24,27 +24,35 @@ class Adapter:
             .to(spec.device)
             .eval()
         )
+        # Both catalog bundles use the family builder's default decoder profile.
+        self.target_capacity = min(256, model.config.max_position_embeddings)
         self.model = host.maybe_compile(model, spec)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         source = self.host.required(request, "source_text")
         source_lang = request.get("source_language", "eng_Latn")
         target_lang = self.host.required(request, "target_language")
-        if source_lang not in self.languages or target_lang not in self.languages:
-            raise ValueError("unsupported NLLB source or target language")
+        limit = request.get("max_new_tokens", 128)
+        if not isinstance(source, str):
+            raise self.host.Error("NLLB source_text must be a string")
+        for tag in (source_lang, target_lang):
+            if not isinstance(tag, str) or tag not in self.languages:
+                raise self.host.Error("unsupported NLLB source or target language")
+        if type(limit) is not int or not -(2**31) <= limit < 2**31:
+            raise self.host.Error("NLLB max_new_tokens must be a signed 32-bit integer")
+        limit = min(limit if limit > 0 else 128, self.target_capacity)
         self.tokenizer.src_lang = source_lang
         target_id = self.tokenizer.convert_tokens_to_ids(target_lang)
         inputs = self.tokenizer(source, return_tensors="pt", truncation=True, max_length=128).to(
             self.spec.device
         )
-        limit = int(request.get("max_new_tokens", 128))
         generated, elapsed = self.host.timed(
             lambda: self.model.generate(
                 **inputs,
                 forced_bos_token_id=target_id,
                 do_sample=False,
                 num_beams=1,
-                max_new_tokens=limit if limit > 0 else 128,
+                max_new_tokens=limit,
             )
         )
         # Strip the initial decoder seed and the terminal EOS, retaining the
