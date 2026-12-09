@@ -117,3 +117,29 @@ def test_raw_model_generation_config_does_not_invent_forced_eos(value):
     config = Config.parse(model, None, 8)
     reference = GenerationConfig.from_model_config(model)
     assert config.forced_eos_token_id == reference.forced_eos_token_id is None
+
+
+@pytest.mark.parametrize(
+    "option", ["forced_decoder_ids", "watermarking_config", "unexpected_option"]
+)
+def test_generation_file_rejects_unknown_option(option):
+    policy = {"bos_token_id": 1, "eos_token_id": 2, option: True}
+    with pytest.raises(ValueError, match=option):
+        Config.parse(_config(), policy, 8)
+
+
+def test_checkpoint_beam_defaults_are_compatible_with_explicit_greedy_policy():
+    config = Config.parse(
+        _config(),
+        {
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "num_beams": 10,
+            "length_penalty": 0.65,
+            "_from_model_config": True,
+            "transformers_version": "4.27.0.dev0",
+            "max_length": 6,
+        },
+        8,
+    )
+    assert config.default_new_tokens == 5

@@ -121,7 +121,7 @@ class Config:
             "decoder_start_token_id" in policy or "bos_token_id" in policy
         ):
             raise ValueError("BlenderBot Small generation config must define a decoder start token")
-        for name, default in {
+        neutral_options = {
             "do_sample": False,
             "num_return_sequences": 1,
             "repetition_penalty": 1.0,
@@ -137,7 +137,29 @@ class Config:
             "min_new_tokens": None,
             "stop_strings": None,
             "max_time": None,
-        }.items():
+        }
+        if generation is not None:
+            supported = {
+                "bos_token_id",
+                "decoder_start_token_id",
+                "eos_token_id",
+                "forced_eos_token_id",
+                "max_length",
+                "min_length",
+                "no_repeat_ngram_size",
+                "pad_token_id",
+                "_from_model_config",
+                "transformers_version",
+                # The family explicitly selects greedy decoding, independent of the
+                # checkpoint's beam-search defaults.
+                "num_beams",
+                "length_penalty",
+            }
+            unknown = generation.keys() - supported - neutral_options.keys()
+            if unknown:
+                names = ", ".join(sorted(unknown))
+                raise ValueError(f"Unsupported BlenderBot Small generation option(s): {names}")
+        for name, default in neutral_options.items():
             if policy.get(name, default) != default:
                 raise ValueError(f"Unsupported BlenderBot Small generation option {name}")
         decoder_start = _integer(policy, "decoder_start_token_id", 0, vocab - 1, bos)
