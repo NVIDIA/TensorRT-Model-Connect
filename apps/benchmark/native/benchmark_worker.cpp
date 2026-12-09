@@ -5,6 +5,7 @@
 
 #include "audio_observation.h"
 #include "cli/io.h"
+#include "conditioned_forecast.h"
 #include "config.h"
 #include "task_runtime.h"
 #include "text_generation_config.h"
@@ -5481,6 +5482,29 @@ Json run_solve(const trtmc::Model& model, const Json& request, const Timing& tim
     if (request.contains("items"))
         throw std::invalid_argument("a forecast items array requires a "
                                     "native batch Task");
+    if (primary == trtmc::SeriesAndCovariatesToPointForecast::kTask) {
+        const auto task =
+            task_for_operation<trtmc::SeriesAndCovariatesToPointForecast>(model, task_id);
+        const auto keys = {"past_values",
+                           "observed_mask",
+                           "past_time_features",
+                           "future_time_features",
+                           "static_categorical_features",
+                           "static_real_features"};
+        const auto config = sdk_config(request, task.config_fields(),
+                                       {"past_values", "observed_mask", "past_time_features",
+                                        "future_time_features", "static_categorical_features",
+                                        "static_real_features"});
+        Json inputs = Json::object();
+        for (const char* key : keys)
+            if (request.contains(key))
+                inputs[key] = request.at(key);
+        const auto data = trtmc::app::conditioned_series(inputs);
+        const auto view = data.view();
+        return measure(
+            timing, [&] { return task.run(view, config); },
+            [&](const auto& result) { return point(result.view()); });
+    }
     const auto owned = forecast_history(request, request.contains("shape"));
     const auto history = owned.view();
     auto run = [&](const auto& task, const auto& input, auto observe) {
