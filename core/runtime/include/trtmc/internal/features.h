@@ -211,6 +211,20 @@ struct TextPairToPretrainingRelationScoresRequest {
     std::string_view first;
     std::string_view second;
 };
+struct TextRegionFeaturesToPretrainingScoresRequest {
+    Span<const int64_t> token_ids;
+    Span<const uint8_t> text_attention_mask;
+    Span<const int64_t> text_segment_ids;
+    FloatMatrixView region_features;
+    Span<const uint8_t> region_attention_mask;
+    Span<const int64_t> region_segment_ids;
+    Span<const int64_t> alignment;
+    uint64_t alignment_columns{0};
+};
+struct RegionPretrainingScoresResult {
+    FloatMatrix token_logits;
+    LabelScoresResult relation_scores;
+};
 struct TextToReplacedTokenScoresRequest {
     TextSource text;
 };
@@ -331,6 +345,15 @@ class ITextPairToPretrainingRelationScores {
     virtual ~ITextPairToPretrainingRelationScores() = default;
     virtual LabelScoresResult run(const TextPairToPretrainingRelationScoresRequest&,
                                   ConfigView) = 0;
+};
+
+class ITextRegionFeaturesToPretrainingScores {
+  public:
+    using TaskInterface = ITextRegionFeaturesToPretrainingScores;
+    static constexpr std::string_view kTask = "text_region_features_to_pretraining_scores";
+    virtual ~ITextRegionFeaturesToPretrainingScores() = default;
+    virtual RegionPretrainingScoresResult run(const TextRegionFeaturesToPretrainingScoresRequest&,
+                                              ConfigView) = 0;
 };
 
 class ITextToReplacedTokenScores {

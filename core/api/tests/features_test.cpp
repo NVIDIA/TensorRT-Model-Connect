@@ -441,7 +441,7 @@ void global_pooled_contracts(const std::filesystem::path& root, const trtmc::Loa
 void exercise(const trtmc::Model& model) {
     const float pixels[] = {0.5F, 0.25F, 0.125F};
     const trtmc::ImageInput image({pixels, 3}, 1, 1);
-    check(model.tasks().size() == 29, "all 29 distinct typed feature contracts are discoverable");
+    check(model.tasks().size() == 30, "all 30 distinct typed feature contracts are discoverable");
     const trtmc::BatchImageToClassScoresRequest batch_input{
         {{{image}, {}}, {{image}, {{"scale", 2.0}}}}};
     auto batch_classes = model.task<trtmc::BatchImageToClassScores>().run(batch_input);
@@ -618,6 +618,71 @@ void exercise(const trtmc::Model& model) {
     check(relations.labels()[1] == "not_next" && relations.kind() == TRTMC_SCORE_PROBABILITY &&
               relations.scores()[1] == 0.75F,
           "pretraining relation scores carry explicit label meanings");
+    const auto multimodal = model.task<trtmc::TextRegionFeaturesToPretrainingScores>();
+    const int64_t text_ids[2]{101, 103};
+    const uint8_t text_mask[2]{1, 0};
+    const int64_t text_segments[2]{0, 1};
+    const uint8_t region_mask[1]{1};
+    const int64_t region_segments[1]{1};
+    const float region[2]{2.5F, -3.0F};
+    const int64_t alignment[2]{1, -1};
+    trtmc::TextRegionFeaturesToPretrainingScoresRequest multimodal_input{
+        text_ids,    text_mask,       text_segments, {region, 1, 2},
+        region_mask, region_segments, alignment,     2};
+    const auto multimodal_result = multimodal.run(multimodal_input);
+    const auto predictions = multimodal_result.token_logits();
+    const auto relation_scores = multimodal_result.relation_scores();
+    const auto relation_labels = multimodal_result.relation_labels();
+    check(
+        predictions.rows == 3 && predictions.columns == 2 && predictions.values[0] == 103 &&
+            predictions.values[1] == 10 && predictions.values[2] == 2.5F &&
+            predictions.values[3] == -3 && predictions.values[4] == 1 &&
+            predictions.values[5] == -1 && relation_scores.size() == 2 &&
+            relation_scores[0] == -1 && relation_scores[1] == 0.5F && relation_labels.size() == 2 &&
+            relation_labels[1] == "unrelated" &&
+            multimodal_result.relation_score_kind() == TRTMC_SCORE_LOGIT,
+        "multimodal pretraining preserves region data, masks, segments, alignment and both heads");
+    auto no_alignment = multimodal_input;
+    no_alignment.alignment = {};
+    no_alignment.alignment_columns = 0;
+    const auto default_result = multimodal.run(no_alignment);
+    check(default_result.token_logits().values[4] == 0 && predictions.values[4] == 1,
+          "empty alignment is accepted and earlier results retain their storage");
+    const int64_t out_of_range_alignment[2]{2, -1};
+    multimodal_input.alignment = out_of_range_alignment;
+    rejects([&] { multimodal.run(multimodal_input); }, TRTMC_INVALID_ARGUMENT,
+            "multimodal pretraining rejects alignment outside text tokens");
+    multimodal_input.alignment = alignment;
+    multimodal_input.region_features.rows = 2;
+    rejects([&] { multimodal.run(multimodal_input); }, TRTMC_INVALID_ARGUMENT,
+            "multimodal pretraining rejects a region shape that exceeds the input buffer");
+    const auto reject_pretraining = [&](const auto& invalid, std::string_view diagnostic) {
+        bool rejected = false;
+        try {
+            multimodal.run(invalid);
+        } catch (const trtmc::Error& error) {
+            rejected = error.code() == TRTMC_INVALID_ARGUMENT &&
+                       std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+        }
+        check(rejected, diagnostic.data());
+    };
+    const uint8_t nonbinary_mask[]{1, 2};
+    auto invalid_multimodal = no_alignment;
+    invalid_multimodal.text_attention_mask = nonbinary_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask must contain zero or one");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.text_attention_mask = region_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.region_attention_mask = text_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.text_segment_ids = region_segments;
+    reject_pretraining(invalid_multimodal, "pretraining segment length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.alignment = alignment;
+    invalid_multimodal.alignment_columns = 3;
+    reject_pretraining(invalid_multimodal, "pretraining alignment shape mismatch");
     auto replaced = model.task<trtmc::TextToReplacedTokenScores>().run({std::string{"a b"}});
     check(replaced.logits()[0] == -2 && replaced.logits()[1] == 2 &&
               replaced.tokens()[1].token_index == 1,
