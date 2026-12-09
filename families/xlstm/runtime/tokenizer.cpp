@@ -62,6 +62,28 @@ std::unordered_map<UChar32, char> byte_alphabet() {
     return alphabet;
 }
 
+std::string decode_symbol(std::string_view encoded,
+                          const std::unordered_map<UChar32, char>& alphabet) {
+    std::string decoded;
+    const auto unicode = from_utf8(encoded);
+    for (std::int32_t i = 0; i < unicode.length();) {
+        const auto code = unicode.char32At(i);
+        const auto byte = alphabet.find(code);
+        if (byte == alphabet.end())
+            throw std::invalid_argument("xlstm tokenizer has an invalid byte symbol");
+        decoded += byte->second;
+        i += U16_LENGTH(code);
+    }
+    return decoded;
+}
+
+std::int32_t token_id(const nlohmann::json& field, std::int32_t vocab_size) {
+    if (!field.is_number_integer() || field < 0 ||
+        field.get<std::uint64_t>() >= static_cast<std::uint64_t>(vocab_size))
+        throw std::invalid_argument("xlstm tokenizer ID is outside the vocabulary");
+    return field.get<std::int32_t>();
+}
+
 bool is_added_supported(const nlohmann::json& token) {
     return !token.at("single_word").get<bool>() && !token.at("lstrip").get<bool>() &&
            !token.at("rstrip").get<bool>();
@@ -71,6 +93,8 @@ bool is_added_supported(const nlohmann::json& token) {
 
 Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
     : decoded_(vocab_size), defined_(vocab_size) {
+    if (serialized.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("xlstm tokenizer JSON contains a raw NUL");
     const auto json = nlohmann::json::parse(serialized);
     const auto& model = json.at("model");
     if (model.at("type") != "BPE" || json.at("normalizer").at("type") != "NFC" ||
@@ -81,13 +105,14 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         throw std::invalid_argument("xlstm requires an NFC byte-level BPE tokenizer");
 
     validate_bpe(model);
-    const auto& vocab = model.at("vocab");
+    const auto& vocab_json = model.at("vocab");
+    std::unordered_map<std::string, std::int32_t> vocab;
+    vocab.reserve(vocab_json.size());
     std::unordered_map<std::int32_t, std::string> added_by_id;
     for (const auto& token : json.at("added_tokens")) {
         auto text = token.at("content").get<std::string>();
-        const auto id = token.at("id").get<std::int32_t>();
-        if (text.empty() || id < 0 || id >= vocab_size || !is_added_supported(token) ||
-            !added_by_id.emplace(id, text).second)
+        const auto id = token_id(token.at("id"), vocab_size);
+        if (text.empty() || !is_added_supported(token) || !added_by_id.emplace(id, text).second)
             throw std::invalid_argument("xlstm unsupported added token");
         const bool special = token.at("special").get<bool>();
         decoded_[id] = special ? "" : text;
@@ -98,23 +123,18 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
             raw_added_.push_back({std::move(text), id});
     }
     const auto alphabet = byte_alphabet();
-    for (const auto& [encoded, value] : vocab.items()) {
-        const auto id = value.get<std::int32_t>();
-        if (id < 0 || id >= vocab_size)
-            throw std::invalid_argument("xlstm tokenizer ID is outside the vocabulary");
-        if (added_by_id.count(id))
+    for (const auto& [encoded, value] : vocab_json.items()) {
+        const auto id = token_id(value, vocab_size);
+        vocab.emplace(encoded, id);
+        const auto added = added_by_id.find(id);
+        if (added != added_by_id.end()) {
+            if (encoded != added->second && decode_symbol(encoded, alphabet) != added->second)
+                throw std::invalid_argument("xlstm added token conflicts with the BPE vocabulary");
             continue;
+        }
         if (defined_[id])
             throw std::invalid_argument("xlstm tokenizer has duplicate vocabulary IDs");
-        const auto unicode = from_utf8(encoded);
-        for (std::int32_t i = 0; i < unicode.length();) {
-            const auto code = unicode.char32At(i);
-            auto byte = alphabet.find(code);
-            if (byte == alphabet.end())
-                throw std::invalid_argument("xlstm tokenizer has an invalid byte symbol");
-            decoded_[id] += byte->second;
-            i += U16_LENGTH(code);
-        }
+        decoded_[id] = decode_symbol(encoded, alphabet);
         defined_[id] = true;
     }
     for (const auto& [code, byte] : alphabet) {
@@ -126,16 +146,17 @@ Tokenizer::Tokenizer(std::string_view serialized, std::int32_t vocab_size)
         const bool valid = index != 0xc0 && index != 0xc1 && index < 0xf5;
         if (symbol == vocab.end() && valid)
             throw std::invalid_argument("xlstm tokenizer is missing a UTF-8 byte symbol");
-        byte_to_id_[index] = symbol == vocab.end() ? -1 : symbol->get<std::int32_t>();
+        byte_to_id_[index] = symbol == vocab.end() ? -1 : symbol->second;
     }
 
     std::size_t rank = 0;
     for (const auto& rule : model.at("merges")) {
-        const auto left = rule.at(0).get<std::string>();
-        const auto right = rule.at(1).get<std::string>();
-        const auto key =
-            pair_key(vocab.at(left).get<std::int32_t>(), vocab.at(right).get<std::int32_t>());
-        if (!merges_.emplace(key, Merge{rank++, vocab.at(left + right).get<std::int32_t>()}).second)
+        if (!rule.is_array() || rule.size() != 2 || !rule[0].is_string() || !rule[1].is_string())
+            throw std::invalid_argument("xlstm tokenizer merge must contain two string operands");
+        const auto left = rule[0].get<std::string>();
+        const auto right = rule[1].get<std::string>();
+        const auto key = pair_key(vocab.at(left), vocab.at(right));
+        if (!merges_.emplace(key, Merge{rank++, vocab.at(left + right)}).second)
             throw std::invalid_argument("xlstm tokenizer has duplicate merge rules");
     }
     const auto longest_first = [](const Added& left, const Added& right) {
@@ -222,25 +243,32 @@ void Tokenizer::encode_plain(std::string_view bytes, std::vector<std::int32_t>& 
 void Tokenizer::encode_segment(std::string_view bytes, bool raw,
                                std::vector<std::int32_t>& ids) const {
     const auto& added = raw ? raw_added_ : normalized_added_;
-    while (!bytes.empty()) {
+    std::vector<std::size_t> offsets;
+    offsets.reserve(added.size());
+    for (const auto& token : added)
+        offsets.push_back(bytes.find(token.text));
+    std::size_t cursor = 0;
+    while (cursor < bytes.size()) {
         const Added* found = nullptr;
         auto position = bytes.size();
-        for (const auto& token : added) {
-            const auto offset = bytes.find(token.text);
+        for (std::size_t index = 0; index < added.size(); ++index) {
+            auto& offset = offsets[index];
+            if (offset < cursor)
+                offset = bytes.find(added[index].text, cursor);
             if (offset < position) {
                 position = offset;
-                found = &token;
+                found = &added[index];
             }
         }
-        const auto unmatched = bytes.substr(0, position);
+        const auto unmatched = bytes.substr(cursor, position - cursor);
         if (raw)
             encode_segment(normalize_nfc(unmatched), false, ids);
         else
             encode_plain(unmatched, ids);
-        bytes.remove_prefix(position);
+        cursor = position;
         if (found) {
             ids.push_back(found->id);
-            bytes.remove_prefix(found->text.size());
+            cursor += found->text.size();
         }
     }
 }
