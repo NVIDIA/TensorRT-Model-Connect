@@ -5,6 +5,7 @@
 
 #include "families/pp_ocrv5_mobile_rec/runtime/recognizer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -35,8 +36,26 @@ void vocabulary() {
     throw std::runtime_error("vocabulary accepted a NUL followed by extra data");
 }
 
+void wide_line_resize() {
+    constexpr std::uint32_t width = 128 * 1024;
+    std::vector<std::uint8_t> line(static_cast<std::size_t>(width) * 3);
+    for (std::size_t i = 0; i < line.size(); ++i)
+        line[i] = static_cast<std::uint8_t>(i);
+    const auto resized =
+        preprocess({line.data(), line.size(), 1, width, 3, internal::ImageFormat::UInt8});
+    require(resized.width == kMaxWidth && resized.image_width == kMaxWidth,
+            "wide crop did not reach the width cap");
+    for (int channel = 0; channel < 3; ++channel) {
+        const auto plane = resized.values.data() + channel * kHeight * kMaxWidth;
+        for (int y = 1; y < kHeight; ++y)
+            require(std::equal(plane, plane + kMaxWidth, plane + y * kMaxWidth),
+                    "a single source row must produce identical output rows");
+    }
+}
+
 int main() {
     vocabulary();
+    wide_line_resize();
     const std::uint8_t rgb[]{255, 128, 0};
     const Pixels image = preprocess({rgb, sizeof(rgb), 1, 1, 3, internal::ImageFormat::UInt8});
     const auto plane = kPadWidth * kHeight;

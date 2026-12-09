@@ -61,17 +61,46 @@ std::vector<float> normalized_rgb(const internal::ImageView& image) {
     return pixels;
 }
 
-float resample(const std::vector<float>& rgb, std::size_t stride, const Filter& rows,
-               const Filter& columns, std::size_t channel) {
-    float result = 0;
-    for (std::size_t i = 0; i < rows.weights.size(); ++i) {
-        const auto base = (rows.start + i) * stride + 3 * columns.start + channel;
-        float horizontal = 0;
-        for (std::size_t j = 0; j < columns.weights.size(); ++j)
-            horizontal += rgb[base + 3 * j] * columns.weights[j];
-        result += horizontal * rows.weights[i];
+void resize(const std::vector<float>& rgb, std::size_t stride, const std::vector<Filter>& rows,
+            const std::vector<Filter>& columns, Pixels& output) {
+    const auto plane = static_cast<std::size_t>(output.width) * rows.size();
+    std::vector<float> horizontal(columns.size() * 3);
+    std::size_t first_row = 0;
+    // Accumulate vertical taps in source order, reusing each horizontal row.
+    for (std::size_t source = 0; source < rgb.size() / stride; ++source) {
+        while (first_row < rows.size() &&
+               source >= rows[first_row].start + rows[first_row].weights.size())
+            ++first_row;
+        if (first_row == rows.size())
+            break;
+        if (source < rows[first_row].start)
+            continue;
+
+        for (std::size_t x = 0; x < columns.size(); ++x) {
+            const auto& filter = columns[x];
+            const auto* line = rgb.data() + source * stride + 3 * filter.start;
+            for (std::size_t c = 0; c < 3; ++c) {
+                float value = 0;
+                for (std::size_t tap = 0; tap < filter.weights.size(); ++tap)
+                    value += line[3 * tap + c] * filter.weights[tap];
+                horizontal[3 * x + c] = value;
+            }
+        }
+        for (std::size_t y = first_row; y < rows.size() && rows[y].start <= source; ++y) {
+            const auto tap = source - rows[y].start;
+            const float weight = rows[y].weights[tap];
+            for (std::size_t c = 0; c < 3; ++c) {
+                auto* line = output.values.data() + c * plane + y * output.width;
+                for (std::size_t x = 0; x < columns.size(); ++x)
+                    line[x] += horizontal[3 * x + c] * weight;
+            }
+        }
     }
-    return result;
+    for (std::size_t line = 0; line < 3 * rows.size(); ++line)
+        for (std::size_t x = 0; x < columns.size(); ++x) {
+            auto& value = output.values[line * output.width + x];
+            value = 2 * value - 1;
+        }
 }
 
 } // namespace
@@ -102,11 +131,7 @@ Pixels preprocess(const internal::ImageView& image) {
     const auto columns = triangular_filters(static_cast<int>(image.width), resized);
     const auto rows = triangular_filters(static_cast<int>(image.height), kHeight);
     const auto stride = static_cast<std::size_t>(image.width) * 3;
-    for (int y = 0; y < kHeight; ++y)
-        for (int x = 0; x < resized; ++x)
-            for (std::size_t c = 0; c < 3; ++c)
-                result.values[c * plane + static_cast<std::size_t>(y) * width + x] =
-                    2 * resample(rgb, stride, rows[y], columns[x], c) - 1;
+    resize(rgb, stride, rows, columns, result);
     return result;
 }
 
