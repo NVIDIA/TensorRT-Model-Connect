@@ -149,11 +149,14 @@ def test_e2e(case_name, tmp_path, request):
     requested = _filters(request.config.getoption("--e2e-testcase"))
     if requested and case_name not in requested:
         collected = {
-            item.callspec.params.get("case_name")
+            value.get("name") if isinstance(value, dict) else value
             for item in request.session.items
             if getattr(item, "callspec", None)
             and fnmatchcase(item.originalname or "", "test_*e2e")
             and item.path != Path(__file__)
+            for value in (item.callspec.params.get("case_name"), item.callspec.params.get("case"))
+            if isinstance(value, str)
+            or (isinstance(value, dict) and isinstance(value.get("name"), str))
         }
         if requested.isdisjoint(collected):
             pytest.fail("UnivNet E2E selector matches no collected testcase")

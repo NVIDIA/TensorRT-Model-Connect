@@ -8,7 +8,7 @@
       "handler": "vocode",
       "arguments": [
         {"name": "bundle", "type": "path", "help": "UnivNet TensorRT bundle"},
-        {"name": "spectrogram", "type": "path", "help": "C-order float32 NumPy file with shape [frames, 100]"},
+        {"name": "spectrogram", "type": "path", "help": "Canonical NPY v1.0 file with C-order, little-endian float32 data of shape [frames, 100]"},
         {"name": "output", "flags": ["-o", "--output"], "type": "path", "required": true, "help": "Output float32 WAV file"},
         {"name": "runtime_root", "flags": ["--runtime-root"], "type": "path", "help": "Runtime DSO directory"},
         {"name": "seed", "flags": ["--seed"], "type": "int", "help": "Optional unsigned 32-bit Gaussian noise seed"}
