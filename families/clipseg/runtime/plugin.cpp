@@ -59,23 +59,16 @@ class Pipeline final : public internal::IModel,
                 std::numeric_limits<std::size_t>::max() / source.width / 3 / sizeof(float))
             throw std::invalid_argument("CLIPSeg requires packed RGB image storage");
         const auto count = static_cast<std::size_t>(source.height) * source.width * 3;
-        const float* image = nullptr;
-        std::vector<float> converted;
+
         if (source.format == internal::ImageFormat::Float32) {
             if (source.byte_size != count * sizeof(float) ||
                 reinterpret_cast<std::uintptr_t>(source.data) % alignof(float))
                 throw std::invalid_argument("CLIPSeg requires aligned float32 RGB storage");
-            image = static_cast<const float*>(source.data);
+            const auto* image = static_cast<const float*>(source.data);
             if (!std::all_of(image, image + count,
                              [](float value) { return value >= 0 && value <= 1; }))
                 throw std::invalid_argument("CLIPSeg float32 RGB channels must be finite in [0,1]");
-        } else if (source.format == internal::ImageFormat::UInt8 && source.byte_size == count) {
-            const auto* bytes = static_cast<const std::uint8_t*>(source.data);
-            converted.resize(count);
-            std::transform(bytes, bytes + count, converted.begin(),
-                           [](std::uint8_t value) { return static_cast<float>(value) / 255.0F; });
-            image = converted.data();
-        } else {
+        } else if (source.format != internal::ImageFormat::UInt8 || source.byte_size != count) {
             throw std::invalid_argument("CLIPSeg requires uint8 or float32 RGB storage");
         }
         auto ids = tokenizer_->encode(std::string(prompt));
@@ -86,8 +79,13 @@ class Pipeline final : public internal::IModel,
         ids.resize(length_, ids.back());
         Tensor input{ids.data(), {length_}, DType::kInt32};
         Tensor eos{&index, {1}, DType::kInt32};
-        auto pixels = preprocess_clipseg_image(image, static_cast<int32_t>(source.height),
-                                               static_cast<int32_t>(source.width), prep_);
+        const auto h = static_cast<std::int32_t>(source.height),
+                   w = static_cast<std::int32_t>(source.width);
+        auto pixels =
+            source.format == internal::ImageFormat::UInt8
+                ? preprocess_clipseg_rgb8(static_cast<const std::uint8_t*>(source.data), h, w,
+                                          prep_)
+                : preprocess_clipseg_image(static_cast<const float*>(source.data), h, w, prep_);
         auto text_outputs = text_->forward({{"input_ids", input}, {"eos_index", eos}});
         const auto& condition = require(text_outputs, "conditional_embeddings", dim_);
         Tensor values{

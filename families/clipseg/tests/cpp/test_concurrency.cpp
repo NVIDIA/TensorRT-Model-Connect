@@ -29,6 +29,7 @@ struct CopyProbe {
     std::atomic<bool> overlap{false};
 };
 thread_local CopyProbe* pending_copy = nullptr;
+thread_local std::size_t allocation_limit = std::numeric_limits<std::size_t>::max();
 
 void observe_copy_allocation() {
     auto& probe = *pending_copy;
@@ -47,6 +48,8 @@ void observe_copy_allocation() {
 // before its bytes are copied. Thread-local output avoids races in broken-lock
 // negative controls; the second request entering here is itself the violation.
 void* operator new(std::size_t size) {
+    if (size > allocation_limit)
+        throw std::bad_alloc();
     auto* memory = std::malloc(size ? size : 1);
     if (!memory)
         throw std::bad_alloc();
@@ -250,6 +253,31 @@ bool rejects_invalid(ProbabilityMap& task, Calls& calls) {
            good.probabilities.values.front() * 32.0F == 12.0F;
 }
 
+bool byte_input_workspace_is_bounded(ProbabilityMap& task) {
+    for (const auto shape : {std::array<std::uint32_t, 2>{8192, 8}, {256, 256}}) {
+        std::vector<std::uint8_t> image(static_cast<std::size_t>(shape[0]) * shape[1] * 3, 64);
+        trtmc::internal::ImageTextToForegroundProbabilityMapRequest input{
+            {image.data(), image.size(), shape[0], shape[1], 3,
+             trtmc::internal::ImageFormat::UInt8},
+            "a"};
+        struct Bound {
+            Bound() { allocation_limit = 128 * 1024; }
+            ~Bound() { allocation_limit = std::numeric_limits<std::size_t>::max(); }
+        } bound;
+        try {
+            const auto result = task.run(input, {});
+            if (result.probabilities.values.size() != kMaskCount ||
+                std::abs(result.probabilities.values.front() * 32.0F - (12.0F + 64.0F / 255.0F)) >
+                    1e-6F)
+                return false;
+        } catch (const std::bad_alloc&) {
+            std::cerr << "CLIPSeg byte-input workspace exceeded the allocation bound\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool copy_is_serialized(ProbabilityMap& pipeline, Calls& calls) {
     CopyProbe probe;
     calls.copy_probe = &probe;
@@ -291,7 +319,8 @@ int main() {
         table[0].key.minor != 0)
         return 1;
     auto* pipeline = static_cast<ProbabilityMap*>(table[0].implementation);
-    if (!pipeline || !rejects_invalid(*pipeline, backend.calls))
+    if (!pipeline || !rejects_invalid(*pipeline, backend.calls) ||
+        !byte_input_workspace_is_bounded(*pipeline))
         return 1;
     std::atomic<bool> start{false};
     std::atomic<int> failures{0};

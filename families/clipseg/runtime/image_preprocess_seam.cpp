@@ -91,12 +91,31 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t input_h,
+std::uint8_t pillow_byte(float value) {
+    return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
+}
+std::uint8_t pillow_byte(std::uint8_t value) {
+    return value;
+}
+
+const std::uint8_t* pillow_row(const std::uint8_t* first, std::size_t, std::vector<std::uint8_t>&) {
+    return first;
+}
+const std::uint8_t* pillow_row(const float* first, std::size_t size,
+                               std::vector<std::uint8_t>& buffer) {
+    buffer.resize(size);
+    std::transform(first, first + size, buffer.begin(),
+                   [](float value) { return pillow_byte(value); });
+    return buffer.data();
+}
+
+template <class Pixel>
+std::vector<float> resize_pillow_bilinear(const Pixel* source, std::int32_t input_h,
                                           std::int32_t input_w, std::int32_t output_h,
                                           std::int32_t output_w) {
     const auto input_stride = static_cast<std::size_t>(input_w) * 3U;
     if (static_cast<std::size_t>(input_h) >
-        std::numeric_limits<std::size_t>::max() / sizeof(float) / input_stride)
+        std::numeric_limits<std::size_t>::max() / sizeof(Pixel) / input_stride)
         throw std::invalid_argument("clipseg source image storage overflows");
     const auto output_stride = static_cast<std::size_t>(output_w) * 3U;
     const auto horizontal_plan = make_pillow_plan(input_w, output_w);
@@ -118,8 +137,7 @@ std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t inpu
                 for (std::size_t row = 0; row < vertical.weights.size(); ++row) {
                     const auto offset =
                         (static_cast<std::size_t>(vertical.first) + row) * input_stride + index;
-                    const auto pixel = static_cast<std::uint8_t>(
-                        std::lround(std::clamp(source[offset], 0.0F, 1.0F) * 255.0F));
+                    const auto pixel = pillow_byte(source[offset]);
                     sum += static_cast<std::int64_t>(pixel) * vertical.weights[row];
                 }
                 vertical_row[index] = static_cast<std::uint8_t>(
@@ -137,7 +155,7 @@ std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t inpu
         }
         return output;
     }
-    std::vector<std::uint8_t> input_row(input_stride);
+    std::vector<std::uint8_t> input_row;
     std::array<std::vector<std::uint8_t>, 4> filtered_rows;
     for (auto& row : filtered_rows)
         row.resize(output_stride);
@@ -154,15 +172,12 @@ std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t inpu
             auto& filtered = filtered_rows[slot];
             if (row_ids[slot] != source_y) {
                 const auto* first = source + source_y * input_stride;
-                std::transform(first, first + input_stride, input_row.begin(), [](float value) {
-                    return static_cast<std::uint8_t>(
-                        std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
-                });
+                const auto* bytes = pillow_row(first, input_stride, input_row);
                 for (std::int32_t x = 0; x < output_w; ++x) {
                     const auto& horizontal = horizontal_plan[static_cast<std::size_t>(x)];
                     for (std::int32_t channel = 0; channel < 3; ++channel)
                         filtered[static_cast<std::size_t>(x) * 3U + channel] =
-                            apply_pillow_span(input_row.data() + channel, 3, horizontal);
+                            apply_pillow_span(bytes + channel, 3, horizontal);
                 }
                 row_ids[slot] = source_y;
             }
@@ -206,9 +221,10 @@ ClipsegResizeShape compute_clipseg_resize_shape(std::int32_t image_height, std::
     return {config.input_image_h, config.input_image_w};
 }
 
-std::vector<float> preprocess_clipseg_image(const float* image_pixels, std::int32_t image_height,
-                                            std::int32_t image_width,
-                                            const ClipsegPreprocessConfig& config) {
+template <class Pixel>
+static std::vector<float> preprocess(const Pixel* image_pixels, std::int32_t image_height,
+                                     std::int32_t image_width,
+                                     const ClipsegPreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("clipseg source image must be non-empty");
     validate(config);
@@ -231,6 +247,15 @@ std::vector<float> preprocess_clipseg_image(const float* image_pixels, std::int3
         }
     }
     return pixel_values;
+}
+
+std::vector<float> preprocess_clipseg_image(const float* pixels, std::int32_t h, std::int32_t w,
+                                            const ClipsegPreprocessConfig& config) {
+    return preprocess(pixels, h, w, config);
+}
+std::vector<float> preprocess_clipseg_rgb8(const std::uint8_t* pixels, std::int32_t h,
+                                           std::int32_t w, const ClipsegPreprocessConfig& config) {
+    return preprocess(pixels, h, w, config);
 }
 
 } // namespace trtmc
