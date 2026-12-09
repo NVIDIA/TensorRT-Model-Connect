@@ -173,24 +173,29 @@ def reference(root, requests, case):
     return results
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path):
-    from families.informer.tests.math_check import check_stages
-
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
-    assert case["reference_precision"] == "fp32" and case["attention_seed"] == 0
-    check_stages()
-    root = checkpoint()
+def _native_paths():
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
-    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY") or runtime / "trtmc").resolve()
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native executable: {binary}"
     consumer = native_build / "informer_e2e"
     if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
         helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
         with evidence_stage("native_helpers"):
             record_evidence("commands", {"argv": helper_build})
             subprocess.run(helper_build, check=True, timeout=1800)
-    for executable in (binary, consumer):
-        assert executable.is_file() and os.access(executable, os.X_OK), f"missing native executable: {executable}"
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native executable: {consumer}"
+    return runtime, binary, consumer
+
+
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    from families.informer.tests.math_check import check_stages
+
+    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    assert case["reference_precision"] == "fp32" and case["attention_seed"] == 0
+    runtime, binary, consumer = _native_paths()
+    check_stages()
+    root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "informer"
     requests = fixtures()
     benchmark_input = Path(__file__).parent / case["inputs"]["request_path"]
