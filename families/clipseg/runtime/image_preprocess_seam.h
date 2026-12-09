@@ -30,4 +30,8 @@ std::vector<float> preprocess_clipseg_image(const float* image_pixels, std::int3
                                             std::int32_t image_width,
                                             const ClipsegPreprocessConfig& config);
 
+std::vector<float> preprocess_clipseg_rgb8(const std::uint8_t* pixels, std::int32_t height,
+                                           std::int32_t width,
+                                           const ClipsegPreprocessConfig& config);
+
 } // namespace trtmc
