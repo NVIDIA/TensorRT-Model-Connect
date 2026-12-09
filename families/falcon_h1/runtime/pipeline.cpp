@@ -109,7 +109,11 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     if (seed < std::numeric_limits<std::int32_t>::min() ||
         seed > std::numeric_limits<std::int32_t>::max())
         throw internal::ConfigError("falcon_h1 seed must fit a signed 32-bit integer");
-    const auto limit = *internal::config_get<std::int64_t>(options, fields, "max_new_tokens");
+    const auto requested = *internal::config_get<std::int64_t>(options, fields, "max_new_tokens");
+    if (requested < std::numeric_limits<std::int32_t>::min() ||
+        requested > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("falcon_h1 max_new_tokens must fit a signed 32-bit integer");
+    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : 16;
     const auto override_id = *internal::config_get<std::int64_t>(options, fields, "eos_token_id");
     if (limit < 1 || limit >= config_.max_sequence_length)
         throw internal::ConfigError("falcon_h1 generation limit is outside the bundle capacity");
