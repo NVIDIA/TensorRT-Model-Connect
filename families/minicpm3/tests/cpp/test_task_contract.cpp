@@ -144,7 +144,7 @@ void test() {
                                {"top_p", 0.8},
                                {"min_p", 0.1},
                                {"seed", std::int64_t{42}},
-                               {"stop_on_boxed_answer", true},
+                               {"stop_on_boxed_answer", false},
                                {"generation_mode", std::string_view{"raw"}}};
     require(run_ids({4}, raw).text == "5", "valid controls must retain deterministic argmax");
     const auto expected = run_ids({1}).token_ids;
@@ -154,6 +154,9 @@ void test() {
         require(run_ids({1}, config).token_ids == expected, "seeds must preserve greedy tokens");
     }
     const auto calls = engine->calls;
+    const ConfigEntry boxed{"stop_on_boxed_answer", true};
+    rejects<trtmc::internal::ConfigError>([&] { run_ids({4}, {&boxed, 1}); });
+
     for (const auto seed : {std::int64_t{INT32_MIN} - 1, std::int64_t{INT32_MAX} + 1}) {
         const ConfigEntry config[] = {{"seed", seed}};
         rejects<trtmc::internal::ConfigError>([&] { run_ids({1}, config); });
