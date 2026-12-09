@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::falcon_mamba {
@@ -65,35 +67,83 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
         require_binding(*decoder_, "ssm_state_" + suffix, true, state);
         require_binding(*decoder_, "present_ssm_" + suffix, false, state);
     }
+    using internal::ConfigKind;
+    fields_ = {
+        {"max_new_tokens", ConfigKind::I64,
+         std::int64_t{std::min(16, config_.max_sequence_length - 1)}, "Maximum generated tokens"},
+        {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+         "EOS override, or -1 for the bundle EOS"},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Raw text continuation (auto or raw)"},
+        {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy decoding is independent of the seed"},
+        {"top_k", ConfigKind::I64, std::int64_t{1}, "Requires greedy top-k 1"},
+        {"temperature", ConfigKind::F64, 1.0, "Greedy temperature: 0 or 1"},
+        {"top_p", ConfigKind::F64, 1.0, "Requires top-p 1"},
+        {"min_p", ConfigKind::F64, 0.0, "Requires min-p 0"},
+        {"use_chat_template", ConfigKind::Bool, false, "Requires a raw prefix"},
+        {"repetition_penalty", ConfigKind::F64, 1.0, "Requires the neutral repetition penalty"},
+    };
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, {fields_.data(), fields_.size()})};
+}
+
+TextResult Pipeline::run(const internal::TextContinuationRequest& request,
+                         internal::ConfigView options) {
     const std::lock_guard<std::mutex> lock(generation_mutex_);
     if (!decoder_->ok())
         throw std::runtime_error(
             "falcon_mamba decoder is unusable; reload the task before retrying");
-    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
-        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
-        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("falcon_mamba supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
-    if (prompt.size() > kMaximumPromptBytes || limit >= config_.max_sequence_length)
-        throw std::invalid_argument(
-            "falcon_mamba request exceeds the prompt or generation capacity");
-    auto ids = tokenizer_->encode(prompt);
+    const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
+    internal::validate_config(fields, options);
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto temperature = *internal::config_get<double>(options, fields, "temperature");
+    if ((mode != "raw" && mode != "auto") || (temperature != 0.0 && temperature != 1.0) ||
+        *internal::config_get<double>(options, fields, "top_p") != 1.0 ||
+        *internal::config_get<double>(options, fields, "min_p") != 0.0 ||
+        *internal::config_get<bool>(options, fields, "use_chat_template") ||
+        *internal::config_get<std::int64_t>(options, fields, "top_k") != 1 ||
+        *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("falcon_mamba supports raw greedy generation");
+    const auto seed = *internal::config_get<std::int64_t>(options, fields, "seed");
+    if (seed < std::numeric_limits<std::int32_t>::min() ||
+        seed > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("falcon_mamba seed must fit a signed 32-bit integer");
+    const auto limit = *internal::config_get<std::int64_t>(options, fields, "max_new_tokens");
+    const auto override_id = *internal::config_get<std::int64_t>(options, fields, "eos_token_id");
+    if (limit < 1 || limit >= config_.max_sequence_length)
+        throw internal::ConfigError("falcon_mamba generation limit is outside the bundle capacity");
+    if (override_id < -1 || override_id >= config_.vocab_size)
+        throw internal::ConfigError("falcon_mamba invalid EOS override");
+    const auto eos = override_id < 0 ? config_.eos_token_id : override_id;
+    const auto capacity = static_cast<std::size_t>(config_.max_sequence_length - limit);
+    std::vector<std::int32_t> ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        constexpr std::size_t kMaximumPromptBytes = 64 * 1024;
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("falcon_mamba text storage is missing");
+        if (text->size() > kMaximumPromptBytes)
+            throw std::invalid_argument("falcon_mamba request exceeds the prompt byte limit");
+        ids = tokenizer_->encode(std::string(*text));
+    } else {
+        const auto span = std::get<Span<const std::int32_t>>(request.prefix);
+        if (span.size() > capacity)
+            throw std::invalid_argument("falcon_mamba request exceeds bundle sequence capacity");
+        if (!span.empty()) {
+            if (!span.data() ||
+                reinterpret_cast<std::uintptr_t>(span.data()) % alignof(std::int32_t) != 0)
+                throw std::invalid_argument("falcon_mamba token IDs require aligned storage");
+            ids.assign(span.begin(), span.end());
+        }
+    }
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    if (ids.size() > static_cast<std::size_t>(config_.max_sequence_length - limit))
+    if (ids.size() > capacity)
         throw std::invalid_argument("falcon_mamba request exceeds bundle sequence capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("falcon_mamba tokenizer emitted invalid token IDs");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
-    if (eos >= config_.vocab_size)
-        throw std::invalid_argument("falcon_mamba invalid EOS override");
+        throw std::invalid_argument("falcon_mamba token ID is outside the vocabulary");
     const auto inner = config_.intermediate_size;
     std::vector<std::vector<float>> conv(
         config_.num_layers,

@@ -615,8 +615,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build a batch-one FP32 Falcon-Mamba recurrent model."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("falcon_mamba does not support dynamic_kv_cache")
-    if request.backend != "trt" or request.task != "text_generation" or request.precision != "fp32":
-        raise ValueError("falcon_mamba requires backend=trt, task=text_generation, precision=fp32")
+    if request.backend != "trt" or request.task != "text_continuation" or request.precision != "fp32":
+        raise ValueError("falcon_mamba requires backend=trt, task=text_continuation, precision=fp32")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

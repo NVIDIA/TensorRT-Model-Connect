@@ -84,15 +84,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     helper_build = ["cmake", "--build", str(native_build), "--target", "falcon_mamba_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
-    binary = Path(os.environ["TRTMC_BINARY"])
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": helper_build})
+            subprocess.run(helper_build, check=True, timeout=1800)
+    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
     assert (runtime / "libtrtmc_model_falcon_mamba.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     consumer = native_build / "falcon_mamba_e2e"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["prompt"], *case["additional_prompts"], case["prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})
@@ -120,6 +121,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert reference["token_ids"] and reference["text"].strip()
             assert native == reference
         assert actual[0] == actual[2]
+        for prompt, reference in zip(prompts[:2], expected[:2], strict=True):
+            command = [str(native_build / "falcon_mamba_sdk_c"), str(bundle), str(runtime),
+                       prompt, str(case["max_new_tokens"])]
+            result = subprocess.run(command, check=True, capture_output=True, timeout=180)
+            ids, text = result.stdout.split(b"\n", 1)
+            assert list(map(int, ids.split())) == reference["token_ids"]
+            assert text.decode("utf-8") == reference["text"]
+            record_evidence("commands", {"argv": command})
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]
