@@ -121,9 +121,11 @@ class Graph:
         return self.matmul(probability.get_output(0), self.cast(value))
 
     def input(self, name, dtype, declared, minimum, optimal, maximum):
-        if not self.profile.set_shape(name, minimum, optimal, maximum):
-            raise ValueError(f"Invalid Persimmon profile shape for {name}")
-        return self.net.add_input(name, dtype, declared)
+        self.profile.set_shape(name, minimum, optimal, maximum)
+        tensor = self.net.add_input(name, dtype, declared)
+        if tensor is None:
+            raise ValueError(f"Could not add Persimmon input {name}")
+        return tensor
 
     def output(self, tensor, name):
         tensor.name = name

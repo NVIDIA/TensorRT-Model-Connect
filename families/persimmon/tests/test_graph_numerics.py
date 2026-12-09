@@ -119,3 +119,18 @@ def test_attention_preserves_fp32_probabilities_at_premerge_profile_size():
     )
     expected = 256.0 / (total_keys - 1)
     np.testing.assert_allclose(output, expected, rtol=2e-6, atol=0)
+
+
+def test_dynamic_profile_accepts_valid_shapes():
+    import tensorrt as trt
+
+    from families.persimmon.graph import Graph
+
+    graph = Graph()
+    tensor = graph.input("hidden", trt.bfloat16, (-1, 64), (1, 64), (32, 64), (128, 64))
+    assert tuple(tensor.shape) == (-1, 64)
+    assert [tuple(shape) for shape in graph.profile.get_shape("hidden")] == [
+        (1, 64),
+        (32, 64),
+        (128, 64),
+    ]
