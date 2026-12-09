@@ -1,8 +1,10 @@
 # InstructBLIP Flan-T5 XL
 
 This family implements `Salesforce/instructblip-flan-t5-xl` revision
-`bf9bd58cb3bb06e88c03b80f9cc346b90094bc6d` through the native
-`IVisionLanguageGeneration` Task.
+`bf9bd58cb3bb06e88c03b80f9cc346b90094bc6d` through the public
+`images_text_to_text` v1.0 Task. Pass one user message with an RGB image and
+its text instruction. The result owns the generated text and target token IDs.
+Rebuild older `vision_language_generation` bundles for this Task.
 
 The encoder plan owns the vision transformer, instruction-conditioned
 Q-Former, language projection, T5 encoder, and decoder cross-attention keys
