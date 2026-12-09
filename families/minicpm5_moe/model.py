@@ -723,7 +723,7 @@ def _add_minicpm5_moe_block(
     topk = network.add_topk(choice_scores, trt.TopKOperation.MAX, top_k, 1 << 1)
     top_indices = topk.get_output(1)  # [1, top_k]
 
-    selected_scores = network.add_gather(scores, top_indices, 1).get_output(0)
+    selected_scores = _gather_topk_scores(network, scores, top_indices)
     score_sum = network.add_reduce(
         selected_scores, trt.ReduceOperation.SUM, 1 << 1, keep_dims=True
     ).get_output(0)
@@ -825,6 +825,16 @@ def _add_minicpm5_moe_block(
         has_shared_expert=has_shared_expert,
         dtype=dtype,
     )
+
+
+def _gather_topk_scores(
+    network: trt.INetworkDefinition,
+    scores: trt.ITensor,
+    top_indices: trt.ITensor,
+) -> trt.ITensor:
+    gather = network.add_gather(scores, top_indices, 1)
+    gather.num_elementwise_dims = 1
+    return gather.get_output(0)
 
 
 def _add_shared_expert(

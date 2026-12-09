@@ -18,7 +18,11 @@ from safetensors.numpy import save_file
 if importlib.util.find_spec("tensorrt") is None:
     sys.modules["tensorrt"] = types.ModuleType("tensorrt")
 
-from families.minicpm5_moe.model import _MiniCPM5MoeModel, _add_checkpoint_notices
+from families.minicpm5_moe.model import (
+    _MiniCPM5MoeModel,
+    _add_checkpoint_notices,
+    _gather_topk_scores,
+)
 from families.minicpm5_moe.config import ModelConfig
 
 
@@ -44,6 +48,28 @@ def test_bundle_carries_family_and_checkpoint_notices(tmp_path: Path) -> None:
     )
     assert writer.sections["notices/checkpoint/README.md"] == b"checkpoint provenance"
     assert writer.sections["notices/checkpoint/LICENSE"] == b"checkpoint license"
+
+
+def test_topk_router_score_gather_preserves_row_batches() -> None:
+    class Gather:
+        num_elementwise_dims = 0
+
+        def get_output(self, index: int) -> str:
+            assert index == 0
+            return "selected_scores"
+
+    class Network:
+        layer: Gather
+
+        def add_gather(self, scores: str, indices: str, axis: int) -> Gather:
+            assert (scores, indices, axis) == ("scores", "indices", 1)
+            self.layer = Gather()
+            return self.layer
+
+    network = Network()
+
+    assert _gather_topk_scores(network, "scores", "indices") == "selected_scores"
+    assert network.layer.num_elementwise_dims == 1
 
 
 def test_q_projection_splits_interleaved_per_head_gate_channels(tmp_path: Path) -> None:
