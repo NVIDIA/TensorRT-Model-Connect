@@ -197,6 +197,17 @@ def _validate_tokenizer_and_specials(tokenizer_path: Path, cfg: Qwen4MoeConfig) 
     return ids
 
 
+def _write_notices(writer, model_dir: Path, draft_dir: Path | None) -> None:
+    writer.add_bytes("notices/qwen4_moe.txt", Path(__file__).with_name("NOTICE").read_bytes())
+    for folder, role in ((model_dir, "checkpoint"), (draft_dir, "draft")):
+        if folder is None:
+            continue
+        for name in ("LICENSE", "NOTICE", "README.md"):
+            notice = folder / name
+            if notice.is_file():
+                writer.add_bytes(f"notices/{role}/{name}", notice.read_bytes())
+
+
 def build(request, writer) -> None:
     """Build a self-contained Qwen4-MoE TensorRT bundle."""
     if request.family != "qwen4_moe":
@@ -277,11 +288,7 @@ def build(request, writer) -> None:
     verbose = bool(request.verbose)
 
     writer.set_header(family="qwen4_moe", task=request.task, backend=request.backend)
-    writer.add_bytes("notices/qwen4_moe.txt", Path(__file__).with_name("NOTICE").read_bytes())
-    for notice_name in ("LICENSE", "NOTICE", "README.md"):
-        candidate = model_dir / notice_name
-        if candidate.is_file():
-            writer.add_bytes(f"notices/checkpoint/{notice_name}", candidate.read_bytes())
+    _write_notices(writer, model_dir, draft_dir)
 
     if request.precision == "fp16":
         from .edge_llm.dispatch import try_build
