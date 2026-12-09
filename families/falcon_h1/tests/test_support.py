@@ -10,5 +10,5 @@ def test_falcon_h1_owner():
                              model_index={})
     family, support = resolve_family(metadata)
     assert family == "falcon_h1"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
     assert describe(ModelMetadata(config={"model_type": "falcon_mamba"}, model_index={})) is None
