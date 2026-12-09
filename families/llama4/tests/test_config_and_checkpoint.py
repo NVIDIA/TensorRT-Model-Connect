@@ -715,11 +715,22 @@ def test_processor_and_tokenizer_template_rejections(tmp_path: Path, monkeypatch
 def test_conftest_accepts_sibling_e2e_id_and_rejects_unknown_typo():
     from types import SimpleNamespace
 
-    from families.llama4.tests.conftest import pytest_collection_modifyitems
+    from families.llama4.tests.conftest import _E2E_FILE, pytest_collection_modifyitems
 
-    sibling_item = SimpleNamespace(
+    llama4_item = SimpleNamespace(
+        path=_E2E_FILE,
+        originalname="test_e2e",
+        callspec=SimpleNamespace(id="NOTSET"),
+    )
+    sibling_e2e_item = SimpleNamespace(
+        path=Path("families/clef/tests/test_e2e.py"),
         originalname="test_e2e",
         callspec=SimpleNamespace(id="clef-invoice"),
+    )
+    host_param_item = SimpleNamespace(
+        path=Path("families/timm_res2net/tests/test_model.py"),
+        originalname="test_e2e_setup",
+        callspec=SimpleNamespace(id="backend"),
     )
 
     def _cfg(testcase: str) -> SimpleNamespace:
@@ -727,10 +738,13 @@ def test_conftest_accepts_sibling_e2e_id_and_rejects_unknown_typo():
             getoption=lambda name: [testcase] if name == "--e2e-testcase" else []
         )
 
-    # Valid sibling E2E testcase ID is accepted during mixed collection.
-    pytest_collection_modifyitems(_cfg("clef-invoice"), [sibling_item])
+    # Valid sibling test_e2e.py ID is accepted during mixed collection.
+    pytest_collection_modifyitems(_cfg("clef-invoice"), [llama4_item, sibling_e2e_item])
     # Unknown typo is rejected even when a sibling E2E item is collected.
     with pytest.raises(pytest.UsageError, match="clef-typo"):
-        pytest_collection_modifyitems(_cfg("clef-typo"), [sibling_item])
+        pytest_collection_modifyitems(_cfg("clef-typo"), [llama4_item, sibling_e2e_item])
+    # Host-test parameter IDs from non-test_e2e.py files are rejected.
+    with pytest.raises(pytest.UsageError, match="backend"):
+        pytest_collection_modifyitems(_cfg("backend"), [llama4_item, host_param_item])
     # Known llama4 manifest testcase passes before -k/-m deselection.
-    pytest_collection_modifyitems(_cfg("llama-4-scout-17b-16e-instruct-bf16-ocr"), [])
+    pytest_collection_modifyitems(_cfg("llama-4-scout-17b-16e-instruct-bf16-ocr"), [llama4_item])

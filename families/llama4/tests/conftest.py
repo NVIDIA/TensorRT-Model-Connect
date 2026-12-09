@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+_E2E_FILE = Path(__file__).with_name("test_e2e.py")
 _MANIFEST = json.loads(
     (Path(__file__).parent / "manifests" / "llama-4-scout-17b-16e-instruct-bf16.json").read_text(
         "utf-8"
@@ -28,16 +29,16 @@ def _selection(config: pytest.Config, name: str) -> set[str]:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Validate --e2e-testcase before -k/-m deselection using standard pytest item IDs."""
+    """Validate --e2e-testcase before -k/-m deselection against E2E test_e2e items only."""
     cases = _selection(config, "--e2e-testcase")
     models = _selection(config, "--e2e-model")
-    if not cases or models:
+    if not cases or models or not any(item.path == _E2E_FILE for item in items):
         return
     known_ids = set(_LLAMA4_CASES)
     for item in items:
         if (
-            item.originalname.startswith("test_")
-            and "e2e" in item.originalname
+            item.path.name == "test_e2e.py"
+            and item.originalname == "test_e2e"
             and hasattr(item, "callspec")
             and item.callspec.id
             and item.callspec.id != "NOTSET"
