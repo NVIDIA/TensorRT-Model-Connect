@@ -121,12 +121,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "git"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helpers = ("git_tokenizer", "test_git_sdk_cpp", "test_git_task_contract")
-    if any(not (native_build / name).is_file() for name in helpers):
-        command = ["cmake", "--build", str(native_build), "--target", "test_git_task_contract"]
-        with evidence_stage("native_helpers"):
-            record_evidence("commands", {"argv": command})
-            subprocess.run(command, check=True, timeout=1800)
+    command = ["cmake", "--build", str(native_build), "--target", "test_git_task_contract"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
     _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
     from PIL import Image
