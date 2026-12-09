@@ -120,8 +120,13 @@ def load_weights(path):
     from packaging.version import Version
     import torch
 
-    if Version(torch.__version__) < Version("2.6"):
-        raise RuntimeError("GLPN requires PyTorch 2.6 or newer to load binary checkpoint weights")
+    version = Version(torch.__version__)
+    # GHSA-63cw-57p8-fm3p and GHSA-v32g-mr63-3j83 affect the weights-only loader.
+    if version < Version("2.10") or Version("2.14.dev0") <= version < Version("2.15"):
+        raise RuntimeError(
+            "GLPN requires a patched PyTorch release (2.10 through 2.13, or 2.15 or newer) "
+            "to load binary checkpoint weights"
+        )
     state = torch.load(path, map_location="cpu", weights_only=True)
     shapes = encoder_weight_shapes()
     if not isinstance(state, dict):

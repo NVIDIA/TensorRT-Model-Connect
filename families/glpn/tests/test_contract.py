@@ -57,11 +57,22 @@ def test_config_rejects_explicit_invalid_topology(tmp_path, invalid):
         model.validate_config(tmp_path)
 
 
-def test_legacy_checkpoint_requires_safe_torch_loader(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", ["2.5.1+cpu", "2.9.1+cpu", "2.14.1+cu130", "2.15.0a0"])
+def test_legacy_checkpoint_requires_safe_torch_loader(tmp_path, monkeypatch, version):
     torch = pytest.importorskip("torch")
-    monkeypatch.setattr(torch, "__version__", "2.5.1+cpu")
-    with pytest.raises(RuntimeError, match="requires PyTorch 2.6"):
+    monkeypatch.setattr(torch, "__version__", version)
+    with pytest.raises(RuntimeError, match="requires a patched PyTorch release"):
         model.load_weights(tmp_path / "nonexistent.bin")
+
+
+@pytest.mark.parametrize("version", ["2.10.0", "2.13.0+cu130", "2.15.0"])
+def test_patched_torch_versions_reach_tensor_validation(tmp_path, monkeypatch, version):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch, "__version__", version)
+    checkpoint = tmp_path / "pytorch_model.bin"
+    torch.save({}, checkpoint)
+    with pytest.raises(ValueError, match="encoder tensor names"):
+        model.load_weights(checkpoint)
 
 
 @pytest.fixture

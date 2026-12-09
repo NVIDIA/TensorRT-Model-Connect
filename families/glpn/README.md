@@ -14,7 +14,8 @@ geometry. UInt8 inputs are scaled by 1/255. Float32 inputs use the SDK's normali
 RGB convention, with conversion to the 8-bit grid when a resize is needed.
 
 The checkpoint's PyTorch state dictionary is loaded on the CPU with
-`weights_only=True` using PyTorch 2.6 or newer and validated against the encoder topology. The decoder
+`weights_only=True` using PyTorch 2.10 through 2.13 or 2.15 and newer. Encoder tensors are
+validated against the expected topology. The decoder
 parameters are unused. The offline E2E compares all four maps with the pinned
 Transformers GLPN encoder and records the input, maps and channel previews.
 See [asset licenses](../../ASSET_LICENSES.md) for the image fixture.
