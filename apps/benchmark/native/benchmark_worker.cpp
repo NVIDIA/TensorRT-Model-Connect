@@ -5643,7 +5643,7 @@ struct Session {
     std::unique_ptr<trtmc::ITask> task;
 };
 
-Session open_session(const Json& request) {
+Session open_session(const Json& request, bool serving) {
     if (request.at("schema_version").get<int>() != 2)
         throw std::invalid_argument("unsupported worker request schema");
     const std::string bundle = request.at("bundle").get<std::string>();
@@ -5690,10 +5690,14 @@ Session open_session(const Json& request) {
                                                    primary == trtmc::ImagesTextToText::kTask &&
                                                    model.supports<trtmc::TextContinuation>();
             session.decide_from_inputs = operation == "decide";
-            if (session.decide_from_inputs)
-                selected = decision_task(request.value("request", Json::object()));
-            else if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
-                     model.supports<trtmc::TextToPooledFeatures>())
+            if (session.decide_from_inputs) {
+                selected = decision_task(operation_request);
+                if (serving && operation_request.empty() &&
+                    !model.supports<trtmc::DecisionRecordToScoredAnswers>() &&
+                    model.supports<trtmc::VisualDecisionRecordToScoredAnswers>())
+                    selected = trtmc::VisualDecisionRecordToScoredAnswers::kTask;
+            } else if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
+                       model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
             else if (session.generate_with_optional_image &&
                      !operation_request.contains("image_path"))
@@ -5925,7 +5929,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
 }
 
 Json execute(const Json& request, const std::string& output_path) {
-    const Session session = open_session(request);
+    const Session session = open_session(request, false);
     Json operation_request = request.at("request");
     inject_artifact_paths(session.operation, operation_request, output_path);
     const Timing timing = parse_timing(request.at("measurement"));
@@ -5996,7 +6000,7 @@ int serve(const Arguments& arguments) {
     const Json startup = read_json(arguments.request_path);
     std::optional<Session> loaded;
     try {
-        loaded.emplace(open_session(startup));
+        loaded.emplace(open_session(startup, true));
     } catch (const std::exception& error) {
         emit({{"event", "failed"}, {"error", error.what()}});
         return 1;
