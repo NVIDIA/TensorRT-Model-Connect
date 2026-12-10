@@ -16,11 +16,18 @@
 
 namespace trtmc::prx {
 
+struct PromptTokens {
+    std::vector<std::int32_t> positive;
+    std::vector<std::int32_t> negative;
+};
+
 class Tokenizer {
   public:
     Tokenizer(std::string_view json, std::int32_t vocab_size);
 
     std::vector<std::int32_t> encode(std::string_view text, std::size_t limit) const;
+    PromptTokens encode_prompts(std::string_view positive, std::string_view negative, bool guided,
+                                std::size_t limit) const;
 
   private:
     struct Merge {

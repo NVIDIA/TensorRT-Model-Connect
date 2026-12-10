@@ -244,7 +244,20 @@ void Tokenizer::encode_segment(std::string_view text, std::vector<std::int32_t>&
     }
 }
 
+static void validate_prompt(std::string_view text) {
+    constexpr std::size_t max_prompt_bytes = 65536;
+    if (text.size() > max_prompt_bytes)
+        throw std::invalid_argument("PRX prompt exceeds 65536 UTF-8 bytes");
+    while (!text.empty()) {
+        const auto length = utf8_unit(text);
+        if (length == 0)
+            throw std::invalid_argument("PRX prompt must contain valid UTF-8");
+        text.remove_prefix(length);
+    }
+}
+
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t limit) const {
+    validate_prompt(text);
     std::vector<std::int32_t> output;
     std::size_t start = 0;
     std::size_t cursor = 0;
@@ -267,6 +280,17 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
     if (output.size() > limit)
         output.resize(limit);
     return output;
+}
+
+PromptTokens Tokenizer::encode_prompts(std::string_view positive, std::string_view negative,
+                                       bool guided, std::size_t limit) const {
+    PromptTokens tokens;
+    if (!guided)
+        validate_prompt(negative);
+    tokens.positive = encode(positive, limit);
+    if (guided)
+        tokens.negative = encode(negative, limit);
+    return tokens;
 }
 
 } // namespace trtmc::prx

@@ -146,7 +146,7 @@ PrxPipeline::Settings PrxPipeline::resolve(internal::ConfigView config) const {
     internal::validate_config(fields, config);
     Settings settings;
     settings.negative_prompt =
-        std::string(*internal::config_get<std::string_view>(config, fields, "negative_prompt"));
+        *internal::config_get<std::string_view>(config, fields, "negative_prompt");
     const auto steps = *internal::config_get<std::int64_t>(config, fields, "num_steps");
     if (steps < 1 || steps > kMaxSteps)
         throw ConfigError("PRX num_steps must be in [1, 1000]");
@@ -167,9 +167,8 @@ PrxPipeline::Settings PrxPipeline::resolve(internal::ConfigView config) const {
     return settings;
 }
 
-PrxPipeline::EncodedText PrxPipeline::encode(std::string_view text) {
+PrxPipeline::EncodedText PrxPipeline::encode(std::vector<std::int32_t> ids) {
     const auto length = static_cast<std::size_t>(config_.text_length);
-    auto ids = tokenizer_.encode(text, length);
     const auto count = ids.size();
     EncodedText encoded;
     encoded.mask.resize(length);
@@ -226,10 +225,14 @@ std::vector<float> PrxPipeline::decode(std::vector<float> packed) {
 
 internal::ImageResult PrxPipeline::run(const internal::TextToImageRequest& request,
                                        internal::ConfigView config) {
-    std::lock_guard<std::mutex> lock(mutex_);
     const auto begin = std::chrono::steady_clock::now();
     const bool replay = !request.initial_latents.empty();
     const auto settings = resolve(config);
+    const auto length = static_cast<std::size_t>(config_.text_length);
+    const bool guided = settings.guidance > 1.0F;
+    auto prompts =
+        tokenizer_.encode_prompts(request.prompt, settings.negative_prompt, guided, length);
+
     const auto shape = config_.latent_shape();
     std::vector<float> latents;
     if (replay) {
@@ -246,11 +249,11 @@ internal::ImageResult PrxPipeline::run(const internal::TextToImageRequest& reque
     }
     to_model_type(latents, config_.bfloat16);
 
-    const bool guided = settings.guidance > 1.0F;
-    const auto prompt = encode(request.prompt);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto prompt = encode(std::move(prompts.positive));
     EncodedText negative;
     if (guided)
-        negative = encode(settings.negative_prompt);
+        negative = encode(std::move(prompts.negative));
 
     const auto sigmas = flow_match_sigmas(settings.steps, config_.scheduler_shift);
     for (std::int32_t step = 0; step < settings.steps; ++step) {

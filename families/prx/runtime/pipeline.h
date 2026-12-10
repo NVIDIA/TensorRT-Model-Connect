@@ -58,7 +58,7 @@ class PrxPipeline final : public internal::IModel, public internal::ITextToImage
 
   private:
     struct Settings {
-        std::string negative_prompt;
+        std::string_view negative_prompt;
         std::int32_t steps{1};
         float guidance{1.0F};
         std::uint32_t seed{0};
@@ -69,7 +69,7 @@ class PrxPipeline final : public internal::IModel, public internal::ITextToImage
     };
 
     Settings resolve(internal::ConfigView config) const;
-    EncodedText encode(std::string_view text);
+    EncodedText encode(std::vector<std::int32_t> ids);
     std::vector<float> denoise(const std::vector<float>& latents, const EncodedText& text,
                                const std::array<float, 256>& features);
     std::vector<float> decode(std::vector<float> packed);

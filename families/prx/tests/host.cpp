@@ -18,14 +18,24 @@
 
 int main(int argc, char** argv) {
     using namespace trtmc::prx;
-    if (argc == 4) {
+    if (argc == 4 || argc == 6) {
         std::ifstream input(argv[1], std::ios::binary);
         if (!input)
             throw std::runtime_error("could not open the tokenizer asset");
         const std::string bytes((std::istreambuf_iterator<char>(input)), {});
         Tokenizer tokenizer(bytes, 256000);
-        std::cout << nlohmann::json(tokenizer.encode(argv[2], std::stoul(argv[3]))) << '\n';
-        return 0;
+        try {
+            const auto limit = std::stoul(argv[3]);
+            if (argc == 6)
+                tokenizer.encode_prompts(argv[2], argv[4], std::string_view(argv[5]) == "guided",
+                                         limit);
+            else
+                std::cout << nlohmann::json(tokenizer.encode(argv[2], limit)) << '\n';
+            return 0;
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            return 9;
+        }
     }
     if (argc != 1)
         return 2;
