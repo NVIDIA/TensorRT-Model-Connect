@@ -77,11 +77,16 @@ def test_native_normalization_matches_complete_official_processor(native_preproc
     np.testing.assert_allclose(output, expected, atol=2e-7, rtol=0)
 
 
-def test_other_source_sizes_and_nonfinite_pixels_are_rejected(native_preprocess):
+def test_other_source_sizes_and_missing_pixels_are_rejected(native_preprocess):
     source = np.zeros((224, 224, 3), np.float32)
     output = np.empty((3, 224, 224), np.float32)
     assert native_preprocess(source.ctypes.data, 112, 112, output.ctypes.data) == 1
     assert native_preprocess(source.ctypes.data, 224, 223, output.ctypes.data) == 1
     assert native_preprocess(None, 224, 224, output.ctypes.data) == 1
+
+
+def test_nonfinite_pixels_are_rejected_at_the_supported_size(native_preprocess):
+    source = np.zeros((224, 224, 3), np.float32)
+    output = np.empty((3, 224, 224), np.float32)
     source[0, 0, 0] = np.nan
-    assert native_preprocess(source.ctypes.data, 112, 112, output.ctypes.data) == 1
+    assert native_preprocess(source.ctypes.data, 224, 224, output.ctypes.data) == 1
