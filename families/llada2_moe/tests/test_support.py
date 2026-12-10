@@ -16,7 +16,8 @@ def test_published_checkpoint_resolves(tmp_path):
     )
     family, support = resolve_family(load_model_metadata(tmp_path))
     assert family == "llada2_moe"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
+    assert support.tasks == ("text_continuation", "text_generation")
     assert support.default_precision == "fp32"
 
 

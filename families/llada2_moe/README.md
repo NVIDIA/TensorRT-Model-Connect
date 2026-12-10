@@ -8,6 +8,8 @@ One decoder engine reuses activation storage across twenty layers. Separate
 embedding and head engines complete the pipeline. TensorRT executes all learned
 math, routing, expert gathers, normalization, logits, and confidence computation.
 
+The public C11 and C++17 `text_continuation` v1.0 Task accepts raw UTF-8 text or pretokenized prefixes and returns the generated suffix with the original inclusive EOS. Select `use_chat_template` to apply the checkpoint’s published single-turn chat to raw text, including an optional system prompt. Token-ID callers supply the complete framed prefix. Set `generation_mode` to `quality` or `speed` and `threshold` to override the native confidence cutoff. Previously exported `text_generation` bundles remain loadable.
+
 The profile accepts 1–32 prompt tokens and generates 1–128 tokens in eight-token
 blocks within a 160-token prefix. Greedy decoding uses the published quality
 settings (confidence 0.7, editing 0.5) or speed settings (0.5, 0), with at most
@@ -19,7 +21,7 @@ with an explicit error if a block cannot converge within 1024 iterations.
 
 ```bash
 python -m tensorrt_model_connect build CHECKPOINT -o llada2.bundle \
-  --family llada2_moe --task text_generation --precision fp32 \
+  --family llada2_moe --task text_continuation --precision fp32 \
   --max-sequence-length 160
 trtmc run llada2.bundle --prompt Hello --max-new-tokens 8 --temperature 0 \
   --generation-mode quality --block-length 8 --threshold 0.7 \
