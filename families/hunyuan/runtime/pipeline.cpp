@@ -7,6 +7,7 @@
 
 #include "families/hunyuan/runtime/chat_templates.h"
 #include "families/hunyuan/runtime/kv_cache.h"
+#include "families/hunyuan/runtime/task_config.h"
 #include "families/hunyuan/runtime/tensor_names.h"
 
 #include <algorithm>
@@ -101,10 +102,42 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     return ids;
 }
 
+std::vector<internal::TaskInstance> HunyuanTextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, hunyuan::task_fields(true))};
+}
+
+TextResult HunyuanTextGenerationPipeline::run(const internal::TextContinuationRequest& input,
+                                              internal::ConfigView supplied) {
+    const auto cfg = hunyuan::task_config(supplied, true);
+    if (resolve_generation_mode(cfg) != "ar" || cfg.eos_token_id >= config_.vocab_size)
+        throw internal::ConfigError("unsupported Hunyuan autoregressive configuration");
+    if (auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Hunyuan text prefix storage is missing");
+        return generate(std::string(*text), cfg);
+    }
+    const auto capacity = state_->max_length();
+    return continue_ids(
+        hunyuan::token_prefix(std::get<Span<const int32_t>>(input.prefix),
+                              static_cast<std::size_t>(capacity < 0 ? INT32_MAX : capacity),
+                              config_.vocab_size, cfg.use_chat_template),
+        cfg);
+}
+
 TextResult HunyuanTextGenerationPipeline::generate(const std::string& prompt,
                                                    const TextGenerationConfig& cfg) {
+    return continue_ids(encode_prompt(*tokenizer_, config_, prompt, cfg), cfg);
+}
 
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
+TextResult HunyuanTextGenerationPipeline::continue_ids(const std::vector<int32_t>& input_ids,
+                                                       const TextGenerationConfig& cfg) {
+    const std::lock_guard lock(generation_mutex_);
+    const auto cap = state_->max_length();
+    if (input_ids.size() > static_cast<std::size_t>(cap < 0 ? INT32_MAX : cap))
+        throw internal::ConfigError("Hunyuan prompt exceeds the bundle cache capacity");
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("Hunyuan tokenizer emitted an out-of-vocabulary ID");
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
 
@@ -127,6 +160,7 @@ TextResult HunyuanTextGenerationPipeline::generate(const std::string& prompt,
 HunyuanTextGenerationPipeline::GenerationResult
 HunyuanTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_ids,
                                             const TextGenerationConfig& cfg) {
+    const std::lock_guard lock(generation_mutex_);
     int32_t max_new = cfg.max_new_tokens; // honour exact value (0 = no generation)
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
     auto sp = hunyuan_sampling_params_from_config(cfg, eos);
@@ -135,19 +169,36 @@ HunyuanTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_id
 
 namespace {
 
+void copy_logits(const Tensor& out, int32_t vocabulary, bool allow_multiple_rows,
+                 std::vector<float>& destination) {
+    if (!out.data || out.dtype != DType::kFloat32 || out.shape.empty() || vocabulary <= 0 ||
+        out.shape.back() != vocabulary ||
+        reinterpret_cast<std::uintptr_t>(out.data) % alignof(float))
+        throw std::runtime_error("Hunyuan engine returned invalid FP32 logits");
+    std::size_t count = 1;
+    for (auto extent : out.shape) {
+        if (extent <= 0 || static_cast<std::uint64_t>(extent) >
+                               std::numeric_limits<std::size_t>::max() / sizeof(float) / count)
+            throw std::runtime_error("invalid Hunyuan logits extent");
+        count *= static_cast<std::size_t>(extent);
+    }
+    if (!allow_multiple_rows && count != static_cast<std::size_t>(vocabulary))
+        throw std::runtime_error("Hunyuan decoder requires one vocabulary row");
+    const auto* end = static_cast<const float*>(out.data) + count;
+    destination.assign(end - vocabulary, end);
+}
+
 void require_prefill_kv_pointers(ITrtModule& prefill, const HunyuanTextGenConfig& cfg,
+                                 const HunyuanKvCache& cache, int32_t rows,
                                  std::vector<const void*>& pk, std::vector<const void*>& pv) {
     pk.resize(static_cast<std::size_t>(cfg.num_layers));
     pv.resize(static_cast<std::size_t>(cfg.num_layers));
     for (int32_t layer = 0; layer < cfg.num_layers; ++layer) {
         const auto index = static_cast<std::size_t>(layer);
-        pk[index] = prefill.device_ptr(hunyuan_expand_layer_name(cfg.present_k_pattern, layer));
-        pv[index] = prefill.device_ptr(hunyuan_expand_layer_name(cfg.present_v_pattern, layer));
-        if (pk[index] == nullptr || pv[index] == nullptr) {
-            throw std::runtime_error(
-                "HunyuanTextGenerationPipeline: prefill module is missing K/V output for layer " +
-                std::to_string(layer));
-        }
+        pk[index] = cache.prefill_output(
+            prefill, hunyuan_expand_layer_name(cfg.present_k_pattern, layer), rows);
+        pv[index] = cache.prefill_output(
+            prefill, hunyuan_expand_layer_name(cfg.present_v_pattern, layer), rows);
     }
 }
 
@@ -195,17 +246,9 @@ void HunyuanTextGenerationPipeline::run_prefill_batched(const std::vector<int32_
         throw std::runtime_error(
             "HunyuanTextGenerationPipeline: prefill module has no logits output");
 
-    const auto vocab = static_cast<std::size_t>(config_.vocab_size);
-    const auto& lt = logits_it->second;
-    if (static_cast<std::size_t>(lt.numel()) < vocab)
-        throw std::runtime_error(
-            "HunyuanTextGenerationPipeline: prefill logits are smaller than vocabulary");
-    logits.resize(vocab);
-    const auto offset = static_cast<std::size_t>(lt.numel()) - vocab;
-    std::memcpy(logits.data(), static_cast<const float*>(lt.data) + offset, vocab * sizeof(float));
-
+    copy_logits(logits_it->second, config_.vocab_size, true, logits);
     std::vector<const void*> pk, pv;
-    require_prefill_kv_pointers(*prefill_, config_, pk, pv);
+    require_prefill_kv_pointers(*prefill_, config_, *kv, sq, pk, pv);
     kv->write_prefill_kv(pk, pv, sq);
 }
 
@@ -354,11 +397,7 @@ void HunyuanTextGenerationPipeline::run_step(int32_t token_id, std::vector<float
                                  "' output");
     }
 
-    const auto& logits_tensor = it->second;
-    auto num_logits = logits_tensor.numel();
-    logits.resize(static_cast<std::size_t>(num_logits));
-    std::memcpy(logits.data(), logits_tensor.data, num_logits * sizeof(float));
-
+    copy_logits(it->second, config_.vocab_size, false, logits);
     state_->advance();
 }
 

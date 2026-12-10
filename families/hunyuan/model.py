@@ -122,8 +122,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         if request.context_parallel_size != 1:
             raise ValueError("this family does not support context parallelism")
 
-        if request.task != "text_generation":
-            raise ValueError("hunyuan supports only task=text_generation")
+        if request.task not in {"text_continuation", "text_generation"}:
+            raise ValueError("Hunyuan requires text continuation or the legacy text_generation task")
 
         if request.graph_transform is not None:
             raise NotImplementedError("Hunyuan does not support graph transforms")
