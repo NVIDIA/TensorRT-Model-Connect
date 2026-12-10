@@ -11,6 +11,7 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -35,7 +36,12 @@ std::int32_t require_int(const nlohmann::json& json, const char* key) {
     if (!json.contains(key) || !json.at(key).is_number_integer())
         throw std::runtime_error(std::string("LocateAnything runtime.json requires integer ") +
                                  key);
-    return json.at(key).get<std::int32_t>();
+    const auto& value = json.at(key);
+    if (value.is_number_unsigned()
+            ? value.get<std::uint64_t>() > INT32_MAX
+            : value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX)
+        throw std::runtime_error(std::string("LocateAnything integer exceeds int32: ") + key);
+    return value.get<std::int32_t>();
 }
 
 std::int32_t require_positive_int(const nlohmann::json& json, const char* key) {
@@ -74,6 +80,34 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (!config.is_object())
         throw std::runtime_error("LocateAnything runtime.json must be an object");
 
+    const auto& task = context.reader.info().task;
+    if (task != internal::IImagesTextToText::kTask && task != internal::ITextContinuation::kTask &&
+        task != IVisionLanguageGeneration::kTask)
+        throw std::invalid_argument("unsupported LocateAnything bundle task");
+    const auto num_layers = locateanything_factory::require_positive_int(config, "num_layers");
+    const auto max_cache_length =
+        locateanything_factory::require_positive_int(config, "max_cache_length");
+    LocateAnythingConfig model;
+    model.vocab_size = locateanything_factory::require_positive_int(config, "vocab_size");
+    model.id_bos = locateanything_factory::require_int(config, "id_bos");
+    model.id_eos = locateanything_factory::require_int(config, "id_eos");
+    model.image_token_id = locateanything_factory::require_int(config, "image_token_id");
+    model.vision_output_dim =
+        locateanything_factory::require_positive_int(config, "vision_output_dim");
+    model.num_layers = num_layers;
+    model.prefill_max_length =
+        locateanything_factory::require_positive_int(config, "prefill_max_length");
+    const auto& io = config.at("io_map");
+    model.present_k_pattern = io.at("present_k_pattern").get<std::string>();
+    model.present_v_pattern = io.at("present_v_pattern").get<std::string>();
+    auto preprocess = locateanything_parse_preprocess_config(runtime_text);
+    if (max_cache_length > INT32_MAX / 2 || model.prefill_max_length > max_cache_length ||
+        model.id_bos < 0 || model.id_bos >= model.vocab_size || model.id_eos < 0 ||
+        model.id_eos >= model.vocab_size || model.image_token_id < 0 ||
+        model.image_token_id >= model.vocab_size || preprocess.num_image_pad_tokens <= 0 ||
+        preprocess.num_image_pad_tokens > max_cache_length)
+        throw std::runtime_error(
+            "LocateAnything bundle contains inconsistent token or cache geometry");
     const auto tp_size =
         locateanything_factory::require_positive_int(config, "tensor_parallel_size");
     const auto group = locateanything::initialize_tensor_parallel_group(tp_size);
@@ -105,16 +139,22 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     prefill.module->keep_alive(stream_owner);
     vision.module->keep_alive(stream_owner);
 
-    const auto num_layers = locateanything_factory::require_positive_int(config, "num_layers");
-    const auto max_cache_length =
-        locateanything_factory::require_positive_int(config, "max_cache_length");
+    model.has_position_input = decode.module->has_input("position_id");
+    if (static_cast<std::size_t>(num_layers) > decode.module->input_info().size() / 2)
+        throw std::runtime_error("LocateAnything layer count exceeds the decoder KV bindings");
     auto kv_names = locateanything_factory::build_kv_names(config, num_layers);
     const auto cache_k_name = kv_names.cache_k.front();
     const auto cache_shape = decode.module->tensor_shape(cache_k_name);
-    if (cache_shape.size() < 2 || cache_shape[1] <= 0)
+    if (cache_shape.size() != 2 || cache_shape[0] != max_cache_length || cache_shape[1] <= 0 ||
+        cache_shape[1] > INT32_MAX)
         throw std::runtime_error("LocateAnything decode engine has invalid KV-cache shape");
     const auto kv_dim = static_cast<std::int32_t>(cache_shape[1]);
     const auto cache_dtype = decode.module->tensor_dtype(cache_k_name);
+    if ((cache_dtype != DType::kFloat16 && cache_dtype != DType::kBFloat16 &&
+         cache_dtype != DType::kFloat32) ||
+        static_cast<std::size_t>(max_cache_length) >
+            PTRDIFF_MAX / dtype_size(cache_dtype) / static_cast<std::size_t>(kv_dim))
+        throw std::runtime_error("LocateAnything decode engine has invalid KV-cache storage");
     std::unique_ptr<LocateanythingInferenceState> state = std::make_unique<LocateanythingKvCache>(
         num_layers, max_cache_length, kv_dim, decode.module->stream(), cache_dtype,
         std::move(kv_names));
@@ -123,22 +163,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (!tokenizer)
         throw std::runtime_error("LocateAnything bundle does not contain its required tokenizer");
 
-    LocateAnythingConfig model;
-    model.vocab_size = locateanything_factory::require_positive_int(config, "vocab_size");
-    model.id_bos = locateanything_factory::require_int(config, "id_bos");
-    model.id_eos = locateanything_factory::require_int(config, "id_eos");
-    model.image_token_id = locateanything_factory::require_int(config, "image_token_id");
-    model.vision_output_dim =
-        locateanything_factory::require_positive_int(config, "vision_output_dim");
-    model.has_position_input = decode.module->has_input("position_id");
-    model.num_layers = num_layers;
-    model.prefill_max_length =
-        locateanything_factory::require_positive_int(config, "prefill_max_length");
-    const auto& io = config.at("io_map");
-    model.present_k_pattern = io.at("present_k_pattern").get<std::string>();
-    model.present_v_pattern = io.at("present_v_pattern").get<std::string>();
-    auto preprocess = locateanything_parse_preprocess_config(runtime_text);
-    return new LocateAnythingPipeline(
-        std::move(decode.module), std::move(vision.module), std::move(state), std::move(model),
-        std::move(preprocess), options.stream, std::move(tokenizer), "", std::move(prefill.module));
+    return new LocateAnythingPipeline(std::move(decode.module), std::move(vision.module),
+                                      std::move(state), std::move(model), std::move(preprocess),
+                                      options.stream, std::move(tokenizer), "",
+                                      std::move(prefill.module), task);
 }

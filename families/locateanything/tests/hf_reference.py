@@ -129,7 +129,8 @@ def official_reference(
     prompt: str,
     max_new_tokens: int,
     reference_precision: str,
-) -> dict[str, str]:
+    raw_prefix: str | None = None,
+) -> dict:
     import torch
     from transformers import AutoModel
 
@@ -193,6 +194,21 @@ def official_reference(
     text = text.strip()
     if not text:
         raise RuntimeError("HF LocateAnything reference produced empty text")
+    result = {"text": text}
+    if raw_prefix is not None:
+        raw = tokenizer(raw_prefix, return_tensors="pt")
+        prefix = raw["input_ids"].to("cuda")
+        budget = 4
+        with torch.inference_mode():
+            generated = model.language_model.generate(
+                input_ids=prefix, attention_mask=raw["attention_mask"].to("cuda"),
+                max_new_tokens=budget, do_sample=False, use_cache=True,
+            )
+        suffix = generated[0, prefix.shape[1]:].tolist()
+        result["raw_continuation"] = {
+            "prompt": raw_prefix, "source_ids": prefix[0].tolist(), "max_new_tokens": budget,
+            "token_ids": suffix, "text": tokenizer.decode(suffix),
+        }
     del model, output, inputs, input_ids, attention_mask, pixel_values, image_grid_hws
     torch.cuda.empty_cache()
-    return {"text": text}
+    return result
