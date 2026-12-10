@@ -2,16 +2,17 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include <string.h>
+#include "sdk_fixture.h"
+
 #include <trtmc/trtmc.h>
 
 static trtmc_string_view sv(const char* s) {
     return (trtmc_string_view){s, strlen(s)};
 }
 
-int check_music_c(const char* bundle, const char* root, trtmc_string_view lyrics,
-                  const trtmc_string_view* description, int64_t budget, int64_t seed,
-                  const float* expected, size_t size, uint32_t rate, uint32_t channels) {
+static int check_music_c(const char* bundle, const char* root, trtmc_string_view lyrics,
+                         const trtmc_string_view* description, int64_t budget, int64_t seed,
+                         const float* expected, size_t size, uint32_t rate, uint32_t channels) {
     const trtmc_core_api_v1* api = NULL;
     const trtmc_api_header* table = NULL;
     trtmc_model* model = NULL;
@@ -57,4 +58,19 @@ done:
     api->model_release(model);
     api->error_release(error);
     return ok;
+}
+
+int main(int argc, char** argv) {
+    music_fixture data = {0};
+    int ok = 0;
+    if (load_music_fixture(argc, argv, &data)) {
+        const trtmc_string_view caption = {data.description, data.description_size};
+        ok = check_music_c(argv[1], argv[2], (trtmc_string_view){data.lyrics, data.lyrics_size},
+                           data.description ? &caption : NULL, data.budget, data.seed, data.samples,
+                           data.sample_count, data.rate, data.channels);
+    }
+    free_music_fixture(&data);
+    if (!ok)
+        fprintf(stderr, "MiniMax-Music3 C11 waveform or connection check failed\n");
+    return ok ? 0 : 1;
 }

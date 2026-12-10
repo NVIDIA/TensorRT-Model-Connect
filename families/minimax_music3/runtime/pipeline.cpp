@@ -62,6 +62,12 @@ constexpr const char* kVocoderInput = "latents";
 constexpr float kMaskedScore = -1.0e4F;
 constexpr const char* kWaveformOutput = "waveform";
 
+void validate_source_size(std::size_t lyrics, std::size_t caption) {
+    constexpr std::size_t max_source_bytes = 4 * 1024 * 1024;
+    if (lyrics > max_source_bytes || caption > max_source_bytes - lyrics)
+        throw internal::ConfigError("MiniMax-Music3 lyric and style text together exceed 4 MiB");
+}
+
 std::string layer_name(const std::string& pattern, int32_t layer) {
     const auto marker = pattern.find("{i}");
     if (marker == std::string::npos)
@@ -383,8 +389,15 @@ std::vector<int32_t> MinimaxMusic3TextToMusicPipeline::tokenize_prompt(
     // the checkpoint's structure tokens, ending at <|audio_start|> so the first
     // generated token is audio -- see prompt_format, which was checked against
     // the reference over 410 captions and 409 lyric strings.
+    validate_source_size(lyrics.size(), caption.size());
     const auto assembled = minimax_music3::assemble_prompt(caption, lyrics);
-    auto ids = tokenizer_->encode(assembled);
+    const auto limit =
+        static_cast<std::size_t>(std::min(cache_rows_, minimax_music3::kMaxPromptTokens));
+    const auto width = tokenizer_->max_input_bytes_per_token();
+    if (width && !assembled.empty() && (assembled.size() - 1) / width >= limit)
+        throw internal::ConfigError("MiniMax-Music3 prompt cannot fit in the decoder token budget");
+
+    auto ids = tokenizer_->encode(assembled, limit);
     if (ids.size() > static_cast<std::size_t>(minimax_music3::kMaxPromptTokens))
         throw internal::ConfigError("MiniMax-Music3 prompt is longer than the checkpoint's budget");
 
@@ -482,7 +495,8 @@ const internal::ConfigField music_fields[] = {
      "Optional musical style and arrangement. Lyrics and description share a 4 MiB UTF-8 input "
      "budget."},
     {"seed", internal::ConfigKind::I64, int64_t{-1},
-     "Sampler seed; a negative value uses the checkpoint default."},
+     "Signed int32 seed. Negative values select the fixed autoregressive default; "
+     "diffusion window i uses uint64(seed) + i modulo 2^64."},
     {"max_new_tokens", internal::ConfigKind::I64, int64_t{0},
      "Acoustic frame budget. Nonpositive values use the bundle default."},
 };
@@ -509,10 +523,7 @@ MinimaxMusic3TextToMusicPipeline::run(const internal::TextToAudioRequest& reques
         (!caption.empty() && !caption.data()))
         throw std::invalid_argument("MiniMax-Music3 requires valid lyric and caption storage");
     // Bound the borrowed source before markdown expansion and BPE scratch storage.
-    constexpr std::size_t max_source_bytes = 4 * 1024 * 1024;
-    if (request.prompt.size() > max_source_bytes ||
-        caption.size() > max_source_bytes - request.prompt.size())
-        throw internal::ConfigError("MiniMax-Music3 lyric and style text together exceed 4 MiB");
+    validate_source_size(request.prompt.size(), caption.size());
     AudioGenerationConfig cfg;
     cfg.seed = music_integer(values, "seed");
     cfg.max_new_tokens = music_integer(values, "max_new_tokens");

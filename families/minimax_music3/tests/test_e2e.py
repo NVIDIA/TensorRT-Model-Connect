@@ -208,21 +208,26 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
 
 
 def _check_sdk_waveform(bundle, runtime_root, case, samples, sample_rate, channels, tmp_path):
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
-    consumer = native_build / "test_minimax_music3_sdk"
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    clients = [native_build / f"test_minimax_music3_sdk_{language}" for language in ("c", "cpp")]
     if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
-        subprocess.run(["cmake", "--build", str(native_build), "--target", consumer.name], check=True, timeout=1200)
-    assert consumer.is_file() and os.access(consumer, os.X_OK), consumer
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *(c.name for c in clients)],
+                       check=True, timeout=1200)
+    for client in clients:
+        assert client.is_file() and os.access(client, os.X_OK), client
     pcm = tmp_path / "sdk-expected.f32"
     samples.astype("float32", copy=False).tofile(pcm)
-    fixture = tmp_path / "sdk-input.json"
-    fixture.write_text(json.dumps({
-        "lyrics": case["prompt"], **case.get("config", {}), "seed": case["seed"],
-        "max_new_tokens": case["max_new_tokens"], "sample_rate": sample_rate, "channels": channels,
-    }), encoding="utf-8")
-    for language in ("c", "cpp"):
-        subprocess.run([str(consumer), str(bundle), str(runtime_root), str(fixture), str(pcm), language],
-                       check=True, timeout=3600)
+    lyrics = tmp_path / "sdk-lyrics.utf8"
+    lyrics.write_bytes(case["prompt"].encode("utf-8"))
+    args = [str(bundle), str(runtime_root), str(lyrics), str(pcm), str(case["max_new_tokens"]),
+            str(case["seed"]), str(sample_rate), str(channels)]
+    options = case.get("config", {})
+    if "description" in options:
+        caption = tmp_path / "sdk-description.utf8"
+        caption.write_bytes(options["description"].encode("utf-8"))
+        args.append(str(caption))
+    for client in clients:
+        subprocess.run([str(client), *args], check=True, timeout=3600)
 
 
 def pytest_generate_tests(metafunc) -> None:
