@@ -275,14 +275,13 @@ def _resolve_cases(
             for data_name, request in data_requests:
                 supplied = resolve(external_request=request)
                 cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
-                # Data paths were resolved relative to their file before validation.
-                # Explicit record fields take precedence over legacy adapter defaults
-                # and per-case sweeps, including controls passed straight to a worker.
+                explicit = {key: supplied.request[key] for key, origin in supplied.sources.items()
+                            if origin == "external record"}
                 by_record.append([
                     case.with_values(
                         name=f"{case.name}/{data_name}",
-                        request={**case.request, **request},
-                        sources={**case.sources, **{key: f"data file {data_path}" for key in request}},
+                        request={**case.request, **explicit},
+                        sources={**case.sources, **{key: f"data file {data_path}" for key in explicit}},
                     )
                     for case in cases_for_record
                 ])
