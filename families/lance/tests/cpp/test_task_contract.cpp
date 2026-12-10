@@ -154,7 +154,8 @@ void check_splitter_bound() {
         }
         vocab[symbol] = cp;
     }
-    auto make = [&](const char* pattern, const char* behavior, bool invert) {
+    auto make = [&](const char* pattern, const char* behavior, bool invert,
+                    nlohmann::json added = nlohmann::json::array()) {
         nlohmann::json split{{"type", "Split"},
                              {"pattern", {{"Regex", pattern}}},
                              {"behavior", behavior},
@@ -162,11 +163,20 @@ void check_splitter_bound() {
         nlohmann::json document{
             {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
             {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", {split}}}}};
+        document["added_tokens"] = std::move(added);
         const auto data = document.dump();
         return CreateBpeTokenizer(data.data(), data.size());
     };
     auto qwen = make(R"([^\r\n\p{L}])", "Isolated", false);
     check(qwen->max_input_bytes_per_token() == 2, "complete byte-preserving splitter has a bound");
+    const std::string long_alias(400, 'a');
+    auto aliases =
+        make(R"([^\r\n\p{L}])", "Isolated", false,
+             {{{"content", long_alias}, {"id", 700}}, {{"content", "<a>"}, {"id", 700}}});
+    check(aliases->token_for_id(700) == "<a>" &&
+              aliases->encode(long_alias + long_alias) == std::vector<int32_t>({700, 700}) &&
+              aliases->max_input_bytes_per_token() == long_alias.size(),
+          "source bound must cover every matchable alias for a token ID");
     auto clip = make(R"(startoftext|\p{L}+|\p{N})", "Removed", true);
     check(clip->max_input_bytes_per_token() == 0 &&
               clip->encode(std::string(1000, ' ') + "a") == std::vector<int32_t>{'a'},
