@@ -18,7 +18,12 @@ def compile_engine(weights, c, mode, layer=0, capacity=72, debug=False, verbose=
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    workspace_gib = 4
+    if mode == "decoder" and c["moe_layer_freq"][layer]:
+        # At the 72-token profile, routing and accumulating block FP8 expert
+        # projections can require over 10 GiB for a TensorRT tactic.
+        workspace_gib = 12
+    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gib << 30)
     graph = Graph(network, weights)
     if mode == "embedding":
         embedding(graph, c)
