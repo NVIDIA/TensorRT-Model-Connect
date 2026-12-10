@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from pathlib import Path
 
 from trtmc_aiperf_qual import absolute, gold_metrics
@@ -26,6 +27,16 @@ def test_serve_env_extends_the_environment_of_servers_and_builds():
     assert {key: build_env(env)[key] for key in ("LD_PRELOAD", "BUILD_ONLY")} == {
         "LD_PRELOAD": "/opt/cudnn/libcudnn.so.9", "BUILD_ONLY": "1"}
     assert "BUILD_ONLY" not in _serve_env(env)
+
+
+def test_builds_find_native_libraries_in_the_runtime_build_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("CMAKE_PREFIX_PATH", f"/opt/sdk{os.pathsep}{tmp_path / 'runtime'}")
+    env = Environment({"repo": str(REPOSITORY), "runtime_root": str(tmp_path / "runtime")})
+    assert build_env(env)["CMAKE_PREFIX_PATH"] == f"{tmp_path / 'runtime'}{os.pathsep}/opt/sdk"
+    assert _serve_env(env)["CMAKE_PREFIX_PATH"] == f"/opt/sdk{os.pathsep}{tmp_path / 'runtime'}"  # servers unchanged
+    monkeypatch.delenv("CMAKE_PREFIX_PATH")
+    assert build_env(env)["CMAKE_PREFIX_PATH"] == str(tmp_path / "runtime")
+    assert "CMAKE_PREFIX_PATH" not in build_env(Environment({"repo": str(REPOSITORY)}))
 
 
 def mask(values, height=2, width=2):
@@ -58,3 +69,106 @@ def test_mask_conversion_judges_every_pair_and_keeps_native_failures_as_errors()
     assert result["failures"][0]["sample_id"] == "second"
     missing = {"observations": {"greedy": {0: mask([0, 1, 1, 0])}}, "exit": {}}
     assert absolute.judge(item, problems, native, missing)["status"] == "error"
+
+
+def test_musicgen_clears_default_tts_supplementary_check():
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    for profile in ("musicgen-medium-fp32", "musicgen-medium-fp16"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["musicgen-prompt-parity"]
+        assert resolved["supplementary"] == []
+
+
+def test_precision_siblings_inherit_highest_precision_model_configs():
+    from trtmc_aiperf_qual import models
+
+    env = Environment({"repo": str(REPOSITORY)})
+    for profile in ("qwen2.5-omni-7b-text-fp32", "qwen2.5-omni-7b-text", "qwen2.5-omni-7b-text-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert resolved["reference"]["requirements"] == "families/qwen2_5_omni/requirements.txt"
+    for profile in ("gemma-3n-e4b-fp32", "gemma-3n-e4b-bf16", "gemma-3n-e4b-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert resolved["reference"]["requirements"] == "families/gemma3n/requirements.txt"
+    for profile in ("all-mpnet-base-v2-bf16", "all-mpnet-base-v2", "all-mpnet-base-v2-fp8"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["stsb", "scifact-retrieval"]
+    for profile in ("bge-small-en-v1.5-bf16", "bge-small-en-v1.5"):
+        resolved = models.resolve_model(profile, env)
+        assert [item["suite"] for item in resolved["absolute"]] == ["stsb", "scifact-retrieval"]
+
+
+def test_newly_configured_family_environments_and_exclusions():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    t5gemma2 = models.resolve_model("t5gemma-2-1b-1b", env)
+    assert t5gemma2["reference"]["requirements"] == "families/t5gemma2/requirements.txt"
+    assert t5gemma2["candidate"]["max_sequence_length"] == 512
+
+    kimi = models.resolve_model("kimi-linear-48b-fp16", env)
+    assert kimi["reference"]["requirements"] == "families/kimi_linear/requirements.txt"
+    assert kimi["reference"]["trust_remote_code"] is True
+
+    assert models.resolve_model("qianfan-ocr-bf16", env)["reference"]["requirements"] == "families/qianfan_ocr/requirements.txt"
+    assert models.resolve_model("mellum2.1-12b-thinking", env)["reference"]["requirements"] == "families/mellum/requirements.txt"
+    assert models.resolve_model("llava-next-mistral-7b", env)["reference"]["options"]["processor_kwargs"] == {"use_fast": False}
+
+    excluded = {p.name: p.source for p in selection.catalog(REPOSITORY) if p.excluded}
+    for name in ("mpt-tiny-random-fp32", "minimax-m2.5-fp32", "nemotron-bolt-74b-prepared", "qwen38-flash-next-nvfp4"):
+        assert excluded[name] == selection.EXCLUSIONS_SOURCE
+
+
+def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_path, monkeypatch):
+    import json
+
+    class _FakeRun:
+        exit_code = 0
+
+        def raw_records(self):
+            return [{
+                "status": 200,
+                "payload": {"request": {"prompt": ""}},
+                "responses": [{"text": json.dumps({
+                    "id": "req-1",
+                    "trtmc_observation": {"image_artifacts": ["output.0.0.png"]},
+                    "trtmc_timing": {"model_call_ms": 1.5},
+                })}],
+            }]
+
+    monkeypatch.setattr(absolute, "run_aiperf", lambda *_args, **_kwargs: _FakeRun())
+    service = {"url": "http://127.0.0.1:9999", "records": str(tmp_path / "records.jsonl")}
+    model = {"operation": "generate_image"}
+    item = {"suite": "sr", "gate": {"keep_artifacts": True}}
+    problems = [{"request": {"prompt": ""}, "request_sha": absolute.request_sha({"prompt": ""})}]
+    side = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "run", capacity=False)
+    assert side["observations"]["greedy"][0]["artifact_directory"] == str(tmp_path / "scratch" / "req-1")
+
+
+def test_order_timings_passes_reference_python_for_family_inputs_suite(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import runner
+
+    seen = {}
+
+    def fake_build_suite(definition, _env):
+        seen["source"] = dict(definition["source"])
+        raise RuntimeError("stop after build_suite")
+
+    monkeypatch.setattr(runner, "reference_python", lambda _env, _model: "/fake/ref/bin/python")
+    monkeypatch.setattr(runner, "build_suite", fake_build_suite)
+    model = {
+        "model": "marigold-iid-appearance-v1-1",
+        "performance": {
+            "max_ci_percent": 5,
+            "suite": {
+                "suite": "marigold-first",
+                "version": 1,
+                "source": {"kind": "family_inputs", "module": "families/marigold/reference/inputs.py"},
+                "selection": {"method": "first", "count": 1},
+            },
+        },
+    }
+    result = runner.order_check(Environment({"repo": str(REPOSITORY)}), model, tmp_path)
+    assert seen["source"]["python"] == "/fake/ref/bin/python"
+    assert result["status"] == "unresolved"

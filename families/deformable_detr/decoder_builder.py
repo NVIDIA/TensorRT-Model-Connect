@@ -54,7 +54,7 @@ def initial_queries(weights, prefix="model"):
     return query_embed[None], target[None], reference[None]
 
 
-def _self_attention(network, hidden, posed, weights, prefix, heads, dtype):
+def _self_attention(network, hidden, posed, weights, prefix, heads, dtype, quant=None):
     """Standard multi-head self-attention; q and k posed, v not."""
     queries = int(hidden.shape[1])
     width = int(hidden.shape[2])
@@ -63,7 +63,8 @@ def _self_attention(network, hidden, posed, weights, prefix, heads, dtype):
 
     def project(source, name):
         out = g.add_linear(network, source, weights[f"{prefix}.{name}.weight"],
-                           weights[f"{prefix}.{name}.bias"], dtype)
+                           weights[f"{prefix}.{name}.bias"], dtype,
+                           quant=quant, name=f"{prefix}.{name}")
         shuffle = network.add_shuffle(out)
         shuffle.reshape_dims = (queries, heads, head_dim)
         shuffle.second_transpose = (1, 0, 2)
@@ -89,11 +90,12 @@ def _self_attention(network, hidden, posed, weights, prefix, heads, dtype):
     shuffle.reshape_dims = (1, queries, width)
     return g.add_linear(network, shuffle.get_output(0),
                         weights[f"{prefix}.o_proj.weight"],
-                        weights[f"{prefix}.o_proj.bias"], dtype)
+                        weights[f"{prefix}.o_proj.bias"], dtype,
+                        quant=quant, name=f"{prefix}.o_proj")
 
 
 def build_decoder(network, memory, weights, shapes, config,
-                  prefix="model.decoder", dtype=np.float32):
+                  prefix="model.decoder", dtype=np.float32, quant=None):
     """Return the final decoder hidden states and the baked reference points."""
     query_embed, target, reference = initial_queries(weights)
     levels = len(shapes)
@@ -111,7 +113,7 @@ def build_decoder(network, memory, weights, shapes, config,
             hidden, position, trt.ElementWiseOperation.SUM).get_output(0)
         attended = _self_attention(
             network, hidden, posed, weights, f"{base}.self_attn",
-            config["decoder_attention_heads"], dtype)
+            config["decoder_attention_heads"], dtype, quant=quant)
         hidden = g.add_sum(network, hidden, attended)
         hidden = g.add_layer_norm(
             network, hidden, weights[f"{base}.self_attn_layer_norm.weight"],
@@ -122,17 +124,19 @@ def build_decoder(network, memory, weights, shapes, config,
         crossed = build_deformable_attention(
             network, hidden, posed, reference_tensor, weights, f"{base}.encoder_attn",
             shapes, config["decoder_attention_heads"], config["decoder_n_points"],
-            dtype, value_source=memory)
+            dtype, value_source=memory, quant=quant)
         hidden = g.add_sum(network, hidden, crossed)
         hidden = g.add_layer_norm(
             network, hidden, weights[f"{base}.encoder_attn_layer_norm.weight"],
             weights[f"{base}.encoder_attn_layer_norm.bias"], _NORM_EPS, dtype)
 
         inner = g.add_linear(network, hidden, weights[f"{base}.mlp.fc1.weight"],
-                             weights[f"{base}.mlp.fc1.bias"], dtype)
+                             weights[f"{base}.mlp.fc1.bias"], dtype,
+                             quant=quant, name=f"{base}.mlp.fc1")
         inner = g.add_relu(network, inner)
         inner = g.add_linear(network, inner, weights[f"{base}.mlp.fc2.weight"],
-                             weights[f"{base}.mlp.fc2.bias"], dtype)
+                             weights[f"{base}.mlp.fc2.bias"], dtype,
+                             quant=quant, name=f"{base}.mlp.fc2")
         hidden = g.add_sum(network, hidden, inner)
         hidden = g.add_layer_norm(
             network, hidden, weights[f"{base}.final_layer_norm.weight"],
@@ -141,21 +145,23 @@ def build_decoder(network, memory, weights, shapes, config,
     return hidden, reference
 
 
-def build_heads(network, hidden, reference, weights, config, dtype=np.float32):
+def build_heads(network, hidden, reference, weights, config, dtype=np.float32, quant=None):
     """Class logits and boxes from the last decoder layer.
 
     ``with_box_refine`` is false for this checkpoint, so every layer shares one
     head; index 0 and index 5 name the same weights.
     """
     logits = g.add_linear(network, hidden, weights["class_embed.0.weight"],
-                          weights["class_embed.0.bias"], dtype)
+                          weights["class_embed.0.bias"], dtype,
+                          quant=quant, name="class_embed.0")
 
     delta = hidden
     layers = config["box_head_layers"]
     for index in range(layers):
         delta = g.add_linear(network, delta,
                              weights[f"bbox_embed.0.layers.{index}.weight"],
-                             weights[f"bbox_embed.0.layers.{index}.bias"], dtype)
+                             weights[f"bbox_embed.0.layers.{index}.bias"], dtype,
+                             quant=quant, name=f"bbox_embed.0.layers.{index}")
         if index + 1 < layers:
             delta = g.add_relu(network, delta)
 

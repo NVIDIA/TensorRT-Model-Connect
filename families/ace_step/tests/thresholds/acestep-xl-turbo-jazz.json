@@ -1,0 +1,7 @@
+{
+  "threshold_overrides": {
+    "waveform_cosine_min": 0.93,
+    "waveform_relative_l2_max": 0.38,
+    "waveform_rms_min": 0.001
+  }
+}

@@ -26,6 +26,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph
+from . import quantization as fp8
 from .checkpoint import Checkpoint
 
 
@@ -171,10 +172,17 @@ def _fold(checkpoint: Checkpoint, prefix: str, dtype: np.dtype) -> tuple[np.ndar
 class _Weights:
     """Folded convolutions and plain tensors, addressed by checkpoint prefix."""
 
-    def __init__(self, checkpoint: Checkpoint, dtype: np.dtype) -> None:
+    def __init__(
+        self,
+        checkpoint: Checkpoint,
+        dtype: np.dtype,
+        quant: fp8.ConvQuantContext | None = None,
+    ) -> None:
         self._checkpoint = checkpoint
         self._dtype = dtype
         self._folded: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # FP8 context of a quantized build; None builds every convolution unquantized.
+        self.quant = quant
 
     def has(self, prefix: str) -> bool:
         return f"{prefix}.conv.weight" in self._checkpoint.names
@@ -191,21 +199,61 @@ class _Weights:
         return name in self._checkpoint.names
 
 
+def _convolve(
+    network,
+    tensor,
+    weights: _Weights,
+    name: str,
+    weight,
+    bias,
+    dtype,
+    *,
+    stride: int = 1,
+    padding: int = 0,
+    groups: int = 1,
+):
+    """One convolution, named by its checkpoint prefix; FP8 when the build is quantized."""
+    if weights.quant is not None:
+        return weights.quant.convolution(
+            network,
+            tensor,
+            weight,
+            bias,
+            name,
+            stride=stride,
+            padding=padding,
+            groups=groups,
+            dtype=dtype,
+        )
+    return graph.convolution(
+        network,
+        tensor,
+        weight,
+        bias,
+        stride=stride,
+        padding=padding,
+        groups=groups,
+        dtype=dtype,
+    )
+
+
 def _conv(network, tensor, weights: _Weights, prefix: str, dtype, *, stride: int = 1):
     weight, bias = weights.conv(prefix)
     kernel = int(weight.shape[2])
     groups = 1
     if int(weight.shape[1]) == 1 and int(weight.shape[0]) == int(tensor.shape[1]):
         groups = int(weight.shape[0])
-    tensor = graph.convolution(
+    tensor = _convolve(
         network,
         tensor,
+        weights,
+        prefix,
         weight,
         bias,
+        dtype,
         stride=stride,
         padding=kernel // 2,
         groups=groups,
-        dtype=dtype,
     )
     return graph.silu(network, tensor)
 
@@ -323,8 +371,14 @@ def _head_branch(network, tensor, weights: _Weights, prefix: str, dtype, *, dept
         for inner in range(2):
             tensor = _conv(network, tensor, weights, f"{prefix}.{step}.{inner}", dtype)
     final = weights.raw(f"{prefix}.{depth}.weight")
-    return graph.convolution(
-        network, tensor, final, weights.raw(f"{prefix}.{depth}.bias"), dtype=dtype
+    return _convolve(
+        network,
+        tensor,
+        weights,
+        f"{prefix}.{depth}",
+        final,
+        weights.raw(f"{prefix}.{depth}.bias"),
+        dtype,
     )
 
 
@@ -413,6 +467,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quant: fp8.ConvQuantContext | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -422,7 +477,7 @@ def _build_engine(
         raise ValueError(f"unsupported YOLOv8 precision: {precision}")
     config = _preprocess_config(raw)
     _layout(checkpoint)
-    weights = _Weights(checkpoint, numpy_dtype)
+    weights = _Weights(checkpoint, numpy_dtype, quant)
 
     reg_max = int(checkpoint.tensor(f"model.{_HEAD_INDEX}.dfl.conv.weight").reshape(-1).shape[0])
     height, width = config["image_height"], config["image_width"]
@@ -431,7 +486,8 @@ def _build_engine(
             "[trtmc build] yolov8: "
             f"image={height}x{width}, classes={config['num_classes']}, "
             f"reg_max={reg_max}, "
-            f"max_detections={config['max_detections']}, precision={precision}",
+            f"max_detections={config['max_detections']}, precision={precision}, "
+            f"quantization={'fp8' if quant is not None else 'none'}",
             file=sys.stderr,
         )
 
@@ -444,6 +500,8 @@ def _build_engine(
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant is not None:
+        fp8.configure_build(builder_config)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -476,6 +534,13 @@ def _build_engine(
     classes.name = "classes"
     network.mark_output(classes)
 
+    if quant is not None:
+        quant.check_complete()
+        if verbose:
+            print(
+                f"[trtmc build] yolov8: {len(quant.quantized)} convolutions in FP8",
+                file=sys.stderr,
+            )
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
         raise RuntimeError("TensorRT YOLOv8 engine build failed")
@@ -509,8 +574,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("yolov8 does not support context parallelism")
     if request.task != "image_to_boxes":
         raise ValueError("yolov8 supports only task=image_to_boxes")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("yolov8 does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization is not None and quantization not in fp8.SUPPORTED:
+        raise NotImplementedError(
+            f"yolov8 supports quantization {list(fp8.SUPPORTED)} or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("yolov8 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -519,11 +587,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model_dir = Path(request.model_dir)
     checkpoint = Checkpoint.open(model_dir)
     raw = describe_checkpoint(checkpoint)
+    precision = str(request.precision).lower()
+    quant = None
+    if quantization is not None:
+        quant = fp8.quant_context(model_dir, raw, checkpoint, quantization, precision=precision)
     plan, runtime = _build_engine(
         raw,
         checkpoint,
-        str(request.precision).lower(),
+        precision,
         bool(request.verbose),
+        quant,
     )
     writer.set_header(family="yolov8", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

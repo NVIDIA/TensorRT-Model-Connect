@@ -2,9 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Optional native dependency provisioning. Model builds never acquire dependencies.
-option(TRTMC_ENABLE_EDGELLM "Install the pinned native Edge-LLM SDK and builder" OFF)
+option(TRTMC_ENABLE_EDGELLM "Install the pinned native Edge-LLM SDK" OFF)
+# Pick the release before validating optional components. Native-only builds
+# leave the release unset and never provision an SDK.
+if(TRTMC_ENABLE_EDGELLM AND NOT DEFINED TRTMC_EDGELLM_RELEASE)
+  set(TRTMC_EDGELLM_RELEASE "0.12.0")
+endif()
+set(_edge_012_releases "0.12.0" "0.12.1")
+if(TRTMC_EDGELLM_POLICY_SDK AND (NOT TRTMC_ENABLE_EDGELLM OR NOT TRTMC_EDGELLM_RELEASE IN_LIST _edge_012_releases))
+  message(FATAL_ERROR "TRTMC_EDGELLM_POLICY_SDK requires TRTMC_ENABLE_EDGELLM=ON and a supported 0.12 SDK release")
+endif()
 if(NOT TRTMC_ENABLE_EDGELLM)
   return()
+endif()
+# A Conan toolchain may provide a normal variable rather than a cache entry.
+set(TRTMC_EDGELLM_RELEASE "${TRTMC_EDGELLM_RELEASE}" CACHE STRING "Edge-LLM SDK release for this build" FORCE)
+set_property(CACHE TRTMC_EDGELLM_RELEASE PROPERTY STRINGS "0.11.0" ${_edge_012_releases})
+if(TRTMC_EDGELLM_RELEASE IN_LIST _edge_012_releases)
+  include("${CMAKE_CURRENT_LIST_DIR}/0.12/Provider.cmake")
+  return()
+elseif(NOT TRTMC_EDGELLM_RELEASE STREQUAL "0.11.0")
+  message(FATAL_ERROR "Unsupported TRTMC_EDGELLM_RELEASE: ${TRTMC_EDGELLM_RELEASE}")
 endif()
 if(CMAKE_CROSSCOMPILING)
   message(FATAL_ERROR "Edge-LLM cross compilation is not supported")

@@ -1,0 +1,16 @@
+{
+  "name": "edgetam-hf-fp16",
+  "hf_id": "yonigozlan/EdgeTAM-hf",
+  "hf_revision": "c266ce53b3fc00f0f495b583f6a116c4e57f53bb",
+  "bundle": "edgetam-hf-fp16.bundle",
+  "family": "edgetam_video",
+  "task": "frames_points_to_mask_tracks",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "edgetam-hf-fp16",
+      "premerge": true
+    }
+  ]
+}

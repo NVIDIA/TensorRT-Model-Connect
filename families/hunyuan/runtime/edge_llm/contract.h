@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "trtmc/internal/config.h"
 #include "trtmc/task.h"
 
 #include <cmath>
@@ -12,8 +13,6 @@
 #include <string>
 
 namespace trtmc::hunyuan::edge_llm {
-
-inline constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
 
 /// Return whether an artifact is a normalized file below one of the two Edge roots.
 inline bool safe_artifact_path(const std::string& name) {
@@ -50,7 +49,7 @@ inline void validate_capacity(int prompt_tokens, int input_limit, int capacity,
                               std::int64_t generated_tokens) {
     if (prompt_tokens <= 0 || prompt_tokens > input_limit || generated_tokens <= 0 ||
         generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens)
-        throw std::invalid_argument("Hunyuan Edge prompt and generation exceed bundle capacity");
+        throw internal::ConfigError("Hunyuan Edge prompt and generation exceed bundle capacity");
 }
 
 } // namespace trtmc::hunyuan::edge_llm

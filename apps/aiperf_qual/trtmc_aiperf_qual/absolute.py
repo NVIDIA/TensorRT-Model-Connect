@@ -34,8 +34,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from . import cancel, execution, gold_metrics, noninferiority
 from .aiperf_runner import run_aiperf
-from .config import Environment
-from .judge import light
+from .config import ConfigError, Environment
+from .judge import CPU_REFERENCE_TIMING, light
 from .services import serving_replicas
 from .suites import SELECTION_SEED, build_suite, request_sha
 
@@ -190,6 +190,8 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
             samples = _fitted(model, samples, int(item.get("min_new_tokens", 16)))
         if item.get("pair_format"):  # reranking pairs on an encoder bundle: the shipped length decides
             samples = _pairs_fitted(model, samples, str(item["pair_format"]))
+        if item.get("max_audio_seconds"):  # clips longer than the bundle accepts: dropped for both sides
+            samples = _audio_fitted(environment, samples, float(item["max_audio_seconds"]))
         return [{"task": sample.get("task", suite.name), "gold": sample.get("label"), "sample_id": sample["sample_id"],
                  "request": sample["request"], "request_sha": sample["request_sha"],
                  **{key: sample[key] for key in ("cluster", "series") if key in sample}} for sample in samples]
@@ -198,6 +200,33 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
     chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)),
                       selection_environment(environment, model, item))
     return [{"task": problem.task, "gold": problem.ground_truth} for problem in chosen]
+
+
+def _audio_fitted(environment: Environment, samples: Sequence[Mapping[str, Any]],
+                  seconds: float) -> list[dict[str, Any]]:
+    """Samples whose ``audio_path`` clip lasts at most ``seconds`` (the bundle's stated limit); the others are
+    dropped for both sides, as ``fit_prompt`` drops prompts the bundle cannot hold."""
+    import base64
+    import io
+
+    import soundfile
+
+    root = environment.media_root()
+    kept = []
+    for sample in samples:
+        media = (sample["request"].get("audio_path") or {}).get("$file") if isinstance(
+            sample["request"].get("audio_path"), Mapping) else None
+        if media is None:
+            source: Any = str(sample["request"].get("audio_path"))
+        elif "b64" in media:
+            source = io.BytesIO(base64.b64decode(media["b64"]))
+        else:
+            if root is None:
+                raise ConfigError("max_audio_seconds needs the media store (media_root or hf_datasets_cache)")
+            source = str(root / media["sha256"][:2] / f"{media['sha256']}{media['suffix']}")
+        if soundfile.info(source).duration <= seconds:
+            kept.append(dict(sample))
+    return kept
 
 
 def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_new: int) -> list[dict[str, Any]]:
@@ -214,7 +243,9 @@ def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_
     kept = []
     for sample in samples:
         request = dict(sample["request"])
-        budget = length - len(tokenizer(str(request.get("prompt", "")), add_special_tokens=True)["input_ids"]) - 8
+        budget = length - len(tokenizer(
+            str(request.get("prompt") or request.get("source_text") or ""),
+            add_special_tokens=True)["input_ids"]) - 8
         if budget < min_new:
             continue
         request["max_new_tokens"] = min(int(request.get("max_new_tokens", budget)), budget)
@@ -349,10 +380,12 @@ def _suite_side(environment: Environment, service: Mapping[str, Any], model: Map
         body = json.loads(record["responses"][-1]["text"])
         key = request_sha(record["payload"]["request"])
         by_request[key] = body.get("trtmc_observation") or {}
-        if item.get("postprocess"):
+        if item.get("postprocess") or bool((item.get("gate") or {}).get("keep_artifacts")):
             by_request[key]["artifact_directory"] = str(Path(service["records"]).parent / "scratch" / body["id"])
-        timing_by_request[key] = {"model_call_ms": float((body.get("trtmc_timing") or {}).get("model_call_ms", 0)),
-                                  "completion_tokens": by_request[key].get("output_tokens")}
+        timing = body.get("trtmc_timing") or {}
+        timing_by_request[key] = {"model_call_ms": float(timing.get("model_call_ms", 0)),
+                                  "completion_tokens": by_request[key].get("output_tokens"),
+                                  **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     observations = {index: by_request[problem["request_sha"]] for index, problem in enumerate(problems)
                     if problem["request_sha"] in by_request}
     found = {index: timing_by_request[problem["request_sha"]] for index, problem in enumerate(problems)
@@ -517,8 +550,8 @@ def failed_reason(raw_records: Sequence[Mapping[str, Any]], count: int) -> str:
     return f"{count} requests failed: {str(message)[:300]}"
 
 
-def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, float]]:
-    """Per problem: the server's model-call time and token counts (from the OpenAI response body)."""
+def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, Any]]:
+    """Read each problem's model-call time, token counts, and optional reference device."""
     found = {}
     for record in raw_records:
         for response in record.get("responses") or []:
@@ -530,9 +563,10 @@ def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int]
             if timing.get("model_call_ms") is not None:
                 metadata = record["metadata"]
                 position = indices[metadata["conversation_id"]] if indices is not None else int(metadata["session_num"])
-                found[position] = {
-                    "model_call_ms": float(timing["model_call_ms"]), "prompt_tokens": usage.get("prompt_tokens"),
-                    "completion_tokens": usage.get("completion_tokens")}
+                found[position] = {"model_call_ms": float(timing["model_call_ms"]),
+                                   "prompt_tokens": usage.get("prompt_tokens"),
+                                   "completion_tokens": usage.get("completion_tokens"),
+                                   **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     return found
 
 
@@ -548,15 +582,17 @@ def workload_perf(candidate: Mapping[int, Mapping[str, Any]], native: Mapping[in
     # The TRTMC backend does not count prompt tokens (0): the native side's count.
     prompts = [theirs_item.get("prompt_tokens") or item.get("prompt_tokens") for item, theirs_item in pairs]
     prompts = [value for value in prompts if value]
-    return {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
-            "speedup": round(theirs / mine, 3) if mine else None,
-            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white",
-            "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    result = {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
+              "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    if any(item.get("reference_device") == "cpu" for item in native.values()):
+        return {**result, "light": "white", "note": CPU_REFERENCE_TIMING}
+    return {**result, "speedup": round(theirs / mine, 3) if mine else None,
+            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white"}
 
 
 NO_ANSWER = "(no TRTMC answer)"
 # Corpus metrics where a missing TRTMC output scores as an empty one (an empty transcript or translation).
-EMPTY_ANSWERS = {"wer": {"text": ""}, "chrf": {"text": ""}}
+EMPTY_ANSWERS = {"wer": {"text": ""}, "cer": {"text": ""}, "chrf": {"text": ""}}
 
 
 def _unanswered_note(count: int, candidate: Mapping[str, Any]) -> str:
@@ -895,8 +931,12 @@ def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any
 
 def keeps_artifacts(model: Mapping[str, Any]) -> bool:
     """A benchmark reads the output files the servers write (their scratch is then kept)."""
-    return any(item.get("postprocess") or item.get("metric") in gold_metrics.ARTIFACT_METRICS
-               for item in model.get("absolute", []))
+    return any(
+        item.get("postprocess")
+        or item.get("metric") in gold_metrics.ARTIFACT_METRICS
+        or bool((item.get("gate") or {}).get("keep_artifacts"))
+        for item in model.get("absolute", [])
+    )
 
 
 def run_native(environment: Environment, model: Mapping[str, Any], python: str, plans: Mapping[str, Sequence],
@@ -1126,8 +1166,9 @@ def entries(model: Mapping[str, Any], plans: Mapping[str, Sequence], candidate: 
                           (("native", native.get("replicas", 1)), ("TRTMC", candidate_replicas)) if copies > 1]
             concurrent += ["both sides answered at once"] if concurrent_sides else []
             if concurrent and entry.get("workload_perf", {}).get("pairs"):
-                entry["workload_perf"] = {**entry["workload_perf"], "light": "white",
-                                          "note": f"{'; '.join(concurrent)}: model-call times are not comparable"}
+                perf = entry["workload_perf"]
+                note = perf.get("note") or f"{'; '.join(concurrent)}: model-call times are not comparable"
+                entry["workload_perf"] = {**perf, "light": "white", "note": note}
             entry["candidate_replicas"], entry["candidate_mps"] = candidate_replicas, candidate_mps
             if concurrent_sides:
                 entry["sides_concurrent"] = True

@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/encodec/reference/adapter.py
+  requirements: families/encodec/tests/requirements.txt
+  options: {sample_rate: 24000, bandwidth: 6.0}
+
+absolute: [encodec_audio_parity]
+benchmarks:
+  encodec_audio_parity:
+    suite: encodec-audio-parity
+    metric: audio_parity
+    gate: {min_duration_ratio: 0.99, max_duration_ratio: 1.01, min_rms_ratio: 0.9,
+           max_rms_ratio: 1.1, max_log_spectral_distance: 1.0}
+    suite_definition:
+      suite: encodec-librispeech-24k-20
+      version: 1
+      source:
+        kind: aiperf_public
+        dataset: librispeech
+        label_column: text
+        cluster_column: speaker_id
+        one_per_cluster: true
+        audio_sample_rate: 24000
+      selection: {method: seeded, count: 20}
+      fields: {audio: audio_path}
+performance:
+  suite: {from_benchmark: encodec-audio-parity}

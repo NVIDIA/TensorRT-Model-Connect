@@ -1,0 +1,4 @@
+transformers==5.19.0
+torch>=2.11
+torchvision>=0.27
+Pillow==13.0.0

@@ -22,6 +22,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import check_not_quantized, configure_fp8_build, create_quant_context
 
 
 if TYPE_CHECKING:
@@ -178,11 +179,28 @@ def _weights(checkpoint: Checkpoint, dtype: np.dtype) -> dict[str, np.ndarray]:
     return result
 
 
-def _conv(network, tensor, weights, prefix: str, dtype, *, stride: int = 1, padding=None):
+def _projection_fold(checkpoint: Checkpoint, prefix: str) -> tuple[np.ndarray, np.ndarray]:
+    """float32 weight and bias of a convolution, batch norm folded in (FP8 quantization input).
+
+    ``prefix`` names a batch-normed convolution or a residual block's ``<block>.conv2d``.
+    """
+    if prefix.endswith(".conv2d"):
+        return checkpoint.tensor(f"{prefix}.weight"), checkpoint.tensor(f"{prefix}.bias")
+    return _fold(checkpoint, prefix, np.float32)
+
+
+def _conv(
+    network, tensor, weights, prefix: str, dtype, *, stride: int = 1, padding=None, quant=None
+):
     weight = weights[f"{prefix}.weight"]
     kernel = (int(weight.shape[2]), int(weight.shape[3]))
     pad = _SAME_PADDING[kernel] if padding is None else padding
     vertical, horizontal = (pad, pad) if isinstance(pad, int) else pad
+    if quant is not None and quant.should_quantize(prefix):
+        layer = quant.convolution(
+            network, tensor, prefix, stride=(stride, stride), padding=(vertical, horizontal)
+        )
+        return graph.relu(network, layer.get_output(0))
     layer = network.add_convolution_nd(
         tensor,
         num_output_maps=int(weight.shape[0]),
@@ -197,17 +215,17 @@ def _conv(network, tensor, weights, prefix: str, dtype, *, stride: int = 1, padd
     return graph.relu(network, layer.get_output(0))
 
 
-def _chain(network, tensor, weights, prefix: str, dtype):
+def _chain(network, tensor, weights, prefix: str, dtype, quant=None):
     step = 0
     while f"{prefix}.{step}.weight" in weights:
-        tensor = _conv(network, tensor, weights, f"{prefix}.{step}", dtype)
+        tensor = _conv(network, tensor, weights, f"{prefix}.{step}", dtype, quant=quant)
         step += 1
     if step == 0:
         raise ValueError(f"Inception-ResNet-v2 {prefix} has no convolutions")
     return tensor
 
 
-def _strided_chain(network, tensor, weights, prefix: str, dtype):
+def _strided_chain(network, tensor, weights, prefix: str, dtype, quant=None):
     """A chain whose final convolution carries the stride and pads zero."""
     steps = 0
     while f"{prefix}.{steps}.weight" in weights:
@@ -216,27 +234,36 @@ def _strided_chain(network, tensor, weights, prefix: str, dtype):
         last = step == steps - 1
         tensor = _conv(
             network, tensor, weights, f"{prefix}.{step}", dtype,
-            stride=2 if last else 1, padding=0 if last else None,
+            stride=2 if last else 1, padding=0 if last else None, quant=quant,
         )
     return tensor
 
 
-def _residual_block(network, tensor, weights, prefix: str, factor: float, dtype, *, activate: bool):
-    """Concatenated branches, a biased 1x1 projection, then a scaled add."""
-    branches = [_conv(network, tensor, weights, f"{prefix}.branch0", dtype)]
+def _residual_block(
+    network, tensor, weights, prefix: str, factor: float, dtype, *, activate: bool, quant=None
+):
+    """Concatenated branches, a biased 1x1 projection, then a scaled add.
+
+    In an FP8 build the branches share one Quantize of the block input; the residual add
+    still reads the fp16 block input.
+    """
+    branches = [_conv(network, tensor, weights, f"{prefix}.branch0", dtype, quant=quant)]
     for index in (1, 2):
         name = f"{prefix}.branch{index}"
         if f"{name}.0.weight" in weights:
-            branches.append(_chain(network, tensor, weights, name, dtype))
+            branches.append(_chain(network, tensor, weights, name, dtype, quant))
     merged = graph.concatenate(network, branches)
     projection = weights[f"{prefix}.conv2d.weight"]
-    layer = network.add_convolution_nd(
-        merged,
-        num_output_maps=int(projection.shape[0]),
-        kernel_shape=(1, 1),
-        kernel=trt.Weights(np.ascontiguousarray(projection, dtype=dtype)),
-        bias=trt.Weights(np.ascontiguousarray(weights[f"{prefix}.conv2d.bias"], dtype=dtype)),
-    )
+    if quant is not None and quant.should_quantize(f"{prefix}.conv2d"):
+        layer = quant.convolution(network, merged, f"{prefix}.conv2d", stride=(1, 1), padding=(0, 0))
+    else:
+        layer = network.add_convolution_nd(
+            merged,
+            num_output_maps=int(projection.shape[0]),
+            kernel_shape=(1, 1),
+            kernel=trt.Weights(np.ascontiguousarray(projection, dtype=dtype)),
+            bias=trt.Weights(np.ascontiguousarray(weights[f"{prefix}.conv2d.bias"], dtype=dtype)),
+        )
     if layer is None:
         raise RuntimeError("TensorRT rejected an Inception-ResNet-v2 projection")
     scaled = graph.scale(network, layer.get_output(0), factor, dtype=dtype)
@@ -244,26 +271,45 @@ def _residual_block(network, tensor, weights, prefix: str, factor: float, dtype,
     return graph.relu(network, summed) if activate else summed
 
 
-def _mixed_5b(network, tensor, weights, dtype):
-    branch0 = _conv(network, tensor, weights, "mixed_5b.branch0", dtype)
-    branch1 = _chain(network, tensor, weights, "mixed_5b.branch1", dtype)
-    branch2 = _chain(network, tensor, weights, "mixed_5b.branch2", dtype)
-    branch3 = graph.average_pool(network, tensor, kernel=3, stride=1, padding=1)
-    branch3 = _conv(network, branch3, weights, "mixed_5b.branch3.1", dtype)
+def _pool_source(network, tensor, first: str, quant):
+    """The pooling branch input: the dequantized block input when ``first`` is FP8.
+
+    The pooling branch then reads the same FP8 copy as the convolutions, so the block
+    input is quantized once.
+    """
+    if quant is not None and quant.should_quantize(first):
+        return quant.dequantized_input(network, tensor, first)
+    return tensor
+
+
+def _mixed_5b(network, tensor, weights, dtype, quant=None):
+    branch0 = _conv(network, tensor, weights, "mixed_5b.branch0", dtype, quant=quant)
+    branch1 = _chain(network, tensor, weights, "mixed_5b.branch1", dtype, quant)
+    branch2 = _chain(network, tensor, weights, "mixed_5b.branch2", dtype, quant)
+    pooled = _pool_source(network, tensor, "mixed_5b.branch0", quant)
+    branch3 = graph.average_pool(network, pooled, kernel=3, stride=1, padding=1)
+    branch3 = _conv(network, branch3, weights, "mixed_5b.branch3.1", dtype, quant=quant)
     return graph.concatenate(network, [branch0, branch1, branch2, branch3])
 
 
-def _reduction(network, tensor, weights, prefix: str, dtype):
+def _reduction(network, tensor, weights, prefix: str, dtype, quant=None):
     """Strided branches beside a strided max pool."""
     if f"{prefix}.branch0.weight" in weights:
-        branches = [_conv(network, tensor, weights, f"{prefix}.branch0", dtype, stride=2, padding=0)]
+        first = f"{prefix}.branch0"
+        branches = [
+            _conv(network, tensor, weights, first, dtype, stride=2, padding=0, quant=quant)
+        ]
     else:
-        branches = [_strided_chain(network, tensor, weights, f"{prefix}.branch0", dtype)]
+        first = f"{prefix}.branch0.0"
+        branches = [_strided_chain(network, tensor, weights, f"{prefix}.branch0", dtype, quant)]
     index = 1
     while f"{prefix}.branch{index}.0.weight" in weights:
-        branches.append(_strided_chain(network, tensor, weights, f"{prefix}.branch{index}", dtype))
+        branches.append(
+            _strided_chain(network, tensor, weights, f"{prefix}.branch{index}", dtype, quant)
+        )
         index += 1
-    branches.append(graph.max_pool(network, tensor, kernel=3, stride=2, padding=0))
+    pooled = _pool_source(network, tensor, first, quant)
+    branches.append(graph.max_pool(network, pooled, kernel=3, stride=2, padding=0))
     return graph.concatenate(network, branches)
 
 
@@ -272,6 +318,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -284,6 +331,16 @@ def _build_engine(
     weights = _weights(checkpoint, numpy_dtype)
     if weights["classifier.weight"].shape[0] != config["num_classes"]:
         raise ValueError("Inception-ResNet-v2 classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        quant = create_quant_context(
+            config,
+            groups,
+            checkpoint,
+            lambda prefix: _projection_fold(checkpoint, prefix),
+            quantization,
+            precision=precision,
+        )
 
     height = config["image_height"]
     width = config["image_width"]
@@ -305,6 +362,7 @@ def _build_engine(
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -322,29 +380,30 @@ def _build_engine(
             continue
         hidden = _conv(network, hidden, weights, name, numpy_dtype, stride=stride, padding=padding)
 
-    hidden = _mixed_5b(network, hidden, weights, numpy_dtype)
+    hidden = _mixed_5b(network, hidden, weights, numpy_dtype, quant)
     for index in range(groups["repeat"]):
         hidden = _residual_block(
             network, hidden, weights, f"repeat.{index}",
-            _GROUP_SCALE["repeat"], numpy_dtype, activate=True,
+            _GROUP_SCALE["repeat"], numpy_dtype, activate=True, quant=quant,
         )
-    hidden = _reduction(network, hidden, weights, "mixed_6a", numpy_dtype)
+    hidden = _reduction(network, hidden, weights, "mixed_6a", numpy_dtype, quant)
     for index in range(groups["repeat_1"]):
         hidden = _residual_block(
             network, hidden, weights, f"repeat_1.{index}",
-            _GROUP_SCALE["repeat_1"], numpy_dtype, activate=True,
+            _GROUP_SCALE["repeat_1"], numpy_dtype, activate=True, quant=quant,
         )
-    hidden = _reduction(network, hidden, weights, "mixed_7a", numpy_dtype)
+    hidden = _reduction(network, hidden, weights, "mixed_7a", numpy_dtype, quant)
     for index in range(groups["repeat_2"]):
         hidden = _residual_block(
             network, hidden, weights, f"repeat_2.{index}",
-            _GROUP_SCALE["repeat_2"], numpy_dtype, activate=True,
+            _GROUP_SCALE["repeat_2"], numpy_dtype, activate=True, quant=quant,
         )
     # The trailing block adds its branch unscaled and does not activate.
     hidden = _residual_block(
-        network, hidden, weights, "block8", _FINAL_BLOCK_SCALE, numpy_dtype, activate=False
+        network, hidden, weights, "block8", _FINAL_BLOCK_SCALE, numpy_dtype, activate=False,
+        quant=quant,
     )
-    hidden = _conv(network, hidden, weights, "conv2d_7b", numpy_dtype)
+    hidden = _conv(network, hidden, weights, "conv2d_7b", numpy_dtype, quant=quant)
 
     shape = hidden.shape
     hidden = graph.global_average_pool(network, hidden, int(shape[2]), int(shape[3]))
@@ -392,8 +451,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_inception_resnet does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_inception_resnet supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_inception_resnet does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_inception_resnet supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_inception_resnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -401,11 +463,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     # Class identity is checkpoint-owned; an absent vocabulary stays unknown.
     vocabulary_id = raw.get("vocabulary_id", "")

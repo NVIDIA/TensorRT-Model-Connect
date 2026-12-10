@@ -6,7 +6,11 @@
 
 #include "families/qwen3_5/runtime/edge_llm/contract.h"
 
+#ifdef TRTMC_QWEN35_EDGE_012
+#include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
+#else
 #include <edgellm/cpp/runtime/llmRuntimeUtils.h>
+#endif
 
 namespace trtmc::qwen3_5::edge_llm {
 
@@ -18,6 +22,9 @@ inline trt_edgellm::rt::LLMGenerationRequest make_request(const std::string& pro
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
+#ifdef TRTMC_QWEN35_EDGE_0121
+    request.requests.front().repetitionPenalty = config.repetition_penalty;
+#endif
     auto& message = request.requests.front().messages.emplace_back();
     message.role = "user";
     if (has_image)

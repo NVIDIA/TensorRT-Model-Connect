@@ -1,0 +1,5 @@
+AFMoE tokenizer split patterns come from the Arcee AI Trinity-Mini checkpoint:
+https://huggingface.co/arcee-ai/Trinity-Mini/tree/e7fa016763d03089ab547c9ee19044980073669b
+
+The checkpoint provides those materials under the OpenMDW License Agreement,
+version 1.1. See OPENMDW_LICENSE.txt for the agreement.

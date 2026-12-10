@@ -60,7 +60,14 @@ class DatasetFixture final : public IModel,
             tasks.push_back(bind<ITextTranslation>(*this, fields_for(ITextTranslation::kTask)));
         return tasks;
     }
-    TextResult run(const ImagesTextToTextRequest&, ConfigView) override {
+    TextResult run(const ImagesTextToTextRequest& input, ConfigView) override {
+        for (const auto& message : input.messages)
+            for (const auto& part : message.parts)
+                if (std::holds_alternative<ImageView>(part)) {
+                    TextResult result;
+                    result.text = "image received";
+                    return result;
+                }
         throw std::logic_error("dataset must select the bound text-only Task before execution");
     }
     TextResult run(const ConditionalTextGenerationRequest& input, ConfigView config) override {

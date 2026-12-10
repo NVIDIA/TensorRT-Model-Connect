@@ -196,7 +196,22 @@ def test_gemma4_per_layer_tables_preserve_original_token_rows(tmp_path):
         "quantization": {"quant_algo": "NVFP4", "group_size": 16, "kv_cache_quant_algo": "FP8"}}))
     raw = {"enable_moe_block": True,
            "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}}
-    validate_source(tmp_path, raw, readers)  # A sidecar alone does not quantize KV.
+    from families.gemma.gemma4_quant import prepared_fp8_cache, prepared_target_precision
+
+    validate_source(tmp_path, raw, readers)
+    assert not prepared_fp8_cache(raw, release_012=True)  # Sidecar alone is insufficient.
+    grouped = {**raw, "quantization_config": {
+        **raw["quantization_config"], "config_groups": {"group_0": {}},
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"}}}
+    assert prepared_fp8_cache(grouped, release_012=True)
+    assert not prepared_fp8_cache(grouped, release_012=False)
+    # JetSpec is new to 0.12. Missing offload must not change its native target.
+    assert prepared_target_precision(grouped, variant="jetspec", release_012=False) == (True, True)
+    assert prepared_target_precision(grouped, variant=None, release_012=False) == (False, False)
+    assert prepared_target_precision(grouped, variant=None, release_012=True) == (True, True)
+    grouped["quantization_config"]["kv_cache_scheme"]["num_bits"] = 4
+    with pytest.raises(NotImplementedError, match="E4M3"):
+        prepared_fp8_cache(grouped, release_012=True)
     for name in ("model.layers.0.self_attn.k_proj.k_scale",
                  "model.layers.0.self_attn.q_proj.weight_scale"):
         with pytest.raises(NotImplementedError, match="attention quantization|routed experts only"):
@@ -206,11 +221,12 @@ def test_gemma4_per_layer_tables_preserve_original_token_rows(tmp_path):
             per_layer_embedding(packed, index, width)
 
 
-def test_gemma4_vision_spatial_rope_keeps_axes_independent():
+@pytest.mark.parametrize("rope_type", ["default", "axial"])
+def test_gemma4_vision_spatial_rope_keeps_axes_independent(rope_type):
     import numpy as np
     from families.gemma.gemma4_vision import spatial_rope_tables
 
-    raw = {"head_dim": 8, "rope_parameters": {"rope_type": "default", "rope_theta": 100.0}}
+    raw = {"head_dim": 8, "rope_parameters": {"rope_type": rope_type, "rope_theta": 100.0}}
     cos, sin = spatial_rope_tables(raw, 4)
     angles = np.arange(-1, 4)[:, None] * np.array([1, 0.1])
     expected = np.concatenate((angles, angles), axis=-1)
@@ -307,6 +323,47 @@ def test_gemma4_audio_frontend_rejects_unmapped_configuration(tmp_path, metadata
     (tmp_path / "processor_config.json").write_text(json.dumps({"feature_extractor": metadata}))
     with pytest.raises((ValueError, NotImplementedError)):
         frontend_constants(tmp_path, raw, 2048)
+
+
+def test_e2b_fp8_backbone_preserves_ple_and_requires_all_static_scales(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from families.gemma.edge_llm.standalone import checkpoint_quantization
+    from families.gemma.gemma4_quant import validate_source
+
+    text = {"model_type": "gemma4_text", "hidden_size": 1536, "num_hidden_layers": 35,
+            "num_kv_shared_layers": 20, "hidden_size_per_layer_input": 256}
+    fmt = {"dynamic": False, "num_bits": 8, "type": "float"}
+    exclude = ["lm_head", "model.audio_tower*", "model.embed_audio*", "model.embed_vision*",
+               "model.language_model.per_layer_model_projection", "model.vision_tower*"]
+    quant = {"quant_method": "modelopt", "quant_algo": "FP8", "ignore": exclude,
+             "config_groups": {"group_0": {"weights": fmt, "input_activations": fmt,
+                                           "targets": ["Linear"]}}}
+    source = {"model_type": "gemma4", "text_config": text, "quantization_config": quant}
+    sidecar = {"quant_algo": "FP8", "kv_cache_quant_algo": None, "exclude_modules": exclude}
+    path = tmp_path / "hf_quant_config.json"
+    path.write_text(json.dumps({"quantization": sidecar}))
+    assert checkpoint_quantization(source, tmp_path, None, "0.12.1") == "fp8"
+    with pytest.raises(ValueError):
+        checkpoint_quantization(source, tmp_path, None, "0.12.0")
+    # KV quantization is separate: a sidecar must not silently change the cache.
+    path.write_text(json.dumps({"quantization": {**sidecar, "kv_cache_quant_algo": "FP8"}}))
+    with pytest.raises(ValueError):
+        checkpoint_quantization(source, tmp_path, None, "0.12.1")
+    path.write_text(json.dumps({"quantization": sidecar}))
+    tensors = {}
+    for i in range(35):
+        for op in ("mlp.down_proj", "mlp.gate_proj", "mlp.up_proj", "per_layer_input_gate",
+                   "per_layer_projection", "self_attn.o_proj", "self_attn.q_proj",
+                   *(("self_attn.k_proj", "self_attn.v_proj") if i < 15 else ())):
+            for suffix in ("weight", "weight_scale", "input_scale"):
+                tensors[f"model.language_model.layers.{i}.{op}.{suffix}"] = None
+    readers = SimpleNamespace(tensor_map=tensors)
+    validate_source(tmp_path, {**source, **text}, readers)
+    del tensors["model.language_model.layers.0.per_layer_projection.input_scale"]
+    with pytest.raises(ValueError, match="complete calibrated decoder projection layout"):
+        validate_source(tmp_path, {**source, **text}, readers)
 
 
 def test_dense_nvfp4_source_keeps_activation_scales_and_rejects_unmapped_cache(tmp_path):

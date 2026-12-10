@@ -97,12 +97,15 @@ and do not imply that CI executes the paired cases.
 
 ### Qwen3.6 / Qwen3.8 Edge-LLM execution
 
-The family owns ordinary original-weight FP16 TP2, ordinary mixed-NVFP4 TP1,
-and explicit DSpark/DFlash2 ONNX execution through the optional Edge-LLM 0.11.0
-SDK. Use `trtmc qwen3_8 build MODEL -o model.bundle`; offline help and options
-use the existing [family CLI protocol](../extend/family-cli.md), not shared
-parser extensions. For a pair, add `--execution-variant dspark` or `dflash` and
-`--companion draft=/path/to/draft`.
+Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default;
+to select 0.12.1 during migration, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The family-owned
+routes include original and prepared dense 27B checkpoints. Use the
+[family CLI](../extend/family-cli.md) to select a companion explicitly:
+`--execution-variant dspark|dflash|dflash_tree|domino|domino_tree` and
+`--companion draft=/path/to/draft`. DFlash2 tree and Domino are 0.12 Edge routes;
+Domino and DFlash2 tree support greedy decoding only. See the
+[0.12 recipe and validation scope](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/qwen3_8/edge_llm/README.md#opt-in-to-edge-llm-012).
+A mapped route is not an accuracy qualification.
 
 An ordinary build (no `--execution-variant`) of a checkpoint that carries MTP
 weights builds only the base engine. Add `--mtp-seq-len N` (N >= 2: one real
@@ -117,13 +120,13 @@ or accuracy qualification. For MTP, use `--execution-variant mtp` without an
 external companion. Prepared checkpoint metadata must match the owning recipe;
 Model Connect does not calibrate or quantize weights during this integration.
 
-Local text requests include exact independent FP32 matches, with separate
-quality failures retained. Qwen3.8 original single-image passed; ordered-image
+For the earlier **0.11** runs, local text requests included exact independent FP32
+matches, with separate quality failures retained. Qwen3.8 original single-image passed; ordered-image
 and video accuracy failed. Mixed-NVFP4
 ordinary and both paired raw-text profiles build and run, matching direct Edge
 exactly, but fail the independent FP32 NED gate. Accuracy failures remain
 executable and are not described as fully qualified. Original-weight speculative
-execution and batch-8 MTP remain outside this adapter's mapped scope.
+execution and batch-8 MTP were not validated by those 0.11 results.
 
 Provision the [native SDK](../user-guides/configure-runtime.md#optional-native-edge-llm-sdk).
 See the [owning recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/qwen3_8/edge_llm/README.md)
@@ -136,8 +139,8 @@ profile results do not imply registered CI or catalog-wide qualification.
 Without compatible Edge offload, the owner constructs TensorRT graphs directly
 and runs them through the Model Connect C++ runtime, without native ONNX export.
 Prepared source quantization and exported FP8 KV scales are preserved. Native
-paths cover ordinary text/media, embedded MTP, complete DSpark/DFlash2 companions,
-and original FP16 TP2; they do not silently substitute target-only decoding.
+paths cover ordinary text/media, embedded MTP, DSpark, DFlash2 chain/tree,
+Domino chain/tree, and original FP16 TP2. Paired builds do not substitute target-only decoding.
 
 Exact full-checkpoint and small integration results are distinguished in the
 [family recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/qwen3_8/edge_llm/README.md#native-fallback).
@@ -166,6 +169,14 @@ warms the MTP cache for a whole chunk in one call.
 are 0, a power of two below 64, or a multiple of 64. Each extra engine carries
 its own copy of the weights, so it adds to the bundle size and build time.
 Bundles built before this engine existed still load and prefill token by token.
+
+When the decode and prefill engines' weights do not both fit in 80% of the GPU
+memory (a 27B FP16 checkpoint on a 128 GB unified-memory GPU), an ordinary
+TP1 text bundle with chunked prefill and no MTP ships only `prefill_engine.plan`
+(`decoder_engine_layout: "chunked"`). It also decodes, one row per call.
+Older runtimes reject this layout. For ordinary native text decoding with either
+layout, the prompt must fit the KV cache (`--max-sequence-length`).
+Generation stops when the cache is full; neither layout discards prompt rows.
 
 ### Nemotron-H Edge-LLM execution
 
@@ -231,15 +242,13 @@ family's options. `trtmc internvl build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-The InternVL family can offload the recorded original-source InternVL3
-1B/2B/8B HF configurations on native x86 SM80 and 14B on native x86 SM120 to the
-pinned Edge-LLM 0.10.1 SDK. These FP16, batch-one, TP-one profiles have historical
-local public/direct/HF qualification; this is not catalog-wide or fresh-head CI
-qualification. The existing 2B/8B image-health test reads actual Edge visual
-features through a small family-owned test helper without changing its gates.
-Quantized sources, InternVL3.5, and multi-image public requests are excluded.
-See the [family recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/internvl/edge_llm/README.md)
-for exact source revisions, evidence boundaries, and replay requirements.
+With Edge 0.12, InternVL3 uses the direct builder. InternVL3.5 uses the
+official ONNX exporter and native ONNX builders to preserve the decoder's
+query/key normalization. The prepared InternVL3 AWQ route requires the
+complete kernel set. These validations used a single vehicle image; they do
+not qualify arbitrary image prompts, multiple images, or every GPU. See the
+[InternVL recipe](../models-recipes/internvl-edge-llm.md) for the build flags,
+per-checkpoint results, memory limits, and native fallback.
 
 ### Optional Qwen3.5 Edge execution
 
@@ -248,9 +257,33 @@ family's options. `trtmc qwen3_5 build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-The Qwen3.5 family maps the recorded original-source dense 0.8B/2B/4B/9B
+During migration, Edge-enabled builds default to 0.12.0. To select 0.12.1,
+configure a fresh build with `-DTRTMC_EDGELLM_RELEASE=0.12.1`, then build and
+install the SDK and matching Model Connect runner. Use `--precision fp16` and
+`--edge-builder-python /absolute/path/to/python` to select matching wheel- or
+source-installed Edge tools. The interpreter does not replace the native SDK;
+inspect the resulting bundle for `edge_llm.json` to distinguish offload from
+native fallback.
+
+With **0.12.0**, the 2B, 4B and 9B ordinary FP16 text profiles, including their Base
+checkpoints, passed the short reference and the greedy/sampled release checks.
+The 4B embedded MTP profile passed the short, long greedy and input-limit
+checks. The original 4B, 9B and 27B DFlash pairs passed the measured short
+and long greedy checks with both linear and top-k-four tree decoding. Some other
+ordinary text profiles remain runnable but miss sampled quality; see the
+family recipe below for the per-checkpoint results and tested scope.
+The prepared 4B NVFP4 target and its matching NVFP4 DFlash draft use
+the direct builder on **0.12.1**. Only **0.12.0** needs the ONNX exporter
+(install the Edge Python `onnx` extra and configure
+`-DTRTMC_EDGELLM_ONNX=ON`). Native fallback preserves paired decoding without ONNX.
+For the 27B TP2 image case, the recipe also identifies a tested A100 pair
+where both Edge runners failed in prefill and MC selects native TensorRT.
+Use `--task images_text_to_text` for ordered images; the legacy single-image
+task is `vision_language_generation`.
+
+On an explicit 0.11.0 build, Qwen3.5 maps the recorded original-source dense 0.8B/2B/4B/9B
 configurations (Instruct and Base), embedded MTP, and explicit 4B/9B DFlash
-pairs to the pinned Edge-LLM 0.11.0 SDK on native x86 SM80/SM120, FP16 compute,
+pairs to Edge on native x86 SM80/SM120, FP16 compute,
 batch one. Dense 27B uses TP2 for its LLM and TP1 for its visual component.
 The SM120 route preserves admitted ModelOpt weight formats; the recorded 2B
 FP8-KV and NVFP4 LM-head component flows are checkpoint-driven.
@@ -268,6 +301,11 @@ two-frame appearance case passed Model Connect/direct parity and independent
 FP32 NED0.0; it is not a motion-quality or all-configuration qualification.
 The generic image CLI is unchanged. See the owning recipe for API boundaries.
 
+A native single-GPU Qwen3.5 bundle without MTP or a draft ships `prefill.plan`
+next to `engine.plan`. The runtime prefills text and media prompts, NVFP4
+included, up to 64 rows per call and decodes with `engine.plan`. A bundle whose
+two engines need more than 80% of the GPU memory fails to build instead.
+
 When Edge offload is unavailable or fails, this family builds with the TensorRT
 Python API and executes with the Model Connect C++ runtime. Native execution
 owns the prepared projections, FP8 KV storage, visual processing, TP2 and
@@ -279,20 +317,40 @@ results from unexecuted combinations and known quality limitations.
 
 ### Optional Qwen3.5/3.6 MoE Edge execution
 
+On Edge 0.12, original-weight requests use the ONNX exporter and native SDK
+compilers (`TRTMC_EDGELLM_ONNX=ON`) because the direct builder expects
+individual experts rather than fused weights. The documented original Qwen3.6
+35B DFlash and JetSpec pairs use separate base and draft engine roles. Packed
+checkpoints keep the direct path. If Edge preparation fails, Model Connect
+warns and builds the requested configuration through the family’s native path.
+
 `trtmc qwen3_5_moe build MODEL -o model.bundle` owns the GPTQ Qwen3.5 35B-A3B
 and NVFP4 Qwen3.6 35B-A3B routes. Its family-local options select explicit
 DFlash companions, greedy DDTree, or the documented embedded NVFP4 MTP recipe.
 Visual bundles map the existing image and video Task interfaces directly to
 Edge preprocessing and runtime APIs. Shared model selection remains unchanged.
 
-The native SDK is pinned to official Edge-LLM 0.11.0. Compatible PyPI Python
-tools are discovered automatically; a source-built installation also works,
-and matching native headers, libraries and plugins remain required.
-Builds preserve each source checkpoint's weight quantization recipe, with FP16
-compute and single-device execution. The published NVFP4 checkpoint lacks
-exported K/V scales and therefore uses FP16 KV storage; prepared sources with
-actual exported scales retain FP8 KV. Larger/original checkpoints outside the
-measured memory admission are not advertised as qualified configurations.
+To use 0.12.1 during migration, configure `-DTRTMC_ENABLE_EDGELLM=ON` and
+`-DTRTMC_EDGELLM_RELEASE=0.12.1` on the target and install matching Python
+tools from PyPI or source. The current default remains 0.12.0. A documented JetSpec pair uses
+`--execution-variant jetspec --companion draft=PATH`; a DFlash draft is not
+interchangeable with a JetSpec draft.
+
+The native fallback preserves the checkpoint recipe. For example, the mixed
+Qwen3.6 35B NVFP4 source uses FP8 projections and W4A16 experts with FP16 KV.
+The prepared Qwen3.5 122B source uses W4A4 routed experts. Its metadata
+advertises FP8 KV, but the checkpoint lacks the text K scales that Edge 0.12
+requires for FP8 KV, so the adapter selects FP16 KV. This source check is not
+a full-model validation result. In ordinary decoding with
+Qwen3.5 35B GPTQ-Int4, both 0.12 Edge execution and native TensorRT matched
+the independent packed-checkpoint reference on the tested text and image
+requests. The original Qwen3.5 35B checkpoint also matched the independent reference
+on raw text, chat and image through both the 0.12 ONNX and native routes.
+For the original Qwen3.6 35B checkpoint, use the 0.12 ONNX flow:
+its ordinary vision bundle matched the independent reference token IDs on the
+tested raw-text, chat and image requests. With the documented JetSpec draft,
+Edge ONNX also matched the original target and reference on raw text and chat.
+These measurements do not qualify other checkpoints, pairs or modalities.
 
 Runtime availability is not an accuracy claim: speculative decoding and NVFP4
 repeatability have recorded quality failures. Those routes remain executable
@@ -305,6 +363,10 @@ owns native TensorRT Python graph construction and Model Connect C++ execution,
 including prepared routed experts and media inputs. Publication errors,
 cancellation and runtime errors do not trigger this fallback. Native execution
 needs neither Edge nor ONNX.
+A native single-GPU GPTQ bundle without MTP or a draft also ships `prefill.plan`
+when two copies of the checkpoint weights fit in 80% of the GPU memory. The
+runtime then prefills text and media prompts up to 64 rows per call and decodes
+with `engine.plan`; other bundles prefill one token at a time, as before.
 The existing validation checks seed rejection on Edge and seeded request-local
 repeatability on native, retaining capacity recovery, the independent checkpoint
 reference and the unchanged accuracy gate. Native speculative mappings and
@@ -318,14 +380,10 @@ family's options. `trtmc llama build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-The Llama family owns an optional native Edge-LLM 0.10.1 route for original
-unquantized sources with FP16 compute. Recorded ordinary Llama 3.1 8B and
-3.2 1B/3B profiles use SM80; the explicit Llama 3.1 8B + EAGLE3 pair uses SM120.
-Other requests retain native behavior, and a failed explicit pair never silently
-becomes base-only decoding. Quantized Llama routes are outside this publication.
-
-These are bounded historical build/inference results, not catalog-wide support
-or an assertion that every profile is registered in CI. Passing engine payloads
-were retired; publication checks are reported separately. See the
-[family-owned recipe](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/llama/edge_llm/README.md)
-for exact revisions, capacities, controls and validation boundaries.
+With Edge 0.12, Llama supports ordinary FP16 and prepared FP8/NVFP4 routes
+for the checkpoints listed in the [Llama recipe](../models-recipes/llama-edge-llm.md).
+The measured Llama 3.1 8B EAGLE3 pair keeps its draft on native fallback; an
+explicit speculative request never silently becomes base-only decoding.
+The original Llama 3.2 1B and its prepared static FP8 checkpoint run but
+miss the arithmetic gate. See the recipe for the exact capacities,
+hardware, validation prompts, and separate historical results.

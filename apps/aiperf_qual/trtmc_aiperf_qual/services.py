@@ -54,10 +54,15 @@ def _serve_env(environment: Environment) -> dict[str, str]:
 
 
 def build_env(environment: Environment) -> dict[str, str]:
-    """Environment of bundle builds and checkpoint downloads (online, plus the environment's build_env)."""
+    """Environment of bundle builds and checkpoint downloads (online, plus the environment's build_env). The
+    runtime's build directory leads CMAKE_PREFIX_PATH: a family build that loads its own native library (BLIP's
+    FP32 kernels) finds the one the worker serves with, since the source-tree build installs no native package."""
     env = {**_serve_env(environment), **{key: str(value) for key, value in
                                          (environment.values.get("build_env") or {}).items()}}
     env.pop("HF_HUB_OFFLINE", None)
+    if environment.values.get("runtime_root"):
+        prefixes = [str(environment["runtime_root"]), *env.get("CMAKE_PREFIX_PATH", "").split(os.pathsep)]
+        env["CMAKE_PREFIX_PATH"] = os.pathsep.join(dict.fromkeys(prefix for prefix in prefixes if prefix))
     return env
 
 
@@ -81,15 +86,18 @@ def reference_python(environment: Environment, model: Mapping[str, Any]) -> str:
     """The native reference's interpreter: the serving one, or an environment that layers the model's
     ``reference.requirements`` (a file relative to the repository) on it, created once and cached."""
     reference = model.get("reference") or {}
-    if not reference.get("requirements"):
+    if not reference.get("requirements") and not reference.get("prepare"):
         return str(environment["serve_python"])
     command = [str(environment["serve_python"]), "-m", "trtmc_perf_serving", "reference-env",
-               "--requirements", str(environment.path("repo") / reference["requirements"]),
                "--root", str(environment.path("reference_env_root"))]
+    if reference.get("requirements"):
+        command += ["--requirements", str(environment.path("repo") / reference["requirements"])]
     if reference.get("build_isolation") is False:
         command.append("--no-build-isolation")
     if reference.get("prepare"):
         command += ["--prepare", str(environment.path("repo") / reference["prepare"])]
+    for path in reference.get("prepare_inputs") or ():  # what the preparation reads besides itself
+        command += ["--prepare-input", str(environment.path("repo") / path)]
     completed = subprocess.run(command, capture_output=True, text=True, env=build_env(environment),
                                cwd=environment.path("repo"), timeout=10800)
     if completed.returncode != 0:
@@ -145,6 +153,8 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
                "--manifest-root", str(repo / "families"), "--profile", model["catalog_profile"],
                "--backend", backend, "--port", str(port), "--full-observations",
                "--records", str(out / "records.jsonl"), "--scratch", str(out / "scratch")]
+    if operation := model.get("operation"):
+        command += ["--operation", operation]
     reference = model["reference"]
     if reference.get("latent_adapter"):
         command += ["--latent-replay-adapter", str(repo / reference["latent_adapter"])]
@@ -161,9 +171,13 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
             command.append("--trust-remote-code")
         if deterministic:
             command.append("--deterministic")
-        if reference.get("model"):
+        if reference.get("model_directory"):  # written into the reference environment by reference.prepare
+            if not python:
+                raise ServiceError("a reference model_directory needs the model's reference environment")
+            command += ["--reference-model", str((Path(python).parent.parent / reference["model_directory"]).resolve())]
+        elif reference.get("model"):
             command += ["--reference-model", reference["model"]]
-        if reference.get("revision"):
+        if reference.get("revision") and not reference.get("model_directory"):  # a local directory has none
             command += ["--reference-revision", str(reference["revision"])]
         if reference.get("options"):
             command += ["--reference-options", json.dumps(reference["options"])]

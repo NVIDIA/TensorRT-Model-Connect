@@ -1,0 +1,3 @@
+<start_of_turn>user
+Translate this sentence into French: The library opens at nine in the morning.<end_of_turn>
+<start_of_turn>model

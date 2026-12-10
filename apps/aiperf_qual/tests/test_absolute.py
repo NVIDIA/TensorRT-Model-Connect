@@ -135,6 +135,18 @@ def test_benchmarks_take_the_route_and_gate_of_the_catalog_request():
         _absolute(["hellaswag"], DEFINITIONS, {}, quantized=False)
 
 
+def test_a_quantized_parity_gate_replaces_the_mismatched_precision_tolerance():
+    parity = {"encoder_parity": {"suite": "encoder-parity", "metric": "vector_parity",
+                                 "gate": {"min_cosine": 0.999, "max_relative_l2": 0.02},
+                                 "mismatched_precision_gate": {"min_cosine": 0.998, "max_relative_l2": 0.04},
+                                 "quantized_gate": {"min_cosine": 0.99, "max_relative_l2": 0.15}}}
+    fp8, = _absolute(["encoder_parity"], parity, {}, quantized=True)
+    assert fp8["gate"] == {"min_cosine": 0.99, "max_relative_l2": 0.15} and "mismatched_precision_gate" not in fp8
+    fp16, = _absolute(["encoder_parity"], parity, {}, quantized=False)
+    assert fp16["gate"] == {"min_cosine": 0.999, "max_relative_l2": 0.02}
+    assert fp16["mismatched_precision_gate"] == {"min_cosine": 0.998, "max_relative_l2": 0.04}
+
+
 def test_workload_perf_compares_problems_answered_with_the_same_length():
     raw = [{"metadata": {"session_num": index},
             "responses": [{"text": '{"usage": {"prompt_tokens": 500, "completion_tokens": %d}, '
@@ -147,6 +159,47 @@ def test_workload_perf_compares_problems_answered_with_the_same_length():
     assert perf["pairs"] == 2 and perf["trtmc_p50_ms"] == 105.0 and perf["native_p50_ms"] == 55.0
     assert perf["light"] == "red" and perf["prompt_tokens_p50"] == 500
     assert absolute.workload_perf({}, native) == {"pairs": 0}
+
+
+def test_prompted_mask_corpus_reports_cpu_reference_latencies_without_speedup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.judge import CPU_REFERENCE_TIMING
+
+    request = {"point_x": 0.5, "point_y": 0.5}
+    problems = [{"request": request, "request_sha": absolute.request_sha(request),
+                 "gold": {"polygon": [0, 0, 1, 0, 1, 1, 0, 1], "image_size": [2, 2]}}]
+    item = {"suite": "sam_point", "metric": "mask_iou", "gate": {"margin": 1.0}}
+    model = {"operation": "segment_prompted"}
+    service = {"url": "http://localhost"}
+
+    def record(timing):
+        return {"status": 200, "metadata": {"session_num": 0}, "payload": {"request": request},
+                "responses": [{"text": json.dumps({
+                    "trtmc_observation": {"masks": [1, 1, 1, 1], "height": 2, "width": 2},
+                    "trtmc_timing": timing,
+                })}]}
+
+    candidate_record = record({"model_call_ms": 10.0})
+    native_record = record({"model_call_ms": 50.0, "reference_device": "cpu"})
+    runs = iter([[candidate_record], [native_record]])
+
+    def run_aiperf(*args, **kwargs):
+        rows = next(runs)
+        return SimpleNamespace(raw_records=lambda: rows, exit_code=0)
+
+    monkeypatch.setattr(absolute, "run_aiperf", run_aiperf)
+    candidate = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "trtmc")
+    native = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "native")
+    entry = absolute.judge_corpus(item, problems, candidate, native)
+
+    assert entry["status"] == "pass"
+    perf = entry["workload_perf"]
+    assert perf["trtmc_p50_ms"] == 10.0 and perf["native_p50_ms"] == 50.0
+    assert perf["light"] == "white" and perf["note"] == CPU_REFERENCE_TIMING
+    assert "speedup" not in perf
+    assert absolute.timings([native_record])[0]["reference_device"] == "cpu"
 
 
 def test_lambada_grader_reads_the_first_word_of_the_continuation():
@@ -283,6 +336,12 @@ def test_forecasts_are_scored_on_the_point_or_median_quantile_forecast():
     assert gold_metrics.point_forecast({"values": [1.0, 2.0]}, 2) == [1.0, 2.0]
     quantiles = {"values": [0, 0, 1, 2, 9, 9], "shape": [1, 3, 2]}  # median row: [1, 2]
     assert gold_metrics.point_forecast(quantiles, 2) == [1.0, 2.0]
+    # the Task's [quantile, horizon, channel]: the 0.5 level's [horizon, channel] values
+    task = {"values": [0, 0, 7, 7, 1, 2, 9, 9], "shape": [4, 2, 1], "axes": ["quantile", "horizon", "channel"],
+            "quantile_levels": [0.1, 0.2, 0.5, 0.9]}
+    assert gold_metrics.point_forecast(task, 2) == [1.0, 2.0]
+    assert gold_metrics.point_forecast({**task, "quantile_levels": []}, 2) == [1.0, 2.0]  # the middle level
+    assert gold_metrics.point_forecast({**task, "shape": [4, 3, 1]}, 2) == []
     gold = {"values": [1.0, 4.0], "mean": [0.0], "std": [1.0]}
     units = gold_metrics.forecast_units([{"gold": gold}], {0: {"values": [1.0, 2.0]}})
     assert units == [(4.0, 2.0)] and gold_metrics.mse(units) == 2.0
@@ -316,6 +375,43 @@ def test_translations_are_scored_with_corpus_chrf():
     assert gold_metrics.chrf(gold_metrics.translation_units(problems, perfect)) == pytest.approx(100.0)
     result = gold_metrics.compare_corpus("chrf", problems, wrong, perfect, {"margin": 1.0}, resamples=50)
     assert result["regression_points"] > 20 and result["higher_is_better"]
+
+
+def test_sacrebleu_preserves_unicode_separators_within_a_record(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    sacrebleu = pytest.importorskip("sacrebleu")
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.suites import build_suite
+
+    prompt, label = tmp_path / "source", tmp_path / "reference"
+    prompt.write_bytes("one\u2028two\r\nthree".encode("utf-8"))
+    label.write_bytes("un deux\nun autre\n".encode("utf-8"))
+    monkeypatch.setitem(sacrebleu.DATASETS, "fixture", SimpleNamespace(
+        get_source_file=lambda pair: prompt, get_reference_files=lambda pair: [label],
+    ))
+    suite = build_suite({
+        "suite": "fixture", "version": 1, "fields": {"prompt": "prompt"},
+        "source": {"kind": "sacrebleu", "dataset": "fixture", "language_pair": "en-fr"},
+        "selection": {"method": "first", "count": 2},
+    }, Environment({}))
+    assert [(sample["request"]["prompt"], sample["label"]) for sample in suite.samples] == [
+        ("one\u2028two", "un deux"), ("three", "un autre"),
+    ]
+
+
+def test_numeric_dataset_filter_keeps_dataset_ids_and_ignores_missing_values(monkeypatch):
+    from types import SimpleNamespace
+
+    import datasets
+    from trtmc_aiperf_qual.suites import _hf_rows
+
+    table = datasets.Dataset.from_dict({"article": ["short", "unknown", "long"], "length": [1, None, 5]})
+    monkeypatch.setattr(datasets, "load_dataset", lambda *args, **kwargs: table)
+    meta = SimpleNamespace(hf_dataset_name="fixture", hf_subset=None, hf_split="test",
+                           streaming=False, prompt_column="article")
+    rows = _hf_rows("test/fixture", meta, "revision", {"where_max": {"length": 2}}, {"method": "first", "count": 3})
+    assert rows == [{"id": "test/fixture/0", "prompt": "short"}]
 
 
 def test_sentence_grader_ignores_spacing_around_punctuation():
@@ -373,6 +469,18 @@ def test_prompted_masks_are_scored_against_the_object_polygon():
     units = gold_metrics.mask_iou_units([{"gold": gold}], {0: best_second})
     assert units[0] == pytest.approx(polygon_mask(polygon, size).sum() / (5 * 4))
     assert gold_metrics.mask_iou_units([{"gold": gold}], {}) == [0.0]
+
+
+def test_prompted_mask_probabilities_use_the_half_probability_threshold():
+    from trtmc_aiperf_qual import gold_metrics
+    from trtmc_aiperf_qual.suites import polygon_mask
+
+    polygon, size = [0, 0, 3, 0, 3, 3, 0, 3], [8, 4]
+    mask = polygon_mask(polygon, size)
+    options = {"height": 4, "width": 8, "masks": [0.9 if pixel else 0.1 for pixel in mask.flat]}
+    problems = [{"gold": {"polygon": polygon, "image_size": size}}]
+    units, _, _ = gold_metrics.CORPUS["probability_mask_iou"]
+    assert units(problems, {0: options}) == [1.0]
 
 
 def test_geneval_runs_only_for_the_image_families():
@@ -1794,6 +1902,31 @@ def test_a_few_outliers_within_the_outlier_gate_pass_a_parity_entry():
                                  native)["status"] == "fail"  # a missing answer is never an outlier
     assert judged({7: near}, policy=False)["status"] == "fail"  # without a policy every sample must pass
     assert judged({})["status"] == "pass" and "outliers" not in judged({})
+
+
+def test_one_gripper_sign_change_is_a_tolerated_action_outlier_only_with_the_arm_in_tolerance():
+    gate = {"max_abs_error": 0.05, "gripper_component": -1,
+            "outliers": {"max_fraction": 0.02, "gate": {"max_gripper_sign_changes": 1}}}
+    item = {"suite": "action-chunk-parity", "metric": "action_parity", "gate": gate}
+    problems = [{"sample_id": f"frame{index}"} for index in range(50)]  # 2% of 50: one outlier allowed
+
+    def chunk(*actions):  # steps of [arm, gripper], as both sides report them
+        return {"action_dim": 2, "actions": list(actions)}
+
+    native = {"observations": {"greedy": {i: chunk(0.1, 1.0, 0.2, 1.0) for i in range(50)}}, "exit": {}}
+
+    def judged(changed):
+        outputs = {i: chunk(0.1, 1.0, 0.2, 1.0) for i in range(50)}
+        outputs.update(changed)
+        return absolute.judge_parity(item, problems, {"observations": {"greedy": outputs}, "exit": {}}, native)
+
+    flip = chunk(0.1, 1.0, 0.2, -1.0)
+    entry = judged({3: flip})
+    assert entry["status"] == "pass" and entry["outliers"][0]["sample_id"] == "frame3"
+    assert judged({3: flip, 4: flip})["status"] == "fail"  # more outliers than allowed
+    assert judged({3: chunk(0.1, -1.0, 0.2, -1.0)})["status"] == "fail"  # two sign changes
+    assert judged({3: chunk(0.2, 1.0, 0.2, -1.0)})["status"] == "fail"  # the arm out of tolerance too
+    assert judged({3: chunk(0.2, 1.0, 0.2, 1.0)})["status"] == "fail"  # an arm error is never an outlier
 
 
 def test_a_harmony_answer_is_graded_on_its_final_channel_only():

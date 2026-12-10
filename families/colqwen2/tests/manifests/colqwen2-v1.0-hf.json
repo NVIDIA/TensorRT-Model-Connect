@@ -1,0 +1,25 @@
+{
+  "name": "colqwen2-v1.0-hf",
+  "hf_id": "vidore/colqwen2-v1.0-hf",
+  "hf_revision": "ddc07d2317c80f75fc742b7362ee9ad1912908f9",
+  "family": "colqwen2",
+  "task": "multi_vector_retrieval",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "max_sequence_length": 128,
+  "image_height": 224,
+  "image_width": 224,
+  "bundle": "colqwen2-v1.0-hf.bundle",
+  "testcases": [
+    {
+      "name": "colqwen2-v1.0-hf-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "embedding_atol": 0.0002,
+      "embedding_rtol": 0.0002,
+      "score_atol": 0.005,
+      "score_rtol": 0.0002
+    }
+  ]
+}

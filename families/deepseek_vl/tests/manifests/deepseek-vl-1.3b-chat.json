@@ -1,0 +1,29 @@
+{
+  "name": "deepseek-vl-1.3b-chat",
+  "family": "deepseek_vl",
+  "hf_id": "deepseek-community/deepseek-vl-1.3b-chat",
+  "hf_revision": "aa84ba9a033b7201d3a0a2e871291f0bb9c27329",
+  "bundle": "deepseek-vl-1.3b-chat.bundle",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "deepseek-vl-1.3b-chat-ocr",
+      "premerge": true,
+      "test_image": "data/park-sign.png",
+      "prompt": "What is the word on the sign? Answer with just the word.",
+      "max_new_tokens": 8,
+      "expected_word": "park"
+    },
+    {
+      "name": "deepseek-vl-1.3b-chat-color",
+      "premerge": true,
+      "test_image": "data/blue-square.png",
+      "prompt": "What color is the square? Answer with just the color.",
+      "max_new_tokens": 8,
+      "expected_word": "blue"
+    }
+  ]
+}

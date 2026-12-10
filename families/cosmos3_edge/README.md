@@ -1,5 +1,12 @@
 # Cosmos3-Edge reasoning
 
+When the installed Model Connect wheel includes a native runner and Edge SDK,
+the family uses that SDK. A different SDK on `CMAKE_PREFIX_PATH` cannot
+override the wheel's native runner. To select another release, install a
+Model Connect wheel built for it, or use a matching standalone Model Connect
+builder and runner in an environment without the wheel. For standalone
+installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
+
 This family owns `nvidia/Cosmos3-Edge` reasoning, separately from the Cosmos3
 Diffusers generation/policy family. The documented checkpoint revision used by
 its E2Es is `344d602b128d1bbdacb43b08d0a3626f46343e29`.
@@ -27,16 +34,30 @@ python -m tensorrt_model_connect build /path/to/Cosmos3-Edge \
   --precision fp16 --max-sequence-length 1024 -o cosmos3-edge.bundle
 ```
 
-The family selects optional Edge-LLM 0.11.0 complete-network offload for FP16 on
-Linux when a matching native SDK is discoverable through `CMAKE_PREFIX_PATH` or
-the Python installation prefix. Provision the SDK using Model Connect's existing
-optional Edge CMake dependency. The pin is
-`95515c2f87fba8982db5a519f9022277667b3cc9`.
+The family selects the optional native Edge SDK at MC build time. Configure MC
+with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK, or add
+`TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch during migration.
+The runtime requires a bundle built for its SDK patch. For 0.11, set
+`TRTMC_EDGELLM_RELEASE=0.11.0`. Use a local SDK
+built for the worker's GPU, CUDA and TensorRT. Compatible Python tools can
+come from the official wheel or source. On 0.12.1, the family command also accepts
+`--edge-build-flow onnx`. This runs the official reasoning exporter, then the
+installed SDK's LLM and visual builders. The resulting bundle contains embedded
+engine weights and the token embedding, not a second copy of the checkpoint.
+Checkpoint-direct remains the default; native fallback does not use ONNX.
 
-Python builder tools can come from a compatible wheel or source installation.
-The adapter probes the current Python interpreter for Edge 0.11.0 and the SDK's
-TensorRT version; otherwise it uses the SDK-provisioned interpreter. A wheel does
-not replace the native SDK. Builds never install packages or cross-compile.
+To name an isolated interpreter:
+
+```sh
+trtmc cosmos3_edge build "$MODEL_DIR" --task image_video_text_to_text \
+  --precision fp16 --max-sequence-length 1024 \
+  --edge-builder-python "$EDGE_PYTHON" -o cosmos3-edge.bundle
+```
+
+The family verifies the installed builder before invoking it. A Python wheel
+does not replace the native SDK; a build does not install packages. The checkpoint-direct
+adapter requests the LLM and visual components, reads reasoning shards in
+place, and packages only the indexed shards plus the root checkpoint metadata.
 
 Absent or incompatible offload support uses the native family implementation.
 An Edge preparation failure emits a warning with a persistent diagnostic log,
@@ -55,7 +76,7 @@ binaries still require a compatible target GPU and software stack.
 The default sequence capacity is 2048. The selected capacity covers prompt and
 output; over-capacity requests fail instead of silently shortening generation.
 Indexed checkpoint shards may live in nested directories or a standard Hugging
-Face snapshot cache. Only reasoning-indexed shards are packaged, without a
+Face snapshot cache. For checkpoint-direct, only reasoning-indexed shards are packaged, without a
 second staging copy; unrelated VAE assets are not needed. Original shard files
 can contain other tensors, but only indexed reasoning weights are loaded.
 
@@ -84,7 +105,36 @@ The independent oracle is Transformers FP32 with eager attention and TF32
 disabled, using the same checkpoint, prompt, pixels, frame selection and timestamps.
 The unchanged normalized text edit-distance limit is **0.15**.
 
-The initial local validation used TensorRT 11.1 / CUDA 13.3 on SM80, capacity 1024,
+On 0.12.1, both Edge flows and the native fallback match the reference text
+and tokens on the two chat prompts and the still image. All six inputs run.
+Video and raw continuation miss the gate on all three routes; mixed image/video
+passes only on native. See the [per-route scores](../../website/docs/models-recipes/cosmos3-edge-llm.md#0121-fp16-results).
+
+
+### 0.12 results
+
+The original checkpoint, batch 1, TP1 and capacity 1024 were tested with
+TensorRT 11.4 on SM80. Both routes built and ran all five requests.
+
+| FP16 route | Two chat-text cases | Image | Timestamped video | Image and video |
+| --- | --- | --- | --- | --- |
+| Edge 0.12 | Exact tokens | Exact tokens | NED 0.7726 (fails) | NED 0.9058 (fails) |
+| Native fallback | Exact tokens | Exact tokens | NED 0.6893 (fails) | NED 0.8363 (fails) |
+
+The native retry followed a real SDK compatibility warning and kept the original
+FP16 request. An independent HF FP16 eager control produced the same token IDs
+as HF FP32 on all five requests. Lowering the HF precision alone therefore did
+not reproduce either backend's video output. Video and mixed requests remain
+available but are not quality-qualified. These measurements do not establish a
+root cause or qualify other capacities or platforms.
+
+The separate 24-token raw continuation probe below also ran on both 0.12
+validation bundles. Both returned the same tokens but missed HF FP32 (NED 0.69).
+This is distinct from the two passing chat-formatted prompts.
+
+### Historical 0.11 results
+
+The historical 0.11 local validation used TensorRT 11.1 / CUDA 13.3 on SM80, capacity 1024,
 batch 1, greedy decoding, chat templating enabled, thinking disabled. This is scoped evidence, not a claim
 that every target GPU, sequence length or sampling configuration has passed.
 

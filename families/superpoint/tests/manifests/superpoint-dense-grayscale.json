@@ -1,0 +1,11 @@
+{
+  "name": "superpoint-dense-grayscale",
+  "hf_id": "magic-leap-community/superpoint",
+  "hf_revision": "734450e9ffe229074f5998494ddc615475cdb20a",
+  "family": "superpoint",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "superpoint-dense-grayscale.bundle",
+  "testcases": [{"name": "superpoint-dense-grayscale", "premerge": true}]
+}

@@ -1,0 +1,31 @@
+{
+  "name": "north-micro-vision-instruct",
+  "family": "cohere_compass",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "hf_id": "CohereLabs/North-Micro-Vision-Instruct",
+  "hf_revision": "fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40",
+  "bundle": "north-micro-vision-instruct.bundle",
+  "testcases": [
+    {
+      "name": "north-micro-vision-instruct-ocr",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/blue-moon.png",
+      "prompt": "Read the words in this image. Output only the words.",
+      "max_new_tokens": 12
+    },
+    {
+      "name": "north-micro-vision-instruct-color",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/red-circle.png",
+      "prompt": "What color is the circle? Answer in one word.",
+      "max_new_tokens": 8
+    }
+  ]
+}

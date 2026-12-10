@@ -188,27 +188,55 @@ def _read_audio(path: str) -> tuple[np.ndarray, int]:
     return soundfile.read(path, dtype="float32", always_2d=False)
 
 
+def _iter_request_paths(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            if isinstance(key, str) and (key.endswith("_path") or key.endswith("_paths")):
+                for path in value if isinstance(value, list) else [value]:
+                    if isinstance(path, str):
+                        yield path
+            else:
+                yield from _iter_request_paths(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_request_paths(item)
+
+
 def preload_inputs(request: Mapping[str, Any]) -> None:
     """Read and decode the request's image and audio files, and read its other input files, ahead of the
     timed call."""
     _DECODED.clear()
-    for key, value in request.items():
-        if not (key.endswith("_path") or key.endswith("_paths")):
+    for path in _iter_request_paths(request):
+        if not Path(path).is_file():
             continue
-        for path in value if isinstance(value, list) else [value]:
-            if not isinstance(path, str) or not Path(path).is_file():
-                continue
-            suffix = Path(path).suffix.lower()
-            if suffix in IMAGE_SUFFIXES:
-                _DECODED[("image", path)] = _read_image(path)
-            elif suffix in AUDIO_SUFFIXES:
-                _DECODED[("audio", path)] = _read_audio(path)
-            else:
-                _DECODED[("bytes", path)] = Path(path).read_bytes()
+        suffix = Path(path).suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            _DECODED[("image", path)] = _read_image(path)
+        elif suffix in AUDIO_SUFFIXES:
+            _DECODED[("audio", path)] = _read_audio(path)
+        else:
+            _DECODED[("bytes", path)] = Path(path).read_bytes()
 
 
 def release_inputs() -> None:
+    """After a request (outside its timer): drop its decoded input files and release cached device memory."""
     _DECODED.clear()
+    release_cached_device_memory()
+
+
+def release_cached_device_memory() -> None:
+    """On a GPU that shares its memory with the CPU (DGX Spark, Jetson Thor), give the system back what PyTorch's
+    caching allocator keeps unused once that exceeds a quarter of the memory. The cache keeps every block it ever
+    reserved: after hundreds of requests of different sizes, Cosmos3-Edge FP32 held 79.5 GiB reserved on DGX Spark,
+    and its largest OCRBench image (50.8 GiB in a fresh process) then took the reservation to 111 GiB and the
+    system out of memory. Smaller caches are kept, so requests of similar sizes reuse them as before."""
+    if not torch.cuda.is_available():
+        return
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not properties.is_integrated:
+        return
+    if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > properties.total_memory // 4:
+        torch.cuda.empty_cache()
 
 
 def load_image(path: str):

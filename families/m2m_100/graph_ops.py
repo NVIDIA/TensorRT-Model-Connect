@@ -211,18 +211,30 @@ def add_self_attention_block(
     o_bias: np.ndarray | None = None,
     mask: trt.ITensor | None = None,
     dtype: np.dtype = np.float32,
+    matmul: Callable | None = None,
+    weight_prefix: str = "",
 ) -> trt.ITensor:
     """Full self-attention without KV cache (single-pass, for vision encoders).
 
     Input hidden: [seq_length, hidden_size]
     Output: [seq_length, hidden_size]
+
+    ``matmul(lhs, lhs_width, rhs_width, weights, weight_name)`` replaces the constant matmul of
+    the four projections when given (the FP8 build routes them by ``{weight_prefix}.w_{q,k,v,o}``).
     """
     head_dim = hidden_size // num_heads
 
+    def project(x: trt.ITensor, weights: np.ndarray, stem: str) -> trt.ITensor:
+        if matmul is None:
+            return add_matmul_rhs_constant(
+                network, x, hidden_size, hidden_size, weights, dtype=dtype
+            )
+        return matmul(x, hidden_size, hidden_size, weights, f"{weight_prefix}.{stem}")
+
     # Q, K, V projections: [seq, hidden] @ [hidden, hidden] = [seq, hidden]
-    q = add_matmul_rhs_constant(network, hidden, hidden_size, hidden_size, w_q, dtype=dtype)
-    k = add_matmul_rhs_constant(network, hidden, hidden_size, hidden_size, w_k, dtype=dtype)
-    v = add_matmul_rhs_constant(network, hidden, hidden_size, hidden_size, w_v, dtype=dtype)
+    q = project(hidden, w_q, "w_q")
+    k = project(hidden, w_k, "w_k")
+    v = project(hidden, w_v, "w_v")
 
     if q_bias is not None:
         q = add_bias_sum(network, q, hidden_size, q_bias, dtype=dtype)
@@ -244,7 +256,7 @@ def add_self_attention_block(
     )
 
     # Output projection
-    out = add_matmul_rhs_constant(network, context_flat, hidden_size, hidden_size, w_o, dtype=dtype)
+    out = project(context_flat, w_o, "w_o")
     if o_bias is not None:
         out = add_bias_sum(network, out, hidden_size, o_bias, dtype=dtype)
 

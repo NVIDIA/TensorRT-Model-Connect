@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from families.foundationpose import model
@@ -182,3 +183,40 @@ def test_e2e_requires_trusted_external_materialization(
 
     with pytest.raises(AssertionError, match="TRTMC_FOUNDATIONPOSE_MODEL_DIR"):
         test_e2e._model_dir({"external_files": []})
+
+
+def _qualified_run(free_before_mib: float, free_after_mib: float, delta_mib: float) -> dict:
+    poses = np.repeat(np.eye(4, dtype=np.float32)[None], 3, axis=0)
+    scores = np.asarray([-27.2, -27.0, -26.9], dtype=np.float32)
+    summary = {
+        "num_hypotheses": 3,
+        "all_poses_rigid": True,
+        "tracking_throughput_hz": 1779.0,
+        "tracking_latency_p95_ms": 0.59,
+        "tracking_jitter_ms": 0.05,
+        "startup_ms": 230.0,
+        "gpu_memory_measurement_scope": "device_global",
+        "gpu_memory_free_before_mib": free_before_mib,
+        "gpu_memory_free_after_mib": free_after_mib,
+        "gpu_memory_delta_mib": delta_mib,
+        "gpu_memory_total_mib": 283136.0,
+    }
+    return {"refined_poses": poses, "scores": scores, "summary": summary}
+
+
+def test_parity_records_but_does_not_bound_the_device_wide_memory_delta() -> None:
+    # Another process on the GPU grew the device by about 7.7 GiB while the pipeline loaded.
+    actual = _qualified_run(275189.0, 266679.0, 8510.0)
+    expected = {"refined_poses": actual["refined_poses"], "scores": actual["scores"]}
+    limits = test_e2e._thresholds("foundationpose-ngc-1.0.1-fp8-synthetic-crops")
+
+    test_e2e._assert_parity(actual, expected, limits)
+
+
+def test_parity_rejects_a_delta_that_disagrees_with_the_free_memory() -> None:
+    actual = _qualified_run(275189.0, 266679.0, 830.0)
+    expected = {"refined_poses": actual["refined_poses"], "scores": actual["scores"]}
+    limits = test_e2e._thresholds("foundationpose-ngc-1.0.1-fp8-synthetic-crops")
+
+    with pytest.raises(AssertionError):
+        test_e2e._assert_parity(actual, expected, limits)

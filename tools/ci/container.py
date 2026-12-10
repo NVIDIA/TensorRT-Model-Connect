@@ -214,7 +214,42 @@ class CiContainer:
             "-e",
             "CUDA_VISIBLE_DEVICES=",
         ]
-        return options, ["-v", f"{scratch}:/work"]
+        mounts = ["-v", f"{scratch}:/work"]
+        ccache_raw = self.env.get("TRTMC_CI_CCACHE_HOST", "").strip()
+        if ccache_raw:
+            ccache_input = Path(ccache_raw)
+            if ccache_input.is_symlink():
+                raise CiError(f"Hardened unit ccache must not be a symlink: {ccache_input}")
+            ccache = ccache_input.resolve()
+            if scratch_parent not in ccache.parents or not ccache.is_dir():
+                raise CiError(
+                    f"Hardened unit ccache must be an existing directory inside RUNNER_TEMP: {ccache}"
+                )
+            if ccache == scratch or scratch in ccache.parents or ccache in scratch.parents:
+                raise CiError(
+                    f"Hardened unit ccache must be separate from scratch: {ccache}"
+                )
+            (scratch / "tmp" / "ccache-tmp").mkdir(parents=True, exist_ok=True)
+            writable = self.env.get("TRTMC_CI_CCACHE_WRITABLE") == "true"
+            mode = "rw" if writable else "ro"
+            mounts.extend(["-v", f"{ccache}:/work/ccache:{mode}"])
+            options.extend(
+                [
+                    "-e",
+                    "CCACHE_DIR=/work/ccache",
+                    "-e",
+                    "CCACHE_TEMPDIR=/work/tmp/ccache-tmp",
+                    "-e",
+                    "CCACHE_CONFIGPATH=/etc/trtmc-ccache.conf",
+                    "-e",
+                    "CCACHE_STATSLOG=/work/tmp/ccache-stats.log",
+                ]
+            )
+            if writable:
+                options.extend(["-e", "CCACHE_MAXSIZE=1.5G"])
+            else:
+                options.extend(["-e", "CCACHE_READONLY=1", "-e", "CCACHE_NOSTATS=1"])
+        return options, mounts
 
     def _workspace_mount(self) -> str:
         mount = f"{self.config.workspace}:{self.config.workspace}"

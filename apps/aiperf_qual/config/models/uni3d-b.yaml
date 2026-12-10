@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/uni3d-b
+
+reference:
+  requirements: families/uni3d/requirements.txt
+  prepare: families/uni3d/reference/prepare.py
+  adapter: families/uni3d/reference/adapter.py
+  precision: fp32
+  mode: eager
+
+absolute: [point_embedding_parity]
+benchmarks:
+  point_embedding_parity:
+    suite: uni3d-embedding-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: uni3d-synthetic-clouds-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/uni3d/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: uni3d-embedding-parity}

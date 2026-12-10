@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/esmfold2/requirements.txt
+  adapter: families/esmfold2/reference/adapter.py  # the family's matched-noise Transformers reference
+  precision: fp32
+  mode: eager  # matched-noise sampling patches torch.randn / F.dropout directly
+benchmarks:
+  structure_parity:
+    gate: {min_lddt: 0.81, max_rmsd: 2.1, max_plddt_mean_abs: 0.05, max_confidence_abs: 0.06}
+    suite_definition:
+      suite: esmfold2-uniref50-structures-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/esmfold2/reference/inputs.py
+      selection: {method: first, count: 20}

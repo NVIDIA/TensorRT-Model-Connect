@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import traceback
 
+from ..quantization import is_prepared_modelopt
 from . import builder as edge_llm
 
 _LOG = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def mapped_request(request) -> bool:
         request.backend == "trt"
         and request.task == "vision_language_generation"
         and request.precision.lower() == "fp16"
-        and request.quantization in {None, "none", "int4_awq"}
+        and request.quantization in {None, "none", "int4_awq", "fp8"}
         and request.max_batch_size
         == request.tensor_parallel_size
         == request.context_parallel_size
@@ -107,6 +108,7 @@ def candidate(request, raw: dict) -> bool:
         and not vision.get("use_moe", False)
         and raw.get("downsample_ratio", 0.5) == 0.5
         and raw.get("image_seq_length", 256) == 256
+        and (request.quantization != "fp8" or is_prepared_modelopt(raw))
         and mapped_request(request)
     )
 
@@ -127,26 +129,33 @@ def device_memory_bytes() -> int:
     return properties.totalGlobalMem
 
 
-def validate_execution_capacity(request, config: dict, target: dict, weight_format: str) -> None:
-    """Reject the recorded 3.5-14B build OOM without rejecting larger GPUs.
+def validate_execution_capacity(
+    request, config: dict, target: dict, weight_format: str, *, release: str
+) -> None:
+    """Warn through dispatch before repeating an impossible ONNX allocation.
 
-    The pinned ONNX builder requires this single allocation for the recorded
-    FP16/context384 profile. It is only a necessary lower bound, not a promise
-    that the remaining build allocations fit. Quality-only failures are not
-    part of execution admission.
+    A single allocation exceeding total device memory cannot fit. These are
+    measurements for specific builder profiles, not a general memory estimate.
     """
-    minimum = {80: 49_913_047_296, 86: 52_849_060_096}.get(target.get("sm"))
-    if (minimum is not None and target.get("tensorrt_version") == "11.1.0.106"
-            and weight_format == "fp16"
-            and config.get("model_type") == "qwen3"
-            and config.get("num_hidden_layers") == 40
-            and config.get("hidden_size") == 5120
-            and request.max_sequence_length == 384
-            and device_memory_bytes() < minimum):
+    if not (
+        weight_format == "fp16" and config.get("model_type") == "qwen3"
+        and config.get("num_hidden_layers") == 40 and config.get("hidden_size") == 5120
+    ):
+        return
+    profile = (release, target.get("tensorrt_version"), request.max_sequence_length, target.get("sm"))
+    minimum = {
+        ("0.11.0", "11.1.0.106", 384, 80): 49_913_047_296,
+        ("0.11.0", "11.1.0.106", 384, 86): 52_849_060_096,
+    }.get(profile)
+    if target.get("arch") == "x86_64" and profile[1:] == ("11.4.0.106", 4096, 80):
+        minimum = {
+            ("0.12.0", "13.4"): 45_718_743_296,
+            ("0.12.1", "13.3"): 51_468_871_936,
+        }.get((release, target.get("cuda_version")))
+    if minimum is not None and device_memory_bytes() < minimum:
         raise UnavailableEdgeConfiguration(
-            "InternVL3.5-14B Edge 0.11 FP16/context384 is unavailable on this GPU: "
-            f"the recorded ONNX build requires a {minimum:,}-byte allocation. "
-            "The recorded 40 GiB SM80 and 48 GiB SM86 builds both exhausted memory."
+            f"InternVL3.5-14B Edge {release} FP16/context{request.max_sequence_length} "
+            f"is unavailable on this GPU: the recorded ONNX build requires a {minimum:,}-byte allocation."
         )
 
 
@@ -198,36 +207,43 @@ def build(request, writer, native) -> None:
         try:
             target = edge_llm.local_target()
             weight_format = edge_llm.request_weight_format(request, raw)
-            edge_llm.int4_plugin_version(request, config, target, weight_format)
-            key = (target["os"], target["arch"], target["sm"], weight_format)
-            adapter = EDGE_DISPATCH.get(key)
-            # Original Qwen2-backed 14B uses its recorded SM120 profile.
-            # Qwen3-backed InternVL3.5 uses the native SM80 ONNX profile.
-            profile_sm = (
-                120 if config.get("model_type") == "qwen2" and config["hidden_size"] == 5120 else 80
-            )
-            larger_memory_retry = (
-                config.get("model_type") == "qwen3"
-                and config.get("num_hidden_layers") == 40
-                and config.get("hidden_size") == 5120
-                and target["sm"] == 86
-                and weight_format == "fp16"
-            )
-            awq_sm120_control = (
-                weight_format == "int4_awq" and target["sm"] == 120
-                and config.get("model_type") == "qwen2"
-                and config.get("hidden_size") == 1536
-                and config.get("num_hidden_layers") == 28
-            )
-            if target["sm"] != profile_sm and not (larger_memory_retry or awq_sm120_control):
-                adapter = None
+            release = edge_llm.selected_release()
+            modern = release in {"0.12.0", "0.12.1"}
+            if modern:
+                # The installed native SDK validates its own architecture and GPU
+                # targets. Historical 0.11 ONNX allocation limits do not apply.
+                adapter = edge_llm.prepare if target["os"] == "linux" else None
+            else:
+                edge_llm.int4_plugin_version(request, config, target, weight_format)
+                key = (target["os"], target["arch"], target["sm"], weight_format)
+                adapter = EDGE_DISPATCH.get(key)
+                # Original Qwen2-backed 14B uses its recorded SM120 profile.
+                # Qwen3-backed InternVL3.5 uses the native SM80 ONNX profile.
+                profile_sm = (
+                    120 if config.get("model_type") == "qwen2" and config["hidden_size"] == 5120 else 80
+                )
+                larger_memory_retry = (
+                    config.get("model_type") == "qwen3"
+                    and config.get("num_hidden_layers") == 40
+                    and config.get("hidden_size") == 5120
+                    and target["sm"] == 86
+                    and weight_format == "fp16"
+                )
+                awq_sm120_control = (
+                    weight_format == "int4_awq" and target["sm"] == 120
+                    and config.get("model_type") == "qwen2"
+                    and config.get("hidden_size") == 1536
+                    and config.get("num_hidden_layers") == 28
+                )
+                if target["sm"] != profile_sm and not (larger_memory_retry or awq_sm120_control):
+                    adapter = None
             if adapter is None and (
                 weight_format == "int4_awq"
                 or getattr(request, "int4_gemm_plugin_version", None) is not None
             ):
                 raise UnavailableEdgeConfiguration("No Edge INT4 route is mapped for this target")
             if adapter is not None:
-                validate_execution_capacity(request, config, target, weight_format)
+                validate_execution_capacity(request, config, target, weight_format, release=release or "0.11.0")
                 # This is an Edge profile restriction, not a native build limit.
                 capacity = config.get("max_position_embeddings")
                 if type(capacity) is not int or capacity <= 0:
@@ -238,12 +254,14 @@ def build(request, writer, native) -> None:
                     raise ValueError("max_sequence_length exceeds checkpoint context capacity")
                 files, marker = adapter(request, raw, target, Path(directory), log_path)
         except Exception as error:
-            if (isinstance(error, UnavailableEdgeConfiguration)
-                    and getattr(request, "int4_gemm_plugin_version", None) is not None):
+            if getattr(request, "int4_gemm_plugin_version", None) is not None:
                 # An explicitly requested Edge plugin cannot be substituted by
                 # a native implementation of a different backend control.
-                log_path.unlink(missing_ok=True)
-                raise
+                with log_path.open("a", encoding="utf-8") as log:
+                    traceback.print_exception(error, file=log)
+                raise UnavailableEdgeConfiguration(
+                    f"Cannot honor the explicit Edge INT4 plugin selection; diagnostics: {log_path}"
+                ) from error
             failure = error
             with log_path.open("a", encoding="utf-8") as log:
                 traceback.print_exception(error, file=log)
@@ -261,6 +279,12 @@ def build(request, writer, native) -> None:
             # Edge preparation did not touch writer; publication cannot fallback.
             if adapter is not None:
                 edge_llm.publish(request, writer, files, marker)
+                if release == "0.12.1" and weight_format == "fp8":
+                    _LOG.warning(
+                        "InternVL prepared FP8: the Edge 0.12.1 bundle is runnable, "
+                        "but raw-text accuracy did not meet the qualification threshold "
+                        "for the tested checkpoints."
+                    )
                 log_path.unlink()
                 return
             log_path.unlink()  # A platform non-match is not an Edge failure.

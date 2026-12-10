@@ -1,0 +1,9 @@
+<|start_of_role|>system<|end_of_role|>Answer using the passage. Give a short answer.<|end_of_text|>
+<|start_of_role|>user<|end_of_role|>The lighthouse lamp is green.
+
+The lighthouse sits on a narrow headland that looks over the harbour entrance. A low stone wall shields the path, and the grass grows close to the ground from years of steady wind. The keeper walks from the cottage to the tower before sunset. She records wind speed, visibility, and passing boats in a book with a red cover. The book stays on a wooden shelf beside a spare kettle and a box of matches.
+
+In summer, people walk up to the headland to see the view. Some stop by the stone wall to sketch the entrance and its two long piers. At the base of the hill, an old shed houses a rowboat and the tools for repairing it. The harbour office posts a tide chart near the ferry landing, where visitors can also find a map showing the paths.
+
+What color is the lighthouse lamp?<|end_of_text|>
+<|start_of_role|>assistant<|end_of_role|>

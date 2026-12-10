@@ -1,0 +1,23 @@
+{
+  "name": "canine-c",
+  "family": "canine",
+  "hf_id": "google/canine-c",
+  "hf_revision": "dc0eaffdff3fa9161613311c7096eeb3e133ee19",
+  "bundle": "canine-c.bundle",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 263,
+  "testcases": [
+    {
+      "name": "canine-c-multilingual",
+      "premerge": true,
+      "prompt": "A character encoder reads accents, scripts, emoji, and punctuation. Café — 東京 — Καλημέρα — مرحبًا  🙂. Across several windows, each character keeps its own feature row. The second window starts here. Different scripts share Unicode without a subword vocabulary."
+    },
+    {
+      "name": "canine-c-short-pooler",
+      "premerge": true,
+      "prompt": "猫"
+    }
+  ]
+}

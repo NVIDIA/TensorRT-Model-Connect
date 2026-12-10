@@ -8,6 +8,7 @@
 #include "families/glmasr/runtime/glmasr_mel_spectrogram.h"
 #include "families/glmasr/runtime/glmasr_prompt_plan.h"
 #include "families/glmasr/runtime/kv_cache.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -19,6 +20,14 @@
 namespace trtmc {
 
 namespace {
+
+// The next decode step would store one more K/V row. A full cache ends the
+// transcript, as max_new_tokens does, instead of dropping the audio prompt.
+// A state without a length limit (max_length() < 0) never fills.
+bool kv_cache_full(const GlmAsrInferenceState& state) {
+    const int32_t max_length = state.max_length();
+    return max_length >= 0 && state.position() >= max_length;
+}
 
 std::vector<float> resample_linear(const float* samples, int32_t count, int32_t from_rate,
                                    int32_t to_rate) {
@@ -269,6 +278,10 @@ std::vector<int32_t> GlmAsrPipeline::run_decoder(const std::vector<int32_t>& inp
         // tokenizer hides special tokens from text; work counts include EOS.
         if (config_.is_eos_token(next_token))
             break;
+        // The last requested token is never fed back: its logits would go
+        // unread, and the step would need one more cache row.
+        if (step + 1 == max_new_tokens || kv_cache_full(*state_))
+            break;
         next_token = run_decode_step(next_token);
     }
     return generated;
@@ -341,7 +354,7 @@ TextResult GlmAsrPipeline::transcribe(const float* audio_samples, int32_t num_sa
     const int32_t new_tokens = max_new_tokens > 0 ? max_new_tokens : 224;
     if (config_.max_cache_length > 0 &&
         stats_.prompt_tokens + new_tokens > config_.max_cache_length) {
-        throw std::invalid_argument(
+        throw internal::ConfigError(
             "GLM-ASR audio needs a " + std::to_string(stats_.prompt_tokens) +
             "-token prompt plus up to " + std::to_string(new_tokens) +
             " generated tokens, which exceeds the bundle's KV cache length of " +

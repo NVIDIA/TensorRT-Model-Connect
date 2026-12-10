@@ -35,6 +35,8 @@ class NativeGraph:
         # TensorRT weights refer to their host buffers until engine build.
         # Retain every converted checkpoint array for the graph's lifetime.
         self._weight_buffers: list[np.ndarray] = []
+        # FP8 self-quantization of eligible 2-D convolutions (quantization.FeatureFP8), or None.
+        self.fp8 = None
 
     @staticmethod
     def _tuple(value: Any, rank: int) -> tuple[int, ...]:
@@ -266,6 +268,13 @@ class NativeGraph:
         return self.add(output, bias)
 
     def _convolution(self, tensor: Any, module: Any, *, dimensions: int, deconv: bool) -> Any:
+        if self.fp8 is not None and dimensions == 2 and not deconv:
+            input_scale = self.fp8.input_scale(module)
+            if input_scale is not None:
+                from .quantization import add_fp8_convolution
+
+                self.fp8.built.append(self.fp8.names[id(getattr(module, "source", module))])
+                return add_fp8_convolution(self, tensor, module, input_scale)
         tensor = self.cast(tensor, self.work_trt_dtype)
         weight_dtype = self._np_dtype_for(tensor)
         weight = self._array(module.weight, weight_dtype)
@@ -475,6 +484,8 @@ class NativeGraph:
             "padding": convolution.padding,
             "dilation": convolution.dilation,
             "groups": groups,
+            # The checkpoint convolution, so FP8 finds the input scale of a folded convolution.
+            "source": convolution,
         }
         if hasattr(convolution, "output_padding"):
             attributes["output_padding"] = convolution.output_padding
