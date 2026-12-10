@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from tensorrt_model_connect.build_cli import _resolve_model
-from tensorrt_model_connect import family_cli
+from tensorrt_model_connect import BuildRequest, family_cli, provenance as core_provenance
 import tensorrt_model_connect
 
 from .catalog import family_build_spec
@@ -107,9 +107,7 @@ class BundleBuilder:
         groups: dict[tuple[Path, Path], list[ResolvedCase]] = {}
         for case in resolved:
             key = (case.model.manifest_path, case.bundle_path.expanduser().resolve())
-            groups.setdefault(key, []).append(
-                case.with_values(bundle_is_explicit=True) if key[1] in explicit_bundles else case
-            )
+            groups.setdefault(key, []).append(case)
 
         replacements: dict[tuple[Path, Path], tuple[Path, str | None]] = {}
         records: list[BundlePreparation] = []
@@ -117,6 +115,7 @@ class BundleBuilder:
             path, record = self._prepare_group(
                 grouped,
                 key[1],
+                protected=key[1] in explicit_bundles,
                 allow_build=allow_build,
                 rebuild=rebuild,
                 dry_run=dry_run,
@@ -139,14 +138,13 @@ class BundleBuilder:
         cases: Sequence[ResolvedCase],
         requested: Path,
         *,
+        protected: bool,
         allow_build: bool,
         rebuild: bool,
         dry_run: bool,
     ) -> tuple[Path, BundlePreparation]:
         model = cases[0].model
-        managed = _is_relative_to(requested, self.cache_root) and not any(
-            case.bundle_is_explicit for case in cases
-        )
+        managed = _is_relative_to(requested, self.cache_root) and not protected
         if requested.is_file() and not managed and not rebuild:
             provenance, compatible_primary = None, None
             if not dry_run:
@@ -294,6 +292,31 @@ class BundleBuilder:
         )
 
 
+def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any], recorded: Mapping[str, Any]) -> None:
+    # Compare against the same public request defaults and serialization used by the bundle writer.
+    defaults = BuildRequest(model_dir=model.manifest_path.parent, output_path=Path(model.bundle_name),
+                            family=model.family, task=model.task, precision=model.precision)
+    expected = core_provenance.build_inputs(defaults)
+    spec = family_build_spec(model.family) or {}
+    family_defaults = {arg["name"]: arg["default"] for arg in spec.get("arguments", ()) if "default" in arg}
+    settings = dict(model.build_settings)
+    backend = settings.pop("backend", family_defaults.get("backend", defaults.backend))
+    if info.get("backend") != backend or settings.keys() - expected.keys():
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: cannot verify alternate profile")
+    expected.update((key, value) for key, value in family_defaults.items() if key in expected)
+    expected.update(settings)
+    expected["precision"] = model.precision
+    if model.parallelism:
+        for name, value in zip(("tensor_parallel_size", "context_parallel_size"), model.parallelism):
+            if value is not None:
+                expected[name] = value
+    if expected.get("quantization") == "none":
+        expected["quantization"] = None
+    build = recorded.get("build")
+    if not isinstance(build, Mapping) or json.dumps(build, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile")
+
+
 def _validate_bundle(
     bundle: Path,
     model: ModelDescriptor,
@@ -342,6 +365,8 @@ def _validate_bundle(
             f"{json.dumps(recorded, sort_keys=True)}; rebuild the managed cache with "
             "--rebuild, or select a matching explicit bundle"
         )
+    if compatible:
+        _validate_alternate_profile(model, info, provenance)
     return provenance, actual[1] if compatible else None
 
 

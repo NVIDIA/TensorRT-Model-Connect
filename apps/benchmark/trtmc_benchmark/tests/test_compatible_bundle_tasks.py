@@ -6,6 +6,8 @@ import subprocess
 
 import pytest
 
+from tensorrt_model_connect import BuildRequest, provenance as core_provenance
+
 from trtmc_benchmark import builder, catalog
 from trtmc_benchmark.types import BenchmarkError
 
@@ -32,8 +34,9 @@ def test_explicit_compatible_primary_selects_the_manifest_task(profile, tmp_path
     (tmp_path / "trtmc").touch()
     model = registry.resolve("sample")
     checkpoint = {"hf_id": model.hf_id, "revision": model.hf_revision}
-    provenance = {"checkpoint": checkpoint}
-    info = {"family": "sample", "task": "text_generation", "provenance": provenance}
+    build = core_provenance.build_inputs(BuildRequest(tmp_path, plan, "sample", "text_generation", "fp32"))
+    provenance = {"checkpoint": checkpoint, "build": build}
+    info = {"family": "sample", "task": "text_generation", "backend": "trt", "provenance": provenance}
     monkeypatch.setattr(builder.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps(info), ""))
     requested = catalog.resolve_case(model, plan).with_values(runtime_root=tmp_path, bundle_is_explicit=True)
     manager = builder.BundleBuilder(tmp_path / "cache")
@@ -54,6 +57,19 @@ def test_explicit_compatible_primary_selects_the_manifest_task(profile, tmp_path
         with pytest.raises(BenchmarkError, match=reason):
             manager.prepare([requested], allow_build=False, rebuild=False, dry_run=False)
         info[key] = old
+    with pytest.raises(BenchmarkError, match="bundle identity mismatch"):
+        manager.prepare([requested, requested.with_values(bundle_is_explicit=False)],
+                        allow_build=False, rebuild=False, dry_run=False)
+    for name, changed in (("precision", "bf16"), ("quantization", "int4_awq"), ("max_sequence_length", 256),
+                         ("tensor_parallel_size", 4), ("context_parallel_size", 2), ("dynamic_kv_cache", True)):
+        info["provenance"] = {**provenance, "build": {**build, name: changed}}
+        with pytest.raises(BenchmarkError, match="build settings mismatch"):
+            manager.prepare([requested], allow_build=False, rebuild=False, dry_run=False)
+    info["provenance"] = provenance
+    info["backend"] = "other"
+    with pytest.raises(BenchmarkError, match="build settings mismatch"):
+        manager.prepare([requested], allow_build=False, rebuild=False, dry_run=False)
+    info["backend"] = "trt"
     info["task"] = model.task
     _, (ordinary,) = manager.prepare([requested], allow_build=False, rebuild=False, dry_run=False)
     assert ordinary.compatible_primary is None

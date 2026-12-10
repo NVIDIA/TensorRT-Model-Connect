@@ -48,7 +48,7 @@ def collect(request: Any) -> dict[str, Any]:
         "version": PROVENANCE_VERSION,
         "producer": _producer(),
         "checkpoint": checkpoint_identity(getattr(request, "model_dir", None)),
-        "build": _build_inputs(request),
+        "build": build_inputs(request),
         "toolchain": _toolchain(),
     }
 
@@ -75,7 +75,8 @@ def checkpoint_identity(model_dir: object) -> dict[str, str] | None:
     }
 
 
-def _build_inputs(request: Any) -> dict[str, Any]:
+def build_inputs(request: Any) -> dict[str, Any]:
+    """Return the build settings stored in a bundle provenance record."""
     inputs: dict[str, Any] = {}
     for name in _BUILD_FIELDS:
         if not hasattr(request, name):
