@@ -226,6 +226,10 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qwen4_moe_fp8/tests/data/printed-tensor.png` — synthetic OCR text drawn with
   Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/inventory.png` — synthetic inventory table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/schedule.png` — synthetic schedule table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/swin2sr/tests/data/rectangle.png` — synthetic color and edge pattern drawn with Pillow
 - `families/swin2sr/tests/data/square.png` — synthetic landscape pattern drawn with Pillow
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of
