@@ -222,7 +222,7 @@ def resolve_task_case(
         task == "text_to_embedding" and selected_operation == "encode"
     ) else task
     request = _request(request_task, testcase, model_root)
-    text_source = _operand_source(testcase, "prompt", *_PROMPT_SOURCES, "token_ids")
+    text_source = _operand_source(testcase, None, *_PROMPT_SOURCES, "token_ids")
     if _explicit(text_source, "token_ids") is not _MISSING and "token_ids" not in request:
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
     if task == "image_points_to_masks" and selected_operation == "segment" and any(
@@ -558,7 +558,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return {"items": prepared}
     if task == "text_translation":
         request = {
-            "source_text": _semantic_prompt(case, root),
+            "source_text": _semantic_prompt(case, root, "source_text"),
             **_text_controls(case, include_defaults=False),
         }
         _copy_explicit(request, case, "source_language", "target_language")
@@ -833,12 +833,13 @@ class ExternalRecordCase(dict):
         return values
 
 
-def _operand_source(case: Mapping[str, Any], target: str, *names: str) -> Mapping[str, Any]:
+def _operand_source(case: Mapping[str, Any], target: str | None, *names: str) -> Mapping[str, Any]:
     if isinstance(case, ExternalRecordCase):
         present = case.record.keys() & set(names)
         if present:
-            case.consumed.update(present)
-            case.targets.add(target)
+            if target is not None:
+                case.consumed.update(present)
+                case.targets.add(target)
             return case.record
     return case
 
@@ -864,8 +865,8 @@ def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
     return str(_asset(value, root))
 
 
-def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
-    case = _operand_source(case, "prompt", *_PROMPT_SOURCES)
+def _semantic_prompt(case: Mapping[str, Any], root: Path, target: str = "prompt") -> str:
+    case = _operand_source(case, target, *_PROMPT_SOURCES)
     prompt = _explicit(case, "prompt", "test_prompt", "source_text")
     repeated = _explicit(case, "prompt_repeat")
     file = _explicit(case, "prompt_file")
@@ -1308,6 +1309,11 @@ def _image_generation_request(task: str, case: Mapping[str, Any], root: Path) ->
     inputs = _inputs(case)
     prompts = inputs.get("batch_prompts")
     if task == "image_generation_batch":
+        source = _operand_source(case, "prompt", "prompt", "batch_prompts")
+        if source is not case:
+            prompts = _explicit(source, "prompt", "batch_prompts")
+            if not isinstance(prompts, list) or any(not isinstance(p, str) for p in prompts):
+                raise BenchmarkError("batch image record prompt must be an array of strings")
         if not isinstance(prompts, list) or not prompts:
             raise BenchmarkError("batch image testcase requires inputs.batch_prompts")
         prompt_value: str | list[str] = [str(value) for value in prompts]
@@ -1542,9 +1548,17 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
         "state": [float(value) for value in observation["state"]],
         "prompt": str(observation.get("task", "")),
     }
-    if "noise" in inputs:
+    source = _operand_source(case, "noise", "noise")
+    noise_inputs = inputs if source is case else source
+    if source is not case and isinstance(source["noise"], list):
+        values = source["noise"]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or
+               not -3.4028234663852886e38 <= v <= 3.4028234663852886e38 for v in values):
+            raise BenchmarkError("record noise must contain finite float32 values")
+        request["noise"] = [float(v) for v in values]
+    elif "noise" in noise_inputs:
         noise = array("f")
-        noise.frombytes(Path(_required_asset(inputs, ("noise",), root, "noise")).read_bytes())
+        noise.frombytes(Path(_required_asset(noise_inputs, ("noise",), root, "noise")).read_bytes())
         request["noise"] = [float(value) for value in noise]
     return request
 
