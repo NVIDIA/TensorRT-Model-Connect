@@ -56,12 +56,15 @@ class _Graph:
     def __init__(self, network, weights):
         self.network = network
         self.weights = weights
+        # TensorRT references these arrays until the engine build completes.
+        self._weight_buffers: list[np.ndarray] = []
 
     def weight(self, name):
         return self.weights["unispeech." + name]
 
     def constant(self, values, shape):
         data = np.ascontiguousarray(np.asarray(values, dtype=np.float32).reshape(shape))
+        self._weight_buffers.append(data)
         return self.network.add_constant(shape, data).get_output(0)
 
     def binary(self, left, right, operation):
@@ -93,11 +96,13 @@ class _Graph:
         return layer.get_output(0)
 
     def conv(self, x, kernel, bias, *, stride=1, padding=0, groups=1):
+        kernel_weights = np.ascontiguousarray(kernel[:, :, None, :])
+        self._weight_buffers.append(kernel_weights)
         layer = self.network.add_convolution_nd(
             x,
             kernel.shape[0],
             (1, kernel.shape[-1]),
-            np.ascontiguousarray(kernel[:, :, None, :]),
+            kernel_weights,
             bias,
         )
         layer.stride_nd = (1, stride)
