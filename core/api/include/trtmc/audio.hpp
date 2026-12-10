@@ -31,6 +31,36 @@ struct AudioCodebookTokensView {
         return {{tokens.data(), tokens.size()}, codebooks, frames};
     }
 };
+struct CodecTokenPacketView {
+    AudioCodebookTokensView codes;
+    std::uint64_t audio_frames{0};
+    std::uint32_t sample_rate{0}, channels{0};
+    std::string_view codec_id;
+    trtmc_codec_token_packet_v1 c_view() const noexcept {
+        return {codes.c_view(), audio_frames, sample_rate, channels, detail::c_string(codec_id)};
+    }
+};
+struct AudioToCodecTokensRequest {
+    AudioView audio;
+};
+struct CodecTokensToAudioRequest {
+    CodecTokenPacketView packet;
+};
+class CodecTokenPacketResult : public detail::ViewResult<trtmc_codec_token_packet_v1> {
+  public:
+    using ViewResult::ViewResult;
+    CodecTokenPacketView packet() const {
+        const auto p = view();
+        return {
+            {{p.codes.tokens.data, static_cast<std::size_t>(p.codes.tokens.size)},
+             p.codes.codebooks,
+             p.codes.frames},
+            p.audio_frames,
+            p.sample_rate,
+            p.channels,
+            {p.codec_id.data ? p.codec_id.data : "", static_cast<std::size_t>(p.codec_id.size)}};
+    }
+};
 struct SemanticAcousticHistoryView {
     Span<const std::int32_t> semantic_tokens;
     AudioCodebookTokensView coarse_tokens, fine_tokens;
@@ -259,6 +289,64 @@ class TextAudioTokenHistoryToAudio {
           api_(reinterpret_cast<const trtmc_text_audio_token_history_to_audio_api_v1*>(table)) {}
     std::shared_ptr<detail::ModelState> state_;
     const trtmc_text_audio_token_history_to_audio_api_v1* api_;
+};
+
+class AudioToCodecTokens {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_CODEC_TOKENS;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
+    CodecTokenPacketResult run(const AudioToCodecTokensRequest& input,
+                               const Config& config = {}) const {
+        auto entries = config.c_entries();
+        auto options = entries.view();
+        const trtmc_audio_to_codec_tokens_request_v1 request{detail::c_audio(input.audio)};
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        const auto status = api_->run(state_->handle, &request, &options, &raw, &error);
+        detail::ResultOwner owner(state_, raw);
+        detail::check(state_->api, status, error);
+        return {std::move(owner), api_->result_view};
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_audio_table<trtmc_audio_to_codec_tokens_api_v1>(table);
+    }
+
+  private:
+    friend class Model;
+    AudioToCodecTokens(std::shared_ptr<detail::ModelState> state,
+                       const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_audio_to_codec_tokens_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_audio_to_codec_tokens_api_v1* api_;
+};
+class CodecTokensToAudio {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_CODEC_TOKENS_TO_AUDIO;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
+    AudioGenerationResult run(const CodecTokensToAudioRequest& input,
+                              const Config& config = {}) const {
+        const trtmc_codec_tokens_to_audio_request_v1 request{input.packet.c_view()};
+        return detail::run_audio(state_, api_, request, config);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_audio_table<trtmc_codec_tokens_to_audio_api_v1>(table);
+    }
+
+  private:
+    friend class Model;
+    CodecTokensToAudio(std::shared_ptr<detail::ModelState> state,
+                       const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_codec_tokens_to_audio_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_codec_tokens_to_audio_api_v1* api_;
 };
 
 class AudioCodebookTokensToAudio {

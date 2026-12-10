@@ -51,6 +51,40 @@ struct AudioCodebookTokensView {
     Span<const std::int32_t> tokens;
     std::uint64_t codebooks{0}, frames{0};
 };
+// Codec packets retain the original PCM frame count per channel across padding.
+struct CodecTokenPacketView {
+    AudioCodebookTokensView codes;
+    std::uint64_t audio_frames{0};
+    std::uint32_t sample_rate{0}, channels{0};
+    std::string_view codec_id;
+};
+struct CodecTokenPacket {
+    std::vector<std::int32_t> tokens;
+    std::uint64_t codebooks{0}, frames{0}, audio_frames{0};
+    std::uint32_t sample_rate{0}, channels{0};
+    std::string codec_id;
+};
+struct AudioToCodecTokensRequest {
+    AudioView audio;
+};
+struct CodecTokensToAudioRequest {
+    CodecTokenPacketView packet;
+};
+class IAudioToCodecTokens {
+  public:
+    using TaskInterface = IAudioToCodecTokens;
+    static constexpr std::string_view kTask = "audio_to_codec_tokens";
+    virtual ~IAudioToCodecTokens() = default;
+    virtual CodecTokenPacket run(const AudioToCodecTokensRequest&, ConfigView) = 0;
+};
+class ICodecTokensToAudio {
+  public:
+    using TaskInterface = ICodecTokensToAudio;
+    static constexpr std::string_view kTask = "codec_tokens_to_audio";
+    virtual ~ICodecTokensToAudio() = default;
+    virtual AudioResult run(const CodecTokensToAudioRequest&, ConfigView) = 0;
+};
+
 struct SemanticAcousticHistoryView {
     Span<const std::int32_t> semantic_tokens;
     AudioCodebookTokensView coarse_tokens, fine_tokens;

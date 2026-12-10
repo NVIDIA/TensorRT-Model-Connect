@@ -221,6 +221,69 @@ void test_stateless(const trtmc::Model& model, trtmc::AudioView audio) {
           "explicit zero rate is not an omitted rate");
 }
 
+void test_codec_packets(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "codec-packets.bundle";
+    write_bundle(path, "audio_to_codec_tokens");
+    const float pcm[]{0.25F, -0.5F, 0.25F, -0.5F, 0.75F, 1.0F};
+    const AudioToCodecTokensRequest request{{{pcm, 6}, 16000, 2}};
+    auto encoded = Model::load(path.string(), options)
+                       .task<AudioToCodecTokens>()
+                       .run(request, {{"num_codebooks", 2}});
+    auto packet = encoded.packet();
+    const std::vector<int32_t> expected{256, 768, -512, 1024};
+    check(packet.codec_id == "fixture-codec-v1" && packet.audio_frames == 3 &&
+              packet.sample_rate == 16000 && packet.channels == 2 && packet.codes.frames == 2 &&
+              packet.codes.codebooks == 2 &&
+              std::equal(expected.begin(), expected.end(), packet.codes.tokens.begin(),
+                         packet.codes.tokens.end()),
+          "encoded packet preserves the PCM length, format and codebook-major indices");
+    auto model = Model::load(path.string(), options);
+    auto decoder = model.task<CodecTokensToAudio>();
+    auto bad = packet;
+    bad.codec_id = "other-codec";
+    check(rejects([&] { (void)decoder.run({bad}); }, TRTMC_INVALID_ARGUMENT),
+          "incompatible codec identity rejected");
+    bad = packet;
+    bad.codes.frames = UINT64_MAX;
+    check(rejects([&] { (void)decoder.run({bad}); }, TRTMC_INVALID_ARGUMENT),
+          "packet shape overflow rejected");
+    bad = packet;
+    bad.audio_frames = UINT64_MAX;
+    check(rejects([&] { (void)decoder.run({bad}); }, TRTMC_INVALID_ARGUMENT),
+          "unrepresentable interleaved sample count rejected");
+    alignas(int32_t) unsigned char bytes[20]{};
+    bad = packet;
+    bad.codes.tokens = {reinterpret_cast<const int32_t*>(bytes + 1), 4};
+    check(rejects([&] { (void)decoder.run({bad}); }, TRTMC_INVALID_ARGUMENT),
+          "misaligned codec tokens rejected");
+    const auto decoded = decoder.run({packet});
+    check(decoded.channels() == 2 && decoded.frame_count() == 3 && decoded.sample_rate() == 16000 &&
+              std::equal(std::begin(pcm), std::end(pcm), decoded.samples().begin(),
+                         decoded.samples().end()),
+          "same decoder recovers and trims the final frame");
+    const auto bad_encoder = root / "codec-bad-packet.bundle";
+    write_bundle(bad_encoder, "bad_codec_packet");
+    check(rejects(
+              [&] {
+                  (void)Model::load(bad_encoder.string(), options)
+                      .task<AudioToCodecTokens>()
+                      .run(request);
+              },
+              TRTMC_INTERNAL_ERROR),
+          "invalid provider packet rejected");
+    const auto bad_decoder = root / "codec-bad-pcm.bundle";
+    write_bundle(bad_decoder, "bad_codec_pcm");
+    check(rejects(
+              [&] {
+                  (void)Model::load(bad_decoder.string(), options)
+                      .task<CodecTokensToAudio>()
+                      .run({packet});
+              },
+              TRTMC_INTERNAL_ERROR),
+          "inconsistent provider PCM length rejected");
+}
+
 void test_codec(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
     using namespace trtmc;
     const auto path = root / "codec.bundle";
@@ -604,6 +667,7 @@ int main(int argc, char** argv) {
     test_generated_batches(full.string(), options);
     test_generated_modes(root, options);
     test_codec(root, options);
+    test_codec_packets(root, options);
     test_timed_label_modes(root, options, audio);
     const auto limited = trtmc::Model::load(restricted.string(), options);
     check(limited.supports<trtmc::SpeechTranscription>() &&
