@@ -9,7 +9,11 @@ import subprocess
 import numpy as np
 import pytest
 
-from families.qwen3_next.tests.checkpoint import assert_bundle_checkpoint, assert_pinned_checkpoint
+from families.qwen3_next.tests.checkpoint import (
+    assert_bundle_checkpoint,
+    assert_pinned_checkpoint,
+    resolve_checkpoint,
+)
 from families.qwen3_next.tests.native import native_test_binary
 
 
@@ -45,15 +49,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     thresholds = json.loads((directory / "thresholds" / (case["name"] + ".json")).read_text())[
         "threshold_overrides"
     ]
-    checkpoint_value = os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT")
-    if checkpoint_value:
-        checkpoint = Path(checkpoint_value)
-    else:
-        from huggingface_hub import snapshot_download
-
-        checkpoint = Path(
-            snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"])
-        )
+    checkpoint = resolve_checkpoint(manifest, local_files_only=False)
     assert_pinned_checkpoint(checkpoint, manifest)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     binary = Path(os.environ["TRTMC_BINARY"])

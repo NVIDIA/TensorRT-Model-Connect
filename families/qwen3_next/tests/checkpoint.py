@@ -3,6 +3,7 @@
 """Pinned-checkpoint provenance shared by this family's validation paths."""
 
 import json
+import os
 from pathlib import Path
 
 from tensorrt_model_connect.provenance import checkpoint_identity
@@ -10,6 +11,32 @@ from tensorrt_model_connect.provenance import checkpoint_identity
 
 def manifest():
     return json.loads((Path(__file__).parent / "manifests/qwen3-next-bf16.json").read_text())
+
+
+def resolve_checkpoint(selected=None, *, local_files_only=True, allow_patterns=None):
+    if path := os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT"):
+        return Path(path)
+    from huggingface_hub import snapshot_download
+
+    selected = manifest() if selected is None else selected
+    return Path(
+        snapshot_download(
+            repo_id=selected["hf_id"],
+            revision=selected["hf_revision"],
+            local_files_only=local_files_only,
+            allow_patterns=allow_patterns,
+        )
+    )
+
+
+def local_checkpoint_or_skip(*, allow_patterns=None):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    import pytest
+
+    try:
+        return resolve_checkpoint(allow_patterns=allow_patterns)
+    except LocalEntryNotFoundError:
+        pytest.skip("requires the pinned Qwen3-Coder-Next checkpoint in the local Hub cache")
 
 
 def assert_pinned_checkpoint(directory, selected=None):

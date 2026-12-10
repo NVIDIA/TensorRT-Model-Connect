@@ -11,6 +11,7 @@ import pytest
 
 from families.qwen3_next.tests.native import native_test_binary
 from families.qwen3_next.tests.tokenizer_contract import tokenizer_document
+from families.qwen3_next.tests.checkpoint import assert_pinned_checkpoint, local_checkpoint_or_skip
 
 TEXTS = ['def add(a, b):\n    return a + b\n', "// UTF-8: café, 中文, 🙂\n\tprint('hello')\n", '<|im_start|>user\nExplain this code.\n<|im_end|>\n<|im_start|>assistant\n', "café = 'decomposed NFC'\n", '# العربية ١٢٣, हिन्दी, Ελληνικά\n', "foo'bar I'Spoon WE'RE I'll I'VE couldn't\n", "\t'quote'\n\t== 42\n", 'x = 1234567890\n\n    # whitespace  \n', 'foo\n    \n    bar', 'a\n  \n  b', 'x\n\t\n\ny', '\t \n  \r\n    end', 'a\n \n b']
 
@@ -50,10 +51,12 @@ def test_native_tokenizer(text, tokenizer_path):
 
 def test_pinned_checkpoint_tokenizer():
     location = os.environ.get("TRTMC_QWEN3_NEXT_TOKENIZER")
-    checkpoint = os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT")
-    if not location and not checkpoint:
-        pytest.skip("requires pinned checkpoint tokenizer metadata")
-    path = Path(location) if location else Path(checkpoint) / "tokenizer.json"
+    if location:
+        path = Path(location)
+    else:
+        checkpoint = local_checkpoint_or_skip(allow_patterns=["tokenizer.json"])
+        assert_pinned_checkpoint(checkpoint)
+        path = checkpoint / "tokenizer.json"
     for text in TEXTS:
         compare(path, text)
 

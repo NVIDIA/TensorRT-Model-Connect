@@ -8,15 +8,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from families.qwen3_next.tests.checkpoint import assert_pinned_checkpoint
+from families.qwen3_next.tests.checkpoint import assert_pinned_checkpoint, local_checkpoint_or_skip
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("index", [0, 3])
 def test_checkpoint_layer(index):
-    location = os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT")
-    if not location:
-        pytest.skip("requires the pinned Qwen3-Coder-Next checkpoint and CUDA")
-    root = Path(location)
+    root = local_checkpoint_or_skip()
     assert_pinned_checkpoint(root)
     import ml_dtypes
     import torch
