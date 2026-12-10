@@ -97,8 +97,12 @@ class Graph:
         scale = self.binary(largest, self.scalar(2**30, 2), E.DIV)
         scale = self.binary(scale, self.scalar(1, 2), E.MAX)
         narrowed = self.binary(relu, scale, E.DIV)
-        projected = self.matmul(self.mul(narrowed, narrowed), self.fp32(weight), transpose=True)
-        return self.mul(self.mul(projected, scale), scale)
+        squared = self.mul(narrowed, narrowed)
+        # Preserve the model's activation rounding before the FP32 dot and
+        # its projection rounding before the residual addition.
+        rounded = self.cast(squared, tensor.dtype)
+        projected = self.matmul(self.fp32(rounded), self.fp32(weight), transpose=True)
+        return self.cast(self.mul(self.mul(projected, scale), scale), tensor.dtype)
 
 
 def _build_decoder(g, ids, positions, last_position, weights, config):
@@ -191,7 +195,7 @@ def _build_decoder(g, ids, positions, last_position, weights, config):
 
         mlp = project(g.rms_norm(x), f"{prefix}.mlp.c_fc.weight")
         down = g.squared_relu_projection(mlp, table(f"{prefix}.mlp.c_proj.weight"))
-        x = g.bf16(g.add(g.fp32(x), down))
+        x = sum_bf16(x, down)
         if index == config.layers // 2:
             backout = x
 

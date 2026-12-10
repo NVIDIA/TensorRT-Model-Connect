@@ -5,6 +5,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 def next_logits(ids, weights, config):
@@ -48,9 +49,19 @@ def next_logits(ids, weights, config):
             mixing = 3 * project(n[:, :12], f"{path}.attn.ve_gate.weight").sigmoid()
             value = F.embedding(ids, weights[value_key].to(x.dtype)).reshape_as(v)
             v = v + mixing.unsqueeze(-1) * value
-        context = F.scaled_dot_product_attention(
-            q.unsqueeze(0), k.unsqueeze(0), v.transpose(0, 1).unsqueeze(0), is_causal=True
-        )[0].transpose(0, 1)
+        # Specify FP32 attention arithmetic before rounding the context back
+        # to BF16. Fused SDPA backends can narrow the probabilities.
+        with sdpa_kernel(SDPBackend.MATH):
+            context = (
+                F.scaled_dot_product_attention(
+                    q.float().unsqueeze(0),
+                    k.float().unsqueeze(0),
+                    v.transpose(0, 1).float().unsqueeze(0),
+                    is_causal=True,
+                )[0]
+                .transpose(0, 1)
+                .to(v.dtype)
+            )
         x = x + project(context.reshape(-1, config.width), f"{path}.attn.c_proj.weight")
         feed_forward = project(rms(x), f"{path}.mlp.c_fc.weight").relu().square()
         x = x + project(feed_forward, f"{path}.mlp.c_proj.weight")
