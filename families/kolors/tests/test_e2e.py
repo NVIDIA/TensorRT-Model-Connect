@@ -69,20 +69,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             max_sequence_length=MANIFEST["max_sequence_length"],
         )
     )
-    torch.set_num_threads(4)
     component = Path(model_dir) / "text_encoder"
     cfg = ChatGLMConfig.from_pretrained(component)
-    reference = ChatGLMModel(cfg, empty_init=True)
-    index = json.loads((component / "model.safetensors.index.fp16.json").read_text())["weight_map"]
-    state = {}
-    for shard in sorted(set(index.values())):
-        with safe_open(str(component / shard), framework="pt", device="cpu") as stream:
-            for name, owner in index.items():
-                if owner == shard:
-                    state[name] = stream.get_tensor(name).float()
-    reference.load_state_dict(state, strict=True)
-    del state
-    reference.eval()
 
     def invocation(arguments):
         return [
@@ -96,8 +84,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
+    # The CLI reads the full plan for every request. Finish those reads before
+    # loading the reference weights so the plan can stay in the filesystem cache.
+    native_results = []
     for length in (1, 5, 13, 32, 64, 5):
-        ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
+        ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
         completed = subprocess.run(
@@ -108,31 +99,48 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=60,
         )
         actual = json.loads(completed.stdout)
-        inputs = torch.tensor([ids])
-        with torch.inference_mode():
-            hidden = reference(
-                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
-            ).last_hidden_state.numpy()
-        # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
-        assert hidden.shape == (length, 1, 4096)
-        expected = hidden[:, 0, :]
         assert actual["shape"] == [length, 4096]
         assert actual["axes"] == ["token", "feature"]
         native = np.asarray(actual["values"], dtype=np.float32).reshape(length, 4096)
-        assert np.isfinite(native).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        assert np.isfinite(native).all()
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
             token["input_index"] == 0 and token["byte_offsets"] is None
             for token in actual["tokens"]
         )
+        native_results.append((ids, native))
     for arguments in (
         ["--token-ids", "[]"],
         ["--token-ids", "[-1]"],
-        ["--token-ids", json.dumps([reference.config.vocab_size])],
+        ["--token-ids", json.dumps([cfg.vocab_size])],
         ["--token-ids", json.dumps([2] * 65)],
         ["--text", "no tokenizer assets"],
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
         assert rejected.returncode != 0
+
+    torch.set_num_threads(4)
+    reference = ChatGLMModel(cfg, empty_init=True)
+    index = json.loads((component / "model.safetensors.index.fp16.json").read_text())["weight_map"]
+    state = {}
+    for shard in sorted(set(index.values())):
+        with safe_open(str(component / shard), framework="pt", device="cpu") as stream:
+            for name, owner in index.items():
+                if owner == shard:
+                    state[name] = stream.get_tensor(name).float()
+    reference.load_state_dict(state, strict=True)
+    del state
+    reference.eval()
+
+    for ids, native in native_results:
+        inputs = torch.tensor([ids])
+        with torch.inference_mode():
+            hidden = reference(
+                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
+            ).last_hidden_state.numpy()
+        # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
+        assert hidden.shape == (len(ids), 1, 4096)
+        expected = hidden[:, 0, :]
+        assert np.isfinite(expected).all()
+        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
