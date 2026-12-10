@@ -22,10 +22,11 @@ Discovery uses the official snapshot's exact `denoiser.safetensors` and
 `denoiser_realtime.safetensors` sentinels. Keep both filenames in a complete
 local snapshot; the builder reads only the offline weights. It validates their
 embedded metadata and exact configuration rather than matching the repository
-name or using source-code defaults. Before Community GPU validation, the
-family-owned staging hook materializes the embedded model configuration as
-`config.json` in a separate checkpoint overlay. Shared staging still requires
-that file for every pinned checkpoint and never modifies the Hugging Face cache.
+name or using source-code defaults. Its manifest declares the safetensors file
+and metadata key containing the embedded configuration. Generic shared staging
+extracts that JSON into a unique overlay and links the other files from the
+resolved snapshot. It still requires `config.json` for every staged checkpoint
+and never modifies the Hugging Face cache or executes family code.
 
 ## Build and run
 

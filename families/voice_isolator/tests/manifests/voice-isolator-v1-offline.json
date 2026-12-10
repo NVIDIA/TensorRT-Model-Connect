@@ -2,6 +2,10 @@
   "name": "voice-isolator-v1-offline",
   "hf_id": "inworld/voice-isolator",
   "hf_revision": "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",
+  "checkpoint_config": {
+    "safetensors_file": "denoiser.safetensors",
+    "metadata_key": "config"
+  },
   "family": "voice_isolator",
   "task": "speech_to_speech",
   "precision": "fp32",

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -152,29 +153,35 @@ def test_shared_staging_accepts_config_in_pinned_snapshot(tmp_path: Path) -> Non
     assert (Path(result[0]["path"]) / "config.json").is_file()
 
 
-def test_family_checkpoint_hook_prepares_config_before_shared_validation(tmp_path: Path) -> None:
-    family = _family(
+def test_data_checkpoint_config_contract_prepares_config_before_shared_validation(
+    tmp_path: Path,
+) -> None:
+    _family(
         tmp_path,
         "alpha",
         [
             {
                 "family": "alpha",
                 "hf_id": "example/alpha",
+                "checkpoint_config": {
+                    "safetensors_file": "weights/model.safetensors",
+                    "metadata_key": "config",
+                },
                 "testcases": [{"name": "alpha", "premerge": True}],
             }
         ],
     )
-    hook = family / "tests/checkpoint.py"
-    hook.write_text(
-        "from pathlib import Path\n"
-        "def prepare_staged_checkpoint(snapshot: Path, destination: Path) -> Path:\n"
-        "    destination.mkdir(parents=True)\n"
-        "    (destination / 'config.json').write_text('{}')\n"
-        "    return destination\n",
-        encoding="utf-8",
-    )
     snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
+    weights = snapshot / "weights"
+    weights.mkdir(parents=True)
+    config = {"architectures": ["TestModel"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    (weights / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
     plan = community_gpu_ci.family_plan(tmp_path, "alpha")
     staged = (
         {
@@ -186,10 +193,63 @@ def test_family_checkpoint_hook_prepares_config_before_shared_validation(tmp_pat
         },
     )
 
-    result = community_gpu_ci._stage_checkpoints((plan,), staged, tmp_path / "cache")
+    cache_dir = tmp_path / "hf" / "hub"
+    first = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
+    second = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
 
-    assert Path(result[0]["path"]).joinpath("config.json").is_file()
-    assert result[0]["resolved_revision"] == "a" * 40
+    first_path = Path(first["path"])
+    second_path = Path(second["path"])
+    assert first_path != second_path
+    assert json.loads((first_path / "config.json").read_text()) == config
+    assert (first_path / "weights/model.safetensors").resolve() == (
+        weights / "model.safetensors"
+    ).resolve()
+    assert json.loads((second_path / "config.json").read_text()) == config
+    assert first["resolved_revision"] == second["resolved_revision"] == "a" * 40
+    assert not (snapshot / "config.json").exists()
+
+
+def test_real_bert_plan_checkpoint_and_environment_consumer(tmp_path: Path) -> None:
+    repository = Path(__file__).resolve().parents[2]
+    plan = community_gpu_ci.family_plan(repository, "bert")
+    assert plan.checkpoints
+    raw_staged = []
+    for index, (repo_id, requested_revision) in enumerate(plan.checkpoints):
+        resolved_revision = requested_revision or "a" * 40
+        snapshot = tmp_path / resolved_revision
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}", encoding="utf-8")
+        raw_staged.append(
+            {
+                "family": plan.family,
+                "repo_id": repo_id,
+                "requested_revision": requested_revision,
+                "resolved_revision": resolved_revision,
+                "path": str(snapshot),
+            }
+        )
+    checkpoint_env, cache_dir = community_gpu_ci._resolve_checkpoint_cache(
+        {
+            "HF_HOME": str(tmp_path / "hf"),
+            "HF_HUB_CACHE": str(tmp_path / "shared-cache"),
+            "TRTMC_BERT_MODEL_DIR": str(tmp_path / "inherited"),
+            "HF_TOKEN": "credential",
+        }
+    )
+
+    staged = community_gpu_ci._stage_checkpoints((plan,), tuple(raw_staged), cache_dir)
+    e2e_env = community_gpu_ci._checkpoint_environment(
+        plan.family,
+        checkpoint_env,
+        {"TRTMC_BERT_MODEL_DIR": staged[0]["path"]},
+    )
+
+    assert checkpoint_env["HF_HUB_CACHE"] == str((tmp_path / "shared-cache").resolve())
+    assert e2e_env["TRTMC_BERT_MODEL_DIR"] == staged[0]["path"]
+    assert "HF_TOKEN" not in e2e_env
+    assert Path(e2e_env["TRTMC_BERT_MODEL_DIR"], "config.json").is_file()
+    assert staged[0]["resolved_revision"] == (plan.checkpoints[0][1] or "a" * 40)
+    assert Path(staged[0]["path"]) == Path(raw_staged[0]["path"])
 
 
 def test_checkpoint_environment_removes_only_the_selected_model_directory() -> None:

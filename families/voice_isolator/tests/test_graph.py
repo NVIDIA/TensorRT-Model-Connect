@@ -24,7 +24,8 @@ def test_dual_path_graph_against_official_network():
     )
     reference = VoiceIsolatorNetwork(config).eval()
     with torch.no_grad():
-        reference.denoise_decoder.condition.weight[:, 0].fill_(-0.2)
+        reference.denoise_decoder.condition.weight[: config.width, 0].fill_(-0.2)
+        reference.denoise_decoder.condition.weight[config.width :, 0].fill_(0.15)
         reference.denoise_decoder.condition.weight[:, 1].fill_(0.35)
         reference.denoise_decoder.condition.bias.fill_(0.1)
         for head in reference.denoise_decoder.heads:

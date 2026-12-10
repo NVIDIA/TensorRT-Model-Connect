@@ -2001,6 +2001,7 @@ def test_manifests_contain_only_family_test_inputs_not_central_orchestration() -
     }
     violations: list[str] = []
     structural = {"name", "family", "task", "testcases"}
+    manifest_controls = {"checkpoint_config"}
     for family in family_dirs():
         test_tree = ast.parse((family / "tests/test_e2e.py").read_text(encoding="utf-8"))
         consumed = structural | {
@@ -2012,7 +2013,7 @@ def test_manifests_contain_only_family_test_inputs_not_central_orchestration() -
             manifest = json.loads(path.read_text(encoding="utf-8"))
             for field in sorted(forbidden & manifest.keys()):
                 violations.append(f"{path.relative_to(REPO)}:{field}")
-            for field in sorted(manifest.keys() - consumed):
+            for field in sorted(manifest.keys() - consumed - manifest_controls):
                 violations.append(f"{path.relative_to(REPO)}:unused:{field}")
             for index, case in enumerate(manifest.get("testcases", [])):
                 for field in sorted(forbidden & case.keys()):

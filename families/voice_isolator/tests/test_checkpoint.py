@@ -1,15 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import json
-import struct
 from pathlib import Path
 
-from families.voice_isolator.config import OFFLINE_CONFIG
-from families.voice_isolator.tests.checkpoint import (
-    prepare_staged_checkpoint,
-    resolve_checkpoint,
-)
+from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
 
 MANIFEST = {
@@ -42,28 +36,6 @@ def test_hugging_face_resolution_records_the_requested_immutable_revision():
             {"revision": MANIFEST["hf_revision"], "local_files_only": True},
         )
     ]
-
-
-def test_staged_checkpoint_materializes_embedded_config_in_an_overlay(tmp_path):
-    snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
-    header = json.dumps(
-        {
-            "__metadata__": {"config": json.dumps(OFFLINE_CONFIG)},
-            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
-        }
-    ).encode()
-    (snapshot / "denoiser.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
-    (snapshot / "denoiser_realtime.safetensors").write_bytes(b"realtime")
-
-    staged = prepare_staged_checkpoint(snapshot, tmp_path / "overlay")
-
-    assert staged != snapshot
-    assert json.loads((staged / "config.json").read_text()) == OFFLINE_CONFIG
-    assert (staged / "denoiser.safetensors").resolve() == (
-        snapshot / "denoiser.safetensors"
-    ).resolve()
-    assert not (snapshot / "config.json").exists()
 
 
 def test_staged_checkpoint_resolution_uses_the_prepared_exact_revision(tmp_path):
