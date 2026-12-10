@@ -30,3 +30,20 @@ set_target_properties(trtmc_model_kolors PROPERTIES
 install(TARGETS trtmc_model_kolors
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_kolors_pipeline
+    ../tests/cpp/test_pipeline.cpp
+    pipeline.cpp
+  )
+  target_include_directories(test_kolors_pipeline PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  target_include_directories(test_kolors_pipeline SYSTEM PRIVATE
+    ${TRTMC_CUDA_INCLUDE_DIR}
+  )
+  target_compile_options(test_kolors_pipeline PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME kolors_pipeline COMMAND test_kolors_pipeline)
+  set_tests_properties(kolors_pipeline PROPERTIES LABELS "cpu")
+endif()

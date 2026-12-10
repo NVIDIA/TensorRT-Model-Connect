@@ -84,7 +84,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
-    # The CLI reads the full plan for every request. Finish those reads before
+    # Each valid CLI invocation reads the full plan. Finish those reads before
     # loading the reference weights so the plan can stay in the filesystem cache.
     native_results = []
     for length in (1, 5, 13, 32, 64, 5):
@@ -110,15 +110,18 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             for token in actual["tokens"]
         )
         native_results.append((ids, native))
-    for arguments in (
-        ["--token-ids", "[]"],
-        ["--token-ids", "[-1]"],
-        ["--token-ids", json.dumps([cfg.vocab_size])],
-        ["--token-ids", json.dumps([2] * 65)],
-        ["--text", "no tokenizer assets"],
+    count_error = "kolors token count is outside the built sequence profile"
+    vocab_error = "kolors token ID is outside the checkpoint vocabulary"
+    for arguments, message in (
+        (["--token-ids", "[]"], count_error),
+        (["--token-ids", "[-1]"], vocab_error),
+        (["--token-ids", json.dumps([cfg.vocab_size])], vocab_error),
+        (["--token-ids", json.dumps([2] * 65)], count_error),
+        (["--text", "no tokenizer assets"], "kolors checkpoint has no tokenizer; provide token IDs"),
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
         assert rejected.returncode != 0
+        assert message in rejected.stderr
 
     torch.set_num_threads(4)
     reference = ChatGLMModel(cfg, empty_init=True)

@@ -11,11 +11,11 @@
 
 namespace trtmc::kolors {
 
-Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, RuntimeConfig config)
-    : engine_(std::move(engine)), config_(config) {
-    if (!engine_ || !engine_->ok() || config_.hidden_size <= 0 || config_.vocab_size <= 0 ||
+Pipeline::Pipeline(ModuleFactory create_engine, RuntimeConfig config)
+    : create_engine_(std::move(create_engine)), config_(config) {
+    if (!create_engine_ || config_.hidden_size <= 0 || config_.vocab_size <= 0 ||
         config_.max_sequence_length <= 0)
-        throw std::invalid_argument("kolors requires a valid engine and positive dimensions");
+        throw std::invalid_argument("kolors requires an engine factory and positive dimensions");
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
@@ -35,6 +35,13 @@ internal::TokenFeaturesResult Pipeline::run(const internal::TextToTokenFeaturesR
     for (const auto id : *source) {
         if (id < 0 || id >= config_.vocab_size)
             throw std::invalid_argument("kolors token ID is outside the checkpoint vocabulary");
+    }
+    if (!engine_) {
+        auto engine = create_engine_();
+        if (!engine || !engine->ok())
+            throw std::runtime_error("kolors engine failed to load");
+        engine_ = std::move(engine);
+        create_engine_ = {};
     }
     std::vector<std::int32_t> ids(source->begin(), source->end());
     std::vector<std::int32_t> positions(ids.size());
