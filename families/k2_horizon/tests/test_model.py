@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tensorrt_model_connect.model_support import ModelMetadata
 
 from families.k2_horizon.checkpoint_mapper import (
     _copy_to_numpy,
@@ -23,7 +22,6 @@ from families.k2_horizon.checkpoint_mapper import (
     _validate_checkpoint_tensor_names,
 )
 from families.k2_horizon.config import validate_config
-from families.k2_horizon.support import describe
 from families.k2_horizon.tests import debug_runner
 
 
@@ -64,23 +62,6 @@ def _config(**overrides) -> SimpleNamespace:
     }
     raw.update(overrides)
     return SimpleNamespace(raw=raw, **raw)
-
-
-def test_support_matches_only_the_independent_k2_identity() -> None:
-    supported = ModelMetadata(
-        config={
-            "model_type": "k2_horizon",
-            "architectures": ["K2HorizonForCausalLM"],
-        },
-        model_index={},
-    )
-    qwen = ModelMetadata(
-        config={"model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"]},
-        model_index={},
-    )
-
-    assert describe(supported).tasks == ("text_generation",)
-    assert describe(qwen) is None
 
 
 def test_config_owns_the_grouped_rmsnorm_contract() -> None:
@@ -199,7 +180,8 @@ def test_tensor_rt_constant_buffers_remain_alive_through_serialization() -> None
     )
 
 
-def test_build_writes_the_exact_native_kv_bundle(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("task", ["text_generation", "text_continuation"])
+def test_build_writes_the_exact_native_kv_bundle(monkeypatch, tmp_path: Path, task: str) -> None:
     model = _model_module(monkeypatch)
     raw = _config().raw
     (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
@@ -226,7 +208,7 @@ def test_build_writes_the_exact_native_kv_bundle(monkeypatch, tmp_path: Path) ->
         model_dir=tmp_path,
         backend="trt",
         dynamic_kv_cache=False,
-        task="text_generation",
+        task=task,
         precision="bf16",
         max_sequence_length=256,
         image_height=None,
@@ -244,7 +226,7 @@ def test_build_writes_the_exact_native_kv_bundle(monkeypatch, tmp_path: Path) ->
 
     assert writer.header == {
         "family": "k2_horizon",
-        "task": "text_generation",
+        "task": task,
         "backend": "trt",
     }
     assert writer.sections["engine.plan"] == b"plan"

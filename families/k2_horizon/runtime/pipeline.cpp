@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -44,6 +45,72 @@ bool has_non_text_inputs(const TextGenerationConfig& cfg) {
     return has_encoder_controls(cfg) || has_diffusion_controls(cfg) || has_conditioning_inputs(cfg);
 }
 
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Maximum generated suffix length. Zero returns an empty suffix."},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Autoregressive completion: auto, ar or autoregressive."},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Override the checkpoint EOS set. A negative value uses every checkpoint EOS."},
+    {"temperature", ConfigKind::F64, 1.0, "Nonnegative temperature. Zero selects greedy decoding."},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "One selects greedy decoding."},
+    {"top_p", ConfigKind::F64, 1.0, "Probability in [0,1]. Zero selects greedy decoding."},
+    {"min_p", ConfigKind::F64, 0.0, "Compatibility cutoff in [0,1] for the greedy decoder."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed 32-bit seed accepted by the deterministic decoder."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "Greedy completion supports the neutral penalty of one."},
+    {"use_chat_template", ConfigKind::Bool, false, "Plain completion requires false."},
+    {"stop_on_boxed_answer", ConfigKind::Bool, false, "Plain completion requires false."},
+    {"enable_thinking", ConfigKind::Bool, true, "Compatibility flag for plain completion."},
+    {"system_prompt", ConfigKind::String, std::string_view{},
+     "Compatibility option. The raw prefix contains only the supplied text."},
+};
+
+TextGenerationConfig continuation_config(internal::ConfigView options, int32_t vocabulary,
+                                         const std::vector<int32_t>& eos) {
+    internal::validate_config(fields, options);
+    auto integer = [&](std::string_view key) {
+        const auto x = *internal::config_get<std::int64_t>(options, fields, key);
+        if (x < INT32_MIN || x > INT32_MAX)
+            throw internal::ConfigError(std::string(key) + " exceeds the int32 range");
+        return static_cast<int32_t>(x);
+    };
+    auto number = [&](std::string_view key, double maximum) {
+        const auto x = *internal::config_get<double>(options, fields, key);
+        if (!(x >= 0 && x <= maximum))
+            throw internal::ConfigError(std::string(key) + " exceeds its supported range");
+        const auto value = static_cast<float>(x);
+        if (x > 0 && value == 0)
+            throw internal::ConfigError(std::string(key) + " is too small for float32");
+        return value;
+    };
+    TextGenerationConfig cfg;
+    cfg.max_new_tokens = integer("max_new_tokens");
+    cfg.eos_token_id = integer("eos_token_id");
+    cfg.temperature = number("temperature", std::numeric_limits<float>::max());
+    cfg.top_k = integer("top_k");
+    cfg.top_p = number("top_p", 1);
+    cfg.min_p = number("min_p", 1);
+    cfg.seed = integer("seed");
+    if (*internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("K2-Horizon requires the neutral repetition penalty");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode.size() > std::string_view("autoregressive").size())
+        throw internal::ConfigError("K2-Horizon requires an autoregressive generation mode");
+    cfg.text_generation_mode = mode;
+    cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    cfg.stop_on_boxed_answer = *internal::config_get<bool>(options, fields, "stop_on_boxed_answer");
+    try {
+        k2_horizon_validate_generate_config(cfg);
+        k2_horizon_validate_sampling_params(k2_horizon_sampling_params_from_config(cfg, eos),
+                                            vocabulary);
+    } catch (const std::invalid_argument& error) {
+        throw internal::ConfigError(error.what());
+    }
+    return cfg;
+}
 } // namespace
 
 void k2_horizon_validate_generate_config(const TextGenerationConfig& cfg) {
@@ -69,8 +136,8 @@ void k2_horizon_validate_generate_config(const TextGenerationConfig& cfg) {
     }
 }
 
-void k2_horizon_validate_generation_inputs(const std::vector<int32_t>& token_ids,
-                                           int32_t max_new_tokens, int32_t vocab_size) {
+static void validate_ids(Span<const int32_t> token_ids, int32_t max_new_tokens,
+                         int32_t vocab_size) {
     if (vocab_size <= 0)
         throw std::invalid_argument("K2-Horizon vocabulary size must be positive");
     if (max_new_tokens > 0 && token_ids.empty())
@@ -81,8 +148,13 @@ void k2_horizon_validate_generation_inputs(const std::vector<int32_t>& token_ids
     }
 }
 
+void k2_horizon_validate_generation_inputs(const std::vector<int32_t>& token_ids,
+                                           int32_t max_new_tokens, int32_t vocab_size) {
+    validate_ids({token_ids.data(), token_ids.size()}, max_new_tokens, vocab_size);
+}
+
 K2HorizonTextGenerationPipeline::K2HorizonTextGenerationPipeline(
-    std::unique_ptr<ITrtModule> decoder, std::unique_ptr<K2HorizonKvCache> cache,
+    std::unique_ptr<ITrtModule> decoder, std::unique_ptr<K2HorizonInferenceState> cache,
     K2HorizonTextGenConfig config, std::shared_ptr<ITokenizer> tokenizer,
     std::unique_ptr<ITrtModule> prefill)
     : decoder_(std::move(decoder)), prefill_(std::move(prefill)), cache_(std::move(cache)),
@@ -109,6 +181,26 @@ K2HorizonTextGenerationPipeline::K2HorizonTextGenerationPipeline(
         decoder_->enable_cuda_graph();
 }
 
+std::vector<internal::TaskInstance> K2HorizonTextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+
+TextResult K2HorizonTextGenerationPipeline::run(const internal::TextContinuationRequest& request,
+                                                internal::ConfigView options) {
+    const auto cfg = continuation_config(options, config_.vocab_size, config_.eos_token_ids);
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("K2-Horizon UTF-8 prefix has no storage");
+        return generate(std::string(*text), cfg);
+    }
+    const auto ids = std::get<Span<const int32_t>>(request.prefix);
+    if (!ids.empty() &&
+        (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t) ||
+         ids.size() > static_cast<std::size_t>(PTRDIFF_MAX) / sizeof(int32_t)))
+        throw std::invalid_argument("K2-Horizon token prefix requires aligned int32 storage");
+    return continuation(ids, cfg);
+}
+
 TextResult K2HorizonTextGenerationPipeline::generate(const std::string& prompt,
                                                      const TextGenerationConfig& cfg) {
     k2_horizon_validate_generate_config(cfg);
@@ -116,18 +208,20 @@ TextResult K2HorizonTextGenerationPipeline::generate(const std::string& prompt,
         throw std::runtime_error("K2HorizonTextGenerationPipeline: no tokenizer configured");
 
     const auto input_ids = tokenizer_->encode(prompt);
-    const int32_t max_new_tokens = cfg.max_new_tokens;
+    return continuation({input_ids.data(), input_ids.size()}, cfg);
+}
+
+TextResult K2HorizonTextGenerationPipeline::continuation(Span<const int32_t> input_ids,
+                                                         const TextGenerationConfig& cfg) {
+    if (!tokenizer_)
+        throw std::runtime_error("K2-Horizon requires its decoder tokenizer");
     const auto params = k2_horizon_sampling_params_from_config(cfg, config_.eos_token_ids);
-
+    const std::lock_guard lock(generation_mutex_);
     last_setup_ms_ = 0.0;
-    auto timed = generate_from_ids(input_ids, max_new_tokens, params, cfg);
-    std::vector<int32_t> new_tokens(timed.token_ids.begin() +
-                                        static_cast<std::ptrdiff_t>(input_ids.size()),
-                                    timed.token_ids.end());
-    std::string text = tokenizer_->decode(new_tokens);
-
+    auto timed = generate_from_ids(input_ids, cfg.max_new_tokens, params, cfg);
+    auto text = tokenizer_->decode(timed.token_ids);
     auto result =
-        TextResult{std::move(text), std::move(new_tokens), timed.prefill_ms, timed.decode_ms};
+        TextResult{std::move(text), std::move(timed.token_ids), timed.prefill_ms, timed.decode_ms};
     result.setup_ms = last_setup_ms_;
     return result;
 }
@@ -137,37 +231,38 @@ K2HorizonTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_
                                               const TextGenerationConfig& cfg) {
     k2_horizon_validate_generate_config(cfg);
     const auto params = k2_horizon_sampling_params_from_config(cfg, config_.eos_token_ids);
-    return GenerationResult{
-        generate_from_ids(input_ids, cfg.max_new_tokens, params, cfg).token_ids};
+    const std::lock_guard lock(generation_mutex_);
+    auto timed =
+        generate_from_ids({input_ids.data(), input_ids.size()}, cfg.max_new_tokens, params, cfg);
+    GenerationResult result{input_ids};
+    result.token_ids.insert(result.token_ids.end(), timed.token_ids.begin(), timed.token_ids.end());
+    return result;
 }
 
 K2HorizonTextGenerationPipeline::TimedGenResult K2HorizonTextGenerationPipeline::generate_from_ids(
-    const std::vector<int32_t>& input_ids, int32_t max_new_tokens,
-    const K2HorizonSamplingParams& params, const TextGenerationConfig& cfg) {
+    Span<const int32_t> input_ids, int32_t max_new_tokens, const K2HorizonSamplingParams& params,
+    const TextGenerationConfig& cfg) {
     k2_horizon_validate_generate_config(cfg);
-    k2_horizon_validate_generation_inputs(input_ids, max_new_tokens, config_.vocab_size);
     k2_horizon_validate_sampling_params(params, config_.vocab_size);
 
-    auto active_sampler = create_k2_horizon_sampler(params);
-    active_sampler->reset();
-
-    if (max_new_tokens == 0)
-        return TimedGenResult{input_ids, 0.0, 0.0};
-
     const auto capacity = static_cast<std::size_t>(cache_->max_length());
-    if (input_ids.size() > capacity ||
-        static_cast<std::size_t>(max_new_tokens) > capacity - input_ids.size()) {
+    if (max_new_tokens > 0 &&
+        (input_ids.size() > capacity ||
+         static_cast<std::size_t>(max_new_tokens) > capacity - input_ids.size()))
         throw internal::ConfigError(
             "K2-Horizon prompt and generation exceed the fixed KV cache capacity");
-    }
-
+    validate_ids(input_ids, max_new_tokens, config_.vocab_size);
+    if (max_new_tokens == 0)
+        return {};
+    auto active_sampler = create_k2_horizon_sampler(params);
+    active_sampler->reset();
     reset_generation_context();
     std::vector<float> logits;
     const auto prefill_start = std::chrono::steady_clock::now();
     run_prefill(input_ids, logits);
     const auto prefill_end = std::chrono::steady_clock::now();
 
-    std::vector<int32_t> output = input_ids;
+    std::vector<int32_t> output;
     const auto decode_start = std::chrono::steady_clock::now();
     run_decode_loop(*active_sampler, params, output, logits, max_new_tokens);
     const auto decode_end = std::chrono::steady_clock::now();
@@ -200,7 +295,7 @@ void K2HorizonTextGenerationPipeline::run_step(int32_t token_id, std::vector<flo
     cache_->advance();
 }
 
-void K2HorizonTextGenerationPipeline::run_prefill(const std::vector<int32_t>& input_ids,
+void K2HorizonTextGenerationPipeline::run_prefill(Span<const int32_t> input_ids,
                                                   std::vector<float>& logits) {
     if (!prefill_) {
         for (int32_t token_id : input_ids)
@@ -233,11 +328,10 @@ void K2HorizonTextGenerationPipeline::read_logits(const TensorMap& outputs,
     if (found == outputs.end()) {
         throw std::runtime_error("K2HorizonTextGenerationPipeline: logits output is missing");
     }
-    const auto count = static_cast<std::size_t>(found->second.numel());
-    if (count != static_cast<std::size_t>(config_.vocab_size)) {
-        throw std::runtime_error(
-            "K2HorizonTextGenerationPipeline: logits shape changed at runtime");
-    }
+    const auto count = static_cast<std::size_t>(config_.vocab_size);
+    if (!found->second.data || found->second.dtype != DType::kFloat32 ||
+        found->second.shape != std::vector<int64_t>{1, config_.vocab_size})
+        throw std::runtime_error("K2-Horizon logits must be a float32 row of vocabulary size");
     logits.resize(count);
     std::memcpy(logits.data(), found->second.data, count * sizeof(float));
 }
