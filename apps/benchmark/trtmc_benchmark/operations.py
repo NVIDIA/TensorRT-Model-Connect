@@ -237,6 +237,7 @@ _OPERATIONS = (
         name="predict_structure",
         rate_metrics=(RateMetric("structures", "structures_per_s"),),
     ),
+    OperationSpec(name="retrieve_embeddings", rate_metrics=(RateMetric("num_vectors", "vectors_per_s"),)),
     OperationSpec(
         name="extract_features",
         rate_metrics=(RateMetric("processed_images", "images_per_s"),),

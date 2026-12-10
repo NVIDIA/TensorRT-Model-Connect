@@ -31,20 +31,23 @@ std::string quote(const std::string& value) {
         output += c == '\'' ? "'\\''" : std::string(1, c);
     return output + "'";
 }
-void bundle(const std::filesystem::path& path, const std::string& task, const std::string& family) {
-    const auto header = Json{
-        {"format", 1},
-        {"family", family},
-        {"task", task},
-        {"backend", "fake"},
-        {"sections",
-         Json::object()}}.dump();
+void bundle(const std::filesystem::path& path, const std::string& task, const std::string& family,
+            const std::string& image_limits = {}) {
+    Json sections = Json::object();
+    if (!image_limits.empty())
+        sections["image_input_limits.json"] = {{"offset", 0}, {"length", image_limits.size()}};
+    const auto header = Json{{"format", 1},
+                             {"family", family},
+                             {"task", task},
+                             {"backend", "fake"},
+                             {"sections", std::move(sections)}}
+                            .dump();
     std::ofstream output(path, std::ios::binary);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write("BUNDLE\x01\x00", 8);
     for (unsigned shift = 0; shift < 64; shift += 8)
         output.put(static_cast<char>((static_cast<std::uint64_t>(header.size()) >> shift) & 255U));
-    output << header;
+    output << header << image_limits;
 }
 void image(const std::filesystem::path& path, int width, unsigned char red, int height = 1) {
     std::ofstream output(path, std::ios::binary);
@@ -324,6 +327,37 @@ int main(int argc, char** argv) {
             request["operation"] = operation;
             request["request"] = std::move(args);
         };
+        select("image_to_retrieval_vectors", "features_fixture", "retrieve_embeddings",
+               {{"image_path", left.string()}});
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            const Json expected = {{"data", {1, 2, 3, 4, 5, 6}}, {"num_vectors", 3}, {"dim", 2}};
+            check(receipt.at("output_summary") == expected,
+                  "document retrieval returns every ordered row");
+            for (auto row : receipt.at("observations")) {
+                row.erase("runtime_e2e_wall_ms");
+                check(row == expected, "measured retrieval matrix retains all rows");
+            }
+        }
+        request["request"] = {{"query", "abc"}, {"config", {{"scale", 2}}}};
+        const auto query_retrieval = run();
+        check(query_retrieval.at("selected_task") == "text_to_token_features" &&
+                  query_retrieval.at("output_summary") ==
+                      Json{{"data", {2, 3}}, {"num_vectors", 1}, {"dim", 2}},
+              "query retrieval uses the bound text sibling");
+        request["selected_task"] = "image_to_retrieval_vectors";
+        (void)run(false);
+        request.erase("selected_task");
+        request["request"]["image_path"] = left.string();
+        (void)run(false);
+        request["request"] = Json::object();
+        (void)run(false);
+        bundle(model, "image_to_retrieval_vectors", "features_fixture",
+               R"({"max_decoded_pixels":1})");
+        request["request"] = {{"image_path", left.string()}};
+        check(run(false).at("error").get<std::string>().find("pixel limit") != std::string::npos,
+              "document pixel limit is enforced before the retrieval call");
         select("text_to_head_scores", "features_fixture", "head_scores",
                {{"token_ids", {7, 8}}, {"config", {{"scale", 2.0}}}});
         auto head = run();

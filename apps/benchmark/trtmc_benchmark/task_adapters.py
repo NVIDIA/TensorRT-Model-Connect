@@ -57,6 +57,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "molecular_document_to_structure": ("predict_structure", 1, 5),
     "image_to_token_and_pooled_features": ("extract_features", 50, 500),
     "image_to_token_features": ("extract_features", 50, 500),
+    "image_to_retrieval_vectors": ("retrieve_embeddings", 1, 10),
     "image_to_pooled_features": ("extract_features", 50, 500),
     "image_to_spatial_features": ("extract_features", 50, 500),
     "image_to_semantic_segmentation": ("segment", 50, 500),
@@ -168,6 +169,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
 _ALLOWED_OPERATIONS: dict[str, frozenset[str]] = {
     task: frozenset({operation}) for task, (operation, _, _) in _DEFAULTS.items()
 }
+_ALLOWED_OPERATIONS["text_to_token_features"] = frozenset({"encode", "retrieve_embeddings"})
 _ALLOWED_OPERATIONS["embedding"] = frozenset({"embed", "encode"})
 _ALLOWED_OPERATIONS["text_to_embedding"] = frozenset({"embed", "encode"})
 _ALLOWED_OPERATIONS["image_points_to_masks"] = frozenset({"segment", "segment_prompted"})
@@ -176,7 +178,7 @@ _SEMANTIC_REMAINING = frozenset({
     "text_to_image", "images_text_to_image_edit", "batch_text_to_image", "text_to_video",
     "text_to_audio_video", "video_text_to_video_edit", "masked_video_text_to_video",
     "image_text_action_to_video", "image_to_class_scores", "image_to_token_and_pooled_features",
-    "image_to_token_features", "image_to_pooled_features", "image_to_spatial_features",
+    "image_to_token_features", "image_to_retrieval_vectors", "image_to_pooled_features", "image_to_spatial_features",
     "image_to_semantic_segmentation", "image_points_to_masks", "image_text_to_instance_masks",
     "image_text_to_boxes", "image_text_to_points", "text_entity_pair_to_relation_scores",
     "image_text_to_boxes", "image_trimap_to_alpha",
@@ -221,7 +223,22 @@ def resolve_task_case(
     request_task = "text_to_pooled_features" if (
         task == "text_to_embedding" and selected_operation == "encode"
     ) else task
-    request = _request(request_task, testcase, model_root)
+    if selected_operation == "retrieve_embeddings":
+        query = _explicit(testcase, "query")
+        image = _explicit(testcase, "image_path", "test_image", "image")
+        if (query is _MISSING) == (image is _MISSING):
+            raise BenchmarkError("retrieve_embeddings requires exactly one query or image")
+        if query is not _MISSING:
+            if not isinstance(query, str):
+                raise BenchmarkError("retrieval query must be a string")
+            request_task = "text_to_token_features"
+            request = {"query": query}
+        else:
+            if task == "text_to_token_features":
+                raise BenchmarkError("text retrieval requires a query")
+            request = {"image_path": _semantic_asset(testcase, model_root, "image_path", "test_image", "image")}
+    else:
+        request = _request(request_task, testcase, model_root)
     if _explicit(testcase, "token_ids") is not _MISSING and "token_ids" not in request:
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
     if task == "image_points_to_masks" and selected_operation == "segment" and any(

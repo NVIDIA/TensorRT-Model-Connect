@@ -122,3 +122,19 @@ def test_worker_receipt_must_match_explicit_task(tmp_path, monkeypatch, returned
     else:
         with pytest.raises(BenchmarkError, match="selected_task"):
             worker.run_worker(case, tmp_path, Path("unused-worker"))
+
+
+def test_retrieval_preserves_document_and_query_selection(tmp_path):
+    from trtmc_benchmark.task_adapters import resolve_task_case
+
+    image = tmp_path / "doc.ppm"
+    image.write_bytes(b"P6\n1 1\n255\n" + bytes([255, 0, 0]))
+    task = "image_to_retrieval_vectors"
+    doc = resolve_task_case(task, {"inputs": {"image": image.name}}, tmp_path)
+    assert (doc.task, doc.operation, doc.request) == (task, "retrieve_embeddings", {"image_path": str(image)})
+    query = resolve_task_case(task, {"query": "first", "config": {"scale": 2}}, tmp_path)
+    assert (query.task, query.operation, query.request) == (
+        "text_to_token_features", "retrieve_embeddings", {"query": "first", "config": {"scale": 2}})
+    for invalid in ({}, {"query": "x", "image_path": image.name}, {"query": 3}):
+        with pytest.raises(BenchmarkError):
+            resolve_task_case(task, invalid, tmp_path)
