@@ -3,6 +3,12 @@
   "family": "qwen4_moe",
   "hf_id": "RadixArk/Qwen4-35B-A3B-NVFP4",
   "hf_revision": "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+  "hf_dependencies": [
+    {
+      "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+    }
+  ],
   "bundle": "qwen4-35b-a3b-nvfp4.bundle",
   "task": "images_text_to_text",
   "precision": "fp16",
