@@ -54,7 +54,25 @@ int main(int argc, char** argv) {
             if (!task.config_fields().empty() ||
                 model.supports<trtmc::VisualDecisionRecordToScoredAnswers>())
                 throw std::runtime_error("unexpected Laya Task capability");
-            return task.run({document});
+            auto result = task.run({document});
+            const auto response = Json::parse(result.document());
+            if (response.contains("routing")) {
+                Json input{{"state", ""}, {"questions", Json::object()}};
+                for (const auto* field : {"model", "task", "lang", "lang_guess", "default"}) {
+                    input[field] = 42;
+                    try {
+                        (void)task.run({input.dump()});
+                        throw std::runtime_error("invalid router selector was accepted");
+                    } catch (const trtmc::Error& error) {
+                        if (error.code() != TRTMC_INVALID_ARGUMENT)
+                            throw;
+                    }
+                    input.erase(field);
+                }
+                if (observation(task.run({document}).view()) != observation(result.view()))
+                    throw std::runtime_error("router did not recover after invalid selectors");
+            }
+            return result;
         }();
         const auto expected = observation(cpp.view());
         const trtmc_core_api_v1* core = nullptr;

@@ -17,6 +17,14 @@
 
 namespace trtmc::laya {
 namespace {
+Json parse_record(const std::string& document) {
+    try {
+        return Json::parse(document);
+    } catch (const Json::exception&) {
+        throw std::invalid_argument("Laya requires a valid JSON decision record");
+    }
+}
+
 std::vector<float> softmax(const float* values, std::size_t count) {
     if (count == 0)
         throw std::invalid_argument("empty probability distribution");
@@ -47,11 +55,7 @@ class DecisionModel : public IStructuredDecision,
                                  internal::ConfigView config) override {
         if (!config.empty())
             throw internal::ConfigError("Laya does not accept per-request configuration");
-        try {
-            return decide({std::string(request.document), {}, {}, -1});
-        } catch (const Json::parse_error&) {
-            throw std::invalid_argument("Laya requires a valid JSON decision record");
-        }
+        return decide({std::string(request.document), {}, {}, -1});
     }
 
   private:
@@ -88,7 +92,7 @@ class Pipeline final : public DecisionModel {
         if (request.max_state_tokens != -1)
             throw std::invalid_argument(
                 "Laya uses its total sequence and question-head token budgets");
-        const auto document = Json::parse(request.document);
+        const auto document = parse_record(request.document);
         const auto rows = encode_record(*tokenizer_, document, config_);
         StructuredDecisionResult result;
         Json answers = Json::object();
@@ -188,7 +192,7 @@ class Router final : public DecisionModel {
     }
 
     StructuredDecisionResult decide(const StructuredDecisionRequest& request) override {
-        const auto record = Json::parse(request.document);
+        const auto record = parse_record(request.document);
         if (!record.is_object() || !record.contains("state") || !record.contains("questions") ||
             !record.at("questions").is_object())
             throw std::invalid_argument("Laya requires state and a questions object");
