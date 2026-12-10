@@ -12,6 +12,7 @@
 #include "cli/sdk_dispatch.h"
 #include "config.h"
 #include "task_runtime.h"
+#include "trtmc/audio.hpp"
 #include "trtmc/control.hpp"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/stream.hpp"
@@ -495,6 +496,73 @@ Config task_config(const Command& command, const std::vector<ConfigField>& field
     for (const auto& [name, value] : command.config_entries)
         add(name, value); // Preserve duplicates so the family rejects them.
     return config;        // Missing keys stay missing; no application defaults.
+}
+
+AudioCodecTokens read_codec_packet(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size <= 0 || size > kMaxCodecInputBytes)
+        throw std::invalid_argument("codec token JSON must be nonempty and at most 8 MiB");
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (!file.seekg(0) || !file.read(bytes.data(), size))
+        throw std::runtime_error("unable to read codec input");
+    const auto json = nlohmann::json::parse(bytes);
+    auto integer = [](const nlohmann::json& value) -> std::int64_t {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned() &&
+             value.get<std::uint64_t>() >
+                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+            throw std::invalid_argument("codec metadata requires signed-range integers");
+        return value.get<std::int64_t>();
+    };
+    auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
+        const auto number = integer(value);
+        if (number < std::numeric_limits<std::int32_t>::min() ||
+            number > std::numeric_limits<std::int32_t>::max())
+            throw std::invalid_argument("codec integer exceeds int32 range");
+        return static_cast<std::int32_t>(number);
+    };
+    AudioCodecTokens tokens;
+    tokens.codebooks = integer32(json.at("codebooks"));
+    tokens.frames = integer(json.at("frames"));
+    tokens.audio_frames = integer(json.at("audio_frames"));
+    tokens.sample_rate = integer32(json.at("sample_rate"));
+    tokens.channels = integer32(json.at("channels"));
+    tokens.codec_id = json.at("codec_id").get<std::string>();
+    if (!json.at("codes").is_array())
+        throw std::invalid_argument("codec codes must be an integer array");
+    for (const auto& code : json.at("codes"))
+        tokens.codes.push_back(integer32(code));
+    return tokens;
+}
+
+CodecTokenPacketView codec_packet_view(const AudioCodecTokens& tokens) {
+    if (tokens.codebooks <= 0 || tokens.frames <= 0 || tokens.audio_frames <= 0 ||
+        tokens.sample_rate <= 0 || tokens.channels <= 0)
+        throw std::invalid_argument("codec packet dimensions and audio format must be positive");
+    return {{{tokens.codes.data(), tokens.codes.size()},
+             static_cast<std::uint64_t>(tokens.codebooks),
+             static_cast<std::uint64_t>(tokens.frames)},
+            static_cast<std::uint64_t>(tokens.audio_frames),
+            static_cast<std::uint32_t>(tokens.sample_rate),
+            static_cast<std::uint32_t>(tokens.channels),
+            tokens.codec_id};
+}
+
+void write_encoded_packet(const std::string& path, const CodecTokenPacketView& packet,
+                          std::ostream& output) {
+    nlohmann::json codes = nlohmann::json::array();
+    for (const auto code : packet.codes.tokens)
+        codes.push_back(code);
+    const nlohmann::json encoded{
+        {"codes", std::move(codes)},         {"codebooks", packet.codes.codebooks},
+        {"frames", packet.codes.frames},     {"audio_frames", packet.audio_frames},
+        {"sample_rate", packet.sample_rate}, {"channels", packet.channels},
+        {"codec_id", packet.codec_id}};
+    write_codec_output(path, [&](std::ostream& file) { file << encoded.dump() << '\n'; });
+    write_json(
+        output,
+        {{"output", path}, {"codebooks", packet.codes.codebooks}, {"frames", packet.codes.frames}});
 }
 
 nlohmann::json stream_result_json(const TranscriptionStreamResult& result) {
@@ -1393,55 +1461,13 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                                           audio.sample_rate,
                                           audio.channels,
                                           int_option(command, "--num-codebooks", 0, 0)});
-        nlohmann::json encoded{{"codes", tokens.codes},
-                               {"codebooks", tokens.codebooks},
-                               {"frames", tokens.frames},
-                               {"audio_frames", tokens.audio_frames},
-                               {"sample_rate", tokens.sample_rate},
-                               {"channels", tokens.channels},
-                               {"codec_id", tokens.codec_id}};
-        const auto path = require_option(command, "--output");
-        write_codec_output(path, [&](std::ostream& file) { file << encoded.dump() << '\n'; });
-        write_json(output,
-                   {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
+        write_encoded_packet(require_option(command, "--output"), codec_packet_view(tokens),
+                             output);
         return EXIT_SUCCESS;
     }
     case CommandKind::kDecodeAudio: {
         auto& codec = require_interface<IAudioCodec>(task);
-        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
-        const auto size = file.tellg();
-        if (size <= 0 || size > kMaxCodecInputBytes)
-            throw std::invalid_argument("codec token JSON must be nonempty and at most 8 MiB");
-        std::string bytes(static_cast<std::size_t>(size), '\0');
-        if (!file.seekg(0) || !file.read(bytes.data(), size))
-            throw std::runtime_error("unable to read codec input");
-        const auto json = nlohmann::json::parse(bytes);
-        auto integer = [](const nlohmann::json& value) -> std::int64_t {
-            if (!value.is_number_integer() ||
-                (value.is_number_unsigned() &&
-                 value.get<std::uint64_t>() >
-                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
-                throw std::invalid_argument("codec metadata requires signed-range integers");
-            return value.get<std::int64_t>();
-        };
-        auto integer32 = [&](const nlohmann::json& value) -> std::int32_t {
-            const auto number = integer(value);
-            if (number < std::numeric_limits<std::int32_t>::min() ||
-                number > std::numeric_limits<std::int32_t>::max())
-                throw std::invalid_argument("codec integer exceeds int32 range");
-            return static_cast<std::int32_t>(number);
-        };
-        AudioCodecTokens tokens;
-        tokens.codebooks = integer32(json.at("codebooks"));
-        tokens.frames = integer(json.at("frames"));
-        tokens.audio_frames = integer(json.at("audio_frames"));
-        tokens.sample_rate = integer32(json.at("sample_rate"));
-        tokens.channels = integer32(json.at("channels"));
-        tokens.codec_id = json.at("codec_id").get<std::string>();
-        if (!json.at("codes").is_array())
-            throw std::invalid_argument("codec codes must be an integer array");
-        for (const auto& code : json.at("codes"))
-            tokens.codes.push_back(integer32(code));
+        const auto tokens = read_codec_packet(require_option(command, "--input"));
         const auto audio = codec.decode(tokens);
         const auto path = require_option(command, "--output");
         write_codec_output(path, [&](std::ostream& file) { io::write_wav(audio, file); });
@@ -1902,6 +1928,34 @@ int dispatch(const Command& command, const Model& model, std::ostream& output) {
         write_json(output, text_json(task.run(request, config)));
         return EXIT_SUCCESS;
     };
+    if (command.kind == CommandKind::kEncodeAudio && id == AudioToCodecTokens::kTask) {
+        const auto audio =
+            io::read_wav_interleaved(require_option(command, "--input"), kMaxCodecInputBytes);
+        const auto task = model.task<AudioToCodecTokens>();
+        const auto config = task_config(command, task.config_fields(), {"--input", "--output"});
+        const AudioView view{{audio.samples.data(), audio.samples.size()},
+                             static_cast<std::uint32_t>(audio.sample_rate),
+                             static_cast<std::uint32_t>(audio.channels)};
+        const auto encoded = task.run({view}, config);
+        write_encoded_packet(require_option(command, "--output"), encoded.packet(), output);
+        return EXIT_SUCCESS;
+    }
+    if (command.kind == CommandKind::kDecodeAudio && id == CodecTokensToAudio::kTask) {
+        const auto packet = read_codec_packet(require_option(command, "--input"));
+        const auto task = model.task<CodecTokensToAudio>();
+        const auto config = task_config(command, task.config_fields(), {"--input", "--output"});
+        const auto audio = task.run({codec_packet_view(packet)}, config);
+        const auto path = require_option(command, "--output");
+        write_codec_output(path, [&](std::ostream& stream) {
+            io::write_wav_interleaved(audio.samples(), audio.sample_rate(), audio.channels(),
+                                      stream);
+        });
+        write_json(output, {{"output", path},
+                            {"sample_rate", audio.sample_rate()},
+                            {"channels", audio.channels()},
+                            {"num_samples", audio.samples().size()}});
+        return EXIT_SUCCESS;
+    }
     if (command.kind == CommandKind::kRun) {
         if (id == TextContinuation::kTask) {
             return emit(model.task<TextContinuation>(), TextContinuationRequest{*text_input},
