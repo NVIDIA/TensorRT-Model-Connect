@@ -14,7 +14,7 @@
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 5)
+        if (argc != 5 && argc != 6)
             throw std::invalid_argument(
                 "expected bundle, runtime root, reference directory, manifest");
         const std::filesystem::path root(argv[3]);
@@ -60,6 +60,21 @@ int main(int argc, char** argv) {
                                {"token_ids", result.token_ids},
                                {"prefill_ms", result.prefill_ms},
                                {"decode_ms", result.decode_ms}});
+        }
+        if (argc == 6) {
+            auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
+            if (!text)
+                throw std::runtime_error("Molmo2 lacks its text-only generation path");
+            const auto cases = nlohmann::json::parse(std::ifstream(argv[5]));
+            auto results = nlohmann::json::array();
+            for (const auto& item : cases) {
+                trtmc::TextGenerationConfig config;
+                config.max_new_tokens = 4;
+                config.use_chat_template = item.at("chat");
+                const auto value = text->generate(item.at("prompt"), config);
+                results.push_back({{"text", value.text}, {"token_ids", value.token_ids}});
+            }
+            std::cout << nlohmann::json{{"text", results}}.dump() << '\n';
         }
         std::cout << outputs.dump() << '\n';
         return 0;

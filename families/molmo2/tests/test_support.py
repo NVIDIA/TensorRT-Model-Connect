@@ -17,7 +17,8 @@ def metadata():
 def test_exact_ownership():
     config = metadata()
     family, support = resolve_family(ModelMetadata(config, {}))
-    assert family == "molmo2" and support.default_task == "vision_language_generation"
+    assert family == "molmo2" and support.default_task == "images_text_to_text"
+    assert "vision_language_generation" in support.tasks
     for kind, architecture in [
         ("molmo", "MolmoForCausalLM"),
         ("qwen3", "Qwen3ForCausalLM"),

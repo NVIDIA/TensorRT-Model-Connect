@@ -14,6 +14,25 @@ set_target_properties(trtmc_model_molmo2 PROPERTIES
 install(TARGETS trtmc_model_molmo2 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(_molmo2_fixture "${CMAKE_CURRENT_BINARY_DIR}/sdk_fixture.bundle")
+  add_custom_command(OUTPUT "${_molmo2_fixture}"
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder" ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tests/cpp/make_sdk_fixture.py" "${_molmo2_fixture}"
+    DEPENDS ../tests/cpp/make_sdk_fixture.py VERBATIM)
+  add_custom_target(molmo2_sdk_fixture DEPENDS "${_molmo2_fixture}")
+  add_executable(test_molmo2_sdk_contract ../tests/cpp/test_task_contract.cpp)
+  target_link_libraries(test_molmo2_sdk_contract PRIVATE trtmc_model_molmo2 trtmc_core)
+  target_include_directories(test_molmo2_sdk_contract PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  set_target_properties(test_molmo2_sdk_contract PROPERTIES ENABLE_EXPORTS ON)
+  add_dependencies(test_molmo2_sdk_contract molmo2_sdk_fixture)
+  add_test(NAME test_molmo2_sdk_contract COMMAND test_molmo2_sdk_contract "${_molmo2_fixture}")
+  set_tests_properties(test_molmo2_sdk_contract PROPERTIES LABELS "cpu")
+  add_executable(molmo2_sdk ../tests/cpp/sdk_consumer.cpp ../tests/cpp/sdk_c.c)
+  target_compile_features(molmo2_sdk PRIVATE c_std_11 cxx_std_17)
+  target_link_libraries(molmo2_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  add_dependencies(molmo2_sdk trtmc_model_molmo2 trtmc_backend_trt)
+  add_dependencies(test_molmo2_sdk_contract molmo2_sdk)
   add_executable(test_molmo2_tokenizer ../tests/cpp/tokenizer_consumer.cpp bpe_tokenizer.cpp)
   target_include_directories(test_molmo2_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(test_molmo2_tokenizer PRIVATE nlohmann_json::nlohmann_json ICU::uc)
