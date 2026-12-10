@@ -47,19 +47,30 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     import torch
     from transformers import CLIPTextConfig, CLIPTextModel
     from safetensors.torch import load_file
+    from tokenizers import Tokenizer
 
     with evidence_stage("setup"):
-        record_evidence("checkpoint", {
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-            "component": "text_encoder_2",
-        })
+        record_evidence(
+            "checkpoint",
+            {
+                "hf_id": MANIFEST["hf_id"],
+                "hf_revision": MANIFEST["hf_revision"],
+                "component": "text_encoder_2",
+            },
+        )
         model_dir = os.environ.get("TRTMC_KANDINSKY_S2V_MODEL_DIR")
         if not model_dir:
             from huggingface_hub import snapshot_download
 
             model_dir = snapshot_download(
-                MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+                MANIFEST["hf_id"],
+                revision=MANIFEST["hf_revision"],
+                allow_patterns=[
+                    "modular_model_index.json",
+                    "text_encoder_2/*",
+                    "tokenizer_2/tokenizer.json",
+                ],
+                local_files_only=True,
             )
         binary = Path(os.environ["TRTMC_BINARY"])
         runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -85,7 +96,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         reference = CLIPTextModel(cfg)
         state = load_file(str(component / "model.safetensors"), device="cpu")
         # This published snapshot saves the CLIPTextTransformer without its wrapper prefix.
-        reference.text_model.load_state_dict(
+        getattr(reference, "text_model", reference).load_state_dict(
             {k.removeprefix("text_model."): v for k, v in state.items()}, strict=True
         )
         del state
@@ -109,7 +120,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         if length > 1:
             ids[1] = 1  # All supplied IDs are valid; padding IDs are not implicitly masked.
         requests.append(ids)
-    record_evidence("inputs", [{"token_ids": ids} for ids in requests])
+    with evidence_stage("tokenize"):
+        tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer_2/tokenizer.json"))
+        prompts = [
+            "A street musician plays violin at dusk.",
+            "A close-up of ocean waves breaking against black rocks.",
+        ]
+        prompt_inputs = [
+            {"prompt": prompt, "token_ids": tokenizer.encode(prompt).ids} for prompt in prompts
+        ]
+        record_evidence("inputs", [{"token_ids": ids} for ids in requests] + prompt_inputs)
+        requests.extend(request["token_ids"] for request in prompt_inputs)
 
     with evidence_stage("native"):
         results = []
@@ -124,9 +145,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         for ids in requests:
             inputs = torch.tensor([ids])
             with torch.inference_mode():
-                expected_outputs.append(reference(
-                    input_ids=inputs, attention_mask=torch.ones_like(inputs)
-                ).last_hidden_state.numpy()[0])
+                expected_outputs.append(
+                    reference(
+                        input_ids=inputs, attention_mask=torch.ones_like(inputs)
+                    ).last_hidden_state.numpy()[0]
+                )
         record_evidence("reference", expected_outputs)
 
     with evidence_stage("compare"):
@@ -153,7 +176,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 token["input_index"] == 0 and token["byte_offsets"] is None
                 for token in actual["tokens"]
             )
-        assert results[1] == results[-1], "Repeated short input produced a different result"
+        assert results[1] == results[4], "Repeated short input produced a different result"
         record_evidence("compare", {"requests": measures, "repeat_identical": True})
 
     with evidence_stage("invalid_inputs"):
@@ -164,5 +187,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ["--token-ids", json.dumps([2] * 78)],
             ["--text", "no tokenizer assets"],
         ):
-            rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
+            rejected = subprocess.run(
+                invocation(arguments), capture_output=True, text=True, timeout=60
+            )
             assert rejected.returncode != 0
