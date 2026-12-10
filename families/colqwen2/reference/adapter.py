@@ -19,15 +19,29 @@ class Adapter:
         )
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
-        if ("query" in request) == ("image_path" in request):
-            raise ValueError("ColQwen2 requires one query or one document")
-        if "query" in request:
-            inputs = self.processor(text=[request["query"]], return_tensors="pt")
-        else:
-            image = self.host.load_image(str(self.host.required(request, "image_path")))
+        if set(request) == {"query"}:
+            query = request["query"]
+            if not isinstance(query, str) or not query or "<|image_pad|>" in query:
+                raise self.host.Error("ColQwen2 requires nonempty query text without image placeholders")
+            try:
+                size = len(query.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise self.host.Error("ColQwen2 query must be valid UTF-8") from exc
+            if size > 16 * 1024:
+                raise self.host.Error("ColQwen2 query exceeds 16 KiB")
+            inputs = self.processor(text=[query], return_tensors="pt")
+            if not 0 < inputs["input_ids"].shape[1] <= 128:
+                raise self.host.Error("ColQwen2 prepared query exceeds its 128-token profile")
+        elif set(request) == {"image_path"}:
+            path = request["image_path"]
+            if not isinstance(path, str) or not path:
+                raise self.host.Error("ColQwen2 document must have an image path")
+            image = self.host.load_image(path)
             if image.size != (224, 224):
-                raise ValueError("ColQwen2 reference requires the same 224x224 document")
+                raise self.host.Error("ColQwen2 reference requires the same 224x224 document")
             inputs = self.processor(images=[image], return_tensors="pt")
+        else:
+            raise self.host.Error("ColQwen2 requires exactly one query or one document")
         inputs = {
             name: value.to(self.spec.device, self.spec.dtype) if value.is_floating_point() else value.to(self.spec.device)
             for name, value in inputs.items()

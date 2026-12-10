@@ -15,7 +15,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 from families.colqwen2.reference.inputs import fixtures
-from families.colqwen2.validation import compare
+from families.colqwen2.validation import compare as compare_matrix
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/colqwen2-v1.0-hf.json").read_text())
 
@@ -151,6 +151,10 @@ def reference(root, processor, queries, images):
     gc.collect()
     torch.cuda.empty_cache()
     return results
+
+
+def compare(actual, expected, case):
+    compare_matrix(actual, expected, atol=case["embedding_atol"], rtol=case["embedding_rtol"])
 
 
 def scores(results):

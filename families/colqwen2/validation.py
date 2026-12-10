@@ -10,12 +10,12 @@ from functools import lru_cache
 import numpy as np
 
 
-def compare(actual, expected, case):
+def compare(actual, expected, *, atol, rtol):
     assert (
         actual["num_vectors"] == expected["num_vectors"] and actual["dim"] == expected["dim"] == 128
     )
     np.testing.assert_allclose(
-        actual["data"], expected["data"], atol=case["embedding_atol"], rtol=case["embedding_rtol"]
+        actual["data"], expected["data"], atol=atol, rtol=rtol
     )
 
 
@@ -36,7 +36,8 @@ def qualification(candidate, reference, gate):
             values = np.asarray(side["data"], dtype=np.float32)
             if side["num_vectors"] <= 0 or values.size != side["num_vectors"] * side["dim"] or not np.isfinite(values).all():
                 return False, "retrieval matrix shape or values are invalid"
-        compare(candidate, reference, thresholds())
+        case = thresholds()
+        compare(candidate, reference, atol=case["embedding_atol"], rtol=case["embedding_rtol"])
     except (AssertionError, ValueError, TypeError) as ex:
         return False, f"complete retrieval vector comparison failed: {ex}"
     return True, f"{candidate['num_vectors']} rows match the pinned reference"
