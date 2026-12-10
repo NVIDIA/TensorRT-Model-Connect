@@ -10,6 +10,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <trtmc/audio.h>
 
 int main(int argc, char** argv) {
     try {
@@ -139,6 +140,8 @@ int main(int argc, char** argv) {
             recovered();
         }
         check_encodec_sdk(argv[1], argv[2], requests, results);
+        for (auto& item : results)
+            item["tested_tasks"] = {TRTMC_TASK_CODEC_TOKENS_TO_AUDIO};
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
