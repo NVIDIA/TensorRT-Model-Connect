@@ -10,6 +10,9 @@
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto task = context.reader.info().task;
+    if (task != "vision_language_generation" && task != trtmc::internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("glm4v requires an image-conditioned text bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("glm4v does not support --kv-cache-size");
     auto section = [&](const char* name) {
@@ -26,9 +29,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         config.at("eos_token_ids").get<std::vector<int>>() != eos)
         throw std::invalid_argument("glm4v unsupported runtime schema");
     trtmc::glm4v::Config geometry;
-    geometry.capacity = config.at("capacity");
-    geometry.hidden_size = config.at("hidden_size");
-    geometry.vocab_size = config.at("vocab_size");
+    geometry.primary_task = task;
+    const auto& hidden = config.at("hidden_size");
+    if (!hidden.is_number_integer() || hidden <= 0 || hidden > INT32_MAX ||
+        config.at("capacity") != geometry.capacity ||
+        config.at("vocab_size") != geometry.vocab_size)
+        throw std::invalid_argument("glm4v unsupported text profile");
+    geometry.hidden_size = hidden.get<int>();
     const auto tokenizer = section("tokenizer.json");
     const auto vision = section("vision.plan");
     auto vision_module = context.backend.create_module(vision.data(), vision.size(), {});

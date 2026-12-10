@@ -16,7 +16,7 @@ def test_unsupported_profiles(tmp_path):
             model_dir=tmp_path,
             output_path=tmp_path / "model.bundle",
             family="glm4v",
-            task="vision_language_generation",
+            task="images_text_to_text",
             precision="fp32",
         )
         kwargs.update(extra)

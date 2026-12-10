@@ -2,11 +2,11 @@
 
 This family targets `zai-org/GLM-4.1V-9B-Thinking` at revision
 `3c1471e51dc811b589d4d12b1c1c7c1c941267c2` in FP32 using Transformers 5.3.0.
-The native vision-language Task accepts one 224×224 RGB image and generates
+The public C11 and C++17 `images_text_to_text` v1.0 Task accepts one 224×224 RGB image and generates
 greedy text within a 256-token capacity. `use_chat_template=true` applies the
 published single-user image conversation and optional system prompt; raw
 prompt continuation is also available. Images and video placeholders in the
-text are rejected because the family inserts the one-image prefix itself.
+text are rejected because the family inserts the one-image prefix itself. Pass one user message containing the image followed by text. RGB storage may be packed uint8 or float32 in [0,1]. A separate system text message enables the chat template, or supply the original system-prompt configuration with chat mode enabled. The image is required in raw and chat modes. Existing `vision_language_generation` bundles remain loadable. Returned results own the generated IDs and decoded text after the model is released.
 
 The family owns the temporal patch projection, learned bicubic position
 sampling, two-axis vision rotary attention, patch downsampling, gated image
@@ -26,7 +26,7 @@ relative tolerance, including bicubic positions and shifted image blocks.
 Real checkpoint tests compare complete vision features at `0.003` absolute /
 `0.001` relative tolerance and require exact greedy IDs and text through the
 native Task and CLI. Tokenizer, chat template, three-axis positions, patch
-packing, repeated requests, and rejection recovery have independent checks.
+packing, repeated requests, and rejection recovery have independent checks. The benchmark uses the original synthetic checkerboard image and its instruction.
 
 Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_glm4v`, `glm4v_e2e`,
 `glm4v_tokenizer`, and `glm4v_preprocess`. Run

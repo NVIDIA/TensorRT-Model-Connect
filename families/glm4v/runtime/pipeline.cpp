@@ -27,11 +27,64 @@ std::vector<float> output(const TensorMap& outputs, const char* name,
     if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
         found->second.shape != shape)
         throw std::runtime_error(std::string("glm4v invalid engine output: ") + name);
+    if (reinterpret_cast<std::uintptr_t>(found->second.data) % alignof(float))
+        throw std::runtime_error("glm4v unaligned engine output");
     const auto* first = static_cast<const float*>(found->second.data);
     std::vector<float> values(first, first + found->second.numel());
     if (!std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }))
         throw std::runtime_error(std::string("glm4v nonfinite engine output: ") + name);
     return values;
+}
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Positive new token budget within the 256-token sequence profile"},
+    {"temperature", ConfigKind::F64, 1.0, "Greedy decoder requires temperature 1"},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy decoder requires top-k 1"},
+    {"top_p", ConfigKind::F64, 1.0, "Greedy decoder requires top-p 1"},
+    {"min_p", ConfigKind::F64, 0.0, "Greedy decoder requires min-p 0"},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "The decoder requires a neutral repetition penalty"},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed 32-bit seed accepted by the deterministic decoder"},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Use the four checkpoint EOS IDs or select one explicitly"},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"}, "Accepts auto or raw"},
+    {"use_chat_template", ConfigKind::Bool, false, "Render the checkpoint image chat template"},
+    {"enable_thinking", ConfigKind::Bool, true,
+     "Compatibility flag for the fixed checkpoint thinking template"},
+    {"system_prompt", ConfigKind::String, std::string_view{},
+     "Optional system instruction for chat mode"},
+};
+TextGenerationConfig controls(internal::ConfigView options) {
+    internal::validate_config(fields, options);
+    auto integer = [&](std::string_view name) {
+        const auto value = *internal::config_get<int64_t>(options, fields, name);
+        if (value < INT32_MIN || value > INT32_MAX)
+            throw internal::ConfigError(std::string(name) + " must fit a signed 32-bit integer");
+        return static_cast<int32_t>(value);
+    };
+    auto number = [&](std::string_view name) {
+        return *internal::config_get<double>(options, fields, name);
+    };
+    if (number("temperature") != 1 || integer("top_k") != 1 || number("top_p") != 1 ||
+        number("min_p") != 0 || number("repetition_penalty") != 1)
+        throw internal::ConfigError("glm4v requires its greedy generation settings");
+    TextGenerationConfig cfg;
+    cfg.max_new_tokens = integer("max_new_tokens");
+    cfg.eos_token_id = integer("eos_token_id");
+    cfg.seed = integer("seed");
+    cfg.text_generation_mode =
+        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    cfg.enable_thinking = *internal::config_get<bool>(options, fields, "enable_thinking");
+    cfg.system_prompt = *internal::config_get<std::string_view>(options, fields, "system_prompt");
+    return cfg;
+}
+
+template <class T>
+bool aligned(const T* p) {
+    return p && reinterpret_cast<std::uintptr_t>(p) % alignof(T) == 0;
 }
 } // namespace
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
@@ -46,6 +99,56 @@ std::pair<std::int32_t, std::int32_t> Pipeline::vision_input_shape() const noexc
     return {224, 224};
 }
 
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, fields)};
+}
+TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
+                         internal::ConfigView options) {
+    auto cfg = controls(options);
+    const auto messages = request.messages;
+    if (!request.tools.empty() || (messages.size() != 1 && messages.size() != 2) ||
+        !aligned(messages.data()))
+        throw std::invalid_argument(
+            "glm4v requires one image and instruction, optionally preceded by a system message");
+    if (messages.size() == 2) {
+        const auto& system = messages[0];
+        if (system.role != internal::MessageRole::System || system.parts.size() != 1 ||
+            !aligned(system.parts.data()))
+            throw std::invalid_argument("glm4v requires one text part in the system message");
+        const auto* text = std::get_if<internal::TextPartView>(&system.parts[0]);
+        if (!text || (!text->text.empty() && !text->text.data()))
+            throw std::invalid_argument("glm4v invalid system text");
+        if ((!cfg.system_prompt.empty() && cfg.system_prompt != text->text) ||
+            (!cfg.use_chat_template &&
+             std::any_of(options.begin(), options.end(),
+                         [](const auto& entry) { return entry.name == "use_chat_template"; })))
+            throw internal::ConfigError("glm4v conflicting system message and chat options");
+        cfg.use_chat_template = true;
+        cfg.system_prompt = text->text;
+    }
+    const auto& user = messages[messages.size() - 1];
+    if (user.role != internal::MessageRole::User || user.parts.size() != 2 ||
+        !aligned(user.parts.data()))
+        throw std::invalid_argument("glm4v requires one user image followed by its instruction");
+    const auto* image = std::get_if<internal::ImageView>(&user.parts[0]);
+    const auto* prompt = std::get_if<internal::TextPartView>(&user.parts[1]);
+    constexpr size_t count = 224 * 224 * 3;
+    if (!prompt || (!prompt->text.empty() && !prompt->text.data()) || !image || !image->data ||
+        image->height != 224 || image->width != 224 || image->channels != 3)
+        throw std::invalid_argument("glm4v requires one 224x224 RGB image followed by text");
+    if (image->format == internal::ImageFormat::Float32 &&
+        image->byte_size == count * sizeof(float) &&
+        aligned(static_cast<const float*>(image->data)))
+        return generate(std::string(prompt->text), static_cast<const float*>(image->data), 224, 224,
+                        cfg);
+    if (image->format != internal::ImageFormat::UInt8 || image->byte_size != count)
+        throw std::invalid_argument("glm4v requires packed bytes or aligned float32 RGB");
+    const auto* bytes = static_cast<const uint8_t*>(image->data);
+    std::vector<float> pixels(count);
+    std::transform(bytes, bytes + count, pixels.begin(),
+                   [](uint8_t value) { return value / 255.0F; });
+    return generate(std::string(prompt->text), pixels.data(), 224, 224, cfg);
+}
 TextResult Pipeline::generate(const std::string& prompt, const float* pixels, int height, int width,
                               const TextGenerationConfig& request) {
     if (request.top_k != 1 || request.top_p != 1 || request.min_p != 0 ||
@@ -72,6 +175,10 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
     const auto [required_height, required_width] = vision_input_shape();
     if (!pixels || height != required_height || width != required_width)
         throw internal::ConfigError("glm4v requires a 224x224 RGB image");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [this](auto token) { return token < 0 || token >= config_.vocab_size; }))
+        throw std::invalid_argument("glm4v formatted token outside checkpoint vocabulary");
+    auto positions = image_positions(ids, config_.capacity);
     auto prepared = preprocess(pixels, height, width);
     auto images = output(vision_->forward({{"pixel_values", tensor(prepared.data(), {256, 1176})}}),
                          "image_features", {1, config_.latent_queries, config_.hidden_size});
@@ -79,7 +186,8 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
     for (int step = 0; step < request.max_new_tokens; ++step) {
         std::vector<std::int32_t> input(config_.capacity, 151329);
         std::copy(ids.begin(), ids.end(), input.begin());
-        auto positions = image_positions(ids, config_.capacity);
+        if (step > 0)
+            positions = image_positions(ids, config_.capacity);
         std::int32_t last = static_cast<std::int32_t>(ids.size()) - 1;
         auto logits = output(
             text_->forward(
