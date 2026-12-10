@@ -5,6 +5,7 @@
 #include "families/mistral/runtime/edge_llm/adapter.h"
 
 #include "families/mistral/runtime/edge_llm/request.h"
+#include "trtmc/internal/model.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -174,6 +175,18 @@ std::string bundle_raw_prefix(const BundleReader& bundle) {
                              nlohmann::json::parse(tokenizer.begin(), tokenizer.end()));
 }
 
+int checkpoint_vocabulary(const BundleReader& bundle) {
+    const auto bytes = bundle.read_section("edge_llm/checkpoint/config.json");
+    const auto document = nlohmann::json::parse(bytes.begin(), bytes.end());
+    const auto& encoded = document.at("vocab_size");
+    if (!encoded.is_number_integer())
+        throw std::runtime_error("invalid Mistral Edge checkpoint vocabulary");
+    const auto value = encoded.get<std::int64_t>();
+    if (value < 1 || value > INT32_MAX)
+        throw std::runtime_error("invalid Mistral Edge checkpoint vocabulary");
+    return static_cast<int>(value);
+}
+
 /// Keep the released runtime and its checkpoint-backed weight bindings alive for the task.
 std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> make_runtime(const Artifacts& artifacts,
                                                                    cudaStream_t stream) {
@@ -188,23 +201,40 @@ std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> make_runtime(const Artifac
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
-class EdgeTask final : public ITextGeneration {
+class EdgeTask final : public ITextGeneration,
+                       public internal::IModel,
+                       public internal::ITextContinuation {
   public:
     EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
           runtime_(make_runtime(artifacts_, stream_.get())),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
-          raw_prefix_(bundle_raw_prefix(bundle)) {}
+          raw_prefix_(bundle_raw_prefix(bundle)), vocabulary_(checkpoint_vocabulary(bundle)),
+          primary_(bundle.info().task) {}
 
+    const char* task() const noexcept override { return primary_.c_str(); }
     std::int32_t default_max_new_tokens() const override { return 128; }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextContinuation>(*this, task_fields(false))};
+    }
+    TextResult run(const internal::TextContinuationRequest& in,
+                   internal::ConfigView opts) override {
+        return execute(in.prefix, task_config(opts, false));
+    }
 
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
     ~EdgeTask() override { cudaStreamSynchronize(stream_.get()); }
 
     /// Invoke Edge once; failures propagate without attempting native inference.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
-        auto request = make_request(prompt, config, default_max_new_tokens(), raw_prefix_);
+        return execute(std::string_view{prompt}, config);
+    }
+
+  private:
+    TextResult execute(const internal::TextSource& source, const TextGenerationConfig& config) {
+        auto request = make_task_request(source, config, default_max_new_tokens(), raw_prefix_,
+                                         input_limit_, vocabulary_);
         std::lock_guard<std::mutex> lock(mutex_);
         const auto counts = runtime_->countPromptTokens(request);
         if (counts.size() != 1)
@@ -239,6 +269,8 @@ class EdgeTask final : public ITextGeneration {
     int capacity_;
     int input_limit_;
     std::string raw_prefix_;
+    int vocabulary_;
+    std::string primary_;
     std::mutex mutex_;
 };
 } // namespace

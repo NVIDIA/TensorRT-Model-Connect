@@ -5,6 +5,7 @@
 #pragma once
 
 #include "families/mistral/runtime/edge_llm/contract.h"
+#include "families/mistral/runtime/task_config.h"
 
 #include <nlohmann/json.hpp>
 #include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
@@ -37,17 +38,30 @@ inline std::string raw_prompt_prefix(const nlohmann::json& config,
     return token;
 }
 
-/// Map Model Connect text arguments to the pinned Edge API; rejects unmapped controls.
-inline trt_edgellm::rt::LLMGenerationRequest make_request(const std::string& prompt,
-                                                          const TextGenerationConfig& config,
-                                                          int default_length,
-                                                          const std::string& raw_prefix = {}) {
+/// Format raw text with the checkpoint BOS. Pretokenized input goes directly to Edge.
+inline trt_edgellm::rt::LLMGenerationRequest make_task_request(const internal::TextSource& source,
+                                                               const TextGenerationConfig& config,
+                                                               int default_length,
+                                                               const std::string& raw_prefix,
+                                                               int input_limit, int vocabulary) {
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
-    auto& message = request.requests.front().messages.emplace_back();
-    message.role = "user";
-    message.contents.push_back({"text", config.use_chat_template ? prompt : raw_prefix + prompt});
+    if (const auto* text = std::get_if<std::string_view>(&source)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Mistral Edge text storage is missing");
+        auto& message = request.requests.front().messages.emplace_back();
+        message.role = "user";
+        message.contents.push_back({"text", config.use_chat_template
+                                                ? std::string(*text)
+                                                : raw_prefix + std::string(*text)});
+    } else {
+        const auto ids = std::get<Span<const int32_t>>(source);
+        if (ids.empty())
+            throw std::invalid_argument("Mistral Edge requires a nonempty pretokenized prompt");
+        request.preTokenizedInputIds.emplace_back(
+            token_prefix(ids, input_limit, vocabulary, config.use_chat_template));
+    }
     request.applyChatTemplate = config.use_chat_template;
     request.enableThinking = config.enable_thinking;
     request.temperature = config.temperature;
@@ -56,5 +70,4 @@ inline trt_edgellm::rt::LLMGenerationRequest make_request(const std::string& pro
     request.maxGenerateLength = config.max_new_tokens > 0 ? config.max_new_tokens : default_length;
     return request;
 }
-
 } // namespace trtmc::mistral::edge_llm

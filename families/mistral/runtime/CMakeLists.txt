@@ -37,6 +37,21 @@ install(TARGETS trtmc_model_mistral
 include("${CMAKE_CURRENT_LIST_DIR}/edge_llm/Adapter.cmake")
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_mistral_sdk ../tests/cpp/sdk_consumer.c ../tests/cpp/sdk_consumer.cpp)
+  target_link_libraries(test_mistral_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_mistral_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_mistral test_mistral_sdk)
+  add_executable(test_mistral_task_contract ../tests/cpp/test_mistral_pipeline.cpp ../tests/cpp/task_host_cuda.cpp)
+  target_compile_definitions(test_mistral_task_contract PRIVATE TRTMC_MISTRAL_HOST_TASK_TEST)
+  target_include_directories(test_mistral_task_contract PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_mistral_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_mistral_task_contract PRIVATE trtmc_model_mistral trtmc_core ${TRTMC_CUDART_LIBRARY})
+  set_target_properties(test_mistral_task_contract PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME mistral_task_contract COMMAND test_mistral_task_contract)
+  set_tests_properties(mistral_task_contract PROPERTIES LABELS cpu)
+endif()
+
+if(TRTMC_BUILD_TESTS)
   add_executable(test_mistral_pipeline
     ${PROJECT_SOURCE_DIR}/families/mistral/tests/cpp/test_mistral_pipeline.cpp
   )

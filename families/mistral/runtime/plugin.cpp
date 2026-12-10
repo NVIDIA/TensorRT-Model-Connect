@@ -178,6 +178,7 @@ ITask* create(const FamilyContext& context) {
         throw std::runtime_error("mistral failed to create KV cache");
 
     MistralTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
@@ -194,6 +195,10 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::mistral
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != "text_generation" &&
+        context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument(
+            "Mistral requires text_continuation or its legacy generation alias");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("mistral does not support --kv-cache-size");
     return trtmc::mistral::create(context);

@@ -18,14 +18,15 @@ namespace trtmc {
 namespace {
 
 void require_tensor_shape(const ITrtModule& module, const std::string& name,
-                          const std::vector<int64_t>& expected, bool input) {
+                          const std::vector<int64_t>& expected, bool input, DType dtype) {
     const bool exists = input ? module.has_input(name) : module.has_output(name);
     if (!exists) {
         throw std::runtime_error("standard decoder contract is missing " +
                                  std::string(input ? "input '" : "output '") + name + "'");
     }
-    if (module.tensor_shape(name) != expected) {
-        throw std::runtime_error("standard decoder contract shape mismatch for '" + name + "'");
+    if (module.tensor_shape(name) != expected || module.tensor_dtype(name) != dtype) {
+        throw std::runtime_error("Mistral engine tensor shape or dtype mismatch for '" + name +
+                                 "'");
     }
 }
 
@@ -170,18 +171,22 @@ void MistralKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_l
 
 void MistralKvCache::bind_to(ITrtModule& module) {
     has_position_input_ = module.has_input(names_.position_id);
-    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true);
+    require_tensor_shape(module, names_.attention_mask,
+                         {1, static_cast<std::int64_t>(max_length_) + 1}, true, DType::kFloat32);
     if (has_position_input_)
-        require_tensor_shape(module, names_.position_id, {1}, true);
+        require_tensor_shape(module, names_.position_id, {1}, true, DType::kInt32);
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     const std::vector<int64_t> present_shape{1, kv_dim_};
 
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
-        require_tensor_shape(module, names_.present_k[li], present_shape, false);
-        require_tensor_shape(module, names_.present_v[li], present_shape, false);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.present_k[li], present_shape, false, cache_dtype_);
+        require_tensor_shape(module, names_.present_v[li], present_shape, false, cache_dtype_);
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        const auto li = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
         module.bind_external(names_.present_k[li], present_k_[li].data());
@@ -194,11 +199,27 @@ void MistralKvCache::bind_cache_inputs(ITrtModule& module) {
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        const auto li = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
     }
+}
+
+const void* MistralKvCache::prefill_output(const ITrtModule& module, const std::string& name,
+                                           int32_t requested_rows) const {
+    const auto shape = module.tensor_shape(name);
+    if (requested_rows < 1 || requested_rows > max_length_ || !module.has_output(name) ||
+        module.tensor_dtype(name) != cache_dtype_ || shape.size() != 2 ||
+        shape[0] < requested_rows || shape[1] != kv_dim_)
+        throw std::runtime_error("Mistral prefill K/V shape or dtype mismatch: " + name);
+    const auto* pointer = module.device_ptr(name);
+    if (!pointer)
+        throw std::runtime_error("Mistral missing prefill K/V storage: " + name);
+    return pointer;
 }
 
 void MistralKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
