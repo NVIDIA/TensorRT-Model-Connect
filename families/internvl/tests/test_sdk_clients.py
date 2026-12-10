@@ -3,6 +3,7 @@
 
 import os
 import struct
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -16,8 +17,7 @@ def test_public_client_staging_and_build_selection(tmp_path, monkeypatch):
     for root in (runtime, build):
         for name in ("test_internvl_sdk_c", "test_internvl_sdk_cpp", "trtmc"):
             path = root / name
-            path.touch()
-            path.chmod(0o755)
+            path.symlink_to(Path(sys.executable).resolve())
     for name in ("libtrtmc_backend_trt.so", "libtrtmc_model_internvl.so"):
         (runtime / name).touch()
     (build / "CMakeCache.txt").touch()
@@ -30,7 +30,7 @@ def test_public_client_staging_and_build_selection(tmp_path, monkeypatch):
     commands = []
     monkeypatch.setattr(test_e2e.subprocess, "run", lambda command, **_: commands.append(command))
     binary, _, clients = test_e2e._runtime({"tensor_parallel_size": 1})
-    assert binary == runtime / "trtmc"
+    assert binary == Path(sys.executable).resolve()
     assert commands == [["cmake", "--build", str(build), "--target", "test_internvl_sdk_c", "test_internvl_sdk_cpp"]]
     assert clients == {lang: build / f"test_internvl_sdk_{lang}" for lang in ("c", "cpp")}
     commands.clear()
