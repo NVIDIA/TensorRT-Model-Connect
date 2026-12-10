@@ -199,12 +199,20 @@ def official_reference(
         raw = tokenizer(raw_prefix, return_tensors="pt")
         prefix = raw["input_ids"].to("cuda")
         budget = 4
+        # The released language decoder exposes forward logits directly.
+        generated = prefix
+        suffix = []
         with torch.inference_mode():
-            generated = model.language_model.generate(
-                input_ids=prefix, attention_mask=raw["attention_mask"].to("cuda"),
-                max_new_tokens=budget, do_sample=False, use_cache=True,
-            )
-        suffix = generated[0, prefix.shape[1]:].tolist()
+            for _ in range(budget):
+                logits = model.language_model(
+                    input_ids=generated, attention_mask=torch.ones_like(generated),
+                    use_cache=False, return_dict=True,
+                ).logits
+                token = logits[:, -1].argmax(dim=-1, keepdim=True)
+                suffix.append(int(token.item()))
+                if suffix[-1] == model.language_model.config.eos_token_id:
+                    break
+                generated = torch.cat((generated, token), dim=1)
         result["raw_continuation"] = {
             "prompt": raw_prefix, "source_ids": prefix[0].tolist(), "max_new_tokens": budget,
             "token_ids": suffix, "text": tokenizer.decode(suffix),
