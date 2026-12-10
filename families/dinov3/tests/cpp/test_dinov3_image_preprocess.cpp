@@ -6,12 +6,31 @@
 #include "families/dinov3/runtime/image_preprocess.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+std::size_t allocation_limit = std::numeric_limits<std::size_t>::max();
+}
 
+void* operator new(std::size_t bytes) {
+    if (bytes <= allocation_limit)
+        if (void* data = std::malloc(bytes ? bytes : 1))
+            return data;
+    throw std::bad_alloc();
+}
+void operator delete(void* data) noexcept {
+    std::free(data);
+}
+void operator delete(void* data, std::size_t) noexcept {
+    std::free(data);
+}
+
+namespace {
 int g_failures = 0;
 
 void check(bool condition, const char* name) {
@@ -105,6 +124,28 @@ void test_imagenet_normalization_is_applied_after_resize() {
         check_close(value, 0.0F, 1e-6F, "DINOv3 ImageNet normalization");
 }
 
+void test_tall_input_filters_one_horizontal_row_at_a_time() {
+    constexpr int height = 8192;
+    std::vector<std::uint8_t> bytes(height * 3);
+    for (int y = 0; y < height; ++y)
+        bytes[3 * y + (y < height / 2 ? 0 : 2)] = 255;
+    const auto narrow =
+        trtmc::preprocess_dinov3_rgb8(bytes.data(), height, 1, identity_config(2, 1));
+    // The source, destination and vertical filter each fit. A height-by-expanded-width
+    // intermediate would exceed six megabytes for this 24 KiB source.
+    allocation_limit = 64 * 1024;
+    try {
+        const auto expanded =
+            trtmc::preprocess_dinov3_rgb8(bytes.data(), height, 1, identity_config(2, 64));
+        for (std::size_t i = 0; i < expanded.size(); ++i)
+            check_close(expanded[i], narrow[i / 64], 0.0F,
+                        "expanded scanlines match source filtering");
+    } catch (const std::bad_alloc&) {
+        check(false, "expanding a tall narrow source must use bounded scanline storage");
+    }
+    allocation_limit = std::numeric_limits<std::size_t>::max();
+}
+
 void test_invalid_input_is_rejected() {
     bool threw = false;
     try {
@@ -134,6 +175,7 @@ int main() {
     test_bilinear_resize_blends_center_pixel();
     test_resize_matches_hugging_face_torchvision_golden();
     test_imagenet_normalization_is_applied_after_resize();
+    test_tall_input_filters_one_horizontal_row_at_a_time();
     test_invalid_input_is_rejected();
 
     if (g_failures != 0) {

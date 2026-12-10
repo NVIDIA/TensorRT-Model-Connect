@@ -42,7 +42,7 @@ def test_failed_parity_retains_native_reference_and_thresholds(monkeypatch, tmp_
                   "relative_frobenius": 0.001, "register_cosine": 0.999,
                   "mean_patch_cosine": 0.999, "p01_patch_cosine": 0.999}
     monkeypatch.setattr(e2e, "_model_dir", lambda manifest: tmp_path)
-    monkeypatch.setattr(e2e, "_runtime", lambda manifest: (tmp_path / "trtmc", tmp_path))
+    monkeypatch.setattr(e2e, "_runtime", lambda manifest: (tmp_path / "trtmc", tmp_path, tmp_path / "test_dinov3_sdk"))
     monkeypatch.setattr(e2e, "_build", lambda *args: None)
     monkeypatch.setattr(e2e, "_native", lambda *args: actual)
     monkeypatch.setattr(e2e, "_official_reference", lambda *args: expected)

@@ -104,23 +104,42 @@ std::vector<float> vertical_resize(const Sample* input, int32_t input_h, int32_t
 }
 
 template <class Sample>
+void horizontal_row(const Sample* input, const std::vector<BilinearSpan>& spans, float* output) {
+    for (std::size_t x = 0; x < spans.size(); ++x)
+        for (std::size_t c = 0; c < 3; ++c)
+            output[3 * x + c] = apply_bilinear_span(input + c, 3, spans[x]);
+}
+
+template <class Sample>
 std::vector<float> resize_torchvision_bilinear_rgb(const Sample* input, int32_t input_h,
                                                    int32_t input_w, int32_t output_h,
                                                    int32_t output_w) {
     if (input_w == output_w)
         return vertical_resize(input, input_h, output_h, output_w);
     const auto spans = make_bilinear_spans(input_w, output_w);
-    std::vector<float> horizontal(static_cast<std::size_t>(input_h) * output_w * 3);
-    for (int32_t y = 0; y < input_h; ++y) {
-        for (int32_t x = 0; x < output_w; ++x) {
-            const auto& span = spans[static_cast<std::size_t>(x)];
-            for (int32_t c = 0; c < 3; ++c) {
-                const auto offset = static_cast<std::size_t>(y) * input_w * 3 + c;
-                horizontal[(static_cast<std::size_t>(y) * output_w + x) * 3 + c] =
-                    apply_bilinear_span(input + offset, 3, span);
+    const auto input_stride = static_cast<std::size_t>(input_w) * 3;
+    const auto output_stride = static_cast<std::size_t>(output_w) * 3;
+    if (input_w < output_w && input_h > output_h) {
+        // A horizontally expanded intermediate would exceed both images. Accumulate each filtered
+        // scanline into the output while keeping torchvision's horizontal-then-vertical order.
+        const auto vertical = make_bilinear_spans(input_h, output_h);
+        std::vector<float> output(static_cast<std::size_t>(output_h) * output_stride);
+        std::vector<float> row(output_stride);
+        for (std::size_t y = 0; y < vertical.size(); ++y) {
+            auto* destination = output.data() + y * output_stride;
+            const auto& span = vertical[y];
+            for (std::size_t i = 0; i < span.weights.size(); ++i) {
+                const auto source_y = static_cast<std::size_t>(span.first) + i;
+                horizontal_row(input + source_y * input_stride, spans, row.data());
+                for (std::size_t x = 0; x < output_stride; ++x)
+                    destination[x] += row[x] * span.weights[i];
             }
         }
+        return output;
     }
+    std::vector<float> horizontal(static_cast<std::size_t>(input_h) * output_stride);
+    for (std::size_t y = 0; y < static_cast<std::size_t>(input_h); ++y)
+        horizontal_row(input + y * input_stride, spans, horizontal.data() + y * output_stride);
     if (input_h == output_h)
         return horizontal;
     return vertical_resize(horizontal.data(), input_h, output_h, output_w);
