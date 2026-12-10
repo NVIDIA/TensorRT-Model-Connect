@@ -43,5 +43,7 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(kandinsky_tokenizer_probe PRIVATE ${PROJECT_SOURCE_DIR})
   target_link_libraries(kandinsky_tokenizer_probe PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n)
   set_target_properties(kandinsky_tokenizer_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  # Family proof builds CTest targets separately from the wheel's model library.
+  add_dependencies(test_kandinsky_scheduler kandinsky_tokenizer_probe)
   add_dependencies(trtmc_model_kandinsky test_kandinsky_sdk_c test_kandinsky_sdk_cpp kandinsky_tokenizer_probe)
 endif()
