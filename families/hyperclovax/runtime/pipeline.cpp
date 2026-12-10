@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace trtmc::hyperclovax {
 namespace {
@@ -116,15 +117,36 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         if (!tokens.empty())
             ids.assign(tokens.begin(), tokens.end());
     }
+    const auto stop =
+        internal::config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1);
+    return decode(std::move(ids), static_cast<std::int32_t>(limit), stop);
+}
+
+std::int32_t Pipeline::default_max_new_tokens() const {
+    return kDefaultLimit;
+}
+
+TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
+    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
+        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
+        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
+        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
+        throw std::invalid_argument("hyperclovax supports raw greedy generation");
+    const auto limit =
+        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    return decode(tokenizer_->encode(prompt), limit, request.eos_token_id);
+}
+
+TextResult Pipeline::decode(std::vector<std::int32_t> ids, std::int32_t limit, std::int64_t stop) {
+    const std::lock_guard<std::mutex> lock(execution_);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    if (ids.size() > max_prefix)
+    const auto capacity = config_.max_sequence_length;
+    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
         throw internal::ConfigError("hyperclovax request exceeds the bundle cache capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("hyperclovax input token ID is outside the vocabulary");
-    const auto stop =
-        internal::config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1);
     if (stop < INT32_MIN || stop >= config_.vocab_size)
         throw internal::ConfigError("hyperclovax invalid EOS override");
     const auto width = config_.kv_width;

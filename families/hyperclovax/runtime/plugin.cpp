@@ -12,8 +12,9 @@
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     namespace hyperclovax = trtmc::hyperclovax;
-    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
-        throw std::invalid_argument("hyperclovax requires a text_continuation bundle");
+    const auto& task = context.reader.info().task;
+    if (task != trtmc::ITextGeneration::kTask && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("unsupported HyperCLOVAX bundle Task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("hyperclovax does not support --kv-cache-size");
     auto section = [&](const char* name) {
@@ -27,6 +28,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (json.at("schema_version").get<int>() != 1)
         throw std::invalid_argument("hyperclovax unsupported runtime schema");
     hyperclovax::Config config;
+    config.legacy_primary = task == trtmc::ITextGeneration::kTask;
     config.vocab_size = json.at("vocab_size");
     config.num_layers = json.at("num_layers");
     config.kv_width = json.at("kv_width");

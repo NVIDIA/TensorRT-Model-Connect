@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 
 def main():
-    family, backend, consumer, c_client = map(Path, sys.argv[1:])
+    family, backend, consumer, c_client, legacy_client = map(Path, sys.argv[1:])
     runtime = {
         "schema_version": 1, "vocab_size": 8, "num_layers": 1, "kv_width": 1,
         "max_sequence_length": 24, "bos_token_id": 1, "eos_token_id": 2, "stop_token_ids": [2, 6],
@@ -24,21 +24,18 @@ def main():
         "added_tokens": [{"id": i, "content": s, "special": True}
                          for i, s in [(1, "<bos>"), (2, "<eos>"), (6, "<turn>")]],
     }
-    header = {"format": 1, "family": "hyperclovax", "backend": "hyperclovax_test",
-              "task": "text_continuation", "sections": {}}
+    header = {"format": 1, "family": "hyperclovax", "backend": "hyperclovax_test", "sections": {}}
     sections = {"runtime.json": json.dumps(runtime).encode(),
                 "tokenizer.json": json.dumps(tokenizer).encode(), "decoder.plan": b"decoder"}
     payload = bytearray()
     for name, data in sections.items():
         header["sections"][name] = {"offset": len(payload), "length": len(data)}
         payload.extend(data)
-    metadata = json.dumps(header).encode()
     with TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "libtrtmc_model_hyperclovax.so").symlink_to(family)
         (root / "libtrtmc_backend_hyperclovax_test.so").symlink_to(backend)
         bundle = root / "tiny.bundle"
-        bundle.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(metadata)) + metadata + payload)
         cases = [
             ({"prompt": "a", "source_ids": [3], "max_new_tokens": 3}, [4, 6], "b"),
             ({"prompt": "", "source_ids": []}, [3, 4, 6], "ab"),
@@ -52,12 +49,31 @@ def main():
                            "temperature": 0, "seed": seed}, [4, 6], "b"))
         inputs = root / "requests.json"
         inputs.write_text(json.dumps([request for request, _, _ in cases]))
-        run = subprocess.run([consumer, bundle, root, inputs], check=True, capture_output=True,
-                             text=True, timeout=10)
-        c_run = subprocess.run([c_client, bundle, root, "a", "3"], check=True, capture_output=True,
-                               timeout=10)
-        assert c_run.stdout == b"4 6\nb"
-        assert json.loads(run.stdout) == [{"token_ids": ids, "text": text} for _, ids, text in cases]
+        def write_bundle(primary):
+            metadata = json.dumps({**header, "task": primary}).encode()
+            bundle.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(metadata)) + metadata + payload)
+
+        for primary in ("text_continuation", "text_generation"):
+            write_bundle(primary)
+            run = subprocess.run([consumer, bundle, root, inputs], check=True, capture_output=True,
+                                 text=True, timeout=10)
+            c_run = subprocess.run([c_client, bundle, root, "a", "3"], check=True, capture_output=True,
+                                   timeout=10)
+            assert c_run.stdout == b"4 6\nb"
+            assert json.loads(run.stdout) == [{"token_ids": ids, "text": text} for _, ids, text in cases]
+
+        # The final bundle retains the original primary and its legacy loader.
+        legacy_cases = [{"prompt": "a", "max_new_tokens": 3},
+                        {"prompt": "", "max_new_tokens": 0}]
+        inputs.write_text(json.dumps(legacy_cases))
+        result = subprocess.run([legacy_client, bundle, root, inputs], check=True, capture_output=True,
+                                text=True, timeout=10)
+        assert json.loads(result.stdout) == [
+            {"token_ids": [4, 6], "text": "b"}, {"token_ids": [3, 4, 6], "text": "ab"},
+        ]
+        write_bundle("unrecognized_task")
+        invalid = subprocess.run([c_client, bundle, root, "a", "3"], capture_output=True, timeout=10)
+        assert invalid.returncode != 0 and b"unsupported HyperCLOVAX bundle Task" in invalid.stderr
 
 
 if __name__ == "__main__":
