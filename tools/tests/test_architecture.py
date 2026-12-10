@@ -419,6 +419,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/include/trtmc/internal/cli.h",
         "core/runtime/include/trtmc/internal/action.h",
         "core/runtime/include/trtmc/internal/audio.h",
+        "core/runtime/include/trtmc/internal/decision.h",
         "core/runtime/include/trtmc/internal/features.h",
         "core/runtime/include/trtmc/internal/image.h",
         "core/runtime/include/trtmc/internal/language.h",
