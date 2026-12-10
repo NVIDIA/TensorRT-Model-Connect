@@ -16,6 +16,7 @@ set_target_properties(trtmc_cli_laya PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAK
 install(TARGETS trtmc_cli_laya LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_executable(laya_sdk_probe ../tests/sdk_probe.cpp ../tests/sdk_check.c)
   target_compile_features(laya_sdk_probe PRIVATE c_std_11 cxx_std_17)
   target_link_libraries(laya_sdk_probe PRIVATE trtmc_c nlohmann_json::nlohmann_json)
