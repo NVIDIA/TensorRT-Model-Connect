@@ -311,6 +311,55 @@ void streamed_and_session(const std::filesystem::path& root, const std::filesyst
     for (const auto& path : {live, offline, bad, raw, output, too_large})
         std::filesystem::remove(path);
 }
+void exercise_codec(const std::filesystem::path& root) {
+    const auto model = root / "codec_tasks_cli.bundle";
+    const auto input = root / "codec_tasks_input.wav";
+    const auto codes = root / "codec_tasks_codes.json";
+    const auto output = root / "codec_tasks_decoded.wav";
+    bundle(model, "audio_to_codec_tokens");
+    const float samples[] = {0.25F, 0.5F, 0.75F, 0.25F, 0.5F, 1.F};
+    trtmc::cli::io::write_wav_interleaved(samples, 16000, 2, input.string());
+    const auto encoded =
+        run({"trtmc", "encode-audio", model.string(), "--runtime-root", root.string(), "--input",
+             input.string(), "--output", codes.string(), "--num-codebooks", "2"});
+    check(encoded.status == 0, "typed codec encode command failed");
+    if (encoded.status != 0)
+        return;
+    std::ifstream file(codes);
+    auto packet = json::parse(file);
+    check(packet == json{{"codes", {256, 512, 512, 1024}},
+                         {"codebooks", 2},
+                         {"frames", 2},
+                         {"audio_frames", 3},
+                         {"sample_rate", 16000},
+                         {"channels", 2},
+                         {"codec_id", "fixture-codec-v1"}},
+          "typed encoder should preserve the complete portable packet");
+    const auto decode = [&] {
+        return run({"trtmc", "decode-audio", model.string(), "--runtime-root", root.string(),
+                    "--input", codes.string(), "--output", output.string()});
+    };
+    const auto decoded = decode();
+    check(decoded.status == 0, "typed codec decode command failed");
+    if (decoded.status != 0)
+        return;
+    const auto pcm = trtmc::cli::io::read_wav_interleaved(output.string());
+    check(pcm.channels == 2 && pcm.sample_rate == 16000 &&
+              pcm.samples == std::vector<float>{0.25F, 0.5F, 0.25F, 0.5F, 0.5F, 1.F} &&
+              json::parse(decoded.output).at("num_samples") == 6,
+          "typed decoder should crop the padded hop and keep channel order");
+    packet["codec_id"] = "unrelated-codec";
+    {
+        std::ofstream changed(codes);
+        changed << packet;
+    }
+    const auto invalid = decode();
+    check(invalid.status != 0 && invalid.output.empty(),
+          "typed decoder should reject a foreign packet");
+    check(trtmc::cli::io::read_wav_interleaved(output.string()).samples == pcm.samples,
+          "rejected codec packet must preserve the prior WAV");
+}
+
 void exercise(const std::filesystem::path& root) {
     const auto all = root / "audio_cli.bundle", restricted = root / "audio_cli_asr.bundle",
                translation_default = root / "audio_cli_translation.bundle",
@@ -393,6 +442,7 @@ int main(int argc, char** argv) {
     if (argc != 2)
         return 2;
     try {
+        exercise_codec(argv[1]);
         exercise(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << "ERROR: " << error.what() << '\n';
