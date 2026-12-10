@@ -708,8 +708,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "image_features":
-        raise ValueError("dinov3 supports only task=image_features")
+    if request.task not in {"image_to_token_and_pooled_features", "image_features"}:
+        raise ValueError("DINOv3 requires image_to_token_and_pooled_features or its legacy image_features alias")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     if str(config.model_type).lower() not in {
@@ -764,4 +764,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         key: runtime_source[key]
         for key in ("input_image_h", "input_image_w", "image_mean", "image_std")
     }
+    if request.task == "image_to_token_and_pooled_features":
+        architecture = runtime_source["dinov3_architecture"]
+        if architecture == "vit":
+            grid_h = runtime_source["input_image_h"] // runtime_source["patch_size"]
+            grid_w = runtime_source["input_image_w"] // runtime_source["patch_size"]
+            registers = runtime_source["num_register_tokens"]
+        else:
+            grid_h, grid_w = runtime_source["feature_grid_h"], runtime_source["feature_grid_w"]
+            registers = 0
+        runtime.update(dinov3_architecture=architecture, feature_grid_h=grid_h,
+                       feature_grid_w=grid_w, num_register_tokens=registers)
     writer.add_json("runtime.json", runtime)

@@ -25,6 +25,9 @@ void validate_preprocess_config(const Dinov3PreprocessConfig& config) {
         throw std::invalid_argument("DINOv3 input dimensions must be positive");
     if (config.image_mean.size() != 3 || config.image_std.size() != 3)
         throw std::invalid_argument("DINOv3 image mean/std must contain three channels");
+    for (float value : config.image_mean)
+        if (!std::isfinite(value))
+            throw std::invalid_argument("DINOv3 image mean must be finite");
     for (float value : config.image_std) {
         if (!std::isfinite(value) || value == 0.0F)
             throw std::invalid_argument("DINOv3 image std must be finite and non-zero");
@@ -40,8 +43,10 @@ std::vector<BilinearSpan> make_bilinear_spans(int32_t input_size, int32_t output
 
     for (int32_t output_index = 0; output_index < output_size; ++output_index) {
         const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const int32_t first = std::max(0, static_cast<int32_t>(center - support + 0.5));
-        const int32_t end = std::min(input_size, static_cast<int32_t>(center + support + 0.5));
+        const int32_t first = static_cast<int32_t>(
+            std::clamp(center - support + 0.5, 0.0, static_cast<double>(input_size)));
+        const int32_t end = static_cast<int32_t>(
+            std::clamp(center + support + 0.5, 0.0, static_cast<double>(input_size)));
         auto& span = spans[static_cast<std::size_t>(output_index)];
         span.first = first;
         span.weights.resize(static_cast<std::size_t>(end - first));
@@ -61,71 +66,79 @@ std::vector<BilinearSpan> make_bilinear_spans(int32_t input_size, int32_t output
     return spans;
 }
 
-float apply_bilinear_span(const float* input, int32_t stride, const BilinearSpan& span) {
+float unit_sample(float x) {
+    return x;
+}
+float unit_sample(std::uint8_t x) {
+    return static_cast<float>(x) / 255.0F;
+}
+
+template <class Sample>
+float apply_bilinear_span(const Sample* input, std::size_t stride, const BilinearSpan& span) {
     float result = 0.0F;
     for (std::size_t i = 0; i < span.weights.size(); ++i) {
-        result += input[(span.first + static_cast<int32_t>(i)) * stride] * span.weights[i];
+        result += unit_sample(input[(static_cast<std::size_t>(span.first) + i) * stride]) *
+                  span.weights[i];
     }
     return result;
 }
 
-std::vector<float> resize_torchvision_bilinear_rgb(const float* input, int32_t input_h,
-                                                   int32_t input_w, int32_t output_h,
-                                                   int32_t output_w) {
-    std::vector<float> horizontal;
-    const float* vertical_input = input;
-    if (input_w != output_w) {
-        const auto spans = make_bilinear_spans(input_w, output_w);
-        horizontal.resize(static_cast<std::size_t>(input_h) * output_w * 3U);
-        for (int32_t y = 0; y < input_h; ++y) {
-            for (int32_t x = 0; x < output_w; ++x) {
-                const auto& span = spans[static_cast<std::size_t>(x)];
-                for (int32_t channel = 0; channel < 3; ++channel) {
-                    const auto input_offset = static_cast<std::size_t>(y) * input_w * 3U +
-                                              static_cast<std::size_t>(channel);
-                    const auto output_offset =
-                        (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                    horizontal[output_offset] = apply_bilinear_span(input + input_offset, 3, span);
-                }
-            }
-        }
-        vertical_input = horizontal.data();
-    }
-
+template <class Sample>
+std::vector<float> vertical_resize(const Sample* input, int32_t input_h, int32_t output_h,
+                                   int32_t width) {
+    const auto stride = static_cast<std::size_t>(width) * 3;
+    std::vector<float> output(static_cast<std::size_t>(output_h) * stride);
     if (input_h == output_h) {
-        if (input_w == output_w) {
-            return std::vector<float>(input,
-                                      input + static_cast<std::size_t>(input_h) * input_w * 3U);
-        }
-        return horizontal;
+        std::transform(input, input + output.size(), output.begin(),
+                       [](auto x) { return unit_sample(x); });
+        return output;
     }
-
     const auto spans = make_bilinear_spans(input_h, output_h);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
     for (int32_t y = 0; y < output_h; ++y) {
         const auto& span = spans[static_cast<std::size_t>(y)];
-        for (int32_t x = 0; x < output_w; ++x) {
-            for (int32_t channel = 0; channel < 3; ++channel) {
-                const auto input_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto output_offset =
-                    (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[output_offset] =
-                    apply_bilinear_span(vertical_input + input_offset, output_w * 3, span);
-            }
-        }
+        for (std::size_t x = 0; x < stride; ++x)
+            output[static_cast<std::size_t>(y) * stride + x] =
+                apply_bilinear_span(input + x, stride, span);
     }
     return output;
 }
 
+template <class Sample>
+std::vector<float> resize_torchvision_bilinear_rgb(const Sample* input, int32_t input_h,
+                                                   int32_t input_w, int32_t output_h,
+                                                   int32_t output_w) {
+    if (input_w == output_w)
+        return vertical_resize(input, input_h, output_h, output_w);
+    const auto spans = make_bilinear_spans(input_w, output_w);
+    std::vector<float> horizontal(static_cast<std::size_t>(input_h) * output_w * 3);
+    for (int32_t y = 0; y < input_h; ++y) {
+        for (int32_t x = 0; x < output_w; ++x) {
+            const auto& span = spans[static_cast<std::size_t>(x)];
+            for (int32_t c = 0; c < 3; ++c) {
+                const auto offset = static_cast<std::size_t>(y) * input_w * 3 + c;
+                horizontal[(static_cast<std::size_t>(y) * output_w + x) * 3 + c] =
+                    apply_bilinear_span(input + offset, 3, span);
+            }
+        }
+    }
+    if (input_h == output_h)
+        return horizontal;
+    return vertical_resize(horizontal.data(), input_h, output_h, output_w);
+}
+
 } // namespace
 
-std::vector<float> preprocess_dinov3_image(const float* image_pixels, int32_t image_height,
-                                           int32_t image_width,
-                                           const Dinov3PreprocessConfig& config) {
+template <class Sample>
+static std::vector<float> preprocess(const Sample* image_pixels, int32_t image_height,
+                                     int32_t image_width, const Dinov3PreprocessConfig& config) {
     if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
         throw std::invalid_argument("DINOv3 source image must be non-empty");
     validate_preprocess_config(config);
 
+    const auto float_limit = std::vector<float>{}.max_size();
+    if (static_cast<std::size_t>(config.input_image_h) > float_limit / 3 / config.input_image_w ||
+        static_cast<std::size_t>(image_height) > float_limit / 3 / config.input_image_w)
+        throw std::invalid_argument("DINOv3 resampled image dimensions exceed storage limits");
     const int32_t output_h = config.input_image_h;
     const int32_t output_w = config.input_image_w;
     const auto resized = resize_torchvision_bilinear_rgb(image_pixels, image_height, image_width,
@@ -135,8 +148,8 @@ std::vector<float> preprocess_dinov3_image(const float* image_pixels, int32_t im
     std::vector<float> pixel_values(3U * output_plane);
     for (int32_t y = 0; y < output_h; ++y) {
         for (int32_t x = 0; x < output_w; ++x) {
-            const auto src_idx = static_cast<std::size_t>((y * output_w + x) * 3);
             const auto pixel_idx = static_cast<std::size_t>(y) * output_w + x;
+            const auto src_idx = pixel_idx * 3;
             for (int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * output_plane + pixel_idx] =
@@ -148,4 +161,12 @@ std::vector<float> preprocess_dinov3_image(const float* image_pixels, int32_t im
     return pixel_values;
 }
 
+std::vector<float> preprocess_dinov3_image(const float* pixels, int32_t h, int32_t w,
+                                           const Dinov3PreprocessConfig& config) {
+    return preprocess(pixels, h, w, config);
+}
+std::vector<float> preprocess_dinov3_rgb8(const std::uint8_t* pixels, int32_t h, int32_t w,
+                                          const Dinov3PreprocessConfig& config) {
+    return preprocess(pixels, h, w, config);
+}
 } // namespace trtmc

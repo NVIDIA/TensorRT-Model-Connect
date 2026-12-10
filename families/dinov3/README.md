@@ -1,13 +1,23 @@
 # DINOv3
 
 This family builds DINOv3 image-feature extractors (ViT-S, ViT-B, ViT-L, ViT-H+
-and ConvNeXt backbones) as one TensorRT engine for the `image_features` task:
+and ConvNeXt backbones) as one TensorRT engine for the `image_to_token_and_pooled_features` v1.0 Task:
 `facebook/dinov3-vits16-pretrain-lvd1689m`,
 `facebook/dinov3-convnext-tiny-pretrain-lvd1689m` and
 `timm/vit_small_patch16_dinov3_qkvb.lvd1689m` in the manifests, all fp16.
 Batch is 1. ViT-L and ViT-H+ must be built in fp32: their residual stream
 reaches about 1.6e5, above the fp16 maximum 65504, so their fp16 engines return
 NaN, and the family has no bf16 path.
+
+The public C11 and C++17 Task accepts one packed RGB image, either bytes or
+normalized FP32 values. One model evaluation returns the complete token
+matrix and pooled vector. ViT and timm rows begin with the class token, then
+the checkpoint's registers and the row-major patch grid. ConvNeXt begins with
+a global-average pooled row followed by its spatial feature grid. Patch boxes
+locate grid cells in normalized coordinates of the supplied image. The Task
+preserves the checkpoint's feature values without adding L2 normalization.
+Existing `image_features` bundles retain their original extractor. Rebuild
+with the new primary Task to record its grid and token roles.
 
 ## Quantization
 
