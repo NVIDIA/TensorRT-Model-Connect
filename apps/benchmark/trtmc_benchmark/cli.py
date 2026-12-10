@@ -275,13 +275,13 @@ def _resolve_cases(
             for data_name, request in data_requests:
                 supplied = resolve(external_request=request)
                 cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
-                explicit = {key: supplied.request[key] for key, origin in supplied.sources.items()
+                record_fields = {key: supplied.request[key] for key, origin in supplied.sources.items()
                             if origin == "external record"}
                 by_record.append([
                     case.with_values(
                         name=f"{case.name}/{data_name}",
-                        request={**case.request, **explicit},
-                        sources={**case.sources, **{key: f"data file {data_path}" for key in explicit}},
+                        request={**case.request, **record_fields},
+                        sources={**case.sources, **{key: f"data file {data_path}" for key in record_fields}},
                     )
                     for case in cases_for_record
                 ])
