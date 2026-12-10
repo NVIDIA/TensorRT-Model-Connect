@@ -960,6 +960,21 @@ def test_external_prompt_spelling_has_the_same_precedence_over_cli_overrides(rec
     assert all("prompt_repeat" not in c["request"] and "test_prompt" not in c["request"] for c in cases)
 
 
+@pytest.mark.parametrize("spelling", ["image_path", "image"])
+def test_resolve_case_retains_normalized_record_asset_for_each_spelling(spelling, tmp_path):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "monocular_depth",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "test_image": "missing"}]}))
+    asset = manifest.parent.parent / "actual.png"
+    asset.touch()
+    model = ManifestCatalog(tmp_path).resolve("external")
+    case = resolve_case(model, tmp_path / "model.bundle", external_request={spelling: asset.name})
+    assert case.request == {"image_path": str(asset)}
+    assert case.sources["image_path"] == "external record"
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0

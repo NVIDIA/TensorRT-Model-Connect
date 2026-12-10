@@ -825,8 +825,11 @@ class ExternalRecordCase(dict):
         # A manifest alias such as prompt_file becomes its resolved worker field.
         # Other explicit keys retain their precedence over family and CLI defaults.
         values = {key: resolved[key] for key in self.targets if key in resolved}
-        values.update({key: value for key, value in self.record.items()
-                       if key in resolved or key not in self.consumed})
+        for key, value in self.record.items():
+            if key not in self.consumed:
+                values[key] = value
+            elif key in resolved:
+                values[key] = resolved[key]
         return values
 
 
