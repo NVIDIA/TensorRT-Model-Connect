@@ -5,6 +5,7 @@
 #include "trtmc/internal/decision.h"
 #include "trtmc/runtime/family_factory.h"
 
+#include <cmath>
 #include <limits>
 
 namespace {
@@ -46,11 +47,14 @@ class DecisionFixture final : public IModel,
         auto result = run(DecisionRecordRequest{request.document}, config);
         DecisionScores media{"visual", {}, {}, {}};
         auto add = [&](const ImageView& image, const char* label) {
-            if (image.height != 1 || image.width != 1 || image.channels != 3 ||
-                image.format != ImageFormat::UInt8)
-                throw std::invalid_argument("fixture requires one RGB byte pixel");
+            if (image.height != 1 || image.width != 1 || image.channels != 3)
+                throw std::invalid_argument("fixture requires one RGB pixel");
+            const auto red =
+                image.format == ImageFormat::UInt8
+                    ? static_cast<float>(static_cast<const std::uint8_t*>(image.data)[0])
+                    : std::round(static_cast<const float*>(image.data)[0] * 255.F);
             media.option_ids.emplace_back(label);
-            media.logits.push_back(static_cast<const std::uint8_t*>(image.data)[0]);
+            media.logits.push_back(red);
             media.probabilities.push_back(.5F);
         };
         for (const auto& image : request.images)
