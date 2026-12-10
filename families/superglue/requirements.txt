@@ -1,0 +1,3 @@
+onnx>=1.17
+onnxscript>=0.5
+transformers==5.2.0
