@@ -32,24 +32,6 @@
       "testcase": "kolibri-1-fp16"
     },
     {
-      "family": "longt5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
-      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "longt5-sci-simplify-fp8-coral"
-    },
-    {
-      "family": "longt5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
-      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "longt5-sci-simplify-fp8-near-capacity"
-    },
-    {
-      "family": "longt5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3440",
-      "reason": "LongT5 FP8 encoder build fails with MyelinCheckException (cask_compile_utils.cpp:1801) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "longt5-sci-simplify-fp8-urban-trees"
-    },
-    {
       "family": "nemotron_embed",
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
       "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
