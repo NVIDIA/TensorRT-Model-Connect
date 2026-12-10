@@ -342,8 +342,9 @@ void MinimaxMusic3TextToMusicPipeline::commit_branch(int32_t branch, int32_t pos
     // row; one more step would write past the cache the engine was built for.
     if (position < 0 || position >= cache_rows_)
         throw internal::ConfigError("MiniMax-Music3 ran past its key/value cache at position " +
-                                 std::to_string(position) + " of " + std::to_string(cache_rows_) +
-                                 " rows; shorten the prompt or the requested frame count");
+                                    std::to_string(position) + " of " +
+                                    std::to_string(cache_rows_) +
+                                    " rows; shorten the prompt or the requested frame count");
     const auto row_bytes = present_k_.front().nbytes();
     const auto copy_row = [&](DeviceTensor& cache, const DeviceTensor& present) {
         const auto offset = static_cast<std::size_t>(position) * row_bytes;
