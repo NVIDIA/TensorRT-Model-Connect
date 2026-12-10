@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,13 @@ void validate_fixed_profile(const RuntimeConfig& config) {
         throw std::runtime_error("Cosmos3 runtime.json seed must be non-negative");
     if (config.context_parallel_size != 1 && config.context_parallel_size != 2)
         throw std::runtime_error("Cosmos3 context_parallel_size must be 1 or 2");
+}
+
+std::int32_t checked_i32(std::int64_t value, std::int32_t min_value, const char* name) {
+    if (value < min_value || value > std::numeric_limits<std::int32_t>::max()) {
+        throw internal::ConfigError(std::string("Cosmos3 ") + name + " out of range");
+    }
+    return static_cast<std::int32_t>(value);
 }
 
 } // namespace
@@ -91,38 +99,64 @@ RuntimeConfig parse_runtime_config(std::string_view text) {
     return config;
 }
 
-GenerationRequest resolve_request(const RuntimeConfig& runtime,
-                                  const ImageGenerationConfig& request) {
-    validate_fixed_profile(runtime);
-    if (request.num_samples != 1)
-        throw std::invalid_argument("Cosmos3 generates exactly one video");
-    if (request.cfg_scale != -1.0F || request.sde_gamma != -1.0F ||
-        !request.initial_latents.empty()) {
-        throw std::invalid_argument("Cosmos3 received unsupported image-generation options");
-    }
-    if (request.num_steps != -1 && request.num_steps != runtime.num_inference_steps)
-        throw std::invalid_argument("Cosmos3 num_steps must match runtime.json");
-    if (!std::isfinite(request.guidance_scale) ||
-        (request.guidance_scale != -1.0F && request.guidance_scale != runtime.guidance_scale)) {
-        throw std::invalid_argument("Cosmos3 guidance_scale must match runtime.json");
-    }
-    if (request.seed < -1)
-        throw std::invalid_argument("Cosmos3 seed must be -1 or non-negative");
-    if (request.height != 0 && request.height != runtime.video_height)
-        throw std::invalid_argument("Cosmos3 height must match runtime.json");
-    if (request.width != 0 && request.width != runtime.video_width)
-        throw std::invalid_argument("Cosmos3 width must match runtime.json");
-
-    const std::string negative_prompt =
-        request.negative_prompt.empty() ? runtime.negative_prompt : request.negative_prompt;
-    if (negative_prompt.empty())
-        throw std::invalid_argument("Cosmos3 negative prompt must not be empty");
+std::vector<internal::ConfigField> config_fields(const RuntimeConfig& runtime) {
     return {
-        negative_prompt,
-        runtime.num_inference_steps,
-        runtime.guidance_scale,
-        runtime.flow_shift,
-        request.seed == -1 ? runtime.seed : request.seed,
+        {"negative_prompt", internal::ConfigKind::String,
+         internal::ConfigValue{runtime.negative_prompt}, "Negative prompt for guidance"},
+        {"num_steps", internal::ConfigKind::I64,
+         internal::ConfigValue{static_cast<std::int64_t>(runtime.num_inference_steps)},
+         "Denoising steps (-1 uses the bundle default)"},
+        {"guidance_scale", internal::ConfigKind::F64,
+         internal::ConfigValue{static_cast<double>(runtime.guidance_scale)},
+         "Classifier-free guidance (-1 uses the bundle default)"},
+        {"flow_shift", internal::ConfigKind::F64,
+         internal::ConfigValue{static_cast<double>(runtime.flow_shift)},
+         "Flow-matching schedule shift (must match runtime.json)"},
+        {"seed", internal::ConfigKind::I64,
+         internal::ConfigValue{static_cast<std::int64_t>(runtime.seed)},
+         "PRNG seed (-1 uses the bundle default)"},
+        {"height", internal::ConfigKind::I64,
+         internal::ConfigValue{static_cast<std::int64_t>(runtime.video_height)},
+         "Video height in pixels (0 uses the bundle default)"},
+        {"width", internal::ConfigKind::I64,
+         internal::ConfigValue{static_cast<std::int64_t>(runtime.video_width)},
+         "Video width in pixels (0 uses the bundle default)"},
+    };
+}
+
+GenerationRequest resolve_request(const RuntimeConfig& runtime, internal::ConfigView config,
+                                  Span<const internal::ConfigField> fields) {
+    validate_fixed_profile(runtime);
+    internal::validate_config(fields, config);
+
+    const auto steps = internal::config_get<std::int64_t>(config, fields, "num_steps").value();
+    if (steps != -1 && steps != runtime.num_inference_steps)
+        throw internal::ConfigError("Cosmos3 num_steps must match runtime.json");
+
+    const auto guidance = internal::config_get<double>(config, fields, "guidance_scale").value();
+    if (guidance != -1.0 && guidance != static_cast<double>(runtime.guidance_scale))
+        throw internal::ConfigError("Cosmos3 guidance_scale must match runtime.json");
+    const auto shift = internal::config_get<double>(config, fields, "flow_shift").value();
+    if (shift != static_cast<double>(runtime.flow_shift))
+        throw internal::ConfigError("Cosmos3 flow_shift must match runtime.json");
+
+    const auto height = internal::config_get<std::int64_t>(config, fields, "height").value();
+    const auto width = internal::config_get<std::int64_t>(config, fields, "width").value();
+    if ((height != 0 && height != runtime.video_height) ||
+        (width != 0 && width != runtime.video_width))
+        throw internal::ConfigError("Cosmos3 dimensions must match runtime.json");
+
+    const auto seed =
+        checked_i32(internal::config_get<std::int64_t>(config, fields, "seed").value(), -1, "seed");
+    const auto neg = internal::config_get<std::string_view>(config, fields, "negative_prompt");
+    const std::string negative_prompt =
+        (neg && !neg->empty()) ? std::string(*neg) : runtime.negative_prompt;
+    if (negative_prompt.empty())
+        throw internal::ConfigError("Cosmos3 negative prompt must not be empty");
+
+    return {
+        negative_prompt,    runtime.num_inference_steps,      runtime.guidance_scale,
+        runtime.flow_shift, seed == -1 ? runtime.seed : seed,
     };
 }
 

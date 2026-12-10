@@ -1,0 +1,16 @@
+{
+  "name": "rf-detr-base-spatial-features",
+  "hf_id": "Roboflow/rf-detr-base",
+  "hf_revision": "7b95b089788e6c7db56d5ea9b0a07ca08ea6ac0a",
+  "family": "rf_detr",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "rf-detr-base-spatial-features.bundle",
+  "testcases": [
+    {
+      "name": "rf-detr-base-spatial-features",
+      "premerge": true
+    }
+  ]
+}

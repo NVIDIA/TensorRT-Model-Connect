@@ -23,6 +23,29 @@ typedef struct {
     uint64_t frame_count;
     trtmc_f64_view timestamps_seconds;
 } trtmc_video_view_v1;
+
+#define TRTMC_TASK_TEXT_VIDEO_TO_TEMPORAL_SPAN "text_video_to_temporal_span"
+typedef struct {
+    /* One clip. Optional frame timestamps are relative to its start. */
+    trtmc_video_view_v1 video;
+    trtmc_string_view query; /* Nonempty grounding query. */
+    /* Finite positive duration of the original clip in seconds. */
+    double duration_seconds;
+} trtmc_text_video_to_temporal_span_request_v1;
+
+typedef struct {
+    /* Seconds from clip start, with 0 <= start <= end <= duration. */
+    double start_seconds;
+    double end_seconds;
+} trtmc_temporal_span_v1;
+
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_text_video_to_temporal_span_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_temporal_span_v1*,
+                                  trtmc_error**);
+} trtmc_text_video_to_temporal_span_api_v1;
+
 typedef struct {
     const trtmc_image_result_view_v1* frames;
     /* Zero frames is an explicit non-output participant completion. It has

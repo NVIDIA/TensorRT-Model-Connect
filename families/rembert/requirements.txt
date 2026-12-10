@@ -1,0 +1,2 @@
+# The selected encoder checkpoint publishes a weights-only PyTorch archive.
+torch>=2.10

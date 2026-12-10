@@ -723,7 +723,10 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
     policy = model["performance"]
     max_ci = float(policy["max_ci_percent"])
     python = reference_python(environment, model)
-    perf_suite = build_suite(policy["suite"], environment)
+    suite_definition = policy["suite"]
+    if (suite_definition.get("source") or {}).get("kind") == "family_inputs":
+        suite_definition = {**suite_definition, "source": {**suite_definition["source"], "python": python}}
+    perf_suite = build_suite(suite_definition, environment)
     with serving(environment, dict(model), "trtmc", out / "order-probe") as service:
         suites = perf_suites(environment, model, perf_suite, service)
     precision = timing_precisions(model["reference"])[0]

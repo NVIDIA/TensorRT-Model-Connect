@@ -65,12 +65,16 @@ std::uint32_t read_codepoint(std::string_view text, std::size_t& position) {
 }
 
 std::string token_bytes(std::string_view text,
-                        const std::unordered_map<std::uint32_t, unsigned char>& decoder) {
+                        const std::unordered_map<std::uint32_t, unsigned char>& decoder,
+                        bool allow_literal = false) {
     std::string result;
     for (std::size_t position = 0; position < text.size();) {
         const auto found = decoder.find(read_codepoint(text, position));
-        if (found == decoder.end())
+        if (found == decoder.end()) {
+            if (allow_literal)
+                return std::string(text);
             throw std::runtime_error("GOT-OCR 2.0 requires the checkpoint ByteLevel vocabulary");
+        }
         result.push_back(static_cast<char>(found->second));
     }
     return result;
@@ -126,10 +130,10 @@ Tokenizer::Tokenizer(std::string_view document, std::int32_t vocab_size) {
     for (const auto& item : added) {
         const auto id = read_id(item.at("id"), vocab.size(), bytes_.size());
         auto content = item.at("content").get<std::string>();
-        if (content.empty() || item.at("special") != true)
-            throw std::runtime_error("GOT-OCR 2.0 requires nonempty special added tokens");
-        bytes_[id] = std::move(content);
-        special_[id] = true;
+        if (content.empty() || !item.at("special").is_boolean())
+            throw std::runtime_error("GOT-OCR family tokenizer has an invalid added token");
+        special_[id] = item.at("special").get<bool>();
+        bytes_[id] = special_[id] ? std::move(content) : token_bytes(content, decoder, true);
     }
 }
 

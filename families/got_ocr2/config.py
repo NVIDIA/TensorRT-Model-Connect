@@ -24,6 +24,8 @@ TEXT = {
 IMAGE_SIZE = VISION["image_size"]
 IMAGE_TOKENS = (IMAGE_SIZE // VISION["patch_size"] // 4) ** 2
 MAX_CAPACITY = 4096
+CHART_MODEL_TYPE = "pp_chart2table"
+CHART_VISION_EPSILON = 1e-5
 
 
 def _object(pairs):
@@ -63,8 +65,12 @@ def _check(config, fixed):
 
 def model_config(config):
     """Validate checkpoint options that affect the supported native graphs."""
-    if config.get("model_type") != "got_ocr2":
-        raise ValueError("GOT-OCR 2.0 requires model_type got_ocr2")
+    model_type = config.get("model_type")
+    if model_type not in ("got_ocr2", CHART_MODEL_TYPE):
+        raise ValueError("Unsupported GOT-OCR family model_type")
+    chart = model_type == CHART_MODEL_TYPE
+    if chart and config.get("tie_word_embeddings") is not True:
+        raise ValueError("PP-Chart2Table requires tie_word_embeddings=true")
     _check(config, {"tie_word_embeddings": True, "image_token_index": 151859})
     if "image_seq_length" in config and not any(_same(config["image_seq_length"], length)
                                                 for length in (576, IMAGE_TOKENS)):
@@ -82,21 +88,30 @@ def model_config(config):
             "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads",
             "num_hidden_layers", "vocab_size", "tie_word_embeddings",
         }
+        if chart:
+            explicit_dimensions.remove("tie_word_embeddings")
         if explicit_dimensions - text.keys():
             raise ValueError("GOT-OCR 2.0 requires explicit Qwen2 dimensions and tied embeddings")
     vision = config.get("vision_config", {})
-    _check(vision, VISION)
-    if vision.get("model_type", "") not in ("", "got_ocr2_vision"):
+    epsilon = CHART_VISION_EPSILON if chart else VISION["layer_norm_eps"]
+    _check(vision, {**VISION, "layer_norm_eps": epsilon})
+    if chart and "layer_norm_eps" not in vision:
+        raise ValueError("PP-Chart2Table requires explicit vision layer_norm_eps")
+    if vision.get("model_type", "") not in ("", "got_ocr2_vision", f"{model_type}_vision"):
         raise ValueError("GOT-OCR 2.0 requires the GOT vision tower")
-    return {"image_token_id": 151859, "image_tokens": IMAGE_TOKENS}
+    return {"image_token_id": 151859, "image_tokens": IMAGE_TOKENS,
+            "model_type": model_type, "vision_epsilon": epsilon}
 
 
-def processor_config(config):
+def processor_config(config, *, chart=False):
     """Accept the fixed RGB bicubic input and bounded normalization constants."""
     fixed = {"do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True, "resample": 3}
     if not isinstance(config, dict):
         raise ValueError("GOT-OCR 2.0 requires an image processor object")
-    if not fixed.keys() <= config.keys() or config.get("size") != {"width": IMAGE_SIZE, "height": IMAGE_SIZE}:
+    if chart:
+        fixed = {**fixed, "image_mode": "RGB"}
+    required = fixed.keys() - {"do_convert_rgb"} if chart else fixed.keys()
+    if not required <= config.keys() or config.get("size") != {"width": IMAGE_SIZE, "height": IMAGE_SIZE}:
         raise ValueError("GOT-OCR 2.0 requires the 1024x1024 image processor")
     _check(config, {**fixed, "crop_to_patches": False})
     _check(config["size"], {"width": IMAGE_SIZE, "height": IMAGE_SIZE})
@@ -111,13 +126,17 @@ def processor_config(config):
     return {"image_mean": mean, "image_std": std, "rescale_factor": factor}
 
 
-def generation_config(config):
+def generation_config(config, *, chart=False):
     """Validate that the checkpoint requests the runtime's fixed greedy policy."""
     token = 151643
     supported = {
         "_from_model_config": True, "bos_token_id": token, "eos_token_id": token, "pad_token_id": token,
         "do_sample": False, "num_beams": 1, "use_cache": True,
     }
+    if chart:
+        supported.update(eos_token_id=151645, max_new_tokens=2048)
+        if config.get("eos_token_id") != 151645 or config.get("max_new_tokens") != 2048:
+            raise ValueError("PP-Chart2Table requires its checkpoint stop token and generation limit")
     extra = config.keys() - supported.keys() - {"transformers_version"}
     if extra:
         raise ValueError(f"GOT-OCR 2.0 has unsupported generation options {sorted(extra)}")
@@ -127,7 +146,7 @@ def generation_config(config):
     _check(config, supported)
 
 
-def tokenizer_config(config, vocabulary_size):
+def tokenizer_config(config, vocabulary_size, *, chart=False):
     """Validate the layout consumed by the native ByteLevel output decoder."""
     model, decoder, added = (config.get(key) for key in ("model", "decoder", "added_tokens"))
     if not isinstance(model, dict) or model.get("type") != "BPE" or not isinstance(decoder, dict):
@@ -145,8 +164,9 @@ def tokenizer_config(config, vocabulary_size):
         raise ValueError("GOT-OCR 2.0 ByteLevel symbols or base token IDs are invalid")
     seen = set()
     for token in added:
-        if not isinstance(token, dict) or token.get("special") is not True:
-            raise ValueError("GOT-OCR 2.0 requires special added tokens")
+        if (not isinstance(token, dict) or type(token.get("special")) is not bool
+                or (not chart and not token["special"])):
+            raise ValueError("GOT-OCR family tokenizer has an incompatible added token")
         for key in ("id", "content"):
             if key not in token:
                 raise ValueError(f"GOT-OCR 2.0 added token lacks {key}")

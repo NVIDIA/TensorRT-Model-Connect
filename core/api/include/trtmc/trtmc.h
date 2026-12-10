@@ -13,6 +13,7 @@
 #include "trtmc/features.h"
 #include "trtmc/image.h"
 #include "trtmc/language.h"
+#include "trtmc/mesh.h"
 #include "trtmc/numeric.h"
 #include "trtmc/perception.h"
 #include "trtmc/point_cloud.h"

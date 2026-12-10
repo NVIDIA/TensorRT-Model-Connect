@@ -1,0 +1,24 @@
+{
+  "name": "kyutai-stt-2.6b-en-trfs",
+  "hf_id": "kyutai/stt-2.6b-en-trfs",
+  "hf_revision": "005de8e7800698a4c9963a5ac000e185b410c2f5",
+  "bundle": "kyutai-stt-2.6b-en-trfs.bundle",
+  "family": "kyutai_speech_to_text",
+  "task": "speech_transcription",
+  "tensor_parallel_size": 1,
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "kyutai-stt-2.6b-en-trfs",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "test_max_sequence_length": 384
+    },
+    {
+      "name": "kyutai-stt-2.6b-en-trfs-text-window",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "test_audio_repetitions": 2
+    }
+  ]
+}
