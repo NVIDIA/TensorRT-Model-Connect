@@ -24,6 +24,7 @@
     },
     {
       "name": "colqwen2-v1.0-hf-query",
+      "premerge": true,
       "selected_task": "text_to_token_features",
       "query": "What is shown in the picture?"
     }
