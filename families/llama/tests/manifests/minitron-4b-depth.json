@@ -4,7 +4,7 @@
   "hf_revision": "47f17b2c73bbd07a4b643a0382970704d389f737",
   "bundle": "minitron-4b-depth.bundle",
   "family": "llama",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [

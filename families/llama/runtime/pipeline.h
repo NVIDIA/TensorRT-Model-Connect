@@ -14,11 +14,14 @@
 #include "families/llama/runtime/inference_state.h"
 #include "families/llama/runtime/sampler.h"
 #include "families/llama/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,15 +43,22 @@ struct LlamaTextGenConfig {
     int32_t prefill_max_length{0};
     int32_t num_layers{0};
     bool single_forward{false}; // Internal single forward pass: stop at full-sequence logits.
+    std::string primary_task{"text_generation"};
 };
 
-class LlamaTextGenerationPipeline final : public ITextGeneration {
+class LlamaTextGenerationPipeline final : public ITextGeneration,
+                                          public internal::IModel,
+                                          public internal::ITextContinuation {
   public:
     LlamaTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                 std::unique_ptr<LlamaInferenceState> state,
                                 LlamaTextGenConfig config, std::shared_ptr<ITokenizer> tokenizer,
                                 std::unique_ptr<ITrtModule> prefill,
                                 std::shared_ptr<void> distributed_owner = nullptr);
+
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
 
     // Public API: takes raw text, returns typed result.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
@@ -63,6 +73,9 @@ class LlamaTextGenerationPipeline final : public ITextGeneration {
                                   const TextGenerationConfig& cfg);
 
   private:
+    std::mutex generation_mutex_;
+    TextResult continue_ids(const std::vector<int32_t>& input_ids, const TextGenerationConfig& cfg,
+                            bool legacy_trace = false);
     // Kept before TRT modules so TP communicators outlive contexts/engines.
     std::shared_ptr<void> distributed_owner_;
     std::unique_ptr<ITrtModule> decoder_;

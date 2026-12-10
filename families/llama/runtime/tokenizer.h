@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "trtmc/internal/config.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -16,6 +18,13 @@ namespace trtmc {
 class ITokenizer {
   public:
     virtual ~ITokenizer() = default;
+    // Zero means this tokenizer can drop or normalize arbitrary source bytes.
+    virtual std::size_t max_input_bytes_per_token() const noexcept { return 0; }
+    void validate_input_size(std::size_t bytes, std::size_t capacity) const {
+        const auto width = max_input_bytes_per_token();
+        if (width && bytes && (bytes - 1) / width >= capacity)
+            throw internal::ConfigError("Llama text prefix exceeds bundle capacity");
+    }
     virtual std::vector<std::int32_t> encode(const std::string& text) const = 0;
     virtual std::string decode(const std::vector<std::int32_t>& ids) const = 0;
     virtual std::int32_t id_for_token(std::string_view token) const = 0;

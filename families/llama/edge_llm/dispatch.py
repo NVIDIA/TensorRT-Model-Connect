@@ -59,7 +59,7 @@ def candidate(request, raw: dict) -> bool:
         and not raw.get("attention_bias", False)
         and not raw.get("mlp_bias", False)
         and request.backend == "trt"
-        and request.task == "text_generation"
+        and request.task in {"text_continuation", "text_generation"}
         and request.precision.lower() == "fp16"
         and request.quantization in {None, "none", "fp8", "nvfp4"}
         and request.max_batch_size
@@ -226,7 +226,7 @@ def build_paired(request, writer, execution) -> None:
             model_dir=Path(original_request.model_dir), draft_dir=draft_dir,
             output=original_request.output_path, max_sequence_length=capacity,
             max_query=min(64, capacity), draft_depth=6,
-            verbose=bool(original_request.verbose), _writer=original_writer,
+            verbose=bool(original_request.verbose), task=original_request.task, _writer=original_writer,
         )
 
     build(request, writer, native_pair, draft_dir=draft_dir)

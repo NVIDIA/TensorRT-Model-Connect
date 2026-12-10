@@ -4,7 +4,7 @@
   "hf_revision": "42d9515ebd69eea3a87351d079c671c3c5ff0a31",
   "bundle": "llama-3.1-8b-fp8.bundle",
   "family": "llama",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "bf16",
   "quantization": "fp8",
   "trust_remote_code": false,
