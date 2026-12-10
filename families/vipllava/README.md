@@ -26,7 +26,11 @@ The direct test compares two images with the independent Transformers 5.2
 `atol=0.001`, `rtol=0.0001`. CPU tests compare native preprocessing.
 The builder reads only vision/projector tensors from the indexed shards.
 
+After configuring the repository's native build, build the VIP-LLaVA plugin
+before running the checkpoint test.
+
 ```bash
+cmake --build "$TRTMC_BUILD_DIR" --target trtmc_model_vipllava
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/vipllava/tests --e2e-model vipllava -q
 ```
