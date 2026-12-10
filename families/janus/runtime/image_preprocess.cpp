@@ -22,6 +22,7 @@ namespace {
 // normalised kernel lands a few least-significant bits away on every pixel.
 //
 // Both bilinear and bicubic filters use Pillow's integer rounding.
+constexpr std::uint64_t kMaxResizePixels = 32ULL * 1024 * 1024;
 constexpr std::int32_t kPillowPrecisionBits = 22;
 constexpr std::int64_t kPillowScale = std::int64_t{1} << kPillowPrecisionBits;
 constexpr std::int64_t kPillowRounding = std::int64_t{1} << (kPillowPrecisionBits - 1);
@@ -97,13 +98,12 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
+std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
                                const PillowSpan& span) {
     std::int64_t sum = kPillowRounding;
     for (std::size_t index = 0; index < span.weights.size(); ++index) {
-        sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
-               span.weights[index];
+        const auto offset = (static_cast<std::size_t>(span.first) + index) * stride;
+        sum += static_cast<std::int64_t>(source[offset]) * span.weights[index];
     }
     if (sum <= 0)
         return 0;
@@ -142,7 +142,8 @@ std::vector<float> resize_pillow(const float* source, std::int32_t input_h, std:
                 const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
                 const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
                 output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, output_w * 3, span)) /
+                                     horizontal.data() + source_offset,
+                                     static_cast<std::size_t>(output_w) * 3, span)) /
                                  255.0F;
             }
         }
@@ -177,6 +178,10 @@ JanusResizeShape compute_janus_resize_shape(std::int32_t height, std::int32_t wi
     JanusResizeShape shape;
     shape.height = std::max(round_ties_even(height * ratio), config.min_size);
     shape.width = std::max(round_ties_even(width * ratio), config.min_size);
+    if (static_cast<std::uint64_t>(height) * width > kMaxResizePixels ||
+        static_cast<std::uint64_t>(height) * shape.width > kMaxResizePixels ||
+        static_cast<std::uint64_t>(config.input_image_h) * config.input_image_w > kMaxResizePixels)
+        throw std::invalid_argument("janus image exceeds the resize pixel limit");
     shape.pad_top = (config.input_image_h - shape.height) / 2;
     shape.pad_left = (config.input_image_w - shape.width) / 2;
     return shape;

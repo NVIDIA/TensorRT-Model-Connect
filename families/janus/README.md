@@ -30,3 +30,5 @@ Set `TRTMC_JANUS_MODEL_DIR` to the pinned checkpoint directory,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the directory containing
 the backend and `libtrtmc_model_janus.so`. Without a model directory, the
 pinned checkpoint must be locally cached.
+
+The resizer limits the source and each intermediate image to 32 Mi pixels.
