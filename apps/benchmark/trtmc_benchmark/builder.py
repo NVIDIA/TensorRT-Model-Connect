@@ -148,7 +148,7 @@ class BundleBuilder:
         if requested.is_file() and not managed and not rebuild:
             provenance, compatible_primary = None, None
             if not dry_run:
-                provenance, compatible_primary = _validate_bundle(
+                provenance, compatible_primary = _inspect_bundle(
                     requested, model, cases[0].runtime_root, _manifest_checkpoint(model),
                     explicit=all(case.bundle_is_explicit for case in cases),
                 )
@@ -170,7 +170,7 @@ class BundleBuilder:
         if not rebuild and _matches_receipt(plan):
             provenance = None
             if not dry_run:
-                provenance, _ = _validate_bundle(
+                provenance = _validate_bundle(
                     plan.bundle, model, plan.runtime_root, plan.checkpoint
                 )
             return plan.bundle, BundlePreparation(
@@ -272,7 +272,7 @@ class BundleBuilder:
                 artifacts=(("stdout", stdout_log), ("stderr", stderr_log)),
             )
         try:
-            provenance, _ = _validate_bundle(temporary, plan.model, plan.runtime_root, plan.checkpoint)
+            provenance = _validate_bundle(temporary, plan.model, plan.runtime_root, plan.checkpoint)
         except BenchmarkError:
             temporary.unlink(missing_ok=True)
             raise
@@ -317,7 +317,7 @@ def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any],
         raise BenchmarkError(f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile")
 
 
-def _validate_bundle(
+def _inspect_bundle(
     bundle: Path,
     model: ModelDescriptor,
     runtime_root: Path | None,
@@ -368,6 +368,13 @@ def _validate_bundle(
     if compatible:
         _validate_alternate_profile(model, info, provenance)
     return provenance, actual[1] if compatible else None
+
+
+def _validate_bundle(bundle: Path, model: ModelDescriptor, runtime_root: Path | None,
+                     checkpoint: Mapping[str, str] | None) -> Mapping[str, Any] | None:
+    """Fresh and cache-managed bundles must match the manifest primary exactly."""
+    provenance, _ = _inspect_bundle(bundle, model, runtime_root, checkpoint)
+    return provenance
 
 
 def _manifest_checkpoint(model: ModelDescriptor) -> dict[str, str] | None:
