@@ -372,6 +372,7 @@ International license:
 - `families/sew_d/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
