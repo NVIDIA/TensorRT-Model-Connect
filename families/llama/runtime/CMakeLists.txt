@@ -97,6 +97,7 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_llama_plugin_helpers PRIVATE
     trtmc_model_llama
     trtmc_core
+    nlohmann_json::nlohmann_json
   )
   target_compile_options(test_llama_plugin_helpers PRIVATE
     -Wall -Wextra -Wpedantic
@@ -158,6 +159,7 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/core/runtime/include
   )
   target_include_directories(test_llama_kv_cache SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_llama_kv_cache PRIVATE nlohmann_json::nlohmann_json)
   target_compile_options(test_llama_kv_cache PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME llama_kv_cache COMMAND test_llama_kv_cache)
 endif()
