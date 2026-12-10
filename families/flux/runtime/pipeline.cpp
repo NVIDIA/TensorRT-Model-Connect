@@ -1421,11 +1421,12 @@ std::vector<ImageResult>
 FluxPipeline::generate_image_batch(const std::vector<std::string>& prompts,
                                    const std::vector<std::uint32_t>& per_sample_seeds,
                                    const ImageGenerationConfig& cfg) {
-    return generate_batch(prompts, per_sample_seeds, cfg, true);
+    const std::vector<std::string_view> views(prompts.begin(), prompts.end());
+    return generate_batch(views, per_sample_seeds, cfg, true);
 }
 
 std::vector<ImageResult>
-FluxPipeline::generate_batch(const std::vector<std::string>& prompts,
+FluxPipeline::generate_batch(const std::vector<std::string_view>& prompts,
                              const std::vector<std::uint32_t>& per_sample_seeds,
                              const ImageGenerationConfig& cfg, bool legacy_diagnostics) {
     const std::lock_guard<std::mutex> lock(execution_);
@@ -1456,8 +1457,8 @@ FluxPipeline::generate_batch(const std::vector<std::string>& prompts,
     for (int32_t chunk_size : chunks) {
         if (chunk_size == 1) {
             // Single-sample path.
-            results.push_back(
-                generate_one_for_batch(prompts[cursor], per_sample_seeds[cursor], cfg));
+            results.push_back(generate_one_for_batch(std::string(prompts[cursor]),
+                                                     per_sample_seeds[cursor], cfg));
         } else {
             auto chunk_results =
                 generate_image_batch_chunk(prompts, per_sample_seeds, cursor, chunk_size, cfg);
@@ -1546,9 +1547,11 @@ FluxPipeline::make_flux_embed_hidden_for_batch(bool is_flux2,
 // inline body.
 // ===========================================================================
 
-std::vector<ImageResult> FluxPipeline::generate_image_batch_chunk(
-    const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-    std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg) {
+std::vector<ImageResult>
+FluxPipeline::generate_image_batch_chunk(const std::vector<std::string_view>& prompts,
+                                         const std::vector<std::uint32_t>& per_sample_seeds,
+                                         std::size_t chunk_begin, int32_t B,
+                                         const ImageGenerationConfig& cfg) {
     using Clock = std::chrono::steady_clock;
     const auto t_chunk_start = Clock::now();
 
@@ -1588,11 +1591,12 @@ std::vector<ImageResult> FluxPipeline::generate_image_batch_chunk(
 // ===========================================================================
 
 bool FluxPipeline::prepare_flux_batch_conditioning(
-    const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-    std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg,
-    diffusion::FluxGenerationPlan& plan, std::vector<float>& pooled_batch,
-    std::vector<float>& encoder_hidden_batch, std::vector<float>& cos_batch,
-    std::vector<float>& sin_batch, std::vector<float>& latents_batch) {
+    const std::vector<std::string_view>& prompts,
+    const std::vector<std::uint32_t>& per_sample_seeds, std::size_t chunk_begin, int32_t B,
+    const ImageGenerationConfig& cfg, diffusion::FluxGenerationPlan& plan,
+    std::vector<float>& pooled_batch, std::vector<float>& encoder_hidden_batch,
+    std::vector<float>& cos_batch, std::vector<float>& sin_batch,
+    std::vector<float>& latents_batch) {
     const bool is_flux2 = !weights_.vae_bn_mean.empty();
     const auto chunk_end = chunk_begin + static_cast<std::size_t>(B);
 
@@ -1603,7 +1607,7 @@ bool FluxPipeline::prepare_flux_batch_conditioning(
     prepared_prompts.reserve(static_cast<std::size_t>(B));
     for (std::size_t i = chunk_begin; i < chunk_end; ++i) {
         const std::string prepared =
-            prepare_flux_prompt(prompts[i], is_flux2, config_.text_template);
+            prepare_flux_prompt(std::string(prompts[i]), is_flux2, config_.text_template);
         prepared_prompts.push_back(prepared);
         std::vector<int32_t> ids;
         if (tokenizer_) {

@@ -64,7 +64,7 @@ class FluxPipeline final : public IImageGeneration,
     std::vector<internal::ConfigField> fields_;
     std::mutex execution_;
     bool legacy_diagnostics_{false};
-    std::vector<ImageResult> generate_batch(const std::vector<std::string>&,
+    std::vector<ImageResult> generate_batch(const std::vector<std::string_view>&,
                                             const std::vector<std::uint32_t>&,
                                             const ImageGenerationConfig&, bool legacy_diagnostics);
     struct Settings {
@@ -148,19 +148,22 @@ class FluxPipeline final : public IImageGeneration,
     // batched denoiser loop, then B sequential VAE decodes. Returns the
     // produced ``ImageResult`` objects for this chunk (size == ``B``). Sub-stage
     // failures raise an exception.
-    std::vector<ImageResult> generate_image_batch_chunk(
-        const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-        std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg);
+    std::vector<ImageResult>
+    generate_image_batch_chunk(const std::vector<std::string_view>& prompts,
+                               const std::vector<std::uint32_t>& per_sample_seeds,
+                               std::size_t chunk_begin, int32_t B,
+                               const ImageGenerationConfig& cfg);
 
     // Steps 1-8 for a single chunk: prepares the batched conditioning tensors
     // (pooled CLIP, T5 + context-embed, RoPE replicated, initial latents) used
     // by the batched denoiser loop. Returns ``false`` if T5/CLIP failed.
     bool prepare_flux_batch_conditioning(
-        const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-        std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg,
-        diffusion::FluxGenerationPlan& plan, std::vector<float>& pooled_batch,
-        std::vector<float>& encoder_hidden_batch, std::vector<float>& cos_batch,
-        std::vector<float>& sin_batch, std::vector<float>& latents_batch);
+        const std::vector<std::string_view>& prompts,
+        const std::vector<std::uint32_t>& per_sample_seeds, std::size_t chunk_begin, int32_t B,
+        const ImageGenerationConfig& cfg, diffusion::FluxGenerationPlan& plan,
+        std::vector<float>& pooled_batch, std::vector<float>& encoder_hidden_batch,
+        std::vector<float>& cos_batch, std::vector<float>& sin_batch,
+        std::vector<float>& latents_batch);
 
     // Step 10 batched: drives the denoising loop with leading-dim ``B`` and
     // mutates ``latents_batch`` in place. Returns ``false`` if any denoiser

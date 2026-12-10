@@ -80,8 +80,7 @@ ImageResult FluxPipeline::run(const internal::TextToImageRequest& input,
     if (!input.initial_latents.empty())
         options.config.initial_latents.assign(input.initial_latents.begin(),
                                               input.initial_latents.end());
-    auto images =
-        generate_batch({std::string(input.prompt)}, {options.seed}, options.config, false);
+    auto images = generate_batch({input.prompt}, {options.seed}, options.config, false);
     return std::move(images.at(0));
 }
 std::vector<ImageResult> FluxPipeline::run_batch(const internal::BatchTextToImageRequest& input) {
@@ -89,7 +88,7 @@ std::vector<ImageResult> FluxPipeline::run_batch(const internal::BatchTextToImag
         throw std::invalid_argument("FLUX bundle does not contain a batched denoiser");
     if (input.items.empty() || input.items.size() > INT32_MAX || !input.items.data())
         throw std::invalid_argument("FLUX requires a nonempty representable batch");
-    std::vector<std::string> prompts;
+    std::vector<std::string_view> prompts;
     std::vector<std::uint32_t> seeds;
     ImageGenerationConfig common;
     for (const auto& item : input.items) {
