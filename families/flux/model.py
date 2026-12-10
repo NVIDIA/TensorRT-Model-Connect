@@ -1116,6 +1116,23 @@ def _clip_tokenizer_bytes(directory: Path) -> bytes:
     return tokenizer.backend_tokenizer.to_str().encode("utf-8")
 
 
+_PLAN_PART_BYTES = 64 * 1024 * 1024
+
+
+def _write_plan(
+    writer: BundleWriter, name: str, plan: bytes | memoryview, part_lengths: dict[str, int] | None
+) -> None:
+    if part_lengths is not None:
+        data = memoryview(plan).cast("B")
+        if len(data) > _PLAN_PART_BYTES:
+            # The bundle writer releases one staged section after copying it to the final output.
+            for index, start in enumerate(range(0, len(data), _PLAN_PART_BYTES)):
+                writer.add_bytes(f"{name}.part.{index}", data[start:start + _PLAN_PART_BYTES])
+            part_lengths[name] = len(data)
+            return
+    writer.add_bytes(name, plan)
+
+
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one FLUX image-generation bundle."""
     if request.mtp_seq_len is not None:
@@ -1192,8 +1209,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
 
     writer.set_header(family="flux", task=request.task, backend=request.backend)
+    part_lengths = {} if is_flux2 and request.task == "text_to_image" and not parallel.distributed else None
     for index, (_name, plan) in enumerate(components["text_encoders"]):
-        writer.add_bytes(f"text_encoder.{index}.plan", plan)
+        _write_plan(writer, f"text_encoder.{index}.plan", plan, part_lengths)
     if parallel.cp_enabled:
         writer.add_bytes("denoiser.cp.plan", components["denoiser"])
     elif parallel.enabled:
@@ -1201,8 +1219,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         for rank in range(parallel.tp_size):
             writer.add_bytes(f"denoiser.rank{rank}.plan", plans[rank])
     else:
-        writer.add_bytes("denoiser.plan", components["denoiser"])
-    writer.add_bytes("vae.plan", components["vae_decoder"])
+        _write_plan(writer, "denoiser.plan", components["denoiser"], part_lengths)
+    _write_plan(writer, "vae.plan", components["vae_decoder"], part_lengths)
     writer.add_bytes("preprocessor.weights", components["preprocessor_weights"])
 
     tokenizer_suffix = [] if is_flux2 else [1]
@@ -1225,6 +1243,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             "tokenizer_suffix_ids": tokenizer_suffix,
         }
     )
+    if part_lengths:
+        runtime["plan_chunks_v1"] = {"part_bytes": _PLAN_PART_BYTES, "lengths": part_lengths}
     writer.add_json("runtime.json", runtime)
 
 
