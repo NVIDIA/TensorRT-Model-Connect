@@ -37,6 +37,8 @@ const TASKS = {
   structure_prediction: ['Structure prediction', 'Biology', 'protein-folding', null],
   structured_ranking: ['Structured ranking', 'Recommendation', null, null],
   structured_decision: ['Structured decisions', 'Multimodal', null, 'decide'],
+  decision_record_to_scored_answers: ['Scored answers from a decision record', 'Natural Language Processing', null, 'decide'],
+  visual_decision_record_to_scored_answers: ['Scored answers from a visual decision record', 'Multimodal', null, 'decide'],
   text_generation: ['Text generation', 'Natural Language Processing', 'text-generation', 'run'],
   text_prompted_segmentation: ['Text-prompted segmentation', 'Computer Vision', 'mask-generation', 'segment'],
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
