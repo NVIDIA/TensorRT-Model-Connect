@@ -168,6 +168,9 @@ Span<const internal::ConfigField> continuation_fields(bool media = false) {
         {"generation_mode", ConfigKind::String, std::string_view{"auto"},
          "Native autoregressive generation mode"},
 
+        {"stop_on_boxed_answer", ConfigKind::Bool, false, "Stop after a complete boxed answer"},
+        {"stop_check_interval", ConfigKind::I64, std::int64_t{16},
+         "Generated-token interval between answer checks"},
     };
     static const auto image_fields = [] {
         auto copy = fields;
@@ -236,6 +239,9 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
     if (config.max_new_tokens <= 0)
         throw internal::ConfigError("Gemma max_new_tokens must be positive");
     config.top_k = integer("top_k", 1);
+    config.stop_on_boxed_answer =
+        *internal::config_get<bool>(supplied, fields, "stop_on_boxed_answer");
+    config.stop_check_interval = integer("stop_check_interval", 16);
     config.seed = integer("seed", -1);
     const auto number = [&](const char* name) {
         const double value = *internal::config_get<double>(supplied, fields, name);
