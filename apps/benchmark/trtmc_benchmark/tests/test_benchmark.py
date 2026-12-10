@@ -731,6 +731,48 @@ def test_external_pose_records_complete_a_testcase_without_rendered_assets(
 
 
 
+@pytest.mark.parametrize("task,initial_inputs,field,values", [
+    ("structured_decision", {"max_state_tokens": 9}, "document", ['{"x":1}', '{"x":2}']),
+    ("series_to_point_forecast", {"frequency": 1}, "past_values", [[1, 2], [3, 4]]),
+    ("batch_series_to_point_forecast", {}, "items", [[{"past_values": [1, 2]}], [{"past_values": [3]}]]),
+])
+def test_external_records_supply_nested_task_inputs(task, initial_inputs, field, values, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+        "precision": "fp32", "testcases": [{"name": "no-payload", "inputs": initial_inputs}],
+    }))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    records = []
+    for index, value in enumerate(values):
+        request = {field: value}
+        if task == "structured_decision" and index:
+            request["max_state_tokens"] = 12
+        if task == "series_to_point_forecast" and index:
+            request["config"] = {"prediction_length": 2}
+        records.append({"name": f"example-{index}", "request": request})
+    data.write_text(json.dumps(records))
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+    assert main(args) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["request"][field] for c in cases] == values
+    assert all("request_error" not in c for c in cases)
+    if task == "structured_decision":
+        assert [c["request"]["max_state_tokens"] for c in cases] == [9, 12]
+    if task == "series_to_point_forecast":
+        assert cases[1]["request"]["config"] == {"prediction_length": 2}
+        assert all(c["request"]["frequency"] == 1 for c in cases)
+    data.write_text(json.dumps([records[0], {"name": "absent", "request": {}}]))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "requires" in capsys.readouterr().err
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0
