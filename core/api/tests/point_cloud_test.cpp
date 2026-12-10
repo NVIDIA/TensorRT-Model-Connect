@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "trtmc/point_cloud.hpp"
+#include "trtmc/trtmc.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -51,6 +51,19 @@ int main(int argc, char** argv) {
             bundle(path, mode);
             return trtmc::Model::load(path.string(), options);
         };
+        auto mesh =
+            load(TRTMC_TASK_TEXT_TO_MESH).task<trtmc::TextToMesh>().run({"colored triangle"});
+        const auto mesh_view = mesh.view();
+        check(mesh_view.vertices_xyz.size == 9 && mesh_view.vertices_xyz.data[3] == 1 &&
+                  mesh_view.triangle_index_count == 3 && mesh_view.triangle_indices[2] == 2 &&
+                  mesh_view.vertex_rgb.size == 9 && mesh_view.vertex_rgb.data[8] == 1,
+              "C++ owns mesh geometry and vertex colors beyond the model and prompt scope");
+        const auto mesh_task = load(TRTMC_TASK_TEXT_TO_MESH).task<trtmc::TextToMesh>();
+        const auto uncolored = mesh_task.run({"triangle"});
+        check(uncolored.view().vertex_rgb.size == 0, "mesh may omit vertex colors");
+        for (auto prompt : {"invalid index", "invalid vertex", "invalid colors"})
+            rejects([&] { (void)mesh_task.run({prompt}); }, TRTMC_INTERNAL_ERROR,
+                    "mesh rejects invalid family geometry and color data");
         // Two XYZ points: six floats, so the float count differs from num_points.
         const float points[6]{1, 2, 2, 3, 2, 2};
         auto model = load("points_to_semantic_segmentation");
