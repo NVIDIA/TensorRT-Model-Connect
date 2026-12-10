@@ -31,7 +31,7 @@ def candidate(request, raw: dict) -> bool:
     return (
         shape in {(32, 4096, 14336, 32, 8, 128167), (32, 2048, 6144, 16, 4, 120818)}
         and request.backend == "trt"
-        and request.task == "text_generation"
+        and request.task in {"text_continuation", "text_generation"}
         and request.precision.lower() == "fp16"
         and request.quantization in {None, "none"}
         and request.max_batch_size == request.tensor_parallel_size == request.context_parallel_size == 1

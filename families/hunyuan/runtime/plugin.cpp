@@ -5,6 +5,7 @@
 
 #include "families/hunyuan/runtime/chat_templates.h"
 #include "families/hunyuan/runtime/kv_cache.h"
+#include "families/hunyuan/runtime/metadata.h"
 #include "families/hunyuan/runtime/pipeline.h"
 #include "families/hunyuan/runtime/plugin_helpers.h"
 #include "families/hunyuan/runtime/tensor_names.h"
@@ -19,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::hunyuan {
@@ -46,6 +48,8 @@ T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("hunyuan runtime.json missing '") + name + "'");
     try {
+        if constexpr (std::is_same_v<T, std::int32_t>)
+            return metadata_int32(json, name);
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
         throw std::runtime_error(std::string("hunyuan runtime.json has invalid '") + name + "'");
@@ -78,12 +82,17 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         require_value<std::int32_t>(json, "max_cache_length"),
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
-        require_value<std::vector<std::int32_t>>(json, "eos_token_ids"),
+        {},
     };
+    const auto& eos = json.at("eos_token_ids");
+    if (!eos.is_array())
+        throw std::runtime_error("Hunyuan EOS list must be an array");
+    for (const auto& token : eos)
+        config.eos_token_ids.push_back(checked_int32(token, "eos_token_ids"));
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 || config.max_cache_length > INT32_MAX / 2 ||
+        std::int64_t{config.num_key_value_heads} * config.head_dim > config.hidden_size) {
         throw std::runtime_error("hunyuan runtime.json contains invalid dimensions");
     }
     if (config.precision != "fp16" && config.precision != "bf16" && config.precision != "fp32") {
@@ -160,6 +169,20 @@ ITask* create(const FamilyContext& context) {
     DecoderModules modules = load_modules(context, config);
     const cudaStream_t stream = modules.decode->stream();
     const std::int32_t kv_dim = config.num_key_value_heads * config.head_dim;
+    const std::vector<std::int64_t> cache_shape{config.max_cache_length, kv_dim};
+    const auto dtype = cache_dtype(config.precision);
+    for (const auto* module : {modules.decode.get(), modules.prefill.get()}) {
+        if (static_cast<std::size_t>(config.num_layers) > module->input_info().size() / 2)
+            throw std::runtime_error("Hunyuan layer count disagrees with the decoder plan");
+        for (int32_t layer = 0; layer < config.num_layers; ++layer)
+            for (const auto* key : {"cache_k", "cache_v"}) {
+                const auto name = hunyuan_layer_tensor_name(key, layer);
+                if (!module->has_input(name) || module->tensor_dtype(name) != dtype ||
+                    module->tensor_shape(name) != cache_shape)
+                    throw std::runtime_error(
+                        "Hunyuan cache dimensions or type disagree with the decoder plan: " + name);
+            }
+    }
     auto state = std::make_unique<HunyuanKvCache>(config.num_layers, config.max_cache_length,
                                                   kv_dim, stream, cache_dtype(config.precision),
                                                   make_kv_names(config.num_layers));
@@ -167,6 +190,7 @@ ITask* create(const FamilyContext& context) {
         throw std::runtime_error("hunyuan failed to create KV cache");
 
     HunyuanTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
@@ -184,6 +208,9 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::hunyuan
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto& primary = context.reader.info().task;
+    if (primary != "text_generation" && primary != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("Hunyuan requires a text continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("hunyuan does not support --kv-cache-size");
     if (context.reader.find_section("edge_llm.json")) {

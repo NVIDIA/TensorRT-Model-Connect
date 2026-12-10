@@ -83,6 +83,7 @@ def _translation(payload, torch, transformers):
                                 repetition_penalty=case.get("repetition_penalty", 1.0))
     ids = output[0, inputs["input_ids"].shape[1]:].tolist()
     return {
+        "source_ids": inputs["input_ids"][0].tolist(),
         "reference_ids": ids,
         "reference_text": tokenizer.decode(ids, skip_special_tokens=True).strip(),
         "actual_decoded": tokenizer.decode(payload["actual_ids"], skip_special_tokens=True),

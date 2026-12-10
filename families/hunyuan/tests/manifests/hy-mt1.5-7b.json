@@ -4,7 +4,7 @@
   "hf_revision": "397085d46158ad0b437ffd74228499e8c2a35c76",
   "bundle": "hy-mt1.5-7b.bundle",
   "family": "hunyuan",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "max_sequence_length": 1024,
   "tensor_parallel_size": 1,

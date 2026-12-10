@@ -91,6 +91,8 @@ class HunyuanKvCache : public HunyuanInferenceState {
     // the prefill outputs directly from the module's own allocations and
     // copies them via write_prefill_kv().
     void bind_cache_inputs(ITrtModule& module);
+    const void* prefill_output(const ITrtModule& module, const std::string& name,
+                               int32_t requested_rows) const;
 
   private:
     void write_position_input(TensorMap& inputs, int32_t seq_len);
