@@ -200,6 +200,7 @@ ITask* create(const FamilyContext& context) {
         throw std::runtime_error("internlm failed to create KV cache");
 
     InternlmTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
@@ -217,6 +218,9 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::internlm
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto task = context.reader.info().task;
+    if (task != "text_generation" && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("internlm requires a text continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("internlm does not support --kv-cache-size");
     return trtmc::internlm::create(context);
