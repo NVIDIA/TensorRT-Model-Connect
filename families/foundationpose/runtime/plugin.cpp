@@ -37,6 +37,10 @@ std::unique_ptr<ITrtModule> load_module(IBackend& backend, const std::vector<cha
 } // namespace
 
 ITask* create(const FamilyContext& context) {
+    const auto& primary = context.reader.info().task;
+    if (primary != IPoseHypothesisRefinement::kTask &&
+        primary != internal::IPoseHypothesesCropsToRefinedPoses::kTask)
+        throw std::invalid_argument("unsupported FoundationPose bundle Task");
     const auto refiner_plan = require_section(context.reader, "engine.plan");
     const auto scorer_plan = require_section(context.reader, "score.plan");
     auto refiner = load_module(context.backend, refiner_plan, "FoundationPose refiner", nullptr);
@@ -45,7 +49,7 @@ ITask* create(const FamilyContext& context) {
     if (scorer->stream() != refiner->stream())
         throw std::runtime_error("FoundationPose engines must share one CUDA stream");
     return new FoundationPosePipeline(std::move(refiner), std::move(scorer), 160, 160, 6, 42, 252,
-                                      10);
+                                      10, primary);
 }
 
 } // namespace trtmc::foundationpose
