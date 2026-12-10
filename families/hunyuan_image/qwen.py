@@ -22,7 +22,7 @@ import tensorrt as trt
 from . import trt_ops
 from .position import rotary_angles
 from .trt_ops import BF16, FP32, Graph
-from .weights import read_json, read_safetensors, take
+from .weights import read_json, read_safetensors, take, write_plan
 
 _OPTIMIZATION_LEVEL = 3
 _WORKSPACE_BYTES = 8 << 30
@@ -223,4 +223,4 @@ def build_text_encoder_plan(
     text_hidden.name = "text_hidden"
     network.mark_output(text_hidden)
 
-    output.write(memoryview(trt_ops.serialize(graph, "text encoder")))
+    write_plan(output, trt_ops.serialize(graph, "text encoder"))

@@ -11,7 +11,7 @@ import numpy as np
 
 from . import trt_ops as ops
 from .position import image_rotary_angles
-from .weights import read_json, read_safetensors, take
+from .weights import read_json, read_safetensors, take, write_plan
 
 _EPS = 1e-6
 
@@ -342,4 +342,4 @@ def build_denoiser(
     noise = ops.cast(g, image, ops.FP32)
     noise.name = "noise"
     g.network.mark_output(noise)
-    output.write(memoryview(ops.serialize(g, "denoiser")))
+    write_plan(output, ops.serialize(g, "denoiser"))

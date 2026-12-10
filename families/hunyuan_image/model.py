@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 
-from .weights import read_json
+from .weights import read_json, validate_byt5_config, validate_vae_config
 
 _GLYPH_TOKENS = 128
 _PREFIX_TOKENS = 34
@@ -198,6 +198,7 @@ def build(request, writer) -> None:
     if model["_class_name"] != "HunyuanImagePipeline":
         raise ValueError("expected a HunyuanImagePipeline checkpoint")
     vae = read_json(root / "vae/config.json")
+    validate_vae_config(vae)
     transformer = read_json(root / "transformer/config.json")
     factor = vae["spatial_compression_ratio"]
     if (
@@ -207,13 +208,19 @@ def build(request, writer) -> None:
         or transformer["in_channels"] != 64
         or transformer["text_embed_dim"] != 3584
         or transformer["text_embed_2_dim"] != 1472
+        or any(
+            type(transformer[key]) is not int
+            for key in ("in_channels", "text_embed_dim", "text_embed_2_dim")
+        )
     ):
         raise ValueError("HunyuanImage VAE geometry conflicts with the denoiser")
     height, width, text_tokens = _geometry(
         request.image_height, request.image_width, request.max_sequence_length, factor
     )
     text_vocab = read_json(root / "text_encoder/config.json")["text_config"]["vocab_size"]
-    glyph_vocab = read_json(root / "text_encoder_2/config.json")["vocab_size"]
+    glyph_config = read_json(root / "text_encoder_2/config.json")
+    validate_byt5_config(glyph_config)
+    glyph_vocab = glyph_config["vocab_size"]
     tokenizer = _tokenizer(root, text_vocab, glyph_vocab)
     scheduler = _scheduler(root)
     guider = _guidance(root, "guider")

@@ -10,7 +10,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import trt_ops as ops
-from .weights import read_json, read_safetensors, take
+from .weights import read_json, read_safetensors, take, validate_vae_config, write_plan
 
 
 def _repeat_channels(g, x, repeats):
@@ -118,10 +118,10 @@ def build_vae(
     directory: Path, output: BinaryIO, *, height: int, width: int, verbose: bool, compute=ops.BF16
 ) -> None:
     config = read_json(directory / "config.json")
+    multiplier = validate_vae_config(config)
     channels = config["latent_channels"]
     blocks = config["block_out_channels"][::-1]
-    factor = config["spatial_compression_ratio"]
-    if config["_class_name"] != "AutoencoderKLHunyuanImage" or factor != 2 ** (len(blocks) - 1):
+    if config["_class_name"] != "AutoencoderKLHunyuanImage":
         raise ValueError("unsupported HunyuanImage VAE configuration")
     graph = ops.create_graph(
         verbose=verbose, workspace_bytes=8 << 30, optimization_level=3, compute=compute
@@ -129,7 +129,7 @@ def build_vae(
     decoder = Decoder(graph, read_safetensors(directory, prefixes=("decoder.",)))
     latent = graph.network.add_input("latents", ops.FP32, (1, channels, height, width))
     x = ops.cast(graph, latent, graph.compute)
-    normalized = ops.mul_scalar(graph, ops.cast(graph, x, ops.FP32), 1 / config["scaling_factor"])
+    normalized = ops.mul_scalar(graph, ops.cast(graph, x, ops.FP32), multiplier)
     x = ops.cast(graph, normalized, graph.compute)
     x = ops.add(
         graph,
@@ -157,4 +157,4 @@ def build_vae(
     image = ops.clamp(graph, ops.add_scalar(graph, ops.mul_scalar(graph, x, 0.5), 0.5), 0.0, 1.0)
     image.name = "pixels"
     graph.network.mark_output(image)
-    output.write(memoryview(ops.serialize(graph, "VAE")))
+    write_plan(output, ops.serialize(graph, "VAE"))

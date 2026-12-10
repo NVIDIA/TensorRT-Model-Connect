@@ -10,11 +10,12 @@ import tensorrt as trt
 
 from . import trt_ops as ops
 from .position import relative_buckets
-from .weights import read_json, read_safetensors, take
+from .weights import read_json, read_safetensors, take, validate_byt5_config, write_plan
 
 
 def build_byt5(directory: Path, output: BinaryIO, tokens: int, verbose: bool) -> int:
     raw = read_json(directory / "config.json")
+    validate_byt5_config(raw)
     if raw["model_type"] != "t5" or raw["feed_forward_proj"] != "gated-gelu":
         raise ValueError("unsupported HunyuanImage ByT5 configuration")
     width, heads, depth = raw["d_model"], raw["num_heads"], raw["d_kv"]
@@ -80,5 +81,5 @@ def build_byt5(directory: Path, output: BinaryIO, tokens: int, verbose: bool) ->
     x = norm(x, "encoder.final_layer_norm.weight")
     x.name = "glyph_hidden"
     network.mark_output(x)
-    output.write(memoryview(ops.serialize(graph, "ByT5")))
+    write_plan(output, ops.serialize(graph, "ByT5"))
     return width
