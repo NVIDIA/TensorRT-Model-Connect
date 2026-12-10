@@ -122,7 +122,7 @@ const internal::ConfigField fields[] = {
     {"seed", ConfigKind::I64, std::int64_t{-1},
      "Sampling seed. A negative seed selects the native default."},
     {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Only the neutral repetition penalty is supported."},
+     "Positive compatibility setting. The native sampler retains its original token scores."},
     {"use_chat_template", ConfigKind::Bool, false,
      "Render a single user message with a recognized bundle template."},
     {"enable_thinking", ConfigKind::Bool, true, "Include the thinking prefix when rendering chat."},
@@ -165,8 +165,9 @@ TextResult MixtralTextGenerationPipeline::run(const internal::TextContinuationRe
         *internal::config_get<std::string_view>(opts, fields, "generation_mode");
     cfg.use_chat_template = *internal::config_get<bool>(opts, fields, "use_chat_template");
     cfg.enable_thinking = *internal::config_get<bool>(opts, fields, "enable_thinking");
+    const auto penalty = *internal::config_get<double>(opts, fields, "repetition_penalty");
     if (resolve_generation_mode(cfg) != "ar" || cfg.eos_token_id >= config_.vocab_size ||
-        *internal::config_get<double>(opts, fields, "repetition_penalty") != 1.0)
+        !std::isfinite(penalty) || penalty <= 0 || penalty > std::numeric_limits<float>::max())
         throw internal::ConfigError("unsupported Mixtral continuation controls");
     const auto capacity = state_->max_length();
     const auto limit = static_cast<std::size_t>(capacity >= 0 ? capacity : INT32_MAX);
@@ -174,8 +175,6 @@ TextResult MixtralTextGenerationPipeline::run(const internal::TextContinuationRe
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Mixtral text prefix storage is missing");
-        if (cfg.use_chat_template && config_.chat_template_format.empty())
-            throw internal::ConfigError("Mixtral bundle has no supported chat template");
         input_ids = encode_prompt(*tokenizer_, config_, std::string(*text), cfg);
     } else {
         if (cfg.use_chat_template)
@@ -245,18 +244,16 @@ void copy_logits(const Tensor& out, int32_t vocabulary, bool allow_multiple_rows
 }
 
 void require_prefill_kv_pointers(ITrtModule& prefill, const MixtralTextGenConfig& cfg,
+                                 const MixtralKvCache& cache, int32_t rows,
                                  std::vector<const void*>& pk, std::vector<const void*>& pv) {
     pk.resize(static_cast<std::size_t>(cfg.num_layers));
     pv.resize(static_cast<std::size_t>(cfg.num_layers));
     for (int32_t layer = 0; layer < cfg.num_layers; ++layer) {
         const auto index = static_cast<std::size_t>(layer);
-        pk[index] = prefill.device_ptr(mixtral_expand_layer_name(cfg.present_k_pattern, layer));
-        pv[index] = prefill.device_ptr(mixtral_expand_layer_name(cfg.present_v_pattern, layer));
-        if (pk[index] == nullptr || pv[index] == nullptr) {
-            throw std::runtime_error(
-                "MixtralTextGenerationPipeline: prefill module is missing K/V output for layer " +
-                std::to_string(layer));
-        }
+        pk[index] = cache.prefill_output(
+            prefill, mixtral_expand_layer_name(cfg.present_k_pattern, layer), rows);
+        pv[index] = cache.prefill_output(
+            prefill, mixtral_expand_layer_name(cfg.present_v_pattern, layer), rows);
     }
 }
 
@@ -307,7 +304,7 @@ void MixtralTextGenerationPipeline::run_prefill_batched(const std::vector<int32_
     copy_logits(logits_it->second, config_.vocab_size, true, logits);
 
     std::vector<const void*> pk, pv;
-    require_prefill_kv_pointers(*prefill_, config_, pk, pv);
+    require_prefill_kv_pointers(*prefill_, config_, *kv, sq, pk, pv);
     kv->write_prefill_kv(pk, pv, sq);
 }
 
