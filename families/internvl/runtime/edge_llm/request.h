@@ -5,6 +5,7 @@
 #pragma once
 
 #include "families/internvl/runtime/edge_llm/contract.h"
+#include "families/internvl/runtime/task_inputs.h"
 
 #ifdef TRTMC_INTERNVL_EDGE_012
 #include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
@@ -69,6 +70,18 @@ make_request(const std::string& prompt, const TextGenerationConfig& config, bool
     request.topP = config.top_p;
     // Native accessor returns context, but explicit nonpositive request is the sentinel128.
     request.maxGenerateLength = config.max_new_tokens > 0 ? config.max_new_tokens : 128;
+    return request;
+}
+
+inline trt_edgellm::rt::LLMGenerationRequest make_token_request(Span<const int32_t> ids,
+                                                                const TextGenerationConfig& config,
+                                                                int input_limit, int capacity,
+                                                                int vocabulary) {
+    auto request = make_request("", config, false);
+    auto row = token_prefix(ids, input_limit, vocabulary);
+    validate_capacity(static_cast<int>(row.size()), input_limit, capacity,
+                      request.maxGenerateLength);
+    request.preTokenizedInputIds.emplace_back(std::move(row));
     return request;
 }
 

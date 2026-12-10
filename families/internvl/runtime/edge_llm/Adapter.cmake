@@ -35,6 +35,16 @@ add_custom_command(TARGET trtmc_model_internvl POST_BUILD
 # Edge has no visual-feature dump CLI. This helper serves the existing
 # InternVL image-health E2E and is not installed as a product executable.
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_internvl_edge_task_request
+    ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/test_edge_task_request.cpp)
+  target_include_directories(test_internvl_edge_task_request PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(test_internvl_edge_task_request PRIVATE ${_internvl_sdk}::Core)
+  if(TARGET TensorRTEdgeLLM::Core)
+    target_compile_definitions(test_internvl_edge_task_request PRIVATE TRTMC_INTERNVL_EDGE_012=1)
+  endif()
+  add_test(NAME test_internvl_edge_task_request COMMAND test_internvl_edge_task_request)
+  set_tests_properties(test_internvl_edge_task_request PROPERTIES LABELS cpu)
   add_executable(internvl_edge_vision_features
     "${CMAKE_CURRENT_LIST_DIR}/vision_features.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device_link.cu"

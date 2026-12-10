@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import string
+import tempfile
 import subprocess
 from pathlib import Path
 import numpy as np
@@ -18,7 +19,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "internvl"
-TASKS = frozenset({"vision_language_generation"})
+TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -113,9 +114,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "test_internvl_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -125,7 +139,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -148,6 +162,24 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     )
 
 
+def _run_process(invocation, runtime_root, bundle, manifest, case):
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(runtime_root), env.get("LD_LIBRARY_PATH"))))
+    with tempfile.TemporaryDirectory(dir=bundle.parent, prefix="internvl-ranks-") as directory:
+        ranks = int(manifest["tensor_parallel_size"])
+        if ranks > 1:
+            mpirun = shutil.which("mpirun")
+            assert mpirun, "selected multi-GPU E2E requires mpirun"
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(directory) / "group.id")
+            prefix = [mpirun, "--tag-output", "-np", str(ranks)]
+            for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
+                if name in env:
+                    prefix.extend(["-x", name])
+            invocation = [*prefix, *invocation]
+        return subprocess.run(invocation, check=True, capture_output=True, text=True, env=env,
+                              timeout=int(case.get("runtime_timeout_s", 3600)))
+
+
 def _run_json(
     binary: Path,
     runtime_root: Path,
@@ -165,27 +197,7 @@ def _run_json(
         str(runtime_root),
         *arguments,
     ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    if int(manifest["tensor_parallel_size"]) > 1:
-        mpirun = shutil.which("mpirun")
-        assert mpirun, "selected multi-GPU E2E requires mpirun"
-        env["TRTMC_NCCL_RENDEZVOUS"] = str(bundle.with_suffix(".nccl-rendezvous"))
-        prefix = [mpirun, "--tag-output", "-np", str(manifest["tensor_parallel_size"])]
-        for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
-            if name in env:
-                prefix.extend(["-x", name])
-        invocation = [*prefix, *invocation]
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
+    completed = _run_process(invocation, runtime_root, bundle, manifest, case)
     record_evidence(
         "native_process",
         {"argv": completed.args, "stdout": completed.stdout, "stderr": completed.stderr},
@@ -350,10 +362,16 @@ def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: P
     ids = generated[0]
     if ids.numel() > input_length:
         ids = ids[input_length:]
-    return {
-        "token_ids": ids.cpu().tolist(),
-        "text": processor.decode(ids, skip_special_tokens=True),
-    }
+    result = {"token_ids": ids.cpu().tolist(), "text": processor.decode(ids, skip_special_tokens=True)}
+    if case["name"] == "internvl3-2b":
+        raw_prompt = "The capital of France is"
+        raw = processor.tokenizer(raw_prompt, add_special_tokens=False, return_tensors="pt").to(device)
+        with torch.no_grad():
+            sequence = model.generate(**raw, max_new_tokens=4, do_sample=False)[0, raw.input_ids.shape[1]:]
+        result["raw_continuation"] = {"prompt": raw_prompt, "max_new_tokens": 4,
+                                      "source_ids": raw.input_ids[0].tolist(), "token_ids": sequence.tolist(),
+                                      "text": processor.decode(sequence, skip_special_tokens=True)}
+    return result
 
 
 def _golden_reference(case: dict) -> dict:
@@ -509,7 +527,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "hf_revision": manifest.get("hf_revision"),
         },
     )
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, sdk = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -530,3 +548,17 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _assert_parity(
             actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name))
         )
+    with evidence_stage("public_sdk"):
+        fixtures = [{"prompt": _case_text(case), "image": str(_asset(case["test_image"])),
+                     "token_ids": actual["token_ids"], "text": actual["text"], "max_new_tokens": int(case["max_new_tokens"])}]
+        if "raw_continuation" in expected:
+            fixtures.append(expected["raw_continuation"])
+        for index, fixture in enumerate(fixtures):
+            fixture_file = tmp_path / f"sdk-{index}.json"
+            fixture_file.write_text(json.dumps(fixture))
+            for language in ("c", "cpp"):
+                completed = _run_process([str(sdk), str(bundle), str(runtime_root), str(fixture_file), language],
+                                         runtime_root, bundle, manifest, case)
+                record_evidence("public_clients", {"language": language, "kind": "image" if "image" in fixture else "raw",
+                                                   "text": fixture["text"], "token_ids": fixture["token_ids"],
+                                                   "argv": completed.args})

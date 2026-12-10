@@ -238,6 +238,17 @@ void InternvlKvCache::bind_cache_inputs(ITrtModule& module) {
     }
 }
 
+void InternvlKvCache::validate_prefill_outputs(const ITrtModule& module, int32_t rows) const {
+    for (size_t layer = 0; layer < names_.present_k.size(); ++layer) {
+        for (const auto& name : {names_.present_k[layer], names_.present_v[layer]}) {
+            const auto shape = module.tensor_shape(name);
+            if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
+                shape.size() != 2 || shape[0] < rows || shape[1] != kv_dim_)
+                throw std::runtime_error("InternVL incompatible prefill KV output: " + name);
+        }
+    }
+}
+
 void InternvlKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
                                        const std::vector<const void*>& prefill_v, int32_t seq_len) {
     if (seq_len <= 0)

@@ -13,11 +13,14 @@
 #include "families/internvl/runtime/kv_cache.h"
 #include "families/internvl/runtime/sampler.h"
 #include "families/internvl/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +29,7 @@ namespace trtmc {
 
 struct InternVlConfig {
     int32_t vocab_size{0};
+    std::string primary_task{"images_text_to_text"};
     int32_t id_bos{0};
     int32_t id_eos{0};
     int32_t image_token_id{-1};
@@ -37,9 +41,16 @@ struct InternVlConfig {
     std::string present_v_pattern{"present_v_{i}"};
 };
 
-class InternVlPipeline final : public ITextGeneration, public IVisionLanguageGeneration {
+class InternVlPipeline final : public ITextGeneration,
+                               public IVisionLanguageGeneration,
+                               public internal::IModel,
+                               public internal::ITextContinuation,
+                               public internal::IImagesTextToText {
   public:
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
     std::int32_t default_max_new_tokens() const override { return config_.prefill_max_length; }
 
     InternVlPipeline(std::unique_ptr<ITrtModule> text_decoder,
@@ -66,6 +77,12 @@ class InternVlPipeline final : public ITextGeneration, public IVisionLanguageGen
     bool has_vision_encoder() const { return vision_encoder_ != nullptr; }
 
   private:
+    void validate_ids(const std::vector<int32_t>& ids) const;
+    TextResult continue_text(const std::vector<int32_t>&, const TextGenerationConfig&);
+    TextResult answer_image(const std::vector<int32_t>&, const InternVlPreprocessedImage&,
+                            const TextGenerationConfig&);
+    std::vector<int32_t> image_ids(const std::string&, int32_t tiles) const;
+    std::mutex generation_mutex_;
     std::unique_ptr<ITrtModule> text_decoder_;
     std::unique_ptr<ITrtModule> prefill_;
     std::unique_ptr<ITrtModule> vision_encoder_;

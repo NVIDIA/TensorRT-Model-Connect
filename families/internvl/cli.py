@@ -38,7 +38,7 @@ def build(
     model: str,
     output: Path,
     revision: str | None = None,
-    task: str = "vision_language_generation",
+    task: str = "images_text_to_text",
     precision: str = "fp32",
     backend: str = "trt",
     max_sequence_length: int | None = None,

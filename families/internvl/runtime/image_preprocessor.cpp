@@ -376,8 +376,8 @@ std::pair<int32_t, int32_t> internvl_tile_grid(int32_t height, int32_t width, in
                                                int32_t min_tiles, int32_t max_tiles) {
     std::vector<std::pair<int32_t, int32_t>> grids;
     for (int32_t columns = 1; columns <= max_tiles; ++columns)
-        for (int32_t rows = 1; rows <= max_tiles; ++rows)
-            if (columns * rows <= max_tiles && columns * rows >= min_tiles)
+        for (int32_t rows = 1; rows <= max_tiles / columns; ++rows)
+            if (columns * rows >= min_tiles)
                 grids.emplace_back(columns, rows);
     std::stable_sort(grids.begin(), grids.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.first * lhs.second < rhs.first * rhs.second;
@@ -402,17 +402,18 @@ std::pair<int32_t, int32_t> internvl_tile_grid(int32_t height, int32_t width, in
 
 // The processor resizes the image to the tile grid, splits it row by row,
 // and appends a whole-image thumbnail when there is more than one tile.
-static InternVlPreprocessedImage
-preprocess_dynamic_tiles(const runtime::adapters::io::DecodedImage& image,
-                         const InternVlPreprocessConfig& config) {
+static InternVlPreprocessedImage preprocess_dynamic_tiles(Span<const uint8_t> pixels,
+                                                          int32_t height, int32_t width,
+                                                          const InternVlPreprocessConfig& config) {
     InternVlPreprocessedImage result;
-    if (image.empty() || image.channels != 3)
+    if (!pixels.data() || width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<size_t>(width) * height * 3U)
         return result;
     const int32_t tile = config.fixed_image_size;
-    const auto [columns, rows] = internvl_tile_grid(image.height, image.width, tile,
-                                                    config.min_image_tiles, config.max_image_tiles);
-    const auto canvas = internvl::torch_aa_bicubic_resize_rgb(
-        image.pixels, image.height, image.width, rows * tile, columns * tile);
+    const auto [columns, rows] =
+        internvl_tile_grid(height, width, tile, config.min_image_tiles, config.max_image_tiles);
+    const auto canvas =
+        internvl::torch_aa_bicubic_resize_rgb(pixels, height, width, rows * tile, columns * tile);
     std::vector<std::vector<unsigned char>> tiles;
     for (int32_t index = 0; index < columns * rows; ++index) {
         const int32_t column = index % columns;
@@ -429,8 +430,7 @@ preprocess_dynamic_tiles(const runtime::adapters::io::DecodedImage& image,
         tiles.push_back(std::move(crop));
     }
     if (config.use_thumbnail && tiles.size() != 1)
-        tiles.push_back(internvl::torch_aa_bicubic_resize_rgb(image.pixels, image.height,
-                                                              image.width, tile, tile));
+        tiles.push_back(internvl::torch_aa_bicubic_resize_rgb(pixels, height, width, tile, tile));
     // Normalize the tiles in parallel, each into its own slice of the output.
     const auto tile_values = static_cast<std::size_t>(config.in_channels) * tile * tile;
     result.pixel_values.resize(tiles.size() * tile_values);
@@ -512,7 +512,8 @@ InternVlPreprocessedImage
 internvl_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
                                   const InternVlPreprocessConfig& config) {
     if (config.preprocessor_type == "dynamic_tiles_chw")
-        return preprocess_dynamic_tiles(image, config);
+        return preprocess_dynamic_tiles({image.pixels.data(), image.pixels.size()}, image.height,
+                                        image.width, config);
     const auto dispatch = resolve_preprocess_dispatch(config.preprocessor_type);
     if (dispatch.warn_unknown_type) {
         std::cerr << "[trtmc] WARNING: Unknown preprocessor_type \"" << config.preprocessor_type
@@ -520,6 +521,23 @@ internvl_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& ima
     }
 
     return run_preprocess_dispatch(image, config, dispatch);
+}
+
+InternVlPreprocessedImage internvl_preprocess_rgb(Span<const uint8_t> pixels, int32_t height,
+                                                  int32_t width,
+                                                  const InternVlPreprocessConfig& config) {
+    if (config.preprocessor_type == "dynamic_tiles_chw")
+        return preprocess_dynamic_tiles(pixels, height, width, config);
+    if (config.preprocessor_type != "simple_chw" || !pixels.data() || width <= 0 || height <= 0 ||
+        static_cast<size_t>(height) > PTRDIFF_MAX / 3 / static_cast<size_t>(width) ||
+        pixels.size() != static_cast<size_t>(height) * width * 3)
+        throw std::invalid_argument("unsupported InternVL RGB preprocessing input");
+    runtime::adapters::io::DecodedImage image;
+    image.width = width;
+    image.height = height;
+    image.channels = 3;
+    image.pixels.assign(pixels.begin(), pixels.end());
+    return internvl_preprocess_decoded_image(image, config);
 }
 
 std::string internvl_format_prompt(const std::string& user_prompt,
@@ -573,6 +591,10 @@ int32_t require_preprocess_int(const nlohmann::json& document, const char* key) 
     const auto& value = require_preprocess_member(document, key);
     if (!value.is_number_integer() && !value.is_number_unsigned())
         throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
+    if ((value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX) ||
+        (!value.is_number_unsigned() &&
+         (value.get<int64_t>() < INT32_MIN || value.get<int64_t>() > INT32_MAX)))
+        throw std::runtime_error(std::string("runtime.json int32 range exceeded for ") + key);
     return value.get<int32_t>();
 }
 
@@ -625,9 +647,16 @@ InternVlPreprocessConfig internvl_parse_preprocess_config(const std::string& con
     cfg.interpolation = require_preprocess_string(document, "interpolation");
     require_preprocess_triplet(document, "image_mean", cfg.image_mean);
     require_preprocess_triplet(document, "image_std", cfg.image_std);
-    cfg.min_image_tiles = document.value("min_image_tiles", cfg.min_image_tiles);
-    cfg.max_image_tiles = document.value("max_image_tiles", cfg.max_image_tiles);
-    cfg.use_thumbnail = document.value("use_thumbnail", cfg.use_thumbnail);
+    if (document.contains("min_image_tiles"))
+        cfg.min_image_tiles = require_preprocess_int(document, "min_image_tiles");
+    if (document.contains("max_image_tiles"))
+        cfg.max_image_tiles = require_preprocess_int(document, "max_image_tiles");
+    if (document.contains("use_thumbnail"))
+        cfg.use_thumbnail = require_preprocess_bool(document, "use_thumbnail");
+    for (int channel = 0; channel < 3; ++channel)
+        if (!std::isfinite(cfg.image_mean[channel]) || !std::isfinite(cfg.image_std[channel]) ||
+            cfg.image_std[channel] <= 0)
+            throw std::runtime_error("Invalid InternVL RGB normalization parameters");
     if (cfg.min_image_tiles <= 0 || cfg.max_image_tiles < cfg.min_image_tiles)
         throw std::runtime_error("runtime.json has invalid image tile limits");
     if (cfg.fixed_image_size <= 0 || cfg.patch_size <= 0 || cfg.merge_size <= 0 ||

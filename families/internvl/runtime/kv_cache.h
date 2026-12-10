@@ -69,6 +69,7 @@ class InternvlKvCache : public InternvlInferenceState {
     // Write per-layer KV produced by a batched prefill engine into the cache
     // at positions [0, seq_len). Device-to-device copy on this cache's stream;
     // advances position_ to seq_len. Requires seq_len <= max_length.
+    void validate_prefill_outputs(const ITrtModule& module, int32_t rows) const;
     void write_prefill_kv(const std::vector<const void*>& prefill_k,
                           const std::vector<const void*>& prefill_v, int32_t seq_len);
 

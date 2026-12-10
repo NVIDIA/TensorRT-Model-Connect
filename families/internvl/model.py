@@ -532,8 +532,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         if request.context_parallel_size != 1:
             raise ValueError("this family does not support context parallelism")
 
-        if request.task != "vision_language_generation":
-            raise ValueError("internvl supports only task=vision_language_generation")
+        if request.task not in {"images_text_to_text", "text_continuation", "vision_language_generation"}:
+            raise ValueError("InternVL requires its image/text or text continuation task")
         if request.quantization not in {None, "none", "fp8", "int4_awq"}:
             raise NotImplementedError(
                 f"InternVL does not support quantization={request.quantization!r}"

@@ -53,7 +53,7 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/test_image_normalization.cpp
     image_preprocessor.cpp
   )
-  target_include_directories(test_internvl_image_normalization PRIVATE ${PROJECT_SOURCE_DIR})
+  target_include_directories(test_internvl_image_normalization PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
   target_include_directories(test_internvl_image_normalization SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/third_party/stb
   )
@@ -103,4 +103,19 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_internvl_kv_cache SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
   target_compile_options(test_internvl_kv_cache PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME internvl_kv_cache COMMAND test_internvl_kv_cache)
+endif()
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_internvl_task_contract ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/test_task_contract.cpp)
+  target_include_directories(test_internvl_task_contract PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_internvl_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_internvl_task_contract PRIVATE trtmc_model_internvl trtmc_core)
+  add_test(NAME test_internvl_task_contract COMMAND test_internvl_task_contract)
+  set_tests_properties(test_internvl_task_contract PROPERTIES LABELS cpu)
+  add_executable(test_internvl_sdk ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/sdk_consumer.c ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/sdk_consumer.cpp)
+  target_include_directories(test_internvl_sdk SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+  target_link_libraries(test_internvl_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_internvl_sdk PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" C_STANDARD 11 C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()

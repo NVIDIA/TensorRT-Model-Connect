@@ -35,9 +35,11 @@
           ],
           "type": "string",
           "choices": [
+            "images_text_to_text",
+            "text_continuation",
             "vision_language_generation"
           ],
-          "default": "vision_language_generation"
+          "default": "images_text_to_text"
         },
         {
           "name": "precision",

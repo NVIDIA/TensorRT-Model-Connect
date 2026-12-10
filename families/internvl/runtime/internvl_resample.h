@@ -16,6 +16,8 @@
 // BSD-3-Clause. PyTorch derives that code from Pillow-SIMD's Resample.c
 // (MIT-CMU License). The notices are reproduced in families/internvl/NOTICE.
 
+#include "trtmc/runtime/span.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -42,11 +44,12 @@ inline void parallel_chunks(int32_t count, int32_t min_chunk, Fn&& fn) {
         fn(0, count);
         return;
     }
-    const int32_t chunk = (count + workers - 1) / workers;
+    const int32_t chunk = static_cast<int32_t>((int64_t{count} + workers - 1) / workers);
     std::vector<std::thread> threads;
     threads.reserve(static_cast<std::size_t>(workers - 1));
-    for (int32_t begin = chunk; begin < count; begin += chunk) {
-        const int32_t end = std::min(count, begin + chunk);
+    for (int64_t offset = chunk; offset < count; offset += chunk) {
+        const int32_t begin = static_cast<int32_t>(offset);
+        const int32_t end = static_cast<int32_t>(std::min<int64_t>(count, offset + chunk));
         try {
             threads.emplace_back([&fn, begin, end] { fn(begin, end); });
         } catch (const std::system_error&) {
@@ -96,8 +99,11 @@ resample_taps(int32_t in_size, int32_t out_size, double support_radius, Filter f
     std::vector<std::pair<int32_t, std::vector<double>>> taps(static_cast<std::size_t>(out_size));
     for (int32_t index = 0; index < out_size; ++index) {
         const double center = (static_cast<double>(index) + 0.5) * scale;
-        const auto first = std::max(static_cast<int32_t>(center - support + 0.5), 0);
-        const auto count = std::min(static_cast<int32_t>(center + support + 0.5), in_size) - first;
+        const auto first = static_cast<int32_t>(
+            std::clamp(center - support + 0.5, 0.0, static_cast<double>(in_size)));
+        const auto count = static_cast<int32_t>(std::clamp(center + support + 0.5, 0.0,
+                                                           static_cast<double>(in_size))) -
+                           first;
         std::vector<double> weights(static_cast<std::size_t>(std::max(count, 0)));
         double total = 0.0;
         for (int32_t tap = 0; tap < count; ++tap) {
@@ -136,7 +142,7 @@ inline ResamplePlan torch_aa_bicubic_plan(int32_t in_size, int32_t out_size) {
 }
 
 // Resample one axis of an HWC uint8 RGB image, rounding to 8 bits.
-inline std::vector<uint8_t> resample_rgb_axis(const std::vector<uint8_t>& src, int32_t height,
+inline std::vector<uint8_t> resample_rgb_axis(Span<const uint8_t> src, int32_t height,
                                               int32_t width, const ResamplePlan& plan,
                                               bool along_width) {
     const auto out_height = along_width ? height : static_cast<int32_t>(plan.rows.size());
@@ -169,21 +175,66 @@ inline std::vector<uint8_t> resample_rgb_axis(const std::vector<uint8_t>& src, i
 
 // F.interpolate(uint8 NCHW, mode="bicubic", align_corners=False,
 // antialias=True) on CPU: the width pass first, then the height pass.
+inline std::vector<uint8_t> torch_aa_bicubic_resize_rgb(Span<const uint8_t> src, int32_t height,
+                                                        int32_t width, int32_t out_height,
+                                                        int32_t out_width) {
+    if (height <= 0 || width <= 0 || out_height <= 0 || out_width <= 0 || !src.data() ||
+        static_cast<size_t>(height) > PTRDIFF_MAX / 3 / static_cast<size_t>(width) ||
+        static_cast<size_t>(out_height) > PTRDIFF_MAX / 3 / static_cast<size_t>(out_width) ||
+        src.size() != static_cast<std::size_t>(height) * width * 3U)
+        throw std::invalid_argument("torch_aa_bicubic_resize_rgb: invalid image geometry");
+    if (out_width == width) {
+        if (out_height == height)
+            return {src.begin(), src.end()};
+        return resample_rgb_axis(src, height, width, torch_aa_bicubic_plan(height, out_height),
+                                 false);
+    }
+    const auto horizontal = torch_aa_bicubic_plan(width, out_width);
+    if (out_height == height)
+        return resample_rgb_axis(src, height, width, horizontal, true);
+    const auto vertical = torch_aa_bicubic_plan(height, out_height);
+    if (out_width > width && out_height < height) {
+        // Keep the original integer horizontal rounding while expanding a narrow row. Streaming
+        // the filtered rows avoids materializing the input height times the expanded output width.
+        const auto stride = static_cast<size_t>(out_width) * 3;
+        std::vector<uint8_t> out(static_cast<size_t>(out_height) * stride);
+        std::vector<int64_t> sums(stride);
+        const auto half_x = int64_t{1} << (horizontal.precision - 1);
+        const auto half_y = int64_t{1} << (vertical.precision - 1);
+        for (size_t y = 0; y < vertical.rows.size(); ++y) {
+            std::fill(sums.begin(), sums.end(), half_y);
+            const auto& yt = vertical.rows[y];
+            for (size_t j = 0; j < yt.weights.size(); ++j) {
+                const auto* line = src.data() + (static_cast<size_t>(yt.first) + j) *
+                                                    static_cast<size_t>(width) * 3;
+                for (size_t x = 0; x < horizontal.rows.size(); ++x) {
+                    const auto& xt = horizontal.rows[x];
+                    for (size_t c = 0; c < 3; ++c) {
+                        auto sum = half_x;
+                        for (size_t i = 0; i < xt.weights.size(); ++i)
+                            sum += static_cast<int64_t>(
+                                       line[(static_cast<size_t>(xt.first) + i) * 3 + c]) *
+                                   xt.weights[i];
+                        sums[3 * x + c] +=
+                            std::clamp<int64_t>(sum >> horizontal.precision, 0, 255) *
+                            yt.weights[j];
+                    }
+                }
+            }
+            for (size_t x = 0; x < stride; ++x)
+                out[y * stride + x] = static_cast<uint8_t>(
+                    std::clamp<int64_t>(sums[x] >> vertical.precision, 0, 255));
+        }
+        return out;
+    }
+    auto resized = resample_rgb_axis(src, height, width, horizontal, true);
+    return resample_rgb_axis({resized.data(), resized.size()}, height, out_width, vertical, false);
+}
 inline std::vector<uint8_t> torch_aa_bicubic_resize_rgb(const std::vector<uint8_t>& src,
                                                         int32_t height, int32_t width,
                                                         int32_t out_height, int32_t out_width) {
-    if (height <= 0 || width <= 0 || out_height <= 0 || out_width <= 0 ||
-        src.size() != static_cast<std::size_t>(height) * width * 3U)
-        throw std::invalid_argument("torch_aa_bicubic_resize_rgb: invalid image geometry");
-    auto image = src;
-    if (out_width != width)
-        image =
-            resample_rgb_axis(image, height, width, torch_aa_bicubic_plan(width, out_width), true);
-    if (out_height != height)
-        image = resample_rgb_axis(image, height, out_width,
-                                  torch_aa_bicubic_plan(height, out_height), false);
-    return image;
+    return torch_aa_bicubic_resize_rgb({src.data(), src.size()}, height, width, out_height,
+                                       out_width);
 }
-
 } // namespace internvl
 } // namespace trtmc
