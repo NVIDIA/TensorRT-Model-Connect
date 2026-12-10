@@ -3,6 +3,7 @@
 
 import json
 import subprocess
+from dataclasses import replace
 
 import pytest
 
@@ -65,6 +66,14 @@ def test_explicit_compatible_primary_selects_the_manifest_task(profile, tmp_path
         info["provenance"] = {**provenance, "build": {**build, name: changed}}
         with pytest.raises(BenchmarkError, match="build settings mismatch"):
             manager.prepare([requested], allow_build=False, rebuild=False, dry_run=False)
+    for stored in (None, "none"):
+        info["provenance"] = {**provenance, "build": {**build, "quantization": stored}}
+        for selected in (None, "none"):
+            variant = replace(model, build_settings={**model.build_settings, "quantization": selected})
+            alternate = replace(requested, model=variant)
+            _, (matched,) = manager.prepare([alternate], allow_build=False, rebuild=False, dry_run=False)
+            assert matched.compatible_primary == "text_generation"
+            assert matched.provenance["build"]["quantization"] == stored
     info["provenance"] = provenance
     info["backend"] = "other"
     with pytest.raises(BenchmarkError, match="build settings mismatch"):
