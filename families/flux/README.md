@@ -7,7 +7,8 @@ and the FLUX.2 Klein base checkpoint. New single-image bundles use
 `image_generation` and `image_generation_batch` selectors remain available.
 
 Load a bundle with the C11 or C++17 SDK to discover the version 1.0 Tasks and
-their configuration fields. The output width and height are fixed by the
+their configuration fields. The public Tasks accept up to 10,000 denoising steps,
+including when using the bundle’s default schedule. The output width and height are fixed by the
 bundle. Set `num_steps`, `seed` or `guidance_scale` per request. A negative
 seed selects the original default of 42. The Klein base checkpoint accepts
 `negative_prompt` for true classifier-free guidance. Each public prompt and

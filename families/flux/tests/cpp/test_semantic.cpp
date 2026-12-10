@@ -103,7 +103,7 @@ struct Fixture {
     std::shared_ptr<Words> words = std::make_shared<Words>();
     Stage *text, *denoiser, *vae;
     std::unique_ptr<FluxPipeline> pipeline;
-    Fixture(int capacity = 1, int rank = 0, int peers = 1) {
+    Fixture(int capacity = 1, int rank = 0, int peers = 1, int default_steps = 1) {
         FluxDiffusionConfig c;
         c.video_height = c.video_width = 4;
         c.video_num_frames = 1;
@@ -115,7 +115,7 @@ struct Fixture {
         c.freq_dim = 2;
         c.patch_size = {1, 2, 2};
         c.axes_dims_rope = {2, 2};
-        c.num_inference_steps = 1;
+        c.num_inference_steps = default_steps;
         c.guidance_scale = 1;
         c.max_batch_size.dit = capacity;
         c.max_batch_size.text_encoder = capacity;
@@ -162,6 +162,15 @@ void test() {
     auto seeds = ConfigEntry{"seed", std::int64_t{123}};
     require(f.pipeline->run(replay, {&seeds, 1}).pixels == regular.pixels,
             "latent replay overrides seed");
+    const ConfigEntry excessive[] = {{"num_steps", std::int64_t{1} << 30}};
+    const auto before_steps = f.words->calls;
+    rejected([&] { (void)f.pipeline->run(replay, excessive); });
+    require(f.words->calls == before_steps, "excessive public schedule reached the tokenizer");
+    Fixture huge_default(1, 0, 1, 10001);
+    const ConfigEntry fallback[] = {{"num_steps", std::int64_t{0}}};
+    rejected([&] { (void)huge_default.pipeline->run(replay, {}); });
+    rejected([&] { (void)huge_default.pipeline->run(replay, fallback); });
+    require(huge_default.words->calls == 0, "excessive bundle default reached the tokenizer");
     const auto prev = f.words->calls;
     std::string huge(1024 * 1024 + 1, 'x');
     rejected([&] { (void)f.pipeline->run({huge, {}}, {}); });
@@ -192,6 +201,8 @@ void test() {
     const BatchTextToImageItem mixed[] = {ordered[0], {{"two", {}}, different}};
     const auto before = batch.words->calls;
     rejected([&] { (void)batch.pipeline->run_batch({mixed}); });
+    const BatchTextToImageItem budget[] = {ordered[0], {{"two", {}}, excessive}};
+    rejected([&] { (void)batch.pipeline->run_batch({budget}); });
     require(batch.words->calls == before, "incompatible per-item schedules stop before inference");
     Fixture worker(1, 1, 2);
     require(is_worker_completion(worker.pipeline->run(replay, {})), "distributed worker result");

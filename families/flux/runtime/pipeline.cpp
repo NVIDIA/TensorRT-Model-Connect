@@ -641,7 +641,7 @@ FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoder
     using K = internal::ConfigKind;
     fields_ = {{"seed", K::I64, int64_t{42}, "Seed for family noise initialization."},
                {"num_steps", K::I64, int64_t{config_.num_inference_steps},
-                "Denoising steps. Nonpositive values select the bundle default."},
+                "Denoising steps, up to 10000. Nonpositive values select the bundle default."},
                {"guidance_scale", K::F64, double(config_.guidance_scale),
                 "Guidance scale; negative selects the bundle default."},
                {"height", K::I64, int64_t{config_.video_height}, "Fixed output height."},

@@ -14,6 +14,9 @@ namespace {
 // Both checkpoint tokenizers may truncate or discard whitespace. Bound the borrowed
 // transport separately from the family's model-specific token handling.
 constexpr std::size_t kMaxSourceBytes = 1024 * 1024;
+// Every denoising step allocates one FP64 sigma and one FP32 timestep in the
+// native scheduler. Limit the new caller-controlled workload before any engine call.
+constexpr std::int32_t kMaxTaskSteps = 10000;
 } // namespace
 std::vector<internal::TaskInstance> FluxPipeline::task_bindings() {
     const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
@@ -53,6 +56,8 @@ FluxPipeline::Settings FluxPipeline::settings(internal::ConfigView values, bool 
     result.seed = seed < 0 ? 42U : static_cast<std::uint32_t>(seed);
     result.config.num_steps =
         requested_steps > 0 ? static_cast<int32_t>(requested_steps) : config_.num_inference_steps;
+    if (result.config.num_steps > kMaxTaskSteps)
+        throw internal::ConfigError("FLUX public Tasks support at most 10000 denoising steps");
     const float guidance = number("guidance_scale");
     result.config.guidance_scale = guidance < 0 ? config_.guidance_scale : guidance;
     (void)number("cfg_scale");
