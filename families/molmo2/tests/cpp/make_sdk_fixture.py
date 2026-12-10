@@ -27,6 +27,7 @@ def tokenizer():
         "<|video|>",
     ]
     special = [
+        ("<shadow-patch-alias>", 151938),
         ("<|im_start|>", 151644),
         ("<|im_end|>", 151645),
         *((s, 151936 + i) for i, s in enumerate(images)),

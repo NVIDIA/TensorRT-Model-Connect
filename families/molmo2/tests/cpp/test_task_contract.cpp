@@ -269,6 +269,17 @@ int main(int argc, char** argv) {
             throw std::runtime_error("unbound frame accepted");
         } catch (const std::invalid_argument&) {
         }
+        parts[1] = TextPartView{"<shadow-patch-alias>"};
+        try {
+            (void)image.run(req, {});
+            throw std::runtime_error("image accepted an aliased media ID");
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            (void)text.run({std::string_view("<shadow-patch-alias>")}, {});
+            throw std::runtime_error("text accepted an aliased media ID");
+        } catch (const std::invalid_argument&) {
+        }
         parts[1] = TextPartView{"hello"};
         check(backend.prefill->calls == pre && !backend.vision->calls,
               "invalid requests reached engines");
