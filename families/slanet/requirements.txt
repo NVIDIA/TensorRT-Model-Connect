@@ -1,0 +1,3 @@
+transformers==5.16.1
+# Allow the TorchVision version paired with the installed Torch runtime.
+torchvision>=0.25.0

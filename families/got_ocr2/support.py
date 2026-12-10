@@ -6,7 +6,7 @@
 from tensorrt_model_connect.model_support import Variant, family_support
 
 describe = family_support(
-    model_types=("got_ocr2",),
+    model_types=("got_ocr2", "pp_chart2table"),
     architectures=("GotOcr2ForConditionalGeneration",),
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",

@@ -1,0 +1,20 @@
+{
+  "name": "pegasus-x-large",
+  "hf_id": "google/pegasus-x-large",
+  "hf_revision": "ff38c5db1f5b97b923dbecdaf58b15c8e213a27a",
+  "family": "pegasus_x",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "bundle": "pegasus-x-large.bundle",
+  "testcases": [
+    {
+      "name": "pegasus-x-large-riverside-library",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "input": "riverside-library.txt",
+      "max_new_tokens": 32
+    }
+  ]
+}

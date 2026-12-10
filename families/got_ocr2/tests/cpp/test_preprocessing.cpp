@@ -8,8 +8,11 @@
 
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
 
@@ -143,6 +146,18 @@ void token_contract() {
         R"({"model":{"type":"BPE","vocab":{"Ã":0,"©":1,"z":2}},"decoder":{"type":"ByteLevel"},"added_tokens":[{"content":"<eos>","id":3,"special":true}]})",
         4);
     require(tokenizer.decode({0, 1, 3, 2}) == "éz", "Split UTF-8 or EOS decoded differently");
+    const Tokenizer chart(
+        R"({"model":{"type":"BPE","vocab":{"a":0}},"decoder":{"type":"ByteLevel"},"added_tokens":[{"content":"<|extra_0|>","id":1,"special":false},{"content":"Ã©","id":2,"special":false},{"content":"漢","id":3,"special":false}]})",
+        4);
+    require(chart.decode({0, 1, 2, 3}) == "a<|extra_0|>é漢",
+            "Ordinary added tokens differ from ByteLevel");
+    require_rejection(
+        [] {
+            Tokenizer(
+                R"({"model":{"type":"BPE","vocab":{"a":0}},"decoder":{"type":"ByteLevel"},"added_tokens":[{"content":"x","id":1,"special":1}]})",
+                2);
+        },
+        "Non-boolean added-token flag accepted");
     require(tokenizer.decode({0}) == "�", "Truncated sequence did not produce replacement");
     require_rejection([&] { tokenizer.decode({4}); }, "Out-of-range token accepted");
     require_rejection(
@@ -160,10 +175,27 @@ void token_contract() {
         },
         "Fractional ID accepted");
 }
+void decode_checkpoint(const char* path) {
+    std::ifstream input(path);
+    require(input.is_open(), "Could not open tokenizer document");
+    const std::string document((std::istreambuf_iterator<char>(input)),
+                               std::istreambuf_iterator<char>());
+    const trtmc::got_ocr2::Tokenizer tokenizer(document, 151860);
+    const auto ids = nlohmann::json::parse(std::cin).get<std::vector<std::vector<std::int32_t>>>();
+    auto outputs = nlohmann::json::array();
+    for (const auto& sequence : ids)
+        outputs.push_back(tokenizer.decode(sequence));
+    std::cout << outputs.dump() << '\n';
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2) {
+            decode_checkpoint(argv[1]);
+            return 0;
+        }
+        require(argc == 1, "Expected at most one tokenizer document");
         submission_contract();
         image_contract();
         bicubic_contract();

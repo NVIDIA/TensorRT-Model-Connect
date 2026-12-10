@@ -1,0 +1,17 @@
+{
+  "name": "kandinsky-s2v-clip-token-features",
+  "hf_id": "kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers",
+  "hf_revision": "80c7440ba6ff1b70223989772e300c4ab9bfbe3a",
+  "family": "kandinsky_s2v",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 77,
+  "bundle": "kandinsky-s2v-clip-token-features.bundle",
+  "testcases": [
+    {
+      "name": "kandinsky-s2v-clip-token-features",
+      "premerge": true
+    }
+  ]
+}

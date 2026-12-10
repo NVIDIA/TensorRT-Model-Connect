@@ -1,0 +1,105 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from dataclasses import replace
+import json
+
+import pytest
+
+from families.yoso.model import build, resolve
+from tensorrt_model_connect import BuildRequest
+
+
+def _config(root):
+    cfg = {
+        "model_type": "yoso",
+        "architectures": ["YosoForMaskedLM"],
+        "hidden_size": 768,
+        "num_attention_heads": 12,
+        "num_hidden_layers": 12,
+        "intermediate_size": 3072,
+        "vocab_size": 16,
+        "max_position_embeddings": 4096,
+        "type_vocab_size": 1,
+        "layer_norm_eps": 1e-12,
+        "use_expectation": True,
+        "hash_code_len": 9,
+        "conv_window": None,
+    }
+    vocabulary = {f"token-{index}": index for index in range(15)} | {"<mask>": 15}
+    (root / "config.json").write_text(json.dumps(cfg))
+    (root / "tokenizer.json").write_text(json.dumps({"model": {"vocab": vocabulary}}))
+    (root / "special_tokens_map.json").write_text(json.dumps({"mask_token": {"content": "<mask>"}}))
+    (root / "tokenizer_config.json").write_text(
+        json.dumps({"name_or_path": "fixture-yoso-vocabulary"})
+    )
+    return cfg
+
+
+def test_mask_metadata_and_long_position_capacity_are_preserved(tmp_path):
+    _config(tmp_path)
+    cfg = resolve(tmp_path)
+    assert cfg["mask_index"] == 15
+    assert cfg["vocabulary_id"] == "fixture-yoso-vocabulary"
+    assert cfg["max_sequence_length"] == 64
+    assert cfg["hash_code_len"] == 9
+    assert resolve(tmp_path, 4096)["max_sequence_length"] == 4096
+
+
+def test_missing_mask_and_duplicate_vocabulary_ids_fail(tmp_path):
+    _config(tmp_path)
+    (tmp_path / "special_tokens_map.json").write_text(json.dumps({"mask_token": "missing"}))
+    with pytest.raises(ValueError, match="mask token"):
+        resolve(tmp_path)
+    _config(tmp_path)
+    tokenizer = json.loads((tmp_path / "tokenizer.json").read_text())
+    tokenizer["model"]["vocab"]["token-0"] = 1
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    with pytest.raises(ValueError, match="vocabulary"):
+        resolve(tmp_path)
+
+
+@pytest.mark.parametrize("maximum", [0, 4097, True, 4.5])
+def test_invalid_sequence_profiles_are_rejected(tmp_path, maximum):
+    _config(tmp_path)
+    with pytest.raises(ValueError):
+        resolve(tmp_path, maximum)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"use_expectation": False},
+        {"conv_window": 3},
+        {"hash_code_len": 0},
+        {"hidden_act": "gelu_new"},
+        {"layer_norm_eps": 0},
+        {"num_attention_heads": 5},
+    ],
+)
+def test_unsupported_topology_is_rejected(tmp_path, changes):
+    cfg = _config(tmp_path)
+    cfg.update(changes)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises((ValueError, NotImplementedError)):
+        resolve(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"precision": "fp16"},
+        {"backend": "trt_rtx"},
+        {"task": "text_to_token_features"},
+        {"max_batch_size": 2},
+        {"quantization": "fp8"},
+        {"dynamic_kv_cache": True},
+        {"image_height": 224},
+    ],
+)
+def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
+    request = BuildRequest(
+        tmp_path, tmp_path / "model.bundle", "yoso", "masked_text_to_token_scores", "fp32"
+    )
+    with pytest.raises((ValueError, NotImplementedError)):
+        build(replace(request, **changes), None)

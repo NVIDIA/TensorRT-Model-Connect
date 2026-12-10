@@ -22,7 +22,7 @@ from tensorrt_model_connect import BuildRequest, build
 
 
 FAMILY = "cosmos3"
-TASK = "image_generation"
+TASK = "text_to_video"
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -155,6 +155,29 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     )
 
 
+def _rank_command(command, runtime_root, cp_size, rendezvous):
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
+    )
+    if cp_size == 2:
+        mpirun = shutil.which("mpirun")
+        assert mpirun, "selected Cosmos3 CP2 E2E requires mpirun"
+        env["TRTMC_NCCL_RENDEZVOUS"] = str(rendezvous)
+        command = [
+            mpirun,
+            "--tag-output",
+            "-x",
+            "LD_LIBRARY_PATH",
+            "-x",
+            "TRTMC_NCCL_RENDEZVOUS",
+            "-np",
+            str(cp_size),
+            *command,
+        ]
+    return command, env
+
+
 def _native(
     binary: Path,
     runtime_root: Path,
@@ -185,29 +208,8 @@ def _native(
         "--seed",
         str(case["seed"]),
     ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
-    )
     cp_size = int(manifest["context_parallel_size"])
-    if cp_size == 2:
-        mpirun = shutil.which("mpirun")
-        assert mpirun, "selected Cosmos3 CP2 E2E requires mpirun"
-        rendezvous = tmp_path / "cosmos3.nccl"
-        env["TRTMC_NCCL_RENDEZVOUS"] = str(rendezvous)
-        command = [
-            mpirun,
-            "--tag-output",
-            "-x",
-            "LD_LIBRARY_PATH",
-            "-np",
-            "2",
-            "-x",
-            f"LD_LIBRARY_PATH={env['LD_LIBRARY_PATH']}",
-            "-x",
-            f"TRTMC_NCCL_RENDEZVOUS={rendezvous}",
-            *command,
-        ]
+    command, env = _rank_command(command, runtime_root, cp_size, tmp_path / "cosmos3.nccl")
 
     completed = subprocess.run(
         command,
@@ -264,6 +266,38 @@ def _assert_video(output: Path, thresholds: dict) -> None:
     assert standard_deviation >= float(thresholds["min_pixel_std"])
 
 
+def _assert_sdk_consumers(runtime_root, bundle, case, thresholds, cp_size, tmp_path):
+    native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
+    for language in ("c", "cpp"):
+        consumer = native_build / f"test_cosmos3_sdk_{language}"
+        command, env = _rank_command(
+            [str(consumer), str(bundle), str(runtime_root), str(case["test_prompt"])],
+            runtime_root, cp_size, tmp_path / f"sdk-{language}.nccl",
+        )
+        completed = subprocess.run(command, check=True, capture_output=True, text=True, env=env,
+                                   timeout=int(case["runtime_timeout_s"]))
+        record_evidence("commands", {"argv": command})
+        payloads = {}
+        for line in completed.stdout.splitlines():
+            if cp_size == 1 and line.startswith("{"):
+                rank, payload = 0, line
+            elif cp_size == 2 and (match := re.fullmatch(r"\[[^,]+,(\d+)\]<stdout>:(\{.*\})", line)):
+                rank, payload = int(match[1]), match[2]
+            else:
+                continue
+            assert rank not in payloads, (language, rank)
+            payloads[rank] = json.loads(payload)
+        assert set(payloads) == set(range(cp_size)), completed.stdout[-2000:]
+        if cp_size == 2:
+            assert payloads[1] == {"worker": True}
+        media = payloads[0]
+        assert media["frame_count"] == thresholds["exact_num_frames"]
+        assert media["height"] == thresholds["exact_video_height"]
+        assert media["width"] == thresholds["exact_video_width"]
+        assert thresholds["min_pixel_mean"] <= media["pixel_mean"] <= thresholds["max_pixel_mean"]
+        assert media["pixel_std"] >= thresholds["min_pixel_std"]
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
@@ -278,5 +312,8 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         output = _native(binary, runtime_root, bundle, manifest, case, tmp_path)
     record_native_preview(output)
     record_evidence("native", {"original_location": f"Original frames: {output}"})
+    thresholds = record_evidence("thresholds", _thresholds(case_name))
     with evidence_stage("compare"):
-        _assert_video(output, record_evidence("thresholds", _thresholds(case_name)))
+        _assert_video(output, thresholds)
+    with evidence_stage("sdk"):
+        _assert_sdk_consumers(runtime_root, bundle, case, thresholds, int(manifest["context_parallel_size"]), tmp_path)

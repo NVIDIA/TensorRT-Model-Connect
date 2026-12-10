@@ -1,0 +1,16 @@
+{
+  "name": "slanet-plus-image-features",
+  "hf_id": "PaddlePaddle/SLANet_plus_safetensors",
+  "hf_revision": "e44d12b3fe695792170dd46623075f63d8544461",
+  "family": "slanet",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "slanet-plus-image-features.bundle",
+  "testcases": [
+    {
+      "name": "slanet-plus-image-features",
+      "premerge": true
+    }
+  ]
+}

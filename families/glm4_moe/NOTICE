@@ -1,0 +1,51 @@
+Third-Party Notices for families/glm4_moe
+
+1. SplitMix64 PRNG (runtime/sampler.cpp)
+   Adapted from https://prng.di.unimi.it/splitmix64.c
+
+   Written in 2015 by Sebastiano Vigna (vigna@acm.org)
+
+   To the extent possible under law, the author has dedicated all copyright
+   and related and neighboring rights to this software to the public domain
+   worldwide.
+
+   Permission to use, copy, modify, and/or distribute this software for any
+   purpose with or without fee is hereby granted.
+
+   THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+   WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+   MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+   ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+   WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+   ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+   IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+2. GLM-4.5-Air Pre-Tokenization Pattern (tokenizer.py, runtime/tokenizer.cpp,
+   tests/cpp/test_glm4_moe_tokenizer.cpp)
+   The Split regular expression is taken verbatim from
+   zai-org/GLM-4.5-Air (revision a24ceef6ce4f3536971efe9b778bdaa1bab18daa,
+   tokenizer.json), licensed under the MIT License (Copyright ZhipuAI).
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+3. GLM-4 MoE Router Reference Oracle (tests/test_precision.py)
+   The grouped-routing reference check in test_precision.py is adapted from
+   Hugging Face Transformers v5.2.0
+   (src/transformers/models/glm4_moe/modeling_glm4_moe.py).
+   Copyright 2025 The ZhipuAI Inc. team and HuggingFace Inc. team.
+   Licensed under the Apache License, Version 2.0.
