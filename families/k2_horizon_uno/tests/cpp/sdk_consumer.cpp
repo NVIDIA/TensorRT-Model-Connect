@@ -7,7 +7,8 @@
 #include <nlohmann/json.hpp>
 #include <trtmc/trtmc.hpp>
 extern "C" int check_k2_horizon_uno_c(const char*, const char*, trtmc_i32_view,
-                                const trtmc_config_view_v1*, trtmc_i32_view, trtmc_string_view);
+                                      const trtmc_config_view_v1*, trtmc_i32_view,
+                                      trtmc_string_view);
 namespace {
 trtmc::Config config(const nlohmann::json& fields, bool text) {
     trtmc::Config out;
@@ -45,7 +46,8 @@ int main(int argc, char** argv) {
             const auto entries = opts.c_entries();
             const auto view = entries.view();
             if (!check_k2_horizon_uno_c(argv[1], argv[2], {prefix.data(), prefix.size()}, &view,
-                                  {expected.data(), expected.size()}, {text.data(), text.size()}))
+                                        {expected.data(), expected.size()},
+                                        {text.data(), text.size()}))
                 throw std::runtime_error("C continuation differs from the CLI");
         } else if (mode == "cpp") {
             trtmc::LoadOptions options;

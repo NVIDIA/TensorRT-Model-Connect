@@ -10,8 +10,8 @@ static trtmc_string_view sv(const char* s) {
 }
 
 int check_k2_horizon_uno_c(const char* bundle, const char* root, trtmc_i32_view prefix,
-                     const trtmc_config_view_v1* config, trtmc_i32_view ids,
-                     trtmc_string_view text) {
+                           const trtmc_config_view_v1* config, trtmc_i32_view ids,
+                           trtmc_string_view text) {
     const trtmc_core_api_v1* api = NULL;
     const trtmc_api_header* table = NULL;
     trtmc_model* model = NULL;

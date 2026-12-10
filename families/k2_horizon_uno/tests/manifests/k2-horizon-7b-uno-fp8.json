@@ -24,8 +24,7 @@
       "max_new_tokens": 26,
       "temperature": 0.0,
       "top_k": 1,
-      "generation_mode": "linear_spec_lora",
-      "block_length": 8,
+      "inputs": {"generation_mode": "linear_spec_lora", "block_length": 8},
       "use_chat_template": true,
       "enable_thinking": true,
       "expected_prompt_token_ids": [
