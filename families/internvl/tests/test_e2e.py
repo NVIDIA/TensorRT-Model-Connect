@@ -553,12 +553,13 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                      "token_ids": actual["token_ids"], "text": actual["text"], "max_new_tokens": int(case["max_new_tokens"])}]
         if "raw_continuation" in expected:
             fixtures.append(expected["raw_continuation"])
+        receipts = []
         for index, fixture in enumerate(fixtures):
             fixture_file = tmp_path / f"sdk-{index}.json"
             fixture_file.write_text(json.dumps(fixture))
             for language in ("c", "cpp"):
                 completed = _run_process([str(sdk), str(bundle), str(runtime_root), str(fixture_file), language],
                                          runtime_root, bundle, manifest, case)
-                record_evidence("public_clients", {"language": language, "kind": "image" if "image" in fixture else "raw",
-                                                   "text": fixture["text"], "token_ids": fixture["token_ids"],
-                                                   "argv": completed.args})
+                receipts.append({"language": language, "kind": "image" if "image" in fixture else "raw",
+                                 "text": fixture["text"], "token_ids": fixture["token_ids"], "argv": completed.args})
+        record_evidence("public_clients", receipts)

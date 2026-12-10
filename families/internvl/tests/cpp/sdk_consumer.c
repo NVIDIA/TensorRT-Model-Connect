@@ -10,6 +10,14 @@ static trtmc_string_view string_view(const char* value) {
     return (trtmc_string_view){value, strlen(value)};
 }
 
+static int matches(trtmc_text_result_view_v1 out, trtmc_i32_view ids, trtmc_string_view expected) {
+    return out.text.size == expected.size && out.token_ids.size == ids.size &&
+           (!ids.size || (out.token_ids.data &&
+                          !memcmp(out.token_ids.data, ids.data, ids.size * sizeof(int32_t)))) &&
+           (!expected.size ||
+            (out.text.data && !memcmp(out.text.data, expected.data, expected.size)));
+}
+
 int verify_internvl_c(const char* path, const char* runtime, const trtmc_image_input_v1* image,
                       const char* question, trtmc_i32_view prefix, int64_t budget,
                       trtmc_i32_view ids, trtmc_string_view expected) {
@@ -64,6 +72,15 @@ int verify_internvl_c(const char* path, const char* runtime, const trtmc_image_i
             goto done;
         core->error_release(error);
         error = NULL;
+        req.prefix.kind = TRTMC_TEXT_UTF8;
+        req.prefix.as.text = string_view(question);
+        trtmc_text_result_view_v1 raw = {0};
+        if (task->run(model, &req, &config, &result, &error) != TRTMC_OK ||
+            task->result_view(result, &raw, &error) != TRTMC_OK || !matches(raw, ids, expected))
+            goto done;
+        core->result_release(result);
+        result = NULL;
+        req.prefix.kind = TRTMC_TEXT_TOKEN_IDS;
         req.prefix.as.token_ids = prefix;
         if (task->run(model, &req, &config, &result, &error) != TRTMC_OK)
             goto done;
@@ -72,13 +89,7 @@ int verify_internvl_c(const char* path, const char* runtime, const trtmc_image_i
     core->model_release(model);
     model = NULL;
     trtmc_text_result_view_v1 out = {0};
-    if (view(result, &out, &error) != TRTMC_OK || out.text.size != expected.size ||
-        out.token_ids.size != ids.size)
-        goto done;
-    ok =
-        (!ids.size || (out.token_ids.data &&
-                       !memcmp(out.token_ids.data, ids.data, ids.size * sizeof(int32_t)))) &&
-        (!expected.size || (out.text.data && !memcmp(out.text.data, expected.data, expected.size)));
+    ok = view(result, &out, &error) == TRTMC_OK && matches(out, ids, expected);
 done:
     if (error) {
         const trtmc_string_view why = core->error_message(error);
