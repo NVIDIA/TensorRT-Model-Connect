@@ -6,6 +6,7 @@
   "task": "image_to_class_scores",
   "bundle": "donut-irs-tax-docs-classifier.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "donut-irs-form-1040",

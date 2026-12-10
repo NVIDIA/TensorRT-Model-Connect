@@ -64,6 +64,7 @@ def model_artifacts(tmp_path_factory):
         family=MANIFEST["family"],
         task=MANIFEST["task"],
         precision=MANIFEST["precision"],
+        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
     ))
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(min(previous_threads, 8))

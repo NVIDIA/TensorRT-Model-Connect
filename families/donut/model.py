@@ -266,3 +266,7 @@ def build(request, writer):
         "height": config.HEIGHT, "width": config.WIDTH,
         "labels": labels, "vocabulary_id": config.VOCABULARY,
     })
+    writer.add_json("image_input_limits.json", {
+        "max_decoded_pixels": 32 * 1024 * 1024,
+        "max_decode_bytes": 512 * 1024 * 1024,
+    })
