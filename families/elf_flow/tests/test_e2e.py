@@ -15,7 +15,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "elf_flow"
-TASKS = frozenset({"text_generation"})
+TASKS = frozenset({"conditional_text_generation", "unconditional_text_generation"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -88,7 +88,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -111,8 +111,16 @@ def _model_dir(manifest: dict) -> Path:
 
 
 def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif runtime_root != build_dir and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = _build_helper(build_dir, "trtmc")
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
+    assert runtime_root.is_dir(), f"missing runtime directory: {runtime_root}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -247,54 +255,43 @@ def _replay_file(artifact: dict, artifact_path: Path, name: str) -> Path | None:
     return path
 
 
-def _native(
-    binary: Path,
-    runtime_root: Path,
-    bundle: Path,
-    model_dir: Path,
-    manifest: dict,
-    case: dict,
-    tmp_path: Path,
-):
-    del model_dir, tmp_path
-    artifact, artifact_path = _replay(case)
-    arguments = [
-        "--max-new-tokens",
-        str(int(artifact.get("max_new_tokens", case["max_new_tokens"]))),
-        "--num-steps",
-        str(int(artifact["num_sampling_steps"])),
-        "--guidance-scale",
-        str(float(artifact["self_cond_cfg_scale"])),
-        "--cfg-scale",
-        str(float(artifact["cfg_scale"])),
-        "--sde-gamma",
-        str(float(artifact["sde_gamma"])),
-        "--seed",
-        str(int(artifact["seed"])),
-    ]
-    for option, name in (
-        ("--initial-latents-raw", "initial_latents_raw"),
-        ("--condition-latents-raw", "condition_latents_raw"),
-        ("--condition-mask-raw", "condition_mask_raw"),
-        ("--sampling-steps-raw", "sampling_steps_raw"),
-        ("--sde-noise-raw", "sde_noise_raw"),
-    ):
-        path = _replay_file(artifact, artifact_path, name)
-        if path is not None:
-            arguments.extend((option, str(path)))
-    if artifact.get("generation_mode") == "conditional" and not _replay_file(
-        artifact, artifact_path, "condition_latents_raw"
-    ):
-        arguments.extend(("--prompt", _case_text(case)))
-    return _run_json(
-        binary,
-        runtime_root,
-        bundle,
-        manifest,
-        case,
-        "run",
-        *arguments,
-    )
+def _replay_request(case: dict) -> dict:
+    artifact, path = _replay(case)
+    config = {
+        "max_new_tokens": int(artifact.get("max_new_tokens", case["max_new_tokens"])),
+        "num_steps": int(artifact["num_sampling_steps"]),
+        "guidance_scale": float(artifact["self_cond_cfg_scale"]),
+        "cfg_scale": float(artifact["cfg_scale"]),
+        "sde_gamma": float(artifact["sde_gamma"]),
+        "seed": int(artifact["seed"]),
+    }
+    files = {}
+    for name in ("initial_latents_raw", "condition_latents_raw", "condition_mask_raw",
+                 "sampling_steps_raw", "sde_noise_raw"):
+        item = _replay_file(artifact, path, name)
+        if item is not None:
+            files[name] = str(item)
+    source = _case_text(case) if artifact.get("generation_mode") == "conditional" else ""
+    return {"source": source, "config": config, "files": files}
+
+
+def _native(binary, runtime_root, bundle, manifest, case, request):
+    arguments = []
+    for fields in (request["config"], request["files"]):
+        for name, value in fields.items():
+            arguments.extend(("--" + name.replace("_", "-"), str(value)))
+    if request["source"] and "condition_latents_raw" not in request["files"]:
+        arguments.extend(("--prompt", request["source"]))
+    return _run_json(binary, runtime_root, bundle, manifest, case, "run", *arguments)
+
+
+def _build_helper(build_dir: Path, name: str) -> Path:
+    helper = build_dir / name
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", helper.name],
+                       check=True, timeout=600)
+    assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
+    return helper
 
 
 def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: Path):
@@ -429,14 +426,38 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     binary, runtime_root = _runtime(manifest)
+    with evidence_stage("sdk_build"):
+        build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+        consumer = _build_helper(build_dir, "test_elf_flow_sdk")
+        if case_name == "elf-b-de-en-l0":
+            numeric = _build_helper(build_dir, "test_elf_flow_numeric")
+    request = _replay_request(case)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
-        actual = _native(binary, runtime_root, bundle, model_dir, manifest, case, tmp_path)
+        actual = _native(binary, runtime_root, bundle, manifest, case, request)
     record_evidence("native", actual)
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case, tmp_path)
     record_evidence("reference", expected)
     with evidence_stage("compare"):
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    with evidence_stage("sdk"):
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({**request, "expected": {
+            "token_ids": actual["token_ids"], "text": actual["text"],
+        }}), encoding="utf-8")
+        command = [str(consumer), str(bundle), str(runtime_root), str(fixture)]
+        completed = subprocess.run(command, check=True, capture_output=True, text=True,
+                                   timeout=int(case.get("runtime_timeout_s", 3600)))
+        record_evidence("commands", {"argv": command})
+        record_evidence("sdk", json.loads(completed.stdout))
+    if case_name == "elf-b-de-en-l0":
+        with evidence_stage("sdk_numeric"):
+            command = [str(numeric), str(bundle), str(runtime_root),
+                       request["files"]["initial_latents_raw"]]
+            completed = subprocess.run(command, check=True, capture_output=True, text=True,
+                                       timeout=int(case.get("runtime_timeout_s", 3600)))
+            record_evidence("commands", {"argv": command})
+            record_evidence("sdk_numeric", completed.stdout.strip())

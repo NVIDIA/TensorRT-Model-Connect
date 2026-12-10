@@ -5,9 +5,11 @@
 
 #include "families/elf_flow/runtime/pipeline.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -613,9 +615,101 @@ void test_condition_api_requires_latents_and_mask() {
     }
 }
 
+template <class Interface>
+Interface& bound(const std::vector<trtmc::internal::TaskInstance>& tasks) {
+    const auto it = std::find_if(tasks.begin(), tasks.end(), [](const auto& task) {
+        return task.key.id == Interface::kTask && task.key.major == 1 && task.key.minor == 0;
+    });
+    if (it == tasks.end() || !it->implementation)
+        throw std::runtime_error("missing ELF Task " + std::string(Interface::kTask));
+    return *static_cast<Interface*>(it->implementation);
+}
+
+template <class Operation>
+void check_invalid(Operation operation, const char* name) {
+    try {
+        operation();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    check(false, name);
+}
+
+void test_task_bindings() {
+    using namespace trtmc::internal;
+    auto module = std::make_unique<FakeElfModule>();
+    auto* denoiser = module.get();
+    auto tokenizer = std::make_shared<FakeTokenizer>();
+    tokenizer->encoded_ids = {2};
+    auto encoder = std::make_unique<FakeTextEncoderModule>();
+    trtmc::ElfFlowPipeline model(std::move(module), 3, 1, 4, 2, 4, 2.0F, -1.5F, 0.8F, 0.05F,
+                                 tokenizer, "fake-elf", std::move(encoder), 1.0F, 2.0F, 1);
+    const auto tasks = model.task_bindings();
+    check(tasks.size() == 6, "generation, replay and numeric Tasks bind from the same model");
+    const ConfigEntry cfg[] = {{"num_steps", std::int64_t{1}},
+                               {"guidance_scale", 1.0},
+                               {"cfg_scale", 1.0},
+                               {"sde_gamma", 0.0}};
+    const float z[] = {0.0F, 0.25F, 0.5F, 0.75F, 1.0F, 1.25F};
+    const FloatMatrixView shape{z, 3, 2};
+    auto& step = bound<ILatentDenoisingStep>(tasks);
+    check_invalid([&] { step.run({{z, 1, 6}, {}, 0.0}, {}); },
+                  "wrong axes rejected before inference");
+    check_invalid([&] { step.run({shape, {}, std::numeric_limits<double>::infinity()}, {}); },
+                  "non-finite timestep rejected before inference");
+    check(denoiser->denoise_calls == 0, "invalid requests never call the module");
+    const auto clean = step.run({shape, {}, 0.0}, {}).latents;
+    check(clean.rows == 3 && clean.columns == 2 &&
+              clean.values == std::vector<float>{0.25F, 0.5F, 0.75F, 1.0F, 1.25F, 1.5F},
+          "denoiser returns all six logical matrix values");
+    const float packed[] = {0, 0.25F, 2, 3, 0.5F, 0.75F, 4, 5, 1, 1.25F, 6, 7};
+    const float self[] = {2, 3, 4, 5, 6, 7};
+    check_invalid([&] { step.run({{packed, 0, 0}, {self, 3, 2}, 0.0}, {}); },
+                  "packed layout cannot also request a separate self-condition");
+    const auto native = step.run({{packed, 0, 0}, {}, 0.0}, {}).latents;
+    const auto paired = step.run({shape, {self, 3, 2}, 0.0}, {}).latents;
+    check(native.values == paired.values && paired.values == clean.values,
+          "packed and logical inputs reach the same denoiser");
+    const auto logits = bound<ILatentToTokenLogits>(tasks).run({shape, {}, 1.0}, {}).logits;
+    check(logits.rows == 3 && logits.columns == 4 &&
+              logits.values == std::vector<float>{-100, 100, -100, -100, -100, -100, 100, -100,
+                                                  -100, -100, -100, 100},
+          "decoder returns the complete position by vocabulary matrix");
+
+    auto& replay = bound<ILatentReplayToText>(tasks);
+    check_invalid([&] { replay.run({}, cfg); }, "replay requires initial values or noise");
+    const auto sample = replay.run({z, {}, {}}, cfg);
+    auto& empty_source = bound<IUnconditionalTextGeneration>(tasks);
+    const ConfigEntry wrong_mode[] = {{"generation_mode", std::string_view{"conditional"}}};
+    check_invalid([&] { empty_source.run(wrong_mode); }, "conditional mode requires a source");
+    const auto uncond = empty_source.run(cfg);
+    check(uncond.text == "ABC" && uncond.token_ids == std::vector<int32_t>{1, 2, 3} &&
+              sample.token_ids == uncond.token_ids && sample.text == uncond.text,
+          "unconditional and replay requests return the full generated suffix");
+    auto& condition = bound<ILatentConditionedTextGeneration>(tasks);
+    const float mask[] = {1, 0, 0};
+    const float prefix[] = {9, 8, 0, 0, 0, 0};
+    check_invalid([&] { condition.run({prefix, {}, z, {}, {}}, cfg); },
+                  "latent condition requires its position mask");
+    denoiser->expect_condition = true;
+    const auto raw = condition.run({prefix, mask, z, {}, "ignored"}, cfg);
+    auto& text = bound<IConditionalTextGeneration>(tasks);
+    const std::int32_t bad[] = {4};
+    const std::int32_t ids[] = {2};
+    check_invalid([&] { text.run({trtmc::Span<const std::int32_t>{bad}}, cfg); },
+                  "out-of-vocabulary source rejected");
+    const auto typed = text.run({trtmc::Span<const std::int32_t>{ids}}, cfg);
+    const auto source = text.run({std::string_view{"Quelle"}}, cfg);
+    check(raw.text == "BC" && raw.token_ids == std::vector<int32_t>{2, 3} &&
+              raw.token_ids == typed.token_ids && raw.text == typed.text &&
+              raw.token_ids == source.token_ids && raw.text == source.text,
+          "raw, pretokenized and text conditions return only the generated suffix");
+}
+
 } // namespace
 
 int main() {
+    test_task_bindings();
     test_generate_runs_upstream_shape_contract();
     test_conditional_generate_restores_prefix_and_strips_decoded_condition();
     test_conditional_defaults_match_upstream_sampling_config();
