@@ -1,0 +1,6 @@
+Kandinsky 2.1 model topology and sampling behavior are based on Hugging Face
+Diffusers, licensed under the Apache License 2.0.
+https://github.com/huggingface/diffusers/tree/v0.39.0/src/diffusers/pipelines/kandinsky
+
+The family-local tokenizer implementations are adapted from the X-CLIP and
+RoBERTa families in this repository.
