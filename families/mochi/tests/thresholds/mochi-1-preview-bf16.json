@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "min_clip_psnr": 24.0,
+    "min_frame_psnr": 20.0
+  }
+}
