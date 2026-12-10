@@ -15,13 +15,31 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-from families.got_ocr2.config import IMAGE_TOKENS
+from families.got_ocr2.config import CHART_MODEL_TYPE, IMAGE_TOKENS, model_config, read_config
 from families.got_ocr2.model import runtime_config
 from families.got_ocr2.tests.reference import generate, prepare
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/got-ocr-2.0-hf-fp32.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+
+
+def _case_index(manifests):
+    for key in ("name", "bundle"):
+        if len({manifest[key] for manifest in manifests}) != len(manifests):
+            raise ValueError(f"Duplicate GOT-OCR family manifest {key}")
+    cases, owners = {}, {}
+    for manifest in manifests:
+        for case in manifest["testcases"]:
+            name = case["name"]
+            if name in cases:
+                raise ValueError(f"Duplicate GOT-OCR family E2E testcase {name}")
+            cases[name] = case
+            owners[name] = manifest
+    return cases, owners
+
+
+CASES, CASE_MANIFESTS = _case_index(
+    [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+)
 
 
 def _names(values):
@@ -29,9 +47,15 @@ def _names(values):
 
 
 def _selection_decision(models, testcases, case, collected, enabled):
-    local = {MANIFEST["family"], MANIFEST["hf_id"], MANIFEST["name"], case}
-    if models.intersection(local) and testcases and case not in testcases:
-        raise ValueError("Selected GOT-OCR 2.0 model does not own a requested testcase")
+    manifest = CASE_MANIFESTS[case]
+    local = {manifest["family"], manifest["hf_id"], manifest["name"], case}
+    if models.intersection(local) and testcases:
+        matching = {
+            name for name, owner in CASE_MANIFESTS.items()
+            if models.intersection({owner["family"], owner["hf_id"], owner["name"], name})
+        }
+        if testcases - matching:
+            raise ValueError("Selected GOT-OCR family model does not own a requested testcase")
     if testcases - collected:
         raise ValueError(f"Uncollected E2E case: {sorted(testcases - collected)}")
     return bool(
@@ -83,21 +107,50 @@ def _normalize_transcript(text):
     return " ".join(text.casefold().split())
 
 
+def _visible_content(text, case):
+    expected = case["reference_transcript"]
+    if "\n" in expected:
+        return [row.strip() for row in text.strip().splitlines()] == expected.splitlines()
+    return _normalize_transcript(text) == _normalize_transcript(expected)
+
+
+def _assert_tokenizer_parity(executable, tokenizer_path):
+    from tokenizers import Tokenizer
+
+    reference = Tokenizer.from_file(str(tokenizer_path))
+    # Include every sampler token and exercise ordinary added tokens next to
+    # text, replacement bytes, and tokens the decoder must skip.
+    ids = [[index] for index in range(reference.get_vocab_size())]
+    added_ids = [int(index) for index in reference.get_added_tokens_decoder()]
+    ids.extend([220, 151645, index, 198] for index in added_ids)
+    expected = reference.decode_batch(ids, skip_special_tokens=True)
+    result = subprocess.run(
+        [str(executable), str(tokenizer_path)], input=json.dumps(ids),
+        capture_output=True, text=True, encoding="utf-8", check=True, timeout=60,
+    )
+    actual = json.loads(result.stdout)
+    assert len(actual) == len(expected)
+    for tokens, observed, wanted in zip(ids, actual, expected, strict=True):
+        assert observed == wanted, (tokens, observed, wanted)
+
+
 def _expected(checkpoint, image, manifest, case):
     import torch
 
-    processor, inputs = prepare(checkpoint, image)
-    runtime = runtime_config(checkpoint, manifest["max_sequence_length"])
+    model = model_config(read_config(checkpoint / "config.json"))
+    chart = model["model_type"] == CHART_MODEL_TYPE
+    processor, inputs = prepare(checkpoint, image, chart=chart)
+    runtime = runtime_config(checkpoint, manifest["max_sequence_length"], model=model)
     prompt = runtime["prompt_prefix_ids"] + [runtime["image_token_id"]] * IMAGE_TOKENS + runtime["prompt_suffix_ids"]
     assert inputs.input_ids.tolist() == [prompt]
     assert tuple(inputs.pixel_values.shape) == (1, 3, 1024, 1024)
-    reference = generate(checkpoint, processor, inputs, case["max_new_tokens"], "cuda")
+    reference = generate(checkpoint, processor, inputs, case["max_new_tokens"], "cuda", chart=chart)
     assert reference["transformers_version"] == case["reference_transformers_version"]
     assert reference["precision"] == case["reference_precision"] == manifest["precision"]
     assert 0 < len(reference["token_ids"]) <= case["max_new_tokens"]
     assert reference["token_ids"][-1] in runtime["eos_token_ids"]
     # The pinned reference splits the fixture's INVOICE into two words.
-    assert _normalize_transcript(reference["text"]) == _normalize_transcript(case["reference_transcript"])
+    assert _visible_content(reference["text"], case), reference["text"]
     del inputs
     gc.collect()
     torch.cuda.empty_cache()
@@ -110,8 +163,8 @@ def _record_comparison(label, native_path, reference_path, native, reference, ca
                "scope": "independent_reference", "actual": agreement, "operator": "==", "expected": 1,
                "passed": agreement == 1}]
     if case is not None:
-        visible = _normalize_transcript(reference["text"]) == _normalize_transcript(case["reference_transcript"])
-        checks.append({"name": "manifest_transcript", "label": "Output matches the pinned reference transcript",
+        visible = _visible_content(reference["text"], case)
+        checks.append({"name": "visible_content", "label": "Output contains the expected visible text and values",
                        "scope": "contract", "actual": visible, "operator": "==", "expected": True, "passed": visible})
     record_evidence("reference_comparison", {
         "label": label, "scope": "independent_reference", "enforced": True,
@@ -129,25 +182,28 @@ def test_got_ocr2_e2e(case_name, tmp_path, request):
     from huggingface_hub import snapshot_download
 
     case = CASES[case_name]
-    checkpoint = Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+    manifest = CASE_MANIFESTS[case_name]
+    checkpoint = Path(snapshot_download(manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True))
     image = ROOT / case["test_image"]
     binary = _required_path("TRTMC_BINARY")
     runtime_root = _required_path("TRTMC_RUNTIME_ROOT", directory=True)
     native_build = _required_path("TRTMC_NATIVE_BUILD_DIR", directory=True)
     assert image.is_file()
+    if model_config(read_config(checkpoint / "config.json"))["model_type"] == CHART_MODEL_TYPE:
+        _assert_tokenizer_parity(native_build / "test_got_ocr2_preprocessing", checkpoint / "tokenizer.json")
     record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
-    record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]})
     with evidence_stage("official_transformers"):
-        reference = _expected(checkpoint, image, MANIFEST, case)
+        reference = _expected(checkpoint, image, manifest, case)
         record_evidence("reference", reference)
         reference_path = tmp_path / "reference.json"
         reference_path.write_text(json.dumps(reference))
     with evidence_stage("public_bundle_build"):
-        bundle = tmp_path / MANIFEST["bundle"]
-        build(BuildRequest(model_dir=checkpoint, output_path=bundle, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"],
-                           max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        bundle = tmp_path / manifest["bundle"]
+        build(BuildRequest(model_dir=checkpoint, output_path=bundle, family=manifest["family"],
+                           task=manifest["task"], precision=manifest["precision"],
+                           max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     with evidence_stage("native_cli_and_sdk"):
         native_path = tmp_path / "cli-output.json"
         native = _run_json([binary, "run", bundle, "--runtime-root", runtime_root, "--image", image,

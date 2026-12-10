@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned checkpoint -> bundle -> native task -> independent CPU reference."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+
+FAMILY = "hyperclovax_vision"
+TASKS = frozenset({"image_to_spatial_features"})
+MANIFEST = json.loads((Path(__file__).parent / "manifests/hyperclovax-think-32b.json").read_text())
+
+
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
+        pytest.skip("select hyperclovax_vision with an explicit E2E selector")
+    import torch
+    from PIL import Image, ImageOps
+    from transformers import Qwen2VLImageProcessor
+    from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLVisionConfig
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
+        Qwen2_5_VisionTransformerPretrainedModel,
+    )
+    from safetensors import safe_open
+
+    model_dir = os.environ.get("TRTMC_HYPERCLOVAX_VISION_MODEL_DIR")
+    if not model_dir:
+        from huggingface_hub import snapshot_download
+
+        model_dir = snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_hyperclovax_vision.so").is_file()
+    bundle = tmp_path / MANIFEST["bundle"]
+    build(
+        BuildRequest(
+            model_dir=Path(model_dir),
+            output_path=bundle,
+            family=FAMILY,
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        )
+    )
+    torch.set_num_threads(4)
+    config = json.loads((Path(model_dir) / "config.json").read_text())
+    processor_config = json.loads((Path(model_dir) / "processor_config.json").read_text())[
+        "image_processor"
+    ]
+    processor = Qwen2VLImageProcessor(**processor_config)
+    vision_config = Qwen2_5_VLVisionConfig(**config["vision_config"])
+    vision_config._attn_implementation = "eager"
+    reference = Qwen2_5_VisionTransformerPretrainedModel(vision_config).eval()
+    projector = torch.nn.Linear(vision_config.out_hidden_size, config["hidden_size"]).eval()
+    index = json.loads((Path(model_dir) / "model.safetensors.index.json").read_text())["weight_map"]
+    selected = {
+        k: v
+        for k, v in index.items()
+        if k.startswith(("model.vision_model.", "model.vision_projector."))
+    }
+    vision, projection = {}, {}
+    for shard in sorted(set(selected.values())):
+        with safe_open(str(Path(model_dir) / shard), framework="pt", device="cpu") as stream:
+            for name, owner in selected.items():
+                if owner == shard:
+                    if name.startswith("model.vision_model."):
+                        vision[name.removeprefix("model.vision_model.")] = stream.get_tensor(name)
+                    else:
+                        projection[name.removeprefix("model.vision_projector.")] = (
+                            stream.get_tensor(name)
+                        )
+    reference.load_state_dict(vision, strict=True)
+    projector.load_state_dict(projection, strict=True)
+    del vision, projection
+    pixels = np.random.default_rng(445).integers(0, 256, (224, 224, 3), dtype=np.uint8)
+    # Prepare all fixtures at the supported native resolution.
+    with Image.open(Path(__file__).parent / "data/vehicle.jpeg") as photograph:
+        vehicle = ImageOps.fit(photograph.convert("RGB"), (224, 224), Image.Resampling.BICUBIC)
+    fixtures = (
+        ("seeded-noise", Image.fromarray(pixels)),
+        ("flipped-noise", Image.fromarray(pixels[::-1].copy())),
+        ("vehicle-photo", vehicle),
+    )
+    for name, image in fixtures:
+        path = tmp_path / f"{name}.png"
+        image.save(path)
+        result = subprocess.run(
+            [
+                str(binary),
+                "extract-features",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--task",
+                MANIFEST["task"],
+                "--image",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        actual = json.loads(result.stdout)
+        inputs = processor(images=image, return_tensors="pt")
+        assert inputs["image_grid_thw"].tolist() == [[1, 16, 16]]
+        assert tuple(inputs["pixel_values"].shape) == (256, 1176)
+        with torch.inference_mode():
+            vision = reference(inputs["pixel_values"], grid_thw=inputs["image_grid_thw"])
+            expected = [projector(vision.pooler_output).reshape(1, 8, 8, 5120).permute(0, 3, 1, 2)]
+        height = width = 224
+        assert actual["processed_image_height"] == height
+        assert actual["processed_image_width"] == width
+        assert len(actual["maps"]) == len(expected) == 1
+        for native, features in zip(actual["maps"], expected):
+            features = features.numpy()[0]
+            assert native["shape"] == list(features.shape)
+            assert native["name"] == "image_features"
+            assert native["axes"] == ["channel", "y", "x"]
+            assert native["stride_y"] == native["stride_x"] == 28
+            values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            assert np.isfinite(values).all()
+            np.testing.assert_allclose(
+                values, features, atol=0.001, rtol=0.0001, err_msg=f"fixture: {name}"
+            )
+        transform = actual["source_to_processed"]
+        assert transform["scale_y"] == transform["scale_x"] == 1.0
+        assert transform["offset_y"] == transform["offset_x"] == 0.0
+        assert transform["coordinates"] == "image_edges"
+
+
+def _selected(config, case_name):
+    models = set()
+    for value in config.getoption("--e2e-model") or []:
+        models.update(value.split(","))
+    selected_file = config.getoption("--e2e-models-file")
+    if selected_file:
+        models.update(
+            line.strip()
+            for line in Path(selected_file).read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+    cases = set()
+    for value in config.getoption("--e2e-testcase") or []:
+        cases.update(value.split(","))
+    return (
+        bool(models or cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
+    )

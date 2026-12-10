@@ -72,3 +72,10 @@ def test_decision_task_selection_requires_matching_operands(tmp_path):
 def test_invalid_decision_request_fails_before_execution(tmp_path, inputs):
     with pytest.raises(BenchmarkError):
         resolve_task_case("structured_decision", {"inputs": inputs}, tmp_path)
+
+
+@pytest.mark.parametrize("task", ["structured_decision", "decision_record_to_scored_answers",
+                                  "visual_decision_record_to_scored_answers"])
+def test_missing_document_identifies_the_requested_task(tmp_path, task):
+    with pytest.raises(BenchmarkError, match=rf"^{task} requires a JSON document"):
+        resolve_task_case(task, {"inputs": {}}, tmp_path)

@@ -27,6 +27,13 @@ struct VideoInput {
     std::vector<ImageInput> frames;
     std::vector<double> timestamps_seconds{};
 };
+struct TextVideoToTemporalSpanRequest {
+    VideoInput video; // Optional timestamps relative to clip start.
+    std::string query;
+    double duration_seconds{0};
+};
+using TemporalSpan = trtmc_temporal_span_v1;
+
 struct VideoMaskView {
     Span<const float> values;
     uint64_t frames{0}, height{0}, width{0};
@@ -939,5 +946,41 @@ struct BatchInitialImageTextToAudioVideoTraits {
 } // namespace detail
 using BatchInitialImageTextToAudioVideo =
     detail::VideoBatchTask<detail::BatchInitialImageTextToAudioVideoTraits>;
+
+class TextVideoToTemporalSpan {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_VIDEO_TO_TEMPORAL_SPAN;
+    static constexpr uint32_t kMajor = 1, kMinor = 0;
+
+    static void validate_table(const trtmc_api_header* table) {
+        if (!table || table->major != kMajor || table->minor != kMinor ||
+            table->byte_size < sizeof(trtmc_text_video_to_temporal_span_api_v1))
+            throw Error(TRTMC_VERSION_MISMATCH, "incompatible video grounding Task table");
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    TemporalSpan run(const TextVideoToTemporalSpanRequest& input, const Config& config = {}) const {
+        detail::VideoWireInputs backing;
+        const trtmc_text_video_to_temporal_span_request_v1 request{
+            backing.video(input.video), detail::c_string(input.query), input.duration_seconds};
+        const auto entries = config.c_entries();
+        const auto options = entries.view();
+        TemporalSpan span{};
+        trtmc_error* error = nullptr;
+        const auto status = api_->run(state_->handle, &request, &options, &span, &error);
+        detail::check(state_->api, status, error);
+        return span;
+    }
+
+  private:
+    friend class Model;
+    TextVideoToTemporalSpan(std::shared_ptr<detail::ModelState> state,
+                            const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_text_video_to_temporal_span_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_text_video_to_temporal_span_api_v1* api_;
+};
 
 } // namespace trtmc

@@ -6,6 +6,7 @@
 #include "families/cosmos3/runtime/runtime_config.h"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -31,19 +32,30 @@ int main() {
         if (runtime.context_parallel_size != 2 || runtime.seed != 42)
             throw std::runtime_error("Cosmos3 runtime values were not retained");
 
-        trtmc::ImageGenerationConfig request;
-        request.seed = 7;
-        const auto resolved = trtmc::cosmos3::resolve_request(runtime, request);
+        const auto fields = trtmc::cosmos3::config_fields(runtime);
+        const trtmc::Span<const trtmc::internal::ConfigField> field_span{fields.data(),
+                                                                         fields.size()};
+        const trtmc::internal::ConfigEntry seed_entry{"seed", std::int64_t{7}};
+        const auto resolved =
+            trtmc::cosmos3::resolve_request(runtime, {&seed_entry, 1}, field_span);
         if (resolved.seed != 7 || resolved.num_inference_steps != 35 ||
             resolved.negative_prompt != "blurry, distorted") {
             throw std::runtime_error("Cosmos3 request resolution changed the fixed profile");
         }
 
-        request.num_steps = 34;
+        const trtmc::internal::ConfigEntry bad_steps{"num_steps", std::int64_t{34}};
         try {
-            (void)trtmc::cosmos3::resolve_request(runtime, request);
+            (void)trtmc::cosmos3::resolve_request(runtime, {&bad_steps, 1}, field_span);
             throw std::runtime_error("Cosmos3 accepted a different step count");
-        } catch (const std::invalid_argument&) {
+        } catch (const trtmc::internal::ConfigError&) {
+        }
+
+        const trtmc::internal::ConfigEntry overflow_seed{
+            "seed", static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) + 1};
+        try {
+            (void)trtmc::cosmos3::resolve_request(runtime, {&overflow_seed, 1}, field_span);
+            throw std::runtime_error("Cosmos3 accepted out-of-range int64_t seed");
+        } catch (const trtmc::internal::ConfigError&) {
         }
 
         if (!parse_throws(

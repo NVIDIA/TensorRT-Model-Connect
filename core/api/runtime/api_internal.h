@@ -136,6 +136,7 @@ Span<const TaskBinding> structure_task_bindings() noexcept;
 Span<const TaskBinding> ranking_task_bindings() noexcept;
 Span<const TaskBinding> decision_task_bindings() noexcept;
 Span<const TaskBinding> point_cloud_task_bindings() noexcept;
+Span<const TaskBinding> mesh_task_bindings() noexcept;
 
 struct ModelState;
 std::shared_ptr<ModelState> model_owner(const trtmc_model* model);
