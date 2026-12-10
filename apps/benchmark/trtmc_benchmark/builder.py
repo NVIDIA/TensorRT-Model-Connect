@@ -310,10 +310,14 @@ def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any],
         for name, value in zip(("tensor_parallel_size", "context_parallel_size"), model.parallelism):
             if value is not None:
                 expected[name] = value
-    if expected.get("quantization") == "none":
-        expected["quantization"] = None
     build = recorded.get("build")
-    if not isinstance(build, Mapping) or json.dumps(build, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    if not isinstance(build, Mapping):
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: missing build record")
+    actual = dict(build)
+    for profile in (expected, actual):
+        if profile.get("quantization") == "none":
+            profile["quantization"] = None
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise BenchmarkError(f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile")
 
 
