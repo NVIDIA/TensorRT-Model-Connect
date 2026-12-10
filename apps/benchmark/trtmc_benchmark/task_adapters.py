@@ -857,6 +857,7 @@ def _record_value(case: Mapping[str, Any], target: str, *aliases: str, default: 
 
 
 _PROMPT_SOURCES = ("prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
+_MEDIA_STEP_SOURCES = ("num_steps", "num_inference_steps", "num_sampling_steps")
 
 
 def _explicit(case: Mapping[str, Any], *names: str) -> Any:
@@ -1070,7 +1071,12 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
     if task == "text_entity_pair_to_relation_scores":
         source = _operand_source(case, ("prompt", "subject_span", "object_span"), "examples")
         examples = source.get("examples")
-        item = examples[0] if isinstance(examples, list) and examples and isinstance(examples[0], Mapping) else case
+        if isinstance(examples, list) and examples and isinstance(examples[0], Mapping):
+            item = examples[0]
+        elif source is not case:
+            raise BenchmarkError("record examples must be a nonempty array starting with an example object")
+        else:
+            item = case
         text = item.get("text") or item.get("prompt")
         if not isinstance(text, str) or not text:
             raise BenchmarkError("text_entity_pair_to_relation_scores requires text")
@@ -1212,7 +1218,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
         raise BenchmarkError(f"{task} requires media_type={media}")
     request["media_type"] = media
     _copy_explicit(request, case, "seed", "negative_prompt", "height", "width", "guidance_scale", "cfg_scale", "num_frames")
-    steps = _explicit(case, "num_steps", "num_inference_steps", "num_sampling_steps")
+    steps = _explicit(case, *_MEDIA_STEP_SOURCES)
     if steps is not _MISSING:
         request["num_steps"] = steps
     single_image = _explicit(case, "image_path", "image", "test_image")
@@ -1333,13 +1339,16 @@ def _image_generation_request(task: str, case: Mapping[str, Any], root: Path, *,
         prompt_value: str | list[str] = [str(value) for value in prompts]
     else:
         prompt_value = "" if image_only else _prompt(case, root)
-    steps = _record_value(case, "num_steps", "num_inference_steps", "num_sampling_steps",
-                          default=case.get("num_inference_steps", inputs.get("num_sampling_steps", -1)))
+    step_source = _operand_source(case, "num_steps", *_MEDIA_STEP_SOURCES)
+    if step_source is case:
+        steps = int(case.get("num_inference_steps", inputs.get("num_sampling_steps", -1)))
+    else:
+        steps = _explicit(step_source, *_MEDIA_STEP_SOURCES)
     request: dict[str, Any] = {
         "prompt": prompt_value,
         "negative_prompt": str(case.get("negative_prompt", "")),
         "seed": int(case.get("seed", -1)),
-        "num_steps": int(steps),
+        "num_steps": steps,
         "guidance_scale": float(case.get("guidance_scale", inputs.get("guidance_scale", -1.0))),
         "cfg_scale": float(case.get("cfg_scale", inputs.get("cfg_scale", -1.0))),
         "height": int(case.get("height", 0)),
@@ -1368,12 +1377,16 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
     request: dict[str, Any] = {"prompt": base["prompt"]}
     if base["negative_prompt"]:
         request["negative_prompt"] = base["negative_prompt"]
-    source = _operand_source(case, "num_steps", "num_steps", "num_inference_steps", "num_sampling_steps")
-    steps = _explicit(source, "num_steps", "num_inference_steps") if source is case else base["num_steps"]
-    if steps is not _MISSING and int(steps) > 0:
-        request["num_steps"] = int(steps)
-    elif base["num_steps"] > 0:  # inputs.num_sampling_steps
+    source = _operand_source(case, "num_steps", *_MEDIA_STEP_SOURCES)
+    if source is not case:
+        # The family decides whether explicit step counts, including sentinels, are valid.
         request["num_steps"] = base["num_steps"]
+    else:
+        steps = _explicit(case, "num_steps", "num_inference_steps")
+        if steps is not _MISSING and int(steps) > 0:
+            request["num_steps"] = int(steps)
+        elif base["num_steps"] > 0:  # inputs.num_sampling_steps
+            request["num_steps"] = base["num_steps"]
     for name in ("seed", "height", "width"):
         if base[name] > 0 or (name == "seed" and base[name] == 0):
             request[name] = base[name]
