@@ -259,9 +259,7 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<std::int32_t>
 }
 
 std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) const {
-    constexpr std::size_t prefix_bytes = 2048;
-    const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
-    if (prompt.size() > (maximum - prefix_bytes) / 3)
+    if (prompt.size() > kMaximumPromptBytes)
         throw std::invalid_argument("idefics2 prompt exceeds the tokenizer coordinate range");
     if (prompt.find("<image>") != std::string::npos)
         throw std::invalid_argument("idefics2 inserts the single image prefix automatically");

@@ -14,6 +14,8 @@ namespace trtmc::idefics2 {
 class Tokenizer {
   public:
     explicit Tokenizer(std::string_view model);
+    static constexpr std::size_t kMaximumPromptBytes =
+        (static_cast<std::size_t>(INT32_MAX) - 2048) / 3;
     Tokenizer(const Tokenizer&) = delete;
     Tokenizer& operator=(const Tokenizer&) = delete;
     Tokenizer(Tokenizer&&) = default;
