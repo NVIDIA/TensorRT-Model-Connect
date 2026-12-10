@@ -48,7 +48,10 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
         for case in manifest["testcases"]:
             name = case["name"]
             assert name not in cases, name
-            cases[name] = (manifest, case)
+            mode = case["inputs"]["generation_mode"]
+            assert mode == case["expected_decode_mode"]
+            cases[name] = (manifest, {**case, "generation_mode": mode,
+                                      "block_length": case["inputs"]["block_length"]})
     assert cases, f"{_FAMILY} has no E2E cases"
     return cases
 
