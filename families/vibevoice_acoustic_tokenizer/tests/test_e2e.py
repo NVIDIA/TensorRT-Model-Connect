@@ -161,8 +161,10 @@ def _reference(extractor, model, waveform, monkeypatch):
 def _native(bundle, input_path, output_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    consumer = native_build / f"{FAMILY}_e2e"
-    assert consumer.is_file() and (runtime / f"libtrtmc_model_{FAMILY}.so").is_file()
+    consumer = native_build / f"test_{FAMILY}_sdk_cpp"
+    assert consumer.is_file(), f"missing built SDK consumer: {consumer}"
+    library = runtime / f"libtrtmc_model_{FAMILY}.so"
+    assert library.is_file(), f"missing family runtime: {library}"
     process = subprocess.run(
         [consumer, bundle, runtime, input_path, output_path],
         check=False, capture_output=True, text=True, timeout=90,

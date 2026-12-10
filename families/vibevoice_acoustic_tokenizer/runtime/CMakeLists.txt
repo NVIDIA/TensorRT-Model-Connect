@@ -27,9 +27,9 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_vibevoice_acoustic_tokenizer_runtime PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME vibevoice_acoustic_tokenizer_runtime COMMAND test_vibevoice_acoustic_tokenizer_runtime)
 
-  add_executable(vibevoice_acoustic_tokenizer_e2e ../tests/cpp/e2e_consumer.cpp)
-  target_link_libraries(vibevoice_acoustic_tokenizer_e2e PRIVATE trtmc_c)
-  set_target_properties(vibevoice_acoustic_tokenizer_e2e PROPERTIES
+  add_executable(test_vibevoice_acoustic_tokenizer_sdk_cpp ../tests/sdk_consumer.cpp)
+  target_link_libraries(test_vibevoice_acoustic_tokenizer_sdk_cpp PRIVATE trtmc_c)
+  set_target_properties(test_vibevoice_acoustic_tokenizer_sdk_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
 endif()
