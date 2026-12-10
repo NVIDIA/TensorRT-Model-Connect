@@ -352,6 +352,14 @@ class BpeTokenizer final : public ITokenizer {
         return tokens;
     }
 
+    static int32_t token_id(const nlohmann::json& value, int32_t limit) {
+        if (!value.is_number_integer() ||
+            (value.is_number_unsigned() && value.get<uint64_t>() >= static_cast<uint64_t>(limit)) ||
+            value.get<int64_t>() < 0 || value.get<int64_t>() >= limit)
+            throw std::runtime_error("Flint token ID must be an integer within the vocabulary");
+        return value.get<int32_t>();
+    }
+
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
@@ -360,11 +368,9 @@ class BpeTokenizer final : public ITokenizer {
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+            const auto index = token_id(id, static_cast<int32_t>(vocab_size));
+            mVocab[index] = token;
+            mTokenToId[token] = index;
         }
     }
 
@@ -405,13 +411,7 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            const auto& raw_id = tok.at("id");
-            if (!raw_id.is_number_integer() ||
-                (raw_id.is_number_unsigned() &&
-                 raw_id.get<uint64_t>() >= static_cast<uint64_t>(mVocabLimit)) ||
-                raw_id.get<int64_t>() < 0 || raw_id.get<int64_t>() >= mVocabLimit)
-                throw std::runtime_error("Flint added token exceeds model vocabulary");
-            int32_t id = raw_id.get<int32_t>();
+            const auto id = token_id(tok.at("id"), mVocabLimit);
             if (content.empty() || tok.value("single_word", false) || tok.value("lstrip", false) ||
                 tok.value("rstrip", false))
                 throw std::runtime_error("unsupported Flint added-token matching rule");

@@ -19,11 +19,12 @@ void check(bool ok) {
 class Tokenizer final : public ITokenizer {
   public:
     mutable std::string last;
+    std::size_t maximum{16};
     std::vector<int32_t> encode(const std::string& s) const override {
         last = s;
         return s.empty() ? std::vector<int32_t>{} : std::vector<int32_t>{1, 2};
     }
-    std::size_t maximum_bytes_per_token() const noexcept override { return 16; }
+    std::size_t maximum_bytes_per_token() const noexcept override { return maximum; }
     std::string decode(const std::vector<int32_t>&) const override { return {}; }
     int32_t id_for_token(std::string_view) const override { return -1; }
     std::string token_for_id(int32_t) const override { return {}; }
@@ -84,6 +85,15 @@ int main() {
         invalid({std::string_view{}}, {});
         invalid({std::string_view{reinterpret_cast<const char*>(uintptr_t{1}), 4097}}, {});
         invalid(prepared, chat);
+        const auto* inaccessible = reinterpret_cast<const char*>(uintptr_t{1});
+        invalid({std::string_view{inaccessible, 1024 * 1024 + 1}}, chat);
+        const ConfigEntry big_system[] = {
+            {"use_chat_template", true},
+            {"system_prompt", std::string_view{inaccessible, 1024 * 1024}}};
+        invalid({std::string_view{"user"}}, big_system);
+        tokenizer.maximum = 0;
+        invalid({std::string_view{inaccessible, 1024 * 1024 + 1}}, {});
+        tokenizer.maximum = 16;
         for (const ConfigEntry& field :
              std::initializer_list<ConfigEntry>{{"max_new_tokens", int64_t{-1}},
                                                 {"max_new_tokens", int64_t{256}},
@@ -94,6 +104,9 @@ int main() {
                                                 {"system_prompt", std::string_view{"system"}},
                                                 {"unknown", true}})
             invalid(prepared, {&field, 1});
+        const ConfigEntry never_stop[] = {{"eos_token_id", int64_t{8}}};
+        task.run(prepared, never_stop);
+        check(received.eos_token_id == 8);
         const ConfigEntry zero[] = {{"max_new_tokens", int64_t{0}}};
         check(task.run(prepared, zero).token_ids.empty());
         check(prefix == std::vector<int32_t>({4, 0, 7}) && task.run(prepared, {}).text == "ok" &&
