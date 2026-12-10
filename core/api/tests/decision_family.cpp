@@ -15,10 +15,13 @@ class DecisionFixture final : public IModel,
                               public IDecisionRecordToScoredAnswers,
                               public IVisualDecisionRecordToScoredAnswers {
   public:
-    explicit DecisionFixture(std::string task) : task_(std::move(task)) {}
+    explicit DecisionFixture(const BundleReader& reader)
+        : task_(reader.info().task), record_(reader.find_section("visual_only") == nullptr) {}
     const char* task() const noexcept override { return task_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
-        std::vector<TaskInstance> bindings{bind<IDecisionRecordToScoredAnswers>(*this, fields_)};
+        std::vector<TaskInstance> bindings;
+        if (record_)
+            bindings.push_back(bind<IDecisionRecordToScoredAnswers>(*this, fields_));
         if (task_ == IVisualDecisionRecordToScoredAnswers::kTask)
             bindings.push_back(bind<IVisualDecisionRecordToScoredAnswers>(*this, fields_));
         return bindings;
@@ -71,10 +74,11 @@ class DecisionFixture final : public IModel,
 
   private:
     std::string task_;
+    bool record_;
     const ConfigField fields_[1] = {
         {"max_state_tokens", ConfigKind::I64, std::int64_t{-1}, "Fixture state token budget"}};
 };
 } // namespace
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    return new DecisionFixture(context.reader.info().task);
+    return new DecisionFixture(context.reader);
 }
