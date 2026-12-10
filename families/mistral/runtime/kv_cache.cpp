@@ -249,7 +249,7 @@ void MistralKvCache::append_prefill_kv(const std::vector<const void*>& prefill_k
                                        const std::vector<const void*>& prefill_v, int32_t seq_len) {
     if (seq_len <= 0)
         return;
-    if (position_ + seq_len > max_length_)
+    if (seq_len > max_length_ - position_)
         throw std::runtime_error("MistralKvCache::append_prefill_kv: append exceeds max_length");
     if (static_cast<int32_t>(prefill_k.size()) != num_layers_ ||
         static_cast<int32_t>(prefill_v.size()) != num_layers_) {
