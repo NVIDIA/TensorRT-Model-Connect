@@ -629,8 +629,7 @@ class BpeTokenizer final : public ITokenizer {
         }
     }
 
-    std::vector<int32_t> encode(const std::string& text,
-                                std::size_t max_tokens) const override {
+    std::vector<int32_t> encode(const std::string& text, std::size_t max_tokens) const override {
         std::vector<int32_t> result;
         if (text.empty())
             return result;
