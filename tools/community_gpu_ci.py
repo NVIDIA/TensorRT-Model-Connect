@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import importlib.util
+import hashlib
 import os
 import re
 import sys
@@ -40,7 +41,7 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
-    allow_missing_config_json: bool = False
+    checkpoint_hook: Path | None = None
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -94,17 +95,12 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
-    has_checkpoint = False
-    allow_missing_config_json = True
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
         try:
             manifest: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
             if manifest.get("family") != family:
                 raise ValueError("family does not match its owner directory")
-            manifest_allows_missing_config = manifest.get("allow_missing_config_json", False)
-            if not isinstance(manifest_allows_missing_config, bool):
-                raise ValueError("allow_missing_config_json must be a boolean")
             manifest_cases = manifest["testcases"]
             if not isinstance(manifest_cases, list):
                 raise ValueError("testcases must be a list")
@@ -125,8 +121,6 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
-                has_checkpoint = True
-                allow_missing_config_json &= manifest_allows_missing_config
             if selected_cases:
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
@@ -170,23 +164,22 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
-        allow_missing_config_json=has_checkpoint and allow_missing_config_json,
+        checkpoint_hook=(root / "tests/checkpoint.py")
+        if (root / "tests/checkpoint.py").is_file()
+        else None,
     )
 
 
-def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
-    """Resolve and cache each selected Hugging Face revision before offline E2E."""
+def _resolve_checkpoint_snapshots(
+    plans: tuple[FamilyPlan, ...], cache_dir: Path
+) -> tuple[dict[str, str | None], ...]:
+    """Resolve and cache selected Hugging Face revisions without loading family code."""
+    if not any(plan.checkpoints for plan in plans):
+        return ()
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
-    checkpoints = {checkpoint for plan in plans for checkpoint in plan.checkpoints}
-    required_config = {
-        checkpoint
-        for plan in plans
-        if not plan.allow_missing_config_json
-        for checkpoint in plan.checkpoints
-    }
-    allowed_missing_config = checkpoints - required_config
+    resolved_checkpoints: dict[tuple[str, str | None], tuple[str, Path]] = {}
     for repo_id, requested_revision in sorted(
         {checkpoint for plan in plans for checkpoint in plan.checkpoints},
         key=lambda item: (item[0], item[1] or ""),
@@ -206,11 +199,71 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if (repo_id, requested_revision) not in allowed_missing_config and not (
-            snapshot / "config.json"
-        ).is_file():
-            raise CiError(f"staged checkpoint {repo_id}@{resolved} is missing config.json")
         print(f"Staged checkpoint {repo_id}@{resolved}")
+        resolved_checkpoints[(repo_id, requested_revision)] = (resolved, snapshot)
+    return tuple(
+        {
+            "family": plan.family,
+            "repo_id": repo_id,
+            "requested_revision": requested_revision,
+            "resolved_revision": resolved,
+            "path": str(snapshot),
+        }
+        for plan in plans
+        for repo_id, requested_revision in plan.checkpoints
+        for resolved, snapshot in (resolved_checkpoints[(repo_id, requested_revision)],)
+    )
+
+
+def _stage_checkpoints(
+    plans: tuple[FamilyPlan, ...],
+    staged: tuple[dict[str, str | None], ...],
+    cache_dir: Path,
+) -> tuple[dict[str, str | None], ...]:
+    """Apply family-owned staging hooks and require config.json unconditionally."""
+    by_checkpoint = {
+        (entry["family"], entry["repo_id"], entry["requested_revision"]): entry for entry in staged
+    }
+    prepared_records = []
+    for plan in plans:
+        for repo_id, requested_revision in plan.checkpoints:
+            key = (plan.family, repo_id, requested_revision)
+            try:
+                entry = by_checkpoint[key]
+                snapshot = Path(entry["path"])
+                resolved = entry["resolved_revision"]
+            except (KeyError, TypeError) as error:
+                raise CiError(
+                    f"staged checkpoint is missing for {plan.family}: {repo_id}"
+                ) from error
+            path = snapshot
+            if plan.checkpoint_hook is not None:
+                spec = importlib.util.spec_from_file_location(
+                    f"_trtmc_checkpoint_hook_{plan.family}", plan.checkpoint_hook
+                )
+                if spec is None or spec.loader is None:
+                    raise CiError(f"cannot load checkpoint hook for {plan.family}")
+                module = importlib.util.module_from_spec(spec)
+                try:
+                    spec.loader.exec_module(module)
+                except ImportError as error:
+                    raise CiError(f"checkpoint hook import failed for {plan.family}") from error
+                prepare = getattr(module, "prepare_staged_checkpoint", None)
+                if prepare is not None:
+                    identity = hashlib.sha256(
+                        f"{plan.family}@{repo_id}@{resolved}".encode()
+                    ).hexdigest()
+                    prepared_path = prepare(
+                        snapshot,
+                        cache_dir.parent / "trtmc-community-staged-checkpoints" / identity,
+                    )
+                    if not isinstance(prepared_path, (str, Path)):
+                        raise CiError(f"checkpoint hook returned an invalid path for {plan.family}")
+                    path = Path(prepared_path)
+            if not (path / "config.json").is_file():
+                raise CiError(f"staged checkpoint {repo_id}@{resolved} is missing config.json")
+            prepared_records.append({**entry, "path": str(path)})
+    return tuple(prepared_records)
 
 
 def _checkpoint_environment(
@@ -355,11 +408,12 @@ def _selection_from_env(env: dict[str, str]) -> tuple[str, ...]:
 def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     """Replace the credentialed process before building or executing family code."""
     staged = []
+    staged_checkpoints: list[dict[str, str | None]] = []
     checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
     for family in _selection_from_env(env):
         try:
             plan = family_plan(repository, family)
-            _stage_checkpoints((plan,), cache_dir)
+            staged_checkpoints.extend(_resolve_checkpoint_snapshots((plan,), cache_dir) or ())
             staged.append(family)
         except (CiError, OSError, ValueError, RuntimeError) as error:
             print(
@@ -373,6 +427,7 @@ def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     }
     runtime_env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     runtime_env[_STAGED_FAMILIES_ENV] = json.dumps(staged)
+    runtime_env["TRTMC_GPU_STAGED_CHECKPOINTS"] = json.dumps(staged_checkpoints)
     sys.stdout.flush()
     sys.stderr.flush()
     os.execve(sys.executable, [sys.executable, "-m", "tools.community_gpu_ci"], runtime_env)
@@ -387,6 +442,13 @@ def run(repository: Path, env: dict[str, str]) -> None:
         if _STAGED_FAMILIES_ENV in env
         else None
     )
+    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
+    try:
+        raw_staged = json.loads(env.get("TRTMC_GPU_STAGED_CHECKPOINTS", "[]"))
+        if not isinstance(raw_staged, list):
+            raise ValueError("staged checkpoints must be a list")
+    except json.JSONDecodeError as error:
+        raise CiError(f"TRTMC_GPU_STAGED_CHECKPOINTS is not valid JSON: {error}") from error
     failures: list[tuple[str, str]] = []
     plans: list[FamilyPlan] = []
     for family in selected:
@@ -399,6 +461,32 @@ def run(repository: Path, env: dict[str, str]) -> None:
             print(
                 f"Community GPU family failed during planning: {family}: {error}", file=sys.stderr
             )
+    if not plans:
+        details = "; ".join(f"{family}: {error}" for family, error in failures)
+        raise CiError(f"Community GPU family failures: {details}")
+
+    eligible_plans = []
+    staged_checkpoints = []
+    for plan in plans:
+        try:
+            if staged is None:
+                raw = _resolve_checkpoint_snapshots((plan,), cache_dir)
+            elif plan.checkpoints:
+                raw = tuple(entry for entry in raw_staged if entry.get("family") == plan.family)
+                if not raw:
+                    raise CiError("checkpoint staging did not complete")
+            else:
+                raw = ()
+            if staged is None or plan.checkpoints:
+                staged_checkpoints.extend(_stage_checkpoints((plan,), raw, cache_dir) or ())
+            eligible_plans.append(plan)
+        except (CiError, OSError, ValueError, RuntimeError) as error:
+            failures.append((plan.family, str(error)))
+            print(
+                f"Community GPU checkpoint staging failed for {plan.family}: {error}",
+                file=sys.stderr,
+            )
+    plans = eligible_plans
     if not plans:
         details = "; ".join(f"{family}: {error}" for family, error in failures)
         raise CiError(f"Community GPU family failures: {details}")
@@ -450,7 +538,6 @@ def run(repository: Path, env: dict[str, str]) -> None:
         limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
     )
 
-    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
     for plan in plans:
         print(f"Running Community GPU E2E: {plan.family} ({', '.join(plan.testcases)})")
         try:
@@ -472,14 +559,15 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
             )
             runtime_root = _runtime_root(build, plan, repository)
-            if staged is None:
-                _stage_checkpoints((plan,), cache_dir)
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
             runtime_env = {
                 **_checkpoint_environment(plan.family, checkpoint_env, external_env),
                 "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
+                "TRTMC_GPU_STAGED_CHECKPOINTS": json.dumps(
+                    [entry for entry in staged_checkpoints if entry["family"] == plan.family]
+                ),
                 "PYTHONPATH": ":".join(
                     (
                         str(repository / "core/builder"),
@@ -509,7 +597,7 @@ def main() -> int:
     """Run the environment-driven Community GPU entrypoint."""
     try:
         env = dict(os.environ)
-        if any(env.get(key) for key in _HUB_TOKEN_ENV):
+        if any(env.get(key) for key in (*_HUB_TOKEN_ENV, "HF_TOKEN_PATH")):
             _stage_and_reexec(Path.cwd(), env)
         else:
             run(Path.cwd(), env)

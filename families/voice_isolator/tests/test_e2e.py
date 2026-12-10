@@ -48,11 +48,12 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     local_override = os.environ.get("TRTMC_VOICE_ISOLATOR_MODEL_DIR")
+    staged_checkpoints = json.loads(os.environ.get("TRTMC_GPU_STAGED_CHECKPOINTS", "[]"))
     if local_override:
-        return resolve_checkpoint(MANIFEST, local_override, None)
+        return resolve_checkpoint(MANIFEST, local_override, None, staged_checkpoints)
     from huggingface_hub import snapshot_download
 
-    return resolve_checkpoint(MANIFEST, None, snapshot_download)
+    return resolve_checkpoint(MANIFEST, None, snapshot_download, staged_checkpoints)
 
 
 def fixtures(case):
@@ -149,8 +150,12 @@ def test_checkpoint_e2e(case_name, tmp_path):
         snr = float(10 * np.log10(power / max(error, 1e-30))) if power else None
         if snr is not None:
             assert snr >= case["minimum_snr_db"]
-        record_evidence(
-            "metrics", {"max_abs_error": float(np.max(np.abs(observed - wanted))), "snr_db": snr}
-        )
+        metrics: dict[str, float | str | None] = {
+            "max_abs_error": float(np.max(np.abs(observed - wanted))),
+            "snr_db": snr,
+        }
+        if power == 0:
+            metrics["snr_status"] = "skipped_reference_power_zero"
+        record_evidence("metrics", metrics)
         outputs.append(observed)
     np.testing.assert_array_equal(outputs[0], outputs[-1])
