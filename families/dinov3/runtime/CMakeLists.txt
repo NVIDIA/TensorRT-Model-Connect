@@ -34,6 +34,10 @@ install(TARGETS trtmc_model_dinov3
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_dinov3_sdk ../tests/cpp/sdk_consumer.c ../tests/cpp/sdk_consumer.cpp)
+  target_link_libraries(test_dinov3_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_dinov3_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_dinov3 test_dinov3_sdk)
   add_executable(test_dinov3_image_preprocess
     ${PROJECT_SOURCE_DIR}/families/dinov3/tests/cpp/test_dinov3_image_preprocess.cpp
   )
@@ -64,4 +68,5 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_dinov3_pipeline PRIVATE trtmc_model_dinov3)
   target_compile_options(test_dinov3_pipeline PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME test_dinov3_pipeline COMMAND test_dinov3_pipeline)
+  set_tests_properties(test_dinov3_pipeline PROPERTIES LABELS cpu)
 endif()

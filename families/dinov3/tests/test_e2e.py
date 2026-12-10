@@ -8,6 +8,7 @@ from __future__ import annotations
 from tools.e2e_evidence import evidence_stage, record_evidence
 from families.dinov3.tests.reporting import record_report_views
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ from families.dinov3.validation import _assert_parity, _cosine as _cosine
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "dinov3"
-TASKS = frozenset({"image_features"})
+TASKS = frozenset({"image_to_token_and_pooled_features"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -92,7 +93,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -348,6 +349,11 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     binary, runtime_root = _runtime(manifest)
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    sdk = build_dir / "test_dinov3_sdk"
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", sdk.name], check=True)
+    assert sdk.is_file() and os.access(sdk, os.X_OK), sdk
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -360,3 +366,29 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_report_views(actual, expected, tmp_path / "feature-views")
     with evidence_stage("compare"):
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    with evidence_stage("sdk"):
+        from PIL import Image
+
+        with Image.open(_asset(case["test_image"])) as source:
+            image = source.convert("RGB")
+            raw = tmp_path / "sdk.rgb"
+            raw.write_bytes(image.tobytes())
+            lossless = tmp_path / "sdk.png"
+            image.save(lossless)
+        # Both public clients and the CLI receive identical RGB bytes here.
+        same = _native(binary, runtime_root, bundle, model_dir, manifest,
+                       {**case, "test_image": str(lossless)}, tmp_path)
+        _assert_parity(same, expected, manifest, case, _thresholds(case_name))
+        _, rows, width = same["last_hidden_state_shape"]
+        registers = case["num_register_tokens"]
+        grid = math.isqrt(rows - 1 - registers)
+        assert grid * grid + 1 + registers == rows and same["pooler_output_shape"] == [1, width]
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({
+            "rgb": str(raw), "height": image.height, "width": image.width, "registers": registers,
+            "grid": grid, "convnext": "convnext" in manifest["hf_id"],
+            "last_hidden_state": same["last_hidden_state"], "pooler_output": same["pooler_output"],
+        }))
+        command = [str(sdk), str(bundle), str(runtime_root), str(fixture)]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=300)
