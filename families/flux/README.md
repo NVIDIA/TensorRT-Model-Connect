@@ -24,3 +24,16 @@ schedule and guidance settings. The family chunks larger requests to its
 built batch capacity. The output for each item owns its normalized HWC RGB
 pixels. With tensor or context parallelism, rank zero returns the pixels and
 the other ranks signal completion.
+
+## Large plans in single-device FLUX.2 bundles
+
+For a single-device FLUX.2 `text_to_image` build, the family stages large
+serialized TensorRT plans in 64 MiB parts. This bounds the extra disk space
+needed to copy a plan into the completed bundle. The FLUX runtime assembles
+the parts in order and passes the complete serialized plan to TensorRT.
+
+A bundle with split plans requires the matching FLUX runtime. Existing
+single-section bundles continue to load. Use the explicit `image_generation`
+build selector when exporting for a runtime or inspection tool that expects
+each complete plan in one named section. Tools inspecting a new split bundle
+can read the logical plan lengths from `runtime.json` under `plan_chunks_v1`.
