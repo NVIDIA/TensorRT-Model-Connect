@@ -16,10 +16,16 @@ class Graph:
         self.net = self.builder.create_network(flags)
         self.refs = []
 
-    def serialize(self, name, workspace_gib):
+    def builder_config(self, workspace_gib, *, strict_fp32=False):
         cfg = self.builder.create_builder_config()
         cfg.builder_optimization_level = 1
         cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gib << 30)
+        if strict_fp32:
+            cfg.clear_flag(trt.BuilderFlag.TF32)
+        return cfg
+
+    def serialize(self, name, workspace_gib, *, strict_fp32=False):
+        cfg = self.builder_config(workspace_gib, strict_fp32=strict_fp32)
         plan = self.builder.build_serialized_network(self.net, cfg)
         if plan is None:
             raise RuntimeError(f"TensorRT could not build the SkyReels V2 {name}")
@@ -80,12 +86,16 @@ class Graph:
             concat = self.net.add_concatenation([x, self.constant(homogeneous, dtype)])
             concat.axis = 1
             x = concat.get_output(0)
-            return self.matmul(x, self.constant(packed_weights, dtype), transpose=True)
+            weight = packed_weights
+            bias = None
 
-        result = self.matmul(x, self.constant(weight, dtype), transpose=True)
+        # Both operands retain their BF16 storage and rounding. Request
+        # FP32 accumulation explicitly before rounding the GEMM result.
+        rhs = self.constant(weight, dtype)
+        result = self.matmul(self.cast(x, trt.float32), self.cast(rhs, trt.float32), transpose=True)
         if bias is not None:
             result = self.add(result, self.constant(bias.reshape(1, -1)))
-        return result
+        return self.cast(result, dtype)
 
     def activate(self, tensor, op):
         return self.net.add_activation(self.cast(tensor, trt.float32), op).get_output(0)

@@ -15,7 +15,7 @@ import pytest
 
 from families.skyreels_v2.profile import Profile
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 
 FAMILY = "skyreels_v2"
@@ -47,10 +47,15 @@ def _selected(request):
     if cases and CASE_NAME not in cases:
         any_match = any(
             item.callspec.params.get("case_name") in cases
+            and (
+                not models
+                or item.path.parent.parent.name in models
+                or item.callspec.params.get("case_name") in models
+            )
             for item in request.session.items
             if hasattr(item, "callspec")
         )
-        if models or not any_match:
+        if not any_match:
             pytest.fail(f"no SkyReels V2 E2E testcase matches {sorted(cases)}")
         pytest.skip("another family's testcase was selected")
 
@@ -70,7 +75,12 @@ def _check_tokenizer(model_dir, build_dir, prompt):
         "Ａ ‘toy’ &copy; caf&eacute;",
         "A <extra_id_1> toy",
         "Ａ &#x74;rain &amp; tea",
-        "AT&T and R&D play rock&roll",
+        "AT&T; and R&D play rock&roll",
+        "&#xFF21;\n<toy>",
+        "＆#xFF21;",
+        "&amp;amp;amp;amp;amp;amp;#65;",
+        "a\x0bb\x1fc",
+        "&#11;x",
         "left\t\nright",
         "A toy " * 520,
     )
@@ -78,7 +88,7 @@ def _check_tokenizer(model_dir, build_dir, prompt):
     outcome = subprocess.run(
         [str(build_dir / "test_skyreels_tokenizer"), str(config_file)],
         input=prompts,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         check=True,
         timeout=60,
@@ -97,7 +107,8 @@ def _check_tokenizer(model_dir, build_dir, prompt):
         "prompt_reference_ids": expected[0],
         "negative_prompt_native_ids": actual[1],
         "negative_prompt_reference_ids": expected[1],
-        "exactly_matching_prompt_count": len(expected),
+        "exactly_matching_prompt_count": sum(a == e for a, e in zip(actual, expected, strict=True)),
+        "expected_prompt_count": len(expected),
     }
 
 
@@ -197,11 +208,68 @@ def _score(native_frames, reference_frames):
     return -10.0 * np.log10(np.maximum(mean_square, 1.0e-12))
 
 
+def _psnr_checks(native, reference):
+    scores = _score(native, reference)
+    # Calibrated across 17 GB300 frames with the aarch64 CI image. The
+    # untied embedding and FP32 position bias controls scored 7.43/8.63
+    # and 17.44/18.65 dB (minimum/mean). Both passing runs at the same
+    # settings scored 18.05/19.15 dB.
+    return [
+        _comparison_check("minimum_frame_psnr", float(scores.min()), ">=", 15.0),
+        _comparison_check("mean_frame_psnr", float(scores.mean()), ">=", 19.0),
+    ]
+
+
+def _comparison_check(name, value, operator, limit):
+    return {
+        "name": name,
+        "label": name.replace("_", " "),
+        "scope": "independent_reference",
+        "actual": value,
+        "operator": operator,
+        "expected": limit,
+        "passed": value == limit if operator == "==" else value >= limit,
+    }
+
+
+def _assert_comparison(checks):
+    for check in checks:
+        assert check["passed"], (
+            f"{check['name']}: {check['actual']} does not meet {check['operator']} {check['expected']}"
+        )
+
+
 def test_psnr_rejects_one_corrupt_frame():
     reference = np.ones((3, 4, 4, 3), dtype=np.float32)
     native = reference.copy()
+    _assert_comparison(_psnr_checks(native, reference))
     native[1] = 0
-    np.testing.assert_array_equal(_score(native, reference), [120.0, 0.0, 120.0])
+    assert _score(native, reference).mean() > 19.0
+    with pytest.raises(AssertionError, match="minimum_frame_psnr"):
+        _assert_comparison(_psnr_checks(native, reference))
+
+
+def test_case_selector_skips_when_another_selected_family_owns_the_case():
+    from types import SimpleNamespace
+
+    def request_for(family):
+        opts = {
+            "--e2e-model": [f"{FAMILY},other"],
+            "--e2e-testcase": ["the-selected-case"],
+            "--e2e-models-file": None,
+        }
+        item = SimpleNamespace(
+            path=Path(f"families/{family}/tests/test_e2e.py"),
+            callspec=SimpleNamespace(params={"case_name": "the-selected-case"}),
+        )
+        return SimpleNamespace(
+            config=SimpleNamespace(getoption=opts.get), session=SimpleNamespace(items=[item])
+        )
+
+    with pytest.raises(pytest.skip.Exception, match="another family's testcase"):
+        _selected(request_for("other"))
+    with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase"):
+        _selected(request_for("unselected"))
 
 
 @pytest.mark.parametrize("case_name", [CASE_NAME])
@@ -226,10 +294,8 @@ def test_e2e(case_name, request, tmp_path):
     bundle = tmp_path / MANIFEST_DATA["bundle"]
     prompt = CASE["test_prompt"]
     with evidence_stage("tokenizer"):
-        record_evidence(
-            "tokenizer",
-            _check_tokenizer(model_dir, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]), prompt),
-        )
+        tokenizer = _check_tokenizer(model_dir, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]), prompt)
+        record_evidence("tokenizer", tokenizer)
     latents = tmp_path / "initial-latents.raw"
     np.random.default_rng(CASE["seed"]).standard_normal(
         profile.latent_shape, dtype=np.float32
@@ -262,6 +328,7 @@ def test_e2e(case_name, request, tmp_path):
         )
     with evidence_stage("native"):
         native = _native(binary, runtime, bundle, tmp_path / "frames", latents, prompt)
+    mark_loaded()
     with evidence_stage("reference"):
         reference = _reference(model_dir, latents, prompt, profile)
 
@@ -279,16 +346,15 @@ def test_e2e(case_name, request, tmp_path):
     record_evidence("native", {"video": native_path})
     record_evidence("reference", {"video": reference_path})
 
-    scores = _score(native, reference)
-    minimum_psnr = float(scores.min())
-    mean_psnr = float(scores.mean())
-    # Calibration on 17 GB300 frames: the validated BF16 path scored
-    # 18.05/19.15 dB (minimum/mean). The untied embedding and F32 relative
-    # bias controls scored 7.43/8.63 and 17.44/18.65 dB respectively.
-    checks = [
-        ("minimum_frame_psnr", minimum_psnr, 15.0),
-        ("mean_frame_psnr", mean_psnr, 19.0),
-    ]
+    checks = _psnr_checks(native, reference)
+    checks.append(
+        _comparison_check(
+            "tokenizer_exact_matches",
+            tokenizer["exactly_matching_prompt_count"],
+            "==",
+            tokenizer["expected_prompt_count"],
+        )
+    )
     record_evidence(
         "reference_comparison",
         {
@@ -297,19 +363,7 @@ def test_e2e(case_name, request, tmp_path):
             "enforced": True,
             "native": native_path,
             "reference": reference_path,
-            "checks": [
-                {
-                    "name": name,
-                    "label": name.replace("_", " "),
-                    "scope": "independent_reference",
-                    "actual": value,
-                    "operator": ">=",
-                    "expected": limit,
-                    "passed": value >= limit,
-                }
-                for name, value, limit in checks
-            ],
+            "checks": checks,
         },
     )
-    assert minimum_psnr >= 15.0
-    assert mean_psnr >= 19.0
+    _assert_comparison(checks)

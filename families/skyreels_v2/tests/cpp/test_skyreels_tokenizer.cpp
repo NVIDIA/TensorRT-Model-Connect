@@ -21,6 +21,15 @@ int main(int argc, char** argv) {
             return 1;
         if (clean_t5_prompt("AT&T and R&D play rock&roll") != "AT&T and R&D play rock&roll")
             return 1;
+        if (clean_t5_prompt("AT&T;") != "AT&T;" ||
+            clean_t5_prompt("&#xFF21;\n<toy>") != "A <toy>" ||
+            clean_t5_prompt("＆#xFF21;") != "A" ||
+            clean_t5_prompt("&amp;amp;amp;amp;amp;amp;#65;") != "A" ||
+            clean_t5_prompt("a\x0b"
+                            "b\x1f"
+                            "c") != "abc" ||
+            clean_t5_prompt("&#11;x") != "x")
+            return 1;
         for (const std::string_view unsupported :
              {"&#150;", "&amp", "&notebook", "é", "\xc0\x80"}) {
             try {

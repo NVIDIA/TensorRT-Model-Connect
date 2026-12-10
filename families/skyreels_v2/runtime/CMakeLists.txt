@@ -9,7 +9,7 @@ target_include_directories(trtmc_model_skyreels_v2 PRIVATE
 target_include_directories(trtmc_model_skyreels_v2 SYSTEM PRIVATE
   ${TRTMC_CUDA_INCLUDE_DIR}
 )
-target_link_libraries(trtmc_model_skyreels_v2 PRIVATE trtmc_core nlohmann_json::nlohmann_json)
+target_link_libraries(trtmc_model_skyreels_v2 PRIVATE trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY})
 target_compile_options(trtmc_model_skyreels_v2 PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(trtmc_model_skyreels_v2 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

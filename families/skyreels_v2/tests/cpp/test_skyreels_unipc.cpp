@@ -22,7 +22,8 @@ int main() {
     const std::vector<float> velocity{2.0F, -3.0F};
     for (std::size_t i = 0; i < expected_timesteps.size(); ++i)
         scheduler.step(velocity, latents);
-    if (std::abs(latents[0] + 1.499998F) > 1e-5F || std::abs(latents[1] - 0.999997F) > 1e-5F) {
+    if (!std::isfinite(latents[0]) || !std::isfinite(latents[1]) ||
+        std::abs(latents[0] + 1.499998F) > 1e-5F || std::abs(latents[1] - 0.999997F) > 1e-5F) {
         std::cerr << "UniPC should integrate a constant velocity to sigma zero\n";
         return 1;
     }

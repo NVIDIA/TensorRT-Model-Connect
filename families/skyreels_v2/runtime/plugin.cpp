@@ -177,6 +177,18 @@ TensorMap forward(ITrtModule& engine, const TensorMap& inputs) {
     }
 }
 
+void check_cuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+void* device_buffer(ITrtModule& engine, const std::string& name) {
+    auto* buffer = engine.device_ptr(name);
+    if (!buffer)
+        throw std::runtime_error("SkyReels V2 missing device buffer for " + name);
+    return buffer;
+}
+
 const float* result_data(const TensorMap& map, const std::string& name, const Shape& shape) {
     const auto& tensor = map.at(name);
     if (tensor.data == nullptr || tensor.shape != shape || tensor.dtype != DType::kFloat32)
@@ -325,12 +337,11 @@ class Model final : public internal::IModel, public ITextToVideo {
         result.num_frames = profile_.frames;
         const std::size_t frame_pixels = static_cast<std::size_t>(result.width) * result.height;
         result.pixels.resize(frame_pixels * 3 * result.num_frames);
-        std::vector<std::vector<float>> cache;
-        for (const auto& shape : cache_shapes_)
-            cache.emplace_back(elements(shape), 0.0F);
         const auto latent_shape = profile_.slice();
         const std::size_t plane = elements(latent_shape) / kChannels;
         std::vector<float> chunk(kChannels * plane);
+        std::vector<float> pixels(frame_pixels * 3 * 4);
+        ITrtModule* previous = nullptr;
         int offset = 0;
         for (int frame = 0; frame < profile_.latent_frames(); ++frame) {
             std::size_t frames = frame == 0 ? 1 : 4;
@@ -341,13 +352,44 @@ class Model final : public internal::IModel, public ITextToVideo {
                     static_cast<std::size_t>(channel) * profile_.latent_frames() + frame;
                 std::copy_n(latents.data() + index * plane, plane, chunk.data() + channel * plane);
             }
-            TensorMap inputs{{"latent_frame", {chunk.data(), latent_shape}}};
-            for (std::size_t i = 0; i < cache.size(); ++i)
-                inputs.emplace("cache_" + std::to_string(i),
-                               Tensor{cache[i].data(), cache_shapes_[i]});
-            const auto output = forward(frame == 0 ? *vae_first_ : *vae_, inputs);
-            const auto* pixels = result_data(output, "video_frame", video_shape);
-            require_finite(pixels, elements(video_shape), "decoded video");
+            auto& engine = frame == 0 ? *vae_first_ : *vae_;
+            const auto stream = engine.stream();
+            try {
+                check_cuda(cudaMemcpyAsync(device_buffer(engine, "latent_frame"), chunk.data(),
+                                           chunk.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                           stream),
+                           "copy SkyReels V2 latent frame");
+                for (std::size_t i = 0; i < cache_shapes_.size(); ++i) {
+                    const std::string index = std::to_string(i);
+                    auto* input = device_buffer(engine, "cache_" + index);
+                    const auto bytes = elements(cache_shapes_[i]) * sizeof(float);
+                    if (previous) {
+                        auto* output = device_buffer(*previous, "cache_out_" + index);
+                        if (input != output) {
+                            check_cuda(cudaMemcpyAsync(input, output, bytes,
+                                                       cudaMemcpyDeviceToDevice, stream),
+                                       "copy SkyReels V2 decoder history");
+                        }
+                    } else {
+                        check_cuda(cudaMemsetAsync(input, 0, bytes, stream),
+                                   "reset SkyReels V2 decoder history");
+                    }
+                }
+                engine.forward_device_async({});
+                check_cuda(cudaMemcpyAsync(pixels.data(), device_buffer(engine, "video_frame"),
+                                           elements(video_shape) * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "copy SkyReels V2 video frame");
+                engine.sync();
+            } catch (...) {
+                try {
+                    engine.sync();
+                } catch (...) {
+                }
+                throw;
+            }
+            previous = &engine;
+            require_finite(pixels.data(), elements(video_shape), "decoded video");
             for (std::size_t t = 0; t < frames; ++t) {
                 for (std::size_t p = 0; p < frame_pixels; ++p) {
                     for (std::size_t c = 0; c < 3; ++c) {
@@ -356,11 +398,6 @@ class Model final : public internal::IModel, public ITextToVideo {
                             std::clamp(component * 0.5F + 0.5F, 0.0F, 1.0F);
                     }
                 }
-            }
-            for (std::size_t i = 0; i < cache.size(); ++i) {
-                const auto* values =
-                    result_data(output, "cache_out_" + std::to_string(i), cache_shapes_[i]);
-                std::copy_n(values, cache[i].size(), cache[i].data());
             }
             offset += static_cast<int>(frames);
         }

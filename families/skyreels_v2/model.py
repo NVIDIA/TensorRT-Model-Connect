@@ -6,7 +6,7 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .checkpoint import read_json, validate_checkpoint, validate_tokenizer
+from .checkpoint import parse_json, validate_checkpoint, validate_tokenizer
 from .profile import PRODUCTION, Profile
 
 if TYPE_CHECKING:
@@ -49,14 +49,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     root = Path(request.model_dir)
     config = validate_checkpoint(root)
     tokenizer = root / "tokenizer/tokenizer.json"
-    validate_tokenizer(read_json(tokenizer))
+    tokenizer_bytes = tokenizer.read_bytes()
+    validate_tokenizer(parse_json(tokenizer_bytes, tokenizer))
 
     from .denoiser import build_denoiser
     from .text_encoder import build_text_encoder
     from .vae import build_decoder
 
     writer.set_header(family="skyreels_v2", task=request.task, backend=request.backend)
-    writer.add_bytes("tokenizer.json", tokenizer.read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer_bytes)
     writer.add_bytes(
         "text_encoder.plan", build_text_encoder(root / "text_encoder", request.verbose)
     )

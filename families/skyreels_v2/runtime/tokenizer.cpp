@@ -105,6 +105,14 @@ Tokenizer::Tokenizer(std::string_view json) {
             node = append_state(added_, node, byte);
         added_[node].id = id;
     }
+    const auto& post = data.at("post_processor");
+    const auto single = nlohmann::json::array({
+        {{"Sequence", {{"id", "A"}, {"type_id", 0}}}},
+        {{"SpecialToken", {{"id", "</s>"}, {"type_id", 0}}}},
+    });
+    if (post.at("type") != "TemplateProcessing" || post.at("single") != single)
+        throw std::invalid_argument(
+            "SkyReels V2 tokenizer has an invalid single-input EOS template");
     if (vocab.at(kEos).at(0) != "</s>" || vocab.at(0).at(0) != "<pad>" ||
         vocab.at(kUnknown).at(0) != "<unk>" ||
         data.at("post_processor").at("special_tokens").at("</s>").at("ids") !=

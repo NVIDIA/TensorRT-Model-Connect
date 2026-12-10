@@ -143,3 +143,31 @@ def test_umt5_position_bias_uses_bf16_weights_with_fp32_attention():
     graph.mark(result, "output")
     expected = 1.0 / (1.0 + np.exp(-1.0))  # BF16 rounds the midpoint to 1.
     np.testing.assert_allclose(_forward(graph, source), expected, rtol=0.0, atol=1e-6)
+
+
+def test_vae_builder_disables_tf32_only_for_strict_fp32_plans():
+    import tensorrt as trt
+
+    from families.skyreels_v2.graph import Graph
+
+    graph = Graph(verbose=False)
+    strict = graph.builder_config(1, strict_fp32=True)
+    assert not strict.get_flag(trt.BuilderFlag.TF32)
+
+
+def test_bf16_linear_keeps_small_products_in_a_wide_accumulator():
+    import tensorrt as trt
+
+    from families.skyreels_v2.graph import Graph
+
+    graph = Graph(verbose=False)
+    source = np.ones((1, 512), dtype=np.float32)
+    weight = np.ones((1, 512), dtype=np.float32)
+    weight[0, 0] = 256.0
+    weight[0, -1] = -256.0
+    inputs = graph.net.add_input("input", trt.float32, source.shape)
+    graph.mark(graph.linear(inputs, weight), "output")
+    np.testing.assert_array_equal(_forward(graph, source), [[510.0]])
+    gemm = next(layer for layer in graph.net if layer.type == trt.LayerType.MATRIX_MULTIPLY)
+    assert gemm.get_input(0).dtype == trt.float32
+    assert gemm.get_input(1).dtype == trt.float32

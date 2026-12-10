@@ -187,7 +187,7 @@ class Decoder:
                 tensor = self.upsample(tensor, f"{prefix}.upsamplers.0", temporal=level < 2)
         tensor = graph.silu(self.norm(tensor, "decoder.norm_out"))
         graph.mark(self.causal(tensor, "decoder.conv_out", 3, 3), "video_frame")
-        return graph.serialize("VAE decoder", 8), self.cache_shapes
+        return graph.serialize("VAE decoder", 8, strict_fp32=True), self.cache_shapes
 
 
 def build_decoder(directory, profile, config, *, first_frame, verbose=False):

@@ -101,6 +101,10 @@ SCHEDULER_CONTRACT = {
 
 
 def read_json(path: Path) -> dict[str, Any]:
+    return parse_json(path.read_bytes(), path)
+
+
+def parse_json(source: bytes, path: Path) -> dict[str, Any]:
     def object_from_pairs(pairs):
         result = {}
         for key, value in pairs:
@@ -116,7 +120,7 @@ def read_json(path: Path) -> dict[str, Any]:
         return result
 
     data = json.loads(
-        path.read_text(encoding="utf-8"),
+        source.decode("utf-8"),
         object_pairs_hook=object_from_pairs,
         parse_float=finite_float,
         parse_constant=finite_float,

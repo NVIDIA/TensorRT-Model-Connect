@@ -5,6 +5,8 @@
 
 #include "families/skyreels_v2/runtime/prompt_cleaner.h"
 
+#include "families/skyreels_v2/runtime/html_entity_names.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -173,6 +175,10 @@ bool has_semicolonless_entity(std::string_view text) {
     });
 }
 
+bool dropped_control(uint32_t codepoint) {
+    return codepoint == 0x0BU || (codepoint >= 0x1CU && codepoint <= 0x1FU);
+}
+
 std::string html_unescape_once(std::string_view text) {
     std::string output;
     output.reserve(text.size());
@@ -212,11 +218,17 @@ std::string html_unescape_once(std::string_view text) {
             if (numeric >= 0x7FU && numeric <= 0x9FU)
                 throw std::invalid_argument(
                     "SkyReels V2 does not support legacy control-character entities");
-            append_utf8(output, numeric);
+            if (!dropped_control(numeric))
+                append_utf8(output, numeric);
         } else if (named_entity(entity, replacement)) {
             output.append(replacement);
-        } else {
+        } else if (entity.front() == '#' || has_semicolonless_entity(entity) ||
+                   std::binary_search(std::begin(kHtmlEntityNames), std::end(kHtmlEntityNames),
+                                      entity)) {
             throw std::invalid_argument("SkyReels V2 received an unsupported HTML entity");
+        } else {
+            output.push_back(text[index++]);
+            continue;
         }
         index = semicolon + 1;
     }
@@ -226,8 +238,11 @@ std::string html_unescape_once(std::string_view text) {
 std::string width_repair(std::string_view text) {
     std::string output;
     output.reserve(text.size());
-    for (std::size_t offset = 0; offset < text.size();)
-        append_utf8(output, repair_character_width(decode_utf8(text, offset)));
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto codepoint = decode_utf8(text, offset);
+        if (!dropped_control(codepoint))
+            append_utf8(output, repair_character_width(codepoint));
+    }
     return output;
 }
 
@@ -264,19 +279,32 @@ std::string collapse_whitespace(std::string_view text) {
 } // namespace
 
 std::string clean_t5_prompt(std::string_view text) {
-    // ftfy's default HTML fixer resolves nested entities before applying its
-    // character-width repair.  Four bounded passes cover the nesting that
-    // ftfy accepts while preventing adversarial inputs from causing unbounded
-    // work.  The pipeline then explicitly applies two additional unescape passes.
-    std::string cleaned(text);
-    const int repair_passes = text.find('<') == std::string_view::npos ? 4 : 0;
-    for (int pass = 0; pass < repair_passes; ++pass) {
-        auto unescaped = html_unescape_once(cleaned);
-        if (unescaped == cleaned)
+    // ftfy decides whether to decode HTML separately for each line.
+    std::string cleaned;
+    for (std::size_t start = 0; start < text.size();) {
+        const auto end = text.find('\n', start);
+        auto line = std::string(text.substr(start, end == text.npos ? text.npos : end - start));
+        if (line.find('<') == std::string::npos) {
+            bool stable = false;
+            for (int pass = 0; pass < 16; ++pass) {
+                auto repaired = width_repair(html_unescape_once(line));
+                if (repaired == line) {
+                    stable = true;
+                    break;
+                }
+                line = std::move(repaired);
+            }
+            if (!stable)
+                throw std::invalid_argument("SkyReels V2 prompt exceeds the HTML repair limit");
+        } else {
+            line = width_repair(line);
+        }
+        cleaned.append(line);
+        if (end == text.npos)
             break;
-        cleaned = std::move(unescaped);
+        cleaned.push_back('\n');
+        start = end + 1;
     }
-    cleaned = width_repair(cleaned);
     cleaned = html_unescape_once(cleaned);
     cleaned = html_unescape_once(cleaned);
     return collapse_whitespace(cleaned);
