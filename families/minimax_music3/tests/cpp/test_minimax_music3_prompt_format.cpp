@@ -56,6 +56,12 @@ void test_caption_rewrites_special_tags() {
 void test_caption_strips_markdown() {
     check_equal(clean_caption("## Heading"), "Heading", "atx heading");
     check_equal(clean_caption("- item"), "item", "bullet");
+    const std::string long_word(65536, 'a');
+    check_equal(clean_caption("**" + long_word + "**"), long_word, "long emphasized content");
+    const std::string nested(32768, '*');
+    check_equal(clean_caption(nested + long_word + nested), long_word, "nested emphasis");
+    check_equal(normalize_lyrics("[" + long_word + "]"), "[start]\n[" + long_word + "]",
+                "long structure tag");
     check_equal(clean_caption("**bold**"), "bold", "bold");
     check_equal(clean_caption("*italic*"), "italic", "italic");
     check_equal(clean_caption("a\n\n\nb"), "a\nb", "blank runs collapse");

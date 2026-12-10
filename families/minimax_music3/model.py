@@ -241,8 +241,8 @@ class _MiniMaxMusic3Model:
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one family-owned MiniMax-Music3 audio-generation bundle."""
-    if request.task != "audio_generation":
-        raise ValueError("minimax_music3 supports only task=audio_generation")
+    if request.task not in {"text_to_audio", "audio_generation"}:
+        raise ValueError("minimax_music3 supports text_to_audio and the legacy audio_generation selector")
     if request.precision != "bf16":
         raise ValueError("MiniMax-Music3 requires precision=bf16")
     if request.backend != "trt":
