@@ -27,7 +27,7 @@ const internal::ConfigField fields[] = {
     {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
      "Override the checkpoint end token. Negative selects the checkpoint default."},
     {"generation_mode", ConfigKind::String, std::string_view("auto"),
-     "Autoregressive decoding (auto, ar, autoregressive)."},
+     "Autoregressive decoding (auto, raw, ar, autoregressive)."},
     {"repetition_penalty", ConfigKind::F64, 1.0,
      "Accepted for compatibility. This native sampler does not apply a repetition penalty."},
 };
@@ -63,7 +63,7 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
     if (number("repetition_penalty", std::numeric_limits<float>::max()) <= 0)
         throw internal::ConfigError("repetition_penalty must be positive");
     const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
-    if (mode != "auto" && mode != "ar" && mode != "autoregressive")
+    if (mode != "auto" && mode != "ar" && mode != "raw" && mode != "autoregressive")
         throw internal::ConfigError("Lance supports autoregressive generation");
     return cfg;
 }
