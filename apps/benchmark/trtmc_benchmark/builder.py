@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -42,6 +42,7 @@ class BundlePreparation:
     # Core build provenance reported by `trtmc inspect`; None when not inspected
     # or when the bundle records none.
     provenance: Mapping[str, Any] | None = None
+    compatible_primary: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -55,6 +56,7 @@ class BundlePreparation:
             "stderr_log": str(self.stderr_log) if self.stderr_log else None,
             "build_identity": self.build_identity,
             "provenance": self.provenance,
+            **({"bundle_primary_task": self.compatible_primary} if self.compatible_primary else {}),
             "included_in_performance_metrics": False,
         }
 
@@ -109,7 +111,7 @@ class BundleBuilder:
                 case.with_values(bundle_is_explicit=True) if key[1] in explicit_bundles else case
             )
 
-        replacements: dict[tuple[Path, Path], Path] = {}
+        replacements: dict[tuple[Path, Path], tuple[Path, str | None]] = {}
         records: list[BundlePreparation] = []
         for key, grouped in groups.items():
             path, record = self._prepare_group(
@@ -119,18 +121,18 @@ class BundleBuilder:
                 rebuild=rebuild,
                 dry_run=dry_run,
             )
-            replacements[key] = path
+            replacements[key] = (path, record.compatible_primary)
             records.append(record)
 
-        updated = tuple(
-            case.with_values(
-                bundle_path=replacements[
-                    (case.model.manifest_path, case.bundle_path.expanduser().resolve())
-                ]
-            )
-            for case in resolved
-        )
-        return updated, tuple(records)
+        updated = []
+        for case in resolved:
+            path, primary = replacements[(case.model.manifest_path, case.bundle_path.expanduser().resolve())]
+            case = case.with_values(bundle_path=path)
+            if primary:
+                # Keep the worker's physical identity check and select the requested bound Task.
+                case = replace(case, bundle_primary_task=primary, selected_task=case.effective_task)
+            updated.append(case)
+        return tuple(updated), tuple(records)
 
     def _prepare_group(
         self,
@@ -146,14 +148,15 @@ class BundleBuilder:
             case.bundle_is_explicit for case in cases
         )
         if requested.is_file() and not managed and not rebuild:
-            provenance = None
+            provenance, compatible_primary = None, None
             if not dry_run:
-                provenance = _validate_bundle(
-                    requested, model, cases[0].runtime_root, _manifest_checkpoint(model)
+                provenance, compatible_primary = _validate_bundle(
+                    requested, model, cases[0].runtime_root, _manifest_checkpoint(model),
+                    explicit=all(case.bundle_is_explicit for case in cases),
                 )
             return requested, BundlePreparation(
                 model.name, "would_reuse" if dry_run else "reused", requested,
-                provenance=provenance,
+                provenance=provenance, compatible_primary=compatible_primary,
             )
         if requested.is_file() and not managed:
             raise BenchmarkError(
@@ -169,7 +172,7 @@ class BundleBuilder:
         if not rebuild and _matches_receipt(plan):
             provenance = None
             if not dry_run:
-                provenance = _validate_bundle(
+                provenance, _ = _validate_bundle(
                     plan.bundle, model, plan.runtime_root, plan.checkpoint
                 )
             return plan.bundle, BundlePreparation(
@@ -271,7 +274,7 @@ class BundleBuilder:
                 artifacts=(("stdout", stdout_log), ("stderr", stderr_log)),
             )
         try:
-            provenance = _validate_bundle(temporary, plan.model, plan.runtime_root, plan.checkpoint)
+            provenance, _ = _validate_bundle(temporary, plan.model, plan.runtime_root, plan.checkpoint)
         except BenchmarkError:
             temporary.unlink(missing_ok=True)
             raise
@@ -296,8 +299,9 @@ def _validate_bundle(
     model: ModelDescriptor,
     runtime_root: Path | None,
     checkpoint: Mapping[str, str] | None,
-) -> Mapping[str, Any] | None:
-    """Check the bundle's family, Task, and recorded checkpoint; return its build provenance."""
+    *, explicit: bool = False,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Return the build provenance and any explicitly accepted alternate primary Task."""
     # Reuse the public native Bundle reader; do not duplicate its file parser in Python.
     native = runtime_root / "trtmc" if runtime_root is not None else None
     command = (
@@ -321,13 +325,16 @@ def _validate_bundle(
         raise BenchmarkError(f"invalid bundle inspection result for {bundle}") from error
     if provenance is not None and not isinstance(provenance, dict):
         raise BenchmarkError(f"invalid bundle inspection result for {bundle}")
-    if actual != (model.family, model.task):
+    compatible = explicit and actual[1] in model.compatible_bundle_tasks
+    if actual[0] != model.family or (actual[1] != model.task and not compatible):
         raise BenchmarkError(
             f"bundle identity mismatch for {bundle}: expected family {model.family!r} "
             f"and Task {model.task!r}, found family {actual[0]!r} and Task {actual[1]!r}; "
             "rebuild the managed cache with --rebuild, or select a matching explicit bundle"
         )
     recorded = (provenance or {}).get("checkpoint")
+    if compatible and (checkpoint is None or recorded is None):
+        raise BenchmarkError(f"bundle checkpoint identity is required to reuse an alternate Task: {bundle}")
     if checkpoint is not None and recorded is not None and recorded != checkpoint:
         raise BenchmarkError(
             f"bundle checkpoint mismatch for {bundle}: {model.name} pins "
@@ -335,7 +342,7 @@ def _validate_bundle(
             f"{json.dumps(recorded, sort_keys=True)}; rebuild the managed cache with "
             "--rebuild, or select a matching explicit bundle"
         )
-    return provenance
+    return provenance, actual[1] if compatible else None
 
 
 def _manifest_checkpoint(model: ModelDescriptor) -> dict[str, str] | None:
