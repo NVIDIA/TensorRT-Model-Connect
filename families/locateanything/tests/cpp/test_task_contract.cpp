@@ -139,6 +139,38 @@ void check_sparse_vocabulary() {
           "unmapped source bytes do not impose a token-count bound");
 }
 
+void check_splitter_bound() {
+    nlohmann::json vocab = nlohmann::json::object();
+    // Cover every character in the byte encoder alphabet, including its remapped control bytes.
+    for (unsigned cp = 33; cp < 384; ++cp) {
+        std::string symbol;
+        if (cp < 128) {
+            symbol.push_back(static_cast<char>(cp));
+        } else {
+            symbol.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            symbol.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        vocab[symbol] = cp;
+    }
+    auto make = [&](const char* pattern, const char* behavior, bool invert) {
+        nlohmann::json split{{"type", "Split"},
+                             {"pattern", {{"Regex", pattern}}},
+                             {"behavior", behavior},
+                             {"invert", invert}};
+        nlohmann::json document{
+            {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
+            {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", {split}}}}};
+        const auto data = document.dump();
+        return CreateBpeTokenizer(data.data(), data.size());
+    };
+    auto qwen = make(R"([^\r\n\p{L}])", "Isolated", false);
+    check(qwen->max_input_bytes_per_token() == 2, "complete byte-preserving splitter has a bound");
+    auto clip = make(R"(startoftext|\p{L}+|\p{N})", "Removed", true);
+    check(clip->max_input_bytes_per_token() == 0 &&
+              clip->encode(std::string(1000, ' ') + "a") == std::vector<int32_t>{'a'},
+          "removed whitespace must not impose a token-count bound");
+}
+
 void check_processor_recipe() {
     const nlohmann::json original = {{"preprocessor_type", "patchify_chw"},
                                      {"image_token_id", 6},
@@ -316,6 +348,7 @@ void exercise() {
 int main() {
     try {
         check_sparse_vocabulary();
+        check_splitter_bound();
         check_processor_recipe();
         exercise();
         return 0;

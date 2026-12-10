@@ -683,7 +683,9 @@ class BpeTokenizer final : public ITokenizer {
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
 
     bool preserves_source_bytes() const {
-        if (mIsSentencePiece || mIsMetaspace || mNormalizeWhitespace || !mEndOfWordSuffix.empty())
+        // Only the checkpoint's byte-preserving splitter has a source-width bound.
+        if (!mUsePreTokenizer || mPreTokenizerVariant != pretok::Variant::kQwen3 ||
+            mIsSentencePiece || mIsMetaspace || mNormalizeWhitespace || !mEndOfWordSuffix.empty())
             return false;
         for (const auto& symbol : byte_tables().byte_to_utf8)
             if (mTokenToId.find(symbol) == mTokenToId.end())
