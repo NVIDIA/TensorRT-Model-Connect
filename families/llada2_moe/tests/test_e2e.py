@@ -130,7 +130,7 @@ def reference(root, case):
     results = []
     with torch.inference_mode():
         for i, prompt in enumerate(case["prompts"]):
-            if case["use_chat_template"][i]:
+            if case["chat_templates"][i]:
                 messages = []
                 if case["system_prompts"][i]:
                     messages.append(dict(role="system", content=case["system_prompts"][i]))
@@ -151,7 +151,7 @@ def reference(root, case):
                     temperature=0.0,
                     block_length=8,
                     steps=8,
-                    gen_length=case["max_new_tokens"][i],
+                    gen_length=case["token_budgets"][i],
                     threshold=case["thresholds"][i],
                     editing_threshold=0.0 if case["modes"][i] == "speed" else 0.5,
                     max_post_steps=16,
@@ -218,8 +218,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     requests = [
         dict(
             prompt=prompt,
-            max_new_tokens=case["max_new_tokens"][i],
-            use_chat_template=case["use_chat_template"][i],
+            max_new_tokens=case["token_budgets"][i],
+            use_chat_template=case["chat_templates"][i],
             system_prompt=case["system_prompts"][i],
             mode=case["modes"][i],
             threshold=case["thresholds"][i],
@@ -234,6 +234,27 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
     assert actual == expected
+    with evidence_stage("sdk"):
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
+        for i, (req, reference_output) in enumerate(zip(requests, expected, strict=True)):
+            if req["use_chat_template"]:
+                messages = ([{"role": "system", "content": req["system_prompt"]}] if req["system_prompt"] else [])
+                messages.append({"role": "user", "content": req["prompt"]})
+                ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                                    return_dict=True)["input_ids"]
+            else:
+                ids = tokenizer(req["prompt"])["input_ids"]
+            controls = {"max_new_tokens": req["max_new_tokens"], "generation_mode": req["mode"],
+                        "threshold": req["threshold"], "block_length": 8, "temperature": 0.0,
+                        "use_chat_template": req["use_chat_template"], "system_prompt": req["system_prompt"]}
+            fixture = tmp_path / f"sdk-{i}.json"
+            fixture.write_text(json.dumps({"prompt": req["prompt"], "source_ids": ids, "config": controls,
+                                           "target_ids": reference_output["tokens"], "text": reference_output["text"]}))
+            for language in ("c", "cpp"):
+                subprocess.run([str(native_build / "test_llada2_moe_sdk"), str(bundle), str(runtime),
+                                str(fixture), language], check=True, timeout=600)
     with evidence_stage("cli"):
         command = [
             os.environ["TRTMC_BINARY"],
@@ -244,7 +265,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--prompt",
             case["prompts"][0],
             "--max-new-tokens",
-            str(case["max_new_tokens"][0]),
+            str(case["token_budgets"][0]),
             "--temperature",
             "0",
             "--use-chat-template",

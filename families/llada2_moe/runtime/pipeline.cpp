@@ -21,7 +21,8 @@ std::vector<float> floats(const TensorMap& map, const std::string& name,
                           const std::vector<std::int64_t>& shape) {
     const auto i = map.find(name);
     if (i == map.end() || !i->second.data || i->second.dtype != DType::kFloat32 ||
-        i->second.shape != shape)
+        i->second.shape != shape ||
+        reinterpret_cast<std::uintptr_t>(i->second.data) % alignof(float))
         throw std::runtime_error("llada2_moe invalid engine output " + name);
     const auto* p = static_cast<const float*>(i->second.data);
     std::vector<float> result(p, p + i->second.numel());
@@ -29,8 +30,8 @@ std::vector<float> floats(const TensorMap& map, const std::string& name,
         throw std::runtime_error("llada2_moe nonfinite engine output");
     return result;
 }
-void utf8(const std::string& s) {
-    if (s.size() > 16384)
+void utf8(std::string_view s) {
+    if ((!s.empty() && !s.data()) || s.size() > 16384)
         throw std::invalid_argument("llada2_moe input exceeds its text profile");
     int32_t cursor = 0;
     while (cursor < static_cast<int32_t>(s.size())) {
@@ -46,8 +47,8 @@ std::string chat(const std::string& prompt, const std::string& system) {
            "detailed thinking off<|role_end|><role>HUMAN</role>" + prompt +
            "<|role_end|><role>ASSISTANT</role>";
 }
-Pipeline::Pipeline(Modules modules, BpeTokenizer tokenizer)
-    : modules_(std::move(modules)), tokenizer_(std::move(tokenizer)) {
+Pipeline::Pipeline(Modules modules, BpeTokenizer tokenizer, std::string primary)
+    : primary_(std::move(primary)), modules_(std::move(modules)), tokenizer_(std::move(tokenizer)) {
     if (modules_.size() != 3)
         throw std::invalid_argument("llada2_moe requires three engines");
     for (const auto& m : modules_)
@@ -80,6 +81,7 @@ Pipeline::Prediction Pipeline::predict(std::vector<std::int32_t>& ids) {
     auto confidence = floats(output, "confidence", {1, 8, 1});
     const auto it = output.find("tokens");
     if (it == output.end() || !it->second.data || it->second.dtype != DType::kInt32 ||
+        reinterpret_cast<std::uintptr_t>(it->second.data) % alignof(int32_t) ||
         it->second.shape != std::vector<std::int64_t>{1, 8, 1})
         throw std::runtime_error("llada2_moe invalid token output");
     const auto* ptr = static_cast<const std::int32_t*>(it->second.data);
@@ -89,7 +91,30 @@ Pipeline::Prediction Pipeline::predict(std::vector<std::int32_t>& ids) {
             throw std::runtime_error("llada2_moe invalid sampled token or confidence");
     return {std::move(tokens), std::move(confidence)};
 }
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& c) {
+namespace {
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, int64_t{128}, "Number of suffix tokens, from 1 to 128."},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Block diffusion mode: auto, quality, or speed."},
+    {"threshold", ConfigKind::F64, -1.0,
+     "Confidence for transferring a token. -1 selects the mode default."},
+    {"block_length", ConfigKind::I64, int64_t{8},
+     "Eight tokens per block. Zero selects the same default."},
+    {"use_chat_template", ConfigKind::Bool, false,
+     "Apply the bundled single-user chat format to a UTF-8 prefix."},
+    {"system_prompt", ConfigKind::String, std::string_view{}, "Optional chat system message."},
+    {"temperature", ConfigKind::F64, 1.0, "Greedy diffusion accepts 0 or 1."},
+    {"top_k", ConfigKind::I64, int64_t{1}, "Greedy selection requires 1."},
+    {"top_p", ConfigKind::F64, 1.0, "Greedy selection requires 1."},
+    {"min_p", ConfigKind::F64, 0.0, "Greedy selection requires 0."},
+    {"repetition_penalty", ConfigKind::F64, 1.0, "The unmodified distribution requires 1."},
+    {"seed", ConfigKind::I64, int64_t{-1},
+     "Accepted for compatibility with deterministic greedy decoding."},
+    {"eos_token_id", ConfigKind::I64, int64_t{-1}, "Use -1 or the checkpoint end token 156892."},
+};
+
+void validate_controls(const TextGenerationConfig& c) {
     if (c.max_new_tokens < 1 || c.max_new_tokens > 128 ||
         (c.temperature != 0 && c.temperature != 1) || c.top_k != 1 || c.top_p != 1 ||
         c.min_p != 0 || c.repetition_penalty != 1 || c.seed < -1 ||
@@ -106,12 +131,86 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
          (c.confidence_threshold < 0 || c.confidence_threshold > 1)))
         throw std::invalid_argument("llada2_moe supports greedy block diffusion, eight-token "
                                     "blocks and 1-128 output tokens");
+}
+
+TextGenerationConfig controls(internal::ConfigView options) {
+    internal::validate_config(fields, options);
+    TextGenerationConfig c;
+    auto integer = [&](std::string_view key) {
+        const auto v = *internal::config_get<int64_t>(options, fields, key);
+        if (v < INT32_MIN || v > INT32_MAX)
+            throw internal::ConfigError(std::string(key) + " must fit int32");
+        return static_cast<int32_t>(v);
+    };
+    auto number = [&](std::string_view key) {
+        return *internal::config_get<double>(options, fields, key);
+    };
+    auto text = [&](std::string_view key) {
+        return *internal::config_get<std::string_view>(options, fields, key);
+    };
+    const auto threshold = number("threshold"), temperature = number("temperature");
+    if (threshold > 0 && static_cast<float>(threshold) == 0.0F)
+        throw internal::ConfigError("llada2_moe confidence threshold is too small for float32");
+    if ((!std::isfinite(threshold) || (threshold != -1 && (threshold < 0 || threshold > 1))) ||
+        (temperature != 0 && temperature != 1) || number("min_p") != 0 || number("top_p") != 1 ||
+        number("repetition_penalty") != 1)
+        throw internal::ConfigError(
+            "llada2_moe requires greedy diffusion and a confidence in [0,1] or -1");
+    c.max_new_tokens = integer("max_new_tokens");
+    c.top_k = integer("top_k");
+    c.block_length = integer("block_length");
+    c.eos_token_id = integer("eos_token_id");
+    c.seed = integer("seed");
+    c.temperature = static_cast<float>(temperature);
+    c.confidence_threshold = static_cast<float>(threshold);
+    const auto mode = text("generation_mode");
+    if (mode != "auto" && mode != "quality" && mode != "speed")
+        throw internal::ConfigError("llada2_moe unknown generation mode");
+    c.text_generation_mode = mode;
+    c.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    const auto system = text("system_prompt");
+    utf8(system);
+    c.system_prompt = system;
+    validate_controls(c);
+    return c;
+}
+} // namespace
+
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+
+TextResult Pipeline::run(const internal::TextContinuationRequest& request,
+                         internal::ConfigView options) {
+    const auto c = controls(options);
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("missing llada2_moe UTF-8 prefix");
+        utf8(*text);
+        return generate(std::string(*text), c);
+    }
+    const auto ids = std::get<Span<const int32_t>>(request.prefix);
+    if (c.use_chat_template || !c.system_prompt.empty())
+        throw internal::ConfigError("supply fully framed llada2_moe token IDs");
+    if (ids.empty() || ids.size() > 32 || !ids.data() ||
+        reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t))
+        throw std::invalid_argument("llada2_moe requires 1-32 aligned prefix IDs");
+    return continue_ids({ids.begin(), ids.end()}, c);
+}
+
+TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& c) {
+    validate_controls(c);
     utf8(prompt);
     utf8(c.system_prompt);
-    const auto input = c.use_chat_template ? chat(prompt, c.system_prompt) : prompt;
-    auto ids = tokenizer_.encode(input);
-    if (ids.empty() || ids.size() > 32)
-        throw std::invalid_argument("llada2_moe requires 1-32 prompt tokens");
+    return continue_ids(
+        tokenizer_.encode(c.use_chat_template ? chat(prompt, c.system_prompt) : prompt), c);
+}
+
+TextResult Pipeline::continue_ids(std::vector<int32_t> ids, const TextGenerationConfig& c) {
+    if (ids.empty() || ids.size() > 32 ||
+        std::any_of(ids.begin(), ids.end(), [](int32_t id) { return id < 0 || id >= 157184; }))
+        throw std::invalid_argument("llada2_moe requires 1-32 in-vocabulary prompt tokens");
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto prompt_length = ids.size();
     const auto total = ((prompt_length + static_cast<std::size_t>(c.max_new_tokens) + 7) / 8) * 8;
     ids.resize(total, 156895);
