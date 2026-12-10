@@ -32,18 +32,18 @@ double pillow_bilinear(double value) {
     return value < 1.0 ? 1.0 - value : 0.0;
 }
 
-std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size) {
+std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size,
+                                         std::int32_t offset, std::int32_t count) {
     const double scale = static_cast<double>(input_size) / output_size;
     const double filter_scale = std::max(scale, 1.0);
     const double support = filter_scale;
     const double inverse_filter_scale = 1.0 / filter_scale;
-    std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
-    for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
-        const double center = (static_cast<double>(output_index) + 0.5) * scale;
-        const auto first =
-            std::max<std::int32_t>(0, static_cast<std::int32_t>(center - support + 0.5));
+    std::vector<PillowSpan> plan(static_cast<std::size_t>(count));
+    for (std::int32_t output_index = 0; output_index < count; ++output_index) {
+        const double center = (static_cast<double>(offset + output_index) + 0.5) * scale;
+        const auto first = static_cast<std::int32_t>(std::max(0.0, center - support + 0.5));
         const auto end =
-            std::min<std::int32_t>(input_size, static_cast<std::int32_t>(center + support + 0.5));
+            static_cast<std::int32_t>(std::min<double>(input_size, center + support + 0.5));
         if (end <= first)
             throw std::runtime_error("mobilevitv2 Pillow resize produced empty support");
 
@@ -74,12 +74,12 @@ std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t o
     return plan;
 }
 
-std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
+std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
                                const PillowSpan& span) {
     std::int64_t sum = kPillowRounding;
     for (std::size_t index = 0; index < span.weights.size(); ++index) {
         sum += static_cast<std::int64_t>(
-                   source[(span.first + static_cast<std::int32_t>(index)) * stride]) *
+                   source[(static_cast<std::size_t>(span.first) + index) * stride]) *
                span.weights[index];
     }
     if (sum <= 0)
@@ -87,39 +87,51 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::int32_t stride,
     return static_cast<std::uint8_t>(std::min<std::int64_t>(sum >> kPillowPrecisionBits, 255));
 }
 
-std::vector<float> resize_pillow_bilinear(const float* source, std::int32_t input_h,
-                                          std::int32_t input_w, std::int32_t output_h,
-                                          std::int32_t output_w) {
+std::vector<float> resize_center_crop(const float* source, std::int32_t input_h,
+                                      std::int32_t input_w, Mobilevitv2ResizeShape shape,
+                                      const Mobilevitv2PreprocessConfig& config) {
+    const std::int32_t crop_h = config.input_image_h;
+    const std::int32_t crop_w = config.input_image_w;
+    const std::int32_t crop_y = (shape.height - crop_h) / 2;
+    const std::int32_t crop_x = (shape.width - crop_w) / 2;
+
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
+        if (!std::isfinite(value))
+            throw std::invalid_argument("mobilevitv2 source pixels must be finite");
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
     });
 
-    const auto horizontal_plan = make_pillow_plan(input_w, output_w);
-    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < input_h; ++y) {
-        for (std::int32_t x = 0; x < output_w; ++x) {
+    // The filter coordinates still refer to the full resized image. Evaluate only the
+    // columns and rows needed by the crop, keeping Pillow's byte rounding between passes.
+    const auto horizontal_plan = make_pillow_plan(input_w, shape.width, crop_x, crop_w);
+    auto vertical_plan = make_pillow_plan(input_h, shape.height, crop_y, crop_h);
+    const auto first_row = vertical_plan.front().first;
+    const auto& last_span = vertical_plan.back();
+    const auto end_row = last_span.first + static_cast<std::int32_t>(last_span.weights.size());
+    const auto row_stride = static_cast<std::size_t>(crop_w) * 3U;
+    std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(end_row - first_row) *
+                                         row_stride);
+    for (std::int32_t y = first_row; y < end_row; ++y) {
+        for (std::int32_t x = 0; x < crop_w; ++x) {
             const auto& span = horizontal_plan[static_cast<std::size_t>(x)];
             for (std::int32_t channel = 0; channel < 3; ++channel) {
                 const auto source_offset = static_cast<std::size_t>(y) * input_w * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
+                const auto target = static_cast<std::size_t>(y - first_row) * row_stride +
+                                    static_cast<std::size_t>(x) * 3U + channel;
                 horizontal[target] = apply_pillow_span(input.data() + source_offset, 3, span);
             }
         }
     }
 
-    const auto vertical_plan = make_pillow_plan(input_h, output_h);
-    std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
-    for (std::int32_t y = 0; y < output_h; ++y) {
-        const auto& span = vertical_plan[static_cast<std::size_t>(y)];
-        for (std::int32_t x = 0; x < output_w; ++x) {
-            for (std::int32_t channel = 0; channel < 3; ++channel) {
-                const auto source_offset = static_cast<std::size_t>(x) * 3U + channel;
-                const auto target = (static_cast<std::size_t>(y) * output_w + x) * 3U + channel;
-                output[target] = static_cast<float>(apply_pillow_span(
-                                     horizontal.data() + source_offset, output_w * 3, span)) /
-                                 255.0F;
-            }
+    std::vector<float> output(static_cast<std::size_t>(crop_h) * row_stride);
+    for (std::int32_t y = 0; y < crop_h; ++y) {
+        auto& span = vertical_plan[static_cast<std::size_t>(y)];
+        span.first -= first_row;
+        for (std::size_t column = 0; column < row_stride; ++column) {
+            const auto value = apply_pillow_span(horizontal.data() + column, row_stride, span);
+            output[static_cast<std::size_t>(y) * row_stride + column] =
+                static_cast<float>(value) / 255.0F;
         }
     }
     return output;
@@ -155,8 +167,10 @@ Mobilevitv2ResizeShape compute_mobilevitv2_resize_shape(std::int32_t image_heigh
     const std::int32_t target = config.shortest_edge;
     const std::int32_t shortest = std::min(image_height, image_width);
     const std::int32_t longest = std::max(image_height, image_width);
-    const auto scaled =
-        static_cast<std::int32_t>(static_cast<std::int64_t>(target) * longest / shortest);
+    const auto scaled_length = static_cast<std::int64_t>(target) * longest / shortest;
+    if (scaled_length > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("mobilevitv2 resized dimension exceeds int32 range");
+    const auto scaled = static_cast<std::int32_t>(scaled_length);
     if (image_height <= image_width)
         return {target, scaled};
     return {scaled, target};
@@ -185,17 +199,12 @@ std::vector<float> preprocess_mobilevitv2_image(const float* image_pixels,
     validate(config);
 
     const auto shape = compute_mobilevitv2_resize_shape(image_height, image_width, config);
-    const auto resized =
-        resize_pillow_bilinear(image_pixels, image_height, image_width, shape.height, shape.width);
-
-    const std::int32_t crop_y = (shape.height - config.input_image_h) / 2;
-    const std::int32_t crop_x = (shape.width - config.input_image_w) / 2;
+    const auto resized = resize_center_crop(image_pixels, image_height, image_width, shape, config);
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> pixel_values(3U * plane);
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source =
-                static_cast<std::size_t>(((crop_y + y) * shape.width + crop_x + x) * 3);
+            const auto source = (static_cast<std::size_t>(y) * config.input_image_w + x) * 3U;
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +
