@@ -13,14 +13,12 @@ def _build_probe(target):
     root = Path(
         os.environ.get("TRTMC_NATIVE_BUILD_DIR", os.environ.get("TRTMC_RUNTIME_ROOT", "build"))
     ).resolve()
-    assert (root / "CMakeCache.txt").is_file(), (
-        "configure TRTMC_NATIVE_BUILD_DIR with TRTMC_BUILD_TESTS=ON before running Laya tests"
-    )
-    subprocess.run(
-        ["cmake", "--build", str(root), "--parallel", "8", "--target", target], check=True
-    )
+    if (root / "CMakeCache.txt").is_file() and os.access(root, os.W_OK):
+        subprocess.run(
+            ["cmake", "--build", str(root), "--parallel", "8", "--target", target], check=True
+        )
     probe = root / target
-    assert probe.is_file(), f"native build did not produce {target}"
+    assert probe.is_file() and os.access(probe, os.X_OK), f"missing executable {probe}"
     return probe
 
 
@@ -32,6 +30,11 @@ def laya_engine_probe():
 @pytest.fixture(scope="session")
 def laya_task_probe():
     return _build_probe("laya_task_probe")
+
+
+@pytest.fixture(scope="session")
+def laya_sdk_probe():
+    return _build_probe("laya_sdk_probe")
 
 
 @pytest.fixture(scope="session")

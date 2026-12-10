@@ -5,6 +5,7 @@
 #include "trtmc/internal/cli.h"
 
 #include "trtmc/bundle.h"
+#include "trtmc/decision.hpp"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/task.h"
 
@@ -20,20 +21,30 @@ extern "C" int trtmc_family_cli_v1(const char* handler, const char* values_json,
         if (std::string(handler) != "decide")
             throw std::invalid_argument("unknown Laya command");
         const auto values = nlohmann::json::parse(values_json);
-        trtmc::BundleReader reader(values.at("bundle").get<std::string>());
+        const auto bundle = values.at("bundle").get<std::string>();
+        trtmc::BundleReader reader(bundle);
         if (reader.info().family != "laya")
             throw std::invalid_argument("Laya command requires a laya bundle");
-        auto loaded = trtmc::load_task(
-            reader, values.value("runtime_root", std::string(default_runtime_root)));
-        auto* model = dynamic_cast<trtmc::IStructuredDecision*>(loaded.get());
-        if (!model)
-            throw std::runtime_error("Laya bundle lacks the structured-decision interface");
         std::ifstream file(values.at("record").get<std::string>());
         if (!file)
             throw std::invalid_argument("cannot read Laya record");
-        trtmc::StructuredDecisionRequest request;
-        request.document = std::string(std::istreambuf_iterator<char>(file), {});
-        const auto response = model->decide(request).document + '\n';
+        const std::string document(std::istreambuf_iterator<char>(file), {});
+        const auto runtime_root = values.value("runtime_root", std::string(default_runtime_root));
+        std::string response;
+        if (reader.info().task == trtmc::IStructuredDecision::kTask) {
+            auto loaded = trtmc::load_task(reader, runtime_root);
+            auto* model = dynamic_cast<trtmc::IStructuredDecision*>(loaded.get());
+            if (!model)
+                throw std::runtime_error("Laya bundle lacks the structured-decision interface");
+            response = model->decide({document, {}, {}, -1}).document;
+        } else {
+            trtmc::LoadOptions options;
+            options.runtime_root = runtime_root;
+            auto model = trtmc::Model::load(bundle, options);
+            const auto result = model.task<trtmc::DecisionRecordToScoredAnswers>().run({document});
+            response = result.document();
+        }
+        response.push_back('\n');
         output(context, response.data(), response.size());
         return 0;
     } catch (const std::exception& exception) {

@@ -154,6 +154,12 @@ def test_e2e(case_name, manifest, case, request, tmp_path):
     from laya.common import collate_items, temp_bucket
 
     probe = request.getfixturevalue("laya_task_probe")
+    sdk = request.getfixturevalue("laya_sdk_probe")
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc")).resolve()
+    if not binary.is_file() and "TRTMC_BINARY" not in os.environ:
+        binary = sdk.parent / "trtmc"
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI {binary}"
     bundle, reference_agent = request.getfixturevalue("laya_models")(manifest["name"])
     fixture = ROOT / case["inputs"]["document_path"]
     record = json.loads(fixture.read_text())
@@ -223,4 +229,19 @@ def test_e2e(case_name, manifest, case, request, tmp_path):
               "expected": int(np.argmax(probabilities)), "passed": True}],
         )
     compare_native_response(result, reference, internal)
+    public = json.loads(
+        subprocess.check_output([str(sdk), str(bundle), str(runtime), str(fixture)], text=True)
+    )
+    assert public["scores"] == result["scores"]
+    assert public["response"] == result["response"]
+    assert public["input_tokens"] == reference["usage"]["input_tokens"]
+    cli = json.loads(
+        subprocess.check_output(
+            [str(binary), "laya", "decide", str(bundle), "--runtime-root", str(runtime),
+             "--record", str(fixture)],
+            text=True,
+        )
+    )
+    assert cli == public["response"]
+    (tmp_path / "sdk.json").write_text(json.dumps(public, indent=2))
     (tmp_path / "native.json").write_text(json.dumps(native, indent=2))

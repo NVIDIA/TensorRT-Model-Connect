@@ -76,12 +76,14 @@ to typed-decisions. The default for unidentified text is `english`, configurable
 through the record's `default` field. Automatic routing follows the released
 heuristic; callers that know the language can supply it explicitly.
 
-For C++ integration, load the bundle with `trtmc::load_task`, obtain
-`trtmc::IStructuredDecision`, and pass a JSON document in
-`StructuredDecisionRequest`. Both single-variant and router bundles use this
-same Task API. Laya accepts text and JSON state; image/video tensors are
-rejected. SDK integrations and Python callbacks are outside this native
-inference interface.
+The English, multilingual, typed-decisions and router bundles expose the same
+record-only Task, `decision_record_to_scored_answers`. Pass the original JSON
+record to `model.task<trtmc::DecisionRecordToScoredAnswers>().run({record})`.
+The owned result contains the full response document, input-token count and
+ordered question scores, including the original option IDs, calibrated logits
+and probabilities. Router responses retain the selected variant and routing
+metadata. The family-owned `laya decide` command also reads existing
+`structured_decision` bundles.
 
 ## Validation
 
