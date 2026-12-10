@@ -599,11 +599,16 @@ def test_audio_contract_helpers_are_strict() -> None:
         "nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps",
         "openai/whisper-large-v3-turbo",
     }
+    intelligibility = json.loads(
+        (Path(__file__).parents[1] / "reference" / "intelligibility.json").read_text(encoding="utf-8")
+    )
+    assert intelligibility["suite"] == "seedtts-en-200"
+    assert intelligibility["gate"] == {"margin": 2.0, "relative_margin": 0.10}
     for _, manifest, _ in CASES.values():
         assert {
             dependency["repo_id"] for dependency in manifest["hf_dependencies"]
         } == expected_dependencies
-        assert _asr_dependency(manifest)[0] == "openai/whisper-large-v3-turbo"
+        assert _asr_dependency(manifest)[0] == intelligibility["asr_model"]
 
 
 def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:

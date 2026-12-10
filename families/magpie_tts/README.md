@@ -32,6 +32,10 @@ Existing `audio_generation` bundles retain their original CLI and support
 the two public Tasks. The `trtmc generate-audio` command writes a WAV file
 for ordinary synthesis and raw Float32 PCM for `--stream true`.
 
+The [intelligibility contract](reference/intelligibility.json) selects the
+200 English SeedTTS sentences, the Whisper checkpoint revision, and the
+corpus word error rate gate for qualification.
+
 ## Decoding
 
 Keep the default `greedy: false` in `runtime.json` (top-k sampling,
