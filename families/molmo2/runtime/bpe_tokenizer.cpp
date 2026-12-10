@@ -661,6 +661,11 @@ class BpeTokenizer final : public ITokenizer {
             (mPreTokenizerVariant != pretok::Variant::kQwen3 &&
              mPreTokenizerVariant != pretok::Variant::kGpt2))
             return;
+        if (!mEndOfWordSuffix.empty())
+            return;
+        for (const auto& merge : mMergeRank)
+            if (mTokenToId.find(merge.first.first + merge.first.second) == mTokenToId.end())
+                return;
         for (const auto& byte : byte_tables().byte_to_utf8)
             if (mTokenToId.find(byte) == mTokenToId.end())
                 return;
