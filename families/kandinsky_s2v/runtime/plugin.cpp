@@ -30,9 +30,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("kandinsky_s2v bundle declares an unsupported task");
     const auto raw = trtmc::kandinsky_s2v::section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(raw.begin(), raw.end());
-    trtmc::kandinsky_s2v::RuntimeConfig runtime{config.at("hidden_size").get<std::int32_t>(),
-                                        config.at("vocab_size").get<std::int32_t>(),
-                                        config.at("max_sequence_length").get<std::int32_t>()};
+    trtmc::kandinsky_s2v::RuntimeConfig runtime{
+        config.at("hidden_size").get<std::int32_t>(), config.at("vocab_size").get<std::int32_t>(),
+        config.at("max_sequence_length").get<std::int32_t>()};
     const auto plan = trtmc::kandinsky_s2v::section(context.reader, "model.plan");
     auto engine =
         context.backend.create_module(plan.data(), plan.size(), trtmc::ModuleCreateOptions{});

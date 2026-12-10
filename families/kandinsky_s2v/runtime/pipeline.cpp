@@ -15,7 +15,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, RuntimeConfig config)
     : engine_(std::move(engine)), config_(config) {
     if (!engine_ || !engine_->ok() || config_.hidden_size <= 0 || config_.vocab_size <= 0 ||
         config_.max_sequence_length <= 0)
-        throw std::invalid_argument("kandinsky_s2v requires a valid engine and positive dimensions");
+        throw std::invalid_argument(
+            "kandinsky_s2v requires a valid engine and positive dimensions");
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
@@ -31,10 +32,12 @@ internal::TokenFeaturesResult Pipeline::run(const internal::TextToTokenFeaturesR
         throw std::invalid_argument("kandinsky_s2v checkpoint has no tokenizer; provide token IDs");
     if (source->empty() || source->data() == nullptr ||
         source->size() > static_cast<std::size_t>(config_.max_sequence_length))
-        throw std::invalid_argument("kandinsky_s2v token count is outside the built sequence profile");
+        throw std::invalid_argument(
+            "kandinsky_s2v token count is outside the built sequence profile");
     for (const auto id : *source) {
         if (id < 0 || id >= config_.vocab_size)
-            throw std::invalid_argument("kandinsky_s2v token ID is outside the checkpoint vocabulary");
+            throw std::invalid_argument(
+                "kandinsky_s2v token ID is outside the checkpoint vocabulary");
     }
     std::vector<std::int32_t> ids(source->begin(), source->end());
     std::vector<std::int32_t> positions(ids.size());
