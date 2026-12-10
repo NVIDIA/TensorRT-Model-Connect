@@ -380,9 +380,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("native"):
         command = [str(native_build / "glm4v_moe_e2e"), str(bundle), str(runtime), str(inputs)]
         # Prefix replay reads the full checkpoint-scale plan set for every token.
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
-        actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
+        result = subprocess.run(command, capture_output=True, text=True, timeout=7200)
+        assert result.returncode == 0, result.stderr
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
     assert actual == expected
     path = tmp_path / "image.png"
     Image.fromarray(images[0]).save(path)

@@ -38,7 +38,9 @@ sharding are outside this profile.
 The bundle contains 49 plans: vision, multimodal embedding, one per decoder
 layer and the final normalization and language head. The native pipeline reads
 and loads one plan at a time, then recomputes the prefix for each output token.
-This bounds device memory independently of total checkpoint size. Plan loading
+This bounds device memory independently of total checkpoint size. Within each
+MoE layer, the graph computes expert activations with the packed expert weights
+and gathers the selected outputs for each token. Plan loading
 and storage bandwidth can dominate latency. The builder limits tactic workspace
 to 4 GiB; provision local storage for the checkpoint, staged plans and bundle.
 All tensor arithmetic executes through TensorRT.

@@ -36,14 +36,20 @@ def moe(g, x, p, c, debug=False):
                 for i in range(experts)
             ]
         )
-        weight = g.n.add_gather(g.constant(stack), indices, 0).get_output(0)
-        return g.matmul(value, weight, transpose=True)
+        return g.matmul(value, g.constant(stack), transpose=True)
 
-    features = g.reshape(flat, (-1, 1, 1, hidden))
-    gate, up = projection(features, "gate_proj"), projection(features, "up_proj")
-    value = projection(g.mul(g.silu(gate), up), "down_proj")
+    # Keep weights expert-major. Gather activations so each token does not
+    # materialize a copy of the full matrices for its selected experts.
+    gate, up = projection(x, "gate_proj"), projection(x, "up_proj")
+    outputs = projection(g.mul(g.silu(gate), up), "down_proj")
+    by_token = g.transpose(outputs, (1, 0, 2))
+    gather = g.n.add_gather_v2(
+        by_token, g.reshape(indices, (-1, topk, 1)), trt.GatherMode.ND
+    )
+    gather.num_elementwise_dims = 1
+    selected = g.reshape(gather.get_output(0), (-1, topk, 1, hidden))
     # The selected original grouped backend multiplies and reduces in FP32.
-    value = g.mul(g.cast(value, trt.float32), g.reshape(weights, (-1, topk, 1, 1)))
+    value = g.mul(g.cast(selected, trt.float32), g.reshape(weights, (-1, topk, 1, 1)))
     out = g.n.add_reduce(value, trt.ReduceOperation.SUM, 2, False).get_output(0)
     if debug:
         g.output(out, "routed_sum")

@@ -72,7 +72,7 @@ def test_grouped_expert_reduction_stays_fp32():
     hidden = network.add_input("hidden", trt.bfloat16, (1, -1, 64))
     graph.output(moe(graph, hidden, p, c, debug=True), "mixed_hidden")
     profile = builder.create_optimization_profile()
-    profile.set_shape("hidden", (1, 1, 64), (1, 11, 64), (1, 16, 64))
+    profile.set_shape("hidden", (1, 1, 64), (1, 11, 64), (1, 128, 64))
     options = builder.create_builder_config()
     options.clear_flag(trt.BuilderFlag.TF32)
     options.add_optimization_profile(profile)
@@ -94,11 +94,14 @@ def test_grouped_expert_reduction_stays_fp32():
             assert value.dtype == torch.float32
             captured["sum"] = value.detach().cpu().clone()
 
-    for length in (1, 11, 3, 1):
+    for length in (1, 11, 3, 128, 1):
         inputs = (
             torch.linspace(0.25, 2.25, 64).reshape(1, 1, 64)
             + torch.arange(length).reshape(1, length, 1) / 32
         ).bfloat16()
+        if length == 128:
+            # Neighboring tokens select different experts at the profile limit.
+            inputs[:, 1::2, 0].neg_()
         captured.clear()
         previous_profile = sys.getprofile()
         sys.setprofile(observe)
