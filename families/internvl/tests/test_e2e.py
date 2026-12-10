@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import string
+import struct
 import tempfile
 import subprocess
 from pathlib import Path
@@ -114,21 +115,36 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+def _runtime(manifest: dict) -> tuple[Path, Path, dict[str, Path]]:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
-    helper = native_build / "test_internvl_sdk"
-    targets = [helper.name]
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+
+    def locate(name: str) -> Path:
+        if configured:
+            return native_build / name
+        for root in (runtime_root, native_build):
+            candidate = root / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        return runtime_root / name
+
+    clients = {language: locate(f"test_internvl_sdk_{language}") for language in ("c", "cpp")}
+    targets = [client.name for client in clients.values()]
     if explicit := os.environ.get("TRTMC_BINARY"):
-        binary = Path(explicit).resolve()
+        path = Path(explicit)
+        if not path.is_file() and "/" not in explicit:
+            path = Path(shutil.which(explicit) or explicit)
+        binary = path.resolve()
+        assert binary.is_file() and os.access(binary, os.X_OK), f"missing executable: {binary}"
     elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
         binary = runtime_root / "trtmc"
     else:
-        binary = native_build / "trtmc"
+        binary = locate("trtmc")
         targets.append("trtmc")
-    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+    if configured:
         subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
-    for executable in (binary, helper):
+    for executable in (binary, *clients.values()):
         assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
@@ -139,7 +155,24 @@ def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return binary, runtime_root, helper
+    return binary, runtime_root, clients
+
+
+def _sdk_command(language: str, binary: Path, bundle: Path, runtime_root: Path,
+                 fixture: dict, fixture_path: Path) -> list[str]:
+    if language == "cpp":
+        fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+        return [str(binary), str(bundle), str(runtime_root), str(fixture_path)]
+    prefix = np.asarray(fixture.get("source_ids", []), dtype=np.int32)
+    ids = np.asarray(fixture["token_ids"], dtype=np.int32)
+    prompt, text = fixture["prompt"].encode(), fixture["text"].encode()
+    data = fixture_path.with_suffix(".bin")
+    data.write_bytes(struct.pack("=5I", len(prefix), len(ids), len(prompt), len(text), fixture["max_new_tokens"])
+                     + prefix.tobytes() + ids.tobytes() + prompt + text)
+    command = [str(binary), str(bundle), str(runtime_root), str(data)]
+    if "image" in fixture:
+        command.append(fixture["image"])
+    return command
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -556,9 +589,8 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         receipts = []
         for index, fixture in enumerate(fixtures):
             fixture_file = tmp_path / f"sdk-{index}.json"
-            fixture_file.write_text(json.dumps(fixture))
             for language in ("c", "cpp"):
-                completed = _run_process([str(sdk), str(bundle), str(runtime_root), str(fixture_file), language],
+                completed = _run_process(_sdk_command(language, sdk[language], bundle, runtime_root, fixture, fixture_file),
                                          runtime_root, bundle, manifest, case)
                 receipts.append({"language": language, "kind": "image" if "image" in fixture else "raw",
                                  "text": fixture["text"], "token_ids": fixture["token_ids"], "argv": completed.args})
