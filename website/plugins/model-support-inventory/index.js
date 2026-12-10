@@ -297,12 +297,24 @@ function profileFromManifest(repoRoot, family, filePath) {
   if (!task) throw new Error(`${filePath} declares unknown task ${manifest.task}`);
   const tasks = new Set([manifest.task]);
   for (const testcase of Array.isArray(manifest.testcases) ? manifest.testcases : []) {
-    if (!Object.hasOwn(testcase, 'selected_task')) continue;
-    const selected = testcase.selected_task;
-    if (typeof selected !== 'string' || !Object.hasOwn(TASKS, selected)) {
-      throw new Error(`${filePath} declares unknown selected_task ${selected}`);
+    if (Object.hasOwn(testcase, 'selected_task')) {
+      const selected = testcase.selected_task;
+      if (typeof selected !== 'string' || !Object.hasOwn(TASKS, selected)) {
+        throw new Error(`${filePath} declares unknown selected_task ${selected}`);
+      }
+      tasks.add(selected);
     }
-    tasks.add(selected);
+    if (Object.hasOwn(testcase, 'tested_tasks')) {
+      if (!Array.isArray(testcase.tested_tasks)) {
+        throw new Error(`${filePath} tested_tasks must be an array of Task IDs`);
+      }
+      for (const tested of testcase.tested_tasks) {
+        if (typeof tested !== 'string' || !Object.hasOwn(TASKS, tested)) {
+          throw new Error(`${filePath} declares unknown tested_tasks entry ${tested}`);
+        }
+        tasks.add(tested);
+      }
+    }
   }
   if (typeof manifest.precision !== 'string' || !Number.isInteger(manifest.tensor_parallel_size)) {
     throw new Error(`${filePath} must declare precision and tensor_parallel_size`);
