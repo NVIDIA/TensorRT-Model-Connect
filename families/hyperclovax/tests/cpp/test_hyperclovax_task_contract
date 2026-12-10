@@ -61,6 +61,10 @@ def main():
             c_run = subprocess.run([c_client, bundle, root, "a", "3"], check=True, capture_output=True,
                                    timeout=10)
             assert c_run.stdout == b"4 6\nb"
+            for prefix, expected in [([7, 3], b"4 6\nb"), ([], b"3 4 6\nab")]:
+                prepared = subprocess.run([c_client, "--ids", bundle, root, "3", *map(str, prefix)],
+                                          check=True, capture_output=True, timeout=10)
+                assert prepared.stdout == expected
             assert json.loads(run.stdout) == [{"token_ids": ids, "text": text} for _, ids, text in cases]
 
         # The final bundle retains the original primary and its legacy loader.
