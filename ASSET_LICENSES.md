@@ -191,6 +191,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
   preprocessing goldens
+- `families/pp_ocrv5_mobile_rec/tests/data/balance.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/pp_ocrv5_mobile_rec/tests/data/cafe.png` — synthetic OCR text drawn with DejaVu Sans (https://dejavu-fonts.github.io/License.html)
+- `families/pp_ocrv5_mobile_rec/tests/data/station.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/invoice.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
