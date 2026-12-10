@@ -1,0 +1,14 @@
+# HunyuanVideo 1.5
+
+This family builds [HunyuanVideo-1.5-Diffusers-480p_t2v](https://huggingface.co/hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v)
+for the `text_to_video` Task with TensorRT. It uses BF16 for the Qwen2.5-VL text encoder, 3D video
+transformer, and 3D causal VAE decoder, and FP32 for the Glyph ByT5 encoder.
+
+The default bundle generates 121 frames at 480x848 (16:9). Each bundle fixes frame count, spatial
+geometry, and Qwen text capacity at build time. Height and width must be positive multiples of 16
+up to 4096 with at most 4,096 latent spatial tokens per frame, and frame counts follow `4k + 1` up
+to 257 frames with at most 65,536 total latent tokens.
+`max_sequence_length` sets the Qwen text capacity from 2 to 1000. Text inside straight or curly
+double quotation marks goes through the Glyph ByT5 encoder (256 tokens). Sampling accepts `seed`,
+`num_steps`, `negative_prompt`, `guidance_scale`, `fps`, `height`, `width`, and `num_frames`.
+Request-specific latent input uses contiguous CTHW float32.
