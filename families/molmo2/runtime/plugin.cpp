@@ -142,6 +142,8 @@ class Pipeline final : public ITextGeneration,
             return generate(std::string(*prompt), cfg);
         }
         const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
+        if (ids.empty())
+            throw std::invalid_argument("Molmo2 requires at least one input token ID");
         validate_length(ids.size(), cfg.max_new_tokens);
         if (!aligned(ids.data()) || !std::all_of(ids.begin(), ids.end(), [&](int id) {
                 return id >= 0 && id < embedding_rows_ && !media_id(id);
@@ -175,11 +177,9 @@ class Pipeline final : public ITextGeneration,
                             image->height, image->width, cfg);
         if (image->format != internal::ImageFormat::UInt8 || image->byte_size != count)
             throw std::invalid_argument("Molmo2 expects contiguous RGB bytes or normalized FP32");
-        const auto* bytes = static_cast<const std::uint8_t*>(image->data);
-        std::vector<float> pixels(count);
-        std::transform(bytes, bytes + count, pixels.begin(),
-                       [](std::uint8_t v) { return static_cast<float>(v) / 255.F; });
-        return generate(std::string(text->text), pixels.data(), image->height, image->width, cfg);
+        return generate_image(std::string(text->text),
+                              static_cast<const std::uint8_t*>(image->data), image->height,
+                              image->width, cfg);
     }
     std::int32_t default_max_new_tokens() const override { return 128; }
 
@@ -198,6 +198,13 @@ class Pipeline final : public ITextGeneration,
 
     TextResult generate(const std::string& prompt, const float* pixels, int height, int width,
                         const TextGenerationConfig& cfg) override {
+        return generate_image(prompt, pixels, height, width, cfg);
+    }
+
+  private:
+    template <class Pixel>
+    TextResult generate_image(const std::string& prompt, const Pixel* pixels, int height, int width,
+                              const TextGenerationConfig& cfg) {
         std::lock_guard<std::mutex> lock(mutex_);
         validate_generation(cfg);
         if (prompt.empty())
@@ -226,7 +233,6 @@ class Pipeline final : public ITextGeneration,
         return result;
     }
 
-  private:
     static bool media_id(int id) { return is_image_token(id) || id == 151941 || id == 151945; }
     void validate_text_media(const std::string& prompt) const {
         for (int id = 151936; id <= 151945; ++id) {
@@ -245,11 +251,14 @@ class Pipeline final : public ITextGeneration,
     static int positive(const nlohmann::json& config, const char* name) {
         return integer(config, name, 1);
     }
+    bool valid_logits(const ITrtModule& decoder) const {
+        const auto shape = decoder.tensor_shape("logits");
+        return decoder.has_output("logits") && decoder.tensor_dtype("logits") == DType::kFloat32 &&
+               (shape == std::vector<std::int64_t>{vocab_} ||
+                shape == std::vector<std::int64_t>{1, vocab_});
+    }
     void check_decoder(const ITrtModule& decoder) const {
-        const auto logits = decoder.tensor_shape("logits");
-        if (!decoder.has_output("logits") || decoder.tensor_dtype("logits") != DType::kFloat32 ||
-            (logits != std::vector<std::int64_t>{vocab_} &&
-             logits != std::vector<std::int64_t>{1, vocab_}))
+        if (!valid_logits(decoder))
             throw std::runtime_error("Molmo2 decoder logits contract mismatch");
         for (int i = 0; i < layers_; ++i)
             for (const auto* suffix : {"k_", "v_"}) {
@@ -258,8 +267,9 @@ class Pipeline final : public ITextGeneration,
                 const auto input = decoder.tensor_shape(past), output = decoder.tensor_shape(next);
                 if (!decoder.has_input(past) || decoder.tensor_dtype(past) != cache_dtype_ ||
                     !decoder.has_output(next) || decoder.tensor_dtype(next) != cache_dtype_ ||
-                    input.size() != 2 || input[0] < 1 || input[1] != kv_dim_ ||
-                    output.size() != 2 || output[0] < 1 || output[1] != kv_dim_)
+                    input.size() != 2 || input[0] < 1 || input[0] > max_length_ + 1 ||
+                    input[1] != kv_dim_ || output.size() != 2 || output[0] < 1 ||
+                    output[1] != kv_dim_)
                     throw std::runtime_error("Molmo2 decoder KV contract mismatch");
             }
     }
@@ -309,6 +319,19 @@ class Pipeline final : public ITextGeneration,
         for (int layer = 0; layer < layers_; ++layer)
             for (int which = 0; which < 2; ++which) {
                 const auto name = (which == 0 ? "past_k_" : "past_v_") + std::to_string(layer);
+                const std::vector<std::int64_t> expected{past + 1, kv_dim_};
+                if (decoder.input_is_dynamic(name)) {
+                    const auto low = decoder.input_profile_shape(name, decoder.profile_idx(),
+                                                                 ProfileShapeSelector::kMin);
+                    const auto high = decoder.input_profile_shape(name, decoder.profile_idx(),
+                                                                  ProfileShapeSelector::kMax);
+                    if (low.size() != 2 || high.size() != 2 || low[1] != kv_dim_ ||
+                        high[1] != kv_dim_ || low[0] < 1 || low[0] > past + 1 || high[0] < past + 1)
+                        throw std::runtime_error("Molmo2 past KV extent exceeds decoder profile");
+                } else if (decoder.tensor_shape(name) != expected) {
+                    throw std::runtime_error(
+                        "Molmo2 static past KV tensor has an incompatible extent");
+                }
                 decoder.bind_external(name, caches_[2 * layer + which]->data(),
                                       {past + 1, kv_dim_});
             }
@@ -317,27 +340,36 @@ class Pipeline final : public ITextGeneration,
             {"positions", {positions.data(), {n}, DType::kInt32}},
             {"attention_mask", {mask.data(), {1, n, past + 1 + n}, DType::kFloat32}},
         };
-        decoder.forward_async(inputs);
-        for (int layer = 0; layer < layers_; ++layer)
-            for (int which = 0; which < 2; ++which) {
-                const auto name = (which == 0 ? "new_k_" : "new_v_") + std::to_string(layer);
-                auto* destination = static_cast<char*>(caches_[2 * layer + which]->data()) +
-                                    static_cast<std::size_t>(past + 1) * kv_dim_ * element_bytes_;
-                auto* source = decoder.device_ptr(name);
-                const auto shape = decoder.tensor_shape(name);
-                if (!source || shape.size() != 2 || shape[0] < n || shape[1] != kv_dim_)
-                    throw std::runtime_error("Molmo2 insufficient new KV storage");
-                checked(cudaMemcpyAsync(destination, source,
-                                        static_cast<std::size_t>(n) * kv_dim_ * element_bytes_,
-                                        cudaMemcpyDeviceToDevice, decoder.stream()));
-            }
         std::vector<float> logits(vocab_);
-        auto* source = decoder.device_ptr("logits");
-        if (!source)
-            throw std::runtime_error("Molmo2 missing logits storage");
-        checked(cudaMemcpyAsync(logits.data(), source, logits.size() * sizeof(float),
-                                cudaMemcpyDeviceToHost, decoder.stream()));
-        checked(cudaStreamSynchronize(decoder.stream()));
+        try {
+            decoder.forward_async(inputs);
+            for (int layer = 0; layer < layers_; ++layer)
+                for (int which = 0; which < 2; ++which) {
+                    const auto name = (which == 0 ? "new_k_" : "new_v_") + std::to_string(layer);
+                    auto* destination =
+                        static_cast<char*>(caches_[2 * layer + which]->data()) +
+                        static_cast<std::size_t>(past + 1) * kv_dim_ * element_bytes_;
+                    auto* source = decoder.device_ptr(name);
+                    const auto shape = decoder.tensor_shape(name);
+                    if (!source || !decoder.has_output(name) ||
+                        decoder.tensor_dtype(name) != cache_dtype_ || shape.size() != 2 ||
+                        shape[0] < n || shape[1] != kv_dim_)
+                        throw std::runtime_error("Molmo2 insufficient new KV storage");
+                    checked(cudaMemcpyAsync(destination, source,
+                                            static_cast<std::size_t>(n) * kv_dim_ * element_bytes_,
+                                            cudaMemcpyDeviceToDevice, decoder.stream()));
+                }
+            auto* source = decoder.device_ptr("logits");
+            if (!source || !valid_logits(decoder))
+                throw std::runtime_error("Molmo2 invalid logits storage");
+            checked(cudaMemcpyAsync(logits.data(), source, logits.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost, decoder.stream()));
+            checked(cudaStreamSynchronize(decoder.stream()));
+        } catch (...) {
+            // Keep host inputs and outputs alive until outstanding copies have completed.
+            (void)cudaStreamSynchronize(decoder.stream());
+            throw;
+        }
         if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }))
             throw std::runtime_error("Molmo2 produced nonfinite logits");
         return logits;

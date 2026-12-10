@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/molmo2/runtime/preprocess.h"
+#include "families/molmo2/runtime/tokenizer.h"
 #include "trtmc/internal/language.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/text.h"
@@ -14,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <nlohmann/json.hpp>
 #include <sys/mman.h>
 
 namespace {
@@ -27,6 +31,8 @@ class Module final : public ITrtModule {
   public:
     unsigned calls = 0;
     bool short_cache = false;
+    bool static_past = false;
+    bool bad_logits = false;
     bool bad_features = false;
     std::vector<int> last_prefix;
     std::vector<float> logits = std::vector<float>(128, 0.F);
@@ -71,7 +77,7 @@ class Module final : public ITrtModule {
     }
     std::vector<int64_t> tensor_shape(const std::string& n) const override {
         if (n == "logits")
-            return {1, 128};
+            return {1, bad_logits ? 127 : 128};
         if (has_input(n) || has_output(n))
             return {short_cache ? 1 : 2048, 2};
         return {};
@@ -91,15 +97,17 @@ class Module final : public ITrtModule {
     std::vector<TensorInfo> input_info() const override { return {}; }
     std::vector<TensorInfo> output_info() const override { return {}; }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
-                                             ProfileShapeSelector) const override {
-        return {};
+                                             ProfileShapeSelector which) const override {
+        return {which == ProfileShapeSelector::kMin ? 1 : 2048, 2};
     }
     int32_t optimization_profile_count() const override { return 1; }
 
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
     int32_t input_rank(const std::string&) const override { return 0; }
-    bool input_is_dynamic(const std::string&) const override { return false; }
+    bool input_is_dynamic(const std::string& name) const override {
+        return has_input(name) && !static_past;
+    }
     void reset_execution_context() override {}
     void set_timing_label(std::string) override {}
     bool ok() const override { return true; }
@@ -130,6 +138,22 @@ class Backend final : public IBackend {
 };
 } // namespace
 
+namespace {
+std::size_t allocation_limit = SIZE_MAX;
+}
+void* operator new(std::size_t size) {
+    if (size >= allocation_limit)
+        throw std::bad_alloc();
+    if (void* data = std::malloc(size ? size : 1))
+        return data;
+    throw std::bad_alloc();
+}
+void operator delete(void* data) noexcept {
+    std::free(data);
+}
+void operator delete(void* data, std::size_t) noexcept {
+    std::free(data);
+}
 // The real family calls CUDA only for cache allocation, copying and synchronization.
 // These test symbols make those operations available on ordinary CPU CI hosts.
 extern "C" cudaError_t CUDARTAPI cudaMalloc(void** out, size_t size) {
@@ -158,6 +182,19 @@ int main(int argc, char** argv) {
             return 2;
         Backend backend;
         BundleReader reader(argv[1]);
+        const auto bytes = reader.read_section("tokenizer.json");
+        const auto source = nlohmann::json::parse(bytes.begin(), bytes.end());
+        for (const auto suffix : {false, true}) {
+            auto description = source;
+            if (suffix)
+                description["model"]["end_of_word_suffix"] = "!";
+            else
+                description["model"]["merges"] =
+                    nlohmann::json::array({nlohmann::json::array({"a", "b"})});
+            const auto json = description.dump();
+            auto alternate = trtmc::molmo2::CreateBpeTokenizer(json.data(), json.size(), false);
+            alternate->validate_prompt_size(32U << 20, 2048);
+        }
         std::unique_ptr<ITask> family(trtmc_create_family({reader, backend}));
         auto bindings = dynamic_cast<IModel&>(*family).task_bindings();
         check(bindings.size() == 2 && bindings[0].key.id == IImagesTextToText::kTask &&
@@ -233,6 +270,26 @@ int main(int argc, char** argv) {
         }
         check(rejected && backend.prefill->calls == pre, "malformed vision output reached decoder");
         backend.vision->bad_features = false;
+        backend.prefill->static_past = true;
+        const auto calls = backend.prefill->calls;
+        rejected = false;
+        try {
+            (void)text.run(pref, {});
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected && backend.prefill->calls == calls,
+              "static past with wrong row count reached the decoder");
+        backend.prefill->static_past = false;
+        backend.prefill->bad_logits = true;
+        rejected = false;
+        try {
+            (void)text.run(pref, {});
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "short logits reached the host transfer");
+        backend.prefill->bad_logits = false;
         backend.prefill->short_cache = true;
         rejected = false;
         try {
@@ -249,6 +306,21 @@ int main(int argc, char** argv) {
                   std::count(backend.prefill->last_prefix.begin(),
                              backend.prefill->last_prefix.end(), 151938) > 196,
               "vision rows, EOS override or recovery incorrect");
+        std::array<float, 12> normalized{};
+        std::transform(rgb, rgb + 12, normalized.begin(),
+                       [](std::uint8_t n) { return static_cast<float>(n) / 255.F; });
+        const auto bytes_result = trtmc::molmo2::preprocess(rgb, 2, 2),
+                   float_result = trtmc::molmo2::preprocess(normalized.data(), 2, 2);
+        check(bytes_result.pixels == float_result.pixels &&
+                  bytes_result.pooling == float_result.pooling,
+              "byte resize differs from normalized float resize");
+        const std::vector<std::uint8_t> large(2048 * 1024 * 3, 127);
+        parts[0] = ImageView{large.data(), large.size(), 1024, 2048, 3, ImageFormat::UInt8};
+        allocation_limit = large.size() * sizeof(float);
+        const auto bounded = image.run(req, {&eos, 1});
+        allocation_limit = SIZE_MAX;
+        check(bounded.token_ids == std::vector<int32_t>{65},
+              "large input should keep only resized tiles");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
