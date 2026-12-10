@@ -46,15 +46,18 @@ int verify_molmo_c(const char* path, const char* root, const ImageCase* cases, s
         const trtmc_config_entry_v1 entries[] = {
             {text("max_new_tokens"), {.kind = TRTMC_CONFIG_I64, .as.i64 = 4}},
             {text("use_chat_template"), {.kind = TRTMC_CONFIG_BOOL, .as.boolean = c->chat}},
-            {text("seed"), {.kind = TRTMC_CONFIG_I64, .as.i64 = 42}}};
-        const trtmc_config_view_v1 config = {entries, 3};
+            {text("seed"), {.kind = TRTMC_CONFIG_I64, .as.i64 = 42}},
+            {text("generation_mode"), {.kind = TRTMC_CONFIG_STRING, .as.string = text("raw")}}};
+        const trtmc_config_view_v1 config = {entries, sizeof(entries) / sizeof(entries[0])};
         trtmc_text_result_view_v1 view = {0};
         if (continuation->run(model, &request, &config, &result, &error) != TRTMC_OK ||
             continuation->result_view(result, &view, &error) != TRTMC_OK ||
             view.text.size != c->text.size || view.token_ids.size != c->ids.size ||
-            (view.text.size && memcmp(view.text.data, c->text.data, view.text.size)) ||
+            (view.text.size &&
+             (!view.text.data || memcmp(view.text.data, c->text.data, view.text.size))) ||
             (view.token_ids.size &&
-             memcmp(view.token_ids.data, c->ids.data, view.token_ids.size * sizeof(int32_t))))
+             (!view.token_ids.data ||
+              memcmp(view.token_ids.data, c->ids.data, view.token_ids.size * sizeof(int32_t)))))
             goto done;
         api->result_release(result);
         result = NULL;

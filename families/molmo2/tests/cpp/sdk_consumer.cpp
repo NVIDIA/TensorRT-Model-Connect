@@ -103,10 +103,12 @@ int main(int argc, char** argv) {
             for (auto& s : texts) {
                 auto result = tt.run({s.prompt}, {{"max_new_tokens", int64_t{4}},
                                                   {"seed", int64_t{0}},
+                                                  {"generation_mode", "auto"},
                                                   {"use_chat_template", s.chat}});
                 const auto output = encoded(result);
                 if (encoded(tt.run({s.prefix}, {{"max_new_tokens", int64_t{4}},
                                                 {"seed", int64_t{42}},
+                                                {"generation_mode", "raw"},
                                                 {"use_chat_template", s.chat}})) != output)
                     throw std::runtime_error(
                         "preformatted input token IDs differ from the text path");
