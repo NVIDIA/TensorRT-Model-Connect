@@ -644,6 +644,21 @@ def test_pose_replay_requires_explicit_crop_query_and_input_geometry(latent_asse
     del batch["query_poses_path"]
     with pytest.raises(BenchmarkError, match="query_poses_path"):
         resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    for invalid in (False, 1, "true"):
+        batch["pose_independent"] = invalid
+        with pytest.raises(BenchmarkError):
+            resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    batch["pose_independent"] = True
+    for task, case in (
+        ("pose_hypotheses_crops_to_refined_poses", initial),
+        ("crop_pose_tracking", {"initialization": initial, "updates": [{"crop_batches": [batch]}]}),
+    ):
+        fixed = resolve_task_case(task, case, latent_assets).request
+        entry = (fixed["updates"][0] if "updates" in fixed else fixed)["crop_batches"][0]
+        assert entry["pose_independent"] is True and "query_poses_path" not in entry
+    batch["query_poses_path"] = "condition.f32"
+    with pytest.raises(BenchmarkError, match="query_poses_path"):
+        resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
 
 
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
