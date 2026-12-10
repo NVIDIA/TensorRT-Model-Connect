@@ -6,29 +6,34 @@
 from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, family_support
 
 
-_STATIC = family_support(
-    model_types=("elf", "elf_flow", "elfflow", "embedded_language_flow"),
-    tasks=("text_generation",),
-    default_task="text_generation",
-)
+_CONDITIONAL = "conditional_text_generation"
+_UNCONDITIONAL = "unconditional_text_generation"
+_TASKS = (_CONDITIONAL, _UNCONDITIONAL, "text_generation")
+_MODEL_TYPES = ("elf", "elf_flow", "elfflow", "embedded_language_flow")
+_STATIC = family_support(model_types=_MODEL_TYPES, tasks=_TASKS, default_task=_UNCONDITIONAL)
 _CHECKPOINTS = tuple(
     family_support(
-        required_files=(
-            config,
-            "checkpoint_0/_CHECKPOINT_METADATA",
-            "checkpoint_0/manifest.ocdbt",
-        ),
-        tasks=("text_generation",),
-        default_task="text_generation",
+        required_files=(config, "checkpoint_0/_CHECKPOINT_METADATA", "checkpoint_0/manifest.ocdbt"),
+        tasks=_TASKS,
+        default_task=task,
     )
-    for config in ("ELF-B-de-en.yml", "ELF-B-owt.yml", "ELF-B-xsum.yml")
+    for config, task in (
+        ("ELF-B-de-en.yml", _CONDITIONAL),
+        ("ELF-B-xsum.yml", _CONDITIONAL),
+        ("ELF-B-owt.yml", _UNCONDITIONAL),
+    )
 )
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
-    if support := _STATIC(metadata):
-        return support
-    return next(
-        (support for match in _CHECKPOINTS if (support := match(metadata)) is not None),
-        None,
-    )
+    for match in _CHECKPOINTS:
+        support = match(metadata)
+        if support is not None:
+            return support
+    support = _STATIC(metadata)
+    if support is None:
+        return None
+    source_length = metadata.config.get("max_input_length") or metadata.config.get("elf_max_input_length")
+    if isinstance(source_length, (int, str)) and str(source_length).isdecimal() and int(source_length) > 0:
+        return FamilySupport(tasks=_TASKS, default_task=_CONDITIONAL)
+    return support

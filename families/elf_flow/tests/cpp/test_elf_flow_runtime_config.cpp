@@ -19,12 +19,26 @@ int main() {
         return 1;
     }
 
-    const std::string invalid = valid.substr(0, valid.size() - 1) + ",\"extra\":1}";
-    try {
-        trtmc::elf_flow::validate_runtime_config_json(invalid);
-    } catch (const std::exception&) {
-        return 0;
+    const auto rejects = [](const std::string& text) {
+        try {
+            trtmc::elf_flow::validate_runtime_config_json(text);
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    if (!rejects(valid.substr(0, valid.size() - 1) + ",\"extra\":1}"))
+        return 1;
+    for (const char* dimension :
+         {"32.5", "-1", "4294967328", "18446744073709551615", "2147483647"}) {
+        auto invalid = valid;
+        invalid.replace(invalid.find("32"), 2, dimension);
+        if (!rejects(invalid)) {
+            std::cerr << "accepted invalid native geometry: " << dimension << '\n';
+            return 1;
+        }
     }
-    std::cerr << "unexpected runtime field accepted\n";
-    return 1;
+    auto wide_scale = valid;
+    wide_scale.replace(wide_scale.find("-1.5"), 4, "1e100");
+    return rejects(wide_scale) ? 0 : 1;
 }

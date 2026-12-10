@@ -9,6 +9,8 @@
 #include "trtmc/runtime/family_factory.h"
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -59,22 +61,38 @@ RuntimeConfig parse_runtime_config(const std::string& text) {
     }
     require_exact_fields(json);
 
+    const auto integer = [&](const char* name) {
+        const auto& value = json.at(name);
+        if (value.is_number_unsigned() && value.get<std::uint64_t>() <= INT32_MAX)
+            return value.get<std::int32_t>();
+        if (!value.is_number_unsigned() && value.is_number_integer()) {
+            const auto n = value.get<std::int64_t>();
+            if (n >= 0 && n <= INT32_MAX)
+                return static_cast<std::int32_t>(n);
+        }
+        throw std::runtime_error(std::string("elf_flow invalid integer field: ") + name);
+    };
+    const auto number = [&](const char* name) {
+        const auto& value = json.at(name);
+        if (!value.is_number())
+            throw std::runtime_error(std::string("elf_flow invalid real field: ") + name);
+        const double wide = value.get<double>();
+        if (!std::isfinite(wide) || std::abs(wide) > std::numeric_limits<float>::max())
+            throw std::runtime_error(std::string("elf_flow field outside FP32: ") + name);
+        return static_cast<float>(wide);
+    };
     RuntimeConfig config{
-        json.at("max_length").get<std::int32_t>(),
-        json.at("max_input_length").get<std::int32_t>(),
-        json.at("input_dim").get<std::int32_t>(),
-        json.at("text_encoder_dim").get<std::int32_t>(),
-        json.at("vocab_size").get<std::int32_t>(),
-        json.at("denoiser_noise_scale").get<float>(),
-        json.at("denoiser_p_mean").get<float>(),
-        json.at("denoiser_p_std").get<float>(),
-        json.at("timestep_epsilon").get<float>(),
-        json.at("latent_mean").get<float>(),
-        json.at("latent_std").get<float>(),
-        json.at("encoder_pad_token_id").get<std::int32_t>(),
+        integer("max_length"),       integer("max_input_length"), integer("input_dim"),
+        integer("text_encoder_dim"), integer("vocab_size"),       number("denoiser_noise_scale"),
+        number("denoiser_p_mean"),   number("denoiser_p_std"),    number("timestep_epsilon"),
+        number("latent_mean"),       number("latent_std"),        integer("encoder_pad_token_id"),
     };
     if (config.max_length <= 0 || config.max_input_length < 0 || config.input_dim <= 0 ||
         config.text_encoder_dim <= 0 || config.vocab_size <= 0 ||
+        config.encoder_pad_token_id >= config.vocab_size ||
+        config.max_length > INT32_MAX / config.input_dim ||
+        (config.input_dim != config.text_encoder_dim &&
+         config.input_dim != 2LL * config.text_encoder_dim) ||
         config.denoiser_noise_scale <= 0.0F || config.denoiser_p_std <= 0.0F ||
         config.timestep_epsilon <= 0.0F || config.latent_std <= 0.0F) {
         throw std::runtime_error("elf_flow runtime.json contains invalid dimensions or scales");
@@ -97,12 +115,12 @@ ITask* create(const FamilyContext& context) {
         load_engine(context.backend, require_section(context.reader, "text_encoder.plan"),
                     "elf_flow text encoder");
     auto tokenizer = create_tokenizer(context.reader);
-    return new ElfFlowPipeline(std::move(model), config.max_length, config.max_input_length,
-                               config.input_dim, config.text_encoder_dim, config.vocab_size,
-                               config.denoiser_noise_scale, config.denoiser_p_mean,
-                               config.denoiser_p_std, config.timestep_epsilon, std::move(tokenizer),
-                               std::string{}, std::move(text_encoder), config.latent_mean,
-                               config.latent_std, config.encoder_pad_token_id);
+    return new ElfFlowPipeline(
+        std::move(model), config.max_length, config.max_input_length, config.input_dim,
+        config.text_encoder_dim, config.vocab_size, config.denoiser_noise_scale,
+        config.denoiser_p_mean, config.denoiser_p_std, config.timestep_epsilon,
+        std::move(tokenizer), std::string{}, std::move(text_encoder), config.latent_mean,
+        config.latent_std, config.encoder_pad_token_id, context.reader.info().task);
 }
 
 } // namespace trtmc::elf_flow
