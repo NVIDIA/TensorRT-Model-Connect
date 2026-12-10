@@ -59,10 +59,16 @@ def vision(g, config, size=224, debug=False):
     patch, temporal, merge = c["patch_size"], c["temporal_patch_size"], c["spatial_merge_size"]
     side, dim = size // patch, hidden // heads
     count = side * side
-    pixels = g.n.add_input("pixel_values", trt.float32, (count, 3 * temporal * patch * patch))
-    x = g.reshape(g.cast(pixels, trt.bfloat16), (count, 3, temporal, patch, patch))
-    x = g.conv(x, p + ".patch_embed.proj", (temporal, patch, patch))
-    x = g.reshape(x, (1, count, hidden))
+    patch_width = 3 * temporal * patch * patch
+    pixels = g.n.add_input("pixel_values", trt.float32, (count, patch_width))
+    projection = p + ".patch_embed.proj"
+    # Each input row spans one full convolution kernel in C,T,H,W order.
+    patches = g.reshape(g.cast(pixels, trt.bfloat16), (1, count, patch_width))
+    kernel = g.weight(projection + ".weight", ml_dtypes.bfloat16).reshape(1, hidden, patch_width)
+    x = g.matmul(patches, g.constant(kernel), transpose=True)
+    # The reference rounds the projection to BF16 before adding its bias.
+    bias = g.weight(projection + ".bias", ml_dtypes.bfloat16).reshape(1, 1, hidden)
+    x = g.add(x, g.constant(bias))
     x = g.rms(x, p + ".post_conv_layernorm", c["rms_norm_eps"])
     ys, xs = coordinates(side, merge)
     positions = interpolated_positions(
