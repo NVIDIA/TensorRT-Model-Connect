@@ -30,8 +30,18 @@ struct Contract {
     int query_limit(Phase phase) const {
         return profiles.empty() ? max_query : profiles[phase == Phase::kPrefill ? 0 : 1].query[2];
     }
+    int logits_limit(Phase phase) const {
+        return profiles.empty() ? max_query : profiles[phase == Phase::kPrefill ? 0 : 1].logits[2];
+    }
+    void validate_tensors(const std::vector<TensorInfo>& inputs,
+                          const std::vector<TensorInfo>& outputs,
+                          const ExecutionProfile& bounds) const;
     static Contract parse(const nlohmann::json& value);
 };
+
+// Check the concrete storage advertised by a model or device-policy module before binding it.
+void require_tensor(const std::vector<TensorInfo>& tensors, const std::string& name, bool input,
+                    DType dtype, const std::vector<int64_t>& shape);
 
 // Borrowed FP16 rows on the current device. Engine::run returns completed
 // outputs, valid until that engine's next run/reset/destruction. A consumer
