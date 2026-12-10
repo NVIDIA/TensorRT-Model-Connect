@@ -176,7 +176,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
 
 
-def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
+def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int, expected_task: str = "text_continuation") -> None:
     inspected = subprocess.run(
         [str(binary), "inspect", str(bundle)],
         check=True,
@@ -188,7 +188,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_continuation"
+    assert payload["task"] == expected_task
     if tp_size > 1:
         rank_sections = {
             name
@@ -593,9 +593,11 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     bundle = tmp_path / manifest["bundle"]
 
     with evidence_stage("build"):
-        _build_bundle(manifest, model_dir, bundle)
+        bundle_task = case.get("bundle_task", manifest["task"])
+        assert bundle_task == manifest["task"] or bundle_task in manifest.get("compatible_bundle_tasks", ())
+        _build_bundle({**manifest, "task": bundle_task}, model_dir, bundle)
     with evidence_stage("compare"):
-        _assert_rank_sections(binary, bundle, tp_size)
+        _assert_rank_sections(binary, bundle, tp_size, bundle_task)
     with evidence_stage("native"):
         payload = _run_native(
             binary,

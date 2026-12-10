@@ -5,7 +5,7 @@ from families.llama.support import describe
 from tensorrt_model_connect.model_support import ModelMetadata
 
 
-def test_llama_declares_continuation_and_accepts_legacy_bundles():
+def test_llama_declares_default_and_legacy_build_selectors():
     for name in ("llama", "LLaMA"):
         support = describe(ModelMetadata(config={"model_type": name}, model_index={}))
         assert support is not None and support.default_task == "text_continuation"
