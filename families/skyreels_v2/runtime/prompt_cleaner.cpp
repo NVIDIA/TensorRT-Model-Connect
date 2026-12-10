@@ -9,6 +9,7 @@
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -150,6 +151,28 @@ bool named_entity(std::string_view entity, std::string_view& replacement) {
     return true;
 }
 
+// HTML5 names that can be expanded even without a trailing semicolon.
+// The table corresponds to the unpunctuated keys in html.entities.html5.
+bool has_semicolonless_entity(std::string_view text) {
+    constexpr std::string_view names[] = {
+        "AElig",  "AMP",    "Aacute", "Acirc",  "Agrave", "Aring",  "Atilde", "Auml",   "COPY",
+        "Ccedil", "ETH",    "Eacute", "Ecirc",  "Egrave", "Euml",   "GT",     "Iacute", "Icirc",
+        "Igrave", "Iuml",   "LT",     "Ntilde", "Oacute", "Ocirc",  "Ograve", "Oslash", "Otilde",
+        "Ouml",   "QUOT",   "REG",    "THORN",  "Uacute", "Ucirc",  "Ugrave", "Uuml",   "Yacute",
+        "aacute", "acirc",  "acute",  "aelig",  "agrave", "amp",    "aring",  "atilde", "auml",
+        "brvbar", "ccedil", "cedil",  "cent",   "copy",   "curren", "deg",    "divide", "eacute",
+        "ecirc",  "egrave", "eth",    "euml",   "frac12", "frac14", "frac34", "gt",     "iacute",
+        "icirc",  "iexcl",  "igrave", "iquest", "iuml",   "laquo",  "lt",     "macr",   "micro",
+        "middot", "nbsp",   "not",    "ntilde", "oacute", "ocirc",  "ograve", "ordf",   "ordm",
+        "oslash", "otilde", "ouml",   "para",   "plusmn", "pound",  "quot",   "raquo",  "reg",
+        "sect",   "shy",    "sup1",   "sup2",   "sup3",   "szlig",  "thorn",  "times",  "uacute",
+        "ucirc",  "ugrave", "uml",    "uuml",   "yacute", "yen",    "yuml",
+    };
+    return std::any_of(std::begin(names), std::end(names), [text](std::string_view name) {
+        return text.substr(0, name.size()) == name;
+    });
+}
+
 std::string html_unescape_once(std::string_view text) {
     std::string output;
     output.reserve(text.size());
@@ -171,9 +194,13 @@ std::string html_unescape_once(std::string_view text) {
             output.push_back(text[index++]);
             continue;
         }
-        if (end >= text.size() || text[end] != ';')
-            throw std::invalid_argument(
-                "SkyReels V2 requires a supported HTML entity with a semicolon");
+        if (end >= text.size() || text[end] != ';') {
+            if (text[begin] == '#' || has_semicolonless_entity(text.substr(begin, end - begin)))
+                throw std::invalid_argument(
+                    "SkyReels V2 requires a supported HTML entity with a semicolon");
+            output.push_back(text[index++]);
+            continue;
+        }
         const auto semicolon = end;
         const auto entity = text.substr(index + 1, semicolon - index - 1);
         uint32_t numeric = 0;

@@ -70,6 +70,7 @@ def _check_tokenizer(model_dir, build_dir, prompt):
         "Ａ ‘toy’ &copy; caf&eacute;",
         "A <extra_id_1> toy",
         "Ａ &#x74;rain &amp; tea",
+        "AT&T and R&D play rock&roll",
         "left\t\nright",
         "A toy " * 520,
     )
@@ -91,6 +92,13 @@ def _check_tokenizer(model_dir, build_dir, prompt):
     ]
     assert actual == expected
     assert len(actual[-1]) == 512 and actual[-1][-1] == 1
+    return {
+        "prompt_native_ids": actual[0],
+        "prompt_reference_ids": expected[0],
+        "negative_prompt_native_ids": actual[1],
+        "negative_prompt_reference_ids": expected[1],
+        "exactly_matching_prompt_count": len(expected),
+    }
 
 
 def _native(binary, runtime, bundle, output, latents, prompt):
@@ -218,7 +226,10 @@ def test_e2e(case_name, request, tmp_path):
     bundle = tmp_path / MANIFEST_DATA["bundle"]
     prompt = CASE["test_prompt"]
     with evidence_stage("tokenizer"):
-        _check_tokenizer(model_dir, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]), prompt)
+        record_evidence(
+            "tokenizer",
+            _check_tokenizer(model_dir, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]), prompt),
+        )
     latents = tmp_path / "initial-latents.raw"
     np.random.default_rng(CASE["seed"]).standard_normal(
         profile.latent_shape, dtype=np.float32
@@ -271,6 +282,9 @@ def test_e2e(case_name, request, tmp_path):
     scores = _score(native, reference)
     minimum_psnr = float(scores.min())
     mean_psnr = float(scores.mean())
+    # Calibration on 17 GB300 frames: the validated BF16 path scored
+    # 18.05/19.15 dB (minimum/mean). The untied embedding and F32 relative
+    # bias controls scored 7.43/8.63 and 17.44/18.65 dB respectively.
     checks = [
         ("minimum_frame_psnr", minimum_psnr, 15.0),
         ("mean_frame_psnr", mean_psnr, 19.0),

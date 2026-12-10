@@ -19,7 +19,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
         if (clean_t5_prompt(" Ａ ‘toy’ &copy; caf&eacute;\n") != "A 'toy' © café")
             return 1;
-        for (const std::string_view unsupported : {"&#150;", "&amp", "é", "\xc0\x80"}) {
+        if (clean_t5_prompt("AT&T and R&D play rock&roll") != "AT&T and R&D play rock&roll")
+            return 1;
+        for (const std::string_view unsupported :
+             {"&#150;", "&amp", "&notebook", "é", "\xc0\x80"}) {
             try {
                 clean_t5_prompt(unsupported);
                 return 2;
