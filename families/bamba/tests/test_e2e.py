@@ -16,6 +16,8 @@ from tensorrt_model_connect import BuildRequest, build
 FAMILY = "bamba"
 TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/bamba-9b.json").read_text())
+# Each CLI process reads and deserializes the full 9B FP32 engine before inference.
+CLI_TIMEOUT_SECONDS = 300
 
 
 def _selected(config, case_name):
@@ -97,7 +99,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             check=True,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=CLI_TIMEOUT_SECONDS,
         )
         actual = json.loads(completed.stdout)
         inputs = torch.tensor([ids])
@@ -122,5 +124,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ["--token-ids", json.dumps([2] * 65)],
         ["--text", "no tokenizer assets"],
     ):
-        rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
+        rejected = subprocess.run(
+            invocation(arguments), capture_output=True, text=True, timeout=CLI_TIMEOUT_SECONDS
+        )
         assert rejected.returncode != 0
