@@ -9,6 +9,7 @@
 #include "trtmc/audio.hpp"
 #include "trtmc/control.hpp"
 #include "trtmc/core.hpp"
+#include "trtmc/decision.hpp"
 #include "trtmc/features.hpp"
 #include "trtmc/image.hpp"
 #include "trtmc/language.hpp"

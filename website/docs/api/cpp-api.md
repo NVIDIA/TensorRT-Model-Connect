@@ -121,6 +121,19 @@ Input views borrow through synchronous execution; nested output views borrow
 the result lifetime. See the [DLRMv3 family](https://github.com/NVIDIA/TensorRT-Model-Connect/tree/main/families/hstu)
 for a concrete mixed-tensor schema and C/C++ consumers.
 
+## Scored decisions
+
+`DecisionRecordToScoredAnswers` takes a UTF-8 JSON document in the loaded family's schema.
+`VisualDecisionRecordToScoredAnswers` takes the document plus one or more decoded images or
+video clips. Query each Task on the loaded model. Images, clips and frames retain their order.
+Family code owns the schema, labels, media preparation, calibration and selected answers.
+
+`ScoredAnswersResult::document()` returns the complete family response. Each entry in
+`scores()` contains one question ID, its ordered option IDs, and parallel FP32 logits and
+probabilities. Questions may have different numbers of options. A family can also return an
+empty question list. `input_tokens()` reports the family's token accounting. All nested views
+remain valid until the owning result is released, including after model release.
+
 ## Config and ownership
 
 `text.config_fields()` returns the family-declared fields for that loaded Task.
