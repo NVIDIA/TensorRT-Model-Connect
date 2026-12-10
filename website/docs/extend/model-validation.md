@@ -25,6 +25,13 @@ Record the family, exact model ID and immutable revision, task, testcase,
 precision, quantization, tensor/context parallel sizes, shape bounds, required
 assets/dependencies, native targets, GPU count, and oracle before testing.
 
+When one testcase calls multiple public Tasks, its optional `tested_tasks`
+list records the additional Task IDs it exercises. For example, a codec
+round trip selects `audio_to_codec_tokens` and tests `codec_tokens_to_audio`
+on the returned packet. The support inventory lists both Tasks for that profile.
+The benchmark still uses the manifest's primary Task or the testcase's
+`selected_task` override.
+
 ## 1. Validate ownership and impact
 
 ```bash
