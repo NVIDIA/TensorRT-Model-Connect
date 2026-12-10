@@ -329,8 +329,11 @@ void exercise() {
     try {
         (void)text.run({std::string_view{impossible}}, {});
         throw std::runtime_error("impossible input reached the tokenizer");
-    } catch (const std::invalid_argument&) {
+    } catch (const internal::ConfigError&) {
     }
+    const auto resumed = text.run({std::string_view{"prefix"}}, {});
+    check(resumed.token_ids == simple.token_ids && resumed.text == simple.text,
+          "an over-capacity prompt must leave the next generation usable");
     const auto resets = cache->resets;
     const auto empty = text.run({Span<const int32_t>{}}, {});
     check(empty.token_ids.empty() && empty.text.empty() && empty.setup_ms == 0 &&
