@@ -115,7 +115,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         examples = []
         for gain in (1.0, 0.25):
             inputs = processor(audio=speech * gain, sampling_rate=rate, return_tensors="pt")
-            with torch.inference_mode():
+            # Use the native PyTorch CPU kernels for the anti-aliasing filters.
+            # The AArch64 oneDNN JIT can fail on these grouped convolutions.
+            with torch.inference_mode(), torch.backends.mkldnn.flags(enabled=False):
                 codes = reference.encode(**inputs).audio_codes
                 expected = reference.decode(codes).audio_values.numpy().reshape(-1)
             assert codes.shape == (1, 1, frames) and expected.shape == (frames * 320,)
