@@ -17,6 +17,21 @@ and BF16 weights. The production runtime is C++ and executes native TensorRT
 graphs through ModelConnect. Python and Torch are used for building and
 reference validation, not inference.
 
+## Task SDK
+
+New bundles default to `decision_record_to_scored_answers` for records with
+text or JSON state. If a bundle contains `vision.plan`, it also exposes
+`visual_decision_record_to_scored_answers` for decoded RGB images and ordered
+video frames. Supply timing and sampling settings in `media_kwargs` using
+the same format as the original records. UInt8 input uses byte intensities;
+finite normalized Float32 values are rounded to the nearest byte.
+
+Both C11 and C++17 return the family’s answer document, input token count and
+ordered per-question option IDs, logits and probabilities. The
+`trtmc clef decide` command continues to resolve record-relative media paths
+and prints the answer document. Existing `structured_decision` bundles
+expose the new Tasks when opened with the updated runtime.
+
 ## Build and run
 
 Start with the repository's [source-build environment](../../website/docs/getting-started/source-build.md).

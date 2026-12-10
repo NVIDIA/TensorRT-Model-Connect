@@ -7,6 +7,7 @@
 #include "trtmc/task.h"
 
 #include <array>
+#include <limits>
 
 namespace trtmc::clef {
 struct VisionFrame {
@@ -21,7 +22,8 @@ struct MediaRecord {
 };
 
 MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisionRequest& request,
-                             const Json& document, const Json& processor);
+                             const Json& document, const Json& processor,
+                             int max_media_tokens = std::numeric_limits<int>::max());
 std::vector<std::array<int, 3>> media_positions(const Record& record, const MediaRecord& media,
                                                 int image_token, int video_token);
 void vision_positions(const VisionFrame& frame, const std::vector<char>& embedding, int width,
