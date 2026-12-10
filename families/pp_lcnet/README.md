@@ -14,4 +14,4 @@ The E2E cases compare publicly observable logits and labels against CPU
 Transformers outputs retained in `tests/data/reference_logits.json`. The
 reference environment uses Transformers 5.16.1, PyTorch 2.11.0,
 Torchvision 0.26.0, and Pillow 13.0.0. Regenerate the reference with
-`python -m families.pp_lcnet.tests.generate_reference <pinned-checkpoint-directory>`.
+`python -m families.pp_lcnet.tests.generate_reference --cache-dir <hugging-face-hub-cache>`.

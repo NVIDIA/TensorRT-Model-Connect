@@ -21,10 +21,15 @@ constexpr std::size_t kPlane = kCropSize * kCropSize;
 
 struct Span {
     int first;
-    std::vector<double> weights;
+    std::vector<std::int16_t> weights;
 };
 
-// The processor rounds positive resize and crop coordinates to nearest even.
+struct CropFilter {
+    std::array<Span, kCropSize> spans;
+    int precision;
+};
+
+// The processor rounds positive resize dimensions to nearest even.
 std::uint64_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator) {
     const auto quotient = numerator / denominator;
     const auto remainder = numerator % denominator;
@@ -32,34 +37,64 @@ std::uint64_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator) 
            (remainder * 2 > denominator || (remainder * 2 == denominator && quotient % 2 != 0));
 }
 
-auto crop_filter(int input, int resized) {
-    std::array<Span, kCropSize> spans;
-    const double scale = static_cast<double>(input) / resized;
-    const double radius = std::max(1.0, scale);
-    const auto crop_start = static_cast<int>(rounded_ratio(resized - kCropSize, 2));
-    for (std::size_t x = 0; x < spans.size(); ++x) {
-        const double center = (crop_start + static_cast<double>(x) + 0.5) * scale;
-        const auto start = std::max(0, static_cast<int>(center - radius + 0.5));
-        const auto end = std::min(input, static_cast<int>(center + radius + 0.5));
-        auto& span = spans[x];
-        span.first = start;
-        double total = 0;
-        for (int tap = start; tap < end; ++tap) {
-            const double weight = std::max(0.0, 1.0 - std::abs((tap + 0.5 - center) / radius));
-            span.weights.push_back(weight);
-            total += weight;
-        }
-        for (double& weight : span.weights)
-            weight /= total;
+int resize_weights(int index, int input, double scale, double radius,
+                   std::vector<double>& weights) {
+    const double center = (index + 0.5) * scale;
+    const double inverse_radius = 1.0 / radius;
+    const auto first = std::max(0, static_cast<int>(center - radius + 0.5));
+    const auto end = std::min(input, static_cast<int>(center + radius + 0.5));
+    weights.clear();
+    double total = 0.0;
+    for (int tap = first; tap < end; ++tap) {
+        const double weight = std::max(0.0, 1.0 - std::abs((tap - center + 0.5) * inverse_radius));
+        weights.push_back(weight);
+        total += weight;
     }
-    return spans;
+    for (double& weight : weights)
+        weight /= total;
+    return first;
 }
 
-std::uint8_t filter(const std::uint8_t* source, std::size_t stride, const Span& span) {
-    double sum = 0;
+CropFilter crop_filter(int input, int resized) {
+    const double scale = static_cast<double>(input) / resized;
+    const double radius = std::max(1.0, scale);
+    std::vector<double> weights;
+    // The uint8 reference uses one precision for the full resized axis, even
+    // when only the center crop is needed. At scale <= 1 its edge weight is 1.
+    double maximum = 1.0;
+    if (scale > 1.0) {
+        maximum = 0.0;
+        for (int x = 0; x < resized; ++x) {
+            resize_weights(x, input, scale, radius, weights);
+            maximum = std::max(maximum, *std::max_element(weights.begin(), weights.end()));
+        }
+    }
+    int precision = 0;
+    while (precision < 22 && std::lround(maximum * (1 << (precision + 1))) < (1 << 15))
+        ++precision;
+
+    CropFilter result{};
+    result.precision = precision;
+    // The center crop truncates the nonnegative margin after dividing by two.
+    const auto crop_start = static_cast<int>((resized - kCropSize) / 2);
+    for (std::size_t x = 0; x < result.spans.size(); ++x) {
+        auto& span = result.spans[x];
+        span.first =
+            resize_weights(crop_start + static_cast<int>(x), input, scale, radius, weights);
+        span.weights.reserve(weights.size());
+        for (double weight : weights)
+            span.weights.push_back(
+                static_cast<std::int16_t>(std::lround(weight * (1 << precision))));
+    }
+    return result;
+}
+
+std::uint8_t filter(const std::uint8_t* source, std::size_t stride, const Span& span,
+                    int precision) {
+    std::int64_t sum = std::int64_t{1} << (precision - 1);
     for (std::size_t tap = 0; tap < span.weights.size(); ++tap)
         sum += source[(static_cast<std::size_t>(span.first) + tap) * stride] * span.weights[tap];
-    return static_cast<std::uint8_t>(std::clamp(std::lround(sum), 0L, 255L));
+    return static_cast<std::uint8_t>(std::clamp<std::int64_t>(sum >> precision, 0, 255));
 }
 
 } // namespace
@@ -94,21 +129,22 @@ std::vector<float> preprocess(const float* rgb, std::uint32_t height, std::uint3
     std::vector<std::uint8_t> intermediate(static_cast<std::size_t>(height) * row_size);
     for (std::size_t y = 0; y < height; ++y) {
         const auto* row = image.data() + y * width * kChannels;
-        for (std::size_t x = 0; x < horizontal.size(); ++x) {
+        for (std::size_t x = 0; x < horizontal.spans.size(); ++x) {
             for (std::size_t c = 0; c < kChannels; ++c)
                 intermediate[y * row_size + x * kChannels + c] =
-                    filter(row + c, kChannels, horizontal[x]);
+                    filter(row + c, kChannels, horizontal.spans[x], horizontal.precision);
         }
     }
 
     constexpr std::array kMean{0.406F, 0.456F, 0.485F};
     constexpr std::array kStd{0.225F, 0.224F, 0.229F};
     std::vector<float> result(kPlane * kChannels);
-    for (std::size_t y = 0; y < vertical.size(); ++y) {
-        for (std::size_t x = 0; x < horizontal.size(); ++x) {
+    for (std::size_t y = 0; y < vertical.spans.size(); ++y) {
+        for (std::size_t x = 0; x < horizontal.spans.size(); ++x) {
             for (std::size_t c = 0; c < kChannels; ++c) {
-                const float scaled =
-                    filter(intermediate.data() + x * kChannels + c, row_size, vertical[y]) / 255.0F;
+                const float scaled = filter(intermediate.data() + x * kChannels + c, row_size,
+                                            vertical.spans[y], vertical.precision) /
+                                     255.0F;
                 result[(kChannels - 1 - c) * kPlane + y * kCropSize + x] =
                     (scaled - kMean[c]) / kStd[c];
             }

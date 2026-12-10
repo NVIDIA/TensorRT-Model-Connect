@@ -43,8 +43,17 @@ def validate_checkpoint(model_dir: Path) -> None:
             raise ValueError(f"Unsupported PP-LCNet processor field {key!r}")
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate PP-LCNet configuration field {key!r}")
+        fields[key] = value
+    return fields
+
+
 def _read_object(path: Path) -> dict:
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
     if not isinstance(value, dict):
         raise ValueError(f"{path.name} must contain a JSON object")
     return value

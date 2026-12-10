@@ -86,17 +86,35 @@ int main() {
     }
 
     // BGR bytes sampled from Transformers 5.16.1 and Torchvision 0.26.0.
-    // The downscaled width is 329 and its 105-pixel crop margin rounds to 52.
+    // The 105-pixel margin still starts at 52. Sample a fixed-point rounding boundary.
     check_resize(448, 576,
                  {{{0, 0, {215, 145, 74}},
                    {0, 223, {198, 127, 56}},
                    {223, 0, {157, 86, 45}},
-                   {112, 111, {45, 212, 159}}}});
+                   {99, 12, {175, 104, 34}}}});
     check_resize(89, 123,
                  {{{0, 0, {66, 185, 180}},
                    {0, 223, {104, 33, 218}},
                    {223, 0, {150, 79, 53}},
                    {112, 111, {126, 55, 240}}}});
+
+    // The longer edge becomes 331, so the 107-pixel crop margin starts at 53.
+    check_resize(448, 579,
+                 {{{0, 0, {179, 173, 102}},
+                   {0, 223, {219, 148, 77}},
+                   {223, 0, {185, 114, 43}},
+                   {112, 111, {68, 124, 182}}}});
+    check_resize(579, 448,
+                 {{{0, 0, {112, 41, 223}},
+                   {0, 223, {91, 48, 205}},
+                   {223, 0, {50, 198, 164}},
+                   {112, 111, {194, 123, 52}}}});
+    // The resized width of 256.5 rounds to 256 before cropping.
+    check_resize(512, 513,
+                 {{{0, 0, {44, 215, 144}},
+                   {0, 223, {202, 131, 60}},
+                   {223, 0, {72, 121, 186}},
+                   {112, 111, {131, 60, 173}}}});
 
     constexpr std::string_view invalid_pixel = "PP-LCNet expects finite RGB pixels in [0, 1]";
     pixels.front() = std::numeric_limits<float>::quiet_NaN();
