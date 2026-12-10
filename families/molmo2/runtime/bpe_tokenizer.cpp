@@ -670,8 +670,8 @@ class BpeTokenizer final : public ITokenizer {
             if (mTokenToId.find(byte) == mTokenToId.end())
                 return;
         std::size_t longest = 1;
-        for (const auto& spelling : mVocab)
-            longest = std::max(longest, spelling.size());
+        for (const auto& token : mTokenToId)
+            longest = std::max(longest, token.first.size());
         if (mNormalizeNfc) {
             // Canonically equivalent input has the same NFD. Each original scalar
             // contributes at least one decomposed scalar and uses at most four bytes.

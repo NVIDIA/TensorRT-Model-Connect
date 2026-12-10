@@ -139,6 +139,7 @@ class Pipeline final : public ITextGeneration,
                 throw std::invalid_argument(
                     "Molmo2 requires a nonempty prompt within tokenizer coordinates");
             tokenizer_->validate_prompt_size(prompt->size(), max_length_);
+            validate_text_media(*prompt);
             return generate(std::string(*prompt), cfg);
         }
         const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
@@ -170,6 +171,7 @@ class Pipeline final : public ITextGeneration,
             throw std::invalid_argument("Molmo2 expects contiguous RGB and a nonempty user prompt");
         const auto count = static_cast<std::size_t>(image->height) * image->width * 3;
         tokenizer_->validate_prompt_size(text->text.size(), max_length_);
+        validate_text_media(text->text);
         if (image->format == internal::ImageFormat::Float32 &&
             image->byte_size == count * sizeof(float) &&
             aligned(static_cast<const float*>(image->data)))
@@ -189,7 +191,6 @@ class Pipeline final : public ITextGeneration,
         if (prompt.empty())
             throw std::invalid_argument("Molmo2 requires a nonempty prompt");
         tokenizer_->validate_prompt_size(prompt.size(), max_length_);
-        validate_text_media(prompt);
         auto ids = tokenizer_->encode(cfg.use_chat_template ? chat(prompt) : prompt);
         if (ids.empty() || ids.front() != bos_)
             ids.insert(ids.begin(), bos_);
@@ -211,7 +212,6 @@ class Pipeline final : public ITextGeneration,
             throw std::invalid_argument("Molmo2 requires a nonempty prompt");
         const auto started = std::chrono::steady_clock::now();
         tokenizer_->validate_prompt_size(prompt.size(), max_length_);
-        validate_text_media(prompt);
         auto image = preprocess(pixels, height, width);
         auto ids = tokenizer_->encode(image_prompt(image) + chat(prompt));
         ids.insert(ids.begin(), bos_);
@@ -234,7 +234,7 @@ class Pipeline final : public ITextGeneration,
     }
 
     static bool media_id(int id) { return is_image_token(id) || id == 151941 || id == 151945; }
-    void validate_text_media(const std::string& prompt) const {
+    void validate_text_media(std::string_view prompt) const {
         for (int id = 151936; id <= 151945; ++id) {
             const auto token = tokenizer_->token_for_id(id);
             if (!token.empty() && prompt.find(token) != std::string::npos)

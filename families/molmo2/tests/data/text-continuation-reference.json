@@ -1,0 +1,63 @@
+{
+  "hf_id": "allenai/Molmo2-8B",
+  "hf_revision": "e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b",
+  "reference_precision": "bf16",
+  "max_new_tokens": 4,
+  "cases": [
+    {
+      "prompt": "What is two plus two? Answer with a number.",
+      "chat": false,
+      "prefix": [
+        151645,
+        3838,
+        374,
+        1378,
+        5519,
+        1378,
+        30,
+        21806,
+        448,
+        264,
+        1372,
+        13
+      ],
+      "token_ids": [
+        220,
+        19,
+        151645
+      ],
+      "text": " 4"
+    },
+    {
+      "prompt": "What is two plus two? Answer with a number.",
+      "chat": true,
+      "prefix": [
+        151645,
+        151644,
+        872,
+        198,
+        3838,
+        374,
+        1378,
+        5519,
+        1378,
+        30,
+        21806,
+        448,
+        264,
+        1372,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "token_ids": [
+        19,
+        151645
+      ],
+      "text": "4"
+    }
+  ]
+}
