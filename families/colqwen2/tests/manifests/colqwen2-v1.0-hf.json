@@ -3,7 +3,7 @@
   "hf_id": "vidore/colqwen2-v1.0-hf",
   "hf_revision": "ddc07d2317c80f75fc742b7362ee9ad1912908f9",
   "family": "colqwen2",
-  "task": "multi_vector_retrieval",
+  "task": "image_to_retrieval_vectors",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "trust_remote_code": false,
@@ -19,7 +19,13 @@
       "embedding_atol": 0.0002,
       "embedding_rtol": 0.0002,
       "score_atol": 0.005,
-      "score_rtol": 0.0002
+      "score_rtol": 0.0002,
+      "test_image": "data/checker.png"
+    },
+    {
+      "name": "colqwen2-v1.0-hf-query",
+      "selected_task": "text_to_token_features",
+      "query": "What is shown in the picture?"
     }
   ]
 }
