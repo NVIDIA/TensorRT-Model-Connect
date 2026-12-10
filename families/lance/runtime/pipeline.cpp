@@ -63,7 +63,16 @@ TextResult LancePipeline::generate(const std::string& prompt, const TextGenerati
     if (!tokenizer_)
         throw std::runtime_error("LancePipeline: no tokenizer configured");
 
-    auto input_ids = tokenizer_->encode(prompt);
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
+    return continue_tokens(tokenizer_->encode(prompt), cfg);
+}
+
+TextResult LancePipeline::continue_tokens(const std::vector<int32_t>& input_ids,
+                                          const TextGenerationConfig& cfg) {
+    validate_prefix(input_ids);
+    if (input_ids.empty())
+        return {};
     auto [max_new, eos] = resolve_gen_limits(cfg);
     auto sp = lance_sampling_params_from_config(cfg, eos);
     auto output_ids = generate_from_ids(input_ids, max_new, sp);
@@ -305,18 +314,28 @@ bool add_lance_mrope_prefill_input(ITrtModule& prefill, const std::vector<int32_
     return true;
 }
 
-bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size,
+bool has_float_storage(const Tensor& value) {
+    return value.data && value.dtype == DType::kFloat32 &&
+           reinterpret_cast<std::uintptr_t>(value.data) % alignof(float) == 0;
+}
+
+bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size, std::size_t tokens,
                               std::vector<float>& logits) {
-    const auto logits_it = outputs.find("logits");
-    if (logits_it == outputs.end())
+    const auto found = outputs.find("logits");
+    if (found == outputs.end() || vocab_size <= 0)
         return false;
-    const auto size = static_cast<std::size_t>(vocab_size);
-    if (logits_it->second.numel() < size)
+    const auto& t = found->second;
+    if (!has_float_storage(t) || t.shape.empty() || t.shape.size() > 2 ||
+        t.shape.back() != vocab_size)
         return false;
-    const auto offset = logits_it->second.numel() - size;
-    logits.resize(size);
-    std::memcpy(logits.data(), static_cast<const float*>(logits_it->second.data) + offset,
-                size * sizeof(float));
+    const int64_t rows = t.shape.size() == 1 ? 1 : t.shape.front();
+    const auto width = static_cast<std::size_t>(vocab_size);
+    if ((rows != 1 && rows != static_cast<int64_t>(tokens)) ||
+        static_cast<uint64_t>(rows) > PTRDIFF_MAX / sizeof(float) / width)
+        return false;
+    const auto* last =
+        static_cast<const float*>(t.data) + static_cast<std::size_t>(rows - 1) * width;
+    logits.assign(last, last + width);
     return true;
 }
 
@@ -403,33 +422,17 @@ void add_image_grid_input(TensorMap& inputs, const LancePreprocessedImage& prepr
     inputs["image_grid_hws"] = grid_t;
 }
 
-bool copy_float_output(const TensorMap& outputs, const std::string& name,
-                       std::vector<float>& values) {
-    auto it = outputs.find(name);
-    if (it == outputs.end())
-        return false;
-
-    auto n = it->second.numel();
-    values.resize(static_cast<std::size_t>(n));
-    std::memcpy(values.data(), it->second.data, n * sizeof(float));
-    return true;
-}
-
-void copy_deepstack_outputs(const TensorMap& outputs,
-                            std::vector<std::vector<float>>* deepstack_features) {
-    if (deepstack_features == nullptr)
-        return;
-
-    deepstack_features->clear();
-    for (std::size_t i = 0;; ++i) {
-        const std::string name = "deepstack_features_" + std::to_string(i);
-        auto ds_it = outputs.find(name);
-        if (ds_it == outputs.end())
-            break;
-        auto ds_n = ds_it->second.numel();
-        deepstack_features->emplace_back(static_cast<std::size_t>(ds_n));
-        std::memcpy(deepstack_features->back().data(), ds_it->second.data, ds_n * sizeof(float));
+void copy_features(const Tensor& tensor, std::vector<float>& values) {
+    if (!has_float_storage(tensor) || tensor.shape.empty())
+        throw std::runtime_error("Lance vision output needs aligned float32 data");
+    std::size_t size = 1;
+    for (auto dim : tensor.shape) {
+        if (dim <= 0 || static_cast<uint64_t>(dim) > PTRDIFF_MAX / sizeof(float) / size)
+            throw std::runtime_error("Lance vision output has invalid dimensions");
+        size *= static_cast<std::size_t>(dim);
     }
+    const auto* data = static_cast<const float*>(tensor.data);
+    values.assign(data, data + size);
 }
 
 } // namespace
@@ -451,9 +454,18 @@ TextResult LancePipeline::generate(const std::string& prompt, const float* image
     if (!valid || !vision_encoder_)
         return generate(prompt, cfg);
 
+    validate_text_size(prompt.size());
     // Preprocess and encode the image
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
-    auto preprocessed = lance_preprocess_decoded_image(decoded, vl_preprocess_);
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    auto ids = tokenizer_->encode(lance_format_prompt(prompt, vl_preprocess_));
+    validate_prefix(ids);
+    return generate_image(ids, lance_preprocess_decoded_image(decoded, vl_preprocess_), cfg);
+}
+
+TextResult LancePipeline::generate_image(const std::vector<int32_t>& input_ids,
+                                         const LancePreprocessedImage& preprocessed,
+                                         const TextGenerationConfig& cfg) {
     if (!preprocessed.ok)
         throw std::runtime_error("LancePipeline: image preprocessing failed");
 
@@ -465,10 +477,11 @@ TextResult LancePipeline::generate(const std::string& prompt, const float* image
     int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
     if (dim <= 0)
         throw std::runtime_error("LancePipeline: cannot determine vision feature dim");
+    if (features.size() % static_cast<std::size_t>(dim) ||
+        features.size() / static_cast<std::size_t>(dim) > INT32_MAX)
+        throw std::runtime_error("Lance vision output does not contain complete embedding rows");
     int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
 
-    // Format prompt, tokenize, generate with vision features
-    auto input_ids = tokenizer_->encode(lance_format_prompt(prompt, vl_preprocess_));
     auto [max_new, eos] = resolve_gen_limits(cfg);
     auto sp_vl = lance_sampling_params_from_config(cfg, eos);
     auto out =
@@ -599,7 +612,7 @@ bool LancePipeline::run_vl_prefill_batched(
         return false;
 
     auto outputs = prefill_->forward(inputs);
-    if (!copy_last_prefill_logits(outputs, config_.vocab_size, logits))
+    if (!copy_last_prefill_logits(outputs, config_.vocab_size, input_ids.size(), logits))
         return false;
 
     std::vector<const void*> present_k;
@@ -687,14 +700,8 @@ void LancePipeline::run_text_step_with_embed(int32_t token_id, const float* inpu
 
     auto outputs = text_decoder_->forward(inputs);
 
-    auto it = outputs.find("logits");
-    if (it == outputs.end())
-        throw std::runtime_error("LancePipeline: no 'logits' output");
-
-    auto n = it->second.numel();
-    logits.resize(static_cast<std::size_t>(n));
-    std::memcpy(logits.data(), it->second.data, n * sizeof(float));
-
+    if (!copy_last_prefill_logits(outputs, config_.vocab_size, 1, logits))
+        throw std::runtime_error("Lance decoder returned invalid logits");
     state_->advance();
 }
 
@@ -710,12 +717,21 @@ bool LancePipeline::run_vision_encoder(const LancePreprocessedImage& preprocesse
 
     auto outputs = vision_encoder_->forward(inputs);
 
-    if (!copy_float_output(outputs, "image_features", image_features)) {
-        std::cerr << "[trtmc] Vision encoder has no 'image_features' output" << std::endl;
+    const auto features = outputs.find("image_features");
+    if (features == outputs.end())
         return false;
+    copy_features(features->second, image_features);
+    if (deepstack_features) {
+        deepstack_features->clear();
+        for (std::size_t i = 0;; ++i) {
+            const auto layer = outputs.find("deepstack_features_" + std::to_string(i));
+            if (layer == outputs.end())
+                break;
+            if (layer->second.shape != features->second.shape)
+                throw std::runtime_error("Lance vision layers disagree on feature dimensions");
+            copy_features(layer->second, deepstack_features->emplace_back());
+        }
     }
-
-    copy_deepstack_outputs(outputs, deepstack_features);
     return true;
 }
 

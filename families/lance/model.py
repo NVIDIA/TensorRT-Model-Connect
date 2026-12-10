@@ -250,8 +250,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "vision_language_generation":
-        raise ValueError("lance supports only task=vision_language_generation")
+    if request.task not in {"images_text_to_text", "text_continuation", "vision_language_generation"}:
+        raise ValueError("lance supports image and text continuation")
     if request.tensor_parallel_size != 1 or request.fp32_layers:
         raise NotImplementedError("Lance supports only single-device builds without fp32 layers")
     if request.quantization not in {None, "none", "fp8"}:
