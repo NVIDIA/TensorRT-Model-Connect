@@ -380,9 +380,9 @@ def resolve_case(
         sources=sources,
         selected_task=resolution.task if explicit_task or resolution.task != model.task else None,
     )
+    values = request_case.worker_overrides(resolved.request) if isinstance(request_case, ExternalRecordCase) else {}
     resolved = apply_overrides(resolved, overrides or {})
-    if isinstance(request_case, ExternalRecordCase):
-        values = request_case.worker_overrides(resolved.request)
+    if values:
         resolved = resolved.with_values(
             request={**resolved.request, **values},
             sources={**resolved.sources, **{name: "external record" for name in values}},

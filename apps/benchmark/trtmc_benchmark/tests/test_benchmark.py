@@ -937,6 +937,29 @@ def test_external_record_selects_each_input_independently(task, template, record
         assert not (set(record) - set(expected)) & set(request)
 
 
+@pytest.mark.parametrize("record", [
+    {"prompt": "record"}, {"test_prompt": "record"},
+    {"prompt_repeat": {"text": "record", "count": 1}},
+])
+def test_external_prompt_spelling_has_the_same_precedence_over_cli_overrides(record, tmp_path, capsys):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "text_to_image",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "prompt": "template"}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": record}]))
+    assert main(["run", "--model", "external", "--manifest-root", str(tmp_path), "--bundle", str(bundle),
+                 "--data", str(data), "--no-build", "--dry-run", "--set", 'request.prompt="cli"',
+                 "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["request"]["prompt"] for c in cases] == ["record", "record"]
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 2]
+    assert all("prompt_repeat" not in c["request"] and "test_prompt" not in c["request"] for c in cases)
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0
