@@ -146,6 +146,7 @@ def test_e2e(case_name, tmp_path):
             image_height=manifest["image_height"],
             image_width=manifest["image_width"],
             max_sequence_length=manifest["max_sequence_length"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     height, width = manifest["image_height"], manifest["image_width"]
