@@ -35,7 +35,8 @@ class Pipeline final : public internal::IModel, public internal::IAudioCodebookT
         const auto& input = request.codes;
         if (input.codebooks != 1 || input.frames != static_cast<uint64_t>(frames_) ||
             input.tokens.size() != static_cast<size_t>(frames_) || !input.tokens.data())
-            throw std::invalid_argument("X-Codec2 requires one codebook and the compiled frame count");
+            throw std::invalid_argument(
+                "X-Codec2 requires one codebook and the compiled frame count");
         if (!std::all_of(input.tokens.begin(), input.tokens.end(),
                          [](int32_t code) { return code >= 0 && code < kVocabulary; }))
             throw std::invalid_argument("X-Codec2 codec token is outside [0, 65536)");

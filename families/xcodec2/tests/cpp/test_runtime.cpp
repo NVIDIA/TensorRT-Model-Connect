@@ -33,8 +33,8 @@ int main(int argc, char** argv) {
         if (!output)
             return 2;
         std::cout << nlohmann::json{{"samples", samples.size()},
-                                   {"rate", audio.sample_rate()},
-                                   {"channels", audio.channels()}}
+                                    {"rate", audio.sample_rate()},
+                                    {"channels", audio.channels()}}
                          .dump()
                   << '\n';
     } catch (const std::exception& error) {
