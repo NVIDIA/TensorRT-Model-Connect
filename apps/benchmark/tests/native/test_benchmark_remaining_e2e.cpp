@@ -425,7 +425,9 @@ int main(int argc, char** argv) {
                    {"image_paths", {b.string(), a.string()}},
                    {"video_frame_paths", {{a.string(), b.string()}, {a.string()}}}};
         request["request"] = media;
-        run(false);
+        check(run(false).at("error").get<std::string>().find(
+                  "selected Task is not bound by this model") != std::string::npos,
+              "record-only bundle rejects an inferred visual Task");
         select(visual_task, "decision_fixture", "decide", media);
         for (const auto include_assets : {false, true}) {
             request["measurement"]["asset_loading_included"] = include_assets;

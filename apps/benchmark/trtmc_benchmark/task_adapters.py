@@ -283,7 +283,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if document_path is not None:
             document = _asset(str(document_path), root).read_text(encoding="utf-8")
         if not isinstance(document, str) or not document:
-            raise BenchmarkError("structured_decision requires a JSON document string or document_path")
+            raise BenchmarkError(f"{task} requires a JSON document string or document_path")
         result = {"document": document}
         if task == "structured_decision" or "max_state_tokens" in inputs:
             result["max_state_tokens"] = inputs.get("max_state_tokens", -1)
