@@ -134,8 +134,12 @@ TextResult ElfFlowPipeline::run(const internal::ConditionalTextGenerationRequest
     if (c.eos_token_id >= vocab_size_)
         throw internal::ConfigError("ELF EOS is outside the vocabulary");
     validate_mode(config, true);
-    if (const auto* text = std::get_if<std::string_view>(&req.source))
+    if (const auto* text = std::get_if<std::string_view>(&req.source)) {
+        if (text->empty())
+            throw std::invalid_argument(
+                "ELF conditional generation requires source text or token IDs");
         return generate(own_text(*text), c);
+    }
     const auto ids = std::get<Span<const std::int32_t>>(req.source);
     if (!text_encoder_ || !tokenizer_ || ids.empty() || !ids.data() ||
         reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(std::int32_t) ||
@@ -158,16 +162,20 @@ TextResult ElfFlowPipeline::generate_replay(Span<const float> condition, Span<co
         throw internal::ConfigError("ELF EOS is outside the vocabulary");
     const auto n = static_cast<std::size_t>(max_length_) * text_dim_;
     const auto text = own_text(prompt);
-    validate_mode(options, !condition.empty() || !text.empty());
     if (!condition.empty() || !mask.empty()) {
         c.condition_latents = copy_floats(condition, n);
         c.condition_mask = copy_floats(mask, static_cast<std::size_t>(max_length_));
+        const auto& weights = c.condition_mask;
+        if (std::any_of(weights.begin(), weights.end(), [](float w) { return w < 0; }) ||
+            !std::is_partitioned(weights.begin(), weights.end(), [](float w) { return w > 0; }))
+            throw std::invalid_argument("ELF condition mask must mark a contiguous leading prefix");
     }
+    const bool has_condition =
+        c.condition_mask.empty() ? !text.empty() : has_active_condition(c.condition_mask);
+    validate_mode(options, has_condition);
     if (!initial.empty())
         c.initial_latents = copy_floats(initial, n);
     if (!noises.empty()) {
-        const bool has_condition =
-            c.condition_mask.empty() ? !text.empty() : has_active_condition(c.condition_mask);
         const auto intervals =
             c.sampling_steps.empty()
                 ? static_cast<std::size_t>(resolve_sampling_options(c, has_condition).num_steps)
