@@ -144,6 +144,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
                     throw std::runtime_error("Lance text plan disagrees with its KV cache: " + key);
     const auto kv_dim = static_cast<int32_t>(shape[1]);
 
+    LanceKvCache::validate_present(*decode.module, kv_names, kv_dim, dtype, 1, 1);
     auto tokenizer = create_tokenizer_from_bundle(context.reader);
     if (!tokenizer)
         throw std::runtime_error("Lance bundle does not contain its required tokenizer");

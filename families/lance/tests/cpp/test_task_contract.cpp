@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/lance/runtime/kv_cache.h"
 #include "families/lance/runtime/pipeline.h"
 
 #include <array>
@@ -62,6 +63,8 @@ class Engine final : public ITrtModule {
   public:
     explicit Engine(bool visual) : vision(visual) {}
     bool vision;
+    std::vector<int64_t> present_shape{1, 2};
+    DType present_dtype{DType::kFloat32};
     int calls{0};
     std::vector<float> embeddings;
     TensorMap forward(const TensorMap& inputs) override {
@@ -97,8 +100,12 @@ class Engine final : public ITrtModule {
     std::vector<TensorInfo> output_info() const override { return {}; }
     bool has_input(const std::string& n) const override { return !vision && n == "input_embed"; }
     bool has_output(const std::string&) const override { return true; }
-    DType tensor_dtype(const std::string&) const override { return DType::kFloat32; }
+    DType tensor_dtype(const std::string& name) const override {
+        return name == "present" ? present_dtype : DType::kFloat32;
+    }
     std::vector<int64_t> tensor_shape(const std::string& n) const override {
+        if (n == "present")
+            return present_shape;
         return n == "input_embed" ? std::vector<int64_t>{1, 2} : std::vector<int64_t>{1};
     }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
@@ -125,6 +132,33 @@ void check(bool condition, const char* why) {
     if (!condition)
         throw std::runtime_error(why);
 }
+void check_present_rows() {
+    Engine engine(false);
+    LanceKvCacheNames names;
+    names.present_k = {"present"};
+    names.present_v = {"present"};
+    const auto dtype = DType::kFloat32;
+    LanceKvCache::validate_present(engine, names, 2, dtype, 1, 1);
+    auto reject = [&](int32_t rows, int32_t limit) {
+        try {
+            LanceKvCache::validate_present(engine, names, 2, dtype, rows, limit);
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        throw std::runtime_error("incompatible KV write or copy size accepted");
+    };
+    engine.present_shape = {2, 2};
+    reject(1, 1);
+    reject(3, 8);
+    engine.present_shape = {3, 1};
+    reject(3, 8);
+    engine.present_shape = {3, 2};
+    engine.present_dtype = DType::kFloat16;
+    reject(3, 8);
+    engine.present_dtype = dtype;
+    LanceKvCache::validate_present(engine, names, 2, dtype, 3, 8);
+}
+
 void exercise() {
     auto decoder = std::make_unique<Engine>(false), vision = std::make_unique<Engine>(true);
     auto* dec = decoder.get();
@@ -262,6 +296,7 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        check_present_rows();
         exercise();
         return 0;
     } catch (const std::exception& e) {
