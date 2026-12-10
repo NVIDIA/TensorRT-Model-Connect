@@ -21,6 +21,7 @@ def read_tokenizer(path, config):
     if (
         len(model.pieces) != config.vocab
         or model.trainer_spec.unk_id != 0
+        or model.pieces[0].type != sentencepiece_model_pb2.ModelProto.SentencePiece.UNKNOWN
         or model.pieces[0].piece != "<unk>"
         or config.bos != config.eos
         or not 0 < config.bos < config.vocab
@@ -31,5 +32,9 @@ def read_tokenizer(path, config):
         )
     if any(len(piece.piece.encode("utf-8")) > 256 for piece in model.pieces):
         raise ValueError("Persimmon SentencePiece piece exceeds its native input bound")
-    SentencePieceProcessor(model_proto=encoded)
-    return encoded
+    # Emit the supported fields in canonical wire form for the native loader.
+    model.DiscardUnknownFields()
+    normalized = model.SerializeToString()
+    if SentencePieceProcessor(model_proto=normalized).unk_id() != 0:
+        raise ValueError("Invalid Persimmon SentencePiece special-token IDs")
+    return normalized

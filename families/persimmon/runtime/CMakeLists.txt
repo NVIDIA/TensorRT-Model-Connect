@@ -43,10 +43,7 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_persimmon_tokenizer_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(test_persimmon_tokenizer_probe PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME persimmon_tokenizer_scope
-    COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_tokenizer_native.py"
-      "$<TARGET_FILE:test_persimmon_tokenizer_probe>")
+    COMMAND test_persimmon_tokenizer_probe --self-test)
   add_dependencies(test_persimmon_sdk_cpp test_persimmon_sdk_c test_persimmon_tokenizer_probe)
 endif()

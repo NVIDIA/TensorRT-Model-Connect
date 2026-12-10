@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -72,6 +73,11 @@ def bundle(checkpoint, tmp_path_factory):
 
     executable = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_persimmon_tokenizer_probe"
     with evidence_stage("tokenizer"):
+        subprocess.run(
+            [sys.executable, str(ROOT / "check_tokenizer_native.py"), str(executable)],
+            check=True,
+            timeout=60,
+        )
         tokenizer_parity(executable, checkpoint / "tokenizer.model")
     output = tmp_path_factory.mktemp("persimmon-bundle") / MANIFEST["bundle"]
     with evidence_stage("build"):

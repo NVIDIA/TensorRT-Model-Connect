@@ -12,7 +12,28 @@
 #include <stdexcept>
 #include <string>
 
+namespace {
+
+int self_test() {
+    // A small Unigram model with UNKNOWN, USER_DEFINED and normal pieces.
+    using namespace std::string_literals;
+    const auto model = "\x0a\x09\x0a\x05<unk>\x18\x02"s + "\x0a\x0f\x0a\x0b|ENDOFTEXT|\x18\x04"s +
+                       "\x0a\x05\x0a\x03\xe2\x96\x81"s +
+                       "\x0a\x03\x0a\x01"
+                       "a"s;
+    const trtmc::persimmon::Tokenizer tokenizer(model, 4, 1);
+    const std::vector<int32_t> expected{1, 0, 1, 2, 3};
+    return tokenizer.encode("<unk>|ENDOFTEXT|a", 16) == expected &&
+                   tokenizer.decode(expected) == "a"
+               ? 0
+               : 1;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--self-test")
+        return self_test();
     if (argc != 2 && argc != 4)
         return 2;
     try {

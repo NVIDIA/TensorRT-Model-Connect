@@ -87,29 +87,45 @@ def tokenizer_parity(executable, tokenizer_path):
         assert json.loads(line) == expected_batch, f"Tokenizer parity failed in batch {index}"
 
 
-def test_rejects_a_renamed_unknown_piece(tmp_path):
-    from families.persimmon.tokenizer import read_tokenizer
-    from families.persimmon.tests.tokenizer_fixture import train_model
+@pytest.mark.parametrize(
+    ("variant", "diagnostic"),
+    [("renamed_unknown", "special-token"), ("precompiled", "precompiled normalization")],
+)
+def test_builder_rejects_unsupported_sentencepiece_model(tmp_path, variant, diagnostic):
+    import subprocess
+    import sys
 
-    model = train_model("identity")
+    program = """
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from families.persimmon.tokenizer import read_tokenizer
+from families.persimmon.tests.tokenizer_fixture import train_model
+
+variant, filename = sys.argv[1:]
+model = train_model("nmt_nfkc" if variant == "precompiled" else "identity")
+if variant == "precompiled":
+    assert model.normalizer_spec.precompiled_charsmap
+else:
     model.pieces[0].piece = "<unknown>"
     model.trainer_spec.unk_piece = "<unknown>"
-    bos = next(index for index, piece in enumerate(model.pieces) if piece.piece == "|ENDOFTEXT|")
-    path = tmp_path / "tokenizer.model"
-    path.write_bytes(model.SerializeToString())
-
-    with pytest.raises(ValueError, match="special-token"):
-        read_tokenizer(path, SimpleNamespace(vocab=len(model.pieces), bos=bos, eos=bos))
-
-
-def test_rejects_standard_precompiled_normalizer(tmp_path):
-    from families.persimmon.tokenizer import read_tokenizer
-    from families.persimmon.tests.tokenizer_fixture import train_model
-
-    model = train_model("nmt_nfkc")
-    assert model.normalizer_spec.precompiled_charsmap
-    path = tmp_path / "tokenizer.model"
-    path.write_bytes(model.SerializeToString())
-    bos = next(i for i, piece in enumerate(model.pieces) if piece.piece == "|ENDOFTEXT|")
-    with pytest.raises(ValueError, match="precompiled normalization"):
-        read_tokenizer(path, SimpleNamespace(vocab=len(model.pieces), bos=bos, eos=bos))
+bos = next(i for i, piece in enumerate(model.pieces) if piece.piece == "|ENDOFTEXT|")
+path = Path(filename)
+path.write_bytes(model.SerializeToString())
+try:
+    read_tokenizer(path, SimpleNamespace(vocab=len(model.pieces), bos=bos, eos=bos))
+except ValueError as error:
+    print(error)
+else:
+    raise AssertionError("Tokenizer loader accepted an unsupported SentencePiece model")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, variant, tmp_path / "tokenizer.model"],
+        timeout=30,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert diagnostic in result.stdout

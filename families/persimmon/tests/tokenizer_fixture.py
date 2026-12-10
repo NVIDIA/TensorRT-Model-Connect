@@ -4,10 +4,12 @@
 """Train small, ordinary SentencePiece models for the loader tests."""
 
 import io
+import subprocess
+import sys
 
 
-def train_model(normalization_rule):
-    from sentencepiece import SentencePieceTrainer, sentencepiece_model_pb2
+def _train(normalization_rule):
+    from sentencepiece import SentencePieceTrainer
 
     buffer = io.BytesIO()
     SentencePieceTrainer.train(
@@ -19,4 +21,18 @@ def train_model(normalization_rule):
         user_defined_symbols=["|ENDOFTEXT|"],
         minloglevel=2,
     )
-    return sentencepiece_model_pb2.ModelProto.FromString(buffer.getvalue())
+    return buffer.getvalue()
+
+
+def train_model(normalization_rule):
+    from sentencepiece import sentencepiece_model_pb2
+
+    payload = subprocess.check_output(
+        [sys.executable, __file__, normalization_rule],
+        timeout=20,
+    )
+    return sentencepiece_model_pb2.ModelProto.FromString(payload)
+
+
+if __name__ == "__main__":
+    sys.stdout.buffer.write(_train(sys.argv[1]))
