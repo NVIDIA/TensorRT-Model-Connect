@@ -1,0 +1,23 @@
+{
+  "name": "donut-irs-tax-docs-classifier",
+  "hf_id": "hsarfraz/donut-irs-tax-docs-classifier",
+  "hf_revision": "176bacd4f5fc16153d9f527acc5bc20d3c64178a",
+  "family": "donut",
+  "task": "image_to_class_scores",
+  "bundle": "donut-irs-tax-docs-classifier.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "donut-irs-form-1040",
+      "premerge": true,
+      "test_image": "data/form-1040.png",
+      "expected_label": "1040"
+    },
+    {
+      "name": "donut-irs-schedule-c",
+      "premerge": true,
+      "test_image": "data/schedule-c.png",
+      "expected_label": "1040_sch_c"
+    }
+  ]
+}
