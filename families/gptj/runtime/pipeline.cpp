@@ -46,9 +46,10 @@ const internal::ConfigField fields[] = {
      "Raw continuation (auto or raw)."},
     {"use_chat_template", ConfigKind::Bool, false, "Only raw text is accepted."},
     {"top_k", ConfigKind::I64, std::int64_t{1}, "The greedy decoder requires top-k 1."},
-    {"top_p", ConfigKind::F64, 1.0, "The greedy decoder requires top-p 1."},
-    {"min_p", ConfigKind::F64, 0.0, "The greedy decoder requires min-p 0."},
-    {"temperature", ConfigKind::F64, 1.0, "Neutral greedy temperature (0 or 1)."},
+    {"top_p", ConfigKind::F64, 1.0, "Compatibility cutoff in [0,1]; top-k 1 always uses argmax."},
+    {"min_p", ConfigKind::F64, 0.0, "Compatibility cutoff in [0,1]; top-k 1 always uses argmax."},
+    {"temperature", ConfigKind::F64, 1.0,
+     "Nonnegative compatibility value; greedy decoding uses the original scores."},
     {"repetition_penalty", ConfigKind::F64, 1.0,
      "The decoder requires a neutral repetition penalty."},
     {"seed", ConfigKind::I64, std::int64_t{-1},
@@ -112,11 +113,13 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
     internal::validate_config(fields, options);
     const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
     const auto temperature = *internal::config_get<double>(options, fields, "temperature");
+    const auto top_p = *internal::config_get<double>(options, fields, "top_p");
+    const auto min_p = *internal::config_get<double>(options, fields, "min_p");
     if ((mode != "auto" && mode != "raw") ||
         *internal::config_get<bool>(options, fields, "use_chat_template") ||
-        (temperature != 0 && temperature != 1) || integer(options, "top_k") != 1 ||
-        *internal::config_get<double>(options, fields, "top_p") != 1 ||
-        *internal::config_get<double>(options, fields, "min_p") != 0 ||
+        !std::isfinite(temperature) || temperature < 0 ||
+        temperature > std::numeric_limits<float>::max() || !(top_p >= 0 && top_p <= 1) ||
+        !(min_p >= 0 && min_p <= 1) || integer(options, "top_k") != 1 ||
         *internal::config_get<double>(options, fields, "repetition_penalty") != 1)
         throw internal::ConfigError("GPT-J supports raw greedy continuation");
     (void)integer(options, "seed");

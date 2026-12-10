@@ -5,7 +5,8 @@ family-owned byte-level BPE tokenizer. The `text_continuation` v1.0 Task accepts
 raw UTF-8 or checkpoint token IDs and returns the generated suffix and decoded
 text. Empty prefixes start with the checkpoint BOS. The default output budget
 is 16 tokens. A negative EOS override selects the checkpoint EOS. Decoding is
-greedy and has no chat template. Earlier `text_generation` bundles and their
+greedy and has no chat template. Valid temperature, top-p, min-p and seed
+settings keep the original argmax scores when top-k is one. Earlier `text_generation` bundles and their
 native generation interface remain usable.
 
 The `EleutherAI/gpt-j-6b` profile uses a 128-position cache. It checks partial
