@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pinned Block FP8 MiMo generation through the public build, Task and CLI."""
 
+from functools import partial
 import gc
 import json
 import os
@@ -42,13 +43,18 @@ def pytest_generate_tests(metafunc):
 
 def checkpoint():
     if path := os.environ.get("TRTMC_MIMO_V2_FLASH_MODEL_DIR"):
-        return Path(path), {"source": "local_override", "requested_revision": MANIFEST["hf_revision"],
-                            "artifact_revision": None}
+        return Path(path), {
+            "source": "local_override",
+            "requested_revision": MANIFEST["hf_revision"],
+            "artifact_revision": None,
+        }
     from huggingface_hub import snapshot_download
 
-    snapshot = Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-    ))
+    snapshot = Path(
+        snapshot_download(
+            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
     return snapshot, {"source": "hub_snapshot", "hf_revision": snapshot.name}
 
 
@@ -121,6 +127,57 @@ def check_tokenizer(root, native_build, tmp_path, thinking_limit_prompt):
     assert json.loads(result.stdout) == expected
 
 
+def reference_key_projection(projection, head_dim, hidden):
+    import torch
+    from transformers.integrations.finegrained_fp8 import fp8_linear
+
+    block_rows, block_cols = projection.block_size
+    blocks_per_head = (head_dim + block_rows - 1) // block_rows
+    weights = projection.weight.split(head_dim, dim=0)
+    scales = projection.weight_scale_inv.split(blocks_per_head, dim=0)
+    return torch.cat(
+        [
+            fp8_linear(
+                hidden,
+                weight,
+                scale,
+                block_size=(block_rows, block_cols),
+                allow_deepgemm=not projection._deepgemm_disabled,
+            )
+            for weight, scale in zip(weights, scales, strict=True)
+        ],
+        dim=-1,
+    )
+
+
+def adapt_reference_key_projections(model):
+    # The checkpoint quantizes global keys in separate 192-row KV heads.
+    # Evaluate each head with the upstream FP8 operator and its own scale grid.
+    for layer in model.model.layers:
+        attention = layer.self_attn
+        if attention.layer_type == "sliding_attention":
+            continue
+        projection = attention.k_proj
+        rows, columns = projection.weight.shape
+        block_rows, block_cols = projection.block_size
+        if projection.weight_scale_inv.shape == (rows // block_rows, columns // block_cols):
+            continue
+        head_dim = attention.head_dim
+        blocks_per_head = (head_dim + block_rows - 1) // block_rows
+        assert rows % head_dim == columns % block_cols == 0
+        assert projection.weight_scale_inv.shape == (
+            rows // head_dim * blocks_per_head,
+            columns // block_cols,
+        )
+        assert projection.bias is None and projection.activation_scale is None
+        forward = partial(reference_key_projection, projection, head_dim)
+        # Accelerate materializes any offloaded parameters before this call.
+        if hasattr(projection, "_old_forward"):
+            projection._old_forward = forward
+        else:
+            projection.forward = forward
+
+
 def reference(root, case):
     import torch
     import transformers
@@ -154,6 +211,7 @@ def reference(root, case):
     assert model.model.layers[1].mlp.experts.gate_up_proj.dtype == torch.float8_e4m3fn
     assert model.lm_head.weight.dtype == torch.bfloat16
     assert model.model.layers[1].mlp.gate.e_score_correction_bias.dtype == torch.float32
+    adapt_reference_key_projections(model)
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
     results = []
@@ -216,14 +274,23 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == "mimo_v2_flash"
     assert (runtime / "libtrtmc_model_mimo_v2_flash.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "mimo_v2_flash_tokenizer", "mimo_v2_flash_e2e"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "mimo_v2_flash_tokenizer",
+        "mimo_v2_flash_e2e",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
     with evidence_stage("reference_math"):
         check_small_math()
     with evidence_stage("tokenizer"):
-        check_tokenizer(root, native_build, tmp_path, case["prompts"][case["thinking_limit_prompt_index"]])
+        check_tokenizer(
+            root, native_build, tmp_path, case["prompts"][case["thinking_limit_prompt_index"]]
+        )
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",

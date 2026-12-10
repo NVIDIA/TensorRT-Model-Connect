@@ -7,6 +7,18 @@ import numpy as np
 import tensorrt as trt
 
 
+def fp8_scale_row_indices(rows, scale_rows, rows_per_head=None):
+    indices = np.arange(rows)
+    if rows % 128 == 0 and scale_rows == rows // 128:
+        return indices // 128
+    if rows_per_head and rows % rows_per_head == 0:
+        blocks_per_head = (rows_per_head + 127) // 128
+        if scale_rows == (rows // rows_per_head) * blocks_per_head:
+            # Full-attention keys restart the 128-row block grid at each KV head.
+            return (indices // rows_per_head) * blocks_per_head + (indices % rows_per_head) // 128
+    raise ValueError("mimo_v2_flash invalid block FP8 parameter shape")
+
+
 class Graph:
     def __init__(self, network, weights):
         self.n, self.w = network, weights
@@ -77,9 +89,9 @@ class Graph:
     def take(self, x, indices, axis):
         return self.n.add_gather(x, self.constant(indices, np.int32), axis).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, *, rows_per_head=None):
         if name + ".weight_scale_inv" in self.w:
-            return self.fp8_linear(x, name)
+            return self.fp8_linear(x, name, rows_per_head=rows_per_head)
         dtype = ml_dtypes.bfloat16 if x.dtype == trt.bfloat16 else np.float32
         weight = self.weight(name + ".weight")
         if weight.dtype == ml_dtypes.float8_e4m3fn:
@@ -107,7 +119,7 @@ class Graph:
         values = self.n.add_dequantize(quantized, unit, trt.float32).get_output(0)
         return values, divisor
 
-    def fp8_weight(self, name, indices=None):
+    def fp8_weight(self, name, indices=None, *, rows_per_head=None):
         """Dequantize compact E4M3 weights in groups of four feature blocks."""
         raw = self.weight(name + ".weight")
         scales = self.weight(name + ".weight_scale_inv", np.float32)
@@ -115,28 +127,37 @@ class Graph:
             raise ValueError("mimo_v2_flash requires E4M3 checkpoint weights")
         rows, cols = raw.shape[-2:]
         block_count = cols // 128
-        if rows % 128 or cols % 128 or scales.shape != raw.shape[:-2] + (rows // 128, block_count):
+        if (
+            cols % 128
+            or scales.ndim != raw.ndim
+            or scales.shape[:-2] != raw.shape[:-2]
+            or scales.shape[-1] != block_count
+        ):
             raise ValueError("mimo_v2_flash invalid block FP8 parameter shape")
+        scale_rows = fp8_scale_row_indices(rows, scales.shape[-2], rows_per_head)
         if np.any(scales <= 0):
             raise ValueError("mimo_v2_flash requires positive block FP8 scales")
         parameter = f"parameter_{len(self.parameters)}"
         self.parameters[parameter] = scales
         scale_input = self.n.add_input(parameter, trt.float32, scales.shape)
-        expanded = self.take(
-            scale_input, np.repeat(np.arange(rows // 128), 128), scales.ndim - 2
-        )
+        expanded = self.take(scale_input, scale_rows, scales.ndim - 2)
         if indices is not None:
             expanded = self.n.add_gather(expanded, indices, 0).get_output(0)
         unit = self.constant(np.ones(1, dtype=np.float32))
         for start in range(0, block_count, 4):
             end = min(start + 4, block_count)
-            chunk = self.constant(raw[..., 128 * start:128 * end])
+            chunk = self.constant(raw[..., 128 * start : 128 * end])
             values = self.n.add_dequantize(chunk, unit, trt.float32).get_output(0)
             if indices is not None:
                 values = self.n.add_gather(values, indices, 0).get_output(0)
-            yield start, end, values, self.take(expanded, np.arange(start, end), len(expanded.shape) - 1)
+            yield (
+                start,
+                end,
+                values,
+                self.take(expanded, np.arange(start, end), len(expanded.shape) - 1),
+            )
 
-    def fp8_linear(self, x, name, indices=None):
+    def fp8_linear(self, x, name, indices=None, *, rows_per_head=None):
         """Scale each 128-feature dot product before accumulating blocks in order."""
         values, scale = self.quantized_activation(x)
         if indices is None:
@@ -149,24 +170,32 @@ class Graph:
             axis = 2
 
         result = None
-        for start, end, weight, weight_scale in self.fp8_weight(name, indices):
+        for start, end, weight, weight_scale in self.fp8_weight(
+            name, indices, rows_per_head=rows_per_head
+        ):
             rows = weight.shape[-2]
             blocks = end - start
             if indices is None:
                 weight = self.transpose(self.reshape(weight, (1, rows, blocks, 128)), (0, 2, 1, 3))
-                weight_scale = self.reshape(self.transpose(weight_scale, (1, 0)), (1, blocks, 1, rows))
+                weight_scale = self.reshape(
+                    self.transpose(weight_scale, (1, 0)), (1, blocks, 1, rows)
+                )
                 shape = (1, -1, rows)
             else:
                 batch = tuple(weight.shape[:-2])
-                weight = self.transpose(self.reshape(weight, batch + (rows, blocks, 128)), (0, 1, 3, 2, 4))
+                weight = self.transpose(
+                    self.reshape(weight, batch + (rows, blocks, 128)), (0, 1, 3, 2, 4)
+                )
                 weight_scale = self.reshape(
                     self.transpose(weight_scale, (0, 1, 3, 2)), batch + (blocks, 1, rows)
                 )
                 shape = batch + (1, rows)
             selected = np.arange(start, end)
             partial = self.mul(
-                self.mul(self.matmul(self.take(values, selected, axis), weight, transpose=True),
-                         self.take(scale, selected, axis)),
+                self.mul(
+                    self.matmul(self.take(values, selected, axis), weight, transpose=True),
+                    self.take(scale, selected, axis),
+                ),
                 weight_scale,
             )
             for block in range(blocks):

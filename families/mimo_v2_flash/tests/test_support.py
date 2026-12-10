@@ -25,6 +25,17 @@ def test_other_moe_models_are_not_claimed():
         assert describe(ModelMetadata(dict(model_type=name), {})) is None
 
 
+def test_fp8_key_scales_restart_at_each_head():
+    import numpy as np
+    from families.mimo_v2_flash.graph import fp8_scale_row_indices
+
+    expected = np.repeat(np.arange(8), [128, 64] * 4)
+    np.testing.assert_array_equal(fp8_scale_row_indices(768, 8, 192), expected)
+    np.testing.assert_array_equal(fp8_scale_row_indices(768, 6, 192), np.arange(768) // 128)
+    with pytest.raises(ValueError, match="invalid block FP8 parameter shape"):
+        fp8_scale_row_indices(768, 8)
+
+
 def test_checkpoint_transport_preserves_fp8_bf16_and_fp32(tmp_path):
     import ml_dtypes
     import numpy as np

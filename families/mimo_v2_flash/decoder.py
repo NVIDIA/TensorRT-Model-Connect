@@ -42,9 +42,8 @@ def rope(g, x, positions, c, sliding):
 def attention(g, x, positions, mask, p, c, sliding, debug):
     heads, dim, vdim = c["num_attention_heads"], c["head_dim"], c["v_head_dim"]
     kv = c["num_key_value_heads"] * (2 if sliding else 1)
-    q, k = [
-        rope(g, g.linear(x, p + "." + name + "_proj"), positions, c, sliding) for name in ("q", "k")
-    ]
+    q = rope(g, g.linear(x, p + ".q_proj"), positions, c, sliding)
+    k = rope(g, g.linear(x, p + ".k_proj", rows_per_head=dim), positions, c, sliding)
     v = g.mul(g.reshape(g.linear(x, p + ".v_proj"), (1, -1, kv, vdim)), c["attention_value_scale"])
     q, k, v = [g.transpose(t, (0, 2, 1, 3)) for t in (q, k, v)]
     indices = np.repeat(np.arange(kv), heads // kv)
