@@ -151,6 +151,7 @@ def test_e2e(manifest, case, request, tmp_path):
     )
     first = native["results"][0]
     public = request.getfixturevalue("public_results")(manifest["name"])[case["name"]]
+    assert public["selected_task"] == case.get("selected_task", manifest["task"])
     assert public["scores"] == first["scores"] and public["response"] == first["response"]
     assert first["scores"] == native["results"][1]["scores"]
     assert first["response"]["usage"] == {

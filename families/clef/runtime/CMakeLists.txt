@@ -34,18 +34,18 @@ target_include_directories(clef_engine_probe PRIVATE ${PROJECT_SOURCE_DIR}/core/
 target_link_libraries(clef_engine_probe PRIVATE trtmc_backend_trt trtmc_core nlohmann_json::nlohmann_json)
 set_target_properties(clef_engine_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN")
 
-add_executable(clef_sdk_probe ../tests/sdk_probe.cpp ../tests/sdk_consumer.c media_io.cpp sdk_cli.cpp)
-target_include_directories(clef_sdk_probe PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-target_link_libraries(clef_sdk_probe PRIVATE trtmc_c nlohmann_json::nlohmann_json)
-target_compile_options(clef_sdk_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
-set_target_properties(clef_sdk_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(test_clef_sdk_c ../tests/sdk_probe.cpp ../tests/sdk_consumer.c media_io.cpp sdk_cli.cpp)
+target_include_directories(test_clef_sdk_c PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+target_link_libraries(test_clef_sdk_c PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+target_compile_options(test_clef_sdk_c PRIVATE -Wall -Wextra -Wpedantic -Werror)
+set_target_properties(test_clef_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 add_executable(clef_task_probe ../tests/task_probe.cpp media_io.cpp)
 target_include_directories(clef_task_probe PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
 target_link_libraries(clef_task_probe PRIVATE trtmc_runtime trtmc_core nlohmann_json::nlohmann_json)
 set_target_properties(clef_task_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN")
 
-add_executable(clef_media_probe ../tests/media_probe.cpp media.cpp media_io.cpp record.cpp bpe_tokenizer.cpp)
+add_executable(clef_media_probe ../tests/media_probe.cpp media.cpp decision_inputs.cpp media_io.cpp record.cpp bpe_tokenizer.cpp)
 target_include_directories(clef_media_probe PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
 target_link_libraries(clef_media_probe PRIVATE nlohmann_json::nlohmann_json)
 set_target_properties(clef_media_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -53,5 +53,5 @@ set_target_properties(clef_media_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CM
 # Include probes in explicit family test builds. Pytest also builds the probe
 # it needs in TRTMC_NATIVE_BUILD_DIR, separately from the installed runtime.
 # The task probe loads the model dynamically, so this dependency is acyclic.
-add_dependencies(trtmc_model_clef clef_sdk_probe clef_record_probe clef_engine_probe clef_task_probe clef_media_probe)
+add_dependencies(trtmc_model_clef test_clef_sdk_c clef_record_probe clef_engine_probe clef_task_probe clef_media_probe)
 endif()

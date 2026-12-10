@@ -6,74 +6,75 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 
 namespace trtmc::clef {
 namespace {
-void append_frame(ImageResult& image, const internal::ImageView& frame) {
-    if (!frame.data || frame.channels != 3 || !frame.width || !frame.height ||
-        frame.width > INT32_MAX || frame.height > INT32_MAX ||
-        std::max(frame.width, frame.height) > 200ULL * std::min(frame.width, frame.height))
+std::size_t rgb_size(std::uint32_t h, std::uint32_t w, std::uint32_t channels) {
+    if (!h || !w || channels != 3 || h > INT32_MAX || w > INT32_MAX ||
+        std::max(h, w) > 200ULL * std::min(h, w) || std::uint64_t{h} * w * 3 > INT32_MAX)
         throw std::invalid_argument(
-            "Clef requires a nonempty RGB image with aspect ratio at most 200");
-    const auto count = static_cast<std::uint64_t>(frame.width) * frame.height * 3;
-    if (count > INT32_MAX || image.pixels.max_size() - image.pixels.size() < count)
-        throw std::invalid_argument("Clef frame geometry exceeds native indexing capacity");
-    if (image.num_frames && (image.width != static_cast<int>(frame.width) ||
-                             image.height != static_cast<int>(frame.height)))
-        throw std::invalid_argument("Clef video frames must have matching shapes");
-    const auto previous = image.pixels.size();
-    if (frame.format == internal::ImageFormat::UInt8 && frame.byte_size == count) {
-        const auto* data = static_cast<const std::uint8_t*>(frame.data);
-        image.pixels.insert(image.pixels.end(), data, data + count);
-    } else if (frame.format == internal::ImageFormat::Float32 &&
-               frame.byte_size == count * sizeof(float) &&
-               reinterpret_cast<std::uintptr_t>(frame.data) % alignof(float) == 0) {
-        const auto* data = static_cast<const float*>(frame.data);
-        image.pixels.resize(previous + count);
-        std::transform(data, data + count, image.pixels.begin() + previous, [](float value) {
-            if (!std::isfinite(value) || value < 0.F || value > 1.F)
-                throw std::invalid_argument("Clef floating RGB values must be finite and in [0,1]");
-            return std::round(value * 255.F);
-        });
-    } else {
-        throw std::invalid_argument("Clef requires contiguous UInt8 or Float32 RGB storage");
-    }
-    image.height = static_cast<int>(frame.height);
-    image.width = static_cast<int>(frame.width);
-    ++image.num_frames;
+            "Clef requires RGB frames within the native size and aspect-ratio limits");
+    return static_cast<size_t>(h) * w * 3;
 }
 } // namespace
-
-StructuredDecisionRequest make_visual_record(const internal::VisualDecisionRecordRequest& request,
-                                             std::int32_t max_state_tokens) {
-    if (!request.document.data() || request.document.empty() ||
-        (request.images.empty() && request.videos.empty()))
-        throw std::invalid_argument("Clef visual decisions require a record and decoded media");
-    if ((!request.images.empty() && !request.images.data()) ||
-        (!request.videos.empty() && !request.videos.data()))
-        throw std::invalid_argument("Clef media collections require valid storage");
-    StructuredDecisionRequest result;
-    result.document = std::string(request.document);
-    result.max_state_tokens = max_state_tokens;
-    for (const auto& frame : request.images) {
-        auto& image = result.images.emplace_back();
-        image.num_frames = 0;
-        append_frame(image, frame);
+MediaFrames::MediaFrames(const ImageResult& native, bool video)
+    : height_(native.height), width_(native.width), count_(video ? native.num_frames : 1),
+      stride_(rgb_size(native.height, native.width, native.channels)),
+      native_pixels_(native.pixels.data()) {
+    if (count_ <= 0 || !native_pixels_ ||
+        native.pixels.size() / stride_ != static_cast<size_t>(count_) ||
+        native.pixels.size() % stride_)
+        throw std::invalid_argument("invalid native Clef RGB media storage");
+    if (std::any_of(native.pixels.begin(), native.pixels.end(), [](float x) {
+            return !std::isfinite(x) || x < 0 || x > 255 || x != std::floor(x);
+        }))
+        throw std::invalid_argument("Clef native pixels must be integer RGB values in [0,255]");
+}
+MediaFrames::MediaFrames(trtmc::Span<const internal::ImageView> frames) : frames_(frames) {
+    if (frames.empty() || !frames.data() || frames.size() > INT32_MAX ||
+        reinterpret_cast<std::uintptr_t>(frames.data()) % alignof(internal::ImageView))
+        throw std::invalid_argument("Clef requires a nonempty ordered frame sequence");
+    const auto& first = frames[0];
+    stride_ = rgb_size(first.height, first.width, first.channels);
+    height_ = static_cast<int>(first.height);
+    width_ = static_cast<int>(first.width);
+    count_ = static_cast<int>(frames.size());
+    for (const auto& f : frames) {
+        if (f.height != first.height || f.width != first.width || f.channels != 3 || !f.data)
+            throw std::invalid_argument("Clef requires equally sized RGB frames");
+        if (f.format == internal::ImageFormat::UInt8 && f.byte_size == stride_)
+            continue;
+        if (f.format == internal::ImageFormat::Float32 && f.byte_size == stride_ * sizeof(float) &&
+            reinterpret_cast<std::uintptr_t>(f.data) % alignof(float) == 0)
+            continue;
+        throw std::invalid_argument("Clef requires contiguous UInt8 or Float32 RGB storage");
     }
-    for (const auto& input : request.videos) {
-        if (input.frames.empty() || !input.frames.data() || input.frames.size() > INT32_MAX)
-            throw std::invalid_argument(
-                "Clef video requires a nonempty clip within its frame index range");
-        if (!input.timestamps_seconds.empty())
-            throw std::invalid_argument(
-                "Clef samples ordered frames using the record's video_metadata fps");
-        auto& video = result.videos.emplace_back();
-        video.num_frames = 0;
-        for (const auto& frame : input.frames)
-            append_frame(video, frame);
+}
+const std::uint8_t* MediaFrames::rgb_bytes(int index, std::vector<std::uint8_t>& scratch) const {
+    if (index < 0 || index >= count_)
+        throw std::out_of_range("Clef video frame index");
+    const float* data;
+    if (native_pixels_) {
+        data = native_pixels_ + static_cast<size_t>(index) * stride_;
+    } else {
+        const auto& f = frames_[index];
+        if (f.format == internal::ImageFormat::UInt8)
+            return static_cast<const uint8_t*>(f.data);
+        data = static_cast<const float*>(f.data);
     }
-    return result;
+    scratch.resize(stride_);
+    if (native_pixels_) {
+        std::transform(data, data + stride_, scratch.begin(),
+                       [](float x) { return static_cast<uint8_t>(x); });
+    } else {
+        std::transform(data, data + stride_, scratch.begin(), [](float x) {
+            if (!std::isfinite(x) || x < 0.F || x > 1.F)
+                throw std::invalid_argument(
+                    "Clef normalized RGB values must be finite and in [0,1]");
+            return static_cast<uint8_t>(std::round(x * 255.F));
+        });
+    }
+    return scratch.data();
 }
 } // namespace trtmc::clef

@@ -2,7 +2,6 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "families/clef/runtime/decision_inputs.h"
 #include "families/clef/runtime/media.h"
 #include "families/clef/runtime/record.h"
 #include "trtmc/internal/decision.h"
@@ -134,11 +133,32 @@ class Pipeline final : public IStructuredDecision,
                                  internal::ConfigView config) override {
         if (!vision_)
             throw internal::UnsupportedTask("this Clef bundle lacks vision.plan");
-        return decide(make_visual_record(request, max_state_tokens(config)));
+        if (request.document.empty() || !request.document.data() ||
+            (request.images.empty() && request.videos.empty()) ||
+            (!request.images.empty() &&
+             (!request.images.data() ||
+              reinterpret_cast<uintptr_t>(request.images.data()) % alignof(internal::ImageView))) ||
+            (!request.videos.empty() &&
+             (!request.videos.data() ||
+              reinterpret_cast<uintptr_t>(request.videos.data()) % alignof(internal::VideoView))) ||
+            request.videos.size() > INT32_MAX)
+            throw std::invalid_argument("Clef visual decisions require a record and decoded media");
+        return decide_impl({std::string(request.document), {}, {}, max_state_tokens(config)},
+                           &request);
     }
 
     StructuredDecisionResult decide(const StructuredDecisionRequest& request) override {
+        return decide_impl(request, nullptr);
+    }
+
+  private:
+    StructuredDecisionResult decide_impl(const StructuredDecisionRequest& request,
+                                         const internal::VisualDecisionRecordRequest* typed) {
         std::lock_guard<std::mutex> guard(mutex_);
+        if (typed &&
+            (typed->images.size() > static_cast<size_t>(max_length_) ||
+             typed->videos.size() > static_cast<size_t>(max_length_) - typed->images.size()))
+            throw internal::ConfigError("Clef media exceeds the bundle sequence capacity");
         const auto document = Json::parse(request.document, nullptr, false);
         if (!document.is_object())
             throw std::invalid_argument("Clef requires a JSON object as the decision record");
@@ -153,9 +173,9 @@ class Pipeline final : public IStructuredDecision,
         MediaRecord media;
         Record encoded;
         try {
-            if (!request.images.empty() || !request.videos.empty())
+            if (typed || !request.images.empty() || !request.videos.empty())
                 media = preprocess_media(*tokenizer_, request, document,
-                                         config_.at("processor_config"), max_length_);
+                                         config_.at("processor_config"), max_length_, typed);
             encoded = encode_record(*tokenizer_, document, max_length_, request.max_state_tokens,
                                     media.tokens);
         } catch (const Json::exception&) {

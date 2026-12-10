@@ -16,7 +16,7 @@ std::string text(trtmc_string_view s) {
         throw std::runtime_error("invalid string in decision result");
     return s.size ? std::string(s.data, s.size) : std::string();
 }
-Json snapshot(const trtmc_scored_decision_view_v1& view) {
+Json snapshot(const trtmc_scored_decision_view_v1& view, std::string_view selected_task) {
     Json rows = Json::array();
     if (view.score_count && !view.scores)
         throw std::runtime_error("missing Clef score rows");
@@ -40,11 +40,13 @@ Json snapshot(const trtmc_scored_decision_view_v1& view) {
     auto doc = Json::parse(text(view.document));
     if (doc.at("usage").at("input_tokens") != view.input_tokens)
         throw std::runtime_error("wrong input token count");
-    return {{"response", std::move(doc)}, {"scores", std::move(rows)}};
+    return {{"response", std::move(doc)},
+            {"scores", std::move(rows)},
+            {"selected_task", std::string(selected_task)}};
 }
-int check(void* expected, size_t i, const trtmc_scored_decision_view_v1* view) {
+int check(void* expected, size_t i, const char* task, const trtmc_scored_decision_view_v1* view) {
     try {
-        return static_cast<const Json*>(expected)->at(i) == snapshot(*view);
+        return static_cast<const Json*>(expected)->at(i) == snapshot(*view, task);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 0;
@@ -93,7 +95,10 @@ int main(int argc, char** argv) {
                 auto& input = inputs.emplace_back(
                     std::make_unique<trtmc::clef::SdkDecisionInput>(records[i]));
                 const auto result = input->run(model);
-                expected.push_back(snapshot(result.view()));
+                expected.push_back(
+                    snapshot(result.view(), input->has_media()
+                                                ? trtmc::VisualDecisionRecordToScoredAnswers::kTask
+                                                : trtmc::DecisionRecordToScoredAnswers::kTask));
                 cases.push_back(wire[i].make(input->visual()));
             }
         }

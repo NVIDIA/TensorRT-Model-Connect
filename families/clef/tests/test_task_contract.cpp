@@ -33,10 +33,20 @@ void rejects(Operation fn) {
 }
 class Module final : public ITrtModule {
   public:
-    explicit Module(bool head) : head_(head) {}
+    explicit Module(char kind) : kind_(kind) {}
     TensorMap forward(const TensorMap& inputs) override {
+        if (kind_ == 'V') {
+            const auto& patches = inputs.at("patches");
+            check(patches.shape == std::vector<int64_t>{4, 1536},
+                  "two sampled 32-by-32 frames should produce four temporal patches");
+            const auto* data = static_cast<const float*>(patches.data);
+            check(data[0] == -1.F && data[256] == 1.F,
+                  "incorrect first or last sampled frame values");
+            return {{"visual_embeddings", {visual_.data(), {1, 4}, DType::kBFloat16}}};
+        }
         const auto& options = inputs.at("option_fields");
-        check(head_ && options.dtype == DType::kInt32 && options.shape == std::vector<int64_t>{5},
+        check(kind_ == 'H' && options.dtype == DType::kInt32 &&
+                  options.shape == std::vector<int64_t>{5},
               "wrong option count at the head");
         const auto* ids = static_cast<const int32_t*>(options.data);
         check(std::equal(ids, ids + 5, std::array<int32_t, 5>{0, 0, 1, 1, 1}.begin()),
@@ -60,7 +70,7 @@ class Module final : public ITrtModule {
     std::vector<std::int64_t> tensor_shape(const std::string&) const override { return {}; }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
                                              trtmc::ProfileShapeSelector) const override {
-        return {};
+        return {1024, 1536};
     }
     int32_t optimization_profile_count() const override { return 1; }
     void* device_ptr(const std::string&) const override {
@@ -76,7 +86,8 @@ class Module final : public ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
   private:
-    bool head_;
+    char kind_;
+    std::array<uint16_t, 4> visual_{};
     std::uint16_t hidden_{};
     std::array<float, 5> logits_{1.F, 0.F, 2.F, 0.F, -1.F};
 };
@@ -85,7 +96,7 @@ class Backend final : public IBackend {
     std::unique_ptr<ITrtModule> create_module(const void* plan, size_t n,
                                               const ModuleCreateOptions&) override {
         check(plan && n == 1, "missing fixture engine");
-        return std::make_unique<Module>(*static_cast<const char*>(plan) == 'H');
+        return std::make_unique<Module>(*static_cast<const char*>(plan));
     }
     std::unique_ptr<ITrtModule>
     create_module_prebound(const void*, size_t, const ModuleCreateOptions&,
@@ -111,7 +122,7 @@ void write_bundle(const std::filesystem::path& path, bool visual) {
     const Json tokenizer = {
         {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", Json::array()}}},
         {"added_tokens", added}};
-    const Json config = {
+    Json config = {
         {"text_config",
          {{"hidden_size", 4},
           {"vocab_size", vocab.size()},
@@ -121,6 +132,14 @@ void write_bundle(const std::filesystem::path& path, bool visual) {
         {"max_questions", 4},
         {"max_options", 8},
         {"precision", "bf16"}};
+    config["text_config"]["rope_parameters"]["mrope_section"] = {0, 0, 0};
+    config["vision_config"] = {
+        {"hidden_size", 4}, {"num_heads", 1}, {"num_position_embeddings", 4}};
+    const Json processor = {{"size", {{"shortest_edge", 2048}, {"longest_edge", 2048}}},
+                            {"fps", 24.0},
+                            {"min_frames", 2},
+                            {"max_frames", 128}};
+    config["processor_config"] = {{"video_processor", processor}, {"image_processor", processor}};
     Json header = {{"format", 1},
                    {"task", std::string(internal::IDecisionRecordToScoredAnswers::kTask)},
                    {"family", "clef"},
@@ -141,7 +160,7 @@ void write_bundle(const std::filesystem::path& path, bool visual) {
     add("head.plan", "H");
     if (visual) {
         add("vision.plan", "V");
-        add("vision_positions.bin", "Z");
+        add("vision_positions.bin", std::string(32, '\0'));
     }
     std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -194,6 +213,30 @@ void check_provider(const std::filesystem::path& path, bool visual) {
         auto& with_media = *static_cast<internal::IVisualDecisionRecordToScoredAnswers*>(
             tasks.back().implementation);
         rejects<std::invalid_argument>([&] { (void)with_media.run({record, {}, {}}, {}); });
+        auto visual_doc = Json::parse(record);
+        visual_doc["media_kwargs"] = {{"num_frames", 2}};
+        const std::string text = visual_doc.dump();
+        std::vector<uint8_t> black(64 * 64 * 3, 0), white(black.size(), 255);
+        internal::ImageView frame{
+            black.data(), black.size(), 64, 64, 3, internal::ImageFormat::UInt8};
+        std::vector<internal::ImageView> frames(128, frame);
+        frames.back().data = white.data();
+        internal::VideoView repeated{{frames.data(), frames.size()}, {}};
+        auto result = with_media.run({text, {}, {&repeated, 1}}, {});
+        check(result.scores.size() == scored.scores.size() &&
+                  result.input_tokens > scored.input_tokens,
+              "sampling a repeated borrowed clip must preserve question rows and report visual "
+              "tokens");
+        const double time = 0;
+        repeated.timestamps_seconds = {&time, 1};
+        rejects<std::invalid_argument>(
+            [&] { (void)with_media.run({text, {}, {&repeated, 1}}, {}); });
+        repeated.timestamps_seconds = {};
+        const std::array<internal::ImageView, 2> selected{frames.front(), frames.back()};
+        internal::VideoView pair{{selected.data(), selected.size()}, {}};
+        check(with_media.run({text, {}, {&pair, 1}}, {}).scores[0].logits ==
+                  result.scores[0].logits,
+              "visual model did not recover after invalid timing metadata");
     }
 }
 } // namespace
@@ -205,20 +248,22 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(root);
         check_provider(root / "text.bundle", false);
         check_provider(root / "visual.bundle", true);
-        const uint8_t pixels[] = {1, 127, 255};
+        std::vector<uint8_t> pixels(64 * 64 * 3, 127);
+        const trtmc::internal::ImageView img{
+            pixels.data(), pixels.size(), 64, 64, 3, trtmc::internal::ImageFormat::UInt8};
+        std::vector<trtmc::internal::ImageView> repeated(128, img);
+        trtmc::clef::MediaFrames borrowed({repeated.data(), repeated.size()});
+        std::vector<uint8_t> scratch;
+        check(borrowed.size() == 128 && borrowed.rgb_bytes(127, scratch) == pixels.data() &&
+                  scratch.empty(),
+              "repeated UInt8 views must borrow the selected source without duplicating the clip");
         const float normalized[] = {0.F, 0.5F, 1.F};
-        const trtmc::internal::ImageView img{pixels, 3, 1,
-                                             1,      3, trtmc::internal::ImageFormat::UInt8};
         const trtmc::internal::ImageView frame{
             normalized, sizeof(normalized), 1, 1, 3, trtmc::internal::ImageFormat::Float32};
-        const trtmc::internal::ImageView frames[] = {img, frame};
-        const trtmc::internal::VideoView clip{{frames, 2}, {}};
-        const auto r = trtmc::clef::make_visual_record({"{}", {&img, 1}, {&clip, 1}}, 17);
-        check(r.images.size() == 1 && r.videos.size() == 1 && r.max_state_tokens == 17 &&
-                  r.images.front().pixels == std::vector<float>{1, 127, 255} &&
-                  r.videos.front().num_frames == 2 &&
-                  r.videos.front().pixels == std::vector<float>{1, 127, 255, 0, 128, 255},
-              "media layout or intensity conversion changed");
+        trtmc::clef::MediaFrames fp({&frame, 1});
+        check(fp.rgb_bytes(0, scratch) == scratch.data() &&
+                  scratch == std::vector<uint8_t>{0, 128, 255},
+              "normalized RGB must be quantized once for the selected frame");
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
