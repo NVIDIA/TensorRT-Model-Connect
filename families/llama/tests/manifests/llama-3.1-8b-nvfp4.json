@@ -5,6 +5,7 @@
   "bundle": "llama-3.1-8b-nvfp4.bundle",
   "family": "llama",
   "task": "text_continuation",
+  "compatible_bundle_tasks": ["text_generation"],
   "precision": "bf16",
   "quantization": "nvfp4",
   "trust_remote_code": false,

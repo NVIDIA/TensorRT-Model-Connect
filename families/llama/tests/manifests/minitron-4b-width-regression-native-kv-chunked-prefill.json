@@ -5,6 +5,7 @@
   "bundle": "minitron-4b-width-regression-native-kv-chunked-prefill.bundle",
   "family": "llama",
   "task": "text_continuation",
+  "compatible_bundle_tasks": ["text_generation"],
   "trust_remote_code": false,
   "testcases": [
     {

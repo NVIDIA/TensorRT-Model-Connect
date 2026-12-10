@@ -5,6 +5,7 @@
   "bundle": "nemotron-nano-4b-int4-awq.bundle",
   "family": "llama",
   "task": "text_continuation",
+  "compatible_bundle_tasks": ["text_generation"],
   "precision": "fp16",
   "quantization": "int4_awq",
   "trust_remote_code": false,

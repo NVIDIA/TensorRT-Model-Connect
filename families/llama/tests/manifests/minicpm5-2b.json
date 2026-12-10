@@ -5,6 +5,7 @@
   "bundle": "minicpm5-2b.bundle",
   "family": "llama",
   "task": "text_continuation",
+  "compatible_bundle_tasks": ["text_generation"],
   "trust_remote_code": false,
   "precision": "fp16",
   "testcases": [
