@@ -3,7 +3,11 @@
 
 """Build VideoPrism LvT base TensorRT engines and package the tokenizer."""
 
+import base64
+import binascii
 import json
+import math
+import struct
 
 from . import contract as c
 
@@ -28,7 +32,72 @@ def parse_json(data):
             result[key] = value
         return result
 
-    return json.loads(data, object_pairs_hook=checked_object)
+    def reject_constant(value):
+        raise ValueError(f"Non-finite VideoPrism JSON number: {value}")
+
+    def checked_float(value):
+        result = float(value)
+        return result if math.isfinite(result) else reject_constant(value)
+
+    return json.loads(
+        data,
+        object_pairs_hook=checked_object,
+        parse_constant=reject_constant,
+        parse_float=checked_float,
+    )
+
+
+def _charsmap_offset(unit):
+    return (unit >> 10) << ((unit & 512) >> 6)
+
+
+def _validate_charsmap(encoded):
+    if not isinstance(encoded, str):
+        raise ValueError("Invalid VideoPrism Precompiled charsmap encoding")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("Invalid VideoPrism Precompiled charsmap encoding") from error
+    if len(data) <= 4 or base64.b64encode(data).decode("ascii") != encoded:
+        raise ValueError("Invalid VideoPrism Precompiled charsmap header")
+    (trie_size,) = struct.unpack_from("<I", data)
+    if trie_size < 1024 or trie_size % 1024 or trie_size >= len(data) - 4:
+        raise ValueError("Invalid VideoPrism Precompiled charsmap trie size")
+
+    units = struct.unpack_from(f"<{trie_size // 4}I", data, 4)
+    replacements = data[4 + trie_size :]
+    if not replacements.endswith(b"\0"):
+        raise ValueError("Invalid VideoPrism Precompiled charsmap string pool")
+    replacements.decode("utf-8")
+    root = units[0]
+    if root & 0x800001FF or not _charsmap_offset(root):
+        raise ValueError("Invalid VideoPrism Precompiled charsmap root")
+    for index, unit in enumerate(units):
+        if unit & 0x80000000:
+            replacement = unit & 0x7FFFFFFF
+            if replacement >= len(replacements) or replacements[replacement] & 0xC0 == 0x80:
+                raise ValueError("Invalid VideoPrism Precompiled charsmap replacement offset")
+        else:
+            child = index ^ _charsmap_offset(unit)
+            if child | 255 >= len(units):
+                raise ValueError("Invalid VideoPrism Precompiled charsmap trie offset")
+            if unit & 256 and not units[child] & 0x80000000:
+                raise ValueError("Invalid VideoPrism Precompiled charsmap leaf")
+
+
+def _validate_vocabulary(vocab):
+    seen = set()
+    for entry in vocab:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("Invalid VideoPrism vocabulary entry")
+        piece, score = entry
+        if not isinstance(piece, str) or not piece or type(score) not in (int, float):
+            raise ValueError("Invalid VideoPrism vocabulary piece or score")
+        if not math.isfinite(score):
+            raise ValueError("Non-finite VideoPrism vocabulary score")
+        if piece in seen:
+            raise ValueError("Duplicate VideoPrism vocabulary piece")
+        seen.add(piece)
 
 
 def validate_tokenizer(data):
@@ -63,6 +132,8 @@ def validate_tokenizer(data):
         or len(spec["added_tokens"]) > 128
     ):
         raise ValueError("Invalid VideoPrism tokenizer metadata")
+    _validate_vocabulary(vocab)
+    _validate_charsmap(spec["normalizer"]["precompiled_charsmap"])
     seen = set()
     for token in spec["added_tokens"]:
         identifier = token["id"]

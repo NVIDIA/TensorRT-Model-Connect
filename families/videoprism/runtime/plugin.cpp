@@ -115,14 +115,6 @@ class Pipeline final : public internal::IModel,
         scores.reserve(texts.size());
         for (auto& text : texts)
             scores.push_back(similarity(video, text));
-        const float maximum = *std::max_element(scores.begin(), scores.end());
-        double total = 0.0;
-        for (auto& score : scores) {
-            score = std::exp(score - maximum);
-            total += score;
-        }
-        for (auto& score : scores)
-            score = static_cast<float>(score / total);
         return scores;
     }
 

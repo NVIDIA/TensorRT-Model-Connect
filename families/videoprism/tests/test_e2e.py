@@ -19,9 +19,10 @@ ROOT = Path(__file__).resolve().parent
 MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
 CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 UNMATCHED = "<unmatched-videoprism-testcase>"
-# One healthy FP32 case per Task measured 3.21e-7 (image) and 5.97e-8 (video)
-# on B300A with TensorRT 11.4. Swapping top scores changes them by >0.03
-# (image) and >0.02 (video). The limits allow FP32 backend rounding.
+# On the two fixed scenes, the FP32 image check measured 3.21e-7 error.
+# On the video, the former probability output is a negative control and
+# differs from the raw-logit reference by 0.2744. The score limits allow
+# FP32 backend rounding and reject normalization or ordered-score swaps.
 MAX_ABSOLUTE_ERROR = {"text_image_to_relevance": 1e-4, "text_video_to_relevance": 2e-5}
 
 
@@ -106,15 +107,15 @@ def tokenizer_parity(snapshot, reference, tmp_path_factory):
         "👩🏾‍🔬 🚗",
         "a<pad>b",
         "a car " * 100,
+        "a" * 4096,
     ]
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     executable = native_build / "test_videoprism_tokenizer"
-    if not executable.is_file():
-        subprocess.run(
-            ["cmake", "--build", native_build, "--target", "test_videoprism_tokenizer"],
-            check=True,
-            timeout=300,
-        )
+    subprocess.run(
+        ["cmake", "--build", native_build, "--target", "test_videoprism_tokenizer"],
+        check=True,
+        timeout=300,
+    )
     completed = subprocess.run(
         [executable, snapshot / "tokenizer.json", *inputs],
         capture_output=True,
@@ -128,6 +129,14 @@ def tokenizer_parity(snapshot, reference, tmp_path_factory):
             f"{token}:{mask}"
             for token, mask in zip(expected.ids, expected.attention_mask, strict=True)
         ]
+    oversized = subprocess.run(
+        [executable, snapshot / "tokenizer.json", "a" * 4097],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert oversized.returncode == 1
+    assert "at most 4,096 bytes" in oversized.stderr
     _check_invalid_tokenizer(snapshot, executable, tmp_path_factory.mktemp("videoprism-tokenizer"))
 
 
@@ -135,29 +144,56 @@ def _check_invalid_tokenizer(snapshot, executable, directory):
     from families.videoprism.model import validate_tokenizer
 
     source = (snapshot / "tokenizer.json").read_bytes()
-    for field, value in (
-        ("unk_id", 2.5),
-        ("pad_id", 0.0),
-        ("id", 2**32),
-        ("content", "extra-video-token"),
+    for field, value, builder_error, native_error in (
+        (
+            "unk_id",
+            2.5,
+            "Invalid VideoPrism tokenizer metadata",
+            "requires its 32,100-token Unigram model",
+        ),
+        ("pad_id", 0.0, "Invalid VideoPrism tokenizer metadata", "padding or token framing"),
+        ("id", 2**32, "Invalid VideoPrism added token", "special token ID"),
+        (
+            "content",
+            "extra-video-token",
+            "Invalid VideoPrism added token",
+            "Invalid VideoPrism special token",
+        ),
+        (
+            "vocab",
+            None,
+            "Duplicate VideoPrism vocabulary piece",
+            "duplicate VideoPrism vocabulary entry",
+        ),
+        (
+            "precompiled_charsmap",
+            "AAAAAA==",
+            "Invalid VideoPrism Precompiled charsmap header",
+            "Invalid Precompiled charsmap header",
+        ),
     ):
         spec = json.loads(source)
-        sections = {
-            "unk_id": spec["model"],
-            "pad_id": spec["padding"],
-            "id": spec["added_tokens"][0],
-            "content": spec["added_tokens"][0],
-        }
-        sections[field][field] = value
-        if field == "content":
-            spec["model"]["vocab"][0][0] = value
+        if field == "vocab":
+            spec["model"]["vocab"][10][0] = spec["model"]["vocab"][11][0]
+        elif field == "precompiled_charsmap":
+            spec["normalizer"][field] = value
+        elif field in ("id", "content"):
+            spec["added_tokens"][0][field] = value
+            if field == "content":
+                spec["model"]["vocab"][0][0] = value
+        else:
+            section = "model" if field == "unk_id" else "padding"
+            spec[section][field] = value
         payload = json.dumps(spec).encode()
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=builder_error):
             validate_tokenizer(payload)
         malformed = directory / f"{field}.json"
         malformed.write_bytes(payload)
-        result = subprocess.run([executable, malformed, "a car"], capture_output=True, timeout=30)
+        result = subprocess.run(
+            [executable, malformed, "a car"], capture_output=True, text=True, timeout=30
+        )
         assert result.returncode == 1
+        assert native_error.lower() in result.stderr.lower()
 
 
 def make_input(path, video):
@@ -239,7 +275,7 @@ def test_videoprism_e2e(case_name, request, tmp_path):
         native = np.asarray([float(line) for line in result.stdout.splitlines()], dtype=np.float32)
     with evidence_stage("reference"):
         frames = decoded if video else np.repeat(decoded, 16, axis=0)
-        expected = reference.scores(frames, candidates, probabilities=video)
+        expected = reference.scores(frames, candidates)
 
     assert native.shape == expected.shape == (len(candidates),)
     assert np.isfinite(native).all() and np.isfinite(expected).all()

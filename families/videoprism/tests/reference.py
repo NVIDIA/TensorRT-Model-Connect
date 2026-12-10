@@ -111,6 +111,6 @@ class Reference:
         return self.unit(self.norm(states, "text_model.layernorm")[:, -1])
 
     @torch.inference_mode()
-    def scores(self, frames, candidates, *, probabilities):
+    def scores(self, frames, candidates):
         scores = self.text(candidates) @ self.video(frames)
-        return (scores.softmax(0) if probabilities else scores).numpy()
+        return scores.numpy()
