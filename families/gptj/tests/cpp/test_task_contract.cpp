@@ -142,6 +142,13 @@ int main() {
         check(task.run({Span<const int32_t>{valid}}, {&eos, 1}).token_ids ==
                   std::vector<int32_t>{4},
               "EOS override was lost");
+        const internal::ConfigEntry compatibility[] = {{"max_new_tokens", int64_t{2}},
+                                                       {"temperature", 0.7},
+                                                       {"top_p", 0.65},
+                                                       {"min_p", 0.1},
+                                                       {"seed", int64_t{17}}};
+        check(task.run({Span<const int32_t>{valid}}, compatibility).token_ids == out.token_ids,
+              "previously accepted controls changed greedy generation");
         const auto before = calls->calls;
         const int32_t bad = -1;
         alignas(int32_t) unsigned char bytes[8]{};
@@ -155,6 +162,8 @@ int main() {
               {"eos_token_id", int64_t{8}},
               {"top_k", int64_t{2}},
               {"use_chat_template", true},
+              {"top_p", 1.0000000001},
+              {"temperature", -1.0},
               {"repetition_penalty", 1.4}})
             reject([&] { (void)task.run({Span<const int32_t>{valid}}, {&entry, 1}); });
         check(calls->calls == before, "malformed inputs reached the engine");
