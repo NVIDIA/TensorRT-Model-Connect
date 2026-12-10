@@ -6,7 +6,9 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <trtmc/trtmc.hpp>
-extern "C" int check_llada2_moe_c(const char*, const char*, trtmc_string_view, trtmc_i32_view,
+extern "C" trtmc_model* open_llada2_c(const char*, const char*);
+extern "C" void close_llada2_c(trtmc_model*);
+extern "C" int check_llada2_moe_c(trtmc_model**, int, trtmc_string_view, trtmc_i32_view,
                                   const trtmc_config_view_v1*, const trtmc_config_view_v1*,
                                   trtmc_i32_view, trtmc_string_view);
 namespace {
@@ -29,47 +31,68 @@ trtmc::Config config(const nlohmann::json& fields, bool text) {
     }
     return out;
 }
+struct Fixture {
+    explicit Fixture(const nlohmann::json& row)
+        : prompt(row.at("prompt").get<std::string>()), text(row.at("text").get<std::string>()),
+          prefix(row.at("source_ids").get<std::vector<int32_t>>()),
+          expected(row.at("target_ids").get<std::vector<int32_t>>()),
+          text_controls(config(row.at("config"), true)),
+          id_controls(config(row.at("config"), false)) {}
+    std::string prompt, text;
+    std::vector<int32_t> prefix, expected;
+    trtmc::Config text_controls, id_controls;
+};
+struct CModel {
+    trtmc_model* handle;
+    ~CModel() { close_llada2_c(handle); }
+};
 } // namespace
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
             throw std::invalid_argument(
-                "usage: test_llada2_moe_sdk BUNDLE RUNTIME_ROOT FIXTURE c|cpp");
+                "usage: test_llada2_moe_sdk BUNDLE RUNTIME_ROOT FIXTURES c|cpp");
         std::ifstream input(argv[3]);
-        const auto fixture = nlohmann::json::parse(input);
-        const auto prefix = fixture.at("source_ids").get<std::vector<int32_t>>();
-        const auto expected = fixture.at("target_ids").get<std::vector<int32_t>>();
-        const auto text = fixture.at("text").get<std::string>();
+        auto rows = nlohmann::json::parse(input);
+        if (!rows.is_array())
+            rows = nlohmann::json::array({std::move(rows)});
+        if (rows.empty())
+            throw std::invalid_argument("expected at least one checkpoint fixture");
         const std::string mode = argv[4];
         if (mode == "c") {
-            const auto prompt = fixture.at("prompt").get<std::string>();
-            const auto text_controls = config(fixture.at("config"), true);
-            const auto id_controls = config(fixture.at("config"), false);
-            const auto text_entries = text_controls.c_entries();
-            const auto id_entries = id_controls.c_entries();
-            const auto text_config = text_entries.view();
-            const auto id_config = id_entries.view();
-            if (!check_llada2_moe_c(argv[1], argv[2], {prompt.data(), prompt.size()},
-                                    {prefix.data(), prefix.size()}, &text_config, &id_config,
-                                    {expected.data(), expected.size()}, {text.data(), text.size()}))
-                throw std::runtime_error("C continuation differs from the CLI");
+            CModel model{open_llada2_c(argv[1], argv[2])};
+            if (!model.handle)
+                throw std::runtime_error("C11 could not load the checkpoint");
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const Fixture f(rows[i]);
+                const auto text_entries = f.text_controls.c_entries(),
+                           id_entries = f.id_controls.c_entries();
+                const auto text_config = text_entries.view(), id_config = id_entries.view();
+                if (!check_llada2_moe_c(
+                        &model.handle, i + 1 == rows.size(), {f.prompt.data(), f.prompt.size()},
+                        {f.prefix.data(), f.prefix.size()}, &text_config, &id_config,
+                        {f.expected.data(), f.expected.size()}, {f.text.data(), f.text.size()}))
+                    throw std::runtime_error("C11 continuation differs from its reference");
+            }
         } else if (mode == "cpp") {
             trtmc::LoadOptions options;
             options.runtime_root = argv[2];
             auto task = trtmc::Model::load(argv[1], options).task<trtmc::TextContinuation>();
-            auto validate = [&](const trtmc::TextContinuationRequest& req,
-                                const trtmc::Config& cfg) {
-                auto result = task.run(req, cfg);
-                const auto ids = result.token_ids();
-                if (!std::equal(ids.begin(), ids.end(), expected.begin(), expected.end()) ||
-                    result.text() != text)
-                    throw std::runtime_error("C++ continuation differs from the CLI");
-            };
-            validate({fixture.at("prompt").get<std::string>()}, config(fixture.at("config"), true));
-            validate({prefix}, config(fixture.at("config"), false));
-        } else {
+            for (const auto& row : rows) {
+                const Fixture f(row);
+                auto validate = [&](const trtmc::TextContinuationRequest& q,
+                                    const trtmc::Config& cfg) {
+                    auto result = task.run(q, cfg);
+                    const auto ids = result.token_ids();
+                    if (!std::equal(ids.begin(), ids.end(), f.expected.begin(), f.expected.end()) ||
+                        result.text() != f.text)
+                        throw std::runtime_error("C++ continuation differs from its reference");
+                };
+                validate({f.prompt}, f.text_controls);
+                validate({f.prefix}, f.id_controls);
+            }
+        } else
             throw std::invalid_argument("expected SDK language c or cpp");
-        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;
