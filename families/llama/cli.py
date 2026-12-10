@@ -37,7 +37,7 @@ def build_bundle(request: BuildRequest, output: Path) -> None:
 
 def build(
     *, model: str, output: Path, revision: str | None = None,
-    task: str = "text_generation", precision: str | None = None, backend: str = "trt",
+    task: str = "text_continuation", precision: str | None = None, backend: str = "trt",
     max_sequence_length: int | None = None, tensor_parallel_size: int = 1,
     verbose: bool = False,
     fp32_layers: list[int] | tuple[int, ...] = (),

@@ -7,6 +7,7 @@
 
 #include "families/llama/runtime/chat_templates.h"
 #include "families/llama/runtime/kv_cache.h"
+#include "families/llama/runtime/task_config.h"
 #include "families/llama/runtime/tensor_names.h"
 #include "trtmc/internal/config.h"
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -51,6 +53,33 @@ bool contains_final_answer(const std::string& text) {
             return true;
     }
     return false;
+}
+
+// Legacy diagnostics can request a prefix trace. Public requests only confirm
+// IDs explicitly supplied by the operator for an exact tokenizer comparison.
+void trace_prefill_ids(const std::vector<int32_t>& ids, bool legacy) {
+    const char* trace = std::getenv("TRTMC_LLAMA_TRACE_PREFILL_IDS");
+    if (ids.empty() || !trace || std::strcmp(trace, "1") != 0)
+        return;
+    const char* expected = std::getenv("TRTMC_LLAMA_EXPECT_PREFILL_IDS");
+    if (!legacy && !expected)
+        return;
+    std::ostringstream encoded;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        encoded << (i ? " " : "") << ids[i];
+    const auto text = encoded.str();
+    if (legacy || text == expected)
+        std::cerr << "[trtmc.prefill_ids] " << text << '\n';
+}
+
+const float* checked_logits(const Tensor& tensor, int32_t vocab, int32_t rows) {
+    if (!tensor.data || reinterpret_cast<std::uintptr_t>(tensor.data) % alignof(float) ||
+        tensor.dtype != DType::kFloat32 || vocab <= 0 || rows <= 0 || tensor.shape.empty() ||
+        tensor.shape.back() != vocab ||
+        (tensor.shape.size() != 1 && !(tensor.shape.size() == 2 && (tensor.shape.front() == rows ||
+                                                                    tensor.shape.front() == 1))))
+        throw std::runtime_error("Llama engine returned invalid FP32 logits");
+    return static_cast<const float*>(tensor.data);
 }
 
 LlamaTextGenConfig normalize_eos_token_ids(LlamaTextGenConfig config) {
@@ -117,16 +146,55 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     return ids;
 }
 
+std::vector<internal::TaskInstance> LlamaTextGenerationPipeline::task_bindings() {
+    if (config_.single_forward)
+        return {};
+    return {internal::bind<internal::ITextContinuation>(*this, llama::task_fields(true))};
+}
+
+TextResult LlamaTextGenerationPipeline::run(const internal::TextContinuationRequest& input,
+                                            internal::ConfigView supplied) {
+    if (config_.single_forward)
+        throw std::invalid_argument(
+            "Llama single-forward logits do not implement text continuation");
+    const auto cfg = llama::task_config(supplied, true);
+    if (resolve_generation_mode(cfg) != "ar" || cfg.eos_token_id >= config_.vocab_size)
+        throw internal::ConfigError("unsupported Llama autoregressive configuration");
+    const auto capacity = state_->max_length();
+    if (auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Llama text prefix storage is missing");
+        tokenizer_->validate_input_size(text->size(), capacity < 0 ? INT32_MAX : capacity);
+        return continue_ids(encode_prompt(*tokenizer_, config_, std::string(*text), cfg), cfg);
+    }
+    return continue_ids(
+        llama::token_prefix(std::get<Span<const int32_t>>(input.prefix),
+                            static_cast<std::size_t>(capacity < 0 ? INT32_MAX : capacity),
+                            config_.vocab_size, cfg.use_chat_template),
+        cfg);
+}
+
 TextResult LlamaTextGenerationPipeline::generate(const std::string& prompt,
                                                  const TextGenerationConfig& cfg) {
 
     if (config_.single_forward)
         throw std::invalid_argument("single forward pass requires token IDs");
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
+    return continue_ids(encode_prompt(*tokenizer_, config_, prompt, cfg), cfg, true);
+}
+
+TextResult LlamaTextGenerationPipeline::continue_ids(const std::vector<int32_t>& input_ids,
+                                                     const TextGenerationConfig& cfg,
+                                                     bool legacy_trace) {
+    const std::lock_guard<std::mutex> lock(generation_mutex_);
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](int32_t id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("Llama prefix contains an out-of-vocabulary token");
+
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
     auto sp = llama_sampling_params_from_config(cfg, config_.id_eos_ids);
     last_setup_ms_ = 0.0;
     auto timed = generate_from_ids(input_ids, max_new, sp, cfg);
+    trace_prefill_ids(input_ids, legacy_trace);
 
     // Decode only the NEW tokens (skip input)
     std::vector<int32_t> new_tokens(timed.token_ids.begin() +
@@ -163,12 +231,16 @@ LlamaTextGenerationPipeline::generate_ids(const std::vector<int32_t>& input_ids,
         if (logits.dtype != DType::kFloat32 ||
             logits.shape != std::vector<int64_t>{length, config_.vocab_size})
             throw std::runtime_error("single forward pass engine must return all sequence logits");
-        const auto* values = static_cast<const float*>(logits.data);
+        const auto* values =
+            checked_logits(logits, config_.vocab_size, static_cast<int32_t>(length));
         return GenerationResult{input_ids, {values, values + logits.numel()}};
     }
     int32_t max_new = cfg.max_new_tokens; // honour exact value (0 = no generation)
     auto sp = llama_sampling_params_from_config(cfg, config_.id_eos_ids);
-    return GenerationResult{generate_from_ids(input_ids, max_new, sp, cfg).token_ids, {}};
+    auto generated = generate_from_ids(input_ids, max_new, sp, cfg);
+    if (max_new > 0)
+        trace_prefill_ids(input_ids, true);
+    return GenerationResult{std::move(generated.token_ids), {}};
 }
 
 namespace {
@@ -259,13 +331,6 @@ void LlamaTextGenerationPipeline::run_prefill_batched(const std::vector<int32_t>
     }
     std::cerr << "[trtmc.prefill] tokens=" << sq << " launches=" << launches
               << " max_chunk=" << max_chunk << '\n';
-    if (const char* trace = std::getenv("TRTMC_LLAMA_TRACE_PREFILL_IDS");
-        trace != nullptr && std::strcmp(trace, "1") == 0) {
-        std::cerr << "[trtmc.prefill_ids]";
-        for (const auto token_id : input_ids)
-            std::cerr << ' ' << token_id;
-        std::cerr << '\n';
-    }
 }
 
 void LlamaTextGenerationPipeline::run_prefill_chunk(const int32_t* token_ids, int32_t chunk_size,
@@ -288,16 +353,11 @@ void LlamaTextGenerationPipeline::run_prefill_chunk(const int32_t* token_ids, in
     }
 
     const auto& logits_tensor = logits_it->second;
-    const auto vocab = static_cast<std::size_t>(config_.vocab_size);
-    if (static_cast<std::size_t>(logits_tensor.numel()) < vocab) {
-        throw std::runtime_error(
-            "LlamaTextGenerationPipeline: prefill logits are smaller than vocabulary");
-    }
-
-    logits.resize(vocab);
-    const auto logits_offset = static_cast<std::size_t>(logits_tensor.numel()) - vocab;
-    std::memcpy(logits.data(), static_cast<const float*>(logits_tensor.data) + logits_offset,
-                vocab * sizeof(float));
+    const auto* values = checked_logits(logits_tensor, config_.vocab_size, chunk_size);
+    const auto width = static_cast<std::size_t>(config_.vocab_size);
+    const auto rows = logits_tensor.shape.size() == 2 ? logits_tensor.shape.front() : 1;
+    const auto* last = values + static_cast<std::size_t>(rows - 1) * width;
+    logits.assign(last, last + width);
     kv.append_prefill_kv(present_k, present_v, chunk_size);
 }
 
@@ -430,9 +490,8 @@ void LlamaTextGenerationPipeline::run_step(int32_t token_id, std::vector<float>&
     }
 
     const auto& logits_tensor = it->second;
-    auto num_logits = logits_tensor.numel();
-    logits.resize(static_cast<std::size_t>(num_logits));
-    std::memcpy(logits.data(), logits_tensor.data, num_logits * sizeof(float));
+    const auto* values = checked_logits(logits_tensor, config_.vocab_size, 1);
+    logits.assign(values, values + config_.vocab_size);
 
     state_->advance();
 }

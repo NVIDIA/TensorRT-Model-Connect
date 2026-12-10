@@ -39,6 +39,15 @@ struct LlamaKvCacheNames {
     std::string attention_mask{"attention_mask"};
 };
 
+// Geometry shared by the decoder and prefill plans of one loaded bundle.
+struct LlamaKvPlanLayout {
+    int32_t layers, capacity, heads, head_dim;
+    DType dtype;
+    bool native, dynamic;
+};
+void validate_llama_kv_plan(const ITrtModule& module, const LlamaKvPlanLayout& layout,
+                            int32_t query_rows);
+
 class LlamaKvCache : public LlamaInferenceState {
   public:
     // Allocate cache buffers for the given configuration.

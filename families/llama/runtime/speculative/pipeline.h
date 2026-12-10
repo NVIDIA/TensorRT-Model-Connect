@@ -7,13 +7,22 @@
 #include "families/llama/runtime/speculative/eagle3.h"
 #include "families/llama/runtime/speculative/engine.h"
 #include "families/llama/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
+
+#include <mutex>
 
 namespace trtmc::llama::speculative {
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration,
+                       public internal::IModel,
+                       public internal::ITextContinuation {
   public:
     explicit Pipeline(const FamilyContext& context);
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
     TextResult generate(const std::string& prompt,
                         const TextGenerationConfig& config = {}) override;
     TextResult generate_ids(const std::vector<std::int32_t>& prompt, int count,
@@ -23,11 +32,15 @@ class Pipeline final : public ITextGeneration {
     const std::vector<int>& accepted_lengths() const { return accepted_lengths_; }
 
   private:
+    std::string primary_;
+    std::mutex mutex_;
+    std::vector<int32_t> encode(const std::string& prompt, const TextGenerationConfig& config);
     nlohmann::json manifest_;
     std::unique_ptr<Engine> target_, draft_;
     std::unique_ptr<Eagle3> eagle3_;
     DeviceTensor prompt_features_;
     std::shared_ptr<ITokenizer> tokenizer_;
+    std::int32_t bos_{};
     std::vector<std::int32_t> eos_;
     std::vector<int> accepted_lengths_;
     std::string template_format_;

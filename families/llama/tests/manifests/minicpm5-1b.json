@@ -4,7 +4,7 @@
   "hf_revision": "87179e5c1f455ef22e6223592d2d61351b525bfc",
   "bundle": "minicpm5-1b.bundle",
   "family": "llama",
-  "task": "text_generation",
+  "task": "text_continuation",
   "trust_remote_code": false,
   "precision": "fp16",
   "testcases": [
