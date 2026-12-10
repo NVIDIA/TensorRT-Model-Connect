@@ -218,8 +218,7 @@ class EdgeTask final : public ITextGeneration,
                    internal::ConfigView options) override {
         const auto cfg = task_config(options, default_max_new_tokens(), vocabulary_, true);
         if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
-            if (!text->empty() && !text->data())
-                throw std::invalid_argument("InternVL text prefix has no storage");
+            validate_borrowed_text(*text, false);
             return generate(std::string(*text), cfg);
         }
         const auto ids = std::get<Span<const int32_t>>(input.prefix);
@@ -232,6 +231,7 @@ class EdgeTask final : public ITextGeneration,
                    internal::ConfigView options) override {
         const auto cfg = task_config(options, 128, vocabulary_, true);
         const auto operands = image_prompt(input);
+        validate_borrowed_text(operands.prompt, true);
         std::vector<uint8_t> owned;
         const auto bytes = rgb_bytes(operands.image, owned);
         auto request = make_request(std::string(operands.prompt), cfg, true);
