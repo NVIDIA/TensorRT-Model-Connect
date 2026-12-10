@@ -14,6 +14,7 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
+      "prompt": "The capital of France is",
       "prompts": [
         "The capital of France is",
         "The sum of two and three is"
