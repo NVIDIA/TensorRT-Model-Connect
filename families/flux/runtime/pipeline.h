@@ -60,6 +60,7 @@ class FluxPipeline final : public IImageGeneration,
   private:
     mutable FluxGpuMatmul matmul_;
     std::int32_t packed_channels_{};
+    std::int32_t native_batch_size_{1};
     std::string primary_;
     std::vector<internal::ConfigField> fields_;
     std::mutex execution_;

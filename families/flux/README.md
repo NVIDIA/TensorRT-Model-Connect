@@ -2,9 +2,10 @@
 
 The FLUX family generates RGB images from text with FLUX.1-schnell, FLUX.2-dev
 and the FLUX.2 Klein base checkpoint. New single-image bundles use
-`text_to_image`. An explicitly batched build with `max_batch_size > 1` uses
-`batch_text_to_image` and also supports single-image requests. The original
-`image_generation` and `image_generation_batch` selectors remain available.
+`text_to_image`. A FLUX.1 build with a native batch profile and `max_batch_size > 1` uses
+`batch_text_to_image` and also supports single-image requests. FLUX.2 builds a fixed single-image denoiser. Older FLUX.2 bundles that recorded a
+larger batch envelope still execute single-image requests. The original
+`image_generation` and `image_generation_batch` build selectors remain available.
 
 Load a bundle with the C11 or C++17 SDK to discover the version 1.0 Tasks and
 their configuration fields. The public Tasks accept up to 10,000 denoising steps,

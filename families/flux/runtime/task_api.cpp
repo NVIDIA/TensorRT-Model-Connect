@@ -22,7 +22,7 @@ std::vector<internal::TaskInstance> FluxPipeline::task_bindings() {
     const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
     std::vector<internal::TaskInstance> tasks{
         internal::bind<internal::ITextToImage>(*this, fields)};
-    if (config_.max_batch_size.dit > 1)
+    if (native_batch_size_ > 1)
         tasks.push_back(internal::bind<internal::IBatchTextToImage>(*this, fields));
     return tasks;
 }
@@ -89,7 +89,7 @@ ImageResult FluxPipeline::run(const internal::TextToImageRequest& input,
     return std::move(images.at(0));
 }
 std::vector<ImageResult> FluxPipeline::run_batch(const internal::BatchTextToImageRequest& input) {
-    if (config_.max_batch_size.dit <= 1)
+    if (native_batch_size_ <= 1)
         throw std::invalid_argument("FLUX bundle does not contain a batched denoiser");
     if (input.items.empty() || input.items.size() > INT32_MAX || !input.items.data())
         throw std::invalid_argument("FLUX requires a nonempty representable batch");

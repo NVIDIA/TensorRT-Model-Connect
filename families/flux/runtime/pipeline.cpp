@@ -596,6 +596,25 @@ bool run_flux_denoising_loop(FlowMatchEulerState& scheduler, int32_t num_inferen
 // FluxPipeline constructor
 // ===========================================================================
 
+namespace {
+int32_t native_batch_capacity(const ITrtModule& denoiser, int32_t declared) {
+    if (declared == 1)
+        return 1;
+    // Legacy FLUX.2 metadata records the requested envelope even for fixed DiT plans.
+    if (denoiser.input_rank("hidden_states") == 2 && !denoiser.input_is_dynamic("hidden_states"))
+        return 1;
+    const auto profile = denoiser.profile_idx();
+    const auto low =
+        denoiser.input_profile_shape("hidden_states", profile, ProfileShapeSelector::kMin);
+    const auto high =
+        denoiser.input_profile_shape("hidden_states", profile, ProfileShapeSelector::kMax);
+    if (denoiser.input_rank("hidden_states") != 3 || !denoiser.input_is_dynamic("hidden_states") ||
+        low.size() != 3 || high.size() != 3 || low.front() != 1 || high.front() < declared)
+        throw std::runtime_error("FLUX denoiser cannot execute its declared batch profile");
+    return declared;
+}
+} // namespace
+
 FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoders,
                            std::unique_ptr<ITrtModule> denoiser, std::unique_ptr<ITrtModule> vae,
                            FluxDiffusionConfig config, FluxPreprocessorWeights weights,
@@ -631,10 +650,13 @@ FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoder
     primary_ = primary.empty() ? (config_.max_batch_size.dit > 1 ? IImageBatchGeneration::kTask
                                                                  : IImageGeneration::kTask)
                                : std::move(primary);
+    if (!denoiser_)
+        throw std::runtime_error("FLUX requires a denoiser");
+    native_batch_size_ = native_batch_capacity(*denoiser_, config_.max_batch_size.dit);
     const bool batch = config_.max_batch_size.dit > 1;
     const bool valid_primary =
         batch ? (primary_ == IImageBatchGeneration::kTask ||
-                 primary_ == internal::IBatchTextToImage::kTask)
+                 (native_batch_size_ > 1 && primary_ == internal::IBatchTextToImage::kTask))
               : (primary_ == IImageGeneration::kTask || primary_ == internal::ITextToImage::kTask);
     if (!valid_primary)
         throw std::runtime_error("FLUX primary Task disagrees with its built batch profile");
@@ -1444,7 +1466,9 @@ FluxPipeline::generate_batch(const std::vector<std::string_view>& prompts,
     }
 
     const auto total = static_cast<int32_t>(prompts.size());
-    const int32_t cap = std::max(1, config_.max_batch_size.dit);
+    const int32_t cap = native_batch_size_;
+    if (total > 1 && cap == 1 && config_.max_batch_size.dit > 1)
+        throw std::invalid_argument("FLUX denoiser has a fixed single-image input");
     if (config_.true_cfg && cap > 1) {
         throw std::invalid_argument("FLUX.2-klein true CFG supports max_batch_size=1 only");
     }

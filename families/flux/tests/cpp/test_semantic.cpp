@@ -34,7 +34,7 @@ class Stage final : public ITrtModule {
     using Shape = std::vector<int64_t>;
     std::vector<int> batches;
     bool bad_layout = false;
-    bool batch_profile = false;
+    int plan_capacity = 1;
     TensorMap forward(const TensorMap& inputs) override {
         Shape shape;
         const char* name;
@@ -45,9 +45,8 @@ class Stage final : public ITrtModule {
             name = "text_embeddings";
         } else if (kind_ == denoise) {
             const auto& in = inputs.at("hidden_states");
-            if (batch_profile)
-                require(in.shape.size() == 3,
-                        "dynamic TensorRT batch input must keep its leading axis");
+            require(in.shape.size() == (plan_capacity > 1 ? 3U : 2U),
+                    "TensorRT input must match its compiled denoiser rank");
             if (in.shape.size() == 3)
                 batch = static_cast<int>(in.shape.front());
             shape = in.shape.size() == 3 ? Shape{batch, 4, 4} : Shape{4, 4};
@@ -85,15 +84,16 @@ class Stage final : public ITrtModule {
     bool has_output(const std::string&) const override { return true; }
     DType tensor_dtype(const std::string&) const override { return DType::kFloat32; }
     Shape tensor_shape(const std::string&) const override { return {}; }
-    Shape input_profile_shape(const std::string&, int32_t, ProfileShapeSelector) const override {
-        return {};
+    Shape input_profile_shape(const std::string&, int32_t,
+                              ProfileShapeSelector selector) const override {
+        return {selector == ProfileShapeSelector::kMin ? 1 : plan_capacity, 4, 4};
     }
     int32_t optimization_profile_count() const override { return 1; }
     void* device_ptr(const std::string&) const override { return nullptr; }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const Shape&) override {}
-    int32_t input_rank(const std::string&) const override { return 0; }
-    bool input_is_dynamic(const std::string&) const override { return false; }
+    int32_t input_rank(const std::string&) const override { return plan_capacity > 1 ? 3 : 2; }
+    bool input_is_dynamic(const std::string&) const override { return plan_capacity > 1; }
     void reset_execution_context() override {}
     void set_timing_label(std::string) override {}
     bool ok() const override { return true; }
@@ -107,7 +107,8 @@ struct Fixture {
     std::shared_ptr<Words> words = std::make_shared<Words>();
     Stage *text, *denoiser, *vae;
     std::unique_ptr<FluxPipeline> pipeline;
-    Fixture(int capacity = 1, int rank = 0, int peers = 1, int default_steps = 1) {
+    Fixture(int capacity = 1, int rank = 0, int peers = 1, int default_steps = 1,
+            int plan_capacity = 0, std::string primary = {}) {
         FluxDiffusionConfig c;
         c.video_height = c.video_width = 4;
         c.video_num_frames = 1;
@@ -133,13 +134,15 @@ struct Fixture {
              v = std::make_unique<Stage>(Stage::decode);
         text = te.get();
         denoiser = di.get();
-        denoiser->batch_profile = capacity > 1;
+        denoiser->plan_capacity = plan_capacity ? plan_capacity : capacity;
         vae = v.get();
         std::vector<std::unique_ptr<ITrtModule>> enc;
         enc.push_back(std::move(te));
-        pipeline = std::make_unique<FluxPipeline>(
-            std::move(enc), std::move(di), std::move(v), std::move(c), std::move(w), words, nullptr,
-            "", nullptr, rank, peers, capacity > 1 ? "batch_text_to_image" : "text_to_image");
+        if (primary.empty())
+            primary = capacity > 1 ? "batch_text_to_image" : "text_to_image";
+        pipeline = std::make_unique<FluxPipeline>(std::move(enc), std::move(di), std::move(v),
+                                                  std::move(c), std::move(w), words, nullptr, "",
+                                                  nullptr, rank, peers, std::move(primary));
     }
 };
 template <class F>
@@ -188,6 +191,17 @@ void test() {
         require(f.pipeline->run(replay, {}).pixels == regular.pixels,
                 "same model recovers after an invalid engine return");
     }
+    Fixture fixed(2, 0, 1, 1, 1, "image_generation_batch");
+    require(fixed.pipeline->task_bindings().size() == 1,
+            "a fixed DiT only advertises the scalar Task");
+    require(fixed.pipeline->run(replay, {}).pixels == regular.pixels,
+            "single-image execution on a legacy FLUX.2 batch header");
+    const BatchTextToImageItem item[] = {{replay, {}}};
+    const auto calls = fixed.words->calls;
+    rejected([&] { (void)fixed.pipeline->run_batch({item}); });
+    require(fixed.words->calls == calls, "a fixed plan rejects batch before tokenization");
+    rejected([] { Fixture invalid(2, 0, 1, 1, 1, "batch_text_to_image"); });
+    rejected([] { Fixture invalid(4, 0, 1, 1, 2, "batch_text_to_image"); });
     Fixture batch(2);
     const auto tasks = batch.pipeline->task_bindings();
     require(tasks.size() == 2 && tasks[1].key.id == IBatchTextToImage::kTask,

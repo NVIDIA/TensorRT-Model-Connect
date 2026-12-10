@@ -1160,6 +1160,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model = _FluxModel()
     weights = model.load_weights(str(model_dir), config)
     is_flux2 = _is_flux2(weights.get("_transformer_config", {}))
+    if request.task == "batch_text_to_image" and is_flux2:
+        raise ValueError("FLUX.2 builds a fixed single-image denoiser; use text_to_image with max_batch_size=1")
     nvfp4_checkpoint = None
     if request.quantization in {None, "none"}:
         fp8_scales = None

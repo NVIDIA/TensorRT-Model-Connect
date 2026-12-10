@@ -56,8 +56,15 @@ void check_cpp(const char* bundle, const char* root, bool batch, bool batch_avai
             write(image.pixels, image.height, image.width, image.channels);
         }
         const auto& first = items.front();
-        auto single = model.task<trtmc::TextToImage>().run(first.input, first.config);
-        auto one = batched.run({first});
+        // The batch seed may use the full uint32 range. Compare the two Tasks
+        // with a separate request in their shared seed domain.
+        auto fields = first.config.entries();
+        for (auto& field : fields)
+            if (field.name == "seed")
+                field.value = std::int64_t{42};
+        trtmc::BatchTextToImageItem parity{first.input, trtmc::Config(std::move(fields))};
+        auto single = model.task<trtmc::TextToImage>().run(parity.input, parity.config);
+        auto one = batched.run({parity});
         const auto image = one.at(0);
         const auto pixels = single.pixels();
         if (one.size() != 1 || single.height() != image.height || single.width() != image.width ||
