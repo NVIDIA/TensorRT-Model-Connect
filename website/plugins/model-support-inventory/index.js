@@ -38,9 +38,9 @@ const TASKS = {
   stereo_disparity: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'disparity'],
   structure_prediction: ['Structure prediction', 'Biology', 'protein-folding', null],
   structured_ranking: ['Structured ranking', 'Recommendation', null, null],
-  structured_decision: ['Structured decisions', 'Multimodal', null, 'decide'],
-  decision_record_to_scored_answers: ['Scored answers from a decision record', 'Natural Language Processing', null, 'decide'],
-  visual_decision_record_to_scored_answers: ['Scored answers from a visual decision record', 'Multimodal', null, 'decide'],
+  structured_decision: ['Structured decisions', 'Multimodal', null, {familyCommand: 'decide'}],
+  decision_record_to_scored_answers: ['Scored answers from a decision record', 'Natural Language Processing', null, {familyCommand: 'decide'}],
+  visual_decision_record_to_scored_answers: ['Scored answers from a visual decision record', 'Multimodal', null, {familyCommand: 'decide'}],
   text_generation: ['Text generation', 'Natural Language Processing', 'text-generation', 'run'],
   text_prompted_segmentation: ['Text-prompted segmentation', 'Computer Vision', 'mask-generation', 'segment'],
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
@@ -252,11 +252,18 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
-function taskCommands(taskName, videoNumFrames) {
+function taskCommands(taskName, videoNumFrames, family, repoRoot) {
   if (taskName === 'image_generation' && Number.isInteger(videoNumFrames) && videoNumFrames > 1) {
     return ['generate-video'];
   }
   const commands = TASKS[taskName][3];
+  if (commands?.familyCommand) {
+    const cli = path.join(repoRoot, 'families', family, 'cli.json');
+    if (!fs.existsSync(cli)) return [];
+    return readJson(cli).commands
+      .filter(command => command.name === commands.familyCommand && command.executor === 'native')
+      .map(command => `${family} ${command.name}`);
+  }
   return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
 }
 
@@ -339,7 +346,7 @@ function profileFromManifest(repoRoot, family, filePath) {
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
     cliCommands: [...new Set([...tasks]
-      .flatMap((name) => taskCommands(name, manifest.video_num_frames)))].sort(),
+      .flatMap((name) => taskCommands(name, manifest.video_num_frames, family.name, repoRoot)))].sort(),
     ...(Number.isInteger(manifest.video_num_frames) ? {videoNumFrames: manifest.video_num_frames} : {}),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
@@ -353,7 +360,7 @@ function profileFromManifest(repoRoot, family, filePath) {
   };
 }
 
-function taskRecipe(taskName, profiles) {
+function taskRecipe(taskName, profiles, repoRoot) {
   const [label, category, hfSlug] = TASKS[taskName];
   const slug = taskName.replaceAll('_', '-');
   const byFamily = new Map();
@@ -375,7 +382,7 @@ function taskRecipe(taskName, profiles) {
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
       cliCommands: [...new Set(familyProfiles
-        .flatMap((profile) => taskCommands(taskName, profile.videoNumFrames)))],
+        .flatMap((profile) => taskCommands(taskName, profile.videoNumFrames, family, repoRoot)))],
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }
@@ -412,7 +419,7 @@ function collectModelSupportInventory(repoRoot) {
     }
   }
   const taskRecipes = [...profilesByTask.entries()]
-    .map(([task, taskProfiles]) => taskRecipe(task, taskProfiles))
+    .map(([task, taskProfiles]) => taskRecipe(task, taskProfiles, repoRoot))
     .sort((left, right) => left.label.localeCompare(right.label));
 
   return {
