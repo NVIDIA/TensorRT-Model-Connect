@@ -118,3 +118,57 @@ def test_newly_configured_family_environments_and_exclusions():
     excluded = {p.name: p.source for p in selection.catalog(REPOSITORY) if p.excluded}
     for name in ("mpt-tiny-random-fp32", "minimax-m2.5-fp32", "nemotron-bolt-74b-prepared", "qwen38-flash-next-nvfp4"):
         assert excluded[name] == selection.EXCLUSIONS_SOURCE
+
+
+def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_path, monkeypatch):
+    import json
+
+    class _FakeRun:
+        exit_code = 0
+
+        def raw_records(self):
+            return [{
+                "status": 200,
+                "payload": {"request": {"prompt": ""}},
+                "responses": [{"text": json.dumps({
+                    "id": "req-1",
+                    "trtmc_observation": {"image_artifacts": ["output.0.0.png"]},
+                    "trtmc_timing": {"model_call_ms": 1.5},
+                })}],
+            }]
+
+    monkeypatch.setattr(absolute, "run_aiperf", lambda *_args, **_kwargs: _FakeRun())
+    service = {"url": "http://127.0.0.1:9999", "records": str(tmp_path / "records.jsonl")}
+    model = {"operation": "generate_image"}
+    item = {"suite": "sr", "gate": {"keep_artifacts": True}}
+    problems = [{"request": {"prompt": ""}, "request_sha": absolute.request_sha({"prompt": ""})}]
+    side = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "run", capacity=False)
+    assert side["observations"]["greedy"][0]["artifact_directory"] == str(tmp_path / "scratch" / "req-1")
+
+
+def test_order_timings_passes_reference_python_for_family_inputs_suite(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import runner
+
+    seen = {}
+
+    def fake_build_suite(definition, _env):
+        seen["source"] = dict(definition["source"])
+        raise RuntimeError("stop after build_suite")
+
+    monkeypatch.setattr(runner, "reference_python", lambda _env, _model: "/fake/ref/bin/python")
+    monkeypatch.setattr(runner, "build_suite", fake_build_suite)
+    model = {
+        "model": "marigold-iid-appearance-v1-1",
+        "performance": {
+            "max_ci_percent": 5,
+            "suite": {
+                "suite": "marigold-first",
+                "version": 1,
+                "source": {"kind": "family_inputs", "module": "families/marigold/reference/inputs.py"},
+                "selection": {"method": "first", "count": 1},
+            },
+        },
+    }
+    result = runner.order_check(Environment({"repo": str(REPOSITORY)}), model, tmp_path)
+    assert seen["source"]["python"] == "/fake/ref/bin/python"
+    assert result["status"] == "unresolved"
