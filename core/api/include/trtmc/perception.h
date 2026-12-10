@@ -123,6 +123,11 @@ typedef struct {
     uint64_t score_count; /* Optional [class,score_height,score_width]. */
     uint32_t score_height, score_width, score_kind;
 } trtmc_semantic_segmentation_view_v1;
+/* One row-major foreground probability per output pixel, in [0,1]. Rows and columns
+ * describe the model's output grid. The view borrows storage from the result. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 probabilities;
+} trtmc_foreground_probability_map_view_v1;
 enum { TRTMC_MASK_LOGITS = 1, TRTMC_MASK_PROBABILITY = 2, TRTMC_MASK_BINARY = 3 };
 typedef struct {
     uint64_t area;
@@ -289,6 +294,8 @@ typedef struct {
 #define TRTMC_TASK_IMAGE_BOX_TO_MASKS "image_box_to_masks"
 #define TRTMC_TASK_IMAGE_MASK_TO_MASKS "image_mask_to_masks"
 #define TRTMC_TASK_IMAGE_TO_MASK_PROPOSALS "image_to_mask_proposals"
+#define TRTMC_TASK_IMAGE_TEXT_TO_FOREGROUND_PROBABILITY_MAP                                        \
+    "image_text_to_foreground_probability_map"
 #define TRTMC_TASK_IMAGE_TEXT_TO_INSTANCE_MASKS "image_text_to_instance_masks"
 #define TRTMC_TASK_IMAGE_BOX_EXEMPLARS_TO_INSTANCE_MASKS "image_box_exemplars_to_instance_masks"
 #define TRTMC_TASK_STEREO_IMAGES_TO_DISPARITY "stereo_images_to_disparity"
@@ -319,6 +326,8 @@ TRTMC_PERCEPTION_API(trtmc_image_mask_to_masks_api_v1, trtmc_image_prior_mask_re
                      trtmc_masks_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_mask_proposals_api_v1, trtmc_perception_image_request_v1,
                      trtmc_masks_view_v1)
+TRTMC_PERCEPTION_API(trtmc_image_text_to_foreground_probability_map_api_v1,
+                     trtmc_image_query_request_v1, trtmc_foreground_probability_map_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_text_to_instance_masks_api_v1, trtmc_image_query_request_v1,
                      trtmc_masks_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_box_exemplars_to_instance_masks_api_v1,

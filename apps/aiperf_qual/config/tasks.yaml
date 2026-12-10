@@ -345,6 +345,9 @@ tasks:
     absolute: [sam3_text]
     performance: {output_grader: parity_numeric}
 
+  image_text_to_foreground_probability_map:
+    performance: {output_grader: parity_numeric}
+
   transcription: &transcribe
     absolute: [librispeech]
     performance: {output_grader: parity_wer}

@@ -1,5 +1,7 @@
 # CLIPSeg
 
+The public `image_text_to_foreground_probability_map` v1.0 Task accepts one packed RGB image and a text prompt. Its owned result contains the full row-major foreground-probability matrix on the model’s native output grid. Byte RGB and normalized float32 RGB inputs are supported. Rebuild legacy `text_prompted_segmentation` bundles for this Task.
+
 The native image processor resizes the complete RGB image directly to the
 checkpoint's square input. It preserves Pillow's integer coefficient and byte
 rounding rules. Resize workspace uses one source row, four filtered rows,

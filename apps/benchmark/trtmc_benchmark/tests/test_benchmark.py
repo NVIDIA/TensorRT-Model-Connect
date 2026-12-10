@@ -674,6 +674,8 @@ def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     ("image_to_spatial_features", "extract_features", {"image": "image.ppm"}, {"image_path": "image.ppm"}),
     ("image_to_semantic_segmentation", "segment", {"image": "image.ppm"}, {"image_path": "image.ppm"}),
     ("image_points_to_masks", "segment", {"image": "image.ppm"}, {"image_path": "image.ppm"}),
+    ("image_text_to_foreground_probability_map", "segment_prompted", {"image": "image.ppm", "prompt": "cup"},
+     {"image_path": "image.ppm", "prompt": "cup"}),
     ("image_text_to_instance_masks", "segment_prompted", {"image": "image.ppm", "prompt": "cup"},
      {"image_path": "image.ppm", "prompt": "cup"}),
     ("image_text_to_boxes", "detect_prompted", {"image": "image.ppm", "prompt": "a car."},

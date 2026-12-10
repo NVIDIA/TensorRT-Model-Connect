@@ -4,7 +4,7 @@
   "hf_revision": "999e0328d9e10b484360c477313983f9afdd7050",
   "bundle": "clipseg-rd64-refined.bundle",
   "family": "clipseg",
-  "task": "text_prompted_segmentation",
+  "task": "image_text_to_foreground_probability_map",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "testcases": [
@@ -12,8 +12,8 @@
       "name": "clipseg-rd64-refined",
       "premerge": true,
       "test_image": "data/test_img.jpeg",
-      "prompts": [
-        "a car",
+      "prompt": "a car",
+      "additional_prompts": [
         "the sky"
       ]
     }

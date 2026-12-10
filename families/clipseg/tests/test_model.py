@@ -173,7 +173,7 @@ def test_build_rejects_unsupported_requests(tmp_path, field, value, match) -> No
         model_dir=tmp_path,
         output_path=tmp_path / "b",
         family="clipseg",
-        task="text_prompted_segmentation",
+        task="image_text_to_foreground_probability_map",
         **fields,
     )
     with pytest.raises(NotImplementedError, match=match):
