@@ -239,14 +239,15 @@ void test_semantic_providers_and_sessions() {
               tasks[1].key.id == ICropPoseTracking::kTask,
           "family binds both typed pose Tasks");
     auto poses = identity_poses(1);
-    std::vector<float> pixels(24, 0.25F), observed_x;
+    std::vector<float> pixels(24, 0.25F);
+    std::vector<std::vector<float>> observed_poses;
     std::size_t released = 0;
     bool invalid_batch = false;
     const PoseCropProvider crops = [&](const PoseCropRequest& query) {
         check(query.poses.count == 1 && query.stage == CropStage::Refinement &&
                   query.iteration == 0,
               "tracking requests precisely one crop");
-        observed_x.push_back(query.poses.values[3]);
+        observed_poses.emplace_back(query.poses.values.begin(), query.poses.values.end());
         auto lease = std::shared_ptr<void>(&released, [&](void*) { ++released; });
         return PoseCropBatch{{pixels.data(), pixels.size()},
                              {pixels.data(), pixels.size()},
@@ -290,16 +291,20 @@ void test_semantic_providers_and_sessions() {
     invalid_batch = false;
     auto preview = a->track(crops, no_commit);
     auto committed = a->track(crops, unscored);
-    check(observed_x[observed_x.size() - 2] == initial.refined_poses[3] &&
-              observed_x.back() == initial.refined_poses[3] &&
+    check(observed_poses[observed_poses.size() - 2] == initial.refined_poses &&
+              observed_poses.back() == initial.refined_poses &&
               preview.refined_poses[3] > committed.refined_poses[3],
           "failed and provisional updates preserve the seed and a diameter override changes the "
           "result");
+    (void)a->track(crops, unscored);
+    check(committed.refined_poses != initial.refined_poses &&
+              observed_poses.back() == committed.refined_poses,
+          "the next frame must use the full pose from the last committed update");
     a->reset();
     check(expect_invalid([&] { (void)a->track(crops, unscored); }),
           "reset clears the session seed");
     (void)b->track(crops, unscored);
-    check(observed_x.back() == other.refined_poses[3] && released == observed_x.size(),
+    check(observed_poses.back() == other.refined_poses && released == observed_poses.size(),
           "sessions have independent seeds and all per-call crop leases are released");
 }
 
