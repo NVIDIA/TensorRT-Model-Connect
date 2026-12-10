@@ -235,3 +235,7 @@ def build(request, writer):
     writer.set_header(family="janus", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
     writer.add_json("runtime.json", runtime)
+    # Match kMaxResizePixels in runtime/image_preprocess.cpp before decoding.
+    writer.add_json(
+        "image_input_limits.json", {"max_decoded_pixels": 32 << 20, "max_decode_bytes": 512 << 20}
+    )

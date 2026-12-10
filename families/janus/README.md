@@ -32,3 +32,5 @@ the backend and `libtrtmc_model_janus.so`. Without a model directory, the
 pinned checkpoint must be locally cached.
 
 The resizer limits the source and each intermediate image to 32 Mi pixels.
+Bundles record the decoded pixel limit and a 512 MiB decoder allocation budget
+so the CLI can enforce those bounds while loading an encoded image.

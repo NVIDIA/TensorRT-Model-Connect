@@ -3,6 +3,7 @@
 
 from dataclasses import replace
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -107,3 +108,27 @@ def test_unsupported_requests_fail_before_loading_weights(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def test_build_declares_image_decode_limits(tmp_path, monkeypatch):
+    import torch
+    from safetensors import torch as safetensors_torch
+
+    _config(tmp_path)
+    monkeypatch.setattr(
+        safetensors_torch,
+        "load_file",
+        lambda *args, **kwargs: {"model.vision_model.dummy": torch.ones(1)},
+    )
+    monkeypatch.setattr("families.janus.model.build_engine", lambda *args, **kwargs: b"plan")
+    writer = Mock(spec=["set_header", "add_bytes", "add_json"])
+    request = BuildRequest(
+        tmp_path, tmp_path / "model.bundle", "janus", "image_to_spatial_features", "fp32"
+    )
+
+    build(request, writer)
+
+    writer.add_json.assert_any_call(
+        "image_input_limits.json",
+        {"max_decoded_pixels": 33_554_432, "max_decode_bytes": 536_870_912},
+    )
