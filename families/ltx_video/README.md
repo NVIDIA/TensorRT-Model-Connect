@@ -9,7 +9,9 @@ guidance the denoiser runs twice per step.
 
 ## Public Task
 
-Send a text prompt and optionally the packed initial latent values. The clip
+Send a UTF-8 prompt of up to 1 MiB and optionally the packed initial latent
+values. Within this transport limit, the tokenizer retains its original T5
+sequence truncation. The clip
 contains every generated RGB frame as contiguous normalized Float32 pixels in
 frame, height, width and channel order. The frame times start at zero and use
 the frame rate saved in the bundle. There is no conditioned prefix.

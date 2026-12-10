@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <sys/mman.h>
 
 namespace {
 using namespace trtmc;
@@ -140,6 +141,27 @@ void exercise(int frames) {
         }
         return false;
     };
+    constexpr size_t too_long = 1024 * 1024 + 1;
+    void* guard = mmap(nullptr, too_long, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(guard != MAP_FAILED, "could not allocate a guarded borrowed prompt");
+    const std::string_view borrowed{static_cast<const char*>(guard), too_long};
+    bool video_rejected = false, image_rejected = frames != 1;
+    try {
+        (void)task.run({borrowed, {}}, {});
+    } catch (const std::invalid_argument&) {
+        video_rejected = true;
+    }
+    if (frames == 1) {
+        auto& still = *static_cast<internal::ITextToImage*>(binding[1].implementation);
+        try {
+            (void)still.run({borrowed, {}}, {});
+        } catch (const std::invalid_argument&) {
+            image_rejected = true;
+        }
+    }
+    munmap(guard, too_long);
+    check(video_rejected && image_rejected && tokenizer->seen.empty(),
+          "oversized prompt was read or tokenized");
     const internal::ConfigEntry bad_width{"width", int64_t{3}};
     check(rejected({}, {&bad_width, 1}), "accepted wrong frame size");
     check(rejected({initial.data(), initial.size() - 1}, {}), "accepted short packed latents");

@@ -599,8 +599,10 @@ ImageResult LTXVideoPipeline::run_clip(std::string_view prompt, Span<const float
     cfg.guidance_scale = guidance < 0 ? -1.0F : static_cast<float>(guidance);
     if (guidance > 0 && cfg.guidance_scale == 0)
         throw internal::ConfigError("LTX guidance is below float32 range");
-    if ((!prompt.empty() && !prompt.data()) || prompt.size() > INT32_MAX)
-        throw std::invalid_argument("LTX prompt exceeds the tokenizer's addressable source");
+    // The Unigram tokenizer scores a complete word before truncating to the T5 profile.
+    constexpr std::size_t max_prompt_bytes = 1024 * 1024;
+    if (prompt.size() > max_prompt_bytes || (!prompt.empty() && !prompt.data()))
+        throw std::invalid_argument("LTX Task prompt requires at most 1 MiB of UTF-8 storage");
     const auto count = static_cast<size_t>(ltx_sequence_length(config_)) * config_.z_dim;
     if (!initial.empty() &&
         (initial.size() != count || !initial.data() ||
