@@ -81,8 +81,7 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
         image->channels != 3)
         throw std::invalid_argument(
             "idefics2 requires one square RGB image with side 2..378 followed by text");
-    if (prompt->text.size() > Tokenizer::kMaximumPromptBytes)
-        throw std::invalid_argument("idefics2 raw prompt exceeds the tokenizer coordinate range");
+    tokenizer_.validate_prompt_size(prompt->text.size(), config_.capacity);
     const std::size_t count = image->height * image->width * 3;
     const std::string raw(prompt->text);
     if (image->format == internal::ImageFormat::Float32 &&

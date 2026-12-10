@@ -10,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <sys/mman.h>
 
 namespace {
 using namespace trtmc;
@@ -137,6 +138,19 @@ int main(int argc, char** argv) {
         } catch (const std::invalid_argument&) {
         }
         msg.role = MessageRole::User;
+        const std::string marker = "<fake_token_around_image>";
+        const std::size_t too_long = 2 * marker.size() * cfg.capacity + 1;
+        void* guard = mmap(nullptr, too_long, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        check(guard != MAP_FAILED, "could not reserve the inaccessible test input");
+        parts[1] = TextPartView{{static_cast<const char*>(guard), too_long}};
+        bool prompt_rejected = false;
+        try {
+            (void)task.run(req, {});
+        } catch (const std::invalid_argument&) {
+            prompt_rejected = true;
+        }
+        munmap(guard, too_long);
+        check(prompt_rejected, "oversized prompt was copied before its profile check");
         parts[1] = TextPartView{"<image>"};
         try {
             (void)task.run(req, {});
@@ -172,6 +186,13 @@ int main(int argc, char** argv) {
         check(task.run(req, {&stop, 1}).token_ids == std::vector<std::int32_t>({32002, 2}) &&
                   v->calls == 10 && t->calls == 2,
               "explicit EOS or ordered crops differ");
+        std::string repeated;
+        for (int i = 0; i < 160; ++i)
+            repeated += marker;
+        parts[1] = TextPartView{repeated};
+        const ConfigEntry one{"max_new_tokens", std::int64_t{1}};
+        check(task.run(req, {&one, 1}).token_ids.size() == 1,
+              "valid adjacent special tokens must fit after the processor collapse");
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
