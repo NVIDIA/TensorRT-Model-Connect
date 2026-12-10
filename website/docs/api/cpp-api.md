@@ -134,6 +134,11 @@ probabilities. Questions may have different numbers of options. A family can als
 empty question list. `input_tokens()` reports the family's token accounting. All nested views
 remain valid until the owning result is released, including after model release.
 
+For `trtmc-bench`, the `decide` operation accepts `document` or `document_path`.
+Visual cases supply ordered `image_paths`, `video_frame_paths` (one list per clip),
+or both. Each measurement records the complete family response, question and option
+IDs, logits, probabilities and input-token count.
+
 ## Config and ownership
 
 `text.config_fields()` returns the family-declared fields for that loaded Task.

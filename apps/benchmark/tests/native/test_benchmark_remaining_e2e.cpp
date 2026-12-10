@@ -324,6 +324,64 @@ int main(int argc, char** argv) {
             request["operation"] = operation;
             request["request"] = std::move(args);
         };
+        const char* record_task = "decision_record_to_scored_answers";
+        const char* visual_task = "visual_decision_record_to_scored_answers";
+        const Json record_document{{"state", "café"}, {"route", "manual"}};
+        select(record_task, "decision_fixture", "decide", {{"document", record_document.dump()}});
+        auto decision = run();
+        for (const auto& observation : decision.at("observations")) {
+            const auto& scores = observation.at("scores");
+            check(
+                observation.at("response") == record_document &&
+                    observation.at("input_tokens") == 17 && observation.at("questions") == 2 &&
+                    observation.at("options") == 3 && scores[0].at("question_id") == "q2" &&
+                    scores[0].at("option_ids") == Json({"z", "a"}) &&
+                    scores[0].at("logits") == Json({2, -1}) &&
+                    scores[0].at("probabilities") == Json({.75, .25}) &&
+                    scores[1].at("question_id") == "q1" &&
+                    scores[1].at("option_ids") == Json({"only"}),
+                "scored decision preserves the family document and ordered variable-width scores");
+        }
+        request["request"]["document"] = "{}";
+        const auto empty = run().at("output_summary");
+        check(empty.at("response") == Json::object() && empty.at("scores").empty() &&
+                  empty.at("input_tokens") == 0,
+              "empty family response is retained");
+        const auto a = runtime / "decision_a.ppm";
+        const auto b = runtime / "decision_b.ppm";
+        image(a, 1, 17);
+        image(b, 1, 92);
+        Json media{{"document", record_document.dump()},
+                   {"max_state_tokens", 5},
+                   {"image_paths", {b.string(), a.string()}},
+                   {"video_frame_paths", {{a.string(), b.string()}, {a.string()}}}};
+        request["request"] = media;
+        run(false);
+        select(visual_task, "decision_fixture", "decide", media);
+        for (const auto include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            if (include_assets)
+                request["selected_task"] = visual_task;
+            const auto result = run();
+            check(result.at("observations").size() == 2, "both visual measurements are returned");
+            for (const auto& observation : result.at("observations")) {
+                const auto& row = observation.at("scores").at(2);
+                check(observation.at("response") == record_document &&
+                          observation.at("input_tokens") == 5 && observation.at("questions") == 3 &&
+                          observation.at("options") == 8 && row.at("question_id") == "visual" &&
+                          row.at("option_ids") ==
+                              Json({"image", "image", "frame", "frame", "frame"}) &&
+                          row.at("logits") == Json({92, 17, 17, 92, 17}),
+                      "all decision images, clips and frame values arrive in source order");
+            }
+        }
+        request["selected_task"] = record_task;
+        run(false);
+        request["request"] = {{"document", record_document.dump()}};
+        run();
+        request["selected_task"] = visual_task;
+        run(false);
+        request.erase("selected_task");
         select("text_to_head_scores", "features_fixture", "head_scores",
                {{"token_ids", {7, 8}}, {"config", {{"scale", 2.0}}}});
         auto head = run();
