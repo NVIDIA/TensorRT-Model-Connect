@@ -1,2 +1,3 @@
 transformers==5.16.1
-torchvision==0.25.0
+# Keep the PyTorch 2.12 runtime used to build the native CI wheel.
+torchvision==0.27.0
