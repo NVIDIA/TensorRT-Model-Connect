@@ -4,11 +4,10 @@
  */
 #include "families/exaone4/runtime/plan_storage.h"
 
-#include <zstd.h>
-
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <zstd.h>
 
 namespace trtmc::exaone4 {
 
@@ -23,7 +22,8 @@ DecodedPlan decode_plan(const std::vector<char>& encoded, std::uint64_t expected
     // The decompressor initializes every byte; avoid zero-filling multi-GB plans first.
     DecodedPlan plan{std::unique_ptr<char[]>(new char[expected_size]),
                      static_cast<std::size_t>(expected_size)};
-    const auto decoded = ZSTD_decompress(plan.data.get(), plan.size, encoded.data(), encoded.size());
+    const auto decoded =
+        ZSTD_decompress(plan.data.get(), plan.size, encoded.data(), encoded.size());
     if (ZSTD_isError(decoded))
         throw std::runtime_error(std::string("exaone4 plan decompression failed: ") +
                                  ZSTD_getErrorName(decoded));

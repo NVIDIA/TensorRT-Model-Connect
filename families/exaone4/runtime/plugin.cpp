@@ -7,9 +7,9 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
-#include <nlohmann/json.hpp>
 #include <deque>
 #include <future>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
@@ -31,9 +31,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         sections.push_back(block.at("section"));
     sections.push_back("head.plan.zst");
     auto read_ahead = [&](const std::string& name) {
-        return std::async(std::launch::async, [reader = context.reader, name] {
-            return reader.read_section(name);
-        });
+        return std::async(std::launch::async,
+                          [reader = context.reader, name] { return reader.read_section(name); });
     };
     std::vector<std::unique_ptr<trtmc::ITrtModule>> modules;
     std::deque<std::future<trtmc::exaone4::DecodedPlan>> decoded;
@@ -48,10 +47,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         if (i + 1 < sections.size())
             pending = read_ahead(sections[i + 1]);
         const auto expected = value.at("plan_sizes").at(sections[i]).get<std::uint64_t>();
-        decoded.push_back(std::async(std::launch::async,
-            [encoded = std::move(encoded), expected] {
-                return trtmc::exaone4::decode_plan(encoded, expected);
-            }));
+        decoded.push_back(std::async(std::launch::async, [encoded = std::move(encoded), expected] {
+            return trtmc::exaone4::decode_plan(encoded, expected);
+        }));
         // Bound CPU work and buffers to two plans. Backend calls stay on this thread.
         if (decoded.size() == 2)
             create_module();
@@ -66,6 +64,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     }
     auto head = std::move(modules.back());
     const auto tokenizer = context.reader.read_section("tokenizer.json");
-    return new trtmc::exaone4::Pipeline(std::move(embedding), std::move(blocks), std::move(head),
+    return new trtmc::exaone4::Pipeline(
+        std::move(embedding), std::move(blocks), std::move(head),
         trtmc::exaone4::CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), true), config);
 }

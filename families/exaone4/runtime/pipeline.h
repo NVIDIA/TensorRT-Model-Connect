@@ -23,7 +23,8 @@ struct Block {
 class Pipeline final : public ITextGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> embedding, std::vector<Block> blocks,
-             std::unique_ptr<ITrtModule> head, std::unique_ptr<ITokenizer> tokenizer, Config config);
+             std::unique_ptr<ITrtModule> head, std::unique_ptr<ITokenizer> tokenizer,
+             Config config);
     TextResult generate(const std::string& prompt, const TextGenerationConfig& request) override;
     std::int32_t default_max_new_tokens() const override { return 16; }
 

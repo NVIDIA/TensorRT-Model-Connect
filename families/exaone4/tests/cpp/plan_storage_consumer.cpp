@@ -13,7 +13,8 @@
 namespace {
 std::vector<char> read(const char* path) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open plan fixture");
+    if (!file)
+        throw std::runtime_error("cannot open plan fixture");
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
@@ -29,7 +30,8 @@ void reject(const std::vector<char>& encoded, std::uint64_t size) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3) throw std::invalid_argument("expected encoded and raw fixtures");
+        if (argc != 3)
+            throw std::invalid_argument("expected encoded and raw fixtures");
         auto encoded = read(argv[1]);
         const auto raw = read(argv[2]);
         const auto decoded = trtmc::exaone4::decode_plan(encoded, raw.size());
