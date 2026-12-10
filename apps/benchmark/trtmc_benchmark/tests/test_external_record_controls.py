@@ -217,3 +217,24 @@ def test_record_speech_limit_uses_the_worker_field(tmp_path, capsys, task):
     assert result["request"]["max_new_tokens"] == 12
     assert result["sources"]["max_new_tokens"].startswith("data file ")
     assert "speech_test_max_frames" not in result["request"]
+
+
+@pytest.mark.parametrize("examples", [[], [None], ["invalid"], {}, None])
+def test_explicit_invalid_relation_examples_cannot_fall_back_to_template(tmp_path, capsys, examples):
+    cases = [{"name": "relation", "text": "A B", "subject": "A", "object": "B"}]
+    task = "text_entity_pair_to_relation_scores"
+    ordinary, = resolve_records(tmp_path, capsys, task, cases, [{}])
+    assert ordinary["request"] == {"prompt": "A B", "subject_span": [0, 1], "object_span": [2, 3]}
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, cases, [{"examples": examples}])
+    assert "examples" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("spelling", ["num_steps", "num_inference_steps", "num_sampling_steps"])
+def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys, spelling):
+    cases = [{"name": "video", "num_inference_steps": 9}]
+    records = [{spelling: count} for count in (-1, 0, 4)] + [{}]
+    runs = resolve_records(tmp_path, capsys, "initial_image_text_to_video", cases, records,
+                           "--set", "request.num_steps=15", "--sweep", "request.num_steps=3,8")
+    assert [r["request"]["num_steps"] for r in runs] == [-1, 0, 4, 3, -1, 0, 4, 8]
+    assert all(runs[i]["sources"]["num_steps"].startswith("data file ") for i in (0, 1, 2, 4, 5, 6))
