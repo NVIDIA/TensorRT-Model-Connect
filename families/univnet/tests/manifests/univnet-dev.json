@@ -1,0 +1,37 @@
+{
+  "name": "univnet-dev",
+  "hf_id": "dg845/univnet-dev",
+  "hf_revision": "fbfdd9ac17e7708deb785156e18131e7aee10ee3",
+  "family": "univnet",
+  "bundle": "univnet-dev.bundle",
+  "task": "spectrogram_to_audio",
+  "precision": "fp32",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "univnet-dev-speech",
+      "premerge": true,
+      "audio": "librispeech-test-clean-6930-75918-0003.wav",
+      "max_abs_error": 0.001,
+      "min_snr_db": 60
+    },
+    {
+      "name": "univnet-dev-min-frames",
+      "premerge": true,
+      "audio": "librispeech-test-clean-6930-75918-0003.wav",
+      "max_abs_error": 0.001,
+      "min_snr_db": 60,
+      "max_sequence_length": 4,
+      "audio_offset_samples": 24576
+    },
+    {
+      "name": "univnet-dev-max-frames",
+      "premerge": true,
+      "audio": "librispeech-test-clean-6930-75918-0003.wav",
+      "max_abs_error": 0.001,
+      "min_snr_db": 60,
+      "max_sequence_length": 1024
+    }
+  ]
+}
