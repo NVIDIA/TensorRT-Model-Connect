@@ -4,6 +4,7 @@
  */
 
 #include "families/magpie_tts/runtime/audio_helpers.h"
+#include "families/magpie_tts/runtime/cross_memory_contract.h"
 #include "families/magpie_tts/runtime/distributed_runtime.h"
 #include "families/magpie_tts/runtime/magpie_decoder_plan.h"
 #include "families/magpie_tts/runtime/pipeline.h"
@@ -196,28 +197,24 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     std::size_t cross_kv_bytes = encoder_bytes;
     const std::vector<std::int64_t> raw_memory_shape{config.max_source_positions,
                                                      config.hidden_size};
+    auto cross_shape = raw_memory_shape;
+    std::vector<TensorInfo> projected_outputs;
     if (has_cross_kv_plan) {
         cross_kv_projector = load(kMagpieCrossKvSection);
-        const std::vector<std::int64_t> projected_shape{config.max_source_positions,
-                                                        config.xa_n_heads * config.xa_d_head};
-        if (cross_kv_projector->tensor_shape("encoder_output") != raw_memory_shape)
-            throw std::runtime_error("Magpie cross-attention K/V plan has an invalid input");
-        for (std::int32_t layer = 0; layer < config.decoder_layers; ++layer) {
-            for (const char* stem : {"cross_k", "cross_v"}) {
-                const auto name = magpie_layer_tensor_name(stem, layer);
-                if (step_decoder->tensor_shape(name) != projected_shape ||
-                    cross_kv_projector->tensor_shape(name) != projected_shape ||
-                    step_decoder->tensor_dtype(name) != cross_kv_projector->tensor_dtype(name))
-                    throw std::runtime_error(
-                        "Magpie cross-attention K/V plan does not match the decoder plan");
-            }
-        }
-        // Sized for fp32 rows, which also holds layers built in fp16.
-        cross_kv_bytes = static_cast<std::size_t>(config.max_source_positions) *
-                         static_cast<std::size_t>(projected_shape[1]) * sizeof(float);
-    } else if (step_decoder->tensor_shape("cross_k_0") != raw_memory_shape) {
-        throw std::runtime_error("Magpie decoder expects projected cross K/V but the bundle has "
-                                 "no cross_kv.plan");
+        if (magpie_named_dtype(cross_kv_projector->input_info(), "encoder_output", true,
+                               raw_memory_shape) != DType::kFloat32)
+            throw std::runtime_error(
+                "Magpie cross-attention projector requires FP32 encoder memory");
+        cross_shape[1] = static_cast<std::int64_t>(config.xa_n_heads) * config.xa_d_head;
+        projected_outputs = cross_kv_projector->output_info();
+        cross_kv_bytes = magpie_factory::bytes_for({positions, static_cast<size_t>(cross_shape[1])},
+                                                   sizeof(float));
+    }
+    for (const auto* module : {step_decoder.get(), prefill_decoder.get()}) {
+        if (module)
+            validate_magpie_cross_inputs(module->input_info(),
+                                         cross_kv_projector ? &projected_outputs : nullptr,
+                                         cross_shape, config.decoder_layers);
     }
     std::vector<MagpieCudaBuffer> cross_k;
     std::vector<MagpieCudaBuffer> cross_v;

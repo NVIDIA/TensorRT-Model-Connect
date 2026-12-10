@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/magpie_tts/runtime/cross_memory_contract.h"
 #include "families/magpie_tts/runtime/speech_tasks.h"
 
 #include <iostream>
@@ -39,6 +40,41 @@ class NativeSpeech final : public IAudioGeneration, public IStreamingAudioGenera
         return 3;
     }
 };
+void cross_attention_contract() {
+    const std::vector<int64_t> shape{3, 2};
+    std::vector<TensorInfo> inputs;
+    for (int layer = 0; layer < 2; ++layer)
+        for (const char* name : {"cross_k", "cross_v"})
+            inputs.push_back({magpie_layer_tensor_name(name, layer), shape, DType::kFloat32, true});
+    validate_magpie_cross_inputs(inputs, nullptr, shape, 2);
+    auto outputs = inputs;
+    for (auto& entry : outputs)
+        entry.is_input = false;
+    validate_magpie_cross_inputs(inputs, &outputs, shape, 2);
+    auto rejected = [&](const std::vector<TensorInfo>& in, const std::vector<TensorInfo>* out) {
+        try {
+            validate_magpie_cross_inputs(in, out, shape, 2);
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    auto bad = inputs;
+    bad.back().dtype = DType::kFloat16;
+    check(rejected(bad, nullptr), "last raw cross V must match float encoder memory");
+    bad = inputs;
+    bad.back().shape = {3, 4};
+    check(rejected(bad, &outputs), "last decoder cross V must fit its projected rows");
+    outputs.back().is_input = true;
+    check(rejected(inputs, &outputs), "projected cross V must be an output");
+    outputs.back().is_input = false;
+    outputs.back().dtype = DType::kInt32;
+    bad = inputs;
+    bad.back().dtype = DType::kInt32;
+    check(rejected(bad, &outputs),
+          "matching nonfloat projector and decoder types must be rejected");
+}
+
 void run(bool distributed) {
     NativeSpeech native;
     MagpieSpeechTasks speech(native, native, 22050, distributed);
@@ -100,6 +136,7 @@ void run(bool distributed) {
 } // namespace
 int main() {
     try {
+        cross_attention_contract();
         run(false);
         run(true);
         return 0;
