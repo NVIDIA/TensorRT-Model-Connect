@@ -13,7 +13,7 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 @dataclass(frozen=True)
 class BuildRequest:
     model_dir: Path
-    task: str = "text_generation"
+    task: str = "text_continuation"
     precision: str = "bf16"
     backend: str = "trt"
     max_sequence_length: int = 1024
@@ -21,8 +21,8 @@ class BuildRequest:
     verbose: bool = False
 
     def __post_init__(self):
-        if self.task != "text_generation" or self.precision != "bf16":
-            raise ValueError("Flint requires text_generation with bf16 precision")
+        if self.task != "text_continuation" or self.precision != "bf16":
+            raise ValueError("Flint requires text_continuation with bf16 precision")
         if self.backend != "trt" or self.tensor_parallel_size != 1:
             raise ValueError("Flint requires TensorRT on one GPU")
         if type(self.max_sequence_length) is not int or self.max_sequence_length <= 0:

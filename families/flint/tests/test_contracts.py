@@ -18,8 +18,8 @@ def test_exact_family_ownership():
     )
     family, support = resolve_family(metadata)
     assert family == "flint"
-    assert support.tasks == ("text_generation",)
-    assert support.default_task == "text_generation"
+    assert support.tasks == ("text_continuation",)
+    assert support.default_task == "text_continuation"
     assert support.default_precision == "bf16"
     assert describe(ModelMetadata(config={"model_type": "qwen3_moe"}, model_index={})) is None
 
