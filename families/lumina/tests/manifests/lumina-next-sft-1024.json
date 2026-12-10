@@ -1,0 +1,23 @@
+{
+  "name": "lumina-next-sft-1024",
+  "hf_id": "Alpha-VLLM/Lumina-Next-SFT-diffusers",
+  "hf_revision": "0ee5ec90043acf5cb41fe96274af36eb7fad8d95",
+  "bundle": "lumina-next-sft-1024.bundle",
+  "family": "lumina",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "image_height": 1024,
+  "image_width": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "lumina-next-sft-1024",
+      "premerge": true,
+      "prompt": "A red lighthouse above white waves on a rocky coast, watercolor illustration.",
+      "negative_prompt": "",
+      "num_inference_steps": 30,
+      "guidance_scale": 4.0,
+      "seed": 73
+    }
+  ]
+}
