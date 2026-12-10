@@ -5586,7 +5586,16 @@ Session open_session(const Json& request) {
         trtmc::LoadOptions options;
         options.runtime_root = runtime_root;
         const auto load_started = Clock::now();
-        const auto& model = session.model.emplace(trtmc::Model::load(bundle, options));
+        try {
+            session.model.emplace(trtmc::Model::load(bundle, options));
+        } catch (const trtmc::Error& error) {
+            if (explicit_task && trtmc::app::uses_existing_task_runtime(primary) &&
+                error.code() == TRTMC_UNSUPPORTED)
+                throw std::invalid_argument("selected_task '" + selected +
+                                            "' is unavailable: " + error.what());
+            throw;
+        }
+        const auto& model = *session.model;
         session.load_ms = elapsed_ms(load_started);
         if (!explicit_task) {
             // Serve requests may differ from the startup payload in whether they carry an image.
