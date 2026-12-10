@@ -664,9 +664,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         }
     if task in {"audio_codec", "audio_to_codec_tokens"}:
         req: dict[str, Any] = {}
-        if _explicit(case, "audio_path", "test_input_audio", "audio",
-                     "speech_source_relative_path") is not _MISSING:
-            req["audio_path"] = _audio_path(case, root)
+        aliases = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
+        audio = _explicit(case, *aliases)
+        if audio is not _MISSING:
+            if not isinstance(audio, str) or not audio:
+                raise BenchmarkError("audio_path must name a benchmark asset")
+            req["audio_path"] = str(_asset(audio, root))
         codebooks = _explicit(case, "num_codebooks", "codebooks")
         if codebooks is not _MISSING:
             req["num_codebooks"] = int(codebooks)
