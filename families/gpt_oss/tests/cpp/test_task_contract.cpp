@@ -73,7 +73,10 @@ class CountingModule final : public trtmc::ITrtModule {
     bool cuda_graph_active() const override { return graphs_supported_ && enabled_; }
     bool cuda_graph_captured() const override { return captured_; }
     int32_t profile_idx() const override { return 0; }
-    std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
+    std::vector<trtmc::TensorInfo> input_info() const override {
+        return {{"cache_k_0", {kCacheLength, 1}, trtmc::DType::kFloat32, true},
+                {"cache_v_0", {kCacheLength, 1}, trtmc::DType::kFloat32, true}};
+    }
     std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
     bool has_input(const std::string& name) const override {
         return name == "token_id" || name == "position_id" || name == "attention_mask" ||
@@ -142,6 +145,19 @@ void exercise(bool graphs) {
     auto prefill = std::make_unique<CountingModule>(true, false);
     auto* decoder_view = decoder.get();
     auto* prefill_view = prefill.get();
+    trtmc::GptOssKvCache::validate_plan(*decoder, 1, kCacheLength, 1, trtmc::DType::kFloat32);
+    auto reject_cache = [&](int32_t layers, int32_t capacity, int32_t width, trtmc::DType dtype) {
+        try {
+            trtmc::GptOssKvCache::validate_plan(*prefill, layers, capacity, width, dtype);
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        throw std::runtime_error("accepted cache geometry absent from the plan");
+    };
+    reject_cache(INT32_MAX, kCacheLength, 1, trtmc::DType::kFloat32);
+    reject_cache(1, kCacheLength - 1, 1, trtmc::DType::kFloat32);
+    reject_cache(1, kCacheLength, 2, trtmc::DType::kFloat32);
+    reject_cache(1, kCacheLength, 1, trtmc::DType::kFloat16);
     auto cache =
         std::make_unique<trtmc::GptOssKvCache>(1, kCacheLength, 1, nullptr, trtmc::DType::kFloat32);
     trtmc::GptOssTextGenConfig config;
@@ -193,6 +209,9 @@ void exercise(bool graphs) {
         throw std::runtime_error("accepted a role delimiter inside a user message");
     } catch (const std::invalid_argument&) {
     }
+    (void)task.run({std::string_view{"<|reserved_example|>"}}, chat);
+    require(tokenizer->last_text.find("<|reserved_example|>") != std::string::npos,
+            "ordinary user text sharing a token prefix must survive chat framing");
     const trtmc::internal::ConfigEntry boxed[] = {{"stop_on_boxed_answer", true},
                                                   {"stop_check_interval", std::int64_t{1}},
                                                   {"max_new_tokens", std::int64_t{10}}};
