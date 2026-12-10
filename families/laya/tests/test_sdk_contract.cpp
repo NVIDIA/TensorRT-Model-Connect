@@ -115,6 +115,17 @@ int main(int argc, char** argv) {
             throw std::runtime_error("invalid record passed");
         } catch (const std::invalid_argument&) {
         }
+        for (const auto* id : {"42", "null"}) {
+            const std::string invalid =
+                std::string(
+                    R"({"state":"s","questions":{"q":{"type":"choice","instructions":"pick","criteria":[)") +
+                id + "]}}}";
+            try {
+                (void)task.run({invalid}, {});
+                throw std::runtime_error("invalid choice ID passed");
+            } catch (const std::invalid_argument&) {
+            }
+        }
         const ConfigEntry extra{"max_state_tokens", std::int64_t{3}};
         try {
             (void)task.run(request, {&extra, 1});

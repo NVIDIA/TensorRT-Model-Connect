@@ -45,11 +45,18 @@ int laya_c_decide(const trtmc_core_api_v1* core, const char* bundle, const char*
         goto done;
     core->error_release(error);
     error = NULL;
-    const trtmc_decision_record_request_v1 malformed = {text("{")};
-    if (task->run(model, &malformed, NULL, result, &error) != TRTMC_INVALID_ARGUMENT || *result)
-        goto done;
-    core->error_release(error);
-    error = NULL;
+    const char* invalid[] = {"{",
+                             "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\","
+                             "\"instructions\":\"pick\",\"criteria\":[42]}}}",
+                             "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\","
+                             "\"instructions\":\"pick\",\"criteria\":[null]}}}"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        const trtmc_decision_record_request_v1 malformed = {text(invalid[i])};
+        if (task->run(model, &malformed, NULL, result, &error) != TRTMC_INVALID_ARGUMENT || *result)
+            goto done;
+        core->error_release(error);
+        error = NULL;
+    }
     if (task->run(model, &request, NULL, result, &error) != TRTMC_OK || !*result)
         goto done;
     core->model_release(model);

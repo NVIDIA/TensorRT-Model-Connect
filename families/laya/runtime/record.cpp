@@ -124,6 +124,8 @@ std::vector<Question> encode_record(const ITokenizer& tok, const Json& record, c
             if (!(criteria.is_array() || criteria.is_object()) || criteria.empty())
                 throw std::invalid_argument("choice criteria must be a nonempty object or array");
             for (const auto& option : criteria.items()) {
+                if (criteria.is_array() && !option.value().is_string())
+                    throw std::invalid_argument("choice option IDs must be strings");
                 const auto key =
                     criteria.is_array() ? option.value().get<std::string>() : option.key();
                 if (std::find(encoded.options.begin(), encoded.options.end(), key) !=
