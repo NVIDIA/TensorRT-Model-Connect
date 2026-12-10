@@ -1701,16 +1701,20 @@ Json run_transcribe(const trtmc::Model& model, const Json& request, const Timing
     });
 }
 
-Json audio_observation(const trtmc::AudioGenerationResult& result) {
-    return {
+Json audio_observation(const trtmc::AudioGenerationResult& result,
+                       bool include_stage_timings = true) {
+    Json output = {
         {"output_samples", result.samples().size()},
         {"num_samples", result.samples().size()},
         {"output_frames", result.frame_count()},
         {"channels", result.channels()},
         {"sample_rate", result.sample_rate()},
-        {"output_audio_seconds", static_cast<double>(result.frame_count()) / result.sample_rate()},
-        {"setup_ms", result.setup_ms()},
-        {"inference_ms", result.inference_ms()}};
+        {"output_audio_seconds", static_cast<double>(result.frame_count()) / result.sample_rate()}};
+    if (include_stage_timings) {
+        output["setup_ms"] = result.setup_ms();
+        output["inference_ms"] = result.inference_ms();
+    }
+    return output;
 }
 
 auto audio_artifact_writer(const Json& request) {
@@ -1724,6 +1728,46 @@ auto audio_artifact_writer(const Json& request) {
         trtmc::cli::io::write_wav_interleaved(samples, rate, channels, path);
         return std::filesystem::path(path).filename().string();
     };
+}
+
+Json run_codec_round_trip(const trtmc::Model& model, const Json& request, const Timing& timing,
+                          const std::string& selected) {
+    const auto encoder = task_for_operation<trtmc::AudioToCodecTokens>(model, selected);
+    const auto decoder = model.task<trtmc::CodecTokensToAudio>();
+    const auto config =
+        sdk_config(request, encoder.config_fields(), {"audio_path", "_artifact_prefix"});
+    const auto path = request.at("audio_path").get<std::string>();
+    std::optional<trtmc::cli::io::LoadedAudio> cached;
+    if (!timing.asset_loading_included)
+        cached = trtmc::cli::io::read_wav_interleaved(path);
+    auto write_audio = audio_artifact_writer(request);
+    return measure(
+        timing,
+        [&] {
+            std::optional<trtmc::cli::io::LoadedAudio> loaded;
+            if (!cached)
+                loaded = trtmc::cli::io::read_wav_interleaved(path);
+            const auto& audio = cached ? *cached : *loaded;
+            auto encoded = encoder.run({audio_view(audio)}, config);
+            auto decoded = decoder.run({encoded.packet()});
+            return std::make_tuple(std::move(encoded), std::move(decoded), input_summary(audio));
+        },
+        [&](const auto& round_trip) {
+            const auto& [encoded, audio, input] = round_trip;
+            const auto packet = encoded.packet();
+            // Only the decoder reports stage timings. The measured wall time covers both Tasks.
+            auto observation = audio_observation(audio, false);
+            input.add_to(observation);
+            observation["num_channels"] = audio.channels();
+            observation["codec_id"] = std::string(packet.codec_id);
+            observation["audio_frames"] = packet.audio_frames;
+            observation["codebooks"] = packet.codes.codebooks;
+            observation["frames"] = packet.codes.frames;
+            observation["decoder_task"] = trtmc::CodecTokensToAudio::kTask;
+            observation["audio_artifact"] =
+                write_audio(audio.samples(), audio.sample_rate(), audio.channels());
+            return observation;
+        });
 }
 
 Json run_generate_audio(const trtmc::Model& model, const Json& request, const Timing& timing,
@@ -5619,6 +5663,8 @@ Session open_session(const Json& request) {
                 selected = trtmc::SpectrogramToAudio::kTask;
             else if (operation == "matte")
                 selected = trtmc::ImageTrimapToAlpha::kTask;
+            else if (operation == "codec_audio")
+                selected = trtmc::AudioToCodecTokens::kTask;
             else if (operation == "decode_audio_codes")
                 selected = trtmc::AudioCodebookTokensToAudio::kTask;
             else if (operation == "encode_spectrogram")
@@ -5727,6 +5773,8 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_vocode(model, operation_request, timing, selected);
         else if (operation == "matte")
             measured = run_matte(model, operation_request, timing, selected);
+        else if (operation == "codec_audio")
+            measured = run_codec_round_trip(model, operation_request, timing, selected);
         else if (operation == "decode_audio_codes")
             measured = run_decode_audio_codes(model, operation_request, timing, selected);
         else if (operation == "encode_spectrogram")

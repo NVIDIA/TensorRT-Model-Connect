@@ -53,6 +53,17 @@ def test_audio_tokens_and_depth_requests_name_their_one_input(tmp_path):
         resolve_task_case("masked_text_to_token_scores", {"prompt": "a", "text": "b"}, tmp_path)
 
 
+@pytest.mark.parametrize("task", ("audio_codec", "audio_to_codec_tokens"))
+def test_codec_round_trip_uses_the_wav_and_book_count(task, tmp_path):
+    (tmp_path / "clip.wav").touch()
+    resolved = resolve_task_case(task, {"test_input_audio": "clip.wav", "codebooks": 2}, tmp_path)
+    assert resolved.task == task and resolved.operation == "codec_audio"
+    assert resolved.measurement.warmup == 10 and resolved.measurement.iterations == 100
+    assert resolved.request == {"audio_path": str(tmp_path / "clip.wav"), "num_codebooks": 2}
+    default = resolve_task_case(task, {"audio_path": "clip.wav"}, tmp_path)
+    assert "num_codebooks" not in default.request
+
+
 def test_point_cloud_requests_carry_the_points_file_and_its_shape(tmp_path):
     (tmp_path / "block.f32").write_bytes(b"\0" * 4 * 9 * 2)
     points = resolve_task_case("points_to_semantic_segmentation", {"test_points": "block.f32", "num_points": 2},
