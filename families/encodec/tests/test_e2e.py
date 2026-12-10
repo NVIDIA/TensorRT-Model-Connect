@@ -177,6 +177,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.encodec.tests.math_check import check_stages
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    assert MANIFEST["task"] == "audio_to_codec_tokens"
     assert case["reference_precision"] == "fp32"
     check_stages()
     root = checkpoint()
@@ -229,6 +230,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
     assert len(actual) == len(expected) and actual[0] == actual[-1]
     for observed, wanted, values in zip(actual, expected, audio):
+        assert observed["tested_tasks"] == case["tested_tasks"]
         assert observed["codes"] == wanted["codes"]
         assert (
             observed["codebooks"] == case["codebooks"]

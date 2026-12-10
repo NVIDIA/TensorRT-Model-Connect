@@ -10,6 +10,7 @@
   "bundle": "encodec-24khz.bundle",
   "testcases": [{
     "name": "encodec-24khz-fp32",
+    "tested_tasks": ["codec_tokens_to_audio"],
     "premerge": true,
     "reference_precision": "fp32",
     "audio_path": "data/encodec-24khz-tone.wav",
