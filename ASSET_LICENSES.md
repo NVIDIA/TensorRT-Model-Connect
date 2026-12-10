@@ -210,6 +210,8 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
+- `families/nougat/tests/data/measurement-note.png` — fictional scientific note rendered with Pillow and [Nimbus Roman](https://github.com/ArtifexSoftware/urw-base35-fonts)
+  (AGPL-3.0 with font exception). The PNG contains rasterized text.
 - `families/phi4_multimodal/tests/data/dynamic-hd/synthetic-*.png` (7 images) —
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
