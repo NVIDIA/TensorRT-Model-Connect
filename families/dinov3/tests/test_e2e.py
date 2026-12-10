@@ -115,9 +115,23 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    sdk = build_dir / "test_dinov3_sdk"
+    targets = [sdk.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = _required_path(explicit, "TRTMC_BINARY")
+        assert binary.is_file() and os.access(binary, os.X_OK), binary
+    elif build_dir != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = build_dir / "trtmc"
+        targets.append("trtmc")
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, sdk):
+        assert executable.is_file() and os.access(executable, os.X_OK), executable
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -127,7 +141,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, sdk
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -348,12 +362,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
-    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
-    sdk = build_dir / "test_dinov3_sdk"
-    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
-        subprocess.run(["cmake", "--build", str(build_dir), "--target", sdk.name], check=True)
-    assert sdk.is_file() and os.access(sdk, os.X_OK), sdk
+    binary, runtime_root, sdk = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
