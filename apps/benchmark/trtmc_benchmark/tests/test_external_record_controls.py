@@ -120,3 +120,100 @@ def test_decision_record_retains_resolved_image_and_frame_paths(tmp_path):
     assert case.request["image_paths"] == [str(assets / "img.png")]
     assert case.request["video_frame_paths"] == [[str(assets / "frame.png")]]
     assert case.sources["image_paths"] == case.sources["video_frame_paths"] == "external record"
+
+
+@pytest.mark.parametrize("task", ["batch_speech_transcription", "batch_speech_translation",
+                                  "mixed_batch_speech_to_text"])
+def test_batch_speech_record_uses_prepared_items(tmp_path, capsys, task):
+    wav = tmp_path / "sample.wav"
+    wav.touch()
+    options = {"kind": "translation", "target_language": "de"} if task == "mixed_batch_speech_to_text" else {}
+    records = [{"items": [{"audio": str(wav), "config": {"seed": 7}, **options}]}]
+    cases = [{"name": "batch", "inputs": {"items": [{"audio": "unused.wav"}]}}]
+    case, = resolve_records(tmp_path, capsys, task, cases, records, "--set", "request.items=[]")
+    assert case["request"]["items"] == [{"audio_path": str(wav), "config": {"seed": 7}, **options}]
+    assert case["sources"]["items"].startswith("data file ")
+
+
+def test_recorded_frame_protects_only_fields_derived_from_the_record(tmp_path, capsys):
+    for name in ("original", "external"):
+        frame = tmp_path / name
+        frame.mkdir()
+        (frame / "camera.png").touch()
+        (frame / "observation.json").write_text(json.dumps({"state": [2.0], "task": name}))
+    cases = [{"name": "act", "inputs": {"frame": str(tmp_path / "original")}}]
+    records = [{"frame": str(tmp_path / "external")}, {"cameras": {"front": "camera.png"}}]
+    first, second = resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases, records,
+                                    "--set", 'request.prompt="cli"', "--set", "request.state=[0]")
+    assert first["request"]["prompt"] == "external"
+    assert first["request"]["state"] == [2.0]
+    assert first["request"]["images"] == [{"name": "observation.images.camera",
+                                           "image_path": str(tmp_path / "external/camera.png")}]
+    assert all(first["sources"][key].startswith("data file ") for key in ("images", "state", "prompt"))
+    assert second["request"]["images"] == [{"name": "front", "image_path": str(tmp_path / "original/camera.png")}]
+    assert second["sources"]["images"].startswith("data file ")
+    assert second["request"]["prompt"] == "cli" and second["request"]["state"] == [0]
+    assert all("frame" not in row["request"] and "cameras" not in row["request"] for row in (first, second))
+
+
+@pytest.mark.parametrize(("task", "template", "record", "expected"), [
+    ("reranking", {"query": "template", "documents": ["old"]},
+     {"prompt": "row", "documents": [11, 12]}, {"query": "row", "documents": ["11", "12"]}),
+    ("series_to_point_forecast", {"past_values": [0.0]},
+     {"past_values": ["1.25", "2.5"], "observed_mask": ["1", "0"]},
+     {"past_values": [1.25, 2.5], "observed_mask": [1.0, 0.0]}),
+    ("image_generation_batch", {"batch_prompts": ["one"], "batch_seeds": [3]},
+     {"batch_seeds": [5]}, {"seeds": [5]}),
+])
+def test_native_record_fields_retain_their_normalized_values(tmp_path, capsys, task, template, record, expected):
+    result, = resolve_records(tmp_path, capsys, task, [{"name": "case", "inputs": template}], [record])
+    assert all(result["request"][name] == value for name, value in expected.items())
+    assert all(result["sources"][name].startswith("data file ") for name in expected)
+    assert not (record.keys() - expected.keys()) & result["request"].keys()
+
+
+@pytest.mark.parametrize(("task", "aliases"), [
+    ("robot_control", {"image": "image_path", "state": "state_path"}),
+    ("stereo_disparity", {"left_image": "left_image_path", "right_image": "right_image_path"}),
+])
+def test_external_asset_pairs_keep_only_resolved_worker_paths(tmp_path, capsys, task, aliases):
+    row = {}
+    for operand in aliases:
+        path = tmp_path / operand
+        path.touch()
+        row[operand] = str(path)
+    case, = resolve_records(tmp_path, capsys, task,
+                            [{"name": "case", "inputs": dict.fromkeys(aliases, "unused")}], [row])
+    assert case["request"] == {target: row[operand] for operand, target in aliases.items()}
+    assert all(case["sources"][name].startswith("data file ") for name in aliases.values())
+
+
+@pytest.mark.parametrize(("task", "template", "record", "expected"), [
+    ("text_generation", {"test_prompt": "hi"},
+     {"generation_mode": "autoregressive", "threshold": "0.7", "num_inference_steps": 5},
+     {"text_generation_mode": "autoregressive", "confidence_threshold": 0.7, "num_steps": 5}),
+    ("image_generation", {"test_prompt": "hi", "num_inference_steps": 9},
+     {"num_sampling_steps": 5}, {"num_steps": 5}),
+    ("initial_image_text_to_video", {"num_inference_steps": 9}, {"num_sampling_steps": 6}, {"num_steps": 6}),
+    ("text_entity_pair_to_relation_scores", {"examples": [{"text": "A B", "subject": "A", "object": "B"}]},
+     {"examples": [{"text": "Ada met Li", "subject": "Ada", "object": "Li"}]},
+     {"prompt": "Ada met Li", "subject_span": [0, 3], "object_span": [8, 10]}),
+])
+def test_record_aliases_take_precedence_on_canonical_worker_fields(tmp_path, capsys, task, template, record, expected):
+    options = [arg for key in expected for arg in ("--set", f"request.{key}=null")]
+    result, = resolve_records(tmp_path, capsys, task, [{"name": "case", **template}], [record], *options)
+    assert all(result["request"][key] == value for key, value in expected.items())
+    assert all(result["sources"][key].startswith("data file ") for key in expected)
+    assert not (record.keys() - expected.keys()) & result["request"].keys()
+
+
+@pytest.mark.parametrize("task", ["speech_to_speech", "speech_to_speech_response"])
+def test_record_speech_limit_uses_the_worker_field(tmp_path, capsys, task):
+    audio = tmp_path / "input.wav"
+    audio.touch()
+    cases = [{"name": "speech", "speech_test_max_frames": 4, "inputs": {"audio": str(audio)}}]
+    result, = resolve_records(tmp_path, capsys, task, cases, [{"speech_test_max_frames": 12}],
+                              "--set", "request.max_new_tokens=1")
+    assert result["request"]["max_new_tokens"] == 12
+    assert result["sources"]["max_new_tokens"].startswith("data file ")
+    assert "speech_test_max_frames" not in result["request"]
