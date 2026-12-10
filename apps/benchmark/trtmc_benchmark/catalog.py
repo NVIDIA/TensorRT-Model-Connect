@@ -20,7 +20,7 @@ from .types import BenchmarkError, MeasurementSpec, ModelDescriptor, ResolvedCas
 _OVERRIDE_NAMESPACES = {"request", "measurement", "telemetry"}
 _MANIFEST_METADATA_FIELDS = {
     "name", "bundle", "family", "task", "precision", "testcases", "hf_id", "hf_revision",
-    "trust_remote_code", "hf_dependencies", "reference_precision", "external_files",
+    "trust_remote_code", "hf_dependencies", "reference_precision", "external_files", "compatible_bundle_tasks",
     "base_reference_trust_remote_code", "build",
     "tensor_parallel_size", "context_parallel_size",
     # Family E2E settings: the native reference's device placement and the Edge-path requirement.
@@ -37,6 +37,18 @@ def family_build_spec(family: str) -> dict[str, Any] | None:
     if descriptor is None:
         return None
     return next((command for command in descriptor["commands"] if command["name"] == "build"), None)
+
+
+def _compatible_bundle_tasks(raw: Mapping[str, Any], spec: Mapping[str, Any] | None, path: Path) -> tuple[str, ...]:
+    if "compatible_bundle_tasks" not in raw:
+        return ()
+    tasks = raw["compatible_bundle_tasks"]
+    selector = next((arg for arg in (spec or {}).get("arguments", ()) if arg["name"] == "task"), {})
+    choices = selector.get("choices", ())
+    if (not isinstance(tasks, list) or not all(isinstance(task, str) and task in choices for task in tasks)
+            or len(tasks) != len(set(tasks)) or raw["task"] in tasks or raw["task"] not in choices):
+        raise BenchmarkError(f"{path}: compatible_bundle_tasks must name distinct alternate family build task choices")
+    return tuple(tasks)
 
 
 def _family_build_settings(
@@ -266,6 +278,7 @@ class ManifestCatalog:
             testcases=tuple(testcases),
             build_settings=settings,
             parallelism=parallelism if any(size is not None for size in parallelism) else None,
+            compatible_bundle_tasks=_compatible_bundle_tasks(raw, spec, path),
         )
 
 
