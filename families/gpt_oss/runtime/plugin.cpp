@@ -117,8 +117,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         config.decoder_engine_layout != "dual_profile") {
         throw std::runtime_error("gpt_oss runtime.json contains invalid decoder_engine_layout");
     }
-    if (config.decoder_engine_layout != "dual_profile" && config.tensor_parallel_size != 1)
-        throw std::runtime_error("gpt_oss non-dual-profile engines require tensor_parallel_size=1");
+    if (config.decoder_engine_layout == "split" && config.tensor_parallel_size != 1)
+        throw std::runtime_error("gpt_oss split engines require tensor_parallel_size=1");
     const std::string expected_mode =
         config.tensor_parallel_size > 1 ? "tensor_parallel" : "single";
     if (config.tensor_parallel_mode != expected_mode)
@@ -163,19 +163,6 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     DistributedRuntimeGroup group = initialize_tensor_parallel_group(config.tensor_parallel_size);
     DecoderModules modules;
     modules.distributed_owner = group.owner;
-    if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "gpt_oss decoder");
-        return modules;
-    }
-    if (config.decoder_engine_layout == "split") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "gpt_oss decoder");
-        modules.prefill = load_engine(
-            context.backend, require_section(context.reader, "prefill.plan"), "gpt_oss prefill");
-        return modules;
-    }
-
     ModuleCreateOptions options;
     if (config.tensor_parallel_size > 1) {
         options.distributed_communicator = group.communicator;
@@ -183,8 +170,23 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     }
     const std::string section = config.tensor_parallel_size > 1
                                     ? "engine.rank" + std::to_string(group.rank) + ".plan"
-                                    : std::string("engine.plan");
-    const auto& plan = require_section(context.reader, section);
+                                    : "engine.plan";
+    const auto plan = require_section(context.reader, section);
+    if (config.decoder_engine_layout != "dual_profile" || config.tensor_parallel_size > 1) {
+        modules.decode = load_engine(context.backend, plan, "gpt_oss decoder", options);
+        if (config.decoder_engine_layout == "single")
+            return modules;
+        if (config.decoder_engine_layout == "split") {
+            modules.prefill =
+                load_engine(context.backend, require_section(context.reader, "prefill.plan"),
+                            "gpt_oss prefill", options);
+            return modules;
+        }
+        // Earlier TP exports labelled the static single-profile rank plans as dual-profile.
+        if (modules.decode->optimization_profile_count() == 1)
+            return modules;
+        modules.decode.reset();
+    }
     auto dual = context.backend.create_dual_profile_modules(plan.data(), plan.size(), options);
     if (dual.decode == nullptr || !dual.decode->ok() || dual.prefill == nullptr ||
         !dual.prefill->ok()) {

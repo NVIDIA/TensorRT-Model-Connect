@@ -349,7 +349,7 @@ def _hf_reference(
     actual_ids: list[int],
     torch,
 ) -> tuple[list[int], str, float | None, str, list[int]]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Mxfp4Config
 
     trust_remote_code = bool(manifest.get("trust_remote_code", False))
     tokenizer = AutoTokenizer.from_pretrained(
@@ -367,16 +367,20 @@ def _hf_reference(
         "bf16": torch.bfloat16,
     }
     assert reference_precision in dtypes, reference_precision
-    model = (
-        AutoModelForCausalLM.from_pretrained(
-            model_dir,
-            local_files_only=True,
-            trust_remote_code=trust_remote_code,
-            dtype=dtypes[reference_precision],
-        )
-        .eval()
-        .to("cuda")
-    )
+    load_options = {}
+    if reference_precision == "fp32":
+        # The upstream MXFP4 fallback materializes expert matrices as BF16.
+        # Unpack them first, then run every floating-point parameter at the requested FP32.
+        load_options["quantization_config"] = Mxfp4Config(dequantize=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir, local_files_only=True, trust_remote_code=trust_remote_code,
+        dtype=dtypes[reference_precision], **load_options,
+    ).eval()
+    if reference_precision == "fp32":
+        model = model.to(device="cuda", dtype=torch.float32)
+        assert all(p.dtype == torch.float32 for p in model.parameters() if p.is_floating_point())
+    else:
+        model = model.to("cuda")
     inputs = _render_prompt(tokenizer, prompt, case).to(model.device)
     prompt_ids = inputs["input_ids"][0].tolist()
     if "expected_prompt_token_ids" in case:
