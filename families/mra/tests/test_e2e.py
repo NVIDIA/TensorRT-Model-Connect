@@ -115,11 +115,19 @@ def setup_model(tmp_path_factory):
 _LOGIT_ATOL = 0.01
 
 
-def _check(name, label, actual, operator, expected, passed):
+def _check(name, label, actual, operator, expected, passed, *, scope="independent_reference"):
     return {
-        "name": name, "label": label, "scope": "independent_reference",
+        "name": name, "label": label, "scope": scope,
         "actual": actual, "operator": operator, "expected": expected, "passed": passed,
     }
+
+
+def _dense_negative_control(dense, reference):
+    separation = float(np.max(np.abs(dense - reference)))
+    return _check(
+        "dense_negative_control", "All-fine attention differs from the MRA reference",
+        separation, ">=", 2 * _LOGIT_ATOL, separation >= 2 * _LOGIT_ATOL, scope="contract",
+    )
 
 
 def _comparison(tmp_path, actual, expected, native_top, reference_top, extra_checks):
@@ -184,7 +192,7 @@ def _fill_mask_contract(command, bundle, root, tmp_path, text, ids, native):
         differences = int(np.count_nonzero(sdk_logits != native[0]))
         checks.append(_check(
             f"sdk_{language}_differences", f"{language.upper()} SDK vs CLI logit mismatches",
-            differences, "==", 0, differences == 0,
+            differences, "==", 0, differences == 0, scope="contract",
         ))
     return checks
 
@@ -275,9 +283,5 @@ def test_e2e(case_name, tmp_path, request):
         ))
     if case_name.endswith("multiresolution"):
         dense = run_reference(model, ids, selected, all_fine_blocks=True)
-        separation = float(np.max(np.abs(dense - reference)))
-        extra_checks.append(_check(
-            "dense_negative_control", "All-fine attention differs from the MRA reference",
-            separation, ">=", 2 * _LOGIT_ATOL, separation >= 2 * _LOGIT_ATOL,
-        ))
+        extra_checks.append(_dense_negative_control(dense, reference))
     _comparison(tmp_path, native, reference, native_top, reference_top, extra_checks)
