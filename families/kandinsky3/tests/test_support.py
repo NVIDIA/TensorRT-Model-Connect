@@ -176,3 +176,14 @@ def test_scheduler_metadata_rejects_invalid_alpha_schedules():
     ):
         with pytest.raises(ValueError, match="alpha schedule"):
             _checked_alphas(invalid)
+
+
+def test_unicode_word_ranges_include_alphabetic_symbols():
+    import pytest
+
+    pytest.importorskip("regex")
+    from families.kandinsky3.model import _unicode_word_ranges
+
+    ranges = _unicode_word_ranges()
+    assert any(first <= ord("Ⓐ") <= last for first, last in ranges)
+    assert not any(first <= ord("!") <= last for first, last in ranges)

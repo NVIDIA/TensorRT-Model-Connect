@@ -20,7 +20,7 @@ namespace {
 
 constexpr std::string_view kMetaspace = "\xe2\x96\x81";
 
-std::pair<char32_t, std::size_t> utf8(const std::string& text, std::size_t offset) {
+std::pair<char32_t, std::size_t> utf8(std::string_view text, std::size_t offset) {
     const auto first = static_cast<unsigned char>(text[offset]);
     if (first < 0x80)
         return {first, 1};
@@ -249,7 +249,7 @@ class UnigramTokenizer final : public ITokenizer {
         });
     }
 
-    std::vector<int32_t> encode(const std::string& text) const override {
+    std::vector<int32_t> encode(std::string_view text) const override {
         if (text.size() > 1024 * 1024)
             throw std::invalid_argument("Kandinsky 3 prompt exceeds one MiB");
         std::vector<int32_t> ids;
@@ -263,25 +263,30 @@ class UnigramTokenizer final : public ITokenizer {
             ids.insert(ids.end(), pieces.begin(), pieces.end());
             word.clear();
         };
+        std::size_t next_added_offset = 0;
         for (std::size_t offset = 0; offset < text.size();) {
-            auto added =
-                text[offset] == '<' || text[offset] == '['
-                    ? std::find_if(added_.begin(), added_.end(),
-                                   [&](const auto& token) { return matches(text, offset, token); })
-                    : added_.end();
-            if (added != added_.end()) {
+            auto added = offset >= next_added_offset && (text[offset] == '<' || text[offset] == '[')
+                             ? std::find_if(added_.begin(), added_.end(),
+                                            [&](const auto& token) {
+                                                return text.compare(offset, token.text.size(),
+                                                                    token.text) == 0;
+                                            })
+                             : added_.end();
+            if (added != added_.end() && has_word_boundaries(text, offset, *added)) {
                 flush();
                 ids.push_back(added->id);
                 offset += added->text.size();
                 continue;
             }
+            if (added != added_.end())
+                next_added_offset = offset + added->text.size();
             const auto [codepoint, length] = utf8(text, offset);
             if (whitespace(codepoint)) {
                 flush();
             } else {
                 if (codepoint == 0x2581)
                     flush();
-                word.append(text, offset, length);
+                word.append(text.substr(offset, length));
             }
             offset += length;
         }
@@ -307,9 +312,8 @@ class UnigramTokenizer final : public ITokenizer {
         return range != word_ranges_.end() && range->first <= value;
     }
 
-    bool matches(const std::string& text, std::size_t offset, const AddedToken& token) const {
-        if (text.compare(offset, token.text.size(), token.text) != 0)
-            return false;
+    bool has_word_boundaries(std::string_view text, std::size_t offset,
+                             const AddedToken& token) const {
         if (!token.single_word)
             return true;
         std::size_t previous = offset;
@@ -335,7 +339,7 @@ class UnigramTokenizer final : public ITokenizer {
 } // namespace
 
 PromptTokens tokenize_prompt(const ITokenizer& tokenizer, std::string_view prompt) {
-    const auto tokens = tokenizer.encode(std::string(prompt));
+    const auto tokens = tokenizer.encode(prompt);
     const auto count = std::min<std::size_t>(tokens.size(), kTokenLimit - 1);
     PromptTokens result{
         std::vector<int32_t>(kTokenLimit, 0),

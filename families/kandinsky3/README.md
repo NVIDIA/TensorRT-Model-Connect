@@ -12,11 +12,18 @@ The bundle fixes one square image profile at build time (512 or 1024 pixels) and
 25 steps by default and supports guidance and negative prompts. The public Task can also
 supply initial FP32 NCHW latents in the bundle's latent shape `(1, 4, size / 8, size / 8)`.
 
-Install the family requirements and build an offline snapshot using the normal
-[model build command](../../website/docs/extend/add-model-family.md). Then pass the bundle to
-`trtmc generate-image` or open it through the C or C++ Task API.
+Install the family requirements and build from a locally cached checkpoint snapshot.
 
-Set `TRTMC_BINARY` and `TRTMC_RUNTIME_ROOT` to a native build, cache the pinned checkpoint,
-and run `pytest families/kandinsky3/tests --e2e-model kandinsky3` to compare native output with
-Diffusers. Each case passes the same prompt and explicit initial-latent file through both paths
-and replays the scheduler noise using the chosen seed.
+```sh
+trtmc build "$CHECKPOINT" --family kandinsky3 --task text_to_image --precision fp32 \
+  --image-height 512 --image-width 512 -o kandinsky3.bundle
+trtmc generate-image kandinsky3.bundle --prompt "An orange on a blue plate" --output orange.png
+```
+
+The bundle also works with the C and C++ Task APIs.
+
+Configure the native build with `TRTMC_BUILD_TESTS=ON` and build `test_kandinsky3_tokenizer`.
+Set `TRTMC_NATIVE_BUILD_DIR` to the build directory containing that executable, set
+`TRTMC_BINARY` to the native CLI, and set `TRTMC_RUNTIME_ROOT` to the runtime library directory.
+Cache the pinned checkpoint and run `pytest families/kandinsky3/tests --e2e-model kandinsky3`.
+Both implementations receive the same prompt and initial-latent file and replay the same scheduler noise.

@@ -8,7 +8,6 @@ import sys
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unicodedata import category
 
 TEXT_LENGTH = 128
 TEXT_WIDTH = 4096
@@ -144,23 +143,17 @@ def _validate_tokenizer_layout(document):
         raise ValueError("Kandinsky 3 added tokenizer IDs must be contiguous")
 
 
+def _unicode_word_ranges():
+    import regex
+
+    codepoints = "".join(map(chr, range(0x110000)))
+    return [[match.start(), match.end() - 1] for match in regex.finditer(r"\w+", codepoints)]
+
+
 def _encode_tokenizer(tokenizer):
     document = json.loads(tokenizer.backend_tokenizer.to_str())
     _validate_tokenizer_layout(document)
-    word_ranges = []
-    for codepoint in range(0x110000):
-        kind = category(chr(codepoint))
-        if (
-            kind[0] not in ("L", "M")
-            and kind not in ("Nd", "Nl", "Pc")
-            and codepoint not in (0x200C, 0x200D)
-        ):
-            continue
-        if word_ranges and word_ranges[-1][1] + 1 == codepoint:
-            word_ranges[-1][1] = codepoint
-        else:
-            word_ranges.append([codepoint, codepoint])
-    document["word_ranges"] = word_ranges
+    document["word_ranges"] = _unicode_word_ranges()
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 

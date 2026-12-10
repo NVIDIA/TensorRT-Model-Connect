@@ -19,7 +19,7 @@ inline constexpr int kVocabularySize = 32128;
 class ITokenizer {
   public:
     virtual ~ITokenizer() = default;
-    virtual std::vector<std::int32_t> encode(const std::string& text) const = 0;
+    virtual std::vector<std::int32_t> encode(std::string_view text) const = 0;
     virtual std::int32_t id_for_token(std::string_view token) const = 0;
 };
 
