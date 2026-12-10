@@ -591,3 +591,7 @@ brick wall photograph is from CC0Textures and is licensed under Creative
 Commons CC0. This copy is the perspective-corrected and cropped version
 distributed by [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/brick.png).
 See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.brick).
+
+## SuperGlue image fixture
+
+The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).
