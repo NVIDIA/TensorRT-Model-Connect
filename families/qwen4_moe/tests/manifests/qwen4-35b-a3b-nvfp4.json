@@ -48,10 +48,7 @@
       "text_prompt": "List the first five prime numbers separated by commas:",
       "text_max_new_tokens": 16,
       "speculation": {
-        "draft": {
-          "hf_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
-          "hf_revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
-        },
+        "draft": "RadixArk/Qwen4-35B-A3B-Dflash2",
         "draft_top_k": 1,
         "verify_nodes": 8
       }
@@ -66,10 +63,7 @@
       "text_prompt": "List the first five prime numbers separated by commas:",
       "text_max_new_tokens": 16,
       "speculation": {
-        "draft": {
-          "hf_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
-          "hf_revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
-        },
+        "draft": "RadixArk/Qwen4-35B-A3B-Dflash2",
         "draft_top_k": 4,
         "verify_nodes": 32
       }

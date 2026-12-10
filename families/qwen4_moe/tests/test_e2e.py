@@ -119,21 +119,22 @@ def pytest_generate_tests(metafunc) -> None:
     )
 
 
-def _checkpoint(manifest: dict) -> Path:
+def _checkpoint(repo_id: str, revision: str) -> Path:
     from huggingface_hub import snapshot_download
 
-    repo_id = manifest["hf_id"]
-    revision = manifest["hf_revision"]
     offline = os.environ.get("HF_HUB_OFFLINE") == "1"
     return Path(snapshot_download(repo_id, revision=revision, local_files_only=offline))
 
 
-def _spec_options(profile: dict) -> list[str]:
+def _spec_options(manifest: dict, profile: dict) -> list[str]:
     if not profile:
         return []
     if "mtp_seq_len" in profile:
         return ["--mtp-seq-len", str(profile["mtp_seq_len"])]
-    return ["--execution-variant", "dflash", "--companion", f"draft={_checkpoint(profile['draft'])}",
+    draft_id = profile["draft"]
+    revisions = {dep["repo_id"]: dep["revision"] for dep in manifest["hf_dependencies"]}
+    draft = _checkpoint(draft_id, revisions[draft_id])
+    return ["--execution-variant", "dflash", "--companion", f"draft={draft}",
             "--spec-draft-top-k", str(profile["draft_top_k"]), "--spec-verify-tokens", str(profile["verify_nodes"])]
 
 
@@ -275,7 +276,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     assert runner.is_file(), f"Build qwen4_moe_sdk_runner: {runner}"
 
     with evidence_stage("checkpoint"):
-        ckpt = _checkpoint(manifest)
+        ckpt = _checkpoint(manifest["hf_id"], manifest["hf_revision"])
 
     profile = case.get("speculation", {})
     bundle = tmp_path / manifest["bundle"]
@@ -286,7 +287,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
                        "--precision", "fp16", "--max-sequence-length", str(manifest["max_sequence_length"])]
             if quantization := manifest.get("quantization"):
                 command.extend(["--quantization", quantization])
-            command.extend(_spec_options(profile))
+            command.extend(_spec_options(manifest, profile))
             if route := os.environ.get("TRTMC_QWEN4_EDGE_BUILDER"):
                 command.extend(["--edge-builder", route])
             if edge_python := os.environ.get("TRTMC_QWEN4_EDGE_BUILDER_PYTHON"):
