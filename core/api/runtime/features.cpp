@@ -834,8 +834,6 @@ trtmc_status TRTMC_CALL run_retrieval(trtmc_model* model,
     return guarded(error, [&] {
         require(input && aligned_retrieval_pointer(input) && out && aligned_retrieval_pointer(out),
                 "retrieval request and result output must be aligned");
-        require(model && aligned_retrieval_pointer(model),
-                "aligned retrieval model handle is required");
         check_retrieval_config(config);
         const auto request = convert(*input);
         const ConvertedConfig options(config);
@@ -855,8 +853,6 @@ trtmc_status TRTMC_CALL retrieval_view(const trtmc_result* result, trtmc_f32_mat
         return TRTMC_INVALID_ARGUMENT;
     return guarded(error, [&] {
         require(out && aligned_retrieval_pointer(out), "retrieval matrix output must be aligned");
-        require(result && aligned_retrieval_pointer(result),
-                "aligned retrieval result handle is required");
         *out = require_result<RetrievalVectorsStorage>(result).view;
     });
 }
