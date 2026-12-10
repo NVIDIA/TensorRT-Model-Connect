@@ -76,6 +76,50 @@ int main(int argc, char** argv) {
         goto done;
     core->error_release(error);
     error = NULL;
+    const trtmc_decision_record_request_v1 config_probe = {text("{}")};
+    const trtmc_config_entry_v1 entry = {text("max_state_tokens"),
+                                         {.kind = TRTMC_CONFIG_I64, .as.i64 = 6}};
+    const trtmc_config_view_v1 good_config = {&entry, 1};
+    _Alignas(trtmc_config_view_v1) unsigned char header_bytes[sizeof(good_config) + 1];
+    _Alignas(trtmc_config_entry_v1) unsigned char entry_bytes[sizeof(entry) + 1];
+    memcpy(header_bytes + 1, &good_config, sizeof(good_config));
+    memcpy(entry_bytes + 1, &entry, sizeof(entry));
+    const trtmc_config_view_v1 bad_entries = {(const trtmc_config_entry_v1*)(entry_bytes + 1), 1};
+    const trtmc_config_view_v1* malformed_headers[] = {
+        (const trtmc_config_view_v1*)(header_bytes + 1), &bad_entries};
+    for (size_t i = 0; i < 2; ++i) {
+        if (record->run(model, &config_probe, malformed_headers[i], &result, &error) !=
+                TRTMC_INVALID_ARGUMENT ||
+            result)
+            goto done;
+        core->error_release(error);
+        error = NULL;
+    }
+    _Alignas(max_align_t) unsigned char list_bytes[sizeof(trtmc_string_view) + 1] = {0};
+    trtmc_config_entry_v1 list_entry = entry;
+    trtmc_config_view_v1 list_config = {&list_entry, 1};
+    const uint32_t kinds[] = {TRTMC_CONFIG_I64_LIST, TRTMC_CONFIG_F64_LIST,
+                              TRTMC_CONFIG_STRING_LIST};
+    for (size_t i = 0; i < 3; ++i) {
+        list_entry.value.kind = kinds[i];
+        if (i == 0)
+            list_entry.value.as.i64_list = (trtmc_i64_view){(const int64_t*)(list_bytes + 1), 1};
+        else if (i == 1)
+            list_entry.value.as.f64_list = (trtmc_f64_view){(const double*)(list_bytes + 1), 1};
+        else
+            list_entry.value.as.string_list =
+                (trtmc_strings_view){(const trtmc_string_view*)(list_bytes + 1), 1};
+        if (record->run(model, &config_probe, &list_config, &result, &error) !=
+                TRTMC_INVALID_ARGUMENT ||
+            result)
+            goto done;
+        core->error_release(error);
+        error = NULL;
+    }
+    if (record->run(model, &config_probe, &good_config, &result, &error) != TRTMC_OK || !result)
+        goto done;
+    core->result_release(result);
+    result = NULL;
     const trtmc_decision_record_request_v1 bad_document = {{NULL, 4}};
     if (record->run(model, &bad_document, NULL, &result, &error) != TRTMC_INVALID_ARGUMENT ||
         result)
