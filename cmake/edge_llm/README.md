@@ -43,6 +43,11 @@ during this opt-in configure. It uses upstream's native build, prebuilt kernel
 selection and CMake exports. An external SDK attests its package version,
 not its source commit or kernel groups. Its receipt records
 a null source revision; the pinned source build records the verified commit.
+For the pinned 0.12.1 source SDK, the default kernel set includes sparse
+attention (QSA) and the target's NVFP4 MoE backend where upstream provides
+them. External SDKs must include the kernel groups used by the model;
+registering a TensorRT plugin does not establish that its kernels are linked.
+
 The SDK must include its installed license. To request all kernel groups
 (`TRTMC_EDGELLM_ALL_KERNELS=ON`), provision from pinned source.
 `TRTMC_EDGELLM_ONNX=ON` installs the upstream ONNX builder commands only when

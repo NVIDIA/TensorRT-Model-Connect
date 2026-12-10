@@ -72,9 +72,15 @@ if(NOT TensorRTEdgeLLM_FOUND OR TRTMC_EDGELLM_SOURCE_DIR)
   set(_edge_group_key "all${TRTMC_EDGELLM_ALL_KERNELS}")
   if(TRTMC_EDGELLM_ALL_KERNELS)
     set(_edge_groups ALL)
-  elseif(TRTMC_EDGELLM_CUDA_ARCHITECTURE MATCHES "^(100|101|103|110)$")
-    # The upstream attention plugin requires CTM for single-rank decode on these targets.
-    list(APPEND _edge_groups fmha_decode_ctm)
+  elseif(TRTMC_EDGELLM_CUDA_ARCHITECTURE MATCHES "^(100|101|103|110|120|121)$")
+    # The plugins can register even if their required attention and MoE kernels are absent.
+    list(APPEND _edge_groups qsa)
+    if(TRTMC_EDGELLM_CUDA_ARCHITECTURE MATCHES "^(100|101|103|110)$")
+      # These targets also require CTM for single-rank attention decode.
+      list(APPEND _edge_groups fmha_decode_ctm nvfp4_moe)
+    else()
+      list(APPEND _edge_groups nvfp4_fused_moe)
+    endif()
     string(REPLACE ";" "-" _edge_group_key "${_edge_groups}")
   endif()
   # Do not reuse a base-only SDK (or its ExternalProject install stamp).
