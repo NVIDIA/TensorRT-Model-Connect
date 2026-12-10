@@ -35,6 +35,10 @@ def test_vae_attention_preserves_fp32_logits():
         network.add_input(name, trt.bfloat16, tensor.shape) for name, tensor in tensors.items()
     ]
     output = _decoder_context(graph, *inputs)
+    reductions = [layer for layer in network if layer.type == trt.LayerType.SOFTMAX]
+    assert len(reductions) == 1
+    assert reductions[0].get_input(0).dtype == trt.float32
+    assert tuple(reductions[0].get_input(0).shape) == (1, 2, keys)
     output.name = "context"
     network.mark_output(output)
     options = builder.create_builder_config()
