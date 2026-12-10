@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "sdk_pixels.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -11,9 +13,6 @@
 #include <nlohmann/json.hpp>
 #include <trtmc/trtmc.hpp>
 
-extern "C" int check_flux_c(const char*, const char*, trtmc_batch_text_to_image_item_v1*, size_t,
-                            int, uint32_t, uint32_t, FILE*);
-extern "C" int write_flux_pixels(FILE*, const trtmc_image_result_view_v1*, uint32_t, uint32_t);
 namespace {
 std::vector<float> read_latents(const std::string& path) {
     if (path.empty())
@@ -75,9 +74,9 @@ void check_cpp(const char* bundle, const char* root, bool batch, bool batch_avai
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 6)
-            throw std::invalid_argument("usage: test_flux_sdk c|cpp BUNDLE RUNTIME FIXTURE OUTPUT");
-        std::ifstream file(argv[4]);
+        if (argc != 5)
+            throw std::invalid_argument("usage: test_flux_sdk_cpp BUNDLE RUNTIME FIXTURE OUTPUT");
+        std::ifstream file(argv[3]);
         const auto fixture = nlohmann::json::parse(file);
         const uint32_t height = fixture.at("height"), width = fixture.at("width");
         const auto latents = read_latents(fixture.value("latents", std::string{}));
@@ -103,32 +102,14 @@ int main(int argc, char** argv) {
         const int rank = rank_variable ? std::stoi(rank_variable) : 0;
         const auto close_output = [](FILE* file) { std::fclose(file); };
         std::unique_ptr<FILE, decltype(close_output)> output(
-            rank ? nullptr : std::fopen(argv[5], "wb"), close_output);
+            rank ? nullptr : std::fopen(argv[4], "wb"), close_output);
         if (!rank && !output)
             throw std::runtime_error("cannot open FLUX result file");
-        const std::string language(argv[1]);
-        if (language == "c") {
-            std::vector<trtmc::Config::CEntries> configs;
-            std::vector<trtmc_batch_text_to_image_item_v1> wire;
-            configs.reserve(items.size());
-            for (const auto& item : items) {
-                configs.push_back(item.config.c_entries());
-                wire.push_back({{{item.input.prompt.data(), item.input.prompt.size()},
-                                 {latents.data(), latents.size()}},
-                                configs.back().view()});
-            }
-            if (!check_flux_c(argv[2], argv[3], wire.data(), wire.size(), batch, height, width,
-                              output.get()))
-                throw std::runtime_error("C11 FLUX Task invocation failed");
-        } else if (language == "cpp") {
-            check_cpp(argv[2], argv[3], batch, fixture.value("batch_available", batch), items,
-                      height, width, output.get());
-        } else {
-            throw std::invalid_argument("unknown FLUX SDK language");
-        }
+        check_cpp(argv[1], argv[2], batch, fixture.value("batch_available", batch), items, height,
+                  width, output.get());
         if (output && std::fclose(output.release()) != 0)
             throw std::runtime_error("cannot finish the FLUX result file");
-        std::cout << nlohmann::json{{"flux_sdk", language},
+        std::cout << nlohmann::json{{"flux_sdk", "cpp"},
                                     {"rank", rank},
                                     {"worker", rank != 0},
                                     {"items", items.size()}}

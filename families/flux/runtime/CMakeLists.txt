@@ -48,11 +48,14 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_flux_semantic PRIVATE trtmc_model_flux trtmc_core)
   add_test(NAME test_flux_semantic COMMAND test_flux_semantic)
   set_tests_properties(test_flux_semantic PROPERTIES LABELS cpu)
-  add_executable(test_flux_sdk ../tests/cpp/sdk_check.c ../tests/cpp/sdk_consumer.cpp)
-  target_link_libraries(test_flux_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
-  set_target_properties(test_flux_sdk PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+  add_executable(test_flux_sdk_c ../tests/sdk_consumer.c)
+  target_link_libraries(test_flux_sdk_c PRIVATE trtmc_c)
+  set_target_properties(test_flux_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+
+  add_executable(test_flux_sdk_cpp ../tests/sdk_consumer.cpp)
+  target_link_libraries(test_flux_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_flux_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
   foreach(test_name IN ITEMS

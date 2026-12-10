@@ -158,25 +158,31 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+def _runtime(manifest: dict) -> tuple[Path, Path, dict[str, Path]]:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
-    consumer = native_build / "test_flux_sdk"
-    targets = [consumer.name]
+    def locate(name: str) -> Path:
+        for root in (runtime_root, native_build):
+            path = root / name
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        return native_build / name
+
+    consumers = {lang: locate(f"test_flux_sdk_{lang}") for lang in ("c", "cpp")}
     if explicit := os.environ.get("TRTMC_BINARY"):
         path = Path(explicit)
         if not path.is_file() and "/" not in explicit:
             path = Path(shutil.which(explicit) or explicit)
         binary = path.resolve()
-    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
-        binary = runtime_root / "trtmc"
+        assert binary.is_file() and os.access(binary, os.X_OK), f"missing executable: {binary}"
     else:
-        binary = native_build / "trtmc"
-        targets.append("trtmc")
-    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
-        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
-    for executable in (binary, consumer):
-        assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
+        binary = locate("trtmc")
+    executables = [binary, *consumers.values()]
+    missing = [path.name for path in executables if not (path.is_file() and os.access(path, os.X_OK))]
+    if missing and (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *missing], check=True, timeout=1800)
+    for path in executables:
+        assert path.is_file() and os.access(path, os.X_OK), f"missing executable: {path}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -186,7 +192,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return binary, runtime_root, consumer
+    return binary, runtime_root, consumers
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -620,7 +626,7 @@ def test_semantic_artifacts_are_paired(monkeypatch, tmp_path: Path) -> None:
 
 
 def _verify_public_clients(
-    consumer: Path, runtime_root: Path, bundle: Path, manifest: dict,
+    consumers: dict[str, Path], runtime_root: Path, bundle: Path, manifest: dict,
     case: dict, actual: dict, tmp_path: Path,
 ) -> None:
     from PIL import Image
@@ -656,7 +662,17 @@ def _verify_public_clients(
     shape = (len(items), height, width, 3)
     for language in ("c", "cpp"):
         output = tmp_path / f"sdk-{language}.f32"
-        command = [str(consumer), language, str(bundle), str(runtime_root), str(fixture_path), str(output)]
+        if language == "cpp":
+            command = [str(consumers[language]), str(bundle), str(runtime_root), str(fixture_path), str(output)]
+        else:
+            command = [
+                str(consumers[language]), str(bundle), str(runtime_root), str(output),
+                str(height), str(width), str(fixture["steps"]), str(int(batch)),
+                fixture.get("latents", ""), str(fixture.get("guidance_scale", "")),
+                str(fixture.get("cfg_scale", "")), fixture.get("negative_prompt", ""),
+            ]
+            for item in items:
+                command.extend([str(item["seed"]), item["prompt"]])
         completed = _run_process(
             command, runtime_root, ranks, int(case.get("runtime_timeout_s", 3600)), tmp_path
         )
@@ -708,7 +724,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "hf_revision": manifest.get("hf_revision"),
         },
     )
-    binary, runtime_root, consumer = _runtime(manifest)
+    binary, runtime_root, consumers = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -741,4 +757,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name))
         )
     with evidence_stage("public_sdk"):
-        _verify_public_clients(consumer, runtime_root, bundle, manifest, case, actual, tmp_path)
+        _verify_public_clients(consumers, runtime_root, bundle, manifest, case, actual, tmp_path)
