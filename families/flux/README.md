@@ -28,12 +28,17 @@ the other ranks signal completion.
 ## Large plans in single-device FLUX.2 bundles
 
 For a single-device FLUX.2 `text_to_image` build, the family stages large
-serialized TensorRT plans in 64 MiB parts. This bounds the extra disk space
-needed to copy a plan into the completed bundle. The FLUX runtime assembles
-the parts in order and passes the complete serialized plan to TensorRT.
+serialized TensorRT plans in 64 MiB parts. Publishing a split plan requires
+up to one additional part of disk space during the copy. A plan that would
+need more than 4,096 parts (over 256 GiB) uses one ordinary section. Compiler
+temporary files and other single-section assets retain their own storage
+requirements. The FLUX runtime assembles the parts in order and passes the
+complete serialized plan to TensorRT.
 
 A bundle with split plans requires the matching FLUX runtime. Existing
 single-section bundles continue to load. Use the explicit `image_generation`
 build selector when exporting for a runtime or inspection tool that expects
 each complete plan in one named section. Tools inspecting a new split bundle
-can read the logical plan lengths from `runtime.json` under `plan_chunks_v1`.
+can read the logical plan lengths and part size from `plan_chunks_v1` in
+`runtime.json`. For each declared plan, concatenate `<plan>.part.0`,
+`<plan>.part.1` and the remaining numbered sections in numeric order.
