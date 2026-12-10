@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
             return 1;
         if (clean_t5_prompt("AT&T;") != "AT&T;" ||
             clean_t5_prompt("&#xFF21;\n<toy>") != "A <toy>" ||
+            clean_t5_prompt("&#xFF21;\nx<y\n&amp;amp;amp;amp;") != "A x<y &amp;amp;" ||
             clean_t5_prompt("＆#xFF21;") != "A" ||
             clean_t5_prompt("&amp;amp;amp;amp;amp;amp;#65;") != "A" ||
             clean_t5_prompt("a\x0b"

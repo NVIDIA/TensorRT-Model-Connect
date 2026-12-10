@@ -279,12 +279,15 @@ std::string collapse_whitespace(std::string_view text) {
 } // namespace
 
 std::string clean_t5_prompt(std::string_view text) {
-    // ftfy decides whether to decode HTML separately for each line.
+    // ftfy's automatic HTML repair stops at the first line containing
+    // a literal angle bracket and remains off for subsequent lines.
+    bool repair_html = true;
     std::string cleaned;
     for (std::size_t start = 0; start < text.size();) {
         const auto end = text.find('\n', start);
         auto line = std::string(text.substr(start, end == text.npos ? text.npos : end - start));
-        if (line.find('<') == std::string::npos) {
+        repair_html = repair_html && line.find('<') == std::string::npos;
+        if (repair_html) {
             bool stable = false;
             for (int pass = 0; pass < 16; ++pass) {
                 auto repaired = width_repair(html_unescape_once(line));
