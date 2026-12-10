@@ -11,6 +11,7 @@
   "testcases": [{
     "name": "dac-44khz-fp32",
     "premerge": true,
+    "tested_tasks": ["codec_tokens_to_audio"],
     "reference_precision": "fp32",
     "sample_rate": 44100,
     "audio_path": "data/tones_44k_mono.wav",
