@@ -10,16 +10,19 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string>
 
 int main(int argc, char** argv) {
-    if (argc != 2)
+    if (argc != 2 && argc != 4)
         return 2;
     try {
         std::ifstream source(argv[1], std::ios::binary);
         if (!source)
             throw std::runtime_error("Could not read the Persimmon tokenizer model");
         const std::string serialized{std::istreambuf_iterator<char>(source), {}};
-        const trtmc::persimmon::Tokenizer tokenizer(serialized, 262144, 71013);
+        const int vocab = argc == 4 ? std::stoi(argv[2]) : 262144;
+        const int bos = argc == 4 ? std::stoi(argv[3]) : 71013;
+        const trtmc::persimmon::Tokenizer tokenizer(serialized, vocab, bos);
         for (std::string line; std::getline(std::cin, line);) {
             const auto request = nlohmann::json::parse(line);
             nlohmann::json response;

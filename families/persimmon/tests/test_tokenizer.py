@@ -39,7 +39,7 @@ def tokenizer_parity(executable, tokenizer_path):
     reference = SentencePieceProcessor(model_file=str(tokenizer_path))
     bos = 71013
     # The user-defined double-space piece competes with a regular space plus
-    # the next word. SentencePiece 0.2.0 selects the latter path.
+    # the next word. SentencePiece selects the latter path.
     assert reference.encode("Two  spaces") == [73384, 71374, 78405]
     prompts = ("", "Two  spaces", " a\tline\n", "café 東京", "🚀", "▁word", "a\x00b")
     repeated = 1000
@@ -88,22 +88,10 @@ def tokenizer_parity(executable, tokenizer_path):
 
 
 def test_rejects_a_renamed_unknown_piece(tmp_path):
-    import io
-
-    from sentencepiece import SentencePieceTrainer, sentencepiece_model_pb2
-
     from families.persimmon.tokenizer import read_tokenizer
+    from families.persimmon.tests.tokenizer_fixture import train_model
 
-    buffer = io.BytesIO()
-    SentencePieceTrainer.train(
-        sentence_iterator=iter(["the capital of France is Paris", "Paris is a capital"]),
-        model_writer=buffer,
-        vocab_size=32,
-        hard_vocab_limit=False,
-        user_defined_symbols=["|ENDOFTEXT|"],
-        minloglevel=2,
-    )
-    model = sentencepiece_model_pb2.ModelProto.FromString(buffer.getvalue())
+    model = train_model("identity")
     model.pieces[0].piece = "<unknown>"
     model.trainer_spec.unk_piece = "<unknown>"
     bos = next(index for index, piece in enumerate(model.pieces) if piece.piece == "|ENDOFTEXT|")
@@ -111,4 +99,17 @@ def test_rejects_a_renamed_unknown_piece(tmp_path):
     path.write_bytes(model.SerializeToString())
 
     with pytest.raises(ValueError, match="special-token"):
+        read_tokenizer(path, SimpleNamespace(vocab=len(model.pieces), bos=bos, eos=bos))
+
+
+def test_rejects_standard_precompiled_normalizer(tmp_path):
+    from families.persimmon.tokenizer import read_tokenizer
+    from families.persimmon.tests.tokenizer_fixture import train_model
+
+    model = train_model("nmt_nfkc")
+    assert model.normalizer_spec.precompiled_charsmap
+    path = tmp_path / "tokenizer.model"
+    path.write_bytes(model.SerializeToString())
+    bos = next(i for i, piece in enumerate(model.pieces) if piece.piece == "|ENDOFTEXT|")
+    with pytest.raises(ValueError, match="precompiled normalization"):
         read_tokenizer(path, SimpleNamespace(vocab=len(model.pieces), bos=bos, eos=bos))

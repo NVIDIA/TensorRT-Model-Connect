@@ -17,6 +17,8 @@ trtmc run persimmon.bundle --runtime-root /opt/trtmc/lib \
 ```
 
 The builder requires PyTorch 2.6 or newer with restricted weights-only loading and the
-SentencePiece 0.2.0 Python package. The runtime links SentencePiece 0.2.0.
+SentencePiece 0.2.1 Python package. The native loader accepts identity tokenizer models
+without precompiled normalization tables, including the published checkpoint. It rejects
+compiled normalizer and denormalizer tables before invoking the system SentencePiece library.
 Use the original Unigram model for the reference tokenizer. The generic fast
 tokenizer conversion does not preserve its byte fallback and whitespace pieces.

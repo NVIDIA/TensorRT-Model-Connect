@@ -12,25 +12,24 @@ def read_tokenizer(path, config):
     if not 0 < len(encoded) <= _MAX_MODEL_BYTES:
         raise ValueError("Invalid Persimmon tokenizer file size")
 
-    from sentencepiece import SentencePieceProcessor
+    from sentencepiece import SentencePieceProcessor, sentencepiece_model_pb2
 
-    tokenizer = SentencePieceProcessor(model_proto=encoded)
+    model = sentencepiece_model_pb2.ModelProto.FromString(encoded)
+    if model.normalizer_spec.precompiled_charsmap or model.denormalizer_spec.precompiled_charsmap:
+        raise ValueError("Persimmon does not support precompiled normalization")
+
     if (
-        tokenizer.get_piece_size() != config.vocab
-        or tokenizer.unk_id() != 0
-        or tokenizer.id_to_piece(0) != "<unk>"
+        len(model.pieces) != config.vocab
+        or model.trainer_spec.unk_id != 0
+        or model.pieces[0].piece != "<unk>"
         or config.bos != config.eos
-        or tokenizer.id_to_piece(config.bos) != "|ENDOFTEXT|"
+        or not 0 < config.bos < config.vocab
+        or model.pieces[config.bos].piece != "|ENDOFTEXT|"
     ):
         raise ValueError(
             "Persimmon SentencePiece vocabulary or special-token IDs differ from the model"
         )
-    if (
-        max(
-            len(piece.encode("utf-8"))
-            for piece in (tokenizer.id_to_piece(index) for index in range(config.vocab))
-        )
-        > 256
-    ):
+    if any(len(piece.piece.encode("utf-8")) > 256 for piece in model.pieces):
         raise ValueError("Persimmon SentencePiece piece exceeds its native input bound")
+    SentencePieceProcessor(model_proto=encoded)
     return encoded
