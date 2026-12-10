@@ -1,0 +1,15 @@
+{
+  "name": "pp-ocrv6-tiny-rec",
+  "family": "pp_ocrv6_tiny_rec",
+  "hf_id": "PaddlePaddle/PP-OCRv6_tiny_rec_safetensors",
+  "hf_revision": "6f2d2d51b4b4226d7a2329a02f416f4994106f3a",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-ocrv6-tiny-rec.bundle",
+  "reference_environment": "isolated",
+  "testcases": [
+    {"name": "pp-ocrv6-tiny-rec-padded", "premerge": true},
+    {"name": "pp-ocrv6-tiny-rec-wide", "premerge": true}
+  ]
+}
