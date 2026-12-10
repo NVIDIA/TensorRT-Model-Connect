@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# DiT E2E calibrates BF16 bundles against the FP32 Diffusers DiTPipeline oracle (casting DiTPipeline's
+# DDIM scheduler and VAE to BF16 loses 15-30 dB of image fidelity on PyTorch).
+reference:
+  adapter: families/dit/reference/adapter.py
+  requirements: families/dit/requirements.txt
+  precision: fp32
+  timing_precision: fp32
+request: {height: 256, width: 256, num_steps: 25, guidance_scale: 4.0}
+absolute: [dit_fixed_latent_parity]
+supplementary: []
+benchmarks:
+  dit_fixed_latent_parity:
+    suite: dit-xl-2-256-fixed-latent
+    metric: family_parity
+    gate:
+      checker: families.dit.reference.validation:check_dit_parity
+      keep_artifacts: true
+      min_psnr_db: 38.0
+      min_ssim: 0.99
+      min_spatial_std: 12.0
+    suite_definition:
+      suite: dit-xl-2-256-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/dit/reference/inputs.py
+      selection: {method: first, count: 6}
+performance:
+  suite: {from_benchmark: dit-xl-2-256-fixed-latent}

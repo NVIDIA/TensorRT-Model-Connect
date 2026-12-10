@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/hunyuandit/reference/adapter.py
+  requirements: families/hunyuandit/requirements.txt
+  precision: bf16
+  mode: eager
+request: {height: 1024, width: 1024, num_steps: 25, guidance_scale: 5.0}
+absolute: [hunyuandit_fixed_latent_parity]
+supplementary:
+  - check: geneval
+    entry: vbench-objects
+    suite: vbench-objects-20
+    metric: clip_t
+    detector: google/owlv2-base-patch16-ensemble
+    detector_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d
+    clip_model: openai/clip-vit-large-patch14
+    clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41
+    detector_threshold: 0.2
+    gate: {margin: 1.0}
+benchmarks:
+  hunyuandit_fixed_latent_parity:
+    suite: hunyuandit-distilled-1024-fixed-latent
+    metric: family_parity
+    gate:
+      checker: families.hunyuandit.reference.validation:check_hunyuandit_parity
+      keep_artifacts: true
+      min_psnr_db: 22.0
+      min_std: 5.0
+    suite_definition:
+      suite: hunyuandit-distilled-1024-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/hunyuandit/reference/inputs.py
+      selection: {method: first, count: 1}
+performance:
+  suite: {from_benchmark: hunyuandit-distilled-1024-fixed-latent}

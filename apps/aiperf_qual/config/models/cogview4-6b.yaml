@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/cogview4/reference/adapter.py
+  requirements: families/cogview4/requirements.txt
+  precision: bf16
+request: {guidance_scale: null, cfg_scale: 3.5, height: 512, width: 512, num_steps: 25}
+absolute: [cogview4_fixed_latent_parity]
+supplementary: []
+benchmarks:
+  cogview4_fixed_latent_parity:
+    suite: cogview4-6b-fixed-latent
+    metric: family_parity
+    gate:
+      checker: families.cogview4.reference.validation:check_cogview4_parity
+      keep_artifacts: true
+      min_psnr_db: 18.0
+      min_ssim: 0.80
+      min_layout_correlation: 0.92
+      min_spatial_std: 0.10
+    suite_definition:
+      suite: cogview4-6b-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/cogview4/reference/inputs.py
+      selection: {method: first, count: 5}
+performance:
+  suite: {from_benchmark: cogview4-6b-fixed-latent}
