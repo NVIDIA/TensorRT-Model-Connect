@@ -96,7 +96,11 @@ def test_flex_olmo_e2e(case_name, request, tmp_path):
         for prompt in case["prompts"]
     ], ensure_ascii=False, indent=2), encoding="utf-8")
     payload = json.loads(requests.read_text(encoding="utf-8"))
-    record_evidence("inputs", {"request_file": requests, "requests": payload})
+    record_evidence("inputs", {
+        "prompt": "\n\n".join(item["prompt"] for item in payload),
+        "request_file": requests,
+        "requests": payload,
+    })
     record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]})
 
     with evidence_stage("native_helpers"):
@@ -107,7 +111,11 @@ def test_flex_olmo_e2e(case_name, request, tmp_path):
     with evidence_stage("reference"):
         _run([sys.executable, reference_runner.__file__, model_dir, requests, reference_path], 2700)
     reference = json.loads(reference_path.read_text(encoding="utf-8"))
-    record_evidence("reference", {"responses": reference, "file": reference_path})
+    record_evidence("reference", {
+        "text": "\n\n".join(item["text"] for item in reference),
+        "responses": reference,
+        "file": reference_path,
+    })
 
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -125,7 +133,11 @@ def test_flex_olmo_e2e(case_name, request, tmp_path):
     actual = json.loads(result.stdout.strip().splitlines()[-1])
     actual_path = tmp_path / "native.json"
     actual_path.write_text(json.dumps(actual, ensure_ascii=False, indent=2), encoding="utf-8")
-    record_evidence("native", {"responses": actual, "file": actual_path})
+    record_evidence("native", {
+        "text": "\n\n".join(item["text"] for item in actual),
+        "responses": actual,
+        "file": actual_path,
+    })
     assert len(actual) == len(reference) == len(payload)
     assert len({tuple(item["token_ids"]) for item in reference}) == len(payload)
     with evidence_stage("compare"):
