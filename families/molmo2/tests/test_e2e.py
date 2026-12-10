@@ -222,19 +222,19 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
         results = {
             case["name"]: case for case in json.loads((reference / "reference.json").read_text())
         }
+        text_oracle = reference / "text-reference.json"
+        if not text_oracle.is_file() and reference_source["source"] == "supplied":
+            # Older supplied image reference directories predate the text oracle.
+            text_oracle = ROOT / "data/text-continuation-reference.json"
+        text_reference = json.loads(text_oracle.read_text())
+        assert (text_reference["hf_id"], text_reference["hf_revision"]) == (manifest["hf_id"], manifest["hf_revision"])
+        assert text_reference["reference_precision"] == "bf16" and text_reference["max_new_tokens"] == 4
+        text_cases = text_reference["cases"]
+        assert [case["chat"] for case in text_cases] == [False, True]
+        expected_text = [{"text": case["text"], "token_ids": case["token_ids"]} for case in text_cases]
+        record_evidence("text_reference", text_cases)
     outcome["stage"] = "native"
     with evidence_stage("native"):
-        from tokenizers import Tokenizer
-
-        tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-        bos = json.loads((checkpoint / "generation_config.json").read_text())["bos_token_id"]
-        text_cases = []
-        for chat in (False, True):
-            prompt = "What is two plus two? Answer with a number."
-            rendered = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n" if chat else prompt
-            ids = tokenizer.encode(rendered, add_special_tokens=False).ids
-            prefix = ids if ids and ids[0] == bos else [bos, *ids]
-            text_cases.append({"prompt": prompt, "chat": chat, "prefix": prefix})
         text_inputs = root / "text-inputs.json"
         text_inputs.write_text(json.dumps(text_cases))
         qualifier = native_tool("molmo2_qualification")
@@ -268,7 +268,8 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
             check=True, capture_output=True, text=True, timeout=1800,
         )
         sdk = json.loads(public.stdout.strip().splitlines()[-1])
-        assert sdk["text"] == legacy_text
+        assert sdk["text"] == expected_text
+        assert legacy_text == expected_text
         assert sdk["images"] == [
             {"token_ids": results[item["name"]]["tokens"], "text": results[item["name"]]["text"]}
             for item in manifest["testcases"]

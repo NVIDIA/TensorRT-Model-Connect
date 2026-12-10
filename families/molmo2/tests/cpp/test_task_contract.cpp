@@ -184,6 +184,22 @@ int main(int argc, char** argv) {
         BundleReader reader(argv[1]);
         const auto bytes = reader.read_section("tokenizer.json");
         const auto source = nlohmann::json::parse(bytes.begin(), bytes.end());
+        {
+            auto metadata = source;
+            auto alias = metadata.at("added_tokens").front();
+            const std::string long_spelling(4096, 'x');
+            alias["id"] = 151946;
+            alias["content"] = long_spelling;
+            metadata["added_tokens"].push_back(alias);
+            alias["content"] = "<q>";
+            metadata["added_tokens"].push_back(alias);
+            const auto wire = metadata.dump();
+            const auto encoder = trtmc::molmo2::CreateBpeTokenizer(wire.data(), wire.size(), false);
+            check(encoder->token_for_id(151946) == "<q>", "display spelling did not change");
+            encoder->validate_prompt_size(long_spelling.size(), 1);
+            check(encoder->encode(long_spelling) == std::vector<int32_t>{151946},
+                  "the longer still-matchable spelling must remain valid for one token");
+        }
         for (const auto suffix : {false, true}) {
             auto description = source;
             if (suffix)
@@ -327,6 +343,12 @@ int main(int argc, char** argv) {
         allocation_limit = SIZE_MAX;
         check(bounded.token_ids == std::vector<int32_t>{65},
               "large input should keep only resized tiles");
+        const auto direct_text =
+            dynamic_cast<ITextGeneration&>(*family).generate("<frame_start>", {});
+        const auto direct_image = dynamic_cast<IVisionLanguageGeneration&>(*family).generate(
+            "literal <frame_start>", normalized.data(), 2, 2, {});
+        check(direct_text.text == "A" && direct_image.text == "A",
+              "legacy generation must retain checkpoint media spellings");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
