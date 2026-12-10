@@ -222,7 +222,8 @@ def resolve_task_case(
         task == "text_to_embedding" and selected_operation == "encode"
     ) else task
     request = _request(request_task, testcase, model_root)
-    if _explicit(testcase, "token_ids") is not _MISSING and "token_ids" not in request:
+    text_source = _operand_source(testcase, "prompt", *_PROMPT_SOURCES, "token_ids")
+    if _explicit(text_source, "token_ids") is not _MISSING and "token_ids" not in request:
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
     if task == "image_points_to_masks" and selected_operation == "segment" and any(
         name in request for name in ("point_x", "point_y", "is_foreground")
@@ -271,8 +272,11 @@ def resolve_task_case(
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "structured_decision":
         inputs = _inputs(case)
-        document = inputs.get("document")
-        document_path = inputs.get("document_path")
+        document_inputs = _operand_source(case, "document", "document", "document_path")
+        if document_inputs is case:
+            document_inputs = inputs
+        document = document_inputs.get("document")
+        document_path = document_inputs.get("document_path")
         if document is not None and document_path is not None:
             raise BenchmarkError("provide document or document_path, not both")
         if document_path is not None:
@@ -801,7 +805,46 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
 _MISSING = object()
 
 
+class ExternalRecordCase(dict):
+    """Resolve each logical operand from the data record before its template."""
+
+    def __init__(self, template: Mapping[str, Any], record: Mapping[str, Any]):
+        super().__init__(template)
+        nested = _inputs(template)
+        self["inputs"] = dict(nested)
+        self.record = record
+        self.consumed: set[str] = set()
+        self.targets: set[str] = set()
+        for key, value in record.items():
+            if key == "config" or (key in template and key not in nested):
+                self[key] = value
+            else:
+                self["inputs"][key] = value
+
+    def worker_overrides(self, resolved: Mapping[str, Any]) -> dict[str, Any]:
+        # A manifest alias such as prompt_file becomes its resolved worker field.
+        # Other explicit keys retain their precedence over family and CLI defaults.
+        values = {key: resolved[key] for key in self.targets if key in resolved}
+        values.update({key: value for key, value in self.record.items()
+                       if key in resolved or key not in self.consumed})
+        return values
+
+
+def _operand_source(case: Mapping[str, Any], target: str, *names: str) -> Mapping[str, Any]:
+    if isinstance(case, ExternalRecordCase):
+        present = case.record.keys() & set(names)
+        if present:
+            case.consumed.update(present)
+            case.targets.add(target)
+            return case.record
+    return case
+
+
+_PROMPT_SOURCES = ("prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
+
+
 def _explicit(case: Mapping[str, Any], *names: str) -> Any:
+    case = _operand_source(case, names[0], *names)
     values = [
         (name, source[name]) for source in (case, _inputs(case)) for name in names
         if name in source
@@ -819,6 +862,7 @@ def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
 
 
 def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
+    case = _operand_source(case, "prompt", *_PROMPT_SOURCES)
     prompt = _explicit(case, "prompt", "test_prompt", "source_text")
     repeated = _explicit(case, "prompt_repeat")
     file = _explicit(case, "prompt_file")
@@ -853,6 +897,7 @@ def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
 
 
 def _text_source_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    case = _operand_source(case, "prompt", "token_ids", *_PROMPT_SOURCES)
     token_ids = _explicit(case, "token_ids")
     if token_ids is _MISSING:
         return {"prompt": _semantic_prompt(case, root)}
@@ -1388,6 +1433,9 @@ def _inputs(case: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _prompt(case: Mapping[str, Any], root: Path) -> str:
+    record = _operand_source(case, "prompt", *_PROMPT_SOURCES)
+    if record is not case:
+        return _semantic_prompt(record, root)
     for key in ("prompt", "test_prompt"):
         value = case.get(key)
         if isinstance(value, str) and value:
@@ -1419,12 +1467,19 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
 
 def _image_path(case: Mapping[str, Any], root: Path) -> str:
     keys = ("image_path", "test_image", "image")
+    record = _operand_source(case, "image_path", *keys)
+    if record is not case:
+        return _semantic_asset(record, root, *keys)
     # Keep the existing outer spelling and precedence for older manifests.
     source = case if any(isinstance(case.get(k), str) and case[k] for k in keys) else _inputs(case)
     return _required_asset(source, keys, root, "image")
 
 
 def _audio_path(case: Mapping[str, Any], root: Path) -> str:
+    keys = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
+    record = _operand_source(case, "audio_path", *keys)
+    if record is not case:
+        return _semantic_asset(record, root, *keys)
     inputs = _inputs(case)
     for mapping, keys in (
         (case, ("test_input_audio", "audio_path")),

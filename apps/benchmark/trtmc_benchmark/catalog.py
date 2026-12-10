@@ -13,7 +13,7 @@ from typing import Any, Iterable, Mapping
 
 from tensorrt_model_connect import family_cli
 
-from .task_adapters import default_operation, resolve_task_case, supported_tasks
+from .task_adapters import ExternalRecordCase, default_operation, resolve_task_case, supported_tasks
 from .types import BenchmarkError, MeasurementSpec, ModelDescriptor, ResolvedCase
 
 
@@ -325,31 +325,7 @@ def resolve_case(
     a testcase that is not a request trtmc-bench can build still resolves, with ``request_error`` set."""
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
-    request_case = testcase
-    if external_request is not None:
-        # Task adapters accept modality payloads in inputs. Preserve the location of
-        # an existing field, and keep per-call Config at its documented outer level.
-        selected = dict(testcase)
-        nested = selected.get("inputs", {})
-        if not isinstance(nested, Mapping):
-            raise BenchmarkError("testcase inputs must be an object")
-        selected["inputs"] = dict(nested)
-        # Explicit media replaces the manifest asset, even when the old manifest
-        # uses a different spelling for the same input.
-        media = {
-            "images_text_to_text": ("image_path", "test_image", "image"),
-            "audio_text_to_text": ("audio_path", "test_input_audio", "audio", "speech_source_relative_path"),
-        }.get(task, ())
-        if media and media[0] in external_request:
-            for spelling in media:
-                selected.pop(spelling, None)
-                selected["inputs"].pop(spelling, None)
-        for key, value in external_request.items():
-            if key == "config" or (key in testcase and key not in nested):
-                selected[key] = value
-            else:
-                selected["inputs"][key] = value
-        request_case = selected
+    request_case = ExternalRecordCase(testcase, external_request) if external_request is not None else testcase
     try:
         resolution = resolve_task_case(
             task,
@@ -404,7 +380,14 @@ def resolve_case(
         sources=sources,
         selected_task=resolution.task if explicit_task or resolution.task != model.task else None,
     )
-    return apply_overrides(resolved, overrides or {})
+    resolved = apply_overrides(resolved, overrides or {})
+    if isinstance(request_case, ExternalRecordCase):
+        values = request_case.worker_overrides(resolved.request)
+        resolved = resolved.with_values(
+            request={**resolved.request, **values},
+            sources={**resolved.sources, **{name: "external record" for name in values}},
+        )
+    return resolved
 
 
 def selected_task_for_case(
