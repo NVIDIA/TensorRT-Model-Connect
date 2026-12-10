@@ -7,7 +7,7 @@
 #include <trtmc/trtmc.h>
 #ifdef __cplusplus
 #include <nlohmann/json.hpp>
-void check_dac_sdk(const char*, const char*, const nlohmann::json&, const nlohmann::json&);
+std::string check_dac_sdk(const char*, const char*, const nlohmann::json&, const nlohmann::json&);
 extern "C" {
 #endif
 struct DacSample {

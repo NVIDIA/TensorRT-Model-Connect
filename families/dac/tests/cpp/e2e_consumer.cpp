@@ -136,7 +136,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("DAC accepted invalid codebook metadata");
             recovered();
         }
-        check_dac_sdk(argv[1], argv[2], requests, results);
+        const auto decoder_task = check_dac_sdk(argv[1], argv[2], requests, results);
+        for (auto& result : results)
+            result["decoder_task"] = decoder_task;
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {

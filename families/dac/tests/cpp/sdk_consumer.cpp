@@ -8,8 +8,8 @@
 #include <fstream>
 #include <trtmc/trtmc.hpp>
 
-void check_dac_sdk(const char* path, const char* root, const nlohmann::json& requests,
-                   const nlohmann::json& expected) {
+std::string check_dac_sdk(const char* path, const char* root, const nlohmann::json& requests,
+                          const nlohmann::json& expected) {
     trtmc::LoadOptions load;
     load.runtime_root = root;
     auto model = trtmc::Model::load(path, load);
@@ -63,4 +63,5 @@ void check_dac_sdk(const char* path, const char* root, const nlohmann::json& req
     }
     if (!check_dac_c(path, root, cases.data(), cases.size(), {id.data(), id.size()}))
         throw std::runtime_error("C11 codec packet, waveform or result lifetime differs");
+    return std::string(decoder.kTask);
 }

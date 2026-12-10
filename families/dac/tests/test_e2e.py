@@ -229,6 +229,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
     assert len(actual) == len(expected) and actual[0] == actual[-1]
     for observed, wanted, values in zip(actual, expected, audio):
+        assert case["tested_tasks"] == [observed["decoder_task"]]
         assert observed["codes"] == wanted["codes"]
         assert (
             observed["codebooks"] == case["codebooks"]
