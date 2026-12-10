@@ -327,18 +327,18 @@ def resolve_case(
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
     request_case = testcase
     if external_request is not None:
-        # A family may supply the actual assets at run time. Preserve manifest fields
-        # outside the external request and keep existing nested input names in place.
+        # Task adapters accept modality payloads in inputs. Preserve the location of
+        # an existing field, and keep per-call Config at its documented outer level.
         selected = dict(testcase)
         nested = selected.get("inputs", {})
         if not isinstance(nested, Mapping):
             raise BenchmarkError("testcase inputs must be an object")
         selected["inputs"] = dict(nested)
         for key, value in external_request.items():
-            if key in nested:
-                selected["inputs"][key] = value
-            else:
+            if key == "config" or (key in testcase and key not in nested):
                 selected[key] = value
+            else:
+                selected["inputs"][key] = value
         request_case = selected
     try:
         resolution = resolve_task_case(
