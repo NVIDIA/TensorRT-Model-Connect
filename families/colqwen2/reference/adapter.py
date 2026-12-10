@@ -19,7 +19,14 @@ class Adapter:
         )
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
-        if set(request) == {"query"}:
+        count = request.get("batch_size", 1)
+        if type(count) is not int or count != 1:
+            raise self.host.Error("ColQwen2 retrieval accepts one query or document")
+        config = request.get("config", {})
+        if not isinstance(config, Mapping) or config:
+            raise self.host.Error("ColQwen2 retrieval accepts an empty config object")
+        input_keys = request.keys() - {"batch_size", "config"}
+        if input_keys == {"query"}:
             query = request["query"]
             if not isinstance(query, str) or not query or "<|image_pad|>" in query:
                 raise self.host.Error("ColQwen2 requires nonempty query text without image placeholders")
@@ -32,7 +39,7 @@ class Adapter:
             inputs = self.processor(text=[query], return_tensors="pt")
             if not 0 < inputs["input_ids"].shape[1] <= 128:
                 raise self.host.Error("ColQwen2 prepared query exceeds its 128-token profile")
-        elif set(request) == {"image_path"}:
+        elif input_keys == {"image_path"}:
             path = request["image_path"]
             if not isinstance(path, str) or not path:
                 raise self.host.Error("ColQwen2 document must have an image path")

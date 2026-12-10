@@ -21,9 +21,14 @@ def test_reference_rejects_invalid_queries_before_model_and_recovers():
 
     adapter = Adapter.__new__(Adapter)
     adapter.model = model
-    adapter.processor = lambda *, text, return_tensors: {"input_ids": torch.ones((1, len(text[0])), dtype=torch.long)}
+    def processor(*, return_tensors, text=None, images=None):
+        rows = 75 if images is not None else len(text[0])
+        return {"input_ids": torch.ones((1, rows), dtype=torch.long)}
+
+    adapter.processor = processor
     adapter.host = SimpleNamespace(
-        Error=InputError, timed=lambda f: (f(), 0.0), load_image=lambda path: SimpleNamespace(size=(128, 128)),
+        Error=InputError, timed=lambda f: (f(), 0.0),
+        load_image=lambda path: SimpleNamespace(size=(224, 224) if path == "doc.png" else (128, 128)),
         deferred_values=lambda shape, data: {**shape, **data}, invocation=lambda observation, ms: observation,
     )
     adapter.spec = SimpleNamespace(device="cpu", dtype=torch.float32)
@@ -32,5 +37,12 @@ def test_reference_rejects_invalid_queries_before_model_and_recovers():
         with pytest.raises(InputError):
             adapter.invoke(invalid, None)
     assert not calls
-    valid = adapter.invoke({"query": "ok"}, None)
-    assert calls == [2] and valid["num_vectors"] == 2 and valid["dim"] == 128
+    for inputs, rows in (({"query": "ok"}, 2), ({"image_path": "doc.png"}, 75)):
+        for extra in ({"batch_size": 2}, {"batch_size": True}, {"batch_size": 1.0},
+                      {"config": {"scale": 1}}, {"config": None}, {"config": []}):
+            with pytest.raises(InputError):
+                adapter.invoke({**inputs, **extra}, None)
+        for extra in ({}, {"config": {}}, {"batch_size": 1, "config": {}}):
+            valid = adapter.invoke({**inputs, **extra}, None)
+            assert valid["num_vectors"] == rows and valid["dim"] == 128
+    assert calls == [2, 2, 2, 75, 75, 75]
