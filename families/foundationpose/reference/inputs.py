@@ -81,7 +81,7 @@ def main() -> int:
             for side, crops in zip(("rendered", "observed"), zip(*pairs)):
                 paths[side] = directory / f"{side}.{stage}-{iteration}.f32"
                 np.stack(crops).astype("<f4").tofile(paths[side])
-            batches.append({"stage": stage, "iteration": iteration, "shape": [HYPOTHESES, 160, 160, 6],
+            batches.append({"stage": stage, "iteration": iteration, "pose_independent": True, "shape": [HYPOTHESES, 160, 160, 6],
                             "rendered_path": str(paths["rendered"]), "observed_path": str(paths["observed"])})
         records.append({"id": f"middlebury-q/{scene.name}/{index}", "cluster": scene.name, "request": {
             "candidate_poses_path": str(directory / "candidate_poses.f32"), "hypothesis_count": HYPOTHESES,

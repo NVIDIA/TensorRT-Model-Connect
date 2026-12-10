@@ -529,7 +529,7 @@ tasks:
   images_state_text_to_action_chunk:
     absolute: [action_chunk_parity]
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
-  pose_hypothesis_refinement:  # the family prepares its model and crops (reference.prepare, family_inputs)
+  pose_hypotheses_crops_to_refined_poses:  # the family prepares its model and crops (reference.prepare, family_inputs)
     absolute: [pose_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [refined_hypotheses, refined_poses], min_cosine: 0.999}}
