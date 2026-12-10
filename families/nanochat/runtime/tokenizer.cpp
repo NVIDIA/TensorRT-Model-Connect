@@ -93,8 +93,8 @@ Tokenizer::Tokenizer(std::string_view json) {
         pieces_.emplace_back(kSpecials[i]);
     }
     const auto& pattern = parsed.at("pattern").get_ref<const std::string&>();
-    if (pattern.empty() || pattern.size() > 256)
-        throw std::runtime_error("NanoChat tokenizer has an invalid split pattern");
+    if (pattern != kSplitPattern)
+        throw std::runtime_error("NanoChat tokenizer has an unsupported split pattern");
     std::string icu_pattern = pattern;
     for (const auto& [source, replacement] :
          {std::pair{"\\s"sv, "\\p{White_Space}"sv}, std::pair{"\\S"sv, "\\P{White_Space}"sv}}) {

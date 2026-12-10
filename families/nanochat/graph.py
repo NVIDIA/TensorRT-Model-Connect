@@ -122,14 +122,7 @@ def _build_decoder(g, ids, positions, last_position, weights, config):
         return g.gather(x, g.constant(np.arange(count), np.int32), 1)
 
     def weight_scalar(name, index=0):
-        return g.constant(
-            weights[name][index]
-            .detach()
-            .to(dtype=weights["transformer.wte.weight"].dtype)
-            .float()
-            .numpy()
-            .reshape(1, 1)
-        )
+        return g.constant(weights[name][index].detach().float().numpy().reshape(1, 1))
 
     width, heads, head_dim = config.width, config.heads, config.head_dim
     half = head_dim // 2

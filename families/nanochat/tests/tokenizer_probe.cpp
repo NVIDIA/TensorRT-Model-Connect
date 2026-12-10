@@ -25,8 +25,8 @@ void self_test() {
     for (unsigned rank = 0; rank < kBosToken - 256; ++rank)
         pieces.push_back(hex_byte(rank >> 8) + hex_byte(rank & 255));
     pieces.back() = "616263646566";
-    const nlohmann::json document = {
-        {"pattern", R"(\p{L}+|.)"},
+    nlohmann::json document = {
+        {"pattern", trtmc::nanochat::kSplitPattern},
         {"bytes_by_id", std::move(pieces)},
         {"specials_by_id",
          {"<|bos|>", "<|user_start|>", "<|user_end|>", "<|assistant_start|>", "<|assistant_end|>",
@@ -49,6 +49,16 @@ void self_test() {
     }
     if (!rejected)
         throw std::runtime_error("NanoChat accepted an overlong token sequence");
+    document["pattern"] = ".*";
+    try {
+        const trtmc::nanochat::Tokenizer incompatible(document.dump());
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("unsupported split pattern") !=
+            std::string_view::npos)
+            return;
+        throw;
+    }
+    throw std::runtime_error("NanoChat accepted an incompatible split pattern");
 }
 
 void sampling_self_test() {
@@ -72,6 +82,7 @@ void sampling_self_test() {
             throw std::runtime_error("NanoChat default seed does not match seed 42");
     }
     settings.top_p = 0.5;
+    settings.seed = 0;
     Sampler nucleus(settings);
     if (nucleus.sample({0.0F, 1.0F, 1.0F}) != 2)
         throw std::runtime_error("NanoChat nucleus kept an out-of-cutoff token");

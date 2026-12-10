@@ -7,6 +7,9 @@ import json
 import pickletools
 from dataclasses import dataclass
 
+SPLIT_PATTERN = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
+COEFFICIENTS = frozenset(("resid_lambdas", "x0_lambdas", "smear_lambda", "backout_lambda"))
+
 SPECIAL_TOKENS = (
     "<|bos|>",
     "<|user_start|>",
@@ -124,6 +127,12 @@ def load_weights(path, config):
             )
         if not torch.isfinite(tensor).all().item():
             raise ValueError(f"NanoChat tensor {name} contains a non-finite value")
+        if name not in ("cos", "sin") and tensor.dtype == torch.float32:
+            rounded = tensor.detach().to(torch.bfloat16)
+            if not torch.isfinite(rounded).all().item():
+                raise ValueError(f"NanoChat tensor {name} converts to a non-finite BF16 value")
+            if name in COEFFICIENTS:
+                values[name] = rounded
     return values
 
 
@@ -189,12 +198,12 @@ def parse_tokenizer(data):
     if set(state) != {"name", "pat_str", "mergeable_ranks", "special_tokens"}:
         raise ValueError("invalid NanoChat tokenizer state")
     pattern = state["pat_str"]
+    if pattern != SPLIT_PATTERN:
+        raise ValueError("NanoChat tokenizer has an unsupported split pattern")
     ranks = state["mergeable_ranks"]
     specials = state["special_tokens"]
     if (
         state["name"] != "rustbpe"
-        or type(pattern) is not str
-        or not 1 <= len(pattern.encode("utf-8")) <= 256
         or type(ranks) is not dict
         or type(specials) is not dict
         or len(ranks) != 32759
@@ -205,6 +214,8 @@ def parse_tokenizer(data):
         raise ValueError("invalid NanoChat byte token")
     if any(type(key) is not str or not 1 <= len(key) <= 64 for key in specials):
         raise ValueError("invalid NanoChat special token")
+    if any(type(rank) is not int for table in (ranks, specials) for rank in table.values()):
+        raise ValueError("invalid NanoChat tokenizer vocabulary ranks")
     if (
         set(ranks.values()) != set(range(32759))
         or specials != {token: 32759 + i for i, token in enumerate(SPECIAL_TOKENS)}

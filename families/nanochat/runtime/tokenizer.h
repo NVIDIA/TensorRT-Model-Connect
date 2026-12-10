@@ -15,6 +15,8 @@
 namespace trtmc::nanochat {
 
 inline constexpr std::int32_t kBosToken = 32759;
+inline constexpr std::string_view kSplitPattern =
+    R"('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)";
 inline constexpr std::int32_t kVocabSize = 32768;
 
 class Tokenizer {

@@ -45,6 +45,8 @@ def _selected(request, case_name):
             item.callspec.params.get("case_name")
             for item in request.session.items
             if getattr(item, "callspec", None) is not None
+            and (item.originalname or "").startswith("test_")
+            and (item.originalname or "").endswith("e2e")
         }
         if not cases & collected:
             pytest.fail(f"no collected E2E case matches {sorted(cases)}")
@@ -88,6 +90,7 @@ def _tokenizer_parity(binary, metadata, tokenizer, root):
         "春天来了，公园里的花",
         "小明走进图书馆，拿起一本",
         "A's I'LL aren't 1234567",
+        "x'ſ y'Ve z'ſſ",
         "x\v  y\u0085  z",
         "<|bos|>",
         "蛙🐸\n\u00a0",
@@ -147,7 +150,7 @@ def _call(argv):
     return {"token_ids": out["token_ids"], "text": out["text"]}
 
 
-def _compare(tmp_path, case_name, native, cli, reference):
+def _compare(tmp_path, case_name, native, cli, reference, context_checks):
     paths = {}
     for label, output in (("native", native), ("reference", reference)):
         path = tmp_path / f"{label}.json"
@@ -159,6 +162,7 @@ def _compare(tmp_path, case_name, native, cli, reference):
         "cli_token_ids": cli["token_ids"] == reference["token_ids"],
         "cli_text": cli["text"] == reference["text"],
         "nonempty_continuation": bool(reference["text"].strip()),
+        **context_checks,
     }
     record_evidence(
         "reference_comparison",
@@ -185,6 +189,7 @@ def _compare(tmp_path, case_name, native, cli, reference):
         assert native == reference
         assert cli == reference
         assert reference["text"].strip()
+        assert all(context_checks.values()), context_checks
 
 
 @pytest.mark.parametrize("case_name", sorted(CASES))
@@ -193,6 +198,7 @@ def test_e2e(case_name, request, tmp_path):
     from families.nanochat.tests.reference import generate
 
     case = CASES[case_name]
+    context_checks = {}
     source = tmp_path / "prefix.txt"
     prefix = case.get("prompt_prefix", "") * case.get("prompt_prefix_repeats", 0)
     source.write_text(prefix + case["prompt"], encoding="utf-8")
@@ -232,19 +238,36 @@ def test_e2e(case_name, request, tmp_path):
         configuration, weights, tokenizer = request.getfixturevalue("reference_inputs")
         encoded = [configuration.bos, *tokenizer.encode_ordinary(prompt)]
         if prefix:
-            assert len(encoded) == MANIFEST["max_sequence_length"]
+            context_checks["exact_context_limit"] = len(encoded) == MANIFEST["max_sequence_length"]
             over_limit = tmp_path / "prefix-over-limit.txt"
-            over_limit.write_text(prompt + "\n1", encoding="utf-8")
+            over_limit_prompt = prompt + "\n1"
+            over_limit.write_text(over_limit_prompt, encoding="utf-8")
+            over_limit_argv = [*argv[:3], str(over_limit), str(maximum)]
             rejected = subprocess.run(
-                [*argv[:3], str(over_limit), str(maximum)],
+                over_limit_argv,
                 capture_output=True,
                 text=True,
                 timeout=120,
                 check=False,
             )
-            assert rejected.returncode != 0 and "exceeds the token budget" in rejected.stderr
+            over_limit_tokens = 1 + len(tokenizer.encode_ordinary(over_limit_prompt))
+            record_evidence(
+                "context_limit",
+                {
+                    "input": over_limit,
+                    "argv": over_limit_argv,
+                    "token_count": over_limit_tokens,
+                    "maximum": MANIFEST["max_sequence_length"],
+                    "stderr": rejected.stderr,
+                },
+            )
+            context_checks["reject_over_limit"] = (
+                over_limit_tokens > MANIFEST["max_sequence_length"]
+                and rejected.returncode != 0
+                and "exceeds the token budget" in rejected.stderr
+            )
         tokens = generate(encoded, weights, configuration, maximum)
         decoded = tokenizer.decode([token for token in tokens if token != configuration.bos])
         reference = {"token_ids": tokens, "text": decoded}
         record_evidence("reference", reference)
-    _compare(tmp_path, case_name, native, cli, reference)
+    _compare(tmp_path, case_name, native, cli, reference, context_checks)
