@@ -138,6 +138,18 @@ void exercise() {
     const auto first = task.run({std::string_view{"prefix"}}, {});
     check(first.token_ids == std::vector<int32_t>({4, 7}) && first.text == "47",
           "default continuation");
+    const internal::ConfigEntry penalty{"repetition_penalty", 1.25};
+    check(task.run({std::string_view{"prefix"}}, {&penalty, 1}).token_ids == first.token_ids,
+          "legacy positive repetition penalty preserves native scores");
+    auto raw_cfg = cfg;
+    raw_cfg.chat_template_format.clear();
+    MixtralTextGenerationPipeline raw_model(std::make_unique<Engine>(), std::make_unique<State>(),
+                                            raw_cfg, tokenizer, nullptr);
+    const internal::ConfigEntry fallback_chat{"use_chat_template", true};
+    check(raw_model.run({std::string_view{"prefix"}}, {&fallback_chat, 1}).token_ids ==
+                  first.token_ids &&
+              tokenizer->last == "prefix",
+          "unrecognized chat template must preserve raw input");
     const internal::ConfigEntry chat{"use_chat_template", true};
     dec->consumed.clear();
     check(task.run({std::string_view{"prefix"}}, {&chat, 1}).token_ids == first.token_ids &&

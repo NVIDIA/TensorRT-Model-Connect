@@ -14,7 +14,9 @@ optional tensor parallelism for unquantized builds.
 The public C11 and C++17 SDKs accept raw UTF-8 or an already-tokenized prefix.
 Both return the generated suffix, decoded text and phase timings. Each call
 starts from fresh cache state. A bundle with a recognized chat template can
-format a single user string. The native sampler supports temperature, top-k,
+format a single user string. A checkpoint without a recognized template uses
+raw text. Positive repetition penalties are accepted for compatibility and
+the native sampler retains its original token scores. It supports temperature, top-k,
 top-p, min-p, a seed and an EOS override. It can also stop when the decoded
 suffix contains a complete boxed answer or a nonempty final-answer marker.
 Generation stops at EOS, its budget or the KV cache boundary. Rebuild older

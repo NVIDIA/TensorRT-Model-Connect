@@ -93,7 +93,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
         config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
+            config.hidden_size) {
         throw std::runtime_error("mixtral runtime.json contains invalid dimensions");
     }
     if (config.num_key_value_heads % config.tensor_parallel_size != 0)
@@ -105,8 +106,16 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         config.decoder_engine_layout != "dual_profile") {
         throw std::runtime_error("mixtral runtime.json contains invalid decoder_engine_layout");
     }
-    if (config.decoder_engine_layout != "dual_profile" && config.tensor_parallel_size != 1)
-        throw std::runtime_error("mixtral non-dual-profile engines require tensor_parallel_size=1");
+    if (config.tensor_parallel_size > 1) {
+        if (config.decoder_engine_layout == "split")
+            throw std::runtime_error("mixtral split decoder plans require tensor_parallel_size=1");
+        for (std::int32_t rank = 0; rank < config.tensor_parallel_size; ++rank) {
+            const std::string name = "engine.rank" + std::to_string(rank) + ".plan";
+            const auto* section = bundle.find_section(name);
+            if (!section || section->length == 0)
+                throw std::runtime_error("mixtral distributed bundle requires " + name);
+        }
+    }
     const std::string expected_mode =
         config.tensor_parallel_size > 1 ? "tensor_parallel" : "single";
     if (config.tensor_parallel_mode != expected_mode)

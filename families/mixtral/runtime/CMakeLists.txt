@@ -49,6 +49,14 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME mixtral_task_contract COMMAND test_mixtral_task_contract)
   set_tests_properties(mixtral_task_contract PROPERTIES LABELS cpu)
 
+  add_executable(test_mixtral_rank_loading ../tests/cpp/test_rank_loading.cpp)
+  target_include_directories(test_mixtral_rank_loading PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_mixtral_rank_loading SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_mixtral_rank_loading PRIVATE trtmc_model_mixtral trtmc_core nlohmann_json::nlohmann_json)
+  set_target_properties(test_mixtral_rank_loading PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME mixtral_rank_loading COMMAND test_mixtral_rank_loading)
+  set_tests_properties(mixtral_rank_loading PROPERTIES LABELS cpu)
+
   # CPU-backed KV-cache test: CUDA calls are served from host memory, and an
   # overlapping copy fails the test.
   add_executable(test_mixtral_kv_cache
