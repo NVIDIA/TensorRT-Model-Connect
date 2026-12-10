@@ -80,8 +80,10 @@ std::vector<char> read_section(const BundleReader& reader, const char* name) {
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
     using namespace trtmc::xcodec2;
-    if (context.reader.info().task != kTask || context.kv_cache_size_bytes != 0)
-        throw std::invalid_argument("X-Codec2 requires codec token decoding without a KV cache");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("xcodec2 does not support --kv-cache-size");
+    if (context.reader.info().task != kTask)
+        throw std::invalid_argument("X-Codec2 requires the codebook token decoding Task");
     const auto raw = read_section(context.reader, "runtime.json");
     const auto config = nlohmann::json::parse(raw.begin(), raw.end());
     if (config.at("schema_version") != 1 || !config.at("frames").is_number_integer() ||

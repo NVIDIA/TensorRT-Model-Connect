@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 
 from .support import TASK
 
-FAMILY = "xcodec2"
 MAX_FRAMES = 256
 
 
@@ -22,10 +21,11 @@ def build(request, writer):
         1,
     ):
         raise ValueError("X-Codec2 supports one clip without sharding")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("xcodec2 does not support dynamic_kv_cache")
     if (
         request.quantization not in {None, "none"}
         or request.fp32_layers
-        or request.dynamic_kv_cache
         or request.mtp_seq_len is not None
         or request.image_height is not None
         or request.image_width is not None
@@ -76,6 +76,6 @@ def build(request, writer):
         plan = builder.build_serialized_network(network, settings)
     if plan is None:
         raise RuntimeError("Could not build the X-Codec2 decoder plan")
-    writer.set_header(family=FAMILY, task=TASK, backend="trt")
+    writer.set_header(family="xcodec2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", bytes(plan))
     writer.add_json("runtime.json", {"schema_version": 1, "frames": frames})
