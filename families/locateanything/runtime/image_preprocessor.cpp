@@ -539,9 +539,18 @@ locateanything_parse_preprocess_config(const std::string& config_text) {
         std::any_of(
             cfg.image_std, cfg.image_std + 3, [](float x) { return !std::isfinite(x) || x <= 0; }))
         throw std::runtime_error("invalid LocateAnything image grid or normalization");
-    if (cfg.interpolation != "nearest" && cfg.interpolation != "bilinear" &&
-        cfg.interpolation != "bicubic")
-        throw std::runtime_error("runtime.json has unsupported interpolation");
+    // The family builder exports one RGB MoonViT patch grid for every bundle.
+    if (cfg.preprocessor_type != "patchify_chw" || cfg.temporal_patch_size != 1 ||
+        cfg.fixed_image_size != 448 || cfg.interpolation != "bicubic")
+        throw std::runtime_error(
+            "LocateAnything bundle must declare the native MoonViT patch preprocessing recipe");
+    const auto grid = cfg.fixed_image_size / cfg.patch_size;
+    const auto patches = grid * grid;
+    const auto merged_rows = static_cast<std::int64_t>(cfg.num_image_pad_tokens) * cfg.merge_size;
+    if (grid % cfg.merge_size || merged_rows > patches || patches % merged_rows ||
+        grid % (patches / merged_rows))
+        throw std::runtime_error(
+            "LocateAnything image tokens do not match the patch and merge grid");
     return cfg;
 }
 

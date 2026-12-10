@@ -139,6 +139,27 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     prefill.module->keep_alive(stream_owner);
     vision.module->keep_alive(stream_owner);
 
+    const auto grid = preprocess.fixed_image_size / preprocess.patch_size;
+    const std::vector<std::int64_t> patch_shape{grid * grid, 3, preprocess.patch_size,
+                                                preprocess.patch_size};
+    const std::vector<std::int64_t> feature_shape{preprocess.num_image_pad_tokens,
+                                                  model.vision_output_dim};
+    if (!vision.module->has_input("pixel_values") ||
+        vision.module->tensor_shape("pixel_values") != patch_shape ||
+        vision.module->tensor_dtype("pixel_values") != DType::kFloat32 ||
+        !vision.module->has_output("image_features") ||
+        vision.module->tensor_shape("image_features") != feature_shape ||
+        vision.module->tensor_dtype("image_features") != DType::kFloat32)
+        throw std::runtime_error(
+            "LocateAnything MoonViT plan disagrees with the bundle image grid");
+    for (const auto* engine : {decode.module.get(), prefill.module.get()}) {
+        const auto embed = engine->tensor_shape("input_embed");
+        if (!engine->has_input("input_embed") ||
+            engine->tensor_dtype("input_embed") != DType::kFloat32 || embed.size() != 2 ||
+            embed.back() != model.vision_output_dim)
+            throw std::runtime_error(
+                "LocateAnything vision features disagree with the decoder embedding width");
+    }
     model.has_position_input = decode.module->has_input("position_id");
     if (static_cast<std::size_t>(num_layers) > decode.module->input_info().size() / 2)
         throw std::runtime_error("LocateAnything layer count exceeds the decoder KV bindings");

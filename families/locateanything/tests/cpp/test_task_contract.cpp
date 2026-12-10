@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <nlohmann/json.hpp>
 
 namespace {
 using namespace trtmc;
@@ -129,6 +130,41 @@ void check(bool condition, const char* why) {
     if (!condition)
         throw std::runtime_error(why);
 }
+void check_processor_recipe() {
+    const nlohmann::json original = {{"preprocessor_type", "patchify_chw"},
+                                     {"image_token_id", 6},
+                                     {"fixed_image_size", 448},
+                                     {"patch_size", 14},
+                                     {"merge_size", 2},
+                                     {"temporal_patch_size", 1},
+                                     {"num_image_pad_tokens", 256},
+                                     {"vision_output_dim", 2},
+                                     {"vl_prompt_template", "{image_pads}{prompt}"},
+                                     {"image_token_str", "<image>"},
+                                     {"interpolation", "bicubic"},
+                                     {"image_mean", {0.5, 0.5, 0.5}},
+                                     {"image_std", {0.5, 0.5, 0.5}}};
+    check(locateanything_parse_preprocess_config(original.dump()).num_image_pad_tokens == 256,
+          "canonical MoonViT recipe");
+    const nlohmann::json invalid = {{"preprocessor_type", "merge_group_chw"},
+                                    {"fixed_image_size", 224},
+                                    {"temporal_patch_size", 2},
+                                    {"num_image_pad_tokens", 257},
+                                    {"merge_size", 3},
+                                    {"patch_size", 0},
+                                    {"interpolation", "nearest"}};
+    for (const auto& entry : invalid.items()) {
+        auto altered = original;
+        altered[entry.key()] = entry.value();
+        try {
+            (void)locateanything_parse_preprocess_config(altered.dump());
+        } catch (const std::runtime_error&) {
+            continue;
+        }
+        throw std::runtime_error("unexpected processor accepted: " + entry.key());
+    }
+}
+
 void exercise() {
     auto decoder = std::make_unique<Engine>(false), vision = std::make_unique<Engine>(true);
     auto* dec = decoder.get();
@@ -258,6 +294,7 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        check_processor_recipe();
         exercise();
         return 0;
     } catch (const std::exception& e) {
