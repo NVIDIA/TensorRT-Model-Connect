@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -46,13 +47,24 @@ void check_cpp(const char* bundle, const char* root, bool batch, bool batch_avai
             throw std::runtime_error("invalid FLUX image result");
     };
     if (batch) {
-        auto result = open().task<trtmc::BatchTextToImage>().run(items);
+        auto model = open();
+        auto batched = model.task<trtmc::BatchTextToImage>();
+        auto result = batched.run(items);
         if (result.size() != items.size())
             throw std::runtime_error("FLUX batch result count mismatch");
         for (std::size_t i = 0; i < items.size(); ++i) {
             const auto image = result.at(i);
             write(image.pixels, image.height, image.width, image.channels);
         }
+        const auto& first = items.front();
+        auto single = model.task<trtmc::TextToImage>().run(first.input, first.config);
+        auto one = batched.run({first});
+        const auto image = one.at(0);
+        const auto pixels = single.pixels();
+        if (one.size() != 1 || single.height() != image.height || single.width() != image.width ||
+            single.channels() != image.channels || pixels.size() != image.pixels.size() ||
+            !std::equal(pixels.begin(), pixels.end(), image.pixels.begin()))
+            throw std::runtime_error("FLUX scalar and singleton batch disagree on the batch plan");
     } else {
         const auto& item = items.at(0);
         auto result = open().task<trtmc::TextToImage>().run(item.input, item.config);

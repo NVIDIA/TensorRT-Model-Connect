@@ -34,6 +34,7 @@ class Stage final : public ITrtModule {
     using Shape = std::vector<int64_t>;
     std::vector<int> batches;
     bool bad_layout = false;
+    bool batch_profile = false;
     TensorMap forward(const TensorMap& inputs) override {
         Shape shape;
         const char* name;
@@ -44,6 +45,9 @@ class Stage final : public ITrtModule {
             name = "text_embeddings";
         } else if (kind_ == denoise) {
             const auto& in = inputs.at("hidden_states");
+            if (batch_profile)
+                require(in.shape.size() == 3,
+                        "dynamic TensorRT batch input must keep its leading axis");
             if (in.shape.size() == 3)
                 batch = static_cast<int>(in.shape.front());
             shape = in.shape.size() == 3 ? Shape{batch, 4, 4} : Shape{4, 4};
@@ -129,6 +133,7 @@ struct Fixture {
              v = std::make_unique<Stage>(Stage::decode);
         text = te.get();
         denoiser = di.get();
+        denoiser->batch_profile = capacity > 1;
         vae = v.get();
         std::vector<std::unique_ptr<ITrtModule>> enc;
         enc.push_back(std::move(te));
@@ -194,6 +199,9 @@ void test() {
             "ordered seeds produce distinct images");
     require(batch.denoiser->batches == std::vector<int>{2},
             "one native batch rather than per-item dispatch");
+    const auto singleton = batch.pipeline->run(replay, {});
+    require(singleton.pixels == regular.pixels && batch.denoiser->batches.back() == 1,
+            "singleton replay must run on the loaded batch profile with an explicit batch axis");
     const auto compare = batch.pipeline->generate_image_batch({"one", "two"}, {1, UINT32_MAX}, {});
     require(imgs[0].pixels == compare[0].pixels && imgs[1].pixels == compare[1].pixels,
             "public ordering and unsigned seeds match native batch");

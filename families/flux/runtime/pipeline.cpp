@@ -1455,7 +1455,8 @@ FluxPipeline::generate_batch(const std::vector<std::string_view>& prompts,
 
     std::size_t cursor = 0;
     for (int32_t chunk_size : chunks) {
-        if (chunk_size == 1) {
+        // A batch plan requires its leading axis even when the final chunk has one item.
+        if (cap == 1) {
             // Single-sample path.
             results.push_back(generate_one_for_batch(std::string(prompts[cursor]),
                                                      per_sample_seeds[cursor], cfg));
@@ -1566,6 +1567,14 @@ FluxPipeline::generate_image_batch_chunk(const std::vector<std::string_view>& pr
                                          pooled_batch, encoder_hidden_batch, cos_batch, sin_batch,
                                          latents_batch)) {
         return {};
+    }
+
+    if (!cfg.initial_latents.empty()) {
+        std::string error;
+        if (B != 1 || !diffusion::apply_flux_initial_latents(plan.latent_size, cfg.initial_latents,
+                                                             latents_batch, error))
+            throw std::invalid_argument(
+                "FLUX singleton batch replay requires its complete latent tensor");
     }
 
     if (!run_flux_denoising_loop_batch(B, plan, pooled_batch, encoder_hidden_batch, cos_batch,
