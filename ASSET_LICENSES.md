@@ -172,6 +172,8 @@ distributed under the Apache License 2.0 with the rest of the project:
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/lighton_ocr/tests/data/invoice.png` — synthetic invoice with
   invented data rendered by the family-owned `generate_fixture.py`
+- `families/llama4/tests/data/red_circle.png` — byte-identical copy of `families/idefics/tests/data/red_circle.png`
+- `families/llama4/tests/data/stop.png` — byte-identical copy of `families/idefics/tests/data/stop.png`
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
