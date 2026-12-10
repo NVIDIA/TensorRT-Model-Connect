@@ -42,6 +42,12 @@ int main(int argc, char** argv) {
         std::abs(features[128] - std::sin(729.125F)) > 0.0001F)
         return 4;
 
+    // The scheduler multiplies by an FP32 scalar and rounds the product once.
+    std::vector<float> sample{0.0F};
+    euler_step(sample, {13.125F}, 0.338139F, 0.214683F, true);
+    if (sample[0] != -1.6171875F)
+        return 6;
+
     const LatentShape shape{2, 2, 4};
     const std::vector<float> latents{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const std::vector<float> patches{0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15};

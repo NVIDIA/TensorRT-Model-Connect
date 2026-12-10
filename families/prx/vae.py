@@ -28,6 +28,22 @@ def _resnet(g: Graph, w: Weights, x: trt.ITensor, name: str, groups: int) -> trt
     return g.add(x, h)
 
 
+def _decoder_context(graph, query, key, value):
+    # A 512-wide head over the full latent image can exceed the range of FP16
+    # logits. Keep the score accumulation and softmax in FP32 explicitly.
+    q32, k32, v32 = (graph.cast(tensor, trt.float32) for tensor in (query, key, value))
+    q32 = graph.mul(q32, graph.scalar(float(q32.shape[-1]) ** -0.5, q32))
+    net = graph.network
+    mm = trt.MatrixOperation
+    logits = net.add_matrix_multiply(q32, mm.NONE, k32, mm.TRANSPOSE).get_output(0)
+    probabilities = net.add_softmax(logits)
+    probabilities.axes = 1 << (len(logits.shape) - 1)
+    context = net.add_matrix_multiply(
+        probabilities.get_output(0), mm.NONE, v32, mm.NONE
+    ).get_output(0)
+    return graph.cast(context, query.dtype)
+
+
 def _attention(g: Graph, w: Weights, x: trt.ITensor, name: str, groups: int) -> trt.ITensor:
     _, channels, height, width = x.shape
     tokens = height * width
@@ -36,11 +52,7 @@ def _attention(g: Graph, w: Weights, x: trt.ITensor, name: str, groups: int) -> 
     q = g.linear(h, w[f"{name}.to_q.weight"], w[f"{name}.to_q.bias"])
     k = g.linear(h, w[f"{name}.to_k.weight"], w[f"{name}.to_k.bias"])
     v = g.linear(h, w[f"{name}.to_v.weight"], w[f"{name}.to_v.bias"])
-    # One head of width C; the 1/sqrt(C) score scale is applied to the query in FP32.
-    q32 = g.cast(q, trt.float32)
-    q = g.cast(g.mul(q32, g.scalar(float(channels) ** -0.5, q32)), q.dtype)
-    q, k, v = (g.reshape(item, (1, 1, tokens, channels)) for item in (q, k, v))
-    context = g.reshape(g.attention(q, k, v, None), (1, tokens, channels))
+    context = _decoder_context(g, q, k, v)
     out = g.linear(context, w[f"{name}.to_out.0.weight"], w[f"{name}.to_out.0.bias"])
     out = g.reshape(g.transpose(out, (0, 2, 1)), (1, channels, height, width))
     return g.add(out, x)

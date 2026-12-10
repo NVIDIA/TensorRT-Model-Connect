@@ -49,7 +49,12 @@ void require_output(const ITrtModule& module, const char* name, const std::vecto
 }
 
 std::int64_t require_positive(const nlohmann::json& root, const char* key) {
-    const auto value = root.at(key).get<std::int64_t>();
+    const auto& entry = root.at(key);
+    if (!entry.is_number_integer() ||
+        (entry.is_number_unsigned() &&
+         entry.get<std::uint64_t>() > std::numeric_limits<std::int32_t>::max()))
+        throw std::invalid_argument(std::string("PRX runtime.json has an invalid ") + key);
+    const auto value = entry.get<std::int64_t>();
     if (value < 1 || value > std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument(std::string("PRX runtime.json has an invalid ") + key);
     return value;
@@ -58,7 +63,14 @@ std::int64_t require_positive(const nlohmann::json& root, const char* key) {
 } // namespace
 
 RuntimeConfig parse_runtime_config(std::string_view json_text) {
+    if (json_text.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("PRX runtime.json contains a NUL");
     const auto root = nlohmann::json::parse(json_text);
+    for (const char* key :
+         {"vae_scaling_factor", "vae_shift_factor", "scheduler_shift", "default_guidance_scale"}) {
+        if (!root.at(key).is_number())
+            throw std::invalid_argument(std::string("PRX runtime.json has an invalid ") + key);
+    }
     RuntimeConfig config;
     const auto precision = root.at("precision").get<std::string>();
     if (precision != "bf16" && precision != "fp32")

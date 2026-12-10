@@ -39,30 +39,11 @@ class Profile:
         return self.latent_width // PATCH_SIZE
 
 
-def validate_request(request):
-    if request.backend != "trt" or request.task != "text_to_image":
-        raise ValueError("PRX requires the TensorRT text_to_image task")
-    if request.precision not in ("bf16", "fp32"):
-        raise ValueError("PRX supports bf16 and fp32")
-    if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
-        1,
-        1,
-        1,
-    ):
-        raise ValueError("PRX builds one image per request on one device")
-    if (
-        request.dynamic_kv_cache
-        or request.video_num_frames is not None
-        or request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise ValueError(
-            "PRX does not support video, quantization, layer overrides or KV/MTP settings"
-        )
-
-    height = IMAGE_SIZE if request.image_height is None else request.image_height
-    width = IMAGE_SIZE if request.image_width is None else request.image_width
+def validate_profile(precision, image_height, image_width, max_sequence_length):
+    height = IMAGE_SIZE if image_height is None else image_height
+    width = IMAGE_SIZE if image_width is None else image_width
+    if type(height) is not int or type(width) is not int:
+        raise ValueError("PRX image dimensions must be integers")
     stride = VAE_SCALE * PATCH_SIZE
     if (
         min(height, width) < stride
@@ -73,19 +54,42 @@ def validate_request(request):
         raise ValueError(
             "PRX requires positive image dimensions divisible by 16 and at most 1048576 pixels"
         )
-    length = TEXT_CAPACITY if request.max_sequence_length is None else request.max_sequence_length
-    if not 1 <= length <= TEXT_CAPACITY:
+    length = TEXT_CAPACITY if max_sequence_length is None else max_sequence_length
+    if type(length) is not int or not 1 <= length <= TEXT_CAPACITY:
         raise ValueError("PRX requires max_sequence_length in [1, 256]")
-    return Profile(request.precision, height, width, length)
+    return Profile(precision, height, width, length)
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate PRX configuration key: {key}")
+        result[key] = value
+    return result
+
+
+def _same_value(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_value(left, right) for left, right in zip(actual, expected, strict=True)
+        )
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_value(actual[key], value) for key, value in expected.items()
+        )
+    return actual == expected
 
 
 def _checked_json(root, path, required):
     with (root / path).open(encoding="utf-8") as handle:
-        data = json.load(handle)
+        data = json.load(handle, object_pairs_hook=_unique_json_object)
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a JSON object")
     for field, expected in required.items():
-        if data.get(field) != expected:
+        if not _same_value(data.get(field), expected):
             raise ValueError(f"{path} has unsupported {field}: expected {expected!r}")
     return data
 
@@ -115,7 +119,7 @@ def load_configs(root):
             "depth": 16,
             "axes_dim": [32, 32],
             "theta": 10000,
-            "time_factor": 1000,
+            "time_factor": 1000.0,
             "time_max_period": 10000,
             "mlp_ratio": 3.5,
         },
@@ -132,6 +136,7 @@ def load_configs(root):
             "model_type": "t5_gemma_module",
             "is_decoder": False,
             "hidden_size": TEXT_WIDTH,
+            "intermediate_size": 9216,
             "num_hidden_layers": 26,
             "num_attention_heads": 8,
             "num_key_value_heads": 4,

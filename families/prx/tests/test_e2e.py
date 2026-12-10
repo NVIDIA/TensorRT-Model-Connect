@@ -46,6 +46,8 @@ def pytest_generate_tests(metafunc):
             cases.append(
                 pytest.param(name, id=name, marks=pytest.mark.skip(reason="select a PRX E2E case"))
             )
+    if not cases and {manifest["family"], manifest["name"]} & selected_models:
+        raise pytest.UsageError("Explicit PRX selection matches no E2E cases")
     metafunc.parametrize("case_name", cases)
 
 
@@ -98,24 +100,30 @@ def _reference(root, local, manifest, case, latents):
     # For these prompts, the reference cleanup leaves the literal native input unchanged.
     for name in ("prompt", "negative_prompt"):
         assert pipe.text_preprocessor.clean_text(case[name]) == case[name]
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
     height, width = manifest["image_height"], manifest["image_width"]
     restored = latents.reshape(1, height // 16, width // 16, 16, 2, 2).transpose(0, 3, 1, 4, 2, 5)
     restored = np.ascontiguousarray(restored.reshape(1, 16, height // 8, width // 8))
-    with torch.inference_mode():
-        output = pipe(
-            prompt=case["prompt"],
-            negative_prompt=case["negative_prompt"],
-            num_inference_steps=case["num_inference_steps"],
-            guidance_scale=case["guidance_scale"],
-            height=height,
-            width=width,
-            use_resolution_binning=False,
-            tokenizer_max_length=manifest["max_sequence_length"],
-            latents=torch.from_numpy(restored).to(device="cuda", dtype=dtype),
-            output_type="np",
-        ).images[0]
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        with torch.inference_mode():
+            output = pipe(
+                prompt=case["prompt"],
+                negative_prompt=case["negative_prompt"],
+                num_inference_steps=case["num_inference_steps"],
+                guidance_scale=case["guidance_scale"],
+                height=height,
+                width=width,
+                use_resolution_binning=False,
+                tokenizer_max_length=manifest["max_sequence_length"],
+                latents=torch.from_numpy(restored).to(device="cuda", dtype=dtype),
+                output_type="np",
+            ).images[0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
     return np.floor(np.clip(output, 0, 1) * 255.0 + 0.5).astype(np.uint8)
 
 

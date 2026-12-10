@@ -119,6 +119,8 @@ struct Candidate {
 } // namespace
 
 Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
+    if (json.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("PRX tokenizer JSON contains a NUL");
     const auto root = Json::parse(json.begin(), json.end());
     validate_format(root);
     const auto& model = root.at("model");

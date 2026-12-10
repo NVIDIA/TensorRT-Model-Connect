@@ -149,7 +149,7 @@ void euler_step(std::vector<float>& latents, const std::vector<float>& velocity,
         throw std::invalid_argument("PRX velocity does not match the latents");
     // The scheduler upcasts the sample to float32; delta * velocity takes the velocity's type,
     // and the new sample is cast back to it.
-    const float delta = model_type(sigma_next - sigma, bfloat16);
+    const float delta = sigma_next - sigma;
     for (std::size_t index = 0; index < latents.size(); ++index) {
         const float step = model_type(delta * velocity[index], bfloat16);
         latents[index] = model_type(latents[index] + step, bfloat16);
