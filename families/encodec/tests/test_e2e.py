@@ -151,22 +151,45 @@ def reference(root, audio, case, tmp_path):
     return results
 
 
+def native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+    helper = native_build / "encodec_e2e"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if configured:
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, helper):
+        assert exe.is_file() and os.access(exe, os.X_OK), f"missing native executable: {exe}"
+    return runtime, binary, helper
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.encodec.tests.math_check import check_stages
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    command = ["cmake", "--build", str(native_build), "--target", "encodec_e2e"]
+    root = checkpoint()
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": command})
-        subprocess.run(command, check=True, timeout=1800)
-    binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
+        runtime, binary, helper = native_paths()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_encodec.so").is_file()
     audio = fixtures(case)
+    import wave
+    with wave.open(str(Path(__file__).parent / case["audio_path"])) as source:
+        assert (source.getframerate(), source.getnchannels(), source.getsampwidth()) == (24000, 1, 2)
+        benchmark_input = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
+    np.testing.assert_array_equal(benchmark_input.astype(np.float32) / 32768, audio[0])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -200,7 +223,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "encodec_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(helper), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})

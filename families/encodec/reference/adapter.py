@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """EnCodec 24 kHz's Transformers round-trip codec reference for ``codec_audio``
-(``audio_codec``), matching families/encodec/tests/test_e2e.py."""
+(``audio_to_codec_tokens`` or legacy ``audio_codec``), matching families/encodec/tests/test_e2e.py."""
 
 from pathlib import Path
 from typing import Any, Mapping
